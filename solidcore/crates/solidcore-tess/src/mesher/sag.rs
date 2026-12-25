@@ -44,7 +44,8 @@ pub(crate) struct RefineLimits {
 }
 
 /// Split triangles whose curvature takes them farther than `chord` from the surface, adding
-/// at most the point limit. For the curvature comparison use the surface point at each corner's
+/// at most the point limit; in the box of a plan finer there, those that turn more than its facet
+/// angle too ([`ChordAt::turn_over`]). For the curvature comparison use the surface point at each corner's
 /// parameters where it evaluates. Held positions still determine side lengths and shape.
 pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles, fixed: &[Vec3], uv: &mut Vec<[f64; 2]>, tris: &mut Vec<[u32; 3]>, limits: RefineLimits) -> Refinement {
     let tol = chord.finest();
@@ -148,21 +149,28 @@ pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles,
             continue;
         }
         let tol = chord.over([pa, pb, pc]);
+        // The side that turns most of those that turn more than the facet angle, where the lines the
+        // triangle was made from do not hold it. Halving a side halves its turn.
+        let turned = || {
+            let turn = chord.turn_over([pa, pb, pc])?;
+            let over = inner.iter().filter_map(|&(sag, _, e)| {
+                let angle = side_turn(s, q(e.0)?, q(e.1)?)?;
+                turn.exceeds(angle, sag).then_some((angle, e))
+            });
+            over.max_by(|x, y| x.0.total_cmp(&y.0)).map(|(_, e)| e)
+        };
         let worst = inner.iter().max_by(|x, y| x.0.total_cmp(&y.0)).copied();
-        let split = match worst {
-            Some((sag, _, e)) if sag > tol => e,
+        let by_sag = match worst {
+            Some((sag, _, e)) if sag > tol => Some(e),
             Some((sag, _, e)) if sag > 0.25 * tol => {
                 let centroid = mean(&[qa, qb, qc]);
                 let [a, b, c] = t;
                 let center = (surface_corner(a, pa) + surface_corner(b, pb) + surface_corner(c, pc)) * (1.0 / 3.0);
-                if off(centroid, center) > tol {
-                    e
-                } else {
-                    continue;
-                }
+                (off(centroid, center) > tol).then_some(e)
             }
-            _ => continue,
+            _ => None,
         };
+        let Some(split) = by_sag.or_else(turned) else { continue };
         // Splitting a triangle's shorter side leaves a child with its long side and a wider
         // angle, and where the long side's middle lies on the surface (a section with an
         // inflection) the children flatten toward it without end. So a triangle flattened onto its
@@ -270,6 +278,15 @@ fn overlapping_seam_edges(
         }
     }
     split
+}
+
+/// How much the surface's normal turns from `a` to `b`: `None` where either end has none (a pole).
+fn side_turn(s: &super::poles::Face, a: [f64; 2], b: [f64; 2]) -> Option<f64> {
+    let normal = |q: [f64; 2]| {
+        let (_, su, sv) = s.derivs(q[0], q[1]).map(crate::vec::k3)?;
+        su.cross(sv).normalized()
+    };
+    Some(det::acos(normal(a)?.dot(normal(b)?).max(-1.0).min(1.0)))
 }
 
 /// Finite surface point at `q`, which may lack a regular normal at a pole.
@@ -608,7 +625,13 @@ pub(crate) fn flip_with_pos(s: &super::poles::Face, chord: impl ChordAt, poles: 
         };
         let tol = chord.over([pa, pb, pc]).min(chord.over([pb, pa, pd]));
         let allowed = tol.max(off(mean(&[qa, qb]), (pa + pb) * 0.5)).max(ma.off).max(mb.off);
-        if off(mean(&[qc, qd]), (pc + pd) * 0.5) > allowed || m1.off > allowed || m2.off > allowed {
+        let across = off(mean(&[qc, qd]), (pc + pd) * 0.5);
+        if across > allowed || m1.off > allowed || m2.off > allowed {
+            continue;
+        }
+        // Nor a side that turns more than the facet angle that was held ([`refine`]).
+        let turn = chord.turn_over([pa, pb, pc]).or_else(|| chord.turn_over([pb, pa, pd]));
+        if turn.is_some_and(|t| side_turn(s, qc, qd).is_some_and(|angle| t.exceeds(angle, across))) {
             continue;
         }
         budget -= 1;

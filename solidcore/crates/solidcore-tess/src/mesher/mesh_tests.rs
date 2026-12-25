@@ -2939,6 +2939,46 @@ fn a_plan_finer_in_a_box_is_closed_and_coarse_outside_it() {
     }
 }
 
+/// #7961: the finer facet angle holds in a box so short that no line across the face is put in for
+/// it. The coarse facets of these rods turn 11 and 14 degrees and sag less than the finer chord, so
+/// only the angle tells them from the 5 degree ones asked for in the box; the triangles are divided
+/// there and the rest of the rod keeps its long ones.
+#[test]
+fn a_short_box_holds_the_finer_facet_angle() {
+    for (r, parts) in [(1.0, 16.0), (0.5, 13.0)] {
+        let angle = |k: f64| Some(std::f64::consts::PI / k);
+        let (t, finer) = (crate::MeshTolerance { chord: 0.01, angle: angle(parts) }, crate::MeshTolerance { chord: 0.01, angle: angle(36.0) });
+        let rod = record(&make_cylinder([0.0, 0.0, 0.0], r, 100.0).expect("rod"));
+        let box_ = cad_geom::Aabb3 { min: P::new(-2.0, -2.0, 49.0), max: P::new(2.0, 2.0, 51.0) };
+        let near = whole_mesh(crate::plan_finer_in(&rod, &t, 100.0, &finer, &box_));
+        assert_eq!(open_sides(&near), 0, "r = {r}");
+        // The most a triangle's corners lie apart round the axis, in the box and away from it.
+        let (mut inside, mut away) = (0.0f64, 0.0f64);
+        for tri in &near.triangles {
+            let c = corners(&near, tri);
+            let (lo, hi) = c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)));
+            if hi - lo < 1e-9 {
+                continue;
+            }
+            let turn = (0..3).map(|k| {
+                let (a, b) = (c[k], c[(k + 1) % 3]);
+                det::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y).abs()
+            });
+            let most = turn.fold(0.0, f64::max);
+            if lo <= 51.0 && hi >= 49.0 {
+                inside = inside.max(most);
+            } else {
+                away = away.max(most);
+            }
+        }
+        let degrees = |x: f64| x.to_degrees();
+        assert!(inside > 0.0 && inside <= (std::f64::consts::PI / 36.0) * (1.0 + 1e-9), "r = {r}: {} degrees in the box", degrees(inside));
+        assert!(away > 1.5 * std::f64::consts::PI / 36.0, "r = {r}: {} degrees away from it", degrees(away));
+        let fine = whole_mesh(crate::plan(&rod, &finer, 100.0));
+        assert!(near.triangles.len() < 4 * fine.triangles.len(), "r = {r}: {} facets against {}", near.triangles.len(), fine.triangles.len());
+    }
+}
+
 /// With the same tolerance in the box as outside it, the plan is the one made without a box, to the
 /// bit: reading the rules by place changes nothing of its own. On a bar with holes, a ring, a ball
 /// sunk into a plate, and a coil whose flanks are narrow bands.

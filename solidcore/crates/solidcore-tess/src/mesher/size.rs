@@ -161,6 +161,10 @@ pub(crate) trait ChordAt: Copy {
     fn near(self, p: Vec3, r: f64) -> f64;
     /// The one for the triangle `t`.
     fn over(self, t: [Vec3; 3]) -> f64;
+    /// The facet angle the finished triangle `t` is held to, `None` where the lines and points it is
+    /// made of hold it already: all but what reaches into the box of a finer plan, whose lines may be
+    /// those of the rest of the face.
+    fn turn_over(self, t: [Vec3; 3]) -> Option<Turn>;
 }
 
 impl ChordAt for f64 {
@@ -176,6 +180,9 @@ impl ChordAt for f64 {
     fn over(self, _: [Vec3; 3]) -> f64 {
         self
     }
+    fn turn_over(self, _: [Vec3; 3]) -> Option<Turn> {
+        None
+    }
 }
 
 impl ChordAt for &Rules {
@@ -190,6 +197,10 @@ impl ChordAt for &Rules {
     }
     fn over(self, t: [Vec3; 3]) -> f64 {
         Rules::over(self, t).tol
+    }
+    fn turn_over(self, t: [Vec3; 3]) -> Option<Turn> {
+        let own = Rules::over(self, t);
+        own.focus.and(own.turn)
     }
 }
 

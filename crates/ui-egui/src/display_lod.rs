@@ -39,6 +39,10 @@ use solidcraft_kernel::api::TessPlan;
 pub(crate) const TRIANGLE_BUDGET: usize = 6_000_000;
 /// Most bytes the refined plans and meshes kept may take; the least recently drawn go first.
 pub(crate) const CACHE_BYTES: usize = 768 << 20;
+/// What every kept step counts for against [`CACHE_BYTES`], beside its plan and mesh. A step the
+/// planner refused has neither: a pan over a body it refuses keeps one more for each box asked for,
+/// and these have a bound too (pinned by `refused_steps_are_dropped_with_age_too`).
+const ENTRY_BYTES: usize = 16 * 1024;
 /// A body smaller than this on screen (its box's longer side, physical pixels) is not refined.
 pub(crate) const MIN_PX: f64 = 32.0;
 /// Error (physical pixels) of the chosen level under which nothing is refined, and a body refined
@@ -507,7 +511,7 @@ impl Lod {
     }
 
     fn insert(&mut self, key: (usize, DisplayQuality, Step), holder: Holder, refined: Refined) {
-        let bytes = refined.as_ref().map_or(0, |(plan, mesh)| mesh_bytes(mesh) + plan.vertex_count() * 48 + mesh.triangles.len() * 12);
+        let bytes = ENTRY_BYTES + refined.as_ref().map_or(0, |(plan, mesh)| mesh_bytes(mesh) + plan.vertex_count() * 48 + mesh.triangles.len() * 12);
         self.cache.insert(key, Entry { _holder: holder, refined, bytes, used: self.clock });
     }
 
@@ -575,9 +579,10 @@ impl Lod {
                 }
             }
         }
+        // Also after the last one: the next frame swaps it in, though nothing in the view moved.
         #[cfg(target_arch = "wasm32")]
         {
-            self.more = requests.len() > 1;
+            self.more = !requests.is_empty();
         }
         #[cfg(target_arch = "wasm32")]
         if let Some((i, step)) = requests.into_iter().next() {
@@ -657,6 +662,29 @@ mod tests {
     fn cylinder() -> ModelBody {
         let body = solidcraft_engine::kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
         ModelBody::new("Body1".into(), body, 1)
+    }
+
+    /// #7961: a refused step holds no mesh, and still counts: of more boxes asked for than the cache
+    /// has room for, the oldest go, and the one asked for last stays.
+    #[test]
+    fn refused_steps_are_dropped_with_age_too() {
+        let (id, holder) = source_id(&cylinder());
+        let mut lod = Lod::default();
+        let room = CACHE_BYTES / ENTRY_BYTES;
+        let mut last = None;
+        for i in 0..room + 100 {
+            let x = 100.0 * i as f64;
+            let near = GridBox::around(&Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 10.0, 10.0, 10.0) });
+            let key = (id, DisplayQuality::Normal, Step { k: 1, near });
+            lod.clock += 1;
+            lod.insert(key, holder.clone(), None);
+            last = Some(key);
+        }
+        assert_eq!(lod.cache.len(), room + 100, "every box its own step");
+        lod.clock += 1;
+        lod.evict(&std::collections::HashSet::from([id]));
+        assert_eq!(lod.cache.len(), room);
+        assert!(last.is_some_and(|key| lod.cache.contains_key(&key)));
     }
 
     /// Zooming in raises the error with the pixels per millimetre, perspective or not, and a
@@ -1028,9 +1056,9 @@ mod tests {
         assert_eq!(st.bodies.len(), 1);
         let (b, q) = (&st.bodies[0], DisplayQuality::Normal);
         let seen = Aabb3 { min: Vec3::new(210.0, -15.0, -10.0), max: Vec3::new(240.0, 15.0, 15.0) };
-        let step = Step { k: 3, near: GridBox::around(&seen) };
+        let step = Step { k: MAX_REFINE, near: GridBox::around(&seen) };
         let (_, near) = step.refine(b, q).unwrap();
-        let (_, whole) = Step { k: 3, near: None }.refine(b, q).unwrap();
+        let (_, whole) = Step { k: MAX_REFINE, near: None }.refine(b, q).unwrap();
         let (_, chosen) = b.refined_display(q, 0).unwrap();
         // The segments round each boss's top, 15 mm up.
         let round = |m: &Mesh, x: f64| {
