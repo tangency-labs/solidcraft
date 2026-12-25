@@ -463,6 +463,78 @@ fn drawn_profile_indices(ss: &SolvedSketch) -> Vec<usize> {
     profiles_inside(ss, &chosen)
 }
 
+/// What `selection`, a feature's pick in `ss`, has to become when the sketch texts `texts` (their
+/// links) turn into plain curves, so that the feature still takes the letters it took: `None`
+/// where the pick finds the same profiles again by itself, or where it cannot be kept.
+///
+/// "Every profile" leaves the hole of a letter open only while the letter is a text, and a pick of
+/// a whole text finds it by its link (#39807). With `default_pick`, for a feature that may hold it,
+/// the first becomes the default pick where that takes the same profiles: it leaves a loop inside
+/// another open whatever drew it. Everything else is saved by the curves around the letters.
+pub fn selection_after_text_break(ss: &SolvedSketch, selection: &ProfileSel, texts: &[String], default_pick: bool) -> Option<ProfileSel> {
+    let broken = || {
+        let mut plain = ss.clone();
+        texts.iter().try_for_each(|text| plain.sketch.break_link(text)).ok()?;
+        Some(plain)
+    };
+    let picks_text = |sel: &ProfileSel| matches!(sel, ProfileSel::TextRegions { links } if links.iter().any(|link| texts.contains(link)));
+    match selection {
+        ProfileSel::All => {
+            let plain = broken()?;
+            let taken = drawn_profile_indices(ss);
+            if taken.is_empty() || drawn_profile_indices(&plain) == taken {
+                return None;
+            }
+            if default_pick && matches!(drawn_pick(ss, &ProfileSel::DrawnMaterialFilled), DrawnPick::Every) {
+                return Some(ProfileSel::DrawnMaterialFilled);
+            }
+            capture_profile_selection(&plain, &taken).ok()
+        }
+        ProfileSel::TextRegions { links } if picks_text(selection) => text_regions_after_break(ss, &broken()?, links, texts),
+        ProfileSel::Mixed { picks } if picks.iter().any(picks_text) => {
+            let plain = broken()?;
+            let mut kept = Vec::with_capacity(picks.len());
+            for pick in picks {
+                match pick {
+                    ProfileSel::TextRegions { links } if picks_text(pick) => match text_regions_after_break(ss, &plain, links, texts)? {
+                        // A mixed list holds no other one.
+                        ProfileSel::Mixed { picks } => kept.extend(picks),
+                        one => kept.push(one),
+                    },
+                    other => kept.push(other.clone()),
+                }
+            }
+            Some(ProfileSel::Mixed { picks: kept })
+        }
+        _ => None,
+    }
+}
+
+/// The letters of the texts `links` in `ss`, picked in `plain`, the same sketch with the texts
+/// `texts` turned into plain curves: those by their curves, a text that stays one still as a text,
+/// so it follows new words. The profiles keep their order, which the bodies made from them are
+/// named by; where the two kinds of picks can't keep it, all letters are picked by their curves.
+fn text_regions_after_break(ss: &SolvedSketch, plain: &SolvedSketch, links: &[String], texts: &[String]) -> Option<ProfileSel> {
+    let letters = text_region_indices(ss, links).ok()?;
+    if !links.iter().all(|link| texts.contains(link)) {
+        let mut parts = Vec::with_capacity(links.len());
+        for link in links {
+            let own = text_region_indices(ss, std::slice::from_ref(link)).ok()?;
+            let pick = if texts.contains(link) {
+                capture_profile_selection(plain, &own).ok()?
+            } else {
+                ProfileSel::TextRegions { links: vec![link.clone()] }
+            };
+            parts.push((own, pick));
+        }
+        parts.sort_by_key(|(own, _)| own.first().copied());
+        if parts.iter().flat_map(|(own, _)| own).eq(&letters) {
+            return Some(ProfileSel::Mixed { picks: parts.into_iter().map(|(_, pick)| pick).collect() });
+        }
+    }
+    capture_profile_selection(plain, &letters).ok()
+}
+
 /// The profiles of `ss` whose inside lies in one of `regions`: drawn profiles are found without
 /// projected references, so they are not entries of `ss.profiles`, and this also takes every
 /// piece of a drawn region that a projected edge cuts in two (#15521).

@@ -83,9 +83,14 @@ pub(super) fn write(doc: &mut Document, id: u64, sk: Sketch) -> Result<()> {
 /// but [`write`] still validates spline handles before keeping the edit. The copy is kept as it
 /// is: the command's undo step holds the design before, so `doc_mut` would copy it again (#28870).
 pub(super) fn update<T>(s: &mut Session, id: u64, f: impl FnOnce(&Session, &Document, &mut Sketch) -> Result<T>) -> Result<T> {
+    update_with_features(s, id, |s, doc, sk| f(s, doc, sk))
+}
+
+/// [`update`] for an edit that also changes features built from the sketch, in the same undo step.
+pub(super) fn update_with_features<T>(s: &mut Session, id: u64, f: impl FnOnce(&Session, &mut Document, &mut Sketch) -> Result<T>) -> Result<T> {
     let mut doc = (*s.doc).clone();
     let mut sk = read(&doc, id)?.clone();
-    let out = f(s, &doc, &mut sk)?;
+    let out = f(s, &mut doc, &mut sk)?;
     write(&mut doc, id, sk)?;
     s.set_doc(doc);
     Ok(out)
