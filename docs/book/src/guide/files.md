@@ -892,9 +892,13 @@ It lists each body that was added, removed or changed, with its volume before an
 the bodies that stayed the same. Bodies are matched by name, and a renamed body is matched by its
 shape. A design saved by any release compares: the model kept in its file is used when it still
 fits, and the design is rebuilt when it doesn't. If a body can't be compared, a warning says why and
-the last line says the comparison is incomplete. Once both files are read, `--time-limit` (300
+the last line says the comparison may be incomplete. Once both files are read, `--time-limit` (300
 seconds by default) stops a comparison that would take too long. `--json` prints the same as JSON,
 with the warnings.
+
+A design saved without its linked bodies doesn't hold the parts as they were: `compare` reads them
+from the linked files as they are now, and warns if one changed since the save. A copy in another
+folder, like `old.sc` above, can also lose its relative links, so put it in the design's own folder.
 
 ## Saving in the web app
 

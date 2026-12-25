@@ -74,7 +74,50 @@ fn compare_two_saves_of_the_sample_design() {
     assert!(v["bodies"][0]["volume_b"].as_f64().unwrap() > v["bodies"][0]["volume_a"].as_f64().unwrap(), "{v}");
 }
 
-/// A body that can't be compared is not called unchanged: the summary says the comparison is incomplete.
+/// An assembly saved in `dir` with its linked part `thickness` thick: `full.sc` with the part's
+/// bodies, `bare.sc` without them.
+fn save_assembly(dir: &std::path::Path, thickness: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    save_sample(&path("part.sc"), thickness);
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"})).unwrap();
+    s.execute("component.insert_design", &json!({"path": path("part.sc"), "name": "Linked"})).unwrap();
+    s.execute("file.save_as", &json!({"path": path("full.sc")})).unwrap();
+    s.execute("file.save_as", &json!({"path": path("bare.sc"), "linked_bodies": false})).unwrap();
+}
+
+/// Linked bodies a save left out come from the linked file, found from the assembly's own folder,
+/// and a part that changed since the save is said.
+#[test]
+fn compare_reads_the_linked_bodies_a_save_left_out() {
+    let dir = Scratch::new("linked");
+    save_assembly(&dir.0.join("saved"), "8 mm");
+    save_assembly(&dir.0.join("new"), "10 mm");
+    // Moved, so only the relative link still finds the part, and compared from another folder.
+    std::fs::rename(dir.0.join("saved"), dir.0.join("old")).unwrap();
+    std::fs::create_dir(dir.0.join("elsewhere")).unwrap();
+    let run = |a: &str, b: &str| {
+        let output =
+            Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).current_dir(dir.0.join("elsewhere")).args(["compare", a, b]).output().unwrap();
+        assert!(output.status.success(), "{}", says(&output));
+        (String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    for (a, b) in [("../old/full.sc", "../old/bare.sc"), ("../old/bare.sc", "../old/full.sc")] {
+        let (text, warned) = run(a, b);
+        assert!(text.starts_with("no change: 2 bodies are the same") && !text.contains("incomplete"), "{a} {b}: {text}{warned}");
+    }
+    let (text, warned) = run("../old/bare.sc", "../new/bare.sc");
+    assert!(text.starts_with("changed  Plate (") && text.contains("1 body unchanged") && !text.contains("incomplete"), "{text}{warned}");
+
+    // The part changes after the save: both sides read it as it is now.
+    save_sample(&dir.0.join("old/part.sc").to_string_lossy(), "10 mm");
+    let (text, warned) = run("../old/bare.sc", "../old/bare.sc");
+    assert!(text.starts_with("no change in what was compared: 2 bodies are the same") && text.contains("may be incomplete"), "{text}{warned}");
+    assert!(warned.contains("changed since this design was saved"), "{warned}");
+}
+
+/// A body that can't be compared is not called unchanged: the summary says the comparison may be incomplete.
 #[test]
 fn compare_says_when_bodies_were_left_out() {
     let dir = Scratch::new("left-out");
@@ -91,7 +134,7 @@ fn compare_says_when_bodies_were_left_out() {
     assert!(output.status.success(), "{}", says(&output));
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.starts_with("no change in what was compared: 1 body is the same"), "{}", says(&output));
-    assert!(text.trim_end().ends_with("the comparison is incomplete, see the warnings"), "{text}");
+    assert!(text.trim_end().ends_with("the comparison may be incomplete, see the warnings"), "{text}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Linked"), "{}", says(&output));
 }
 

@@ -49,7 +49,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let limit = number(args, "--time-limit", "seconds", MAX_TIME_LIMIT)?.unwrap_or(TIME_LIMIT);
     let read = |path: &str| limits::read(path, Kind::Design).map_err(|e| format!("{path}: {e}"));
     let (bytes_a, bytes_b) = (read(a)?, read(b)?);
-    let r = version_compare::compare_design_bytes(&bytes_a, &bytes_b, tolerance, Duration::from_secs_f64(limit))
+    let r = version_compare::compare_design_files((&bytes_a, a), (&bytes_b, b), tolerance, Duration::from_secs_f64(limit))
         .map_err(|e| format!("compare {a} {b}: {e}"))?;
     for warning in &r.warnings {
         solidcraft_engine::note!("warning: {warning}");
@@ -77,10 +77,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         crate::print_line(&line)?;
     }
     let changed = r.bodies.len() - unchanged;
-    // Every engine warning is about bodies left out, and past its limits it leaves some out or looks coarser.
+    // The engine warns of bodies left out, or read from a linked file that isn't as it was at the save.
     let incomplete = r.limited || !r.warnings.is_empty();
     let (none, note) =
-        if incomplete { ("no change in what was compared", "; the comparison is incomplete, see the warnings") } else { ("no change", "") };
+        if incomplete { ("no change in what was compared", "; the comparison may be incomplete, see the warnings") } else { ("no change", "") };
     let summary = match (changed, unchanged) {
         (0, n) => format!("{none}: {n} {} the same", if n == 1 { "body is" } else { "bodies are" }),
         (_, n) => format!("{n} {} unchanged", if n == 1 { "body" } else { "bodies" }),
