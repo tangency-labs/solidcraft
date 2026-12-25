@@ -177,8 +177,8 @@ pub(crate) fn lies_off_its_lines(doc: &Document, st: &ModelState, b: &ModelBody,
     let names = crate::naming::names(b);
     let (Some(name), Some(info)) = (names.faces.get(index), names.info.get(index)) else { return false };
     // The other lines of such a side are among its other names.
-    let others = || info.synonyms.iter().chain(&info.aliases);
-    others().next().is_some() && std::iter::once(name).chain(others()).any(|name| is_guessed(doc, st, name))
+    (!info.synonyms.is_empty() || !info.aliases.is_empty())
+        && (any_guessed(doc, st, std::iter::once(name).chain(&info.synonyms)) || any_guessed(doc, st, info.aliases.iter()))
 }
 
 /// [`target_on_a_line`] of the face picked at `p` (in the body's own coordinates): on a side made
@@ -198,33 +198,43 @@ pub(crate) fn target_by_line_at(doc: &Document, st: &ModelState, b: &ModelBody, 
     Ok(held.unwrap_or(target))
 }
 
-/// Whether the face called `name` is, or is made from, a side of an extrusion that no line of its
-/// sketch runs exactly along.
-fn is_guessed(doc: &Document, st: &ModelState, name: &str) -> bool {
-    let Ok(mut face) = FaceName::parse(name) else { return false };
-    let mut guessed = false;
-    // The faces that tell a piece apart do not give the face its name.
-    face.suffixes.clear();
-    rename_face(&mut face, &mut |feature, (curve, _)| {
-        guessed |= meets_off_straight(doc, st, feature, curve) == Some(true);
-        None
-    });
-    guessed
+/// Whether a face called one of `names` is, or is made from, a side of an extrusion that no line of
+/// its sketch runs exactly along.
+fn any_guessed<'a>(doc: &Document, st: &ModelState, names: impl Iterator<Item = &'a String>) -> bool {
+    let mut lines: std::collections::BTreeMap<u64, std::collections::HashSet<String>> = std::collections::BTreeMap::new();
+    for mut face in names.filter_map(|name| FaceName::parse(name).ok()) {
+        // The faces that tell a piece apart do not give the face its name.
+        face.suffixes.clear();
+        rename_face(&mut face, &mut |feature, (curve, _)| {
+            lines.entry(feature).or_default().insert(curve.clone());
+            None
+        });
+    }
+    lines.iter().any(|(feature, curves)| meet_off_straight(doc, st, *feature, curves) == Some(true))
 }
 
-/// Whether the side of extrusion `feature` that its sketch's line `curve` is merged into has no line
-/// that runs exactly along it: its lines meet a hair off straight.
-fn meets_off_straight(doc: &Document, st: &ModelState, feature: u64, curve: &str) -> Option<bool> {
+/// Whether a side of extrusion `feature` that one of its sketch's lines `curves` is merged into has
+/// no line that runs exactly along it: its lines meet a hair off straight.
+fn meet_off_straight(doc: &Document, st: &ModelState, feature: u64, curves: &std::collections::HashSet<String>) -> Option<bool> {
     let FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &doc.feature(feature)?.kind else { return None };
     let ss = st.sketch(sketch.0)?;
-    let segs = ss.sketch.segs(ss.sketch.curves.iter().position(|c| c.id == curve)?);
-    let [Seg2::Line { a, b }] = segs.as_slice() else { return None };
+    let line = |k: usize| if let [Seg2::Line { a, b }] = ss.sketch.segs(k).as_slice() { Some((*a, *b)) } else { None };
+    let lines: Vec<(Vec2, Vec2)> = ss.sketch.curves.iter().enumerate().filter(|(_, c)| curves.contains(&c.id)).filter_map(|(k, _)| line(k)).collect();
+    let farthest = |from: Vec2| lines.iter().flat_map(|(a, b)| [*a, *b]).max_by(|p, q| from.dist(*p).total_cmp(&from.dist(*q)));
+    let end = farthest(lines.first()?.0)?;
+    let start = farthest(end)?;
+    // They leave no gap, so they are one side, and one of them lies exactly on the straight line between
+    // its ends: the outline is not needed.
+    let gapless = lines.iter().map(|(a, b)| a.dist(*b)).sum::<f64>() >= start.dist(end) * (1. - 1e-9);
+    if gapless && lines.iter().any(|(a, b)| cad_geom::numbered::merged_into_chord(*a, *b, start, end, 0.)) {
+        return Some(false);
+    }
     let regions = solidcraft_sketch::merge_regions(&crate::eval::select_profiles(ss, profiles).ok()?);
     let exact = crate::config::ExactSketchCurves::new(ss);
     let side = |seg: &&Seg2| match seg {
-        Seg2::Line { a: c, b: d } => {
+        Seg2::Line { a: c, b: d } => lines.iter().any(|(a, b)| {
             cad_geom::numbered::merged_into_chord(*a, *b, *c, *d, 1e-6) && seg.distance_to((*a + *b) * 0.5) <= 1e-6 * c.dist(*d).max(1.)
-        }
+        }),
         _ => false,
     };
     let mut sides = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).filter(side);
