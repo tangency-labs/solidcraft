@@ -2914,6 +2914,7 @@ pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut sessi
     slot.session.replace_design(session);
     slot.session.invalidate_view(rev);
     slot.link_stamps.clear();
+    release_panels(app);
     true
 }
 
@@ -2933,6 +2934,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     crate::design_properties::close_object(app);
     crate::sketch_attachment_ui::clear(app);
     app.session.replace_design(session);
+    release_panels(app);
     forget_sketch_views(app);
     give_up_renames_of_other_designs(app);
     if fresh {
@@ -3586,11 +3588,6 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
                 && app.agent_chat.target_tab().is_none()
                 && (app.agent_chat.state() == crate::agent_chat::State::Busy || app.agent_chat.has_active_turn())));
     let closing_uid = if i == app.docs.active { Some(app.session.uid) } else { app.docs.slots[i].as_ref().map(|slot| slot.session.uid) };
-    let closing_id = if i == app.docs.active {
-        Some(app.session.document_id.clone())
-    } else {
-        app.docs.slots[i].as_ref().map(|slot| slot.session.document_id.clone())
-    };
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
@@ -3649,7 +3646,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         app.edit_in_place = Default::default();
         app.home.open = app.preferences.show_home_on_startup;
         crate::plugin_events::observe(app);
-        release_panels(app, closing_id.as_deref());
+        release_panels(app);
         free_off_window(old);
         return;
     }
@@ -3678,7 +3675,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     if app.docs.active > i {
         app.docs.active -= 1;
     }
-    release_panels(app, closing_id.as_deref());
+    release_panels(app);
     // The rest of the tab is gone; only the design is left, as memory.
     if let Some(session) = closed {
         free_off_window(session);
@@ -3717,12 +3714,14 @@ fn free_off_window(session: Session) {
     });
 }
 
-/// The closed design's Browser, History and other panel content are let go, so the panels keep
-/// room for the designs opened after it (#25366).
-fn release_panels(app: &mut SolveApp, closed: Option<&str>) {
-    let (Some(closed), Some(runtime)) = (closed, app.panel_runtime.as_mut()) else { return };
-    if let Err(e) = runtime.release_document(closed) {
-        log::warn!("panels: the closed design's content was not released: {e}");
+/// The Browser, History and other panel content of designs no tab holds any more, closed or
+/// replaced in their tab, are let go, so the panels keep room for the designs opened after them
+/// (#25366).
+pub(crate) fn release_panels(app: &mut SolveApp) {
+    let open: Vec<String> = open_sessions(app).into_iter().map(|session| session.document_id.clone()).collect();
+    let Some(runtime) = app.panel_runtime.as_mut() else { return };
+    if let Err(e) = runtime.release_closed_documents(&open) {
+        log::warn!("panels: a closed design's content was not released: {e}");
     }
 }
 
