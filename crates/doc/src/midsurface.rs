@@ -2136,27 +2136,38 @@ fn rivalries(pairs: &mut [Pair], tol: f64, share: f64) -> Result<Vec<(usize, Vec
         }
     }
     let mut walls: Vec<(usize, Vec<usize>)> = Vec::new();
-    for (i, (notes, on_it)) in rivalry.iter_mut().zip(patches).enumerate() {
-        if on_it.is_empty() || on_it.len() != notes.len() {
-            continue;
+    // With every share taken, a wall cleared leaves its patches with no rival below them, and one
+    // of those with patches of its own (a pad on a pad) can then be cleared too.
+    loop {
+        let mut cleared: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (i, (notes, on_it)) in rivalry.iter_mut().zip(&mut patches).enumerate() {
+            if on_it.is_empty() || on_it.len() != notes.len() {
+                continue;
+            }
+            let under: Vec<&Pair> = on_it.iter().filter_map(|j| pairs.get(*j)).collect();
+            let wall = pairs.get(i).is_some_and(|p| patched_area(p, &under, sag, slack).is_some_and(|a| a <= p.overlap_area * share));
+            if wall {
+                notes.clear();
+                cleared.push((i, std::mem::take(on_it)));
+            }
         }
-        let under: Vec<&Pair> = on_it.iter().filter_map(|j| pairs.get(*j)).collect();
-        let wall = pairs.get(i).is_some_and(|p| patched_area(p, &under, sag, slack).is_some_and(|a| a <= p.overlap_area * share));
-        if wall {
-            notes.clear();
-            walls.push((i, on_it));
-        }
-    }
-    if share >= 1.0 {
-        for (wall, on_it) in &walls {
-            let Some(under) = pairs.get(*wall).map(|p| format!("competes with the pair of faces {:?}:", p.faces)) else { continue };
-            for patch in on_it {
-                if let Some(notes) = rivalry.get_mut(*patch) {
-                    notes.retain(|n| !n.starts_with(&under));
+        let more = share >= 1.0 && !cleared.is_empty();
+        if more {
+            for (wall, on_it) in &cleared {
+                let Some(under) = pairs.get(*wall).map(|p| format!("competes with the pair of faces {:?}:", p.faces)) else { continue };
+                for patch in on_it {
+                    if let Some(notes) = rivalry.get_mut(*patch) {
+                        notes.retain(|n| !n.starts_with(&under));
+                    }
                 }
             }
         }
+        walls.append(&mut cleared);
+        if !more {
+            break;
+        }
     }
+    walls.sort_by_key(|(i, _)| *i);
     for (p, notes) in pairs.iter_mut().zip(rivalry) {
         if !notes.is_empty() {
             p.confidence = Confidence::Review;

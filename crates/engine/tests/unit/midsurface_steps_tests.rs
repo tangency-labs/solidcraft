@@ -317,3 +317,18 @@ fn a_small_step_on_a_large_panel_is_still_a_step() {
     let made = midsurface(&mut part(2.4), &json!({"steps": "one_level"})).unwrap();
     assert!((made.area - 8_000_000.0).abs() < 1e-2 && made.faces == 1 && (made.z[1] - 1.0).abs() < 1e-5, "{made:?}");
 }
+
+/// A pad 40 x 30 x 1 on a pad 60 x 40 x 1 on a plate 3 thick: the sheets lie at z = 1.5, 2 and 2.5,
+/// with 200 x 0.5 and 140 x 0.5 round the pads. On one level the plate's sheet runs under both.
+#[test]
+fn a_pad_on_a_pad_needs_no_decision() {
+    let part = || {
+        design(&[
+            block([0.0, 0.0, 0.0], [100.0, 60.0, 3.0], "new"),
+            block([20.0, 10.0, 3.0], [60.0, 40.0, 1.0], "join"),
+            block([30.0, 15.0, 4.0], [40.0, 30.0, 1.0], "join"),
+        ])
+    };
+    check(&midsurface(&mut part(), &json!({"steps": "connected"})).unwrap(), 6170.0, 11, [1.5, 2.5]);
+    check(&midsurface(&mut part(), &json!({"steps": "one_level"})).unwrap(), 6000.0, 1, [1.5, 1.5]);
+}
