@@ -1880,7 +1880,8 @@ fn inserted_mesh_converts_in_its_owner_from_an_active_ancestor() {
 
 /// #29487: the refusal of a mesh the repair cannot close places the edges left where the view
 /// shows the part, not where its file has it: a 10 mm square sheet whose component is moved by
-/// (100, 20, 5).
+/// (100, 20, 5). Moved on by (0, 0, 10), the same step is refused with the new places, not with
+/// the ones it was refused with before.
 #[test]
 fn a_refused_repair_places_the_open_edges_of_a_moved_part() {
     let mut stl = String::from("solid sheet\n");
@@ -1897,13 +1898,17 @@ fn a_refused_repair_places_the_open_edges_of_a_moved_part() {
     run(&mut s, "occurrence.move", json!({"occurrence": "Scan:1", "translate": [100, 20, 5], "capture": true}));
     let body = s.model.state().bodies[0].name.clone();
     let before = s.doc.to_json();
-    let mut refused = || s.execute("mesh.convert", &json!({"body": body, "repair": true})).unwrap_err().to_string();
-    let error = refused();
+    let refused = |s: &mut Session| s.execute("mesh.convert", &json!({"body": body, "repair": true})).unwrap_err().to_string();
+    let error = refused(&mut s);
     assert!(error.contains("4 open edges and 0 edges of more than two triangles are left"), "{error}");
     let places = "from (100, 20, 5) to (100, 30, 5) mm, from (100, 20, 5) to (110, 20, 5) mm, from (100, 30, 5) to (110, 30, 5) mm and 1 more";
     assert!(error.contains(places), "{error}");
-    assert_eq!(refused(), error);
+    assert_eq!(refused(&mut s), error);
     assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Scan:1", "translate": [0, 0, 10], "capture": true}));
+    let error = refused(&mut s);
+    let places = "from (100, 20, 15) to (100, 30, 15) mm, from (100, 20, 15) to (110, 20, 15) mm, from (100, 30, 15) to (110, 30, 15) mm and 1 more";
+    assert!(error.contains(places), "{error}");
 }
 
 #[test]

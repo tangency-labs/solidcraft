@@ -14049,6 +14049,7 @@ impl Model {
                     && !cut_short
                     && !internal
                     && !(unretried && error.is_some())
+                    && !names_design_places(error.as_deref())
                     && (!replayed || self.kept.0.is_some())
                 {
                     let whole = CachedEval {
@@ -37254,6 +37255,16 @@ fn eval_finger_joint(
     Ok(())
 }
 
+/// What a refusal calls the places it names in the design's coordinates ([`names_design_places`]).
+const DESIGN_PLACES: &str = "in the design's coordinates";
+
+/// Whether a feature's error names places in the design's coordinates. Such an error is not cached:
+/// the cache key does not hold where the feature's component is placed, so the command run again
+/// after the part moved would be refused with the old places.
+fn names_design_places(error: Option<&str>) -> bool {
+    error.is_some_and(|why| why.contains(DESIGN_PLACES))
+}
+
 /// Adapt the one SolidCore converter's record to the document body. Recognition and faceted
 /// construction both live below the record boundary; document replay only restores state.
 /// A mesh repaired for Convert Mesh's Repair option, refused with what is still wrong when the
@@ -37313,7 +37324,7 @@ fn unclosed_mesh(doc: &Document, world: &Mat, report: &solidcraft_feature_mesh_f
             n => format!("{n} edges, the first"),
         };
         return format!(
-            "mesh repair could not close the mesh: it is one closed surface that touches itself along {edges} {}, where four triangles meet; move the two parts apart there before converting",
+            "mesh repair could not close the mesh: it is one closed surface that touches itself along {edges} {} {DESIGN_PLACES}, where four triangles meet; move the two parts apart there before converting",
             edge(first)
         );
     }
@@ -37333,7 +37344,7 @@ fn unclosed_mesh(doc: &Document, world: &Mat, report: &solidcraft_feature_mesh_f
             0 => String::new(),
             n => format!(" and {n} more"),
         };
-        format!("; {kind}, in the design's coordinates: {shown}{more}")
+        format!("; {kind}, {DESIGN_PLACES}: {shown}{more}")
     };
     format!(
         "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left{sheets}{}{}",
