@@ -1,0 +1,1 @@
+exchange: STEP import turns over a patch of a spindle torus beside flats whose same_sense takes the normal out of the tube, where reading it as the rest of the surface round its loop would give its shell a volume of the wrong sign (#38483)

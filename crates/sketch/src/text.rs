@@ -1056,7 +1056,14 @@ pub(crate) fn lay_text_with_missing_in(
     let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
 
     let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).filter(|ch| is_complex_script(*ch)).collect();
-    let (other_data, found) = sketch_fallback_faces(dirs, &lacking, style);
+    let (mut other_data, mut found) = sketch_fallback_faces(dirs, &lacking, style);
+    // A diameter copied from a dimension or imported from DXF needs the same outline offline.
+    // Only installed fallbacks can vary between computers and trigger a saved-font warning.
+    let system_faces = other_data.len();
+    if text.contains('⌀') && metrics.is_missing('⌀') {
+        other_data.push(crate::fonts::drawing_symbols());
+        found.insert('⌀', other_data.len());
+    }
     let mut unresolved_complex = lacking.iter().any(|ch| !found.contains_key(ch));
     let other_metrics = other_data.iter().map(|d| TextMetrics::new(d, style)).collect::<Result<Vec<_>>>()?;
     let mut faces = vec![&metrics];
@@ -1092,7 +1099,7 @@ pub(crate) fn lay_text_with_missing_in(
         let start = style.align.start(laid.width);
         let mut line_missing: Vec<(usize, char)> = Vec::new();
         for run in &laid.runs {
-            if run.face != 0 {
+            if run.face != 0 && run.face <= system_faces {
                 used_fallback = true;
             }
             let (face_metrics, face_scale, face_shear) = (faces[run.face], scales[run.face], shears[run.face]);
@@ -1153,13 +1160,15 @@ pub(crate) fn lay_text_with_missing_in(
                     ob.loops
                 };
                 let mut loops = outline(origin, dir, up, rise);
-                // Asked of the glyph upright at the sketch's origin, so every copy of a letter gets
-                // the same answer, whatever way it faces, and it is worked out once.
+                // Asked of the glyph upright at the sketch's origin and cut there, then set in its
+                // place, so every copy of a letter is cut alike, whatever way it faces, and the
+                // answer is worked out once.
                 let upright = outline(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 1.0), 0.0);
                 if let Some(how) = text_corners::corner_for(&upright, noise, height)?
-                    && let Some(cut) = text_corners::cut_as(&upright, &loops, noise, how)
+                    && let Some(cut) = text_corners::cut(&upright, noise, how)
                 {
-                    loops = cut;
+                    let place = Rigid2::along_unit(dir, origin + up * rise);
+                    loops = cut.iter().map(|contour| contour.iter().map(|s| place.seg(s)).collect()).collect();
                 }
                 out.extend(loops.iter().flatten().filter_map(LinkGeom::from_seg));
                 // A font can give a glyph any number of points: stop where the link would be refused anyway.
@@ -1693,6 +1702,27 @@ mod tests {
             assert!((turned_area - area).abs() < 1e-4 * area, "{degrees}: {turned_area} (upright {area})");
         }
         assert_eq!(text_corners::WORKED_OUT.get() - before, 1);
+    }
+
+    /// `text-turned-curves.otf` has two letters of our own whose curves pass upright and fail
+    /// turned. A's radius is just above the smallest the kernel takes for its box upright, and below
+    /// it for the larger box it has turned. B's is far too small, and a bar stands so close to the
+    /// place that the corner's box touches the bar's once it is turned.
+    #[test]
+    fn a_letter_is_cut_alike_whatever_way_it_faces() {
+        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/text-turned-curves.otf");
+        let data = crate::fonts::font_data(Some(font)).unwrap();
+        let style = TextStyle::default();
+        for (letter, drawn) in [("A", 2), ("B", 6), ("H", 4)] {
+            for height in [3.0, 5.0, 12.0, 19.05, 50.0] {
+                let lay = |degrees: f64| lay_text_in(&[], &data, false, letter, Vec2::ZERO, height, degrees.to_radians(), &style, None).unwrap().0;
+                let upright = lay(0.0);
+                assert_eq!(upright.len() > drawn, letter != "H", "{letter} {height}: {}", upright.len());
+                for degrees in [15.0, 30.0, 45.0, 60.0, 75.0, 90.0, 135.0, 200.0, -10.0] {
+                    assert_eq!(lay(degrees).len(), upright.len(), "{letter} {height} at {degrees}");
+                }
+            }
+        }
     }
 
     #[test]
