@@ -767,11 +767,18 @@ const UNSTABLE: [(&str, &str); 1] = [(
 /// printed, not failed on. Any other problem fails the test, of these designs too, and so does a
 /// line here whose problem is gone. It is kept here and not in `tests/KNOWN_FAILING_TESTS`, which
 /// lists whole tests: there, one design that fails hid every design that failed after it.
-const KNOWN: [(&str, &str, &str); 1] = [(
-    "regressions/fuzz_seed_158_shell",
-    "does not load: step 8 (solid.shell): SMLib shell: operation: the offset is refused at face 7: a bridge across a gap",
-    "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
-)];
+const KNOWN: [(&str, &str, &str); 2] = [
+    (
+        "regressions/ball_pieces_join_3",
+        "does not load: step 28 (solid.combine): ",
+        "#37410: joining pieces of turned balls is refused in some cases; this one never built, and its own test takes the refusal (#38360)",
+    ),
+    (
+        "regressions/fuzz_seed_158_shell",
+        "does not load: step 8 (solid.shell): SMLib shell: operation: the offset is refused at face 7: a bridge across a gap",
+        "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
+    ),
+];
 
 /// Of `problems` (design, what is wrong), those `known` does not list, then the lines of `known`
 /// whose design is one of `designs` but whose problem is gone.
