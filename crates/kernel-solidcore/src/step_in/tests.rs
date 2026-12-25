@@ -11774,6 +11774,11 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
 /// placement at the origin) between the circles `rims[i]` and `rims[i + 1]`, each `(z, radius,
 /// angle its one vertex is at)`, and a flat at either end. No wall has a seam in the file.
 fn stacked_walls(walls: &[(&str, &str)], rims: &[(f64, f64, f64)]) -> String {
+    stacked_walls_listed(walls, rims, &(0..walls.len()).collect::<Vec<_>>())
+}
+
+/// [`stacked_walls`] with its walls listed in the file in the order `listed`.
+fn stacked_walls_listed(walls: &[(&str, &str)], rims: &[(f64, f64, f64)], listed: &[usize]) -> String {
     let (up, down, x) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
     let mut w = Entities::default();
     let mut edges = Vec::new();
@@ -11785,7 +11790,8 @@ fn stacked_walls(walls: &[(&str, &str)], rims: &[(f64, f64, f64)]) -> String {
         edges.push(w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)")));
     }
     let mut faces = Vec::new();
-    for (&(kind, radii), pair) in walls.iter().zip(edges.windows(2)) {
+    for &i in listed {
+        let ((kind, radii), pair) = (walls[i], &edges[i..i + 2]);
         let a = w.axis([0.0; 3], up, x);
         let surface = w.add(format!("{kind}('',#{a},{radii})"));
         let bounds: Vec<String> = pair
@@ -11839,6 +11845,43 @@ fn a_ring_or_ball_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_c
             assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{what}, {hair}");
             let m = measure(body).unwrap_or_else(|e| panic!("{what}, {hair}: {e}"));
             assert!(rel(m.volume, volume) < 1e-6, "{what}, {hair}: volume {} for {volume}", m.volume);
+        }
+    }
+}
+
+/// The ring's band of the test above between two cylinders or two zones of a ball, its four circles
+/// each `hair` radians on from the one below, in every order the file can list the three walls in.
+/// Listed last, the ring came after both walls beside it had their seams: neither of its start
+/// vertices could move, one stayed beside its seam, and the part came in as "needs repair". The
+/// three seams are now on one line whatever the order.
+///
+/// By hand: a cylinder of radius 14 and height 3 holds 588 pi. The ball through the ring's circles
+/// has radius sqrt(3^2 + 14^2), and its zone from z = 3 to 5 holds pi (205 x 2 - (5^3 - 3^3) / 3),
+/// which is 1132 pi / 3. The ring's band is as above.
+#[test]
+fn a_ring_between_two_walls_passes_the_check_in_any_order_of_the_faces() {
+    use std::f64::consts::PI;
+    // asin 0.6
+    let ring = PI * (732.0 + 20.0 * (12.0 + 25.0 * 0.643_501_108_793_284_4));
+    let (ball, end) = (format!("{:?}", 205.0_f64.sqrt()), 180.0_f64.sqrt());
+    let torus = ("TOROIDAL_SURFACE", "10.,5.");
+    for (what, beside, (z, r), each) in [
+        ("cylinders", ("CYLINDRICAL_SURFACE", "14."), (6.0, 14.0), 588.0 * PI),
+        ("balls", ("SPHERICAL_SURFACE", ball.as_str()), (5.0, end), 1132.0 * PI / 3.0),
+    ] {
+        for hair in [0.0, 1e-8, 1e-7] {
+            let rims = [(-z, r, 0.0), (-3.0, 14.0, hair), (3.0, 14.0, 2.0 * hair), (z, r, 3.0 * hair)];
+            for listed in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+                let case = format!("{what}, {hair}, {listed:?}");
+                let imp = step_import(&stacked_walls_listed(&[beside, torus, beside], &rims, &listed)).unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(imp.bodies.len(), 1, "{case}: {:?}", imp.warnings);
+                assert!(imp.bodies[0].closed, "{case}: {:?}", imp.warnings);
+                assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{case}: {:?}", imp.warnings);
+                let body = &imp.bodies[0].body;
+                assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{case}");
+                let (got, whole) = (measure(body).unwrap_or_else(|e| panic!("{case}: {e}")).volume, ring + 2.0 * each);
+                assert!(rel(got, whole) < 1e-6, "{case}: volume {got} for {whole}");
+            }
         }
     }
 }
