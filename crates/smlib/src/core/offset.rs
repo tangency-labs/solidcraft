@@ -13,7 +13,7 @@
 use super::Body;
 use super::blend::{pick_miss, points_ok, tolerance_ok};
 use super::call::ops_as;
-use crate::{Error, Result};
+use crate::{Error, Result, ShellRules};
 
 /// Application errors for ops' offset refusals: specialised wall answers keep
 /// their fields; other typed refusals keep the kernel diagnostic alongside them.
@@ -33,6 +33,8 @@ pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error 
                 solidcore_ops::OffsetRefusal::Phrase { .. }
                 | solidcore_ops::OffsetRefusal::DraftConeCloses
                 | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex
+                | solidcore_ops::OffsetRefusal::DraftBeyondHinge { .. }
+                | solidcore_ops::OffsetRefusal::DraftLeansPastSquare { .. }
                 | solidcore_ops::OffsetRefusal::SectionOrderLost { .. },
             ..
         } => Error::Refused(error),
@@ -123,19 +125,19 @@ pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness:
         return Err(Error::Argument);
     }
     let open = picked_faces("smlib_shell", body, points, tolerance)?;
-    shell_faces(body, &open, thickness).map(|(made, _)| made)
+    shell_faces(body, &open, thickness, ShellRules::Usual).map(|(made, _)| made)
 }
 
 /// Open faces identified in the operand's own order, carrying that order through the copy. With
-/// the shell, the walls it left thicker than asked.
-pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<(Body, Vec<solidcore_ops::offset::ThickWall>)> {
+/// the shell, made by `rules`, the walls it left thicker than asked.
+pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64, rules: ShellRules) -> Result<(Body, Vec<solidcore_ops::offset::ThickWall>)> {
     if open.len() > crate::MAX_POINTS || !distance_ok(thickness) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_shell";
     let (w, order) = ordered_copy(CALL, body)?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::shell_with_walls(&w, &order, open, thickness, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::shell_with_walls(&w, &order, open, thickness, solidcore_ops::Contract::Closed, rules)
     }) {
         Ok(walls) => Ok((w, walls)),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it
@@ -146,6 +148,14 @@ pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result
         },
         Err(e) => Err(e),
     }
+}
+
+/// Whether four faces or more meet at a corner of `body`, one of them curved
+/// ([`solidcore_ops::Body::curved_wall_at_four_face_corner`]).
+pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
+    const CALL: &str = "curved_wall_at_four_face_corner";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[], offset_error, || body.curved_wall_at_four_face_corner())
 }
 
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
@@ -306,10 +316,10 @@ fn direction_ok(v: [f64; 3]) -> bool {
 /// `smlib_draft`: the faces nearest `points` (each within `tolerance`) of a solid drafted by
 /// `angle` radians about the neutral plane through `neutral_origin` with normal
 /// `neutral_normal`, leaning in going along `pull` ([`solidcore_ops::offset::draft`]: a plane
-/// parallel to the pull turned about its line on the neutral plane, a cone or cylinder about the
-/// pull about its circle on it, the side of an extrusion along the pull its ruled wall; the faces
-/// around them extended or trimmed to meet them, the tangent blends on them following); a face it
-/// cannot draft refused with what it is.
+/// not square to the pull turned about its line on the neutral plane, the angle added to its
+/// lean, a cone or cylinder about the pull about its circle on it, the side of an extrusion
+/// along the pull its ruled wall; the faces around them extended or trimmed to meet them, the
+/// tangent blends on them following); a face it cannot draft refused with what it is.
 pub(crate) fn draft(
     body: &Body,
     points: &[[f64; 3]],
