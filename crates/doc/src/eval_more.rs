@@ -2015,6 +2015,14 @@ impl Document {
         st.surface_sheets.get(at).map(|sheet| sheet.rule.clone())
     }
 
+    /// The body of the sheet the edge flange `f` stands on in `st`, found as its build finds it.
+    /// `None` where the build finds no sheet.
+    pub fn flange_sheet_body(&self, st: &ModelState, f: &Feature) -> Option<String> {
+        let FeatureKind::SheetFlange { edges, body, .. } = &f.kind else { return None };
+        let at = surface_flange_sheet(self, st, body, f, edges)?;
+        st.surface_sheets.get(at).map(|sheet| sheet.body.clone())
+    }
+
     /// The gap Recognize reads from body `mb` for a rule `rule` made from it (#24293): the widest
     /// gap its flanges stand apart at their closed corners that cuts none of them back, where that
     /// is less than the rule's own (see [`crate::recognized_gap`]).
@@ -2694,8 +2702,9 @@ pub(super) fn sheet_eval(
             Ok(())
         }
         FeatureKind::SheetFlange { edges, body, open_picks, .. } => {
-            // With no free edge in reach, a closed corner there is the reason to give (#34762).
-            let closed = edges.first().filter(|_| open_picks.first() == Some(&true)).and_then(|e| {
+            // With no free edge in reach, a closed corner there is the reason to give (#34762). A
+            // body that is named gets here only as no sheet, which is its reason.
+            let closed = edges.first().filter(|_| body.is_none() && open_picks.first() == Some(&true)).and_then(|e| {
                 st.surface_sheets
                     .iter()
                     .filter(|s| sheet_within_component(doc, st, s, f.component))

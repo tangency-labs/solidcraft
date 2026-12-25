@@ -15881,6 +15881,74 @@ fn an_edge_picked_while_editing_such_a_flange_is_a_new_pick() {
     on_the_long_wall(&mut s, 15.0, 288_385.348_177);
 }
 
+/// A flange moved to another sheet at the same place is a new pick there (#34762): on an edge a
+/// corner of that sheet closes it is refused, even where the flange was read as older designs have
+/// it. Naming the sheet it is on keeps how it is read.
+#[test]
+fn a_flange_moved_to_another_sheet_is_a_new_pick_there() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S1", "thickness": "1 mm", "k_factor": "0.44", "bend_radius": "Thickness", "gap": "Thickness"}));
+    let walls = ["A", "B"].map(|body| {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": body}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [300, 200]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": body, "rule": "S1", "body_name": body}));
+        let base = s.doc.features.last().unwrap().id;
+        let [long, short] = [json!([[0, 200, 1], [0, -200, 1]]), json!([[-300, 0, 1], [300, 0, 1]])].map(|edges| {
+            run(
+                &mut s,
+                "sheet.flange",
+                json!({"type": "edge", "body": body, "edges": edges, "angle": "90 deg", "height": 20, "height_from": "inner", "position": "outside"}),
+            );
+            s.doc.features.last().unwrap().id
+        });
+        [format!("F{long}:bend.inner:F{base}:side:l3|F{long}:top:F{base}:side:l3"), format!("F{short}:bend.inner#1|F{short}:top#1")]
+    });
+    // On A the long wall's end is free at (-300, 202); on B that wall covers the corner.
+    let [[long_a, short_a], [long_b, short_b]] = walls;
+    for (covering, covered) in [(short_a, long_a), (long_b, short_b)] {
+        run(&mut s, "sheet.corner_join", json!({"covering": covering, "covered": covered, "kind": "full_overlap"}));
+    }
+    let mut flange = end_flange([-300.0, 202.0, 11.5]);
+    flange["body"] = json!("A");
+    run(&mut s, "sheet.flange", flange.clone());
+    let id = s.doc.features.last().unwrap().id;
+    let marked = |s: &Session| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::SheetFlange { open_picks, .. } => open_picks.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(marked(&s), [true]);
+
+    let mut s = without_open_picks(&s);
+    flange["body"] = json!("B");
+    for (command, p) in [
+        ("timeline.redefine", json!({"feature": id, "command": "sheet.flange", "params": flange.clone()})),
+        ("timeline.edit", json!({"feature": id, "set": {"body": "B"}})),
+        ("timeline.edit", json!({"feature": id, "set": {"body": "B", "edges": [[-300, 202, 11.5]]}})),
+    ] {
+        let e = s.execute(command, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("closed at a corner"), "{p}: {e:?}");
+    }
+    flange["body"] = json!("A");
+    flange["height"] = json!(18);
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "sheet.flange", "params": flange}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body": "A", "height": "16 mm"}}));
+    assert!(marked(&s).is_empty(), "{:?}", marked(&s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// A flange told to stand on a body that is no sheet says so, not that another sheet's corner
+/// closes the edge at its pick (#34762).
+#[test]
+fn an_edge_flange_on_a_body_that_is_no_sheet_says_so_beside_a_closed_corner() {
+    let mut s = walled_box_overlapped(SHORT_WALL, LONG_WALL);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 100], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Block"}));
+    let mut p = end_flange([-302.0, 202.0, 11.5]);
+    p["body"] = json!("Block");
+    let e = s.execute("sheet.flange", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("not a sheet metal body") && !e.contains("closed at a corner"), "{e:?}");
+}
+
 /// The corner of `notched_corner` without its notch, its front wall `front` high and its side
 /// wall `side` high.
 fn uneven_corner(front: f64, side: f64) -> Session {

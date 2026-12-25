@@ -1446,6 +1446,19 @@ pub(super) fn flange_open_picks(
     if open.contains(&true) { open } else { Vec::new() }
 }
 
+/// Whether the edge flange `old`, edited into `new`, stays on its sheet in the model `st` before
+/// it. On another sheet its edges are new picks, wherever they are (#34762). Where either finds no
+/// sheet nothing tells, and it counts as staying.
+pub(super) fn flange_stays_on_sheet(
+    s: &Session,
+    st: &solidcraft_doc::ModelState,
+    old: &solidcraft_doc::Feature,
+    new: &solidcraft_doc::Feature,
+) -> bool {
+    let on = |f| s.doc.flange_sheet_body(st, f);
+    on(old).zip(on(new)).is_none_or(|(was, now)| was == now)
+}
+
 /// Bare lengths typed in an inch (or cm…) design mean that unit: `kind`'s inputs with it written
 /// out, as the feature is made and as a preview of it is read.
 pub(super) fn in_design_units(s: &Session, kind: &mut FeatureKind) {
@@ -1591,9 +1604,15 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     };
     // An edge flange's new picks are refused on an edge a corner closes (#34762); an edit keeps
     // how the edges it had are read.
-    let edited = s.redefining.and_then(|id| s.doc.feature(id)).cloned();
-    if let FeatureKind::SheetFlange { edges, open_picks, .. } = &mut kind {
-        *open_picks = flange_open_picks(&s.model.state(), edited.as_ref(), edges, &names);
+    if matches!(kind, FeatureKind::SheetFlange { .. }) {
+        let st = s.model.state();
+        let edited = s.redefining.and_then(|id| s.doc.feature(id)).filter(|old| {
+            let new = solidcraft_doc::Feature { kind: kind.clone(), edge_names: names.clone(), component: s.active_component, ..(*old).clone() };
+            flange_stays_on_sheet(s, &st, old, &new)
+        });
+        if let FeatureKind::SheetFlange { edges, open_picks, .. } = &mut kind {
+            *open_picks = flange_open_picks(&st, edited, edges, &names);
+        }
     }
     let face_names = {
         let pts = kind.face_points();

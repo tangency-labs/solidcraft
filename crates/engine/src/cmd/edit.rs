@@ -2831,12 +2831,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             );
         }
     }
-    // Edges the edit sends that the flange did not have are new picks (#34762).
-    if let (FeatureKind::SheetFlange { edges: a, .. }, FeatureKind::SheetFlange { edges: b, .. }) = (&nf.kind, &f.kind)
-        && a.iter().map(|x| x.point).ne(b.iter().map(|x| x.point))
+    // Edges the edit sends that the flange did not have, or has on another sheet now, are new picks
+    // (#34762).
+    if let (FeatureKind::SheetFlange { edges: a, body, .. }, FeatureKind::SheetFlange { edges: b, body: was, .. }) = (&nf.kind, &f.kind)
+        && (body != was || a.iter().map(|x| x.point).ne(b.iter().map(|x| x.point)))
     {
         s.flush_deferred_edits();
-        let open = super::features::flange_open_picks(&s.model.state_before(id), Some(&f), a, &nf.edge_names);
+        let st = s.model.state_before(id);
+        let old = super::features::flange_stays_on_sheet(s, &st, &f, &nf).then_some(&f);
+        let open = super::features::flange_open_picks(&st, old, a, &nf.edge_names);
         if let FeatureKind::SheetFlange { open_picks, .. } = &mut nf.kind {
             *open_picks = open;
         }
