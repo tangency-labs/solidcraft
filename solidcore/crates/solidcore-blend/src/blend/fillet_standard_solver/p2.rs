@@ -3395,6 +3395,11 @@ pub fn with_ordinary_point_skins<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Whether [`with_ordinary_point_skins`] is running on this thread.
+pub fn ordinary_point_skins_asked() -> bool {
+    POINT_SKINS.with(std::cell::Cell::get).ordinary
+}
+
 /// [`with_ordinary_point_skins`], and whether a round it built has a skin at a point end that
 /// would have been refined without it.
 pub fn noting_ordinary_point_skins<T>(f: impl FnOnce() -> T) -> (T, bool) {

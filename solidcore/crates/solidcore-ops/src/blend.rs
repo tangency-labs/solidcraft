@@ -85,7 +85,8 @@ use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::fillet_standard_solver::p2::{
-    noting_ordinary_point_skins, noting_refined_point_skins, with_ordinary_point_skins,
+    noting_ordinary_point_skins, noting_refined_point_skins, ordinary_point_skins_asked,
+    with_ordinary_point_skins,
 };
 use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{
@@ -4248,10 +4249,15 @@ fn blend_impl_tried(
         let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
         tried.note("size", &size);
         // as the blend asked was built, its retry with one offset included: a size that builds
-        // only so is one that builds. How narrow it came out is not noted: the copy is dropped
+        // only so is one that builds. How narrow it came out is not noted: the copy is dropped.
+        // So are its skins, which are not refined at a point end: a round whose refined skin is
+        // refused is built with the ordinary one ([`with_point_skins`]), so a size that builds
+        // with that one builds when it is asked for
         let verified = with_estimated_sizes(|| {
-            not_noting_narrow_rims(|| {
-                held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each))
+            with_ordinary_point_skins(|| {
+                not_noting_narrow_rims(|| {
+                    held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each))
+                })
             })
         });
         tried.end(&verified);
@@ -4571,7 +4577,8 @@ where
 /// its two faces tangent, where a round narrows to a point, the blend is built with the ordinary
 /// skins first, on a copy, and refused as too large if those are. Only where a skin was left
 /// without its refinement is it built again, with it. Refused then: what the ordinary skins gave.
-/// Any other blend is built with the refinement at once ([`or_with_ordinary_point_skins`]).
+/// Any other blend is built with the refinement at once ([`or_with_ordinary_point_skins`]), and
+/// where the ordinary skins are asked for ([`with_ordinary_point_skins`]) once, with those.
 fn with_point_skins<T>(
     body: &Body,
     order: Option<&crate::Order>,
@@ -4582,7 +4589,7 @@ fn with_point_skins<T>(
     let at_tangent_end = |k: &mut Kernel, b: &mut Brep, _: &[EdgeId], picked: &[EdgeId]| {
         Ok(chord_round_at_tangent_end(k, b, picked)?.map(|p| [p.x, p.y, p.z]))
     };
-    let copied = if kind == Blend::Round {
+    let copied = if kind == Blend::Round && !ordinary_point_skins_asked() {
         // a question that cannot be asked, or a copy that cannot be made, refuses nothing
         let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
         let copied = asked_of_picked("with_point_skins", body, order, edges, at_tangent_end)
