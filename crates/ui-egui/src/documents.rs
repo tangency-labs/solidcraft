@@ -7853,6 +7853,17 @@ mod tests {
         assert_eq!(press(&mut h, false), (1, 1));
         assert_eq!(press(&mut h, true), (0, 0));
         assert_eq!(press(&mut h, true), (2, 2), "before the first tab, the last");
+        // On a Mac, Cmd+Tab switches applications, so the key shown is Control+Tab, which arrives
+        // without the command modifier.
+        assert_eq!(crate::keymap::display_for(&h.app, "view.next_tab").as_deref(), Some("Ctrl+Tab"));
+        assert_eq!(crate::keymap::display_for(&h.app, "view.previous_tab").as_deref(), Some("Ctrl+Shift+Tab"));
+        let modifiers = egui::Modifiers { ctrl: true, ..Default::default() };
+        h.frame_with(
+            [true, false].map(|pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers }).into(),
+        );
+        h.frames(2);
+        assert_eq!(h.app.docs.active, 0, "Control+Tab shows the next tab");
+        press(&mut h, true);
         assert_eq!(crate::keymap::effective(&h.app, "view.next_tab").as_deref(), Some("Ctrl+Tab"));
         assert_eq!(crate::keymap::effective(&h.app, "view.previous_tab").as_deref(), Some("Ctrl+Shift+Tab"));
         assert_eq!(h.call("engine.execute", json!({"command": "view.next_tab"}))["ok"], true);
