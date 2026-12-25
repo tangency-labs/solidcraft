@@ -60,8 +60,8 @@ pub(crate) struct Clearance {
     brep: Brep,
     prepared: Prepared,
     /// For each prepared face its pieces and the boxes that hold several, and the place of the box
-    /// of the whole face, `None` for a face without a piece.
-    faces: Vec<(Vec<Node>, Option<usize>)>,
+    /// of the whole face.
+    faces: Vec<(Vec<Node>, usize)>,
     reach: f64,
     /// Whether it is one piece (one solid region).
     single: bool,
@@ -149,7 +149,8 @@ fn grouped(nodes: &mut Vec<Node>) -> Option<usize> {
 
 impl Clearance {
     /// `b`, a closed manifold solid, made ready about `origin`; `None` for a body with a cavity
-    /// (a solid region of several shells) or no solid region.
+    /// (a solid region of several shells), no solid region, or a face without a piece: nothing would
+    /// be compared for that face, so nothing is proved with it.
     ///
     /// # Errors
     ///
@@ -187,7 +188,9 @@ impl Clearance {
         for face in &prepared.faces {
             let nodes = face.pieces.iter().cloned().map(Node::of);
             let mut nodes = nodes.collect::<Result<Vec<_>>>()?;
-            let whole = grouped(&mut nodes);
+            let Some(whole) = grouped(&mut nodes) else {
+                return Ok(None);
+            };
             faces.push((nodes, whole));
         }
         Ok(Some(Self {
@@ -200,21 +203,22 @@ impl Clearance {
     }
 
     /// The parts of `at` of face `face`: a piece's quarters that may lie on the face, made on first
-    /// use, or the halves of several pieces.
-    fn parts(&mut self, k: &Kernel, face: usize, at: usize) -> Result<Vec<usize>> {
+    /// use, or the halves of several pieces. `None` where there is no such part: not the same as no
+    /// part left on the face, which leaves nothing to compare.
+    fn parts(&mut self, k: &Kernel, face: usize, at: usize) -> Result<Option<Vec<usize>>> {
         let (Some((nodes, _)), Some(of)) =
             (self.faces.get_mut(face), self.prepared.faces.get(face))
         else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let Some(node) = nodes.get(at) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         if let Some(made) = &node.parts {
-            return Ok(made.clone());
+            return Ok(Some(made.clone()));
         }
         let Some(piece) = &node.piece else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let mut made = Vec::new();
         for piece in piece.quarters()? {
@@ -227,7 +231,7 @@ impl Clearance {
         if let Some(node) = nodes.get_mut(at) {
             node.parts = Some(made.clone());
         }
-        Ok(made)
+        Ok(Some(made))
     }
 }
 
@@ -253,14 +257,12 @@ pub(crate) fn proved_clear(
     let mut open: Vec<([usize; 2], [usize; 2])> = Vec::new();
     for (fa, (_, whole_a)) in a.faces.iter().enumerate() {
         for (fb, (_, whole_b)) in b.faces.iter().enumerate() {
-            if let (Some(x), Some(y)) = (whole_a, whole_b) {
-                // (no more of them than there is work left)
-                if open.len() >= *work {
-                    *work = 0;
-                    return Ok(false);
-                }
-                open.push(([fa, *x], [fb, *y]));
+            // (no more of them than there is work left)
+            if open.len() >= *work {
+                *work = 0;
+                return Ok(false);
             }
+            open.push(([fa, *whole_a], [fb, *whole_b]));
         }
     }
     while let Some(([fa, x], [fb, y])) = open.pop() {
@@ -291,11 +293,17 @@ pub(crate) fn proved_clear(
             return Ok(false);
         }
         if deep_b || (!deep_a && p.size >= q.size) {
-            for x in a.parts(k, fa, x)? {
+            let Some(parts) = a.parts(k, fa, x)? else {
+                return Ok(false);
+            };
+            for x in parts {
                 open.push(([fa, x], [fb, y]));
             }
         } else {
-            for y in b.parts(k, fb, y)? {
+            let Some(parts) = b.parts(k, fb, y)? else {
+                return Ok(false);
+            };
+            for y in parts {
                 open.push(([fa, x], [fb, y]));
             }
         }
