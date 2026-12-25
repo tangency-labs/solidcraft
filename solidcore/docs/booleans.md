@@ -234,7 +234,14 @@ gives a flooded face set is checked against the set's other common edges (`clear
 binormals decide says it better than one where they do not. The class is turned over only when no
 sector that decides at its edge gives it, one gives the other, and a point of the face, clear of every
 tolerance band, lies on that other side (`witness`, the test an open intersection loop is refused by,
-§8). A set whose clear sectors disagree keeps the class it had. Where the loop was open and the faces so
+§8). A set whose clear sectors disagree keeps the class it had.
+Where a tool ends flush with a turned block's far side, the block's wall and the tool's part by a few
+1e-6 from one common edge on, and both are misread there: the tool's as outside the block's on the
+block's side of it, and the other way round. The tool's sliver of wall past the block is thinner than the
+step a point needs to be clear of the bands, so its class was refuted without a proof and stayed, while
+the block's was turned over: one wall gone and its partner still there, and the body was not closed. A
+proof for one operand's set at an edge therefore holds for a refuted set of the other operand's at that
+edge too (`Against`). Where the loop was open and the faces so
 classified do not join into a body, the refusal names the open loop.
 
 **Two edges at one place.** An operand can hold two edges between the same two vertices, each with
@@ -279,7 +286,10 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   (`CLASSIFY_RAYS`). `bp2::ray_fire_with_bbox_and_solver` (`topology/brep/p2.rs`) solves the ray
   against the body's cache trees (`SolverOperation::Rayfire`), takes the closest hit and, among hits
   at the same distance, the one of lowest dimension (a vertex before an edge before a face), and
-  classifies the start point by stepping back from the hit along the ray (`local_curve_sector`). A hit
+  classifies the start point by stepping back from the hit along the ray (`local_curve_sector`). A face
+  hit within the body's tolerance of the face's boundary is taken for a hit on that edge or vertex:
+  the ray may pass the edge farther off than its own tolerance (1e-12 here), and near enough for the
+  solve to take it for meeting one of the edge's faces and not the other. A hit
   closer than `EFF_ZERO (1 + max |start|)` fails that ray, and the next direction is tried. So does a
   ray that grazes the curved edge it hits (`ray_grazes_edge`), and one that reaches the edge it hits
   in the surface of one of the edge's faces (`QueryFailure::RayAlongFace`): stepping back from the
@@ -1216,9 +1226,15 @@ What the port does today:
   crescent). A torus's face between two of its circles may be either arc of the tube, so it
   must hold the middle of the short one. The ring a cylinder of radius 22000.00002 keeps of the
   30000/8000 torus was refused as empty, and the 30/8 torus cut from 7.99998 up was not a closed
-  solid. Not yet: a band that a torus's seam circle splits (the same torus inside a cylinder of
-  radius 37999.99998, which the check refuses), and a ball against a torus, whose crossing
-  circles the intersection does not find.
+  solid. A torus's own seam circle, round its outer equator, splits a band there into two faces.
+  A face and the one beside it on the same torus or sphere, over a circle they share, are read
+  as one band where that circle lies between the band's two, and each face must hold the middle
+  of its own short arc. The face takes the class of the point off its own middle. The same torus
+  inside a cylinder of radius 37999.99998 was refused: the proof passed over its two half bands,
+  the radial sector read them as coincident with the cylinder's wall, and the seam was imprinted
+  on the wall. Not yet: a cone's or a cylinder's band split by a circle; a seam within the
+  intersection tolerance of the wall (the same torus 1.2e-5 past touching), which is taken as
+  lying on the wall before the bands are read; and the cut of a torus 2e-5 deep out of a ball.
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the

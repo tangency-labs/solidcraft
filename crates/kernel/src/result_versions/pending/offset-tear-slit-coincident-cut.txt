@@ -1,1 +1,0 @@
-offset: Move/Offset Faces and shell/thicken booleans share the tear-relief slit coincident-cut merge and classification fixes (#33496)
