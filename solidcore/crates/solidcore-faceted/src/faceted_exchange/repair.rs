@@ -892,20 +892,13 @@ fn edges_left(
         let (Some(&p), Some(&q)) = (points.get(a as usize), points.get(b as usize)) else {
             continue;
         };
-        let edge = if cmp_point(&p, &q).is_le() {
+        first.push(if cmp_point(&p, &q).is_le() {
             [p, q]
         } else {
             [q, p]
-        };
-        let at = first.partition_point(|e| {
-            cmp_point(&e[0], &edge[0])
-                .then_with(|| cmp_point(&e[1], &edge[1]))
-                .is_lt()
         });
-        if at < MOST_PLACES {
-            first.insert(at, edge);
-            first.truncate(MOST_PLACES);
-        }
+        first.sort_by(|[a, b], [c, d]| cmp_point(a, c).then_with(|| cmp_point(b, d)));
+        first.truncate(MOST_PLACES);
     }
     (count, first)
 }
