@@ -697,8 +697,9 @@ fn a_closed_rim_in_line_with_the_first_starts_on_its_own_vertex() {
     }
 }
 
-/// Station `i` of a closed chain lies at `total * i / (count - 1)`, rounded in that order. At
-/// `total * (i / (count - 1))` it is a rounding error off, enough for Stitch to refuse a rim.
+/// Station `i` of a closed chain lies at `total * i / (count - 1)`, rounded in that order. That keeps
+/// a blend between closed chains, if not refitted, the same to the last bit as in earlier versions.
+/// At `total * (i / (count - 1))` it is a rounding error off.
 #[test]
 fn a_closed_chains_stations_are_rounded_in_one_order() {
     let (low, high) = coaxial_cylinders(5.0, 1.0);
