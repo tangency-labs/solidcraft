@@ -119,9 +119,8 @@ pub struct Form {
     pub(crate) authoring_component: u64,
     pub(crate) authoring_path: Option<Vec<u64>>,
     pub placement: crate::doc::forms::Placement,
-    /// The saved Form this one was opened from, and this one's [`Self::definition`] then
-    /// ([`Self::is_as_opened`]). Not in a recovery draft.
-    opened: Option<Arc<[crate::doc::forms::Definition; 2]>>,
+    /// What this Form was opened from. Not in a recovery draft.
+    opened: Option<Arc<Opened>>,
     local_vertices: Arc<[Vec3]>,
     pub(crate) tool_original: Option<std::sync::Arc<Form>>,
     pub cage: Cage,
@@ -175,6 +174,28 @@ impl ResponseCache {
     fn matches(&self, requested: &[usize], levels: usize, space: ResponseSpace) -> bool {
         self.vertices.get(..self.requested) == Some(requested) && self.levels == levels && self.space == space
     }
+}
+
+/// A saved Form as it was opened for editing.
+#[derive(Debug)]
+struct Opened {
+    /// The saved definition, and the open Form's right after.
+    saved: crate::doc::forms::Definition,
+    open: crate::doc::forms::Definition,
+    /// Opening it changed nothing: a Match, Surface or Pipe whose source changed since, or that an
+    /// older version saved with less about its source, is brought up to date.
+    current: bool,
+}
+
+/// How an open Form compares with the saved one ([`Form::since_opened`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SinceOpened {
+    /// It is the saved Form.
+    Same,
+    /// Nobody edited it, but opening it brought it up to date with its source.
+    Updated,
+    /// Edited, or not known.
+    Edited,
 }
 
 /// Actual constrained source and its exact CAD extents in local authoring axes.
@@ -1477,15 +1498,23 @@ impl Form {
         }
         Ok(())
     }
-    /// Note that `saved` is what this Form was just opened from.
-    pub(crate) fn note_opened(&mut self, saved: crate::doc::forms::Definition) {
-        self.opened = Some(Arc::new([saved, self.definition()]));
+    /// Note that this Form was just opened from `saved`, `current` where that changed nothing.
+    pub(crate) fn note_opened(&mut self, saved: crate::doc::forms::Definition, current: bool) {
+        self.opened = Some(Arc::new(Opened { saved, open: self.definition(), current }));
     }
-    /// Whether this Form was opened from `saved` and is still as it was then. Both are compared
-    /// where they are: carried into a turned component's frame and back, a placement comes out
-    /// rounded differently.
-    pub(crate) fn is_as_opened(&self, saved: &crate::doc::forms::Definition) -> bool {
-        self.opened.as_deref().is_some_and(|[from, opened]| from == saved && *opened == self.definition())
+    /// How this Form compares with `saved`, the one now in the design. Each is compared where it
+    /// is: carried into a turned component's frame and back, a placement is rounded differently.
+    pub(crate) fn since_opened(&self, saved: &crate::doc::forms::Definition) -> SinceOpened {
+        match self.opened.as_deref() {
+            Some(o) if o.saved == *saved && o.open == self.definition() => {
+                if o.current {
+                    SinceOpened::Same
+                } else {
+                    SinceOpened::Updated
+                }
+            }
+            _ => SinceOpened::Edited,
+        }
     }
     pub(crate) fn same_authoring_source(&self, other: &Self) -> bool {
         self.repair == other.repair

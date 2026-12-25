@@ -1005,14 +1005,20 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         .or_else(|| form.finish_options.tolerance.as_ref().map(|text| text.clone().into()))
         .unwrap_or_else(|| previous.as_ref().map_or_else(|| crate::forms_prototype::DEFAULT_FINISH_TOLERANCE.into(), |p| p.0.clone()));
     // Finished again as it was saved, a Form keeps its fit: there is nothing to settle or rebuild.
-    let unchanged = form.editing_feature.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
-        crate::doc::FeatureKind::Form { definition: saved, tolerance, .. }
-            if *tolerance == fit_tolerance && (form.is_as_opened(saved) || definition.is_unchanged_from(saved)) =>
-        {
-            Some(saved.clone())
+    let mut unchanged = None;
+    if let Some(crate::doc::FeatureKind::Form { definition: saved, tolerance, .. }) =
+        form.editing_feature.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+        && *tolerance == fit_tolerance
+    {
+        use crate::forms_prototype::SinceOpened;
+        match form.since_opened(saved) {
+            SinceOpened::Same => unchanged = Some(saved.clone()),
+            // Its source is brought up to date; nobody asked for another fit.
+            SinceOpened::Updated => definition.smooth_star_points = saved.smooth_star_points,
+            SinceOpened::Edited if definition.is_unchanged_from(saved) => unchanged = Some(saved.clone()),
+            SinceOpened::Edited => {}
         }
-        _ => None,
-    });
+    }
     let definition = match unchanged {
         Some(saved) => saved,
         None => Box::new(super::sheet::at_design_rigor(s, || definition.settle_star_points(tolerance))?),
@@ -1517,6 +1523,7 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
         }
         Err(error) => return Err(error),
     };
+    let current = definition == source;
     let authoring_component = feature.component;
     let authoring_path = if s.active_component == authoring_component { s.active_occurrence_path.clone() } else { None };
     let frame = if s.active_component == authoring_component { s.active_component_frame() } else { s.doc.component_transform(authoring_component) };
@@ -1536,7 +1543,7 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
     form.authoring_component = authoring_component;
     form.authoring_path = authoring_path;
     if form.repair.is_none() {
-        form.note_opened(source);
+        form.note_opened(source, current);
     }
     let reply = if let Some(error) = repair_error { json!({"feature":args.feature,"error":error,"form":form.inspect()}) } else { form.inspect() };
     s.forms_prototype = Some(Box::new(form));
@@ -2513,8 +2520,9 @@ mod tests {
         let max_y = positions.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
         assert!((max_x - 101.0).abs() < 1e-5 && (max_y - 42.0).abs() < 1e-5, "{max_x}, {max_y}");
         assert!(form.pipe.as_ref().unwrap().follow_path);
-        // Finished without an edit, after its path changed since it was saved and then while it is open.
-        let end = |s: &Session| s.model.state().bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap().max.y;
+        // Finished without an edit, after its path changed since it was saved and then while it is
+        // open. (the component is turned 90 degrees: the design's y is its x)
+        let end = |s: &Session| s.model.state().bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap().max.x;
         let before = end(&s);
         s.execute("form.prototype.commit", &json!({})).unwrap();
         assert!((end(&s) - before).abs() < 1e-6, "{} after {before}", end(&s));
@@ -2632,12 +2640,12 @@ mod tests {
         let form = s.forms_prototype.as_ref().unwrap();
         assert!(form.control_positions()[4].dist(Vec3::new(83.0, 22.0, 4.0)) < 1e-6);
         assert!(form.profile.as_ref().unwrap().boundary().iter().all(|&i| (form.control_positions()[i].z - 3.0).abs() < 1e-6));
-        // Finished without an edit, the source changed since the Form was saved: nothing changes, and
-        // the body has followed the source. The source changed while the Form is open: it follows.
+        // Finished without an edit, the source changed since the Form was saved and then while the
+        // Form is open: the body follows the source.
         let top = |s: &Session| s.model.state().body("Support").unwrap().body.exact_bounds().unwrap().max.z;
-        let (before, saved, steps) = (top(&s), s.doc.clone(), s.undo.len());
+        let before = top(&s);
         s.execute("form.prototype.commit", &json!({})).unwrap();
-        assert!(*s.doc == *saved && s.undo.len() == steps && top(&s) == before);
+        assert!((top(&s) - before).abs() < 1e-6, "{} after {before}", top(&s));
         s.execute("form.edit", &json!({"feature":feature})).unwrap();
         let crate::doc::FeatureKind::Box { height, .. } = &mut s.doc_mut().feature_mut(base).unwrap().kind else { panic!("expected Box") };
         *height = "4 mm".into();
