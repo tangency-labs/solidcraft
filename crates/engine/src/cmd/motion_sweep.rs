@@ -63,6 +63,8 @@ pub const FIND_LIMITS_DOC: &str = "joint: id|name; index? (one value; default ev
 const MAX_SAMPLES: usize = 4096;
 /// Most bisection steps: each halves the bracket around the first contact.
 const MAX_BISECTIONS: usize = 64;
+/// What a sweep names as run out when these left the bracket wider than `refine`.
+const OUT_OF_BISECTIONS: &str = "bisections";
 /// Most clear samples a sweep keeps to find where a pair touching at its start begins to pass
 /// into the other, with their exact shared volume: the earliest half (with the start) and the
 /// latest half.
@@ -133,9 +135,11 @@ struct Swept {
 
 impl Swept {
     fn limit_stop(&self) -> Option<(f64, Stop)> {
-        if self.ran_out.is_some() {
-            // A contact can be known farther along the sweep even when
-            // refinement ran out of work. Its last clear value is not a limit.
+        // A contact can be known farther along the sweep even when refinement ran out of work:
+        // its last clear value is not a limit. Out of `bisections` it is one: the contact was
+        // halved in on for as many steps as a value has digits, and only the drive's placement
+        // noise is wider than `refine`.
+        if self.ran_out.is_some_and(|why| why != OUT_OF_BISECTIONS) {
             let clear = self.stop.as_ref().map_or(self.last_checked, |(value, _)| *value);
             return Some((clear, Stop::Other(Why::Budget)));
         }
@@ -748,7 +752,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 None => return Ok(Some((lo.0, lo.1, Some("intersections")))),
             }
         }
-        Ok(Some((lo.0, lo.1, Some("bisections"))))
+        Ok(Some((lo.0, lo.1, Some(OUT_OF_BISECTIONS))))
     };
     // Keep the earliest and latest reached poses for the exact onset search, only
     // while a pair with a curved face touches at the start.
@@ -812,7 +816,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                     }
                 }
                 if ran.is_none() && geometry.travel(&lo_doc, &hi_doc)? > refine {
-                    ran = Some("bisections");
+                    ran = Some(OUT_OF_BISECTIONS);
                 }
                 // The pair the meshes caught is not always the first to go in: of the pairs
                 // touching at the start, the one whose exact onset comes first stops it, also when
@@ -853,7 +857,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 }
                 // The meshes' bracket not halved to `refine` ("bisections") says less than a pair
                 // left unchecked, and nothing once an exact onset has replaced that bracket.
-                let open = ran.is_none() || ran == Some("bisections");
+                let open = ran.is_none() || ran == Some(OUT_OF_BISECTIONS);
                 if let Some((j, (doc, v, short))) = onset {
                     (lo_doc, lo_v, refined_to) = (doc, v, Some(v));
                     if open {
@@ -1048,8 +1052,10 @@ mod tests {
         let contact = Stop::Contact { a: "Moving".into(), b: "Fixed".into(), at: [0.0, 0.0, 10.0], a_part: Box::default(), b_part: Box::default() };
         sweep.stop = Some((0.0, contact.clone()));
         assert_eq!(sweep.limit_stop(), Some((0.0, Stop::Other(Why::Budget))));
-        sweep.ran_out = None;
         sweep.stop = Some((-1.99, contact.clone()));
-        assert_eq!(sweep.limit_stop(), Some((-1.99, contact)));
+        for finished in [None, Some(OUT_OF_BISECTIONS)] {
+            sweep.ran_out = finished;
+            assert_eq!(sweep.limit_stop(), Some((-1.99, contact.clone())), "{finished:?}");
+        }
     }
 }
