@@ -531,20 +531,24 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     batch_steps(app, &q, defer_edit_runs())
 }
 
-/// Whether a batch's runs of `timeline.edit` steps evaluate the design once
-/// (`Session::set_defer_edit_refreshes`); `SOLIDCRAFT_BATCH_DEFER_EDITS=0` turns it off.
+/// Whether a batch's runs of `timeline.edit` steps, and of moves of sketch points, evaluate the
+/// design once (`Session::set_defer_edit_refreshes`); `SOLIDCRAFT_BATCH_DEFER_EDITS=0` turns it off.
 pub(crate) fn defer_edit_runs() -> bool {
     std::env::var("SOLIDCRAFT_BATCH_DEFER_EDITS").map_or(true, |v| v.trim() != "0")
 }
 
-/// Whether step `i` is a `timeline.edit` the next step of which is one too: it leaves the design
-/// for the last edit of its run to evaluate.
+/// Whether step `i` is an edit the next step of which goes on with its run
+/// ([`batch_params::evaluate_together`]): it leaves the design for the last edit of the run to
+/// evaluate.
 pub(crate) fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
-    let edit = |i: usize| steps.get(i).is_some_and(|step| is_command(command(step), "timeline.edit"));
-    edit(i) && edit(i + 1)
+    let edit = |i: usize| {
+        let step = steps.get(i)?;
+        Some((command(step)?, step.get("params").unwrap_or(&Value::Null)))
+    };
+    edit(i).zip(edit(i + 1)).is_some_and(|(step, next)| batch_params::evaluate_together(step, next))
 }
 
-/// The checkpoint and slice bounds of an active deferred `timeline.edit` run in [`batch_steps`].
+/// The checkpoint and slice bounds of an active deferred run of edits in [`batch_steps`].
 #[derive(Copy, Clone)]
 struct ActiveEditRun {
     plan_idx: usize,
@@ -6249,6 +6253,63 @@ pub(crate) mod tests {
         assert_eq!(v["result"]["failed"]["index"], 1, "{v}");
         assert_eq!(v["result"]["rolled_back"], true, "{v}");
         assert!(volume(&mut h).is_some_and(|v| (v - 5000.0).abs() < 1e-6), "rolled back: {:?}", volume(&mut h));
+        assert!(!h.app.session.defers_edit_refresh());
+    }
+
+    /// #39688: a batch's run of `sketch.move_points` steps that name their sketch evaluates the
+    /// design once and answers as the same steps run one by one; a run with a step that is refused
+    /// names that step and puts the design back whole.
+    #[test]
+    fn a_batch_run_of_sketch_moves_evaluates_the_design_once() {
+        let plates = || {
+            let mut h = crate::scenario::Harness::new();
+            let steps: Vec<_> = [("First", 0), ("Second", 100)]
+                .into_iter()
+                .flat_map(|(name, x)| {
+                    [
+                        json!({"command": "sketch.create", "params": {"plane": "XY", "name": name}}),
+                        json!({"command": "sketch.line", "params": {"points": [[x, 0], [x + 40, 0], [x + 40, 30], [x, 30]], "closed": true}}),
+                        json!({"command": "sketch.finish", "params": {}}),
+                        json!({"command": "solid.extrude", "params": {"sketch": name, "distance": 10, "operation": "new"}}),
+                    ]
+                })
+                .collect();
+            let v = batch(&mut h, json!({"commands": steps}));
+            assert!(v["result"].get("failed").is_none(), "{v}");
+            h
+        };
+        let volume = |h: &mut crate::scenario::Harness| {
+            h.call("engine.execute", json!({"command": "inspect.measure", "params": {}}))["result"]["total"]["volume_mm3"].as_f64()
+        };
+        let step = |sketch: &str, near: [i32; 2], to: [i32; 2]| json!({"command": "sketch.move_points", "params": {"sketch": sketch, "moves": [{"near": near, "to": to}]}});
+        let moves = json!({"commands": [
+            step("First", [40, 30], [50, 30]),
+            step("First", [50, 30], [60, 30]),
+            step("Second", [140, 30], [140, 40]),
+        ]});
+
+        let mut h = plates();
+        let (evaluations, undo) = (h.app.session.evaluation_count(), h.app.session.undo.len());
+        let v = batch(&mut h, moves.clone());
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        assert_eq!(h.app.session.evaluation_count() - evaluations, 1, "one evaluation for the run: {v}");
+        assert_eq!(h.app.session.undo.len(), undo + 3, "an undo step for each move");
+        // 24000 mm³, and triangles of 20 × 30 / 2 and 10 × 40 / 2 mm², 10 high.
+        assert!(volume(&mut h).is_some_and(|v| (v - 29000.0).abs() < 1e-6), "{:?}", volume(&mut h));
+        let mut single = plates();
+        let q = super::params::parse(&moves).expect("batch params");
+        let Outcome::Done(one_by_one) = super::batch_steps(&mut single.app, &q, false) else { panic!("answered at once") };
+        assert_eq!(v["result"]["results"], one_by_one["result"]["results"]);
+
+        // The last step finds no point: it is named, and no move of the run stays.
+        let before = h.app.session.doc.clone();
+        let refused = json!({"commands": [step("First", [60, 30], [70, 30]), step("Second", [140, 40], [140, 50]), step("Second", [0, 500], [1, 1])]});
+        let v = batch(&mut h, refused);
+        assert_eq!(v["result"]["failed"]["index"], 2, "{v}");
+        assert_eq!(v["result"]["rolled_back"], true, "{v}");
+        assert!(*before == *h.app.session.doc, "the design is as it was before the batch");
+        assert_eq!(h.app.session.undo.len(), undo + 3);
+        assert!(volume(&mut h).is_some_and(|v| (v - 29000.0).abs() < 1e-6), "{:?}", volume(&mut h));
         assert!(!h.app.session.defers_edit_refresh());
     }
 

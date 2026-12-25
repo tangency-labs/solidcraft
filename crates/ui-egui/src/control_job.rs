@@ -1618,8 +1618,8 @@ fn measures_bodies(command: &str) -> bool {
 fn batch_ahead(p: &Value) -> Vec<(usize, (String, Value))> {
     let runs = batch_runs(p);
     // A batch that goes back to a checkpoint has its checkpoints taken on the copy too, so the
-    // copy has the one it goes back to (#32460), unless a deferred run of `timeline.edit` steps
-    // comes before it.
+    // copy has the one it goes back to (#32460), unless a deferred run of edits comes
+    // before it.
     let restores =
         runs.iter().flatten().any(|(command, params)| spec_id(command) == Some("edit.restore_checkpoint") && computes_ahead(command, params));
     let mut ahead = Vec::new();

@@ -4292,7 +4292,9 @@ impl Session {
     /// evaluates once: the last edit of the run, sent with this off, evaluates the design and
     /// fails if any edit of the run left its feature failing. An edit whose picks read the model
     /// (or of a feature that reads it throughout) evaluates the edits before it first, and so
-    /// does any other command. Off by default.
+    /// does any other command. A run of `sketch.move_point` and `sketch.move_points` steps is left
+    /// to its last step the same way; a move fails for no feature, as one sent alone does. Off by
+    /// default.
     pub fn set_defer_edit_refreshes(&mut self, on: bool) {
         self.defer_edit_refresh = on;
     }
@@ -4307,6 +4309,13 @@ impl Session {
         if !self.deferred_edits.contains(&id) {
             self.deferred_edits.push(id);
         }
+        self.deferred_dirty = true;
+    }
+
+    /// A move of sketch points changed the design and left it to be evaluated later. A move keeps
+    /// the design whatever fails after it, so it leaves no feature to check
+    /// ([`Session::take_deferred_edit_error`]).
+    pub(crate) fn defer_sketch_move(&mut self) {
         self.deferred_dirty = true;
     }
 
@@ -6156,8 +6165,14 @@ impl Session {
             return Err(refusal);
         }
         self.check_command(spec, params)?;
-        // Only edits run on a design deferred edits left unevaluated.
-        if spec.id != "timeline.edit" {
+        // Only edits run on a design deferred edits left unevaluated, and only on one left by
+        // their own kind: moves of sketch points leave no feature in `deferred_edits`.
+        let continues_run = match spec.id {
+            "timeline.edit" => !self.deferred_dirty || !self.deferred_edits.is_empty(),
+            "sketch.move_point" | "sketch.move_points" => self.deferred_edits.is_empty(),
+            _ => false,
+        };
+        if !continues_run {
             if self.deferred_dirty {
                 self.flush_deferred_edits();
                 self.settle_pattern_names();
@@ -8677,7 +8692,7 @@ impl Session {
     /// `control::batch_steps` does: first its own checkpoint when it goes back to it on a failing
     /// step (`rollback`), then `taken` more (its `edit.checkpoint` steps before `commands`). The
     /// copy takes the same, so each `edit.checkpoint` among `commands` gets the id it gets here,
-    /// unless a deferred run of `timeline.edit` steps comes before it, and a restore of it later in
+    /// unless a deferred run of edits comes before it, and a restore of it later in
     /// the batch is evaluated ahead too. With `rollback`, the copy goes
     /// back to that checkpoint when a command fails ([`Ahead::evaluate_counting`]), so the
     /// batch's own restore finds the design it goes back to evaluated.
@@ -8711,8 +8726,10 @@ impl Session {
                 step.store(i + 1, std::sync::atomic::Ordering::Relaxed);
             }
             // A run of edits evaluates once, as a window's batch runs it.
-            let edit = |c: Option<&(String, Value)>| c.and_then(|(c, _)| find_command(c)).is_some_and(|spec| spec.id == "timeline.edit");
-            self.set_defer_edit_refreshes(edit(commands.get(i)) && edit(commands.get(i + 1)));
+            let next = commands.get(i + 1);
+            self.set_defer_edit_refreshes(
+                next.is_some_and(|(next, next_params)| batch_params::evaluate_together((id.as_str(), params), (next.as_str(), next_params))),
+            );
             let r = self.execute(id, params);
             self.set_defer_edit_refreshes(false);
             let r = r?;
