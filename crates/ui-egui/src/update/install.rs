@@ -428,9 +428,7 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
                 }
             }
             let _ = std::fs::remove_file(package);
-            for (target, new) in &extracted {
-                swap(target, new)?;
-            }
+            swap_all(&extracted)?;
             Ok(Outcome::Restart(exe.clone()))
         }
         // /passive is non-interactive. Without REBOOT=ReallySuppress, Windows Installer may
@@ -458,6 +456,43 @@ fn sibling(path: &Path, suffix: &str) -> Result<PathBuf, String> {
 /// `target.old` (or the next free name, [`free_old_name`]), `new` takes its name; on failure the
 /// old file is put back.
 pub fn swap(target: &Path, new: &Path) -> Result<(), String> {
+    place(target, new)?;
+    // Not running: no need to keep the old one (the running exe's `.old` goes at next start).
+    remove_moved_aside(target);
+    Ok(())
+}
+
+/// [`swap`] for the files of one update (target, new): all of them or none. When one can't be
+/// replaced, those before it are put back and the new files are deleted.
+fn swap_all(files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut placed = Vec::new();
+    for (target, new) in files {
+        match place(target, new) {
+            Ok(old) => placed.push((target, old)),
+            Err(e) => {
+                for (target, old) in placed.into_iter().rev() {
+                    // The old file takes its name back from the new one, which nothing runs yet.
+                    let _ = match old {
+                        Some(old) => std::fs::rename(old, target),
+                        None => std::fs::remove_file(target),
+                    };
+                    remove_moved_aside(target);
+                }
+                for (_, new) in files {
+                    let _ = std::fs::remove_file(new);
+                }
+                return Err(e);
+            }
+        }
+    }
+    for (target, _) in files {
+        remove_moved_aside(target);
+    }
+    Ok(())
+}
+
+/// Move `target` aside and give `new` its name. Where the old file is now; `None`: there was none.
+fn place(target: &Path, new: &Path) -> Result<Option<PathBuf>, String> {
     remove_moved_aside(target);
     let old = free_old_name(target)?;
     let had = target.exists();
@@ -472,9 +507,7 @@ pub fn swap(target: &Path, new: &Path) -> Result<(), String> {
         }
         return Err(format!("putting the new {} in place: {e}", target.display()));
     }
-    // Not running: no need to keep the old one (the running exe's `.old` goes at next start).
-    remove_moved_aside(target);
-    Ok(())
+    Ok(had.then_some(old))
 }
 
 /// The first of `target.old`, `target.old1`, ... that no file has: one that is there was made by
