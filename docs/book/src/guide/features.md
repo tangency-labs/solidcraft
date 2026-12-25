@@ -817,6 +817,27 @@ across). Large bodies are sampled more coarsely, at about `max_points` (eight mi
 each; `sampling.spacing_mm` says what was used, and a larger `max_points` (up to 50 million)
 samples them finer, at the cost of time.
 
+The same part often lies somewhere else, such as a supplier's STEP file with its own origin. `align`
+lines the second body up with the first for the comparison: three points on each, the first of
+`points_b` belonging to the first of `points_a` and so on, in world coordinates.
+
+```json
+{"command": "inspect.compare", "params": {"a": "Plate", "b": "Plate (STEP)", "align": {
+  "points_a": [[0, 0, 0], [40, 0, 0], [0, 20, 0]],
+  "points_b": [[100, 0, 0], [140, 0, 0], [100, 20, 0]]}}}
+```
+
+The first point goes onto the first, the second onto the line through the first two, and the third
+into their plane, so pick points that are easy to hit and far apart: corners or hole centres. The
+comparison runs on a copy of `b`. Both bodies, their joints and the undo steps stay as they are.
+Everything the reply says of `b`, the differences and the regions then hold for the copy where it
+lies on `a`, and `alignment` says how it was moved: `translation` (how far its first point moved),
+`angle_deg` (the turn about that point) and `point_error_mm` (how far the second or the third point
+still is from its own). Points that do not match within `tolerance` make a warning. Three points on
+one line, or two that are the same, are refused. The copy is only turned and moved, so a mirrored
+part shows its differences and is never made to fit. Without `align` the bodies are compared as
+placed; `map` needs them so and does not take `align`.
+
 To see how far one surface lies from the other, select the two bodies and start **Inspect → Check →
 Compare Bodies**. The first body is coloured by its distance to the second: plus on the side the
 second body's normals point to (outside a solid), minus on the other. A ring with a label marks the

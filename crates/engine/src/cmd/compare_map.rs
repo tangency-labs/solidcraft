@@ -196,7 +196,7 @@ fn fitted(m: &ShownDistances) -> [f64; 2] {
 }
 
 /// The kernel's error `e` measuring body `name`, as this command's.
-fn failed(name: &str, e: KernelError) -> EngineError {
+pub(super) fn failed(name: &str, e: KernelError) -> EngineError {
     match e {
         KernelError::Stopped(_) => EngineError::Cancelled(COMMAND.into()),
         e => bad(COMMAND, format!("`{name}`: {e}")),

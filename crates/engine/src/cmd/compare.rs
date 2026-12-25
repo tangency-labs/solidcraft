@@ -14,6 +14,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
+use super::compare_align::LineUp;
 use crate::params::bad;
 use crate::schema::compare::{
     Bounds, CompareParams, CompareSide, Comparison, Deviation, Deviations, Difference, MEASURE_REGIONS_MESSAGE, MeasuredBy, Region, Resolution,
@@ -36,7 +37,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
      and measured, chosen by the volume their surfaces suggest; the rest are counted in unlisted_regions; color?: true | {only_in_a?, only_in_b?: \"#rrggbb\"} \
      (colours the faces that hold a region, red where only a has material and green where only b has: the faces mostly beyond the tolerance, else the \
      one with the largest share; an undo step); measure_regions?: (default true) false skips the exact cuts a − b and b − a, so the regions' \
-     volumes and centres are not measured, for bodies whose cuts would be long (each cut is stopped after 30 s or at its work budget) → a, b: volume_mm3, area_mm2, center_of_mass, bbox; difference: b − a; \
+     volumes and centres are not measured, for bodies whose cuts would be long (each cut is stopped after 30 s or at its work budget); \
+     align?: {points_a, points_b}, three points [x, y, z] on each body, not on one line: compares a copy of b with points_b moved onto points_a (the first onto the \
+     first, the second onto the line through the first two, the third into their plane), for the same part somewhere else; no body moves, there is no undo step, a \
+     mirror image is never made to fit, and not together with map (default: as placed) → a, b: volume_mm3, area_mm2, center_of_mass, bbox; difference: b − a; \
      tolerance_mm: the tolerance used; deviation: a_to_b, b_to_a (max_mm, mean_mm, at, area_beyond_mm2, area_mm2 sampled, points: how many samples), max_mm: \
      the larger maximum; regions, largest first: index (from 1), side (only_in_a | only_in_b), material_of (the body that has the material), volume_mm3, \
      center and bbox (measured_by: \"boolean\": exact, the pieces of a − b or \
@@ -46,7 +50,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
      unlisted_regions: the regions past max_regions, counted but not measured; identical: true only with no region listed or unlisted; verdict, which \
      adds \"(and N more, not measured)\" for unlisted regions; warnings (a body whose surface does not enclose what it measures, lines left out, a cut \
      that could not be made or was stopped); sampling: spacing_mm, chord_mm (a quarter of the tolerance), triangles_a, triangles_b; colored_faces, with \
-     color: how many faces were coloured. The regions are found from the two \
+     color: how many faces were coloured; alignment, with align: method (three_points), translation (mm, how far b's first point moved), angle_deg (the turn about \
+     it), point_error_mm (how far the second or third point still is from its own); b, difference and the places are then of the lined-up copy. The regions are found from the two \
      surfaces, so near-identical bodies compare too. map?: true | {range_mm?: [low, high], within_mm?, only?} colours a in the view by its distance to b, \
      measured from points of a's exact faces, plus on the side b's normals point to (view only, no undo step; the view leaves b out meanwhile): range_mm: \
      where the colours end (default: the largest distance, both ways); within_mm: further than this counts as nothing opposite; only: true skips the regions \
@@ -541,13 +546,14 @@ fn deviation(d: &compare::Deviation) -> Deviation {
 }
 
 fn compare_command(s: &mut Session, p: &Value) -> Result<Value> {
+    let line_up = super::compare_align::asked(p)?;
     if let Some(reply) = super::compare_map::alone(s, p)? {
         return Ok(reply);
     }
-    compare_bodies(s, p)
+    compare_bodies(s, p, line_up)
 }
 
-fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
+fn compare_bodies(s: &mut Session, p: &Value, line_up: Option<LineUp>) -> Result<Value> {
     let cmd = "inspect.compare";
     let tolerance = number(cmd, p, "tolerance", 0.01, 0.001..=10.0)?;
     let spacing = number(cmd, p, "spacing", 0.5, 0.01..=1000.0)?;
@@ -562,6 +568,8 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let (na, nb) = pair(s, &st, p, cmd)?;
     let (Some(ba), Some(bb)) = (st.body(&na), st.body(&nb)) else { return Err(bad(cmd, "no such body")) };
+    let copy = line_up.as_ref().map(|l| l.copy(bb)).transpose()?;
+    let bb = copy.as_ref().unwrap_or(bb);
     // Meshed within a quarter of the tolerance (the kernel goes no finer than a millionth of a
     // body's size), so two meshes of one surface agree well within it.
     if caller_cancelled() {
@@ -697,6 +705,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     if measure_regions {
         warnings.extend(exact_notes);
     }
+    warnings.extend(line_up.as_ref().and_then(|l| l.warning(tolerance)));
     let format_side_vol = |v: Option<f64>, sampled: bool| match (v, sampled) {
         (Some(v), true) => format!("{v:.3} mm³ (sampled)"),
         (Some(v), false) => format!("{v:.3} mm³"),
@@ -714,6 +723,9 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             format_side_vol(vb, sampled_b),
         )
     };
+    if line_up.is_some() {
+        verdict += &format!(", `{nb}` lined up with `{na}` by three points");
+    }
     if !warnings.is_empty() {
         verdict += &format!(" ({} warning{})", warnings.len(), if warnings.len() == 1 { "" } else { "s" });
     }
@@ -730,6 +742,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         deviation: Deviations { a_to_b: deviation(&c.a_to_b), b_to_a: deviation(&c.b_to_a), max_mm: worst },
         identical,
         verdict,
+        alignment: line_up.map(|l| l.alignment),
         regions,
         only_in_a: SideTotal { regions: ca, volume_mm3: va },
         only_in_b: SideTotal { regions: cb, volume_mm3: vb },

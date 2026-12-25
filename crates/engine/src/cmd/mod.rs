@@ -72,6 +72,7 @@ pub(crate) mod clearance;
 mod clipboard;
 mod clipboard_foreign;
 mod compare;
+mod compare_align;
 pub(crate) mod compare_map;
 mod compare_picture;
 #[cfg(test)]

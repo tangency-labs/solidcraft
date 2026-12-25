@@ -14,7 +14,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<CompareParams>(),
-        &["a", "b", "clear", "color", "map", "max_points", "max_regions", "measure_regions", "spacing", "tolerance"],
+        &["a", "align", "b", "clear", "color", "map", "max_points", "max_regions", "measure_regions", "spacing", "tolerance"],
     );
 }
 
@@ -138,6 +138,65 @@ fn map_and_clear_are_checked() {
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");
         assert_eq!(r.get("map").is_some(), p["map"] != false, "{p}: {r}");
+    }
+}
+
+/// `align` (#39284): what cannot place a body is refused with the same reason whether parameters are
+/// checked or not, before the bodies are looked for, and its reply matches the output schema.
+#[test]
+fn align_is_checked_at_every_level() {
+    let good = json!([[0, 0, 0], [40, 0, 0], [0, 20, 0]]);
+    let b = |points: Value| json!({"points_a": good, "points_b": points});
+    let refused = [
+        (json!("auto"), "is not available yet"),
+        (json!("three_points"), "must be {points_a, points_b}"),
+        (json!(true), "must be {points_a, points_b}"),
+        (json!([good, good]), "must be {points_a, points_b}"),
+        (json!({"points_a": good, "points_b": good, "scale": 2}), "must be {points_a, points_b}"),
+        (json!({"points_a": good}), "`align.points_b` must be three points"),
+        (json!({}), "`align.points_a` must be three points"),
+        (json!({"points_a": null, "points_b": good}), "`align.points_a` must be three points"),
+        (b(json!([[0, 0, 0], [40, 0, 0]])), "(got 2)"),
+        (b(json!([[0, 0, 0], [40, 0, 0], [0, 20, 0], [40, 20, 0]])), "(got 4)"),
+        (b(json!([[0, 0, 0], [40, 0, 0], [0, 20]])), "each point must be"),
+        (b(json!([[0, 0, 0], [40, 0, 0], [0, "20", 0]])), "each point must be"),
+        // Not a number is `null` in JSON.
+        (b(json!([[0, 0, 0], [40, 0, 0], [0, f64::NAN, 0]])), "each point must be"),
+        (b(json!([[0, 0, 0], [40, 0, 0], [0, 1e300, 0]])), "each below 1e9"),
+        (b(json!([[0, 0, 0], [40, 0, 0], [0, -1e9, 0]])), "each below 1e9"),
+        (b(json!([[0, 0, 0], [40, 0, 0], [20, 0, 0]])), "`align.points_b`: the three points lie on one line"),
+        (json!({"points_a": [[0, 0, 0], [1, 1, 1], [2, 2, 2.0001]], "points_b": good}), "`align.points_a`: the three points lie on one line"),
+        (b(json!([[5, 5, 5], [5, 5, 5], [0, 20, 0]])), "`align.points_b`: two of the three points are the same"),
+        (b(json!([[5, 5, 5], [5, 5, 5], [5, 5, 5]])), "`align.points_b`: two of the three points are the same"),
+    ];
+    for (align, why) in refused {
+        for level in ParamCheck::ALL {
+            let mut s = crate::schema::tests::session_at(level);
+            for p in [json!({"align": align}), json!({"align": align, "clear": true})] {
+                let error = s.execute("inspect.compare", &p).expect_err("refused").to_string();
+                assert!(error.contains(why), "{level:?} {p}: {error}");
+            }
+        }
+        assert_strict_keeps_todays_errors(&[("inspect.compare", json!({"align": align}))]);
+    }
+    assert_strict_keeps_todays_errors(&[
+        ("inspect.compare", json!({"align": b(good.clone()), "map": true})),
+        ("inspect.compare", json!({"align": b(good.clone()), "map": {"only": true}})),
+    ]);
+    let schema = output_schema_for::<crate::schema::compare_map::CompareReply>();
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "B"}));
+    // At the largest coordinates it takes, the copy is far away: compared or refused, never a crash.
+    let far = json!([[-9e8, 9e8, 0], [9e8, 9e8, 0], [0, -9e8, 9e8]]);
+    let _ = s.execute("inspect.compare", &json!({"a": "A", "b": "B", "spacing": 5, "align": b(far)}));
+    let objects = json!([{"x": 0, "y": 0, "z": 0}, {"x": 40, "y": 0, "z": 0}, {"x": 0, "y": 20, "z": 0}]);
+    for (align, given) in [(b(good.clone()), true), (b(objects), true), (Value::Null, false)] {
+        let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "B", "align": align}));
+        let schema = schema.as_value();
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert!(r.get("param_warnings").is_none(), "{r}");
+        assert_eq!(r.get("alignment").is_some(), given, "{r}");
     }
 }
 

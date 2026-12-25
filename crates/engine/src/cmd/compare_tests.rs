@@ -598,6 +598,145 @@ fn bad_parameters_are_refused() {
     assert!(r["verdict"].as_str().unwrap_or_default().starts_with("1 region differs by more than 0.01 mm"), "{}", r["verdict"]);
 }
 
+/// A 40 x 20 x 5 plate at (`x`, 0, 0) with a 6 mm hole at (`hole`, 10) of its own.
+fn plate(s: &mut Session, name: &str, x: f64, hole: f64) {
+    run(s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [x, 0, 0], "operation": "new", "body_name": name}));
+    run(s, "solid.hole", json!({"position": [x + hole, 10, 5], "diameter": 6, "targets": [name]}));
+}
+
+/// Three corners of a [`plate`] at the origin: (0, 0, 0), (40, 0, 0) and (0, 20, 0).
+const CORNERS: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [0.0, 20.0, 0.0]];
+
+/// [`CORNERS`] turned by 30° about Z, then by 15° about X, then moved by (100, 7, -3).
+fn turned_corners() -> [[f64; 3]; 3] {
+    let ((sz, cz), (sx, cx)) = (30.0f64.to_radians().det_sin_cos(), 15.0f64.to_radians().det_sin_cos());
+    CORNERS.map(|[x, y, z]| {
+        let (x, y) = (cz * x - sz * y, sz * x + cz * y);
+        [x + 100.0, cx * y - sx * z + 7.0, sx * y + cx * z - 3.0]
+    })
+}
+
+/// The comparison `r` of two like parts: nothing differs once they are lined up.
+fn assert_fits(r: &Value) {
+    assert_eq!(r["identical"], true, "{r}");
+    assert!(f(&r["deviation"]["max_mm"]) < 1e-9, "{}", r["deviation"]);
+    assert!(regions(r).is_empty() && r["warnings"] == json!([]), "{r}");
+    assert!(f(&r["difference"]["center_of_mass_distance_mm"]) < 1e-9, "{}", r["difference"]);
+    assert!(f(&r["alignment"]["point_error_mm"]) < 1e-9, "{}", r["alignment"]);
+    assert_eq!(r["alignment"]["method"], "three_points");
+}
+
+/// #39284: the same plate 100 mm further along X differs everywhere as placed, and nowhere once
+/// it is lined up. The comparison leaves the design, its undo steps and the view as they were.
+#[test]
+fn a_part_somewhere_else_is_lined_up() {
+    let mut s = Session::default();
+    plate(&mut s, "A", 0.0, 10.0);
+    plate(&mut s, "B", 100.0, 10.0);
+    let (doc, undo, inspect) = (s.doc.clone(), s.undo.len(), s.inspect());
+    let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "B"}));
+    assert!((f(&r["deviation"]["max_mm"]) - 100.0).abs() < 1e-9 && r["identical"] == false && r.get("alignment").is_none(), "{r}");
+    let points_b = CORNERS.map(|[x, y, z]| [x + 100.0, y, z]);
+    let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "B", "align": {"points_a": CORNERS, "points_b": points_b}}));
+    assert_fits(&r);
+    assert_eq!(r["alignment"], json!({"method": "three_points", "translation": [-100.0, 0.0, 0.0], "angle_deg": 0.0, "point_error_mm": 0.0}));
+    // 40 · 20 · 5 less a cylinder of radius 3 and height 5.
+    assert!(close(f(&r["b"]["volume_mm3"]), 4000.0 - 45.0 * std::f64::consts::PI, 1e-9), "{r}");
+    assert!(r["verdict"].as_str().is_some_and(|v| v.ends_with("`B` lined up with `A` by three points")), "{}", r["verdict"]);
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo && s.inspect() == inspect);
+    let at = run(&mut s, "inspect.measure", json!({"bodies": ["B"]}));
+    assert_eq!(at["bodies"][0]["bbox"]["min"], json!([100.0, 0.0, 0.0]), "{at}");
+}
+
+/// A part turned about two axes fits again, moved as a body or placed as a second occurrence. Its
+/// turn is the one that undoes both: 1 + 2 cos θ = cz + cz·cx + cx.
+#[test]
+fn a_turned_part_is_lined_up() {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+    plate(&mut s, "A", 0.0, 10.0);
+    let placed = run(&mut s, "occurrence.copy", json!({"component": component}))["occurrence"].clone();
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "copy": true, "axis": [0, 0, 1], "angle": "30 deg"}));
+    run(&mut s, "solid.move", json!({"bodies": ["A (2)"], "axis": [1, 0, 0], "angle": "15 deg", "translate": [100, 7, -3]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": placed, "axis": [0, 0, 1], "angle": "30 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": placed, "axis": [1, 0, 0], "angle": "15 deg", "translate": [100, 7, -3]}));
+    let (cz, cx) = (30.0f64.to_radians().det_cos(), 15.0f64.to_radians().det_cos());
+    let turn = ((cz + cz * cx + cx - 1.0) / 2.0).det_acos().to_degrees();
+    let doc = s.doc.clone();
+    for b in ["A (2)", "A (K:2)"] {
+        let p = json!({"a": "A", "b": b, "align": {"points_a": CORNERS, "points_b": turned_corners()}});
+        let r = run(&mut s, "inspect.compare", p);
+        assert_fits(&r);
+        assert!((f(&r["alignment"]["angle_deg"]) - turn).abs() < 1e-9, "{b}: {}", r["alignment"]);
+        // The first corner moves back from (100, 7, -3).
+        for (got, want) in r["alignment"]["translation"].as_array().unwrap().iter().zip([-100.0, -7.0, 3.0]) {
+            assert!((f(got) - want).abs() < 1e-9, "{b}: {}", r["alignment"]);
+        }
+    }
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
+}
+
+/// One hole 0.5 mm further along on the lined-up part: only the hole is reported, as the two
+/// crescents between the circles, where the first body has it. Coloured, the second body's faces
+/// take their colours where it is placed.
+#[test]
+fn a_moved_hole_is_all_a_lined_up_part_differs_by() {
+    let mut s = Session::default();
+    plate(&mut s, "A", 0.0, 10.0);
+    plate(&mut s, "B", 100.0, 10.5);
+    let align = json!({"points_a": CORNERS, "points_b": CORNERS.map(|[x, y, z]| [x + 100.0, y, z])});
+    let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "B", "align": align, "color": true}));
+    let rs = regions(&r);
+    assert_eq!((rs.len(), r["identical"].as_bool()), (2, Some(false)), "{r}");
+    // A disk of 3 mm radius less its overlap with one 0.5 mm away, through 5 mm.
+    let (rr, d, t) = (3.0f64, 0.5f64, 5.0);
+    let crescent = (std::f64::consts::PI * rr * rr - 2.0 * rr * rr * (d / (2.0 * rr)).det_acos() + d / 2.0 * (4.0 * rr * rr - d * d).sqrt()) * t;
+    for g in &rs {
+        assert!(g["measured_by"] == "boolean" && close(f(&g["volume_mm3"]), crescent, 1e-6), "{g}");
+        for (k, [low, high]) in [[7.0, 13.5], [7.0, 13.0], [0.0, 5.0]].into_iter().enumerate() {
+            assert!(f(&g["bbox"]["min"][k]) > low - 1e-6 && f(&g["bbox"]["max"][k]) < high + 1e-6, "{g}");
+        }
+    }
+    assert_ne!(rs[0]["side"], rs[1]["side"]);
+    assert!((f(&r["deviation"]["max_mm"]) - 0.5).abs() < 1e-3, "{}", r["deviation"]);
+    let looks = &s.doc.appearances.faces;
+    assert!(looks.iter().any(|l| l.body == "A") && looks.iter().any(|l| l.body == "B"));
+    for l in looks {
+        let x = if l.body == "A" { 10.0 } else { 110.5 };
+        assert!((l.point.x - x).det_hypot(l.point.y - 10.0) < 3.0 + 1e-6, "{} {:?}", l.body, l.point);
+    }
+}
+
+/// A part of one hand and its mirror image: whichever corners belong together, their points match
+/// and the parts never do, as the copy is only turned.
+#[test]
+fn a_mirror_image_is_not_made_to_fit() {
+    let mut s = Session::default();
+    // A plate with a 10 x 6 x 5 block on one corner: no two of its directions are alike.
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Left"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 5, "corner": [0, 0, 5], "operation": "join", "targets": ["Left"]}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Left"], "plane": "YZ"}));
+    let right = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Left").expect("a mirrored body");
+    for points_a in [CORNERS, [[0.0, 20.0, 5.0], [40.0, 20.0, 0.0], [40.0, 0.0, 5.0]]] {
+        let points_b = points_a.map(|[x, y, z]| [-x, y, z]);
+        let r = run(&mut s, "inspect.compare", json!({"a": "Left", "b": right, "align": {"points_a": points_a, "points_b": points_b}}));
+        assert!(f(&r["alignment"]["point_error_mm"]) < 1e-9, "{}", r["alignment"]);
+        assert!(r["identical"] == false && f(&r["deviation"]["max_mm"]) > 1.0 && !regions(&r).is_empty(), "{}", r["verdict"]);
+    }
+}
+
+/// Points further apart on one body than on the other line up as well as they can, and the reply
+/// says that they do not match: the second point is 2 mm short.
+#[test]
+fn points_that_do_not_match_are_warned_about() {
+    let mut s = two_boxes();
+    let points_b = [[0, 0, 0], [38, 0, 0], [0, 20, 0]];
+    let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)", "align": {"points_a": CORNERS, "points_b": points_b}}));
+    assert_eq!((f(&r["alignment"]["point_error_mm"]), r["identical"].as_bool()), (2.0, Some(true)), "{r}");
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(warnings.len() == 1 && warnings[0].as_str().is_some_and(|w| w.contains("do not match") && w.contains("2.0000 mm")), "{warnings:?}");
+}
+
 /// The volume of each crescent [`bracket`]s with holes 2 mm apart leave (as
 /// `a_hole_moved_2_mm_leaves_two_crescents` works it out).
 fn crescent() -> f64 {
