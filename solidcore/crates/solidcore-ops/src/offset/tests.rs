@@ -23951,6 +23951,243 @@ fn a_capsule_whose_rim_seams_split_in_three_keeps_the_dome_up_to_the_inner_wall(
     }
 }
 
+/// solidcraft#37821: a plate `height` high and `2 w` wide that narrows from x = `x0` to `2 f`
+/// wide at x = `x1`, and runs on to x = `x2`, shelled with one slanted side open. The flat past
+/// the opening is `L = x2 - x1` long, and the taper leaves x by `m = (x1 - x0) / (w - f)` for
+/// each unit of y. By a wall `t` the end's inset moves `t` back along the flat and the flat's
+/// inset meets the open plane `m t` before the corner, so the flat's inset is `L - (1 + m) t`
+/// long: nothing is left at `t = L / (1 + m)`. Past that the end's inset `x = x2 - t` meets
+/// the open plane at `y = -w + (x2 - t - x0) / m`. That is on the open face once `t >= L`, and
+/// above the closed side's inset `y = -w + t` while `t < (x2 - x0) / (1 + m)`. Between those
+/// the shell is built to it; otherwise, past `L / (1 + m)`, it is refused.
+///
+/// The cavity is `height - 2 t` deep, and its section is the plate's moved in by `t` except at
+/// the open side, with `k = tan(turn / 2)` of the closed taper: from `y = -f + t` up to
+/// `y = f - t` it runs from `x = t` to `x2 - t`. Each side beyond is `w - f` more: closed, up
+/// the taper's inset from `x1 - k t` to `x0 - k t`; open, up the open plane from `x0 + m t`
+/// to `x1 + m t` while the flat keeps a width, and past that to `x2 - t` and on at that x.
+///
+/// The first plate is the issue's first design (flat 1.7892, m 0.8578: nothing left at 0.963,
+/// built from 1.789 to 2.862), the second its second (2.0716, m 0.9665: 1.053, 2.072 to 3.624).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn a_shell_open_beside_a_short_flat_ends_the_next_wall_on_the_open_face_or_is_refused() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use crate::OffsetRefusal;
+    all_fixes();
+    let first = [21.3253, 10.1466, 6.0341, 60.0, 63.5278, 65.317];
+    let second = [23.8418, 10.5481, 5.3168, 60.0, 65.0559, 67.1275];
+    for ([height, w, f, x0, x1, x2], walls) in [
+        (first, [0.9, 1.5, 2.0, 2.5, 3.7484].as_slice()),
+        (second, [3.0, 3.7766].as_slice()),
+    ] {
+        let at = [
+            [0.0, -w],
+            [x0, -w],
+            [x1, -f],
+            [x2, -f],
+            [x2, f],
+            [x1, f],
+            [x0, w],
+            [0.0, w],
+        ];
+        let plate = || {
+            let profile: Vec<Curve> = at
+                .iter()
+                .zip(at.iter().cycle().skip(1))
+                .map(|(a, b)| Curve::Line {
+                    start: [a[0], a[1], 0.0],
+                    end: [b[0], b[1], 0.0],
+                })
+                .collect();
+            extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                height,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap()
+        };
+        let (along, rise) = (x1 - x0, w - f);
+        let m = along / rise;
+        let k = rise / (along.hypot(rise) + along);
+        let flat_wall = (x2 - x1) / (1.0 + m);
+        let outside = height * (x0 * 2.0 * w + (w + f) * along + 2.0 * f * (x2 - x1));
+        let open_side = [(x0 + x1) / 2.0, -(w + f) / 2.0, height / 2.0];
+        for &t in walls {
+            let b = plate();
+            assert!(rel(volume(&b), outside) < 1e-12, "{}", volume(&b));
+            let o = order(&b);
+            let open = through(&b, &o, open_side);
+            let flat = through(&b, &o, [(x1 + x2) / 2.0, -f, height / 2.0]);
+            let result = shell(&b, &o, &[open], -t);
+            if t < flat_wall || (t > x2 - x1 && t < (x2 - x0) / (1.0 + m)) {
+                result.unwrap();
+                let middle = (x2 - 2.0 * t) * (f - t);
+                let open_beyond = if t < flat_wall {
+                    (x0 + x1 + 2.0 * (m * t - t)) / 2.0 * rise
+                } else {
+                    // up the open plane for `low`, then along the end's inset
+                    let low = (x2 - t - x0) / m - t;
+                    low * ((x0 + m * t + x2 - t) / 2.0 - t) + (rise - low) * (x2 - 2.0 * t)
+                };
+                let closed_beyond = (x0 + x1 - 2.0 * (k * t + t)) / 2.0 * rise;
+                let section = 2.0 * middle + open_beyond + closed_beyond;
+                let want = outside - (height - 2.0 * t) * section;
+                assert!(rel(volume(&b), want) < 1e-9, "{t}: {} {want}", volume(&b));
+                assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{t}");
+            } else {
+                match result {
+                    Err(Error::OffsetRefused {
+                        face: Some(found),
+                        why: OffsetRefusal::FaceCloses { largest },
+                    }) => {
+                        assert_eq!(found, flat, "{t}");
+                        assert!((largest - flat_wall).abs() < 1e-9, "{t}: {largest}");
+                    }
+                    other => panic!("wall {t}: {other:?}"),
+                }
+                assert!(
+                    rel(volume(&b), outside) < 1e-12,
+                    "{t}: {} left changed",
+                    volume(&b)
+                );
+            }
+        }
+    }
+}
+
+/// solidcraft#37821: where the end past a short flat is narrower than two walls, the cavity
+/// stops before the end and the flat's inset is no part of it.
+///
+/// The first plate is 30 high: 40 wide to x = 60, narrowing at 45 degrees to 4 wide at x = 78,
+/// and on to x = 87, shelled 5. Past y = -3, the inset of the upper flat, there is no cavity.
+/// Its section is `x = 5` to the open plane `x = 80 + y` for `y` from -15 to -3, area
+/// `12 x 75 - (15^2 - 3^2) / 2 = 792`, and from `y = -3` to 15 it is `x = 5` to the inset
+/// `x + y = c = 80 - 5 sqrt 2` of the closed slant, area `18 (c - 5) - (15^2 - 3^2) / 2`.
+/// With the upper slant open it is the mirror image. With both open it is `x = 5` to
+/// `x = 80 - |y|`, area `2 (15 x 75 - 15^2 / 2)`. A round of radius 1 on one corner of the end
+/// takes `(1 - pi / 4) x 30` off the plate and nothing off the cavity.
+///
+/// The second is 20 high: the lower side slants from (30, -14) to (40, -4), the upper from
+/// (28, 13) to (40, 1), and the end, 5 wide, runs on to x = `x2`, shelled 4. The open plane
+/// `x = 44 + y` meets the upper flat's inset `y = -3` at x = 41. From x2 = 45 on, the end's
+/// inset `x = x2 - 4` is past that: the section is `x = 4` to `40 + y` for `y` from -10 to -3,
+/// area 234.5, and `x = 4` to the slant's inset `x + y = c = 41 - 4 sqrt 2` from there to 9,
+/// area `12 (c - 4) - (9^2 - 3^2) / 2`. Below x2 = 45 the end's inset cuts into the cavity past
+/// the open face, so the shell is refused, the largest wall half the flat.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn a_shell_open_beside_a_flat_whose_cavity_stops_before_the_end_is_built() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use crate::OffsetRefusal;
+    all_fixes();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let lines = |at: &[[f64; 2]]| {
+        at.iter()
+            .zip(at.iter().cycle().skip(1))
+            .map(|(&a, &b)| line(a, b))
+            .collect::<Vec<_>>()
+    };
+    let plate = |profile: &[Curve], height: f64| {
+        extrude(
+            profile,
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let built = |b: Body, open: &[[f64; 3]], t: f64, want: f64| {
+        let o = order(&b);
+        let open: Vec<usize> = open.iter().map(|&p| through(&b, &o, p)).collect();
+        shell(&b, &o, &open, -t).unwrap();
+        assert!(rel(volume(&b), want) < 1e-9, "{t}: {} {want}", volume(&b));
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    };
+
+    let wide = [
+        [0.0, -20.0],
+        [60.0, -20.0],
+        [78.0, -2.0],
+        [87.0, -2.0],
+        [87.0, 2.0],
+        [78.0, 2.0],
+        [60.0, 20.0],
+        [0.0, 20.0],
+    ];
+    let outside = 30.0 * (2400.0 + 396.0 + 36.0);
+    let c = 80.0 - 5.0 * 2f64.sqrt();
+    let one = outside - 20.0 * (792.0 + 18.0 * (c - 5.0) - 108.0);
+    assert!((one - 46_825.584).abs() < 1e-3, "{one}");
+    let both = outside - 20.0 * 2.0 * (15.0 * 75.0 - 112.5);
+    let lower = [69.0, -11.0, 15.0];
+    let upper = [69.0, 11.0, 15.0];
+    built(plate(&lines(&wide), 30.0), &[lower], 5.0, one);
+    built(plate(&lines(&wide), 30.0), &[upper], 5.0, one);
+    built(plate(&lines(&wide), 30.0), &[lower, upper], 5.0, both);
+
+    let mut rounded = lines(&wide[..4]);
+    rounded.pop();
+    rounded.push(line([87.0, -2.0], [87.0, 1.0]));
+    rounded.push(Curve::Arc {
+        center: [86.0, 1.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: PI / 2.0,
+    });
+    rounded.push(line([86.0, 2.0], [78.0, 2.0]));
+    rounded.push(line([78.0, 2.0], [60.0, 20.0]));
+    rounded.push(line([60.0, 20.0], [0.0, 20.0]));
+    rounded.push(line([0.0, 20.0], [0.0, -20.0]));
+    let want = one - (1.0 - PI / 4.0) * 30.0;
+    built(plate(&rounded, 30.0), &[lower], 5.0, want);
+
+    let lopsided = |x2: f64| {
+        lines(&[
+            [0.0, -14.0],
+            [30.0, -14.0],
+            [40.0, -4.0],
+            [x2, -4.0],
+            [x2, 1.0],
+            [40.0, 1.0],
+            [28.0, 13.0],
+            [0.0, 13.0],
+        ])
+    };
+    let open = [35.0, -9.0, 10.0];
+    let c = 41.0 - 4.0 * 2f64.sqrt();
+    let cavity = 12.0 * (234.5 + 12.0 * (c - 4.0) - 36.0);
+    let outside = |x2: f64| 20.0 * (958.0 + 5.0 * (x2 - 40.0));
+    let want = outside(47.0) - cavity;
+    built(plate(&lopsided(47.0), 20.0), &[open], 4.0, want);
+
+    // 0.1 short of where the cavity stops before the end
+    let b = plate(&lopsided(44.9), 20.0);
+    let o = order(&b);
+    let flat = through(&b, &o, [42.0, -4.0, 10.0]);
+    match shell(&b, &o, &[through(&b, &o, open)], -4.0) {
+        Err(Error::OffsetRefused {
+            face: Some(found),
+            why: OffsetRefusal::FaceCloses { largest },
+        }) => {
+            assert_eq!(found, flat);
+            assert!((largest - 2.45).abs() < 1e-9, "{largest}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&b), outside(44.9)) < 1e-12, "left changed");
+}
+
 /// The capsule of [`capsule_with_its_rim_in_three`] with a cube of side 1 cut from its rim at
 /// x = -5, shelled 1 inward and open at the dome (#34220). The cut leaves two rim pieces on the
 /// same wall, 1 apart across the notch: not pieces of one edge that a seam splits. The dome does
