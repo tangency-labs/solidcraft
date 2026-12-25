@@ -9701,3 +9701,56 @@ fn a_post_on_a_refined_projected_spline_saved_by_0_72_0_says_it_came_out_differe
     run(&mut opened, "edit.undo", json!({}));
     post_at(&opened, 34.0, "rebuilt");
 }
+
+/// `refined-projection-used-0.72.0.sc`, saved by the 0.72.0 release: a closed spline in `Ring`
+/// projected into `Lower`, then given a point more, and only then used. 0.72.0 gave the projection
+/// the id `s2` at each evaluation while the saved `Lower` has `s1`, so `s2` is what the design
+/// names: a loft to `Upper`, the projection into `Third` (extruded as a sheet), and the fillet of
+/// the extruded `Lower`, by the edge `F3:side:s2|F3:top`. All of it builds as it did, after another
+/// refinement, undo, redo and a reopen, and after `Lower` is edited, which saves its new curve. The
+/// areas are the release's, for this design and for one with both points there from the start.
+#[test]
+fn features_on_a_refined_projection_saved_by_0_72_0_still_build() {
+    const SAVED: [f64; 3] = [1661.723396, 961.105156, 3835.844154];
+    const REFINED: [f64; 3] = [1680.611421, 967.195022, 3843.896774];
+    let builds = |s: &Session, areas: [f64; 3], what: &str| {
+        let said: Vec<String> = s.model.results.iter().flat_map(|r| [r.error.as_ref().map(|e| e.to_string()), r.warning.clone()]).flatten().collect();
+        assert_eq!(said, Vec::<String>::new(), "{what}");
+        let got: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure_mass(&b.body).unwrap().area).collect();
+        assert!(got.len() == 3 && got.iter().zip(areas).all(|(a, b)| (a - b).abs() < 1e-3), "{what}: {got:?}, not {areas:?}");
+    };
+    let reopened = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let refine = |s: &mut Session| {
+        run(s, "sketch.edit", json!({"sketch": "Ring"}));
+        run(s, "sketch.spline.insert_point", json!({"curve": "s1", "at": [-14, -7]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let edit_lower = |s: &mut Session| {
+        run(s, "sketch.edit", json!({"sketch": "Lower"}));
+        run(s, "sketch.point", json!({"point": [0, 0]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/refined-projection-used-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+    builds(&s, SAVED, "opened");
+    builds(&reopened(&s), SAVED, "saved and opened");
+
+    refine(&mut s);
+    builds(&s, REFINED, "refined again");
+    builds(&reopened(&s), REFINED, "refined again, saved and opened");
+    run(&mut s, "edit.undo", json!({}));
+    builds(&s, SAVED, "undone");
+    run(&mut s, "edit.redo", json!({}));
+    builds(&s, REFINED, "redone");
+    run(&mut s, "edit.undo", json!({}));
+
+    edit_lower(&mut s);
+    builds(&s, SAVED, "`Lower` edited");
+    let mut other = reopened(&s);
+    refine(&mut s);
+    builds(&s, REFINED, "`Lower` edited, then refined");
+    refine(&mut other);
+    builds(&other, REFINED, "`Lower` edited, saved, opened, then refined");
+}

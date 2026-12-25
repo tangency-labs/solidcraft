@@ -178,6 +178,7 @@ fn feature_renamed(f: &Feature, model: &Model) -> Option<Feature> {
     }
     let mut new: Feature = serde_json::from_value(v).ok()?;
     new.old_cap_names = kept.into_iter().collect();
+    new.kind.keep_named_outside(&f.kind);
     (new != *f).then_some(new)
 }
 

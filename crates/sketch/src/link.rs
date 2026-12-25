@@ -3148,18 +3148,8 @@ impl Sketch {
         // Curves that are the same geometry as held ones are those (a junction the reading left
         // open is still made again, #20280), whatever their names say.
         let by_place: Vec<(usize, usize)> = geometric.iter().flat_map(|map| map.iter().copied().enumerate()).collect();
-        // A link to one curve of another sketch follows that curve by its id, so its one curve is
-        // the one held before however many points it was given or lost. One of the same number of
-        // points is updated in place above. Where the source was picked anew (Repair Link) the
-        // curve stands for the old one, but nothing says that it runs the same way.
-        let one_curve = one_for_one
-            && curves.len() == 1
-            && lay.curves.len() == 1
-            && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
         let (identities, by) = if geometric.is_some() {
             (by_place.as_slice(), rebuild::PairedBy::Edge)
-        } else if one_curve {
-            ([(0, 0)].as_slice(), if picked { rebuild::PairedBy::Edge } else { rebuild::PairedBy::SketchCurve })
         } else {
             (identities, if by_face { rebuild::PairedBy::Face } else { rebuild::PairedBy::Edge })
         };
@@ -3171,6 +3161,24 @@ impl Sketch {
             loops::depths(cur, &old).zip(loops::depths(&lay.curves, &lay.pts))
         });
         let cur = cur.as_deref().filter(|_| depths.is_some() || !(ambiguous || unmatched));
+        // A link to one curve of another sketch follows that curve by its id, so while it reads as
+        // a spline, its one spline is the one held before however many points it was given or
+        // lost. One of the same number of points is updated in place above. Where the source was
+        // picked anew (Repair Link) the spline stands for the old one, but nothing says that it
+        // runs the same way. A spline that is now a line, or the other way round, is another
+        // curve: what is constrained on it may not fit it. So is one whose new ids the design uses
+        // already ([`Sketch::new_ids_named`]).
+        let one_spline = one_for_one
+            && geometric.is_none()
+            && matches!(cur, Some([LCurve::Spline(..)]))
+            && matches!(lay.curves.as_slice(), [LCurve::Spline(..)])
+            && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }))
+            && !self.new_ids_named(id, &lay, &points, &curves, cur);
+        let (identities, by) = match (one_spline, picked) {
+            (false, _) => (identities, by),
+            (true, false) => ([(0, 0)].as_slice(), rebuild::PairedBy::SketchCurve),
+            (true, true) => ([(0, 0)].as_slice(), rebuild::PairedBy::PickedCurve),
+        };
         self.rebuild_link(id, &lay, &points, &curves, cur, if one_for_one { identities } else { &[] }, by, depths.as_ref())?;
         // What the rebuild could not move to a matching new entity went: those constraints are
         // reported, so the sketch's warning can name them.

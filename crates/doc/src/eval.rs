@@ -5689,6 +5689,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     {
         "sketch-curves-unnamed".hash(&mut h);
     }
+    // A projection whose new ids the rest of the design names is made anew rather than kept
+    // ([`crate::projected_ids`]): a sketch that may do so is another result.
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && !sketch.named_outside.0.is_empty()
+    {
+        ("projection-ids-named", &sketch.named_outside.0).hash(&mut h);
+    }
     // A plane's offset or origin like `1 - w` reads its bare number in the design's unit, where
     // it read millimetres before #31221: in a design in other units, a saved feature holding such
     // a plane rebuilds once, so a design saved before opens showing its saved model and says what
