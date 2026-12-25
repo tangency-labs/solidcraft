@@ -121,15 +121,13 @@ enum Turned<'a> {
 ///   transform and [`crate::boolean::union_all`].
 pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
     let skipped = AtomicBool::new(false);
-    let plain = || swept_whole(body, motion, Turned::Refused(&skipped));
-    let why = match crate::session::settling_crossings(plain) {
+    let settled = |turned| crate::session::settling_crossings(|| swept_whole(body, motion, turned));
+    let why = match settled(Turned::Refused(&skipped)) {
         Err(why) if !stops(&why) && skipped.load(Ordering::Relaxed) => why,
         swept => return swept,
     };
     let failed = crate::session::failed_so_far();
-    // (each way takes several unions, so by one reading alone: the one tried last)
-    let ways = || swept_whole(body, motion, Turned::Taken);
-    match crate::session::without_crossings(ways) {
+    match settled(Turned::Taken) {
         Err(e) if !stops(&e) => {
             crate::session::failure_back(failed);
             Err(why)
