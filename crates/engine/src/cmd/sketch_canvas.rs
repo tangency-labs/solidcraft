@@ -186,6 +186,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
         pixels: file.stored,
         // A photo stored on its side shows upright, as every viewer shows it (#19112).
         orientation: file.orientation,
+        perspective: None,
         plane,
         center,
         width,
@@ -233,7 +234,7 @@ fn add_decal(s: &mut Session, p: &Value) -> Result<Value> {
     make(s, &q, cmd, true)
 }
 
-fn find(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
+pub(super) fn find(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
     let key = match p.get("canvas") {
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::String(x)) => x.clone(),
@@ -243,7 +244,7 @@ fn find(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
 }
 
 /// A locked canvas (#12310) keeps its place and is not deleted: the refusal names it.
-fn refuse_locked(s: &Session, i: usize, cmd: &str) -> Result<()> {
+pub(super) fn refuse_locked(s: &Session, i: usize, cmd: &str) -> Result<()> {
     match s.doc.canvases.get(i) {
         Some(c) if c.locked => Err(bad(cmd, locked_reason(c))),
         _ => Ok(()),
@@ -256,7 +257,7 @@ pub(crate) fn locked_reason(c: &Canvas) -> String {
 }
 
 /// An anchored canvas's sketch places and sizes it: the refusal of a change that would.
-fn refuse_anchored(s: &Session, i: usize, cmd: &str) -> Result<()> {
+pub(super) fn refuse_anchored(s: &Session, i: usize, cmd: &str) -> Result<()> {
     match s.doc.canvases.get(i) {
         Some(c) if c.anchor.is_some() => Err(bad(cmd, format!("{} follows points of a sketch: change that sketch, or clear `anchor` first", c.name))),
         _ => Ok(()),

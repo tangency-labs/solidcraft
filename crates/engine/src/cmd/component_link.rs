@@ -2003,7 +2003,14 @@ impl SourceImages {
 }
 
 fn picture_digest(canvas: &solidcraft_doc::canvas::Canvas) -> u64 {
-    digest(&(&canvas.format, &canvas.data, canvas.pixels))
+    let photo = digest(&(&canvas.format, &canvas.data, canvas.pixels));
+    let Some((corners, size)) = laid_flat(canvas) else { return photo };
+    digest(&(photo, corners.map(|p| [p.x, p.y].map(f64::to_bits)), size.map(f64::to_bits)))
+}
+
+/// How `canvas` lays its photo flat (#39296): the rectangle's corners in it, and its size.
+fn laid_flat(canvas: &solidcraft_doc::canvas::Canvas) -> Option<([cad_values::Vec2; 4], [f64; 2])> {
+    canvas.perspective.as_ref().map(|p| (p.corners, [p.width, p.height]))
 }
 
 #[cfg(test)]
@@ -5637,7 +5644,7 @@ fn reconcile_design_images(s: &mut Session, comp: u64, component: &str, images: 
         let Some((_, here)) = brought.iter().find(|(source, _)| *source == image.id) else { continue };
         let Some(at) = s.doc.canvases.iter().position(|c| c.id == *here && c.component == comp) else { continue };
         let old = &s.doc.canvases[at];
-        if (&old.format, &old.data, old.pixels) == (&image.format, &image.data, image.pixels) {
+        if (&old.format, &old.data, old.pixels, laid_flat(old)) == (&image.format, &image.data, image.pixels, laid_flat(&image)) {
             continue;
         }
         (image.id, image.component, image.visible, image.locked) = (old.id, comp, old.visible, old.locked);

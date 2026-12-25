@@ -14,7 +14,10 @@ use crate::ui_kit;
 use crate::viewport::Proj;
 use solidcraft_engine::cmd::{PreparedTrace, TracePlacement};
 use solidcraft_engine::doc::ids::ObjectId;
-use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
+use solidcraft_engine::doc::{
+    blob::Blob,
+    canvas::{Canvas, CanvasPerspective},
+};
 use solidcraft_theme::Tokens;
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -97,9 +100,12 @@ fn regions_match(candidate: &RegionMask, previous: &RegionMask, width: usize) ->
     previous.pixels.get(index) == Some(&1) && candidate.pixels.get(previous_index) == Some(&1)
 }
 
+/// What a prepared picture was read from: the photo, and how it is laid flat.
+type Source = (Blob, Option<CanvasPerspective>);
+
 #[derive(Debug, Default)]
 struct TracePreview {
-    source: Option<Blob>,
+    source: Option<Source>,
     prepared: Option<Arc<PreparedTrace>>,
     masks: Vec<RegionMask>,
     applied: Option<u64>,
@@ -121,7 +127,7 @@ struct TraceResult {
     duplicate_of: Vec<Option<usize>>,
     selection: Option<ResolvedSelection>,
     limit_reached: bool,
-    source: Blob,
+    source: Source,
     prepared: Option<Arc<PreparedTrace>>,
     masks: Vec<RegionMask>,
     error: bool,
@@ -163,6 +169,10 @@ fn preview_key(c: &Canvas, frame: Option<[Vec2; 4]>, regions: &[([f64; 2], f64)]
     resolution.hash(&mut h);
     c.bytes().as_ptr().hash(&mut h);
     c.bytes().len().hash(&mut h);
+    if let Some(flat) = &c.perspective {
+        let sides = flat.corners.iter().flat_map(|p| [p.x, p.y]).chain([flat.width, flat.height]);
+        sides.for_each(|v| v.to_bits().hash(&mut h));
+    }
     c.flip.hash(&mut h);
     for v in [c.center.x, c.center.y, c.width, c.angle] {
         v.to_bits().hash(&mut h);
@@ -189,15 +199,13 @@ fn compute_trace(
     resolution: u32,
 ) -> TraceResult {
     let started = web_time::Instant::now();
-    let prepared = prepared
-        .filter(|image| image.resolution() == resolution)
-        .or_else(|| PreparedTrace::with_resolution(c.bytes(), c.orientation, resolution).map(Arc::new));
+    let prepared = prepared.filter(|image| image.resolution() == resolution).or_else(|| PreparedTrace::of(&c, resolution).map(Arc::new));
     let mut result = TraceResult {
         elapsed_ms: 0.0,
         duplicate_of: Vec::new(),
         selection: None,
         limit_reached: false,
-        source: c.data.clone(),
+        source: (c.data.clone(), c.perspective.clone()),
         prepared,
         masks: Vec::new(),
         error: false,
@@ -487,7 +495,7 @@ fn update_trace(app: &SolveApp, ctx: &egui::Context, panel: &mut crate::browser:
         }
         return;
     }
-    let same_source = cache.source.as_ref().is_some_and(|b| std::ptr::eq(b.as_bytes(), c.bytes()))
+    let same_source = cache.source.as_ref().is_some_and(|(photo, flat)| std::ptr::eq(photo.as_bytes(), c.bytes()) && *flat == c.perspective)
         && cache.prepared.as_ref().is_some_and(|image| image.resolution() == panel.trace_state.resolution);
     let prepared = same_source.then(|| cache.prepared.clone()).flatten();
     let old = if same_source { cache.masks.clone() } else { Vec::new() };

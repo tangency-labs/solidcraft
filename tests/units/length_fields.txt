@@ -25,6 +25,8 @@ canvas.insert .plane<CanvasPlane>.face Point3
 canvas.insert .plane<CanvasPlane>.origin Point3
 canvas.straighten .a Point2
 canvas.straighten .b Point2
+canvas.straighten_perspective .height LengthExpr
+canvas.straighten_perspective .width LengthExpr
 canvas.to_sketch .at<TracePoints> Point2
 canvas.to_sketch .at<TracePoints>[] Point2
 canvas.to_sketch .regions[]<TraceRegion>.at Point2

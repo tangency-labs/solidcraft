@@ -1,5 +1,6 @@
 //! Contracts and result types for the commands in `cmd/sketch_canvas.rs`: `canvas.insert`,
-//! `canvas.decal`, `canvas.edit`, `canvas.calibrate`, `canvas.straighten`, `canvas.delete` and
+//! `canvas.decal`, `canvas.edit`, `canvas.calibrate`, `canvas.straighten`,
+//! `canvas.straighten_perspective`, `canvas.delete` and
 //! `canvas.frame_sketch`, and for `canvas.to_sketch` in `cmd/canvas_sketch.rs`.
 //!
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
@@ -303,6 +304,78 @@ impl JsonSchema for StraightenAngle {
         json_schema!({
             "description": "A direction in degrees from the plane's x axis, counter-clockwise: 0 horizontal, 90 vertical (below 1 000 000 000 in size).",
             "type": "number", "exclusiveMinimum": -1e9, "exclusiveMaximum": 1e9
+        })
+    }
+}
+
+/// Lay a photo taken at an angle flat on its canvas: the corners of a rectangle of known size in it
+/// say how the camera saw its plane, and the canvas shows that plane from straight above, true to
+/// size. The photo stays in the design. Only right for things lying in the rectangle's plane; lens
+/// distortion is not corrected. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = perspective_required)]
+pub struct CanvasStraightenPerspectiveParams {
+    /// The canvas, by id or name.
+    // Optional in the types and required in the schema, as `face` above.
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CanvasRef")]
+    pub canvas: Option<CanvasRef>,
+    /// The rectangle's corners in the picture, or null to show the photo as it was taken, at the
+    /// size it had.
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PictureCorners")]
+    pub corners: Option<PictureCorners>,
+    /// The rectangle's true size along its first two corners, with `corners`. An expression is
+    /// read once: the canvas does not follow its parameters.
+    #[serde(default)]
+    pub width: Option<LengthExpr>,
+    /// Its true size the other way, read as `width` is.
+    #[serde(default)]
+    pub height: Option<LengthExpr>,
+}
+
+/// `canvas.straighten_perspective`'s `corners`: four points of the picture, or null.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PictureCorners(pub Option<[cad_values::Vec2; 4]>);
+
+/// The four points of a picture `v` lists, or why it doesn't.
+pub(crate) fn picture_corners(v: &Value) -> Result<[cad_values::Vec2; 4], &'static str> {
+    const FORMS: &str = "must be four points [x, y] of numbers, in pixels of the picture, or null";
+    let corners: Option<Vec<_>> = v.as_array().ok_or(FORMS)?.iter().map(params::vec2).collect();
+    corners.and_then(|c| c.try_into().ok()).ok_or(FORMS)
+}
+
+impl<'de> Deserialize<'de> for PictureCorners {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Null => Ok(PictureCorners(None)),
+            v => picture_corners(&v).map(|c| PictureCorners(Some(c))).map_err(D::Error::custom),
+        }
+    }
+}
+
+impl JsonSchema for PictureCorners {
+    fn schema_name() -> Cow<'static, str> {
+        "PictureCorners".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let pixel = json!({"type": "number", "minimum": 0, "exclusiveMaximum": 1e9});
+        json_schema!({
+            "description": "The four corners of a rectangle in the picture, one after another round it, the first two along its width: [x, y] or {\"x\", \"y\"} in pixels of the picture as shown, from its top-left corner with y down. Null takes the straightening back.",
+            "anyOf": [
+                {
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            {"type": "array", "items": pixel, "minItems": 2, "maxItems": 2},
+                            {"type": "object", "properties": {"x": pixel, "y": pixel}, "required": ["x", "y"]}
+                        ]
+                    },
+                    "minItems": 4,
+                    "maxItems": 4
+                },
+                {"type": "null"}
+            ]
         })
     }
 }
@@ -657,6 +730,18 @@ fn straighten_required(schema: &mut Schema) {
     }
 }
 
+/// The canvas and its corners, and the rectangle's size unless the straightening is taken back.
+fn perspective_required(schema: &mut Schema) {
+    for key in ["canvas", "corners"] {
+        require(schema, key);
+    }
+    let sized = json!({
+        "required": ["width", "height"],
+        "properties": {"width": {"not": {"type": "null"}}, "height": {"not": {"type": "null"}}}
+    });
+    schema.insert("anyOf".into(), json!([{"properties": {"corners": {"type": "null"}}}, sized]));
+}
+
 fn calibrate_required(schema: &mut Schema) {
     for key in ["canvas", "a", "b", "distance"] {
         require(schema, key);
@@ -729,6 +814,37 @@ pub struct CanvasStraightened {
     pub angle: f64,
     /// How far it turned, in degrees, counter-clockwise; above -90, at most 90.
     pub turned: f64,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `canvas.straighten_perspective` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CanvasPerspectiveStraightened {
+    /// The canvas's id.
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
+    /// The size in pixels of the picture it shows now, [width, height].
+    pub pixels: [u32; 2],
+    /// The rectangle's true width, in mm. This and the rest are left out when the straightening
+    /// was taken back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    /// Its true height, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
+    /// From a pixel (x, y) of the photo to the rectangle's plane, nine numbers by rows, the last
+    /// 1: times (x, y, 1) it gives (u, v, w), and the point (u / w, v / w) in mm, x along the
+    /// width and y up from the first corner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<[f64; 9]>,
+    /// How far a corner moves on the plane, in mm, when its click is half a pixel off in both x
+    /// and y: the largest of the four. It judges the picking alone, not the whole measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pick_precision_mm: Option<f64>,
+    /// What the straightened picture leaves out or shows more coarsely.
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

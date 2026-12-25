@@ -3,12 +3,16 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use cad_values::Vec3;
 use egui::{Color32, Mesh, Shape, TextureHandle, TextureId, pos2};
+use solidcraft_engine::cmd::straightened_view;
 use solidcraft_engine::doc::ids::ObjectId;
-use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
+use solidcraft_engine::doc::{
+    blob::Blob,
+    canvas::{Canvas, CanvasPerspective},
+};
 
 use crate::SolveApp;
 use crate::gpu::GpuImage;
@@ -28,7 +32,16 @@ struct Cached {
     /// The orientation the pixels were turned by (#19112): a canvas can share its data with one turned
     /// otherwise (another open document's, or one saved before orientations were).
     orientation: u8,
-    decoded: Option<Decoded>,
+    /// How the photo is laid flat (#39296).
+    perspective: Option<CanvasPerspective>,
+    picture: Picture,
+}
+
+/// A canvas's picture for the view.
+enum Picture {
+    Ready(Option<Decoded>),
+    /// Being laid flat on a thread of its own: nothing shows until it is there.
+    Working(mpsc::Receiver<Option<image::RgbaImage>>),
 }
 
 thread_local! {
@@ -69,29 +82,84 @@ fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
     }
 }
 
-/// `c`'s picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a side.
+/// `c`'s picture as it shows, at most `MAX_SIDE` on a side: decoded and turned by its orientation
+/// (#19112). One taken at an angle is laid flat on a thread of its own, and is `None` until that
+/// is done ([`preparing`]).
 fn pixels(c: &Canvas) -> Option<Decoded> {
     PIXELS.with(|m| {
         let mut m = m.borrow_mut();
-        if let Some(cached) = m.get(&c.id)
+        if let Some(cached) = m.get_mut(&c.id)
             && std::ptr::eq(cached.data.as_bytes(), c.bytes())
             && cached.orientation == c.orientation
+            && cached.perspective == c.perspective
         {
-            return cached.decoded.clone();
+            return cached.picture.shown();
         }
-        let d = decode_reference(c.bytes()).map(|mut i| {
-            solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
-            let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
-            let rgba = i.to_rgba8();
-            let v = VERSION.with(|v| {
-                v.set(v.get() + 1);
-                v.get()
-            });
-            (v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
-        });
-        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone() });
-        d
+        let mut picture = if c.straightened().is_some() {
+            laid_flat(c)
+        } else {
+            Picture::Ready(decode_reference(c.bytes()).map(|mut i| {
+                solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
+                let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
+                decoded(i.to_rgba8())
+            }))
+        };
+        let shown = picture.shown();
+        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, perspective: c.perspective.clone(), picture });
+        shown
     })
+}
+
+impl Picture {
+    /// The pixels, taken over from the thread that made them once it is done.
+    fn shown(&mut self) -> Option<Decoded> {
+        if let Picture::Working(done) = self {
+            match done.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => *self = Picture::Ready(None),
+                Ok(picture) => *self = Picture::Ready(picture.map(decoded)),
+            }
+        }
+        match self {
+            Picture::Ready(decoded) => decoded.clone(),
+            Picture::Working(_) => None,
+        }
+    }
+}
+
+/// `c`'s photo being laid flat beside the window (#39296). Without a thread for it, as in the
+/// browser, it is done here.
+fn laid_flat(c: &Canvas) -> Picture {
+    let (tx, rx) = mpsc::channel();
+    let photo = c.clone();
+    let work = move || {
+        let _ = tx.send(straightened_view(&photo, MAX_SIDE));
+    };
+    match crate::worker::spawn("canvas-straighten", work) {
+        Ok(()) => Picture::Working(rx),
+        Err(_) => Picture::Ready(straightened_view(c, MAX_SIDE).map(decoded)),
+    }
+}
+
+/// `rgba` as a new version of a canvas's pixels.
+fn decoded(rgba: image::RgbaImage) -> Decoded {
+    let version = VERSION.with(|v| {
+        v.set(v.get() + 1);
+        v.get()
+    });
+    (version, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
+}
+
+/// Whether a visible canvas's photo is still being laid flat, started now if it wasn't: the view
+/// is drawn again until it is there, and a screenshot waits for it.
+pub(crate) fn preparing(app: &SolveApp) -> bool {
+    let working = |c: &Canvas| {
+        pixels(c);
+        PIXELS.with(|m| m.borrow().get(&c.id).is_some_and(|cached| matches!(cached.picture, Picture::Working(_))))
+    };
+    let shown = app.session.doc.canvases.iter().filter(|c| c.perspective.is_some() && c.visible && c.opacity > 0.0);
+    // Each is started, not only the first.
+    shown.filter(|c| working(c)).count() > 0
 }
 
 fn forget_removed(app: &SolveApp) {
@@ -387,8 +455,12 @@ fn paint_quad(painter: &egui::Painter, proj: &Proj, corners: [Vec3; 4], region: 
     }
 }
 
-/// CPU viewport only: the images over the rendered model.
+/// CPU viewport only: the images over the rendered model. Either viewport is drawn again while a
+/// photo is being laid flat.
 pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
+    if preparing(app) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
     if app.viewport.gpu.is_some() {
         return;
     }
