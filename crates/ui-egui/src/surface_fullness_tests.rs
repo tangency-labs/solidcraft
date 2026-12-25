@@ -1,5 +1,5 @@
-//! Fullness in the Patch and Boundary Surface windows: when each row shows, what it
-//! sends, and saved features opened and closed.
+//! Fullness in the Patch and Boundary Surface windows: when the row shows, what it sends, and saved
+//! features opened and closed.
 
 use crate::dialogs::{Dialog, Kind, apply_commands, edge_sel, face_sel};
 use crate::dialogs_surface::Surf;
@@ -242,26 +242,23 @@ fn saved_fullness_shows_and_stays() {
     let patch = |g: &str, crown: f64| ("surface.patch", json!({"body":"Walls","edges":RIM,"continuity":g,"crown":crown}));
     let boundary = |ids: &[&str], g: &str, crown: f64| ("surface.boundary", json!({"sketch":"Loop","curves":ids,"continuity":g,"crown":crown}));
     let all = ["s1", "s2", "s3", "s4"];
-    let one: &[&str] = &["ui.fullness"];
-    let cases: [(fn() -> Harness, (&str, Value), &[&str]); 7] = [
-        (walls, patch("g1", 0.0), one),
-        (walls, patch("g1", -0.2), one),
-        (walls, patch("g0", 0.2), one),
-        (walls, ("surface.patch", json!({"sketch":"Base","crown":0.5})), one),
-        (sketched_loop, boundary(&all, "g1", 0.0), one),
-        (sketched_loop, boundary(&all, "g0", -0.3), one),
-        (sketched_loop, boundary(&["s1", "s3"], "g0", 1.0), one),
+    let cases: [(fn() -> Harness, (&str, Value)); 7] = [
+        (walls, patch("g1", 0.0)),
+        (walls, patch("g1", -0.2)),
+        (walls, patch("g0", 0.2)),
+        (walls, ("surface.patch", json!({"sketch":"Base","crown":0.5}))),
+        (sketched_loop, boundary(&all, "g1", 0.0)),
+        (sketched_loop, boundary(&all, "g0", -0.3)),
+        (sketched_loop, boundary(&["s1", "s3"], "g0", 1.0)),
     ];
-    for (model, (command, mut params), rows) in cases {
+    for (model, (command, mut params)) in cases {
         params["name"] = json!("Skin");
         let what = format!("{command} {params}");
         let mut h = model();
         h.app.run(command, params).unwrap_or_else(|e| panic!("{what}: {e}"));
         let before = (saved(&h), size(&h));
         edit(&mut h);
-        for row in ["ui.fullness", "ui.start_fullness", "ui.end_fullness"] {
-            assert_eq!(shown(row), rows.contains(&row), "{what}: {row}");
-        }
+        assert!(shown("ui.fullness"), "{what}");
         assert!(!dialog(&mut h).extra.contains_key("crown"), "{what}: the row has it");
         ok(&mut h);
         assert_eq!(saved(&h), before.0, "{what}");

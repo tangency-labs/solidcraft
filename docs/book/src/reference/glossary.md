@@ -575,12 +575,10 @@ The three face picks are a side, the end to round and the opposite side, in that
 How far a surface swells beyond the plain one: 0 is the plain surface, more is fuller, less is
 flatter.
 
-On a loft each end has its own, and it counts where that end is Tangent (G1) or higher. On a patch
-or a boundary surface one value moves the middle.
+On a patch or a boundary surface it moves the middle and leaves the picked edges where they are.
 
-- **In SolidCraft:** the **Fullness**, **Start fullness** and **End fullness** rows of Surface Loft,
-  Patch and Boundary Surface; the `crown` parameter of `surface.loft`, `surface.patch` and
-  `surface.boundary`, from -0.9 to 3.
+- **In SolidCraft:** the **Fullness** row of Patch and Boundary Surface; the `crown` parameter of
+  `surface.patch` and `surface.boundary`, from -0.9 to 3, and of `surface.loft`, one for each end.
 - **Don't use:** crown (in the window), tension, tangent weight.
 - **Elsewhere:** bulge, crown, tangent length, tangent magnitude.
 - **For translators:** how full or rounded the shape is, not how much of something is filled in, and

@@ -1172,7 +1172,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Direction" | "pattern.start_point" => return None, // segmented buttons, labelled by each choice
         "ui.pattern_distance_type" if command == "solid.pattern.path" => return None, // Spacing | Extent
         "Target" if command == "mesh.reduce" => return None, // segmented target modes
-        "ui.fair_strength" | "ui.fair_iterations" | "ui.fullness" | "ui.start_fullness" | "ui.end_fullness" => return None,
+        "ui.fair_strength" | "ui.fair_iterations" => return None,
         "Size" if matches!(command, "solid.cylinder" | "solid.sphere" | "solid.cone") => return None, // Diameter | Radius
         "Continuity" | "Start continuity" | "End continuity" | "Corners" | "Cells" | "Profile" => return None,
         "Operation" if command == "solid.mirror" => return None,
