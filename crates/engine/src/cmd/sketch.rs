@@ -955,15 +955,23 @@ fn shrank_to_point(before: f64, after: f64) -> bool {
 /// The first line or circle that solving `before` into `after` shrank to a point: longer (or
 /// wider) than 1e-3 before and shorter than 1e-5 after. A length a dimension asks for is never
 /// that short. 1e-6 let a side squeezed to 1.2e-6 by one solve through, and the next solve
-/// took it the rest of the way.
+/// took it the rest of the way. An arc is judged twice, by its radius and by its length, each
+/// against its own size before: an arc whose sweep closes up has both ends on one point, whatever
+/// its radius, and an arc that was a hair long still loses its radius to nothing.
 fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
-    let size = |sk: &Sketch, i: usize| match sk.curves.get(i).map(|c| &c.kind) {
-        Some(CurveKind::Line { .. }) => line_pts(sk, i).map(|(a, b)| a.dist(b)),
-        Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => sk.radius(i),
-        _ => None,
+    let sizes = |sk: &Sketch, i: usize| -> [Option<f64>; 2] {
+        match sk.curves.get(i).map(|c| &c.kind) {
+            Some(CurveKind::Line { .. }) => [line_pts(sk, i).map(|(a, b)| a.dist(b)), None],
+            Some(CurveKind::Arc { .. }) => [sk.radius(i), arc_len(sk, i)],
+            Some(CurveKind::Circle { .. }) => [sk.radius(i), None],
+            _ => [None; 2],
+        }
     };
     (0..before.curves.len().min(after.curves.len()))
-        .find(|&i| matches!((size(before, i), size(after, i)), (Some(b), Some(a)) if shrank_to_point(b, a)))
+        .find(|&i| {
+            let (b, a) = (sizes(before, i), sizes(after, i));
+            b.iter().zip(&a).any(|pair| matches!(pair, (Some(b), Some(a)) if shrank_to_point(*b, *a)))
+        })
         .and_then(|i| after.curves.get(i).map(|c| c.id.clone()))
 }
 

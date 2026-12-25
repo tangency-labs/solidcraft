@@ -13816,6 +13816,107 @@ fn a_spacing_edit_of_a_pattern_listing_a_part_around_another_keeps_its_copies_an
     assert!(s.doc.assembly.joints.iter().any(|j| j.name == "Pin"), "the joint on a copy stays");
 }
 
+/// #34928: a rectangular, circular or path pattern of a part's two placements, edited with the
+/// placements picked (as the Pattern window sends an edit of a pattern that copies from placements
+/// it names): sent both again, it keeps its listings, its copies' ids and a joint on a copy; sent
+/// only the first, the second's copies go and the first's stay, with the joint; sent the first and
+/// a third placement instead of the second, the third's copies replace the second's and the
+/// first's stay, with the joint. Before, an
+/// edit of a pattern of components took no placements (`finish_pattern` placed them once, so the
+/// redefine was refused), and the window sent the part's name, which kept both placements' copies.
+#[test]
+fn editing_a_pattern_of_two_placements_of_one_part_by_its_picks_removes_or_swaps_one() {
+    for kind in ["rectangular", "circular", "path"] {
+        let (mut s, _, component, first, second) = shaft_placed_twice_one_on_a_slider();
+        let third = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 300, 0]}))["occurrence"].as_u64().unwrap();
+        let (command, params) = match kind {
+            "rectangular" => ("solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 3, "spacing1": 104})),
+            "circular" => ("solid.pattern.circular", json!({"axis": "Z", "count": 3})),
+            _ => {
+                let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [300, 0]]}));
+                run(&mut s, "sketch.finish", json!({}));
+                ("solid.pattern.path", json!({"path_sketch": sk, "path": ["l1"], "count": 3, "distance": 100}))
+            }
+        };
+        let picked = |picks: Value| {
+            let mut p = params.clone();
+            p["occurrences"] = picks;
+            p
+        };
+        let mut made = picked(json!([[first], [second]]));
+        made["name"] = json!("Shafts");
+        let feature = run(&mut s, command, made)["feature"].as_u64().unwrap_or_else(|| panic!("{kind}: a timeline feature"));
+        let listed = |s: &Session| match s.doc.feature(feature).map(|f| &f.kind) {
+            Some(solidcraft_doc::FeatureKind::Pattern { components, .. }) => components.clone(),
+            _ => Vec::new(),
+        };
+        // The placement each copy follows, block by block.
+        let followed = |s: &Session| {
+            let lineage = s.doc.pattern_occurrence_seeds();
+            pattern_copies(&s.doc, feature).iter().map(|copy| lineage.get(copy).copied()).collect::<Vec<_>>()
+        };
+        let copies = pattern_copies(&s.doc, feature);
+        assert_eq!(followed(&s), [Some(first), Some(first), Some(second), Some(second)], "{kind}");
+        run(&mut s, "joint.as_built", json!({"type": "rigid", "a": first, "b": copies[0], "name": "Pin"}));
+        let pinned = |s: &Session| s.doc.assembly.joints.iter().any(|j| j.name == "Pin");
+        let redefine = |s: &mut Session, picks: Value| {
+            run(s, "timeline.redefine", json!({"feature": feature, "command": command, "params": picked(picks)}));
+        };
+
+        // Both placements sent again: nothing changes.
+        redefine(&mut s, json!([[first], [second]]));
+        assert_eq!((listed(&s), pattern_seeds_of(&s.doc, feature)), (vec![component, component], vec![first, second]), "{kind}");
+        assert_eq!(pattern_copies(&s.doc, feature), copies, "{kind}: the edit keeps the copies' ids");
+        assert!(pinned(&s), "{kind}: the joint on a copy stays");
+
+        // The second placement removed: its copies go, the first's stay with their joint.
+        redefine(&mut s, json!([[first]]));
+        assert_eq!(listed(&s), [component], "{kind}");
+        assert_eq!(pattern_copies(&s.doc, feature), copies[..2], "{kind}: the first placement's copies stay");
+        assert_eq!(followed(&s), [Some(first), Some(first)], "{kind}");
+        assert!(copies[2..].iter().all(|copy| s.doc.occurrences.iter().all(|o| o.id != *copy)), "{kind}: the second's copies are gone");
+        assert!(pinned(&s), "{kind}: the joint on the first's copy stays");
+
+        // Back to both, then the second swapped for the third: the third's copies, not the second's.
+        redefine(&mut s, json!([[first], [second]]));
+        assert_eq!(followed(&s), [Some(first), Some(first), Some(second), Some(second)], "{kind}");
+        redefine(&mut s, json!([[first], [third]]));
+        assert_eq!((listed(&s), pattern_seeds_of(&s.doc, feature)), (vec![component, component], vec![first, third]), "{kind}");
+        assert_eq!(followed(&s), [Some(first), Some(first), Some(third), Some(third)], "{kind}");
+        let placed = s.doc.occurrences.iter().filter(|o| o.component == component).count();
+        assert_eq!(placed, 3 + 4, "{kind}: three placements and four copies, none of the second's left");
+        assert_eq!(pattern_copies(&s.doc, feature)[..2], copies[..2], "{kind}: the first placement's copies stay through the swap");
+        assert!(pinned(&s), "{kind}: the joint on the first's copy stays through the swap");
+        if kind != "circular" {
+            let now = pattern_copies(&s.doc, feature);
+            for (kept, new) in [(now[0], now[2]), (now[1], now[3])] {
+                let (step, new_step) = (placed_x(&s, kept) - placed_x(&s, first), placed_x(&s, new) - placed_x(&s, third));
+                assert!((step - new_step).abs() < 1e-9, "{kind}: the third's copies step as the first's: {step} and {new_step}");
+            }
+        }
+
+        // The first swapped for the second: the third keeps its copies, now after the second's.
+        let thirds = pattern_copies(&s.doc, feature)[2..].to_vec();
+        redefine(&mut s, json!([[second], [third]]));
+        assert_eq!(followed(&s), [Some(second), Some(second), Some(third), Some(third)], "{kind}");
+        assert_eq!(pattern_copies(&s.doc, feature)[2..], thirds, "{kind}: the third's copies stay");
+        assert!(!pinned(&s), "{kind}: the joint goes with the first's copies");
+
+        // A placement added while the count changes: every copy is placed again.
+        let mut more = picked(json!([[second], [third], [first]]));
+        more[match kind {
+            "rectangular" => "count1",
+            _ => "count",
+        }] = json!(4);
+        run(&mut s, "timeline.redefine", json!({"feature": feature, "command": command, "params": more}));
+        let seeds = [second, third, first].into_iter().flat_map(|seed| [Some(seed); 3]).collect::<Vec<_>>();
+        assert_eq!(followed(&s), seeds, "{kind}");
+        let placed = s.doc.occurrences.iter().filter(|o| o.component == component).count();
+        assert_eq!(placed, 3 + 9, "{kind}: three placements and nine copies");
+    }
+}
+
 /// #34451: a pattern of a pattern that copies two placements of one part (one grounded, one on
 /// the slider) ties each chained copy to the placement its source follows: the copies of the
 /// first placement and of its copy stay put with no degree of freedom, those of the second and its
