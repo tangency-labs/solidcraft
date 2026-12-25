@@ -3646,6 +3646,20 @@ impl Dialog {
         }
     }
 
+    /// Whether the note `id` can still be about the active input: a reason of
+    /// [`Dialog::refusal_note`] only while that input takes what the reason lists, any other note
+    /// always.
+    fn refusal_fits(&self, id: &str) -> bool {
+        let takes = match id {
+            "dialog.refused_flat_face_axis" | "dialog.refused_axis" => AXIS_PICKS,
+            "dialog.refused_direction" => AXES | EDGES,
+            "dialog.refused_plane" => PLANES | PLANAR_FACES,
+            "dialog.refused_flat_face" => PLANAR_FACES,
+            _ => return true,
+        };
+        self.active_input().is_some_and(|i| i.accept == takes)
+    }
+
     /// Esc on a dialog that has accumulated places (Move/Copy's point to point "To", a surface's
     /// "Keep" points): the first press empties those lists and keeps the dialog open, so the
     /// places just picked are cancellable without losing the dialog (#24375); the next press
@@ -7131,6 +7145,11 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     if d.error.is_none() && app.preview.error.is_none() {
         ui.data_mut(|m| m.remove::<String>(shown_id));
     }
+    // The form can make another field the active one (a pattern's type or objects): the
+    // reason a click was refused was the old field's, so it goes (#39317).
+    if d.pick_refused.is_some_and(|id| !d.refusal_fits(id)) {
+        d.pick_refused = None;
+    }
     // A click the waiting pick field does not take: what that field is for, plainly (#10428).
     // Under the fold in a short window, a new note scrolls into view once, as a refusal does.
     let note_shown_id = egui::Id::unique("sc_dialog_pick_refused_shown");
@@ -9693,6 +9712,7 @@ pub(crate) fn right_click(app: &mut SolveApp) {
                     Some(i) => {
                         d.active = i;
                         d.error = None;
+                        d.pick_refused = None;
                     }
                     None => d.confirm = true,
                 }

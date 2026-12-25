@@ -496,6 +496,26 @@ fn a_refused_click_in_an_axis_or_direction_field_says_why() {
     }
 }
 
+/// The reason a click was refused goes when the form puts another field in the place of the one that
+/// refused it (#39317): a pattern's Direction gives way to its Objects when their type changes.
+#[test]
+fn a_refusal_reason_goes_when_another_field_takes_its_place() {
+    let mut h = plate();
+    h.step(&json!({"start": "solid.pattern.rectangular"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Direction"}})).unwrap();
+    h.frames(2);
+    let face = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
+    h.step(&json!({"click": face})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().pick_refused, Some("dialog.refused_direction"));
+    // What a change of the objects' type leaves: the first field active, still no pick made.
+    h.app.dialog.as_mut().unwrap().active = 0;
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().pick_refused, None, "Objects does not say that it wants a direction");
+    assert!(crate::scenario::rect_of("dialog:pick_refused").is_none(), "the note is gone");
+}
+
 /// The note a refused click leaves goes once the pick field stops waiting (#10428): when a value
 /// field is clicked into, and when a marquee takes something into the field; a marquee that takes
 /// nothing leaves the field waiting and the note shown. A new note scrolls into view once.
