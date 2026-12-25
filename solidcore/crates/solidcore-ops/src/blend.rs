@@ -85,7 +85,7 @@ use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::fillet_standard_solver::p2::{
-    noting_refined_point_skins, with_ordinary_point_skins,
+    noting_ordinary_point_skins, noting_refined_point_skins, with_ordinary_point_skins,
 };
 use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{
@@ -3978,7 +3978,7 @@ fn blend_impl_tried(
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_without_knot_stops(|| {
             or_with_swept_walls(body, order, edges, || {
-                or_with_ordinary_point_skins(|| {
+                with_point_skins(body, order, kind, edges, |body, order| {
                     blend_impl_in(
                         body,
                         order,
@@ -4561,6 +4561,83 @@ where
         })
         .ok()
         .flatten(),
+    }
+}
+
+/// What `build` makes of the blend of `edges` of `body`, the skins of its rounds refined at a
+/// point end where that builds (solidcore#3750).
+///
+/// Refining is dear, and wasted on a round that is too large. So where a picked edge ends with
+/// its two faces tangent, where a round narrows to a point, the blend is built with the ordinary
+/// skins first, on a copy, and refused as too large if those are. Only where a skin was left
+/// without its refinement is it built again, with it. Refused then: what the ordinary skins gave.
+/// Any other blend is built with the refinement at once ([`or_with_ordinary_point_skins`]).
+fn with_point_skins<T>(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    build: impl Fn(&Body, Option<&crate::Order>) -> Result<T>,
+) -> Result<T> {
+    let at_tangent_end = |k: &mut Kernel, b: &mut Brep, _: &[EdgeId], picked: &[EdgeId]| {
+        Ok(chord_round_at_tangent_end(k, b, picked)?.map(|p| [p.x, p.y, p.z]))
+    };
+    let copied = if kind == Blend::Round {
+        // a question that cannot be asked, or a copy that cannot be made, refuses nothing
+        let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+        let copied = asked_of_picked("with_point_skins", body, order, edges, at_tangent_end)
+            .and_then(|_| match order {
+                Some(order) => body
+                    .copy_counted_with_order(order)
+                    .map(|(copy, mapped, seen)| (copy, Some(mapped), seen))
+                    .ok(),
+                None => body
+                    .copy_counted()
+                    .map(|(copy, seen)| (copy, None, seen))
+                    .ok(),
+            });
+        if copied.is_none() {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+        }
+        copied
+    } else {
+        None
+    };
+    let Some((copy, mapped, seen)) = copied else {
+        return or_with_ordinary_point_skins(|| build(body, order));
+    };
+    let ordinary = match noting_ordinary_point_skins(|| build(&copy, mapped.as_ref())) {
+        (
+            Err(
+                e @ (Error::Argument
+                | Error::Cancelled
+                | Error::OutOfFuel { .. }
+                | Error::ChangedMeanwhile
+                | Error::TooLarge { .. }),
+            ),
+            _,
+        ) => return Err(e),
+        (ordinary, true) => {
+            let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+            match crate::body::expecting_unchanged(body, seen, || build(body, order)) {
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    ordinary
+                }
+                made => return made,
+            }
+        }
+        (ordinary, false) => ordinary,
+    }?;
+    if body.take_from_unchanged(&copy, seen) {
+        Ok(ordinary)
+    } else {
+        Err(Error::ChangedMeanwhile)
     }
 }
 

@@ -3330,7 +3330,7 @@ fn checked_span_turn(
 std::thread_local! {
     /// What the skins fitted on this thread do at a point end, and whether one was refined.
     static POINT_SKINS: std::cell::Cell<PointSkins> =
-        const { std::cell::Cell::new(PointSkins { ordinary: false, refined: false }) };
+        const { std::cell::Cell::new(PointSkins { ordinary: false, refined: false, left_out: false }) };
 }
 
 #[derive(Clone, Copy)]
@@ -3339,18 +3339,26 @@ struct PointSkins {
     ordinary: bool,
     /// A skin with stations of its own was used since [`noting_refined_point_skins`] began.
     refined: bool,
+    /// A skin that would have taken stations of its own was left without them since
+    /// [`noting_ordinary_point_skins`] began.
+    left_out: bool,
 }
 
-/// Puts back what [`POINT_SKINS`] held, a refinement noted in between kept.
+/// Puts back what [`POINT_SKINS`] held, what was noted in between kept.
 struct RestorePointSkins(PointSkins);
 
 impl Drop for RestorePointSkins {
     fn drop(&mut self) {
-        let PointSkins { ordinary, refined } = self.0;
+        let PointSkins {
+            ordinary,
+            refined,
+            left_out,
+        } = self.0;
         POINT_SKINS.with(|c| {
             c.set(PointSkins {
                 ordinary,
                 refined: refined || c.get().refined,
+                left_out: left_out || c.get().left_out,
             });
         });
     }
@@ -3385,6 +3393,21 @@ pub fn with_ordinary_point_skins<T>(f: impl FnOnce() -> T) -> T {
         });
     });
     f()
+}
+
+/// [`with_ordinary_point_skins`], and whether a round it built has a skin at a point end that
+/// would have been refined without it.
+pub fn noting_ordinary_point_skins<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let before = POINT_SKINS.with(std::cell::Cell::get);
+    let _restore = RestorePointSkins(before);
+    POINT_SKINS.with(|c| {
+        c.set(PointSkins {
+            left_out: false,
+            ..before
+        });
+    });
+    let made = with_ordinary_point_skins(f);
+    (made, POINT_SKINS.with(std::cell::Cell::get).left_out)
 }
 
 impl CircularCrossSectionFsg {
@@ -3513,7 +3536,8 @@ impl CircularCrossSectionFsg {
         const OP: &str =
             "blend::fillet_standard_solver::p2::CircularCrossSectionFsg::create_surface";
         let radius = bound.map(|(r, _)| r);
-        let limit = if POINT_SKINS.with(std::cell::Cell::get).ordinary {
+        let ordinary = POINT_SKINS.with(std::cell::Cell::get).ordinary;
+        let limit = if ordinary {
             0
         } else {
             bound.map_or(SKIN_ROUNDS, |(_, rounds)| rounds)
@@ -3616,6 +3640,14 @@ impl CircularCrossSectionFsg {
                     }
                     return Ok(skin);
                 }
+            }
+            if ordinary && !candidates.is_empty() {
+                POINT_SKINS.with(|c| {
+                    c.set(PointSkins {
+                        left_out: true,
+                        ..c.get()
+                    });
+                });
             }
             // Only a failed fit needs to test proposed knots.
             let mut splits = Vec::new();
@@ -5725,6 +5757,10 @@ mod tests {
         assert_ne!(first, plain);
         assert_eq!(after, plain);
         assert!(!noting_refined_point_skins(|| with_ordinary_point_skins(fit)).1);
+        let ((kept, inner), outer) =
+            noting_ordinary_point_skins(|| noting_ordinary_point_skins(fit));
+        assert!(kept == plain && inner && outer);
+        assert!(!noting_ordinary_point_skins(|| ()).1);
         assert!(fit() == first, "the ordinary skin is asked for only inside");
     }
 
