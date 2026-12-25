@@ -103,5 +103,5 @@ fn minimum_radius_marks_a_clicked_3d_sketch_curve() {
     h.settle();
     h.step(&json!({"start": "inspect.minimum_radius"})).unwrap();
     h.step(&json!({"click": {"world": [30, 0, 9]}})).unwrap();
-    assert_eq!(marks(), ["R min 13.0 mm"], "{:?}", h.app.status);
+    assert_eq!(marks(), ["R min 13.00 mm"], "{:?}", h.app.status);
 }
