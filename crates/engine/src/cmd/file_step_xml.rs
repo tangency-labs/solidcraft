@@ -100,26 +100,34 @@ impl PartFiles<'_> {
 
     fn read_file(&self, below: &str) -> std::result::Result<StepFeature, (Why, Option<String>)> {
         let path = self.folder.join(below);
-        let text = path.to_string_lossy();
+        let named = path.to_string_lossy();
         let failed = |e: std::io::Error| match e.kind() {
             std::io::ErrorKind::NotFound => (Why::Missing, None),
             _ => (Why::Broken, Some(e.to_string())),
         };
         // As any other path a file names, and what an agent may not read stays refused.
-        vfs::check_design_path(&text, Some(self.xml)).map_err(failed)?;
-        // A link in the folder can lead out of it.
+        vfs::check_design_path(&named, Some(self.xml)).map_err(failed)?;
+        // A link in the folder can lead out of it. The file the links lead to now is the one that is
+        // read, so a link changed after this check changes nothing.
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        let found = {
             let folder = vfs::canonicalize(&self.folder.to_string_lossy()).map_err(failed)?;
-            if !vfs::canonicalize(&text).map_err(failed)?.starts_with(folder) {
+            let found = vfs::canonicalize(&named).map_err(failed)?;
+            if !found.starts_with(folder) {
                 return Err((Why::Outside, Some("a link to a file outside the folder".into())));
             }
-        }
-        let bytes = solidcraft_io::limits::read(&text, solidcraft_io::limits::Kind::Step).map_err(failed)?;
+            found
+        };
+        #[cfg(target_arch = "wasm32")]
+        let found = &path;
+        let Some(found) = found.to_str() else {
+            return Err((Why::Broken, Some("its path is not Unicode text".into())));
+        };
+        let bytes = solidcraft_io::limits::read(found, solidcraft_io::limits::Kind::Step).map_err(failed)?;
         if step_xml::is_xml(&bytes) {
             return Err((Why::Nested, None));
         }
-        solidcraft_io::step_import_feature_selection(&bytes, &text, self.options.names, self.options.reader, None)
+        solidcraft_io::step_import_feature_selection(&bytes, &named, self.options.names, self.options.reader, None)
             .map_err(|e| (Why::Broken, Some(e.to_string())))
     }
 
