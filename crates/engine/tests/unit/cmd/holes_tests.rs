@@ -711,6 +711,74 @@ fn tip_angle_180_builds_flat_bottom_and_out_of_range_tip_angles_are_refused() {
     }
 }
 
+/// #9088: a counterbore's or a countersink's sizes given for a hole of another type were dropped
+/// without a word. The hole is still made, as its type says, and the reply names the values and the
+/// type they need: a new hole and a redefined one, built or behind the history marker.
+#[test]
+fn seat_sizes_a_hole_type_does_not_use_are_named() {
+    let pi = std::f64::consts::PI;
+    let volume = |s: &Session| s.model.state().body("Plate").unwrap().volume().unwrap();
+    let plate_volume = 60.0 * 40.0 * 10.0;
+    // Diameter 6 right through; 11 wide for 5 mm and 6 for the other 5; a 90 degree cone 11 wide,
+    // so 2.5 mm deep down to the 6 of the hole.
+    let plain = pi * 9.0 * 10.0;
+    let bored = pi * (30.25 * 5.0 + 9.0 * 5.0);
+    let sunk = pi * (2.5 / 3.0 * (30.25 + 5.5 * 3.0 + 9.0) + 9.0 * 7.5);
+    let bore = "`cb_diameter` and `cb_depth` not used: the hole is `type: ";
+    let sink = "`cs_diameter` and `cs_angle` not used: the hole is `type: ";
+    for (extra, removed, notes) in [
+        (json!({"cb_diameter": 11, "cb_depth": 5}), plain, vec![format!("{bore}simple`, and this needs `type: counterbore`")]),
+        (json!({"type": "simple", "cb_depth": 5}), plain, vec!["`cb_depth` not used: the hole is `type: simple`".to_string()]),
+        (json!({"type": "drilled", "cs_diameter": 11, "cs_angle": 90}), plain, vec![format!("{sink}drilled`, and this needs `type: countersink`")]),
+        (
+            json!({"type": "counterbore", "cb_diameter": 11, "cb_depth": 5, "cs_diameter": 9, "cs_angle": 90}),
+            bored,
+            vec![format!("{sink}counterbore`")],
+        ),
+        (json!({"type": "countersink", "cs_diameter": 11, "cb_diameter": 9, "cb_depth": 3}), sunk, vec![format!("{bore}countersink`")]),
+        (
+            json!({"cb_diameter": 11, "cb_depth": 5, "cs_diameter": 9, "cs_angle": 90}),
+            plain,
+            vec![format!("{bore}simple`"), format!("{sink}simple`")],
+        ),
+        // Used, or not given.
+        (json!({}), plain, vec![]),
+        (json!({"cb_diameter": null, "cs_angle": ""}), plain, vec![]),
+        (json!({"type": "counterbore", "cb_diameter": 11, "cb_depth": 5}), bored, vec![]),
+        (json!({"type": "countersink", "cs_diameter": 11}), sunk, vec![]),
+        // The Hole window sends a drill point for a through hole too.
+        (json!({"type": "drilled", "tip_angle": 118}), plain, vec![]),
+    ] {
+        let mut p = json!({"position": [30, 20, 10], "diameter": 6});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let check = |s: &Session, reply: &Value, how: &str| {
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(said.matches("not used").count(), notes.len(), "{how} {p}: {said}");
+            assert!(notes.iter().all(|note| said.contains(note.as_str())), "{how} {p}: {said}");
+            assert!((volume(s) - (plate_volume - removed)).abs() < 1e-6, "{how} {p}: {}", volume(s));
+        };
+        let mut s = crate::session();
+        plate(&mut s);
+        let made = run(&mut s, "solid.hole", p.clone());
+        check(&s, &made, "solid.hole");
+
+        let mut s = crate::session();
+        plate(&mut s);
+        run(&mut s, "solid.hole", json!({"position": [30, 20, 10], "diameter": 4, "name": "H"}));
+        let edit = json!({"feature": "H", "command": "solid.hole", "params": p.clone()});
+        let edited = run(&mut s, "timeline.redefine", edit.clone());
+        check(&s, &edited, "timeline.redefine");
+
+        // Behind the history marker the hole is not built, and the reply says the same once.
+        run(&mut s, "timeline.roll_to_start", json!({}));
+        let edited = run(&mut s, "timeline.redefine", edit);
+        let said = edited["warning"].as_str().unwrap_or_default();
+        assert_eq!(said.matches("not used").count(), notes.len(), "behind the marker {p}: {said}");
+    }
+}
+
 /// A through hole whose counterbore or head clearance is as deep as the plate, or deeper, is a
 /// plain hole as wide as that recess, from `solid.hole` and from every edit that makes it so
 /// (#32267; #9088 refused it).
