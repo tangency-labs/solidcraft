@@ -4840,6 +4840,9 @@ impl OffsetFacesExecutive {
                     .collect();
                 let mut session = FilletSession::new(k, b)?;
                 session.set_keep_edges(keep_edges);
+                // (not in the fork) a round taller than the wall beside it, rolled over that wall's
+                // far edge, can close here without the moved face: such a move is refused
+                session.withhold_rolls_past_walls();
                 made.status = session
                     .prepare_per_edge_solvers(k, &on, &at, &shapes, &by, 1, 1.0)
                     .and_then(|()| {

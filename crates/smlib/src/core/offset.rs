@@ -33,6 +33,8 @@ pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error 
                 solidcore_ops::OffsetRefusal::Phrase { .. }
                 | solidcore_ops::OffsetRefusal::DraftConeCloses
                 | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex
+                | solidcore_ops::OffsetRefusal::DraftBeyondHinge { .. }
+                | solidcore_ops::OffsetRefusal::DraftLeansPastSquare { .. }
                 | solidcore_ops::OffsetRefusal::SectionOrderLost { .. },
             ..
         } => Error::Refused(error),
@@ -216,6 +218,25 @@ pub(crate) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Bo
     Ok(w)
 }
 
+/// [`thicken`] with the sheet's rim edges cut at their joints first
+/// ([`solidcore_ops::offset::thicken_by_joints`]).
+pub(crate) fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_by_joints";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_by_joints(&w, thickness, symmetric))?;
+    Ok(w)
+}
+
+/// Whether a rim edge of `body` has a joint inside it ([`solidcore_ops::offset::has_rim_joints`]).
+pub(crate) fn has_rim_joints(body: &Body) -> Result<bool> {
+    const CALL: &str = "smlib_has_rim_joints";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::has_rim_joints(body))
+}
+
 /// Thickens a closed single-shell sheet into a hollow two-shell solid by `thickness` along its
 /// faces' normals (negative: against them), or half each way when `symmetric`.
 pub(crate) fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
@@ -292,10 +313,10 @@ fn direction_ok(v: [f64; 3]) -> bool {
 /// `smlib_draft`: the faces nearest `points` (each within `tolerance`) of a solid drafted by
 /// `angle` radians about the neutral plane through `neutral_origin` with normal
 /// `neutral_normal`, leaning in going along `pull` ([`solidcore_ops::offset::draft`]: a plane
-/// parallel to the pull turned about its line on the neutral plane, a cone or cylinder about the
-/// pull about its circle on it, the side of an extrusion along the pull its ruled wall; the faces
-/// around them extended or trimmed to meet them, the tangent blends on them following); a face it
-/// cannot draft refused with what it is.
+/// not square to the pull turned about its line on the neutral plane, the angle added to its
+/// lean, a cone or cylinder about the pull about its circle on it, the side of an extrusion
+/// along the pull its ruled wall; the faces around them extended or trimmed to meet them, the
+/// tangent blends on them following); a face it cannot draft refused with what it is.
 pub(crate) fn draft(
     body: &Body,
     points: &[[f64; 3]],

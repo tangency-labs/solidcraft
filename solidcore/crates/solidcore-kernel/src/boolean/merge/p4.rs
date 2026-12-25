@@ -143,6 +143,8 @@ pub struct ManifoldState {
     /// With the intersection loop open, the last sector read off a common edge that the face
     /// set's clear edges overruled ([`clear_edges_disagree`]).
     overruled: Option<SectorConflict>,
+    /// What the clear edges said against the sectors read off the common edge being classified.
+    against: Against,
 }
 
 impl Default for ManifoldState {
@@ -162,6 +164,42 @@ impl Default for ManifoldState {
             diagnose_empty: false,
             empty_crossing: None,
             overruled: None,
+            against: Against::default(),
+        }
+    }
+}
+
+/// Not upstream (solidcraft#39583): at one common edge, the classes read by stepping off it that
+/// the face sets' clear edges refute ([`clear_edges_disagree`]). Two walls that part by a hair
+/// from that edge on are misread together, one operand's as much as the other's, so a proof
+/// ([`Refuted::proof`]) for one operand's set holds for a refuted set of the other's.
+#[derive(Debug, Default)]
+struct Against {
+    /// The operands a set of which was proved misread: whether it is the other operand.
+    proved: Vec<bool>,
+    /// The sets refuted without a proof so far, as they were classified: whether they are the
+    /// other operand's, whether they were kept, and their faces.
+    unproved: Vec<(bool, bool, Vec<FaceId>)>,
+}
+
+impl Against {
+    /// Turns over the sets of the operand `in_other` names that were refuted without a proof,
+    /// now that the other operand's set has one.
+    fn settle(&mut self, in_other: bool, faces: &mut Faces) {
+        for (of_other, kept, set) in core::mem::take(&mut self.unproved) {
+            if of_other != in_other {
+                self.unproved.push((of_other, kept, set));
+                continue;
+            }
+            let (keep, delete) = if in_other {
+                (&mut faces.other_keep, &mut faces.other_delete)
+            } else {
+                (&mut faces.keep, &mut faces.delete)
+            };
+            let (from, to) = if kept { (keep, delete) } else { (delete, keep) };
+            let moved: HashSet<FaceId> = set.iter().copied().collect();
+            from.retain(|f| !moved.contains(f));
+            to.extend(set);
         }
     }
 }
@@ -2322,7 +2360,7 @@ fn classify_edge_faces(
                 // Not upstream (solidcraft#37439): a sector read by stepping off the edge gives
                 // way to the set's sectors that its other common edges decide clear
                 // (`clear_edges_disagree`).
-                if let Some(clear) = clear_edges_disagree(
+                if let Some(refuted) = clear_edges_disagree(
                     kernels,
                     primary,
                     other,
@@ -2334,9 +2372,18 @@ fn classify_edge_faces(
                     (edge_id, other_edge),
                     keep,
                 )? {
-                    keep = !keep;
-                    if !state.intersection_loop_closed {
-                        state.overruled = Some(clear);
+                    if let Some(clear) = refuted.proof {
+                        keep = !keep;
+                        state.against.proved.push(reverse);
+                        state.against.settle(!reverse, faces);
+                        if !state.intersection_loop_closed {
+                            state.overruled = Some(clear);
+                        }
+                    } else if state.against.proved.contains(&!reverse) {
+                        keep = !keep;
+                    } else {
+                        let set = (reverse, keep, collected.clone());
+                        state.against.unproved.push(set);
                     }
                 }
                 match (reverse, keep) {
@@ -2450,8 +2497,10 @@ fn open_loop_failure(
 /// front of the box over the half of the foot where it leans forward, though all of the set but
 /// that sliver is in the box. The set has one class, since no common edge parts it, so any edge
 /// that decides it clear decides it better. The class is refuted when the sector at `at` was
-/// not clear itself, no clear sector of the set gives `keep`, and one gives the other class
-/// with a point of the face that proves it ([`witness`]): that sector is returned. Clear sectors on both sides show a set
+/// not clear itself, no clear sector of the set gives `keep`, and one gives the other class. The
+/// proof is a point of the face there that lies on that other side ([`witness`]), and its sector
+/// is returned with it; a set thinner than the point's step off the edge has none, and is turned
+/// over only with the other operand's ([`Against`]). Clear sectors on both sides show a set
 /// that the common edges do not part, which [`open_loop_evidence`] judges.
 ///
 /// The set is read only where the sector at `at` is not clear. Union, difference and
@@ -2472,7 +2521,7 @@ fn clear_edges_disagree(
     edgeuse: crate::topology::EdgeuseId,
     at: (EdgeId, EdgeId),
     keep: bool,
-) -> Result<Option<SectorConflict>> {
+) -> Result<Option<Refuted>> {
     if !matches!(
         operation,
         BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
@@ -2511,18 +2560,23 @@ fn clear_edges_disagree(
             }
         }
     }
+    if refuting.is_empty() {
+        return Ok(None);
+    }
     for (face, edgeuse, pair) in refuting {
         if witness(
             kernels, primary, other, in_other, face, edgeuse, pair, operation, keep,
         )? {
-            return Ok(Some(SectorConflict {
-                face,
-                edge: if in_other { pair.1 } else { pair.0 },
-                in_other,
+            return Ok(Some(Refuted {
+                proof: Some(SectorConflict {
+                    face,
+                    edge: if in_other { pair.1 } else { pair.0 },
+                    in_other,
+                }),
             }));
         }
     }
-    Ok(None)
+    Ok(Some(Refuted { proof: None }))
 }
 
 /// Not upstream (#20838): whether `faces`, a flood set, holds exactly one of the face
@@ -2579,6 +2633,12 @@ fn open_loop_evidence(
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// A class the clear edges of a face set refute ([`clear_edges_disagree`]).
+struct Refuted {
+    /// The sector that gives the other class with a point of the face that proves it.
+    proof: Option<SectorConflict>,
 }
 
 /// A face classified at one common edge whose radial sector at another common edge gives the
@@ -3295,6 +3355,8 @@ fn classify_remaining(
                 pending.push(f);
             }
         }
+        // Faces no edge point placed, which the operation keeps on either side.
+        let mut unplaced = Vec::new();
         for &f in pending.iter() {
             if source_marks.is_marked(source_k, Entity::Face(f), mark) {
                 continue;
@@ -3406,6 +3468,12 @@ fn classify_remaining(
                     } else {
                         faces.delete.extend(collected);
                     }
+                } else if reverse
+                    && [true, false]
+                        .into_iter()
+                        .all(|side| region_keep(operation, reverse, side, None) == Some(true))
+                {
+                    unplaced.push(f);
                 }
                 continue;
             };
@@ -3432,6 +3500,36 @@ fn classify_remaining(
                     (true, true) => faces.other_keep.extend(collected),
                     (true, false) => faces.other_delete.extend(collected),
                 }
+            }
+        }
+        // Not upstream (#24729): a merge or an exclusive-or keeps a face of the other body on
+        // either side of the primary, but the faces above were left out without an error: a
+        // disc whose one circle edge the primary already holds, where the two edges were not
+        // related. Such a face is kept where a point inside it lies in a region of the
+        // primary, which then doesn't hold that face. Where that point lies on the primary's
+        // boundary the primary may hold the face already, and it is left out as before. This
+        // runs last, so a set of faces that another of them placed is kept as before.
+        for f in unplaced {
+            if source_marks.is_marked(source_k, Entity::Face(f), mark) {
+                continue;
+            }
+            let Some(point) = ignored(face::calculate_an_internal_point_snapshot(
+                source_k, source, f,
+            ))?
+            else {
+                continue;
+            };
+            let located = ignored(p1::classify_point_editing_disabled(
+                opposite_k,
+                &query,
+                opposite,
+                point,
+                crate::math::EFF_ZERO,
+                true,
+            ))?;
+            if located.is_some_and(|at| at.point_class() == PointClassType::Region) {
+                source_marks.mark(source_k, Entity::Face(f), mark);
+                faces.other_keep.push(f);
             }
         }
     }
@@ -4534,6 +4632,7 @@ fn editing_stages(
         faces.other_delete.clear();
         faces.tangent_patches.clear();
         state.overruled = None;
+        state.against = Against::default();
         mark_common(
             kernels,
             primary,
@@ -4573,6 +4672,7 @@ fn editing_stages(
             .zip(state.other_edges.iter().copied())
             .collect();
         for (e, oe) in edge_pairs {
+            state.against = Against::default();
             if !classify_edge_faces(
                 kernels,
                 primary,
@@ -5682,6 +5782,110 @@ mod tests {
         assert!(construction.delete.is_empty());
         assert!(construction.other_keep.is_empty());
         assert!(construction.other_delete.is_empty());
+    }
+
+    /// Runs `classify_remaining` on one cap of a cylinder (radius `r`, height `h`, on `frame`)
+    /// as the other body, against the same cylinder's wall, with its two caps where
+    /// `with_caps`. The bodies' edges are not related to each other. Returns the cap and the
+    /// other body's keep and delete lists.
+    fn a_cap_against_the_wall_it_closes(
+        (frame, r, h): (&Axis2Placement, f64, f64),
+        with_caps: bool,
+        operation: BooleanOperation,
+    ) -> (FaceId, Vec<FaceId>, Vec<FaceId>) {
+        use crate::primitive::api_primitives::create_cylinder_on;
+        use crate::surface::surface::p2::SurfaceKind;
+        let cylinder = |k: &mut Kernel| {
+            let b = create_cylinder_on(k, frame, r, h).unwrap();
+            let (caps, walls): (Vec<_>, Vec<_>) =
+                bp::faces(&b, None).unwrap().into_iter().partition(|&f| {
+                    let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+                    matches!(surface.kind(), SurfaceKind::Plane(_))
+                });
+            assert_eq!((caps.len(), walls.len()), (2, 1));
+            (b, caps, walls)
+        };
+        let remove = |k: &mut Kernel, b: &mut Brep, faces: &[FaceId]| {
+            b.set_editing_enabled(true);
+            crate::topology::brep::p5::remove_faces(k, b, true, faces).unwrap();
+        };
+        let (mut first, mut second) = (Kernel::default(), Kernel::default());
+        let (mut primary, caps, _) = cylinder(&mut first);
+        if !with_caps {
+            remove(&mut first, &mut primary, &caps);
+        }
+        let (mut other, caps, walls) = cylinder(&mut second);
+        remove(&mut second, &mut other, &[walls[0], caps[1]]);
+        let mut kernels = BooleanKernels {
+            primary: &mut first,
+            other: Some(&mut second),
+        };
+        let mut lock = kernels
+            .mark_action(|contexts| MarkLock::new_pair(contexts, 0, 1))
+            .unwrap();
+        kernels
+            .mark_action(|contexts| lock.new_mark(contexts))
+            .unwrap();
+        let marks = (lock.mark_type1(), lock.mark_type2());
+        let mut faces = Faces::default();
+        classify_remaining(
+            &kernels,
+            &mut primary,
+            &mut other,
+            &mut ManifoldState::default(),
+            operation,
+            marks,
+            &mut faces,
+        )
+        .unwrap();
+        kernels
+            .mark_action(|contexts| lock.release(contexts))
+            .unwrap();
+        // these operations keep every face of the primary
+        assert_eq!(faces.keep, bp::faces(&primary, None).unwrap());
+        (caps[0], faces.other_keep, faces.other_delete)
+    }
+
+    /// #24729: a merge or an exclusive-or keeps a face of the other body on either side of the
+    /// primary. A disc whose one circle edge the primary's wall already holds has no edge point
+    /// in a region of the primary, and was on neither list: the result lacked it without an
+    /// error. Where the primary holds the disc itself, it still isn't added a second time.
+    #[test]
+    fn a_disc_whose_one_edge_the_primary_holds_is_kept() {
+        let (s, c) = det::sin_cos(0.6131);
+        let level = |origin| Axis2Placement::new(origin, Vec3::X, Vec3::Y);
+        let tilted = Axis2Placement::new(
+            Vec3::new(-7.0, 12.0, 3.0),
+            Vec3::new(c, s, 0.0),
+            Vec3::new(-s * s, c * s, c),
+        );
+        let hair = Axis2Placement::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, det::cos(1e-7), det::sin(1e-7)),
+        );
+        for (frame, r, h) in [
+            (level(Vec3::ZERO), 2.2, 10.0),
+            (level(Vec3::new(1e4, -2e4, 3e4)), 2.2, 10.0),
+            (level(Vec3::ZERO), 2200.0, 10_000.0),
+            (level(Vec3::ZERO), 0.022, 0.1),
+            (tilted, 2.2, 10.0),
+            (hair, 2.2, 10.0),
+        ] {
+            for operation in [
+                BooleanOperation::Merge,
+                BooleanOperation::PartialMerge,
+                BooleanOperation::ExclusiveOr,
+            ] {
+                let part = (&frame, r, h);
+                let (cap, keep, delete) = a_cap_against_the_wall_it_closes(part, false, operation);
+                assert_eq!(keep, [cap], "{operation:?} r {r} at {frame:?}");
+                assert!(delete.is_empty());
+                let (_, keep, delete) = a_cap_against_the_wall_it_closes(part, true, operation);
+                assert!(keep.is_empty(), "{operation:?} r {r} at {frame:?}");
+                assert!(delete.is_empty());
+            }
+        }
     }
 
     #[test]
