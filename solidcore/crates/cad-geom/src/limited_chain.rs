@@ -1,4 +1,4 @@
-//! A [`placement_chain`](crate::placement_chain) whose inputs are dimensions with limits: its
+//! A [`placement_chain`](crate::placement_chain) whose steps are fixed or take a multiple of an input, and whose inputs are dimensions with limits: its
 //! nominal value, each input's effect, and the lowest and highest value with where each input is.
 //!
 //! Lengths are in mm and angles in degrees, as a drawing gives them. Each range is enclosed
@@ -6,9 +6,13 @@
 
 use std::f64::consts::PI;
 
-use crate::interval::{Ivl, cmax, cmin, norm3_upper, round_up};
-use crate::linear_range::Input as Limits;
-use crate::placement_chain::{Chain, ChainError, Extreme, Link, Measure, Search};
+use crate::interval::{Ivl, cmax, cmin, round_up};
+use crate::linear_range::{self, Input as Limits, linear_range};
+use crate::placement_chain::{Chain, ChainError, Extreme, Link, MAX_INPUTS, Measure, Search};
+use crate::values::UnitVec3;
+
+/// The most inputs: the chain's, less one for the fixed moves and one for the fixed turns.
+pub const MAX_LIMITED_INPUTS: usize = MAX_INPUTS - 2;
 
 /// What an input's numbers are in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,6 +22,29 @@ pub enum Unit {
     Millimetre,
     /// An angle in degrees.
     Degree,
+}
+
+/// How far a step goes: mm for a move, degrees for a turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Amount {
+    /// Always this far.
+    Fixed(f64),
+    /// As far as the input numbered `input`, times `factor`.
+    Input {
+        /// The input's number.
+        input: usize,
+        /// What it is multiplied by.
+        factor: f64,
+    },
+}
+
+/// One step, in the frame the step before it leaves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    /// A move along an axis.
+    Move(UnitVec3, Amount),
+    /// A right-handed turn about an axis through the current point.
+    Turn(UnitVec3, Amount),
 }
 
 /// One input of the chain.
@@ -54,6 +81,18 @@ pub struct End {
     pub alone: Vec<f64>,
 }
 
+/// The straight-line estimate near nominal: `constant` plus each input times its effect. It can
+/// miss the true ends either way, so it is no worst case.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Estimate {
+    /// The part no input changes, in mm.
+    pub constant: f64,
+    /// The estimate's lowest value over the limits.
+    pub min: f64,
+    /// Its highest.
+    pub max: f64,
+}
+
 /// A chain evaluated over its inputs' limits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Evaluation {
@@ -62,8 +101,11 @@ pub struct Evaluation {
     /// How far an end may be off because decimals were stored as doubles. The search goes on
     /// until `proved` and `reached` are this close, or its work is spent.
     pub rounding: f64,
-    /// The result's derivative by each input at nominal: mm per mm, or mm per radian.
-    pub effects: Vec<f64>,
+    /// The result's derivative by each input at nominal: mm per mm, or mm per radian. None for a
+    /// distance that is 0 at nominal, which has no direction to change in.
+    pub effects: Option<Vec<f64>>,
+    /// The estimate these effects give. None without them.
+    pub estimate: Option<Estimate>,
     /// The lowest value.
     pub lowest: End,
     /// The highest value.
@@ -136,24 +178,62 @@ fn value_at(chain: &Chain, measure: Measure, values: &[f64]) -> Result<Ivl, Chai
     Ok(Ivl::new(range.highest.reached, range.lowest.reached))
 }
 
+/// The chain of `steps`, with `inputs` followed by 1 mm and 1° for the fixed moves and turns to take
+/// a multiple of. Those are enclosed like any input, where a stored rotation would be rounded.
+fn chain_of(steps: &[Step], inputs: &[Input]) -> Result<(Chain, Vec<f64>, Vec<Input>), ChainError> {
+    let one = |unit| Input {
+        limits: Limits {
+            nominal: 1.0,
+            lower: 0.0,
+            upper: 0.0,
+        },
+        unit,
+    };
+    let mut all = inputs.to_vec();
+    all.extend([one(Unit::Millimetre), one(Unit::Degree)]);
+    let mut factors = Vec::with_capacity(steps.len());
+    let mut take = |amount, unit: usize| match amount {
+        Amount::Fixed(factor) => {
+            factors.push(factor);
+            inputs.len() + unit
+        }
+        Amount::Input { input, factor } => {
+            factors.push(factor);
+            input
+        }
+    };
+    let links = steps.iter().map(|step| match *step {
+        Step::Move(axis, by) => Link::Shift {
+            axis,
+            input: take(by, 0),
+        },
+        Step::Turn(axis, by) => Link::Turn {
+            axis,
+            input: take(by, 1),
+        },
+    });
+    let chain = Chain::new(links.collect(), all.len())?.with_factors(factors.clone())?;
+    Ok((chain, factors, all))
+}
+
 /// How far decimals stored as doubles may move the result: a shift by a rounding of itself, a turn
 /// by a rounding of its angle times what follows it, and an axis by a few roundings of its length.
 /// 4 units in the last place a step hold these; the chain's enclosures add up to about 20 more a
 /// step (every turn is two cross products and three sums, each rounded outward), and the search
 /// can end only once both fit.
-fn rounding(chain: &Chain, inputs: &[Input]) -> f64 {
+fn rounding(chain: &Chain, factors: &[f64], inputs: &[Input]) -> f64 {
     let size = |input: usize| {
         inputs.get(input).map_or(0.0, |i| {
             i.limits.nominal.abs() + cmax(i.limits.lower.abs(), i.limits.upper.abs())
         })
     };
     let (mut reach, mut steps) = (0.0, 2.0);
-    for link in chain.links() {
+    for (link, factor) in chain.links().iter().zip(factors) {
         steps += 1.0;
         match *link {
-            Link::Fixed(place) => reach += norm3_upper(place.shift.into()),
-            Link::Shift { input, .. } => reach += size(input),
-            Link::Turn { input, .. } => steps += size(input).to_radians(),
+            Link::Fixed(_) => {}
+            Link::Shift { input, .. } => reach += size(input) * factor.abs(),
+            Link::Turn { input, .. } => steps += size(input).to_radians() * factor.abs(),
         }
     }
     32.0 * f64::EPSILON * steps * reach
@@ -161,17 +241,18 @@ fn rounding(chain: &Chain, inputs: &[Input]) -> f64 {
 
 /// The farthest the chain can end from its start: its shifts laid out straight, rounded up. Turns
 /// keep lengths, so this bounds every result, also where the search's own bounds grow loose.
-fn reach(chain: &Chain, ranges: &[Ivl]) -> f64 {
-    chain.links().iter().fold(0.0, |sum, link| {
-        let length = match *link {
-            Link::Fixed(place) => norm3_upper(place.shift.into()),
+fn reach(chain: &Chain, factors: &[f64], ranges: &[Ivl]) -> f64 {
+    chain
+        .links()
+        .iter()
+        .zip(factors)
+        .fold(0.0, |sum, (link, factor)| match *link {
             Link::Shift { input, .. } => {
-                ranges.get(input).map_or(f64::INFINITY, |range| range.mag())
+                let farthest = ranges.get(input).map_or(f64::INFINITY, |range| range.mag());
+                round_up(sum + round_up(farthest * factor.abs()))
             }
-            Link::Turn { .. } => 0.0,
-        };
-        round_up(sum + length)
-    })
+            Link::Fixed(_) | Link::Turn { .. } => sum,
+        })
 }
 
 /// Which inputs turn the whole chain about its start and do nothing else. No distance from the
@@ -191,29 +272,71 @@ fn idle(chain: &Chain, measure: Measure, inputs: usize) -> Vec<bool> {
     idle
 }
 
-/// The chain's result over `inputs`, one for each input the chain has, with `lower <= upper`. A
-/// turn takes an angle and a shift a length; the caller sees to it.
+/// The straight-line estimate from the effects of the first `inputs.len()` inputs of the chain.
+fn estimate(nominal: f64, effects: &[f64], inputs: &[Input]) -> Option<Estimate> {
+    let limits: Vec<Limits> = inputs.iter().map(|i| i.limits).collect();
+    let terms: Vec<linear_range::Term> = inputs
+        .iter()
+        .zip(effects)
+        .enumerate()
+        .map(|(input, (i, effect))| linear_range::Term {
+            input,
+            coefficient: match i.unit {
+                Unit::Millimetre => *effect,
+                // Per degree, as the input's own numbers are.
+                Unit::Degree => effect.to_radians(),
+            },
+        })
+        .collect();
+    let sum = linear_range(&limits, &terms)?;
+    let constant = nominal - sum.nominal;
+    Some(Estimate {
+        constant: if constant.abs() <= sum.rounding {
+            0.0
+        } else {
+            constant
+        },
+        min: constant + sum.min,
+        max: constant + sum.max,
+    })
+}
+
+/// What is read at the end of `steps` over `inputs`, each with `lower <= upper`. A turn takes an
+/// angle and a move a length; the caller sees to it.
 ///
 /// # Errors
-/// [`ChainError`]: as [`Chain::effects`] and [`Chain::range`]. A chain that ends on its start at
-/// nominal but for rounding is [`ChainError::NoDirection`] for a distance.
+/// [`ChainError`]: too many steps or inputs, an input there is not, or numbers too large.
 pub fn evaluate(
-    chain: &Chain,
+    steps: &[Step],
     measure: Measure,
     inputs: &[Input],
     work: usize,
 ) -> Result<Evaluation, ChainError> {
+    if inputs.len() > MAX_LIMITED_INPUTS {
+        return Err(ChainError::TooManyInputs);
+    }
+    let given = inputs;
+    let (chain, factors, inputs) = &chain_of(steps, given)?;
     let taken: Vec<Enclosed> = inputs.iter().map(Enclosed::new).collect();
     let nominal_at: Vec<f64> = taken.iter().map(|i| i.nominal).collect();
-    let effects = chain.effects(measure, &nominal_at)?;
-    let nominal = effects.value.mid();
-    let rounding = rounding(chain, inputs);
-    if !rounding.is_finite() {
+    let rounding = rounding(chain, factors, inputs);
+    let nominal = value_at(chain, measure, &nominal_at)?.mid();
+    if !rounding.is_finite() || !nominal.is_finite() {
         return Err(ChainError::NotFinite);
     }
-    if measure == Measure::Distance && nominal <= rounding {
-        return Err(ChainError::NoDirection);
-    }
+    let effects = if measure == Measure::Distance && nominal <= rounding {
+        None
+    } else {
+        let effects = chain.effects(measure, &nominal_at)?.by_input;
+        // The fixed amounts come last and are nobody's input.
+        Some(
+            effects
+                .iter()
+                .take(given.len())
+                .map(|e| e.mid())
+                .collect::<Vec<f64>>(),
+        )
+    };
     let idle = idle(chain, measure, inputs.len());
     let ranges: Vec<Ivl> = taken
         .iter()
@@ -231,7 +354,7 @@ pub fn evaluate(
         work,
     };
     let mut range = chain.range(measure, &ranges, search)?;
-    let reach = reach(chain, &ranges);
+    let reach = reach(chain, factors, &ranges);
     let least = if measure == Measure::Distance {
         0.0
     } else {
@@ -284,6 +407,7 @@ pub fn evaluate(
             let shift = value_at(chain, measure, &moved)?.mid() - nominal;
             alone.push(if shift.abs() <= rounding { 0.0 } else { shift });
         }
+        alone.truncate(given.len());
         let place = |((input, given), value): ((&Enclosed, &Input), &f64)| match given.limits {
             Limits {
                 nominal,
@@ -295,14 +419,15 @@ pub fn evaluate(
         Ok(End {
             proved: bound,
             reached,
-            at: taken.iter().zip(inputs).zip(&at).map(place).collect(),
+            at: taken.iter().zip(given).zip(&at).map(place).collect(),
             alone,
         })
     };
     Ok(Evaluation {
         nominal,
         rounding,
-        effects: effects.by_input.iter().map(|effect| effect.mid()).collect(),
+        estimate: effects.as_deref().and_then(|e| estimate(nominal, e, given)),
+        effects,
         lowest: settle(range.lowest, true)?,
         highest: settle(range.highest, false)?,
     })
@@ -311,7 +436,6 @@ pub fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::values::UnitVec3;
     use cad_values::Vec3;
 
     fn mm(nominal: f64, tolerance: f64) -> Input {
@@ -333,17 +457,24 @@ mod tests {
         }
     }
 
-    fn shift(axis: UnitVec3, input: usize) -> Link {
-        Link::Shift { axis, input }
+    fn by(input: usize) -> Amount {
+        Amount::Input { input, factor: 1.0 }
     }
 
-    fn turn(axis: UnitVec3, input: usize) -> Link {
-        Link::Turn { axis, input }
+    fn shift(axis: UnitVec3, input: usize) -> Step {
+        Step::Move(axis, by(input))
     }
 
-    fn run(links: Vec<Link>, measure: Measure, inputs: &[Input]) -> Evaluation {
-        let chain = Chain::new(links, inputs.len()).unwrap();
-        evaluate(&chain, measure, inputs, 200_000).unwrap()
+    fn turn(axis: UnitVec3, input: usize) -> Step {
+        Step::Turn(axis, by(input))
+    }
+
+    fn run(steps: &[Step], measure: Measure, inputs: &[Input]) -> Evaluation {
+        evaluate(steps, measure, inputs, 200_000).unwrap()
+    }
+
+    fn assert_near(value: f64, exact: f64) {
+        assert!((value - exact).abs() < 1e-11, "{value} is not {exact}");
     }
 
     fn assert_closed(e: &Evaluation) {
@@ -359,14 +490,14 @@ mod tests {
     fn a_turning_link_is_longest_inside_its_tolerance() {
         let links = vec![turn(UnitVec3::Z, 0), shift(UnitVec3::X, 1)];
         let inputs = [degrees(0.0, 1.0), mm(100.0, 0.0)];
-        let x = run(links.clone(), Measure::Along(UnitVec3::X), &inputs);
+        let x = run(&links, Measure::Along(UnitVec3::X), &inputs);
         assert_closed(&x);
         assert!((x.highest.proved - 100.0).abs() < 1e-11);
         assert_eq!(x.highest.at[0], Place::Inside(0.0));
         assert_eq!(x.highest.alone, [0.0, 0.0]);
         assert!((x.lowest.proved - 99.984_769_515_639_12).abs() < 1e-11);
         assert!((x.lowest.alone[0] + 0.015_230_484_360_88).abs() < 1e-11);
-        let y = run(links, Measure::Along(UnitVec3::Y), &inputs);
+        let y = run(&links, Measure::Along(UnitVec3::Y), &inputs);
         assert_closed(&y);
         assert!((y.lowest.proved + 1.745_240_643_728_351).abs() < 1e-11);
         assert!((y.highest.proved - 1.745_240_643_728_351).abs() < 1e-11);
@@ -374,7 +505,7 @@ mod tests {
             (y.lowest.at[0], y.highest.at[0]),
             (Place::Lower, Place::Upper)
         );
-        assert!((y.effects[0] - 100.0).abs() < 1e-11);
+        assert!((y.effects.as_ref().unwrap()[0] - 100.0).abs() < 1e-11);
     }
 
     /// Off centre, 100 cos a over -1° to 2.5° is highest at 0°, which is neither nominal nor a limit.
@@ -390,7 +521,11 @@ mod tests {
             limits,
             unit: Unit::Degree,
         };
-        let e = run(links, Measure::Along(UnitVec3::X), &[angle, mm(100.0, 0.0)]);
+        let e = run(
+            &links,
+            Measure::Along(UnitVec3::X),
+            &[angle, mm(100.0, 0.0)],
+        );
         assert_closed(&e);
         let Place::Inside(at) = e.highest.at[0] else {
             panic!("{e:?}")
@@ -412,7 +547,7 @@ mod tests {
         }
         let skew = UnitVec3::new(Vec3::new(1.0, 2.0, 0.5)).unwrap();
         for measure in [Measure::Along(skew), Measure::Distance] {
-            assert_closed(&run(links.clone(), measure, &inputs));
+            assert_closed(&run(&links, measure, &inputs));
         }
     }
 
@@ -421,7 +556,7 @@ mod tests {
     #[test]
     fn an_unfinished_search_keeps_to_the_chains_length() {
         let links = (0..3).flat_map(|i| [turn(UnitVec3::Z, i), shift(UnitVec3::X, 3)]);
-        let chain = Chain::new(links.collect(), 4).unwrap();
+        let links: Vec<Step> = links.collect();
         let inputs = [
             degrees(0.0, 180.0),
             degrees(0.0, 180.0),
@@ -432,21 +567,116 @@ mod tests {
             (Measure::Distance, 0.0),
             (Measure::Along(UnitVec3::X), -31.5),
         ] {
-            let e = evaluate(&chain, measure, &inputs, 0).unwrap();
+            let e = evaluate(&links, measure, &inputs, 0).unwrap();
             assert!((e.lowest.proved - least).abs() < 1e-12, "{e:?}");
             assert!((e.highest.proved - 31.5).abs() < 1e-12, "{e:?}");
         }
     }
 
+    /// The two arms of #36601: 3 ± 0.1 and 4 ± 0.1 mm at 90 ± 1°. By the law of cosines the free
+    /// ends are sqrt(a² + b² - 2ab cos(180° - w)) apart: 4.819256 mm for short arms at 91° and
+    /// 5.183015 mm for long ones at 89°. The estimate is 5 ± (0.06 + 0.08 + 2.4 rad(1°)).
     #[test]
-    fn a_closed_chain_has_no_direction_and_huge_numbers_are_refused() {
+    fn two_arms_reach_their_farthest_at_a_corner_past_the_estimate() {
+        let arms = [
+            shift(UnitVec3::X, 0),
+            turn(UnitVec3::Z, 1),
+            shift(UnitVec3::X, 2),
+        ];
+        let e = run(
+            &arms,
+            Measure::Distance,
+            &[mm(3.0, 0.1), degrees(90.0, 1.0), mm(4.0, 0.1)],
+        );
+        assert_closed(&e);
+        let apart =
+            |a: f64, b: f64, w: f64| (a * a + b * b + 2.0 * a * b * w.to_radians().cos()).sqrt();
+        assert_near(e.nominal, 5.0);
+        assert_near(e.lowest.proved, apart(2.9, 3.9, 91.0));
+        assert_near(e.highest.proved, apart(3.1, 4.1, 89.0));
+        assert!((e.lowest.proved - 4.819_256).abs() < 1e-6);
+        assert!((e.highest.proved - 5.183_015).abs() < 1e-6);
+        assert_eq!(e.lowest.at, [Place::Lower, Place::Upper, Place::Lower]);
+        assert_eq!(e.highest.at, [Place::Upper, Place::Lower, Place::Upper]);
+        let wide = 0.14 + 2.4_f64 * 1.0_f64.to_radians();
+        let estimate = e.estimate.unwrap();
+        assert_near(estimate.min, 5.0 - wide);
+        assert_near(estimate.max, 5.0 + wide);
+        // 5 - 0.6 * 3 - 0.8 * 4 + 2.4 * pi / 2
+        assert_near(estimate.constant, 1.2 * PI);
+    }
+
+    /// 100 mm along x turned by 1° about y ends at z = -100 sin 1°, -100 mm per radian at 0°. With
+    /// the pivot at the measured point the turn does nothing. Turn then move is not move then turn.
+    #[test]
+    fn a_turn_acts_about_its_pivot() {
+        let arm = |fixed: f64| Step::Move(UnitVec3::X, Amount::Fixed(fixed));
+        let tilt = turn(UnitVec3::Y, 0);
+        let z = Measure::Along(UnitVec3::Z);
+        let at = |steps: &[Step], angle: f64| run(steps, z, &[degrees(angle, 0.0)]);
+        assert_near(at(&[tilt, arm(100.0)], 1.0).nominal, -1.745_240_643_728_351);
+        assert_near(at(&[tilt, arm(100.0)], 0.0).effects.unwrap()[0], -100.0);
+        let e = at(&[arm(100.0), tilt], 1.0);
+        assert_near(e.nominal, 0.0);
+        assert_near(e.effects.unwrap()[0], 0.0);
+    }
+
+    /// Moving and turning the whole chain together with the direction it is read along changes
+    /// nothing but by what the move adds along that direction.
+    #[test]
+    fn a_common_placement_leaves_the_reading() {
+        let inputs = [mm(20.0, 0.2), degrees(35.0, 0.5), mm(12.0, 0.1)];
+        let arms = [
+            shift(UnitVec3::X, 0),
+            turn(UnitVec3::Y, 1),
+            shift(UnitVec3::X, 2),
+        ];
+        let alone = run(&arms, Measure::Along(UnitVec3::X), &inputs);
+        // A quarter turn about z takes x to y; 7 mm along z is square to both.
+        let mut moved = vec![
+            Step::Move(UnitVec3::Z, Amount::Fixed(7.0)),
+            Step::Turn(UnitVec3::Z, Amount::Fixed(90.0)),
+        ];
+        moved.extend(arms);
+        let moved = run(&moved, Measure::Along(UnitVec3::Y), &inputs);
+        assert_near(moved.nominal, alone.nominal);
+        assert_near(moved.lowest.proved, alone.lowest.proved);
+        assert_near(moved.highest.proved, alone.highest.proved);
+    }
+
+    /// One input at two scales is one quantity: 2 a - a / 2 over 10 ± 1 is 15 ± 1.5.
+    #[test]
+    fn an_input_keeps_its_factors() {
+        let take = |factor| Step::Move(UnitVec3::X, Amount::Input { input: 0, factor });
+        let e = run(
+            &[take(2.0), take(-0.5)],
+            Measure::Along(UnitVec3::X),
+            &[mm(10.0, 1.0)],
+        );
+        assert_near(e.lowest.proved, 13.5);
+        assert_near(e.highest.proved, 16.5);
+        assert_near(e.effects.unwrap()[0], 1.5);
+        assert_eq!(e.estimate.unwrap().constant, 0.0);
+    }
+
+    /// Out and back by 0.3 ± 0.1 mm each ends 0 to 0.2 mm away. At 0 a distance has no direction, so
+    /// no effects, but it has its range.
+    #[test]
+    fn a_closed_chain_has_a_range_and_no_effects() {
         let back = UnitVec3::new(Vec3::new(-1.0, 0.0, 0.0)).unwrap();
-        let chain = Chain::new(vec![shift(UnitVec3::X, 0), shift(back, 1)], 2).unwrap();
         let ask = |measure, size: f64| {
-            evaluate(&chain, measure, &[mm(size, 0.1), mm(size, 0.1)], 1_000).map(|e| e.nominal)
+            let steps = [shift(UnitVec3::X, 0), shift(back, 1)];
+            evaluate(&steps, measure, &[mm(size, 0.1), mm(size, 0.1)], 10_000)
         };
-        assert_eq!(ask(Measure::Distance, 0.3), Err(ChainError::NoDirection));
-        assert_eq!(ask(Measure::Along(UnitVec3::X), 0.3), Ok(0.0));
+        let e = ask(Measure::Distance, 0.3).unwrap();
+        assert_eq!((&e.effects, &e.estimate), (&None, &None));
+        assert!(e.nominal.abs() < 1e-12 && e.lowest.proved == 0.0, "{e:?}");
+        assert_near(e.highest.reached, 0.2);
+        assert!(e.highest.proved >= 0.2 && e.highest.proved < 0.2 + 1e-9);
+        assert_eq!(ask(Measure::Along(UnitVec3::X), 0.3).unwrap().nominal, 0.0);
         assert!(ask(Measure::Along(UnitVec3::X), 1.7e308).is_err());
+        let many = vec![mm(1.0, 0.0); MAX_LIMITED_INPUTS + 1];
+        let refused = evaluate(&[], Measure::Distance, &many, 0).map(|e| e.nominal);
+        assert_eq!(refused, Err(ChainError::TooManyInputs));
     }
 }

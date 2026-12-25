@@ -47,7 +47,7 @@ impl EquationKind for Linear {
         Ok(Closing {
             nominal: range.nominal,
             range: Range { min: range.min, max: range.max },
-            reached: Range { min: range.min, max: range.max },
+            found: Range { min: range.min, max: range.max },
             rounding: range.rounding,
             influences: range
                 .shares
@@ -56,7 +56,7 @@ impl EquationKind for Linear {
                     let (low, high) = if share.coefficient < 0.0 { (Limit::Upper, Limit::Lower) } else { (Limit::Lower, Limit::Upper) };
                     Influence {
                         variable: share.input,
-                        sensitivity: share.coefficient,
+                        sensitivity: Some(share.coefficient),
                         min_at: Place::At(low),
                         max_at: Place::At(high),
                         to_min: share.to_min,
@@ -64,6 +64,7 @@ impl EquationKind for Linear {
                     }
                 })
                 .collect(),
+            estimate: None,
         })
     }
 }

@@ -27,7 +27,7 @@ pub enum RequirementRefusal {
 pub struct Violation {
     pub limit: Limit,
     pub required: f64,
-    /// The worst value on that side that is known to be reached.
+    /// The worst value found on that side.
     pub actual: f64,
     /// How far `actual` is past `required`, above 0.
     pub by: f64,
@@ -43,7 +43,8 @@ pub struct Violation {
 pub struct Cause {
     /// The variable's index in the study.
     pub variable: usize,
-    pub sensitivity: f64,
+    /// As the closing dimension's [`Influence`](super::Influence) has it.
+    pub sensitivity: Option<f64>,
     /// Where the variable is in this worst case.
     pub at: Place,
     /// How far it moves the closing dimension from nominal, with its sign.
@@ -55,10 +56,10 @@ pub struct Cause {
 pub struct Undecided {
     pub limit: Limit,
     pub required: f64,
-    /// The worst value on that side that is known to be reached; it keeps the limit.
-    pub reached: f64,
+    /// The worst value found on that side; it keeps the limit.
+    pub found: f64,
     /// The value on that side that is proved not to be passed; it is past the limit.
-    pub proved: f64,
+    pub guaranteed: f64,
 }
 
 /// What a closing dimension does to one limit.
@@ -106,8 +107,8 @@ fn judge(closing: &Closing, limit: Limit, required: f64) -> Judged {
     };
     let rounding = closing.rounding + required.abs() * f64::EPSILON;
     let (proved, actual) = match limit {
-        Limit::Lower => (closing.range.min, closing.reached.min),
-        Limit::Upper => (closing.range.max, closing.reached.max),
+        Limit::Lower => (closing.range.min, closing.found.min),
+        Limit::Upper => (closing.range.max, closing.found.max),
     };
     if past(proved) <= rounding {
         return Judged::Kept;
@@ -115,7 +116,7 @@ fn judge(closing: &Closing, limit: Limit, required: f64) -> Judged {
     let by = past(actual);
     // Written so that a value that is no number decides nothing.
     if !(by > rounding) {
-        return Judged::Open(Undecided { limit, required, reached: actual, proved });
+        return Judged::Open(Undecided { limit, required, found: actual, guaranteed: proved });
     }
     let mut causes: Vec<Cause> = closing
         .influences

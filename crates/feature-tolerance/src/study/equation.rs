@@ -3,7 +3,7 @@
 mod chain;
 mod linear;
 
-pub use chain::{Chain, Direction, Link, MAX_CHAIN_VARIABLES, MAX_LINKS, Measure, Motion};
+pub use chain::{Amount, Axis, Chain, MAX_CHAIN_VARIABLES, MAX_STEPS, Plane, Read, Step};
 pub use linear::{Linear, MAX_TERMS, Term};
 
 use super::{Closing, ClosingRefusal, Variable};
@@ -21,7 +21,7 @@ pub trait EquationKind {
 pub enum Equation {
     /// A sum of variables, each with a coefficient.
     Linear(Linear),
-    /// A run of shifts and turns, in a plane or in space, and a length read at its end.
+    /// A run of moves and turns, in a plane or in space, and a length read at its end.
     Chain(Chain),
 }
 

@@ -1,4 +1,4 @@
-use super::equation::MAX_LINKS;
+use super::equation::MAX_STEPS;
 use super::*;
 
 fn study(variables: Vec<Variable>, coefficients: &[f64], requirement: Option<Requirement>) -> Study {
@@ -105,71 +105,85 @@ fn a_refusal_names_the_row() {
     assert_eq!(said(&Study::default()), "`variables` must contain at least 1 variable");
 }
 
-const X: [f64; 3] = [1.0, 0.0, 0.0];
-const Y: [f64; 3] = [0.0, 1.0, 0.0];
-const Z: [f64; 3] = [0.0, 0.0, 1.0];
-
 fn angle(name: &str, nominal: f64, tolerance: f64) -> Variable {
     let mut angle = Variable::new(name, nominal, Limits::symmetric(tolerance));
     angle.unit = Unit::Degree;
     angle
 }
 
-fn shift(variable: usize, axis: [f64; 3]) -> Link {
-    Link { motion: Motion::Shift, variable, axis }
+fn of(variable: usize) -> Amount {
+    Amount::Variable(Term { variable, coefficient: 1.0 })
 }
 
-fn turn(variable: usize) -> Link {
-    Link { motion: Motion::Turn, variable, axis: Z }
+fn along_x(by: Amount) -> Step {
+    Step::Move([Some(by), None, None])
 }
 
-fn chain(variables: Vec<Variable>, links: Vec<Link>, measure: Measure, requirement: Option<Requirement>) -> Study {
-    Study {
-        variables,
-        closing_dimensions: vec![ClosingDimension { name: "End".into(), equation: Equation::Chain(Chain { links, measure }), requirement }],
-    }
+fn about_z(by: Amount) -> Step {
+    Step::Turn { about: Axis::Z, by }
 }
 
-/// 3 mm, then 4 mm at a relative 90° (#36601): the end is (3, 4), 5 mm away. The way there is
-/// (0.6, 0.8), which the arms move along by 0.6 and 0.8. The turn moves the end by 4 (-1, 0), so
-/// by -2.4 mm per radian.
+const READ_X: Read = Read::Along([1.0, 0.0, 0.0]);
+
+fn chain(variables: Vec<Variable>, steps: Vec<Step>, read: Read, requirement: Option<Requirement>) -> Study {
+    let equation = Equation::Chain(Chain { plane: Some(Plane::Xy), steps, read });
+    Study { variables, closing_dimensions: vec![ClosingDimension { name: "End".into(), equation, requirement }] }
+}
+
+/// The two arms of #36601: 3 ±0.1 and 4 ±0.1 mm at 90 ±1°.
+fn two_arms(max: Option<f64>) -> ClosingResult {
+    let variables =
+        vec![Variable::new("First", 3.0, Limits::symmetric(0.1)), angle("Knee", 90.0, 1.0), Variable::new("Second", 4.0, Limits::symmetric(0.1))];
+    let steps = vec![along_x(of(0)), about_z(of(1)), along_x(of(2))];
+    only(&chain(variables, steps, Read::Distance, max.map(|max| Requirement { min: None, max: Some(max) })))
+}
+
+/// The end is (3, 4), 5 mm away. The way there is (0.6, 0.8), which the arms move along by 0.6 and
+/// 0.8. The turn moves the end by 4 (-1, 0), so by -2.4 mm per radian. The free ends are
+/// sqrt(2.9² + 3.9² + 2 * 2.9 * 3.9 cos 91°) = 4.819256 to 5.183015 mm apart, long arms at 89°.
 #[test]
-fn an_arm_after_a_right_angle_ends_at_three_and_four() {
-    let at = |measure| {
-        let variables =
-            vec![Variable::new("First", 3.0, Limits::default()), angle("Bend", 90.0, 0.0), Variable::new("Second", 4.0, Limits::default())];
-        only(&chain(variables, vec![shift(0, X), turn(1), shift(2, X)], measure, None)).closing
-    };
-    assert!((at(Measure::Along(X)).nominal - 3.0).abs() < 1e-12);
-    assert!((at(Measure::Along(Y)).nominal - 4.0).abs() < 1e-12);
-    let distance = at(Measure::Distance);
-    assert!((distance.nominal - 5.0).abs() < 1e-12);
-    for (influence, want) in distance.influences.iter().zip([0.6, -2.4, 0.8]) {
-        assert!((influence.sensitivity - want).abs() < 1e-12, "{influence:?}: {want}");
-        assert_eq!((influence.to_min, influence.to_max), (0.0, 0.0));
+fn two_arms_at_a_right_angle_answer_as_the_concept_does() {
+    let r = two_arms(None);
+    assert!((r.closing.nominal - 5.0).abs() < 1e-12);
+    for (influence, want) in r.closing.influences.iter().zip([0.6, -2.4, 0.8]) {
+        assert!((influence.sensitivity.unwrap() - want).abs() < 1e-12, "{influence:?}: {want}");
+    }
+    assert!((r.closing.range.min - 4.819_256).abs() < 1e-6 && (r.closing.range.max - 5.183_015).abs() < 1e-6);
+    let at = |place: fn(&Influence) -> Place| r.closing.influences.iter().map(place).collect::<Vec<_>>();
+    assert_eq!(at(|i| i.min_at), [Limit::Lower, Limit::Upper, Limit::Lower].map(Place::At));
+    assert_eq!(at(|i| i.max_at), [Limit::Upper, Limit::Lower, Limit::Upper].map(Place::At));
+    // 5 ±(0.06 + 0.08 + 2.4 * 0.0174533), which misses the upper end.
+    let estimate = r.closing.estimate.unwrap().range;
+    assert!((estimate.min - 4.818_112).abs() < 1e-6 && (estimate.max - 5.181_888).abs() < 1e-6);
+    for (max, satisfied, violations) in [(5.2, true, 0), (5.18, false, 1), (5.1833, true, 0), (5.1825, false, 1)] {
+        let r = two_arms(Some(max));
+        assert_eq!((r.satisfied(), r.violations.len(), r.undecided.len()), (satisfied, violations, 0), "{max}");
     }
 }
 
-/// The housing and the insert as shifts there and back give what the sum gives, limits included.
+/// The housing and the insert as moves there and back give what the sum gives, limits included,
+/// and so with a turn of 0° between them.
 #[test]
 fn a_straight_chain_agrees_with_the_sum() {
     for (housing, insert, min, max) in [(0.3, 0.4, 0.0, 1.0), (0.2, 0.2, 0.0, 0.8), (0.2, 0.2, 0.01, 0.79)] {
         let requirement = Some(Requirement { min: Some(min), max: Some(max) });
         let sum = only(&study(housing_and_insert(housing, insert), &[1.0, -1.0], requirement));
-        let links = vec![shift(0, X), shift(1, [-1.0, 0.0, 0.0])];
-        let path = only(&chain(housing_and_insert(housing, insert), links, Measure::Along(X), requirement));
-        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} is not {b}");
-        near(path.closing.nominal, sum.closing.nominal);
-        near(path.closing.range.min, sum.closing.range.min);
-        near(path.closing.range.max, sum.closing.range.max);
-        assert_eq!(path.undecided, []);
-        assert_eq!(path.violations.len(), sum.violations.len());
-        for (p, s) in path.violations.iter().zip(&sum.violations) {
-            assert_eq!((p.limit, p.nominal_outside, p.causes.len()), (s.limit, s.nominal_outside, s.causes.len()));
-            near(p.by, s.by);
-            for (p, s) in p.causes.iter().zip(&s.causes) {
-                assert!(p.variable == s.variable || s.shift.abs() == 0.2, "equal shares may swap");
-                near(p.shift, s.shift);
+        let back = Amount::Variable(Term { variable: 1, coefficient: -1.0 });
+        for steps in [vec![along_x(of(0)), along_x(back)], vec![along_x(of(0)), about_z(Amount::Fixed(0.0)), along_x(back)]] {
+            let path = only(&chain(housing_and_insert(housing, insert), steps, READ_X, requirement));
+            let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} is not {b}");
+            near(path.closing.nominal, sum.closing.nominal);
+            near(path.closing.range.min, sum.closing.range.min);
+            near(path.closing.range.max, sum.closing.range.max);
+            assert_eq!(path.undecided, []);
+            assert_eq!(path.violations.len(), sum.violations.len());
+            for (p, s) in path.violations.iter().zip(&sum.violations) {
+                assert_eq!((p.limit, p.nominal_outside, p.causes.len()), (s.limit, s.nominal_outside, s.causes.len()));
+                near(p.by, s.by);
+                for (p, s) in p.causes.iter().zip(&s.causes) {
+                    assert!(p.variable == s.variable || s.shift.abs() == 0.2, "equal shares may swap");
+                    near(p.shift, s.shift);
+                }
             }
         }
     }
@@ -180,8 +194,8 @@ fn a_straight_chain_agrees_with_the_sum() {
 #[test]
 fn an_extreme_between_the_limits_breaks_the_requirement() {
     let with = |max| {
-        let variables = vec![angle("Turn", 0.0, 1.0), Variable::new("Link", 100.0, Limits::default())];
-        only(&chain(variables, vec![turn(0), shift(1, X)], Measure::Along(X), Some(Requirement { min: None, max: Some(max) })))
+        let steps = vec![about_z(of(0)), along_x(Amount::Fixed(100.0))];
+        only(&chain(vec![angle("Turn", 0.0, 1.0)], steps, READ_X, Some(Requirement { min: None, max: Some(max) })))
     };
     let r = with(99.99);
     let [v] = r.violations.as_slice() else { panic!("{r:?}") };
@@ -191,11 +205,28 @@ fn an_extreme_between_the_limits_breaks_the_requirement() {
     assert!(with(100.0).satisfied(), "reaching a limit meets it");
 }
 
-/// A limit between what is reached and what is proved is neither met nor violated.
+/// Out and back by 0.3 ±0.1 mm: 0 to 0.2 mm apart, and at 0 no variable has a sensitivity.
+#[test]
+fn a_distance_of_zero_has_a_range_and_no_sensitivity() {
+    let variables = vec![Variable::new("Out", 0.3, Limits::symmetric(0.1)), Variable::new("Back", 0.3, Limits::symmetric(0.1))];
+    let back = Amount::Variable(Term { variable: 1, coefficient: -1.0 });
+    let steps = vec![along_x(of(0)), along_x(back)];
+    let r = only(&chain(variables, steps, Read::Distance, Some(Requirement { min: Some(0.0), max: Some(0.21) })));
+    assert!(r.satisfied(), "{r:?}");
+    assert!(r.closing.estimate.is_none() && r.closing.influences.iter().all(|i| i.sensitivity.is_none()));
+}
+
+/// A limit between what is found and what is guaranteed is neither met nor violated.
 #[test]
 fn a_limit_that_is_not_proved_is_undecided() {
-    let influences = vec![];
-    let closing = Closing { nominal: 0.0, range: Range { min: -2.0, max: 2.0 }, reached: Range { min: -1.0, max: 1.0 }, rounding: 0.0, influences };
+    let closing = Closing {
+        nominal: 0.0,
+        range: Range { min: -2.0, max: 2.0 },
+        found: Range { min: -1.0, max: 1.0 },
+        rounding: 0.0,
+        influences: vec![],
+        estimate: None,
+    };
     let judged = |min: f64, max: f64| {
         let (violations, undecided) = Requirement { min: Some(min), max: Some(max) }.judge(&closing);
         let result = ClosingResult { closing: closing.clone(), violations, undecided };
@@ -205,36 +236,40 @@ fn a_limit_that_is_not_proved_is_undecided() {
     assert_eq!(judged(-1.5, 1.0), (0, 2, false));
     assert_eq!(judged(-0.5, 1.5), (1, 1, false));
     let (_, open) = Requirement { min: None, max: Some(1.5) }.judge(&closing);
-    assert_eq!(open, [Undecided { limit: Limit::Upper, required: 1.5, reached: 1.0, proved: 2.0 }]);
+    assert_eq!(open, [Undecided { limit: Limit::Upper, required: 1.5, found: 1.0, guaranteed: 2.0 }]);
 }
 
 #[test]
-fn a_refused_chain_names_its_link() {
+fn a_refused_chain_names_its_step() {
     let variables = || vec![Variable::new("Arm", 3.0, Limits::default()), angle("Bend", 90.0, 1.0)];
-    let said = |links: Vec<Link>, measure| evaluate(&chain(variables(), links, measure, None)).unwrap_err().to_string();
-    for (links, measure, why) in [
-        (vec![], Measure::Distance, "`links` must contain at least 1 link"),
-        (vec![shift(0, X); MAX_LINKS + 1], Measure::Distance, "`links` accepts at most 256 items"),
-        (vec![shift(0, X), shift(7, X)], Measure::Distance, "links[1]: the study has no such variable"),
-        (vec![shift(0, X), shift(1, X)], Measure::Distance, "links[1]: a shift takes a length, but the variable is an angle"),
-        (vec![turn(0)], Measure::Distance, "links[0]: a turn takes an angle, but the variable is a length"),
-        (vec![shift(0, [0.0; 3])], Measure::Distance, "links[0]: `axis` must be finite and have a length"),
-        (vec![shift(0, [f64::NAN, 0.0, 1.0])], Measure::Distance, "links[0]: `axis` must be finite and have a length"),
-        (vec![shift(0, X)], Measure::Along([0.0; 3]), "`measure`: `direction` must be finite and have a length"),
-        (
-            vec![shift(0, X), shift(0, [-1.0, 0.0, 0.0])],
-            Measure::Distance,
-            "`measure`: the chain ends on its start at nominal size, where a distance has no direction; measure along a direction instead",
-        ),
+    let said = |steps: Vec<Step>, read| evaluate(&chain(variables(), steps, read, None)).unwrap_err().to_string();
+    let arm = along_x(of(0));
+    let times = |variable, coefficient| Amount::Variable(Term { variable, coefficient });
+    let crowded = "`steps` accepts at most 256 steps, a move counted once for each axis it goes along";
+    for (steps, read, why) in [
+        (vec![], Read::Distance, "`steps` must contain at least 1 step"),
+        (vec![arm; MAX_STEPS + 1], Read::Distance, crowded),
+        (vec![Step::Move([Some(of(0)), Some(of(0)), None]); MAX_STEPS / 2 + 1], Read::Distance, crowded),
+        (vec![arm, along_x(of(7))], Read::Distance, "steps[1]: the study has no such variable"),
+        (vec![arm, along_x(of(1))], Read::Distance, "steps[1]: a move takes a length, but the variable is an angle"),
+        (vec![about_z(of(0))], Read::Distance, "steps[0]: a turn takes an angle, but the variable is a length"),
+        (vec![arm, Step::Move([None; 3])], Read::Distance, "steps[1]: a move needs `x`, `y` or `z`"),
+        (vec![along_x(Amount::Fixed(f64::NAN))], Read::Distance, "steps[0]: a fixed amount must be finite"),
+        (vec![along_x(times(0, 0.0))], Read::Distance, "steps[0]: `coefficient` must be finite and non-zero"),
+        (vec![about_z(times(1, 8.0))], Read::Distance, "steps[0]: a turn must stay between -720 and 720 degrees"),
+        (vec![about_z(Amount::Fixed(1e9))], Read::Distance, "steps[0]: a turn must stay between -720 and 720 degrees"),
+        (vec![arm, Step::Move([None, None, Some(of(0))])], Read::Distance, "steps[1]: a move along z leaves the plane xy"),
+        (vec![arm, Step::Turn { about: Axis::X, by: of(1) }], Read::Distance, "steps[1]: a turn about x leaves the plane xy"),
+        (vec![arm], Read::Along([0.0; 3]), "`read`: `along` must be finite and have a length"),
+        (vec![arm], Read::Along([1.0, 0.0, 1.0]), "`read`: `along` leaves the plane xy"),
     ] {
-        assert_eq!(said(links, measure), format!("closing_dimensions[0] (`End`): {why}"));
+        assert_eq!(said(steps, read), format!("closing_dimensions[0] (`End`): {why}"));
     }
-    let many = (0..65).map(|i| Variable::new(format!("v{i}"), 1.0, Limits::default())).collect();
-    let links = (0..65).map(|i| shift(i, X)).collect();
-    let e = evaluate(&chain(many, links, Measure::Distance, None)).unwrap_err().to_string();
-    assert!(e.ends_with("`links` may use at most 64 different variables"), "{e}");
+    let many = (0..63).map(|i| Variable::new(format!("v{i}"), 1.0, Limits::default())).collect();
+    let e = evaluate(&chain(many, (0..63).map(|i| along_x(of(i))).collect(), Read::Distance, None)).unwrap_err().to_string();
+    assert!(e.ends_with("`steps` may use at most 62 different variables"), "{e}");
     let e = evaluate(&study(variables(), &[1.0, 1.0], None)).unwrap_err().to_string();
     assert!(e.ends_with("terms[1]: the variable is an angle; a linear equation adds lengths"), "{e}");
-    let e = evaluate(&chain(vec![angle("Bend", 719.5, 1.0)], vec![turn(0)], Measure::Distance, None)).unwrap_err().to_string();
+    let e = evaluate(&chain(vec![angle("Bend", 719.5, 1.0)], vec![about_z(of(0))], Read::Distance, None)).unwrap_err().to_string();
     assert!(e.ends_with("an angle must stay between -720 and 720 degrees"), "{e}");
 }

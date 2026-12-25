@@ -3,7 +3,7 @@
 
 use thiserror::Error;
 
-use super::equation::{MAX_CHAIN_VARIABLES, MAX_LINKS, MAX_TERMS};
+use super::equation::{Axis, MAX_CHAIN_VARIABLES, MAX_STEPS, MAX_TERMS, Plane};
 use super::variable::MAX_ANGLE;
 use super::{MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_VARIABLES, RequirementRefusal};
 
@@ -67,24 +67,34 @@ pub enum ClosingRefusal {
     Coefficient { term: usize },
     #[error("terms[{term}]: the variable is an angle; a linear equation adds lengths")]
     TermNotLength { term: usize },
-    #[error("`links` must contain at least 1 link")]
-    NoLinks,
-    #[error("`links` accepts at most {MAX_LINKS} items")]
-    TooManyLinks,
-    #[error("`links` may use at most {MAX_CHAIN_VARIABLES} different variables")]
+    #[error("`steps` must contain at least 1 step")]
+    NoSteps,
+    #[error("`steps` accepts at most {MAX_STEPS} steps, a move counted once for each axis it goes along")]
+    TooManySteps,
+    #[error("`steps` may use at most {MAX_CHAIN_VARIABLES} different variables")]
     TooManyChainVariables,
-    #[error("links[{link}]: the study has no such variable")]
-    NoSuchLinkVariable { link: usize },
-    #[error("links[{link}]: `axis` must be finite and have a length")]
-    LinkAxis { link: usize },
-    #[error("links[{link}]: a shift takes a length, but the variable is an angle")]
-    ShiftByAngle { link: usize },
-    #[error("links[{link}]: a turn takes an angle, but the variable is a length")]
-    TurnByLength { link: usize },
-    #[error("`measure`: `direction` must be finite and have a length")]
-    MeasureDirection,
-    #[error("`measure`: the chain ends on its start at nominal size, where a distance has no direction; measure along a direction instead")]
-    NoDirection,
+    #[error("steps[{step}]: the study has no such variable")]
+    NoSuchStepVariable { step: usize },
+    #[error("steps[{step}]: a fixed amount must be finite")]
+    StepSize { step: usize },
+    #[error("steps[{step}]: `coefficient` must be finite and non-zero")]
+    StepCoefficient { step: usize },
+    #[error("steps[{step}]: a move needs `x`, `y` or `z`")]
+    EmptyMove { step: usize },
+    #[error("steps[{step}]: a move takes a length, but the variable is an angle")]
+    MoveByAngle { step: usize },
+    #[error("steps[{step}]: a turn takes an angle, but the variable is a length")]
+    TurnByLength { step: usize },
+    #[error("steps[{step}]: a turn must stay between -{MAX_ANGLE} and {MAX_ANGLE} degrees")]
+    TurnTooFar { step: usize },
+    #[error("steps[{step}]: a move along {axis} leaves the plane {plane}")]
+    MoveLeavesPlane { step: usize, axis: Axis, plane: Plane },
+    #[error("steps[{step}]: a turn about {axis} leaves the plane {plane}")]
+    TurnLeavesPlane { step: usize, axis: Axis, plane: Plane },
+    #[error("`read`: `along` must be finite and have a length")]
+    ReadDirection,
+    #[error("`read`: `along` leaves the plane {plane}")]
+    ReadLeavesPlane { plane: Plane },
     #[error("the values overflowed finite double precision")]
     Overflow,
 }

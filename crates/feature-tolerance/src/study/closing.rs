@@ -21,21 +21,23 @@ pub struct Closing {
     /// The worst case: every variable free between its limits. No variables take the closing
     /// dimension past it.
     pub range: Range,
-    /// Values some variables within their limits do take, inside `range` and equal to it where the
-    /// worst case is known exactly. An equation that searches for it may stop with a gap.
-    pub reached: Range,
+    /// The lowest and highest values that real sizes within the limits were found to give. Equal to
+    /// `range` for a sum; an equation that searches for its worst case may stop with a gap.
+    pub found: Range,
     /// How far the computed numbers may be from the exact ones for the decimals typed in.
     pub rounding: f64,
     /// One entry a variable the equation names, in the order it first names them.
     pub influences: Vec<Influence>,
+    /// None for a sum, which is its own estimate, and where nothing has a sensitivity.
+    pub estimate: Option<Estimate>,
 }
 
-impl Closing {
-    /// Whether the worst case is known to within rounding on both sides.
-    #[must_use]
-    pub fn is_exact(&self) -> bool {
-        self.range.max - self.reached.max <= self.rounding && self.reached.min - self.range.min <= self.rounding
-    }
+/// The straight-line estimate of a closing dimension that is not a sum: `constant` plus each
+/// variable times its sensitivity at nominal. It can miss the worst case either way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Estimate {
+    pub constant: f64,
+    pub range: Range,
 }
 
 /// What one variable adds to a closing dimension.
@@ -44,7 +46,8 @@ pub struct Influence {
     /// The variable's index in the study.
     pub variable: usize,
     /// How far the closing dimension moves for each mm of the variable, or each radian of an angle.
-    pub sensitivity: f64,
+    /// None where that is undefined: a distance of 0 has no direction to change in.
+    pub sensitivity: Option<f64>,
     /// Where the variable is when the closing dimension is lowest.
     pub min_at: Place,
     /// Where the variable is when the closing dimension is highest.

@@ -34,8 +34,8 @@ mod requirement;
 mod variable;
 
 pub use cad_geom::limited_chain::Unit;
-pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};
-pub use equation::{Chain, Direction, Equation, EquationKind, Linear, Link, Measure, Motion, Term};
+pub use closing::{Closing, ClosingDimension, ClosingResult, Estimate, Influence};
+pub use equation::{Amount, Axis, Chain, Equation, EquationKind, Linear, Plane, Read, Step, Term};
 pub use limits::{Limit, Limits, Place, Range};
 pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, row, shown};
 pub use requirement::{Cause, Requirement, RequirementRefusal, Undecided, Violation};
