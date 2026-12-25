@@ -211,3 +211,81 @@ fn a_crease_at_a_corner_stays_when_a_wall_beside_it_is_drafted() {
         );
     }
 }
+
+/// At the new outside corner (20 - d, -d), the extension of the far top passes
+/// below the bottom for d > 10. Both folds stay at x = 20 (#40254).
+#[test]
+fn outside_corner_keeps_both_folds_when_the_far_top_crosses_the_bottom() {
+    let plan = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, 20.0],
+        [40.0, 30.0],
+        [0.0, 30.0],
+    ];
+    let side = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, -10.0],
+        [40.0, 30.0],
+        [20.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let upright = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let start = boolean(
+        prism(&Plane::XY, &plan, -50.0, 50.0),
+        prism(&upright, &side, -50.0, 50.0),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    // The left half contributes 20 * 30 * 10, the right the integral of
+    // (30 - t)(10 + 1.5 t) for t = x - 20 from 0 to 20.
+    assert!((start.volume(1e-10).unwrap() - 15000.0).abs() < 1e-8);
+    for d in (10..=16).map(f64::from) {
+        let b = start.copy().unwrap();
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [10.0, 0.0, 5.0], 1e-3).unwrap().unwrap();
+        offset_faces(&b, &order, &[f], d).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+
+        // The added trapezoid has parallel sides 20 and 20 - d, all 10 high.
+        let want = 15000.0 + 10.0 * d * (20.0 - d / 2.0);
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-8, "{d}: {got}, expected {want}");
+
+        let mut ends = Vec::new();
+        for vertex in b.to_record().unwrap().0.vertices {
+            let [x, y, z] = vertex.point;
+            if (x - (20.0 - d)).abs() < 1e-8 && (y + d).abs() < 1e-8 {
+                ends.push(z);
+            }
+        }
+        ends.sort_by(f64::total_cmp);
+        assert!(
+            matches!(ends.as_slice(), [lo, hi] if lo.abs() < 1e-8 && (hi - 10.0).abs() < 1e-8),
+            "{d}: corner heights {ends:?}"
+        );
+    }
+}
+
+/// With a sloping near top and a shallower wall the corner moves twice as far
+/// along x. At x = 4 the two top planes cut it at 38.4 and -6.4 (#40254).
+#[test]
+fn outside_corner_ends_on_the_near_slope_of_the_top() {
+    let (lower, upper) = ([0.0, -0.5], [0.1, 2.9]);
+    let b = part(0.5, lower, upper);
+    let order = b.to_record().unwrap().1;
+    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap().unwrap();
+    offset_faces(&b, &order, &[f], 8.0).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let want = by_hand(0.5, lower, upper, [8.0, 0.0]);
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-8, "{got}, expected {want}");
+}

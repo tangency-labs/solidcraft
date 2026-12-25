@@ -6930,11 +6930,14 @@ impl OffsetGeometryCreation {
                 // rounds that meet each other, about 1 degree) cut each other's curves only to
                 // the solve's tolerance over the angle's sine: the ends of the two curves in
                 // the corner came out up to 6.5e-5 apart, and the check refused the body at
-                // some heights. That edge gives the end as a tangent one does; where it gives
-                // none, the end is found as before.
+                // some heights. That edge gives the end as a tangent one does, unless the
+                // neighbours supply two different cutting faces. Then the vertex can split
+                // and the blunt edge may belong to the other new vertex (#40254).
                 if on_kept.is_none()
                     && executive.exact_blunt_ends()
                     && !brep.edge_is_closed(base_edge)?
+                    && !matches!(off_adj_eus.as_slice(), [a, b]
+                        if brep.edgeuse_face(*a)? != brep.edgeuse_face(*b)?)
                 {
                     on_kept = match self.end_on_kept_tangent_edge(
                         k,
@@ -8110,8 +8113,7 @@ impl OffsetGeometryCreation {
     /// the two adjacent faces (`face_solutions`, ranges of `solutions`) has a cut nearest
     /// the vertex (not the start already chosen, nor, on an open edge's second end, the
     /// first trim point again round a closed curve, [`is_first_point_again`]), and the two
-    /// cuts are apart, the one nearer along the
-    /// curve to where the base edge's middle drops onto it; for the edge across the vertex
+    /// cuts are apart, the first cut towards this vertex; for the edge across the vertex
     /// from the unlike one, the other. So too in a local operation (`moves`) where two concave
     /// edges face each other across the vertex between two convex ones (solidcraft#39608): the
     /// other for the concave ones. `None` keeps the nearest.
@@ -8197,7 +8199,6 @@ impl OffsetGeometryCreation {
         // local operation (a face moved or drafted, and some outward shells); a whole offset, other
         // shells and other mixes keep the nearest.
         let convex_count = kinds.iter().filter(|&&(convex, _)| convex).count();
-        let mut by_turns = false;
         let last = if !sided {
             None
         } else if convex_count == 0 || convex_count == kinds.len() {
@@ -8210,7 +8211,6 @@ impl OffsetGeometryCreation {
                 .map(|&(_, touches)| !touches)
         } else if moves && kinds.len() == 4 && convex_count == 2 {
             // by turns: the edge across the vertex is as the base edge is
-            by_turns = true;
             let across = kinds.iter().find(|&&(_, touches)| !touches);
             base_convex
                 .filter(|&convex| across.is_some_and(|&(other, _)| other == convex))
@@ -8219,8 +8219,7 @@ impl OffsetGeometryCreation {
             None
         };
 
-        // Each face's cut nearest the vertex, and which comes first from the edge's other
-        // end: the cut nearer, along the curve, to the base edge's middle.
+        // Each face's cut nearest the vertex.
         let mut face_param = [0.0, 0.0];
         let mut face_found = [false, false];
         let base_point = brep.vertex_point(base_vertex)?;
@@ -8283,13 +8282,12 @@ impl OffsetGeometryCreation {
             return Ok(None);
         };
         let d_mid = first_sol.start.param(0)?;
-        // By turns, a cut may lie past the edge's other end (a steep face carried far along its
-        // neighbour), where it is the first from there and yet far from the middle: such cuts are
-        // told apart along the curve, towards this vertex. Round a closed curve there is no such
-        // order, and the distance from the middle decides.
+        // Moving a wall can carry a cut past the edge's other end, even at an outside
+        // corner (#40254). It still comes first towards this vertex, however far it
+        // lies from the middle. Round a closed curve there is no such order.
         let curve = curve_of(brep, curve_3d)?;
         let mut order = 0.0;
-        if by_turns && !curve.is_closed(k, &curve.natural_interval(), same_tol)? {
+        if moves && !curve.is_closed(k, &curve.natural_interval(), same_tol)? {
             let at_mid = curve.evaluate(k, d_mid, 1, true, true)?;
             let tangent = at_mid.get(1).copied().ok_or(dangling("tangent missing"))?;
             order = tangent.dot(base_point - mid);
