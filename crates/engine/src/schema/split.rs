@@ -130,7 +130,8 @@ pub struct SplitFaceParams {
     #[serde(default)]
     pub loops: Option<bool>,
     /// With `sketch`: ids of its 3D curves (drawn lines, arcs and splines, included edges,
-    /// intersection curves) that split instead of its planar curves, each on its own, an open one
+    /// intersection curves) that split instead of its planar curves. Those that meet end to end and
+    /// close split as the one closed curve they make; any other splits on its own, an open one
     /// extended past its ends along its end tangents. Default: the planar curves, or every 3D
     /// curve of a sketch that has no planar curves.
     #[serde(default)]
