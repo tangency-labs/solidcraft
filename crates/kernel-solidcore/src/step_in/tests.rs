@@ -5096,6 +5096,143 @@ fn unsupported_face_is_left_out_and_reported() {
     assert!(!imp.warnings.iter().any(|w| w.contains("open body")), "{:?}", imp.warnings);
 }
 
+/// `text` with each edge on a CIRCLE, also one under a SURFACE_CURVE, written as the LINE between its vertices.
+fn arcs_as_chords(text: &str) -> String {
+    let ex = p21::parse(text).unwrap();
+    let mut next = ex.entities.keys().next_back().unwrap() + 1;
+    let mut out = text.to_string();
+    for (id, edge) in ex.entities.iter().filter(|(_, e)| e.name() == "EDGE_CURVE") {
+        let of = |i: usize| edge.params()[i].as_ref_id().unwrap();
+        let curve = ex.get(of(3)).unwrap();
+        let round = match curve.name() {
+            "SURFACE_CURVE" => ex.get(curve.params()[1].as_ref_id().unwrap()).unwrap().name() == "CIRCLE",
+            name => name == "CIRCLE",
+        };
+        if !round {
+            continue;
+        }
+        let point = |vertex: u64| {
+            let at = ex.get(vertex).unwrap().params()[1].as_ref_id().unwrap();
+            let p: Vec<f64> = ex.get(at).unwrap().params()[1].as_list().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            (at, Vec3::new(p[0], p[1], p[2]))
+        };
+        let ((start, a), (end, b)) = (point(of(1)), point(of(2)));
+        let (from, d) = if edge.params()[4].as_bool().unwrap() { (start, b - a) } else { (end, a - b) };
+        let d = d * (1.0 / d.len());
+        let written = out.find(&format!("#{id}=EDGE_CURVE(")).unwrap();
+        let stop = written + out[written..].find(';').unwrap();
+        let swapped = out[written..stop].replace(&format!("#{},", of(3)), &format!("#{next},"));
+        let line = format!(
+            "#{next}=LINE('',#{from},#{});\n#{}=VECTOR('',#{},1.);\n#{}=DIRECTION('',({:.15},{:.15},{:.15}));\n",
+            next + 1,
+            next + 1,
+            next + 2,
+            next + 2,
+            d.x,
+            d.y,
+            d.z
+        );
+        out.replace_range(written..stop, &format!("{line}{swapped}"));
+        next += 3;
+    }
+    // The rods below have four arcs each: the seam cuts the round wall, and so both its rims, in two.
+    let lines = |s: &str| s.matches("VECTOR(").count();
+    assert_eq!(lines(&out), lines(text) + 4 * text.matches("MANIFOLD_SOLID_BREP(").count(), "{text}");
+    out
+}
+
+/// A quarter of a rod whose arcs the file writes as their chords (#14207) comes in whole. With one of
+/// its flat faces on a surface the reader does not know, that face alone is left out, as it is from
+/// the same file with its arcs: the wall is read with its arcs by itself too. It was read with the
+/// lines, refused, and left out as well.
+#[test]
+fn a_refused_part_keeps_the_wall_whose_arcs_are_written_as_chords() {
+    let block = box_solid(Vec3::new(0.0, 0.0, -1.0), Vec3::new(11.0, 11.0, 13.0)).unwrap();
+    let rod = boolean(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 12.0).unwrap(), &block, BoolOp::Intersect).unwrap().unwrap();
+    let with_arcs = step_export(&[&rod], "rod").unwrap();
+    let text = arcs_as_chords(&with_arcs);
+    let (whole, real) = (step_import(&text).unwrap(), step_import(&with_arcs).unwrap());
+    assert!(whole.bodies[0].closed && real.bodies[0].closed, "{:?}", whole.warnings);
+    assert_eq!(whole.bodies[0].body.face_count(), real.bodies[0].body.face_count());
+    assert!(rel(measure(&whole.bodies[0].body).unwrap().volume, 300.0 * std::f64::consts::PI) < 1e-6);
+
+    // The flat face at x = 0 or y = 0, which has no arc.
+    let ex = p21::parse(&text).unwrap();
+    let along = |id: u64, i: usize| ex.get(id).unwrap().params()[i].as_ref_id().unwrap();
+    let mut planes = ex.entities.iter().filter(|(_, e)| e.name() == "PLANE").map(|(id, _)| (*id, along(*id, 1)));
+    let (plane, axis) = planes
+        .find(|&(_, axis)| {
+            let normal = ex.get(along(axis, 2)).unwrap().params()[1].as_list().unwrap();
+            normal[2].as_f64().unwrap().abs() < 0.5
+        })
+        .unwrap();
+    let read = |file: &str| {
+        let refused = file.replace(&format!("#{plane}=PLANE('',#{axis})"), &format!("#{plane}=CURVE_BOUNDED_SURFACE('',#{axis},(),.F.)"));
+        assert_ne!(refused, file);
+        let imp = step_import(&refused).unwrap();
+        let left_out: Vec<&String> = imp.warnings.iter().filter(|w| w.contains("left out: ")).collect();
+        assert!(left_out.len() == 1 && left_out[0].contains("CURVE_BOUNDED_SURFACE"), "{:?}", imp.warnings);
+        (imp.bodies.len(), imp.bodies[0].body.face_count(), imp.bodies[0].file_faces)
+    };
+    let (chords, arcs) = (read(&text), read(&with_arcs));
+    assert!(chords == arcs && arcs.0 == 1, "{chords:?} with chords, {arcs:?} with arcs");
+}
+
+/// A body stitched from faces read one by one says which of its edges were read as arcs, as one read
+/// whole does (#14207): of a quarter of a rod whose four arcs are written as chords, all its faces
+/// together say four, though each arc bounds two of them; one round face alone says its own; and
+/// the faces without an arc say nothing.
+#[test]
+fn a_body_stitched_from_its_faces_says_which_chords_were_read_as_arcs() {
+    use super::parallel::{Note, repaired_alone};
+
+    let block = box_solid(Vec3::new(0.0, 0.0, -1.0), Vec3::new(11.0, 11.0, 13.0)).unwrap();
+    let rod = boolean(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 12.0).unwrap(), &block, BoolOp::Intersect).unwrap().unwrap();
+    let ex = p21::parse(&arcs_as_chords(&step_export(&[&rod], "rod").unwrap())).unwrap();
+    let item = *ex.entities.iter().find(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").unwrap().0;
+    let units = solidcore_step::units::Context::default();
+    let faces = solidcore_step::topology::read_faces_with(&ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims).unwrap();
+    let said = |returned: Vec<u64>| -> Vec<String> {
+        let notes = repaired_alone(&faces, &returned).into_iter();
+        notes.map(|(Note::Repaired(m) | Note::LeftOut(m))| m).collect()
+    };
+    let arcs = |n: usize| vec![format!("{n} straight edges across a cylinder read as the arcs they are the chords of")];
+    assert_eq!(said(faces.iter().map(|f| f.face).collect()), arcs(4));
+    let round = faces.iter().find(|f| !f.chords.is_empty()).unwrap();
+    assert_eq!(said(vec![round.face]), arcs(round.chords.len()));
+    assert!(faces.iter().any(|f| f.chords.is_empty()));
+    assert_eq!(said(faces.iter().filter(|f| f.chords.is_empty()).map(|f| f.face).collect()), Vec::<String>::new());
+}
+
+/// Two quarter rods in one file with their arcs written as chords (#14207), the second one turned
+/// about a slanted axis and away from the origin, go on as any solid does. A slot 3 mm high through
+/// the round wall takes off the quarter disc's strip from y = 2 to 5 mm, whose area is the integral of
+/// sqrt(100 - y^2): 83.894 mm³ in all. The slotted parts written to STEP again come back closed, with
+/// the same volume. Each step has as many faces as the same rods read with their arcs. With the lines
+/// kept, neither rod comes in closed.
+#[test]
+fn parts_whose_arcs_were_chords_are_cut_and_exported_again() {
+    let block = box_solid(Vec3::new(0.0, 0.0, -1.0), Vec3::new(11.0, 11.0, 13.0)).unwrap();
+    let rod = boolean(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 12.0).unwrap(), &block, BoolOp::Intersect).unwrap().unwrap();
+    let placed = |b: &Body| crate::transform(b, Vec3::new(40.0, -25.0, 15.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 2.0), 0.7).unwrap();
+    let with_arcs = step_export(&[&rod, &placed(&rod)], "rods").unwrap();
+    let (imp, real) = (step_import(&arcs_as_chords(&with_arcs)).unwrap(), step_import(&with_arcs).unwrap());
+    assert_eq!((imp.bodies.len(), real.bodies.len()), (2, 2), "{:?}", imp.warnings);
+    let slot = box_solid(Vec3::new(-1.0, 2.0, 4.0), Vec3::new(12.0, 5.0, 7.0)).unwrap();
+    let left = 300.0 * std::f64::consts::PI - 83.894_156_591_63;
+    for (which, (part, slot)) in imp.bodies.iter().zip([slot.clone(), placed(&slot)]).enumerate() {
+        assert!(part.closed, "rod {which}: {:?}", imp.warnings);
+        let real = boolean(&real.bodies[which].body, &slot, BoolOp::Cut).unwrap().unwrap();
+        let cut = boolean(&part.body, &slot, BoolOp::Cut).unwrap().unwrap();
+        let volume = measure(&cut).unwrap().volume;
+        assert!(rel(volume, left) < 1e-6, "rod {which}: {volume} vs {left}");
+        assert_eq!(cut.face_count(), real.face_count(), "rod {which}");
+        let again = step_import(&step_export(&[&cut], "slotted").unwrap()).unwrap();
+        assert!(again.bodies.len() == 1 && again.bodies[0].closed, "rod {which}: {:?}", again.warnings);
+        assert!(rel(measure(&again.bodies[0].body).unwrap().volume, left) < 1e-6, "rod {which}");
+    }
+}
+
 #[test]
 fn hostile_files_never_panic() {
     let good = step_export(&[&box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap()], "t").unwrap();

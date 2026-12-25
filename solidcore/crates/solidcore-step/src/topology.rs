@@ -61,6 +61,7 @@ use crate::read::{R, Reader};
 use crate::units;
 use solidcore::math::det;
 
+mod chords;
 pub(crate) mod swept;
 
 /// Tolerance (mm) when the file states no uncertainty.
@@ -437,8 +438,23 @@ fn resolving_tolerance(smallest: f64, stated: f64) -> Option<f64> {
 /// (`solidcore_ops::record_check::Problem::Empty`).
 const NO_AREA: &str = "loop encloses no (u, v) area";
 
-/// The most finer reads of a solid refused for a face of no area, each at the tolerance of the
-/// face the refusal before names; a refusal names one face, so a smaller one shows only then.
+/// What is wrong with the face `refusal` names, for the note, where a finer read than at `tried` mm
+/// may put it right: a loop with no area in the face's own parameters, or a trim that misses its
+/// edge by no more than `tried`. An edge whose ends lie that near each other is a point to that
+/// read, and its trim may miss one of them (a rim of 5 degrees, 0.87 mm, in a file that states 8 mm,
+/// #14207). An edge farther off its surface is so at any tolerance.
+fn unresolved(refusal: &str, tried: f64) -> Option<&'static str> {
+    if refusal.contains(NO_AREA) {
+        return Some("encloses no area");
+    }
+    let (_, gap) = refusal.split_once("an edge lies ")?;
+    let gap: f64 = gap.split_once(" mm off the face's surface")?.0.parse().ok()?;
+    (gap <= tried).then_some("has an edge off its surface")
+}
+
+/// The most finer reads of a solid refused for a face the stated tolerance does not resolve
+/// ([`unresolved`]), each at the tolerance of the face the refusal before names; a refusal names
+/// one face, so a smaller one shows only then.
 const MAX_FINER_FACE_READS: usize = 4;
 
 /// The shortest distance between the two vertices of an edge of the file's face `face`, in mm;
@@ -608,9 +624,10 @@ fn read_with<'a>(
             let mut refusal = why.clone();
             let mut tried = stated;
             for _ in 0..MAX_FINER_FACE_READS {
-                if solidcore_ops::cancel::is_cancelled() || !refusal.contains(NO_AREA) {
+                if solidcore_ops::cancel::is_cancelled() {
                     break;
                 }
+                let Some(fault) = unresolved(&refusal, tried) else { break };
                 let Some(size) = named_face(&refusal).and_then(|face| shortest_face_edge(ex, reader, face)) else { break };
                 let Some(fine) = resolving_tolerance(size, stated).filter(|fine| *fine < tried) else { break };
                 *budget = before;
@@ -629,7 +646,7 @@ fn read_with<'a>(
                             }
                         }
                         solid.notes.push(format!(
-                            "the file states a tolerance of {stated} mm, but at it a face with edges as short as {size:.3e} mm encloses no area: read at {read:.3e} mm"
+                            "the file states a tolerance of {stated} mm, but at it a face with edges as short as {size:.3e} mm {fault}: read at {read:.3e} mm"
                         ));
                         return Ok(solid);
                     }
@@ -738,6 +755,7 @@ fn read_at<'a>(
     b.asm.stated = stated.max(tol);
     // The file's faces, edges, vertices and their geometry read into the builder.
     let (ids, kind) = item_shells(ex, item)?;
+    b.chords = std::sync::Arc::new(b.item_chord_arcs(&ids));
     let mut shells = Vec::with_capacity(ids.len());
     let mut skipped = false;
     let mut expected = Vec::new();
@@ -794,18 +812,24 @@ pub struct FaceRead {
     /// The face's edges whose splines were carried on to their vertices, each its EDGE_CURVE and
     /// the gap closed (mm), for [`carried_note`].
     pub carried: Vec<(u64, f64)>,
+    /// The face's edges the file writes as an arc's chord, read as the arc, each its EDGE_CURVE,
+    /// for [`chords_note`].
+    pub chords: Vec<u64>,
 }
 
 /// Each face of a solid item read on its own, as a one-face surface body: what can still be
 /// shown of a solid that cannot be read whole, or whose body the kernel refuses. A face is read
 /// as [`read_solid_with`] reads it, with its own edges and vertices (so its tolerances cover its
-/// own gaps only); a face that cannot be read on its own says why and the others are still read.
+/// own gaps only) but the curves its item has for them ([`Builder::item_chord_arcs`]); a face that
+/// cannot be read on its own says why and the others are still read.
 pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Vec<FaceRead>> {
     let (shells, _) = item_shells(ex, item)?;
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
     let mut out = Vec::new();
     let edge_partners = EdgePartners::new();
+    let arcs = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners).item_chord_arcs(&shells);
+    let arcs = std::sync::Arc::new(arcs);
     for s in shells {
         let (faces, flip) = shell_faces(ex, s)?;
         for f in faces {
@@ -813,13 +837,14 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
                 return Err(format!("more than {MAX_FACES} faces"));
             }
             let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
+            b.chords = std::sync::Arc::clone(&arcs);
             let made = b.face(f, 0);
-            let carried = b.asm.carried.clone();
+            let (carried, chords) = (b.asm.carried.clone(), b.asm.chords_rounded.clone());
             let read = made.and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
-                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried },
-                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new() },
+                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried, chords },
+                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new(), chords: Vec::new() },
             });
         }
     }
@@ -953,9 +978,17 @@ struct Builder<'b, 'a> {
     edge_partners: &'b EdgePartners,
     #[cfg(test)]
     edge_partner_probes: usize,
+    /// How many faces [`Builder::chord_arcs`] has looked through.
+    #[cfg(test)]
+    chord_faces: usize,
+    /// How many control points it has gone through for the heights a spline lies between.
+    #[cfg(test)]
+    chord_points: usize,
     /// The faces that use each EDGE_CURVE the file gives no curve, read at the first such edge
     /// ([`Builder::faces_using`]).
     curveless_edge_faces: Option<HashMap<u64, Vec<u64>>>,
+    /// The edges the file writes as the chord of the arc they are ([`Builder::item_chord_arcs`]).
+    chords: std::sync::Arc<HashMap<u64, chords::ChordArc>>,
 }
 
 impl<'b, 'a> Builder<'b, 'a> {
@@ -982,7 +1015,12 @@ impl<'b, 'a> Builder<'b, 'a> {
             edge_partners,
             #[cfg(test)]
             edge_partner_probes: 0,
+            #[cfg(test)]
+            chord_faces: 0,
+            #[cfg(test)]
+            chord_points: 0,
             curveless_edge_faces: None,
+            chords: std::sync::Arc::default(),
         }
     }
 
@@ -1035,6 +1073,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                 return Err(format!("edge #{id}: an edge with no curve that closes on one vertex"));
             }
             (self.curve_from_faces(id, vs, ve)?, false)
+        } else if let Some(arc) = self.chords.get(&id).filter(|_| !full) {
+            self.asm.chords_rounded.push(id);
+            (arc.mapped(), false)
         } else {
             let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
             let mapped = map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?;
@@ -2623,36 +2664,56 @@ pub(crate) fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve>
     })
 }
 
-/// The entities the EDGE_LOOPs of face entity `face` (an ADVANCED_FACE or FACE_SURFACE) use,
-/// through nested ORIENTED_EDGEs and SEAM_EDGEs to the EDGE_CURVE, in loop order.
-fn face_edge_loops(ex: &Exchange, face: &Entity) -> Vec<Vec<u64>> {
-    let mut out = Vec::new();
+/// The EDGE_LOOPs of face entity `face` (an ADVANCED_FACE or FACE_SURFACE), bound by bound: the
+/// loop, the uses it lists, and whether the bound keeps their direction.
+fn face_loops<'a>(ex: &'a Exchange, face: &'a Entity) -> impl Iterator<Item = (u64, &'a [Param], bool)> {
     let bounds = face.params().get(1).and_then(Param::as_list).unwrap_or_default();
-    for bound in bounds.iter().filter_map(Param::as_ref_id) {
-        let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else {
-            continue;
-        };
-        if lp.name() != "EDGE_LOOP" {
-            continue;
-        }
-        let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
-        let mut edges = Vec::new();
-        for u in uses.iter().filter_map(Param::as_ref_id) {
-            let mut edge = u;
-            for _ in 0..=MAX_NESTING {
-                match ex.get(edge) {
-                    Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
-                        Some(inner) => edge = inner,
-                        None => break,
-                    },
-                    _ => break,
-                }
-            }
-            edges.push(edge);
-        }
-        out.push(edges);
+    bounds.iter().filter_map(Param::as_ref_id).filter_map(|bound| {
+        let p = ex.get(bound)?.params();
+        let id = p.get(1)?.as_ref_id()?;
+        let uses = ex.get(id).filter(|l| l.name() == "EDGE_LOOP")?.params().get(1).and_then(Param::as_list);
+        Some((id, uses.unwrap_or_default(), p.get(2).and_then(Param::as_bool).unwrap_or(true)))
+    })
+}
+
+/// The entity a loop's use `item` is of, through nested ORIENTED_EDGEs and SEAM_EDGEs to the
+/// EDGE_CURVE, and whether a loop that keeps its uses' direction where `forward` runs from its
+/// start to its end.
+fn edge_used(ex: &Exchange, item: u64, forward: bool) -> (u64, bool) {
+    let (mut edge, mut along) = (item, forward);
+    for _ in 0..=MAX_NESTING {
+        let Some(o) = ex.get(edge).filter(|o| matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE")) else { break };
+        let Some(inner) = o.params().get(3).and_then(Param::as_ref_id) else { break };
+        edge = inner;
+        along = along == o.params().get(4).and_then(Param::as_bool).unwrap_or(true);
     }
-    out
+    (edge, along)
+}
+
+/// The entities each EDGE_LOOP of face entity `face` uses ([`edge_used`]), in loop order. A loop
+/// that several bounds name is there once: a bound is a few bytes, and its loop may be long.
+fn face_edge_loops(ex: &Exchange, face: &Entity) -> Vec<Vec<u64>> {
+    let mut seen = HashSet::new();
+    let loops = face_loops(ex, face).filter(|(id, ..)| seen.insert(*id));
+    loops.map(|(_, uses, _)| uses.iter().filter_map(Param::as_ref_id).map(|u| edge_used(ex, u, true).0).collect()).collect()
+}
+
+/// How many uses the EDGE_LOOPs of `face` make of an edge, bound by bound, with none looked at.
+fn face_use_count(ex: &Exchange, face: &Entity) -> usize {
+    face_loops(ex, face).map(|(_, uses, _)| uses.len()).fold(0, usize::saturating_add)
+}
+
+/// Every use the EDGE_LOOPs of `face` make of an edge ([`edge_used`]). `None` past [`MAX_LOOP`],
+/// counted before a loop is collected: [`Builder::bound`] refuses such a face as well.
+fn face_edge_uses(ex: &Exchange, face: &Entity) -> Option<Vec<(u64, bool)>> {
+    let mut out = Vec::new();
+    for (_, uses, forward) in face_loops(ex, face) {
+        if uses.len() > MAX_LOOP - out.len() {
+            return None;
+        }
+        out.extend(uses.iter().filter_map(Param::as_ref_id).map(|u| edge_used(ex, u, forward)));
+    }
+    Some(out)
 }
 
 /// An edge on its schema curve.
@@ -2938,6 +2999,13 @@ pub fn carried_note(carried: &[(u64, f64)]) -> Option<String> {
     let widest = carried.iter().fold(0.0f64, |w, c| w.max(c.1));
     (!edges.is_empty())
         .then(|| format!("{} B-spline edges that stop short of a vertex carried on straight to it (up to {widest:.3e} mm)", edges.len()))
+}
+
+/// The note that edges written as an arc's chord were read as the arc: `chords` holds the
+/// EDGE_CURVE of each, one read for several faces counted once. `None` where there is none.
+pub fn chords_note(chords: &[u64]) -> Option<String> {
+    let edges: HashSet<u64> = chords.iter().copied().collect();
+    (!edges.is_empty()).then(|| format!("{} straight edges across a cylinder read as the arcs they are the chords of", edges.len()))
 }
 
 /// The STEP placement of a record frame: its axis x × y.
