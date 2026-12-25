@@ -9,7 +9,7 @@ use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
 };
 use solidcraft_doc::drawing::centre_line::ENDS;
-use solidcraft_doc::drawing::centre_mark::{ARMS, MAX_FLAT_MARKS};
+use solidcraft_doc::drawing::centre_mark::ARMS;
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -367,8 +367,9 @@ fn flat_marks(s: &Session, drawing: &Drawing, id: u64, (frame, at): (&ViewFrame,
     }
     let view = drawing.resolve_view(id).map_err(|e| e.to_string())?;
     let holes = s.doc.flat_round_holes(&s.model, &view).map_err(missing)?;
-    if holes.len() > MAX_FLAT_MARKS {
-        return Err(format!("more than {MAX_FLAT_MARKS} round cut-outs to mark"));
+    let most = solidcraft_doc::drawing::centre_mark::MAX_FLAT_MARKS;
+    if holes.len() > most {
+        return Err(format!("more than {most} round cut-outs to mark"));
     }
     let marked = holes.into_iter().map(|(centre, radius)| {
         let radius = radius * frame.scale().factor();
