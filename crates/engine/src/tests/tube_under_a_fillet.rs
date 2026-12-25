@@ -593,3 +593,55 @@ fn a_ledge_0_71_0_left_over_a_hole_in_a_low_wall_says_so_when_opened() {
     let added = volume(&mut s) - drilled;
     assert!((added - LOW_WALL.added()).abs() < 1e-3, "{added} against {}", LOW_WALL.added());
 }
+
+/// A wall 5.07 long that leans over the floor by 139.561 degrees, 40 wide, with two holes square to
+/// it: a countersunk one whose mouth cuts the wall's top edge, and a counterbored one beside it.
+/// `blend` is made on the wall's foot after the holes, or before them (`first`): then each hole is
+/// cut through it straight out from its mouth.
+fn countersunk_over_the_top(id: &str, blend: &serde_json::Value, first: bool) -> f64 {
+    let mut s = Session::default();
+    let top = [3.858_761_637_540_225, 3.288_595_235_757_645_3];
+    let n = [-0.648_638_113_561_665_7, 0.761_096_969_929_038_4];
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    let outline = [[-60.0, -22.0], [top[0] + 12.0, -22.0], [top[0] + 12.0, top[1]], top, [0.0, 0.0], [-60.0, 0.0]];
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "B"}));
+    if first {
+        run(&mut s, id, blend.clone());
+    }
+    // [along the edge, up the wall, radius, at the mouth, depth of the wide part, of the hole]
+    for (cone, [x, up, r, wide, wide_deep, deep]) in
+        [(true, [4.874, 2.754, 1.969, 2.699, 0.73, 1.781]), (false, [18.166, 3.299, 0.819, 1.287, 0.527, 3.38])]
+    {
+        let at = |out: f64| [x, up * n[1] + out * n[0], -up * n[0] + out * n[1]];
+        let axis = [0.0, n[0], n[1]];
+        let cut = |radius: f64, from: f64, height: f64| json!({"radius": radius, "height": height, "base": at(from), "axis": axis, "operation": "cut", "targets": ["B"]});
+        run(&mut s, "solid.cylinder", cut(r, -deep, deep));
+        if cone {
+            let mut mouth = cut(r, -wide_deep, wide_deep);
+            mouth["top_radius"] = json!(wide);
+            run(&mut s, "solid.cone", mouth);
+        } else {
+            run(&mut s, "solid.cylinder", cut(wide, -wide_deep, wide_deep));
+        }
+        if first {
+            run(&mut s, "solid.cylinder", cut(wide, 0.0, 30.0));
+        }
+    }
+    if !first {
+        run(&mut s, id, blend.clone());
+    }
+    volume(&mut s)
+}
+
+/// #39498: a countersink that cuts a wall's top edge does not make the wall shorter than the round at
+/// its foot (the contact line is 4.631 up a wall of 5.07). Taken for a low wall, with a second hole
+/// in it, its round came out 2.75 mm³ too small.
+#[test]
+fn a_countersink_over_a_wall_s_top_does_not_change_the_round_at_its_foot() {
+    let radius = 4.631 * (139.561_f64.to_radians() / 2.0).det_tan();
+    let round = json!({"edges": [[2, 0, 0]], "radius": radius});
+    let (after, before) = (countersunk_over_the_top("solid.fillet", &round, false), countersunk_over_the_top("solid.fillet", &round, true));
+    assert!((after - before).abs() < 1e-3, "{after} against {before}");
+}
