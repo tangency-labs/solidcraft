@@ -2009,7 +2009,7 @@ fn split_from_before(
     b: &mut Brep,
     p: &Pass<'_>,
     saved: Snapshot,
-    log_before: Option<BlendFaceLog>,
+    log_before: Option<&BlendFaceLog>,
 ) -> solidcore::Result<Option<Made>> {
     let Ok(failed) = b.snapshot() else {
         return Ok(None);
@@ -2018,7 +2018,7 @@ fn split_from_before(
     let note = crate::session::note();
     b.restore(saved);
     for split in [split_at_contact_crossings, split_at_junction_crossings] {
-        k.blend_face_log.clone_from(&log_before);
+        k.blend_face_log = log_before.cloned();
         match pass_split_at_contact_crossings(k, b, p, split) {
             Ok(Some(Ok(made))) => return Ok(Some(made)),
             Err(e) if e.is_cancelled() => return Err(e),
@@ -8671,7 +8671,7 @@ fn blend_on_body_inner(
     // such edge split where the contact crosses the seam
     if made.is_err() && stopped.roll_overs.is_empty() && stopped.overflow.is_none() {
         if let Some((saved, log)) = split_from.take() {
-            if let Some(split) = split_from_before(k, b, &p, saved, log)? {
+            if let Some(split) = split_from_before(k, b, &p, saved, log.as_ref())? {
                 made = Ok(split);
                 stopped.coupled.clear();
             }
@@ -8843,7 +8843,7 @@ fn blend_on_body_inner(
             (&first, stopped.roll_overs.is_empty(), split_from)
         {
             // a split that builds but fails the result's check: their error stands
-            if split_from_before(k, b, &p, saved, log)?.is_some()
+            if split_from_before(k, b, &p, saved, log.as_ref())?.is_some()
                 && done(k, b, expect, contract)?.is_ok()
             {
                 return Ok(Ok(Blended {
