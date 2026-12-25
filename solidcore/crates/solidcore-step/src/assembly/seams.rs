@@ -56,6 +56,9 @@ use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface
 use super::{Assembly, Bound, EdgeB, MAX_NAMED_FAILURES, R, index, unsupported};
 use solidcore::math::det;
 
+/// A vertex this near to its place (mm) is on it.
+const SEATED: f64 = 1e-10;
+
 /// Samples per edge when following a loop around the axis.
 const SAMPLES: usize = 16;
 /// How often a Bézier piece that reaches half a turn about an axis is halved for its parts'
@@ -676,6 +679,7 @@ impl Assembly<'_> {
     /// refusal names every such face (up to [`MAX_NAMED_FAILURES`]), the first first, so a reader
     /// that leaves out the faces a refusal names leaves them out together.
     pub(crate) fn add_seams(&mut self, shells: &mut [Vec<(u32, bool)>]) -> R<(usize, usize)> {
+        self.align_wall_starts()?;
         let mut unclosed = Vec::new();
         let done = self.seam_faces(shells, &mut unclosed);
         let Some(first) = unclosed.first() else { return done };
@@ -3764,42 +3768,201 @@ impl Assembly<'_> {
     /// with a vertex at each end. Left as the line between the two points, it slants across the
     /// surface's seam by that hair, so the vertex that is off the seam line is a vertex "near the
     /// seam" to SMLib's check ("Face Near missing Seam"), which the isoline's end vertices are
-    /// not. The vertex's tolerance is raised to cover its move and the ends of the edges that
-    /// already meet it, as a new edge's covers its gap.
-    /// A vertex already on the ruling (to 1e-10 mm), or one the surface cannot place there, stays as it is,
+    /// not. A vertex already on the ruling (to 1e-10 mm), or one the surface cannot place there, stays as it is,
     /// and so does one whose move would put an end of an edge at it over [`super::MAX_TOLERANCE`] away.
     fn seat_on_ruling(&mut self, va: u32, vb: u32, d: usize, eval: &SurfaceEval) -> R<()> {
-        let (pa, pb) = (self.vpoint(va)?, self.vpoint(vb)?);
-        let Some(qa) = eval.project(pa, None, f64::INFINITY) else { return Ok(()) };
-        let Some(mut q) = eval.project(pb, Some(qa), f64::INFINITY) else { return Ok(()) };
-        let (Some(&ua), Some(slot)) = (qa.get(d), q.get_mut(d)) else { return Ok(()) };
-        // Along the ruling's own angle, by the short way round when the two sit either side of
-        // the surface's period.
-        *slot += wrap(ua - *slot);
-        let Some(on) = eval.point(q) else { return Ok(()) };
-        let gap = on.dist(pb);
-        if !(gap > 1e-10 && gap <= self.tol) {
+        let Some(u) = eval.project(self.vpoint(va)?, None, f64::INFINITY).and_then(|q| q.get(d).copied()) else {
             return Ok(());
+        };
+        match self.at_angle(vb, u, d, eval)? {
+            Some(on) if on.dist(self.vpoint(vb)?) > SEATED => self.move_vertex(vb, on),
+            _ => Ok(()),
         }
-        // The edges already ending at the vertex keep their ends where they were: its tolerance
-        // covers each end's distance from where the vertex now is, as `new_edge` covers a new one's.
-        let mut farthest = gap;
-        for e in self.edges.iter().filter(|e| e.vertices.contains(&vb)) {
+    }
+
+    /// Where vertex `v` goes when it is moved round the surface to parameter `u` (in direction `d`), at its own height
+    /// and as far off the surface as it is. `None` when that is further than the tolerance, or the surface cannot place
+    /// it, or an end of an edge at it would be over [`super::MAX_TOLERANCE`] away.
+    fn at_angle(&self, v: u32, u: f64, d: usize, eval: &SurfaceEval) -> R<Option<Vec3>> {
+        let p = self.vpoint(v)?;
+        let Some(q) = eval.project(p, None, f64::INFINITY) else { return Ok(None) };
+        let mut to = q;
+        let Some(slot) = to.get_mut(d) else { return Ok(None) };
+        // By the short way round when the two sit either side of the surface's period.
+        *slot += wrap(u - *slot);
+        let (Some(was), Some(is)) = (eval.point(q), eval.point(to)) else { return Ok(None) };
+        let gap = is.dist(was);
+        if gap <= SEATED {
+            return Ok(Some(p));
+        }
+        let on = p + (is - was);
+        Ok((gap <= self.tol && self.farthest_end(v, on)? <= super::MAX_TOLERANCE).then_some(on))
+    }
+
+    /// How far `on` is from vertex `v` or from the end of an edge at it, at most.
+    fn farthest_end(&self, v: u32, on: Vec3) -> R<f64> {
+        let mut farthest = on.dist(self.vpoint(v)?);
+        for e in self.edges.iter().filter(|e| e.vertices.contains(&v)) {
             let c = CurveEval::new(&e.curve).map_err(|m| m.to_string())?;
-            for (t, v) in e.interval.into_iter().zip(e.vertices) {
-                if v == vb {
-                    let end = c.point(t).ok_or("edge end")?;
-                    farthest = farthest.max(end.dist(on));
+            for (t, at) in e.interval.into_iter().zip(e.vertices) {
+                if at == v {
+                    farthest = farthest.max(c.point(t).ok_or("edge end")?.dist(on));
                 }
             }
         }
-        if !(farthest <= super::MAX_TOLERANCE) {
-            return Ok(());
-        }
-        let x = self.vertices.get_mut(vb as usize).ok_or("vertex reference")?;
+        Ok(farthest)
+    }
+
+    /// Vertex `v` moved to `on`. The edges already ending at it keep their ends where they were: its tolerance covers
+    /// each end's distance from where the vertex now is, as [`Self::new_edge`] covers a new one's.
+    fn move_vertex(&mut self, v: u32, on: Vec3) -> R<()> {
+        let farthest = self.farthest_end(v, on)?;
+        let x = self.vertices.get_mut(v as usize).ok_or("vertex reference")?;
         x.point = arr(on);
         x.tolerance = x.tolerance.max(super::vertex_cover(farthest, 0.0));
         Ok(())
+    }
+
+    /// The start vertices of the closed edges at the two ends of face `fi`, a whole wall round a cylinder, cone, sphere
+    /// or torus with no seam yet, where they are at one angle within the tolerance. `None` for any other face.
+    fn wall_starts(&self, fi: usize) -> R<Option<[u32; 2]>> {
+        let Some(face) = self.faces.get(fi) else {
+            return Ok(None);
+        };
+        let [Bound::Edges(a), Bound::Edges(b)] = face.loops.as_slice() else {
+            return Ok(None);
+        };
+        let ([a], [b]) = (a.as_slice(), b.as_slice()) else {
+            return Ok(None);
+        };
+        let Some(ax) = axis(&face.surface).filter(|ax| matches!(ax.kind, Kind::Ruled | Kind::Sphere(_) | Kind::Torus { .. })) else {
+            return Ok(None);
+        };
+        let ends = [self.start(*a)?, self.start(*b)?];
+        if ends[0] == ends[1] || ends != [self.end(*a)?, self.end(*b)?] {
+            return Ok(None);
+        }
+        let eval = SurfaceEval::new(&face.surface).map_err(|e| e.to_string())?;
+        let (pa, pb) = (self.vpoint(ends[0])?, self.vpoint(ends[1])?);
+        let (Some([ua, _]), Some([ub, _])) = (eval.project(pa, None, f64::INFINITY), eval.project(pb, None, f64::INFINITY)) else {
+            return Ok(None);
+        };
+        let out = pa - ax.origin;
+        let radius = (out - ax.z * out.dot(ax.z)).len();
+        Ok((wrap(ua - ub).abs() * radius <= self.tol).then_some(ends))
+    }
+
+    /// Both loops of face `fi` go once round its axis, not round a torus's tube.
+    fn both_wind_round_the_axis(&self, fi: usize) -> R<bool> {
+        let face = self.faces.get(fi).ok_or("face reference")?;
+        let eval = SurfaceEval::new(&face.surface).map_err(|e| e.to_string())?;
+        let periods = super::natural_periods(&face.surface).map(|n| n.then_some(TAU));
+        let poles: Vec<Vec3> = axis(&face.surface).iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
+        for l in &face.loops {
+            let Bound::Edges(es) = l else { return Ok(false) };
+            if !matches!(self.winding(&eval, es, periods, &poles)?, [1 | -1, 0]) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Walls of a turned part that follow each other share the circles between them, and so those circles' start
+    /// vertices: each ends the seams of two walls. Before any seam is made, all of them are put at one angle. It is the
+    /// quarter line of a wall's surface that one of them is nearest to, where that is within the tolerance, and else
+    /// that vertex's own angle. Seated one wall at a time ([`Self::seat_on_ruling`]), a vertex between two walls would
+    /// leave the first one's seam for the second's. A run of walls with a vertex that is further than the tolerance
+    /// from there is left to that.
+    fn align_wall_starts(&mut self) -> R<()> {
+        let mut walls: Vec<(usize, [u32; 2])> = Vec::new();
+        for fi in 0..self.faces.len() {
+            if let Some(ends) = self.wall_starts(fi)? {
+                walls.push((fi, ends));
+            }
+        }
+        let mut at: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (w, (_, ends)) in walls.iter().enumerate() {
+            for v in ends {
+                at.entry(*v).or_default().push(w);
+            }
+        }
+        let mut done: HashSet<usize> = HashSet::new();
+        for w in 0..walls.len() {
+            if !done.insert(w) {
+                continue;
+            }
+            let mut run = vec![w];
+            let mut i = 0;
+            while let Some((_, ends)) = run.get(i).and_then(|w| walls.get(*w)) {
+                i += 1;
+                for next in ends.iter().filter_map(|v| at.get(v)).flatten() {
+                    if done.insert(*next) {
+                        run.push(*next);
+                    }
+                }
+            }
+            let run: Vec<(usize, [u32; 2])> = run.iter().filter_map(|w| walls.get(*w).copied()).collect();
+            let Some(mut seats) = self.seats_at_one_angle(&run)? else { continue };
+            seats.retain(|v, on| self.vpoint(*v).is_ok_and(|p| on.dist(p) > SEATED));
+            let mut round = !seats.is_empty();
+            for (fi, _) in &run {
+                round = round && self.both_wind_round_the_axis(*fi)?;
+            }
+            if round {
+                for (v, on) in seats {
+                    self.move_vertex(v, on)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]); `None`
+    /// when one cannot.
+    fn seats_at_one_angle(&self, run: &[(usize, [u32; 2])]) -> R<Option<BTreeMap<u32, Vec3>>> {
+        let surface = |fi: usize| self.faces.get(fi).map(|f| &f.surface).ok_or("face reference");
+        // the vertex nearest a quarter line, as a distance along its circle, with its wall and that line's angle
+        let mut nearest: Option<(f64, usize, u32, f64)> = None;
+        for (fi, ends) in run {
+            let eval = SurfaceEval::new(surface(*fi)?).map_err(|e| e.to_string())?;
+            for v in ends {
+                let p = self.vpoint(*v)?;
+                let Some(q) = eval.project(p, None, f64::INFINITY) else {
+                    return Ok(None);
+                };
+                let quarter = (q[0] / FRAC_PI_2).round() * FRAC_PI_2;
+                let (Some(on), Some(own)) = (eval.point([quarter, q[1]]), eval.point(q)) else { return Ok(None) };
+                let off = on.dist(own);
+                if nearest.is_none_or(|(least, ..)| off < least) {
+                    nearest = Some((off, *fi, *v, if off <= self.tol { quarter } else { q[0] }));
+                }
+            }
+        }
+        let Some((_, fi, first, u)) = nearest else {
+            return Ok(None);
+        };
+        let eval = SurfaceEval::new(surface(fi)?).map_err(|e| e.to_string())?;
+        let Some(on) = self.at_angle(first, u, 0, &eval)? else {
+            return Ok(None);
+        };
+        let mut seats = BTreeMap::from([(first, on)]);
+        let mut left: Vec<(usize, [u32; 2])> = run.to_vec();
+        while let Some(k) = left.iter().position(|(_, ends)| ends.iter().any(|v| seats.contains_key(v))) {
+            let (fi, [a, b]) = left.remove(k);
+            let (from, to) = if seats.contains_key(&a) { (a, b) } else { (b, a) };
+            if seats.contains_key(&to) {
+                continue;
+            }
+            let eval = SurfaceEval::new(surface(fi)?).map_err(|e| e.to_string())?;
+            let Some([u, _]) = seats.get(&from).and_then(|p| eval.project(*p, None, f64::INFINITY)) else {
+                return Ok(None);
+            };
+            let Some(on) = self.at_angle(to, u, 0, &eval)? else {
+                return Ok(None);
+            };
+            seats.insert(to, on);
+        }
+        Ok(Some(seats))
     }
 
     /// Join loops `la` (running +u) and `lb` (running −u) of face `fi` by a seam.

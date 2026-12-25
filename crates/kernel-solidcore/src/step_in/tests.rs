@@ -14733,6 +14733,11 @@ fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
 /// A part turned about z: its flat ends and the `walls` between its `rims` (height, radius, and the angle its
 /// circle's one vertex is at), from the bottom up. No wall has a seam in the file, so each gets one.
 fn turned_without_seams(rims: &[(f64, f64, f64)], walls: &[&str]) -> String {
+    turned_without_seams_in_order(rims, walls, &(0..walls.len()).collect::<Vec<_>>())
+}
+
+/// [`turned_without_seams`], the faces of the walls written in `order`.
+fn turned_without_seams_in_order(rims: &[(f64, f64, f64)], walls: &[&str], order: &[usize]) -> String {
     let f = |x: f64| format!("{x:.17E}");
     let mut t = String::from(HEAD);
     t += "#10=CARTESIAN_POINT('',(0.,0.,0.));\n#12=DIRECTION('',(0.,0.,1.));\n#13=DIRECTION('',(1.,0.,0.));\n#14=AXIS2_PLACEMENT_3D('',#10,#12,#13);\n";
@@ -14752,7 +14757,7 @@ fn turned_without_seams(rims: &[(f64, f64, f64)], walls: &[&str]) -> String {
     }
     let last = rims.len() - 1;
     let mut faces: Vec<(Vec<(usize, &str)>, String, &str)> =
-        walls.iter().enumerate().map(|(k, wall)| (vec![(k + 1, ".F."), (k, ".T.")], (*wall).to_string(), ".T.")).collect();
+        order.iter().map(|&k| (vec![(k + 1, ".F."), (k, ".T.")], walls[k].to_string(), ".T.")).collect();
     faces.push((vec![(0, ".F.")], "PLANE('',#101)".into(), ".F."));
     faces.push((vec![(last, ".T.")], format!("PLANE('',#{})", 101 + 10 * last), ".T."));
     let mut shell = Vec::new();
@@ -14813,4 +14818,22 @@ fn a_seam_beside_another_starts_where_that_one_does() {
     // the other way up the ring is the first wall
     let rims = [(-2.0, 4.0, -1.0e-8), (0.0, 6.0, 3.5e-8), (3.0, 6.0, 0.0)];
     assert_passes_the_check(&turned_without_seams(&rims, &[ring, shaft]), volume, "the ring below");
+}
+
+/// #35873: three walls whose faces the file lists with the middle one last, so both its circles already end the seams of
+/// the walls beside it when its own is made: moved then, one of them left its neighbour's. The rounded edge of the test
+/// above, on a shaft of radius 6, 3 long, and under one of radius 4, 3 long: 108 pi and 48 pi more. In the second set no
+/// circle starts on the quarter line, and in the third they start nowhere near one.
+#[test]
+fn walls_get_seams_that_pass_the_check_whatever_order_their_faces_are_in() {
+    use std::f64::consts::PI;
+    let volume = PI * (108.0 + 48.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
+    let walls = ["CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)", "CYLINDRICAL_SURFACE('',#14,4.)"];
+    for shifts in [[0.0, 3.5e-8, -1.0e-8, 2.0e-8], [1.0e-8, -7.0e-8, -7.0e-8, 1.2e-7], [0.7, 0.7 + 3.5e-8, 0.7 - 1.0e-8, 0.7 + 2.0e-8]] {
+        let rims = [(-3.0, 6.0, shifts[0]), (0.0, 6.0, shifts[1]), (2.0, 4.0, shifts[2]), (5.0, 4.0, shifts[3])];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [2, 0, 1]] {
+            let text = turned_without_seams_in_order(&rims, &walls, &order);
+            assert_passes_the_check(&text, volume, &format!("{shifts:?}, faces in order {order:?}"));
+        }
+    }
 }
