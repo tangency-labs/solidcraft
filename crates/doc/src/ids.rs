@@ -17,6 +17,8 @@
 //!   [`IdSource::next_object`]. Until a design's ids move over, a new design object's id comes
 //!   from [`crate::Document::new_object_id`], a numbered id from the design's counter. A map
 //!   keyed by one says `#[serde(with = "crate::ids::map_keys")]`.
+//! - An id for other systems, worked out again from the ids above for a part, a face or a
+//!   requirement (#36632), is a [`lasting::LastingId`].
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
@@ -28,6 +30,7 @@ pub use solidcraft_geom::ids::{ID_CHARS, decode, deserialize, encode, serialize}
 
 use crate::{DocError, Result};
 
+pub mod lasting;
 pub mod map_keys;
 mod object;
 pub use object::{NotAnId, ObjectId};

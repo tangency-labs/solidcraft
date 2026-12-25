@@ -54,6 +54,8 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 log = { workspace = true }
+# Lasting ids (#36632): a version 5 UUID is made with SHA-1.
+sha1 = { workspace = true }
 sha2 = { workspace = true }
 web-time = { workspace = true }
 # New object ids (#1017): 128 bits from the operating system's random source; `js` is the

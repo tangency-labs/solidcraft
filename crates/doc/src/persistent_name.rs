@@ -484,6 +484,8 @@ impl EdgeName {
     }
 }
 
+mod converted;
+pub(crate) use converted::{Converted, Doubt};
 mod lexer;
 mod parser;
 #[cfg(test)]
