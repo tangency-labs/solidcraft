@@ -1215,7 +1215,7 @@ reach N2 on N2's own face. This is a retry: only for a shell that is refused, or
 measured nearer than the wall to the body's walls (points beside the corner of N1' and N2', and the
 edges' ends, middles and quarters), and kept only where the same measurements find nothing. The
 hollow may come right up to an edge a wall shares with an open face where the two run smoothly
-together, and where they meet at an inside edge, as a slot's side meets the slot's open floor: it
+together, and where the wall turns outward from it, as a slot's side from the slot's open floor: it
 runs on under the side up to the floor's plane
 (`an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides`). A shell
 measured too thin that the retry does not mend is refused (`OffsetFailure::ShellWallThinner`)
