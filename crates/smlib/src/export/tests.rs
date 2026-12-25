@@ -1182,23 +1182,34 @@ mod long_spline_tests {
         for budget in [f64::NAN, f64::INFINITY, 0.0, -1.0, 1e-322] {
             assert!(long_spline::within_cap(curve.clone(), None, [0.0, 1.0], budget).is_err(), "{budget}");
         }
-        // the budget too small to reach the cap with is refused with its reason
-        let e = long_spline::within_cap(helix_chain(1401, [0.0, 1.0]), None, [0.0, 1.0], 1e-300).err().unwrap();
-        assert!(e.to_string().contains("cannot be reduced"), "{e}");
     }
 
-    /// A budget too small for the cap is refused with how far the curve that reaches the cap is
-    /// from the trace, a distance past the budget: what it would take, not a smaller step's.
+    /// A trace that cannot come down to the cap within its budget is kept as it is, its tolerance
+    /// not grown: the record holds it. Half of what the cap would take is such a budget, and so is
+    /// one next to nothing.
     #[test]
-    fn a_budget_too_small_is_refused_with_the_distance_it_would_take() {
+    fn a_trace_that_cannot_be_reduced_within_its_budget_is_kept() {
         let curve = helix_chain(1401, [0.0, 1.0]);
         let needed = long_spline::within_cap(curve.clone(), None, [0.0, 1.0], 2e-3).unwrap().bound;
         assert!(needed > 0.0, "{needed}");
-        let budget = needed / 2.0;
+        for budget in [needed / 2.0, 1e-300] {
+            let r = long_spline::within_cap(curve.clone(), None, [0.0, 1.0], budget).unwrap();
+            assert_eq!((&r.curve, r.nurbs.as_ref(), r.bound), (&curve, None, 0.0), "{budget}");
+            assert!(b::check_curve(&r.curve, &mut b::Budget::input()).is_ok());
+        }
+    }
+
+    /// Past the record's own cap (131,072 points; 43,692 pieces make 131,077) such a trace is
+    /// refused, with how far the curve that reaches the cap is from it: a distance past the budget.
+    #[test]
+    fn a_trace_past_the_records_cap_is_refused_with_the_distance_it_would_take() {
+        let curve = helix_chain(43_693, [0.0, 1.0]);
+        assert!(count(&curve) > b::MAX_SPLINE_CONTROLS);
+        let budget = 1e-300;
         let e = long_spline::within_cap(curve, None, [0.0, 1.0], budget).err().unwrap().to_string();
-        assert!(e.contains("cannot be reduced"), "{e}");
+        assert!(e.contains("cannot be reduced") && e.contains(&format!("the {} the record holds", b::MAX_SPLINE_CONTROLS)), "{e}");
         let said: f64 = e.rsplit(' ').next().map(|w| w.trim_end_matches(')')).and_then(|w| w.parse().ok()).unwrap();
-        assert!(said > budget && said == needed, "{e}");
+        assert!(said > budget, "{e}");
     }
 
     /// A corner of the trace is kept, and a trace within the cap is left as it is.

@@ -29,10 +29,75 @@ fn paint(beads: &mut Result<Vec<ModelBody>, String>, settings: &WeldSettings, st
     }
 }
 
-/// `settings` without what only changes how the beads look (their colour, their texture on or
-/// off): two welds alike in the rest have the same beads, recoloured and not built again.
+/// `settings` without what no builder reads: how the beads look (their colour, their texture on or
+/// off), the symbol's look and what only its tail or the lists say (W120). Two welds alike in the
+/// rest have the same beads, recoloured and not built again.
 fn shape_of(settings: &WeldSettings) -> WeldSettings {
-    WeldSettings { bead_colour: None, plain_texture: false, ..settings.clone() }
+    WeldSettings {
+        bead_colour: None,
+        plain_texture: false,
+        symbol_look: None,
+        field_weld: false,
+        tail_text: None,
+        wps: None,
+        filler: None,
+        ndt: None,
+        density: None,
+        ..settings.clone()
+    }
+}
+
+/// The settings of a weld that stands while its look is edited ([`Session::weld_stands`]): `saved`,
+/// whose beads it keeps, with the look `asked` for ([`shape_of`]'s fields). The saved numbers stay,
+/// so many edits each too small to build again do not add up to a size its beads do not have. A
+/// pick keeps its saved name and takes the source asked for with it.
+pub(crate) fn look_of(saved: &WeldSettings, asked: &WeldSettings) -> WeldSettings {
+    let mut kept = WeldSettings {
+        bead_colour: asked.bead_colour,
+        plain_texture: asked.plain_texture,
+        symbol_look: asked.symbol_look.clone(),
+        field_weld: asked.field_weld,
+        tail_text: asked.tail_text.clone(),
+        wps: asked.wps.clone(),
+        filler: asked.filler.clone(),
+        ndt: asked.ndt.clone(),
+        density: asked.density,
+        tangent_chain: asked.tangent_chain,
+        ..saved.clone()
+    };
+    for (group, picks) in &mut kept.picks {
+        for (pick, asked) in picks.iter_mut().zip(asked.picks.get(group).into_iter().flatten()) {
+            if asked.source.is_some() {
+                pick.source = asked.source.clone();
+            }
+        }
+    }
+    kept
+}
+
+/// Whether `asked`, an edited weld's settings as the Weld panel sends them, are those of `saved` but
+/// for its look ([`shape_of`]): the picks' saved names, which the panel does not send, are not
+/// compared, and a length only to what its text in the panel rounds away.
+fn same_weld(saved: &WeldSettings, asked: &WeldSettings) -> bool {
+    use serde_json::Value;
+    fn alike(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => x.as_f64().zip(y.as_f64()).is_some_and(|(x, y)| (x - y).abs() <= 1e-4),
+            (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| alike(x, y)),
+            (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, x)| y.get(k).is_some_and(|y| alike(x, y))),
+            _ => a == b,
+        }
+    }
+    let plain = |s: &WeldSettings| {
+        let mut s = shape_of(s);
+        // (a part's edges are picked with their chain already; a sketch's curves are not)
+        s.tangent_chain &= s.path.is_some();
+        for pick in s.picks.values_mut().flatten() {
+            (pick.name, pick.from_edges, pick.source) = (None, None, None);
+        }
+        serde_json::to_value(s).ok()
+    };
+    plain(saved).zip(plain(asked)).is_some_and(|(a, b)| alike(&a, &b))
 }
 
 /// The beads of the welds, kept while the model and the welds stay as they were.
@@ -56,6 +121,11 @@ pub struct WeldBeads {
     previewed: Kept,
     /// What the builder told of the previewed beads, kept with them when they are placed.
     previewed_notices: Arc<[WeldNotice]>,
+    /// The previewed beads being measured off the window thread ([`Session::keep_weld_preview`]),
+    /// by their solids.
+    measuring: Option<Vec<usize>>,
+    /// The beads last measured so, by their solids: their [`region`] and what they touch.
+    measured: Option<(Vec<usize>, Reach)>,
     /// The weld the weld tool is still working out, and what can be shown of it so far
     /// ([`Session::keep_weld_draft`]).
     drafted: Kept,
@@ -101,6 +171,31 @@ pub enum WeldNews {
     Failed(String, String),
 }
 
+/// A weld's boxes ([`region`]) and the parts its beads touch ([`touched`]).
+type Reach = (Option<Vec<Aabb3>>, BTreeSet<String>);
+
+/// How many edges previewed beads may have and still be measured as they are placed: more are
+/// measured off the window thread, before (W121: Done on one long chain held the window).
+const MANY_EDGES: usize = 64;
+
+/// Says the previewed beads are measured when their thread ends, however it ends.
+struct Measuring(Arc<Mutex<WeldBeads>>, Vec<usize>);
+
+impl Drop for Measuring {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.0.lock()
+            && held.measuring.as_ref() == Some(&self.1)
+        {
+            held.measuring = None;
+        }
+    }
+}
+
+/// The solids of `beads`: the same for beads placed as they were previewed.
+fn solids(beads: &[Body]) -> Vec<usize> {
+    beads.iter().map(Body::solid_id).collect()
+}
+
 /// Beads the weld tool made, with the model and the weld they were made from.
 type Kept = Option<(Weak<ModelState>, WeldSettings, Vec<Body>)>;
 
@@ -112,12 +207,11 @@ fn made_for(kept: &Kept, settings: &WeldSettings, world: &Arc<ModelState>) -> Op
     let (built_on, built_from, beads) = kept.as_ref()?;
     let start = built_from.picks.get("start").cloned();
     let same = {
-        let mut built_from = built_from.clone();
-        (built_from.bead_colour, built_from.plain_texture) = (settings.bead_colour, settings.plain_texture);
+        let mut built_from = shape_of(built_from);
         if !settings.picks.contains_key("start") {
             built_from.picks.remove("start");
         }
-        built_from == *settings
+        built_from == shape_of(settings)
     };
     // a world placed or evaluated again with every part the very same shape builds the same beads:
     // taken by shape, not only by identity, or Done built them again on the window thread (F9)
@@ -250,6 +344,8 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
     let changed_names: BTreeSet<&str> = others.iter().map(|b| b.name.as_str()).collect();
     let bead_boxes: Vec<Aabb3> = beads.iter().filter_map(|b| b.body.exact_bounds().ok()).collect();
     let left_standing = |b: &&ModelBody| !parts.contains(b.name.as_str()) && !changed_names.contains(b.name.as_str());
+    // nor may one stand where the beads go: a build says that they run into it (#24180 W60)
+    let bead_boxes: Vec<Aabb3> = bead_boxes.iter().flat_map(|b| [*b, moved_box(b, &m)]).collect();
     if now.bodies.iter().filter(left_standing).any(|b| b.body.exact_bounds().ok().is_none_or(|c| bead_boxes.iter().any(|r| !apart(r, &c, 0.0)))) {
         return None;
     }
@@ -448,6 +544,12 @@ fn build(settings: &WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Arc<
     }
 }
 
+/// What the builder tells of the weld `settings` laid on `world`, found again on its parts as its
+/// beads are. `None` where it does not build.
+pub(crate) fn told_on(settings: &WeldSettings, world: &ModelState) -> Option<Arc<[WeldNotice]>> {
+    build(settings, world).ok().map(|(_, notices)| notices)
+}
+
 /// [`build`] as the view keeps it: the beads named after weld `name`, and the builder's notices
 /// (none when it does not build).
 fn build_named(settings: &WeldSettings, world: &ModelState, name: &str) -> (Result<Vec<ModelBody>, String>, Arc<[WeldNotice]>) {
@@ -507,8 +609,9 @@ pub struct WeldPreview {
     /// are laid along from the end they are measured from (6d, picked and dragged in the view).
     pub sections: Vec<([[f64; 3]; 2], Vec<solidcraft_doc::weld_fillet::PlacedSection>)>,
     /// The path's corners the Weld panel draws to be clicked (pg2 W2): each one's point, how it
-    /// turns (one of [`solidcraft_doc::weld::CORNERS`]), and whether it can turn another way.
-    pub corners: Vec<([f64; 3], &'static str, bool)>,
+    /// turns (one of [`solidcraft_doc::weld::CORNERS`]), whether it can turn another way, and
+    /// whether rounded is one of its ways (W128).
+    pub corners: Vec<([f64; 3], &'static str, bool, bool)>,
 }
 
 /// [`build_weld_preview_noted`], saving in `settings` the start its From/To or intermittent
@@ -569,7 +672,7 @@ fn preview_of(built: Result<BuiltWeld, WeldBuildRefusal>, settings: &WeldSetting
                 .notices
                 .iter()
                 .filter_map(|n| match *n {
-                    WeldNotice::Corner { at, corners, swaps } => Some((at, corners, swaps)),
+                    WeldNotice::Corner { at, corners, swaps, rounds } => Some((at, corners, swaps, rounds)),
                     _ => None,
                 })
                 .collect(),
@@ -681,11 +784,14 @@ pub fn weld_stand_in_for(task: &WeldTask, settings: &WeldSettings, world: &Model
 }
 
 /// Whether a fillet weld of `settings` runs closed round its joint on the model `world` (a ring
-/// round a stud, a rod or a tube): all around by itself, with no ends and no other side. False
-/// for another weld type. For a thread of its own, like the preview.
-pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState) -> bool {
+/// round a stud, a rod or a tube, or edges picked all the way round, W127): all around by itself,
+/// with no ends. `notices` are what its builder tells of it: edges picked all the way round are not
+/// all around where one of them has no bead. False for another weld type. For a thread of its own,
+/// like the preview.
+pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState, notices: &[WeldNotice]) -> bool {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::fillet_runs_closed(settings, &parts)
+        || (!solidcraft_doc::weld_build::sides_left_out(notices) && solidcraft_doc::weld_build::fillet_picks_closed(settings, &parts))
 }
 
 /// Whether the picks of `settings` name a curved joint on the model `world`, one the curved bead
@@ -702,6 +808,14 @@ pub fn weld_goes_curved(settings: &WeldSettings, world: &ModelState) -> bool {
 pub fn weld_no_other_side(settings: &WeldSettings, world: &ModelState) -> Option<&'static str> {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::no_other_side(settings, &parts)
+}
+
+/// Whether All around would give a fillet of `settings` nothing more on the model `world`
+/// ([`solidcraft_doc::weld_build::no_way_around`]): the Weld panel does not offer it (W116). For a
+/// thread of its own, like the preview.
+pub fn weld_no_way_around(settings: &WeldSettings, world: &ModelState) -> bool {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::no_way_around(settings, &parts)
 }
 
 /// Whether a butt weld of `settings` joins a T whose stem is cut from one face only on the model
@@ -743,12 +857,14 @@ struct Stale {
     name: String,
 }
 
-/// Keep `beads`, built for `weld` on the model `model`. The beads the weld was placed with stay
+/// Keep `beads`, built for `weld` on the model `model`, with the parts they touch there
+/// ([`touched`], worked out before the lock is taken). The beads the weld was placed with stay
 /// when they cannot be rebuilt.
 fn keep_rebuilt(
     held: &mut WeldBeads,
     weld: Stale,
     (mut beads, mut notices): (Result<Vec<ModelBody>, String>, Arc<[WeldNotice]>),
+    mut touches: BTreeSet<String>,
     model: &Arc<ModelState>,
 ) {
     let mut failed = None;
@@ -769,13 +885,13 @@ fn keep_rebuilt(
     {
         failed = beads.err();
         (beads, notices) = (kept.beads, kept.notices);
+        touches = touched(&weld.settings, model, &beads);
     }
     if held.standard.is_some() {
         paint(&mut beads, &weld.settings, held.standard);
     }
     let region = region(&weld.settings, model, &beads);
     let course = course(&weld.settings, model);
-    let touches = touched(&weld.settings, model, &beads);
     held.built.insert(
         weld.id,
         Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, notices, course, region, failed, seen: Vec::new(), touches },
@@ -811,8 +927,10 @@ fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model
                 for bead in beads.0.iter().flatten() {
                     let _ = bead.body.exact_bounds();
                 }
+                // (nor the parts they touch: a long chain's edges against every part near it, W121)
+                let touches = touched(&weld.settings, &model, &beads.0);
                 let Ok(mut held) = done.0.lock() else { return };
-                keep_rebuilt(&mut held, weld, beads, &model);
+                keep_rebuilt(&mut held, weld, beads, touches, &model);
                 held.shown = None;
             }
         })
@@ -826,11 +944,15 @@ impl Session {
     pub(crate) fn keep_weld_beads(&self, id: u64, world: &Arc<ModelState>, beads: Vec<Body>, notices: Arc<[WeldNotice]>) {
         let Some(weld) = self.doc.welds.iter().find(|w| w.id == id) else { return };
         let name = weld.name();
+        let placed = solids(&beads);
         let mut beads = Ok(named(&name, &weld.settings, beads));
         let model = world.clone();
-        let region = region(&weld.settings, &model, &beads);
+        let measured = self.weld_beads.lock().ok().and_then(|mut held| held.measured.take_if(|(of, _)| *of == placed));
+        let (region, touches) = match measured {
+            Some((_, reach)) => reach,
+            None => (region(&weld.settings, &model, &beads), touched(&weld.settings, &model, &beads)),
+        };
         let course = course(&weld.settings, &model);
-        let touches = touched(&weld.settings, &model, &beads);
         if let Ok(mut held) = self.weld_beads.lock() {
             if held.standard.is_some() {
                 paint(&mut beads, &weld.settings, held.standard);
@@ -870,7 +992,8 @@ impl Session {
         if held.early.contains(&id) {
             return None;
         }
-        let built = held.built.get(&id).filter(|b| b.beads.is_ok() && b.settings == weld.settings)?;
+        // (the last good beads of a weld that does not build now are no bead of it)
+        let built = held.built.get(&id).filter(|b| b.beads.is_ok() && b.failed.is_none() && b.settings == weld.settings)?;
         untouched(built, world).then(|| built.notices.clone())
     }
 
@@ -879,11 +1002,70 @@ impl Session {
     /// tool) then takes them as they are, and the bead is not built a second time on the window
     /// thread.
     pub fn keep_weld_preview(&self, settings: WeldSettings, world: &Arc<ModelState>, beads: Vec<Body>, notices: Arc<[WeldNotice]>) {
+        let many = beads.iter().map(Body::edge_count).sum::<usize>() > MANY_EDGES;
+        let of = solids(&beads);
+        let long = many.then(|| (settings.clone(), beads.clone()));
         if let Ok(mut held) = self.weld_beads.lock() {
             held.previewed = Some((Arc::downgrade(world), settings, beads));
             held.previewed_notices = notices;
             held.drafted = None;
             held.refused = None;
+            held.measuring = many.then(|| of.clone());
+            // (known by their solids' addresses, which a later bead may be given again)
+            held.measured = None;
+        }
+        let Some((settings, beads)) = long else { return };
+        // (with no thread to be had, the guard dropped with the closure says it is over)
+        let (done, world) = (Measuring(self.weld_beads.clone(), of), world.clone());
+        let _ = std::thread::Builder::new().name("weld-reach".into()).spawn(move || {
+            let beads = Ok(named("", &settings, beads));
+            let reach = (region(&settings, &world, &beads), touched(&settings, &world, &beads));
+            if let Ok(mut held) = done.0.lock()
+                && held.measuring.as_ref() == Some(&done.1)
+            {
+                held.measured = Some((done.1.clone(), reach));
+            }
+        });
+    }
+
+    /// Whether the previewed beads are still being measured ([`Session::keep_weld_preview`]):
+    /// placing them now would measure them on the window thread.
+    pub fn weld_preview_measuring(&self) -> bool {
+        self.weld_beads.lock().is_ok_and(|held| held.measuring.is_some())
+    }
+
+    /// Whether weld `id` is `settings` as it stands but for its look ([`same_weld`]), its beads
+    /// built from it and current on `world`: nothing of it is to be built (W120).
+    pub(crate) fn weld_stands(&self, id: u64, settings: &WeldSettings, world: &Arc<ModelState>) -> bool {
+        self.standing_beads(id, settings, world).is_some()
+    }
+
+    fn standing_beads(&self, id: u64, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<BuiltWeld> {
+        let weld = self.doc.welds.iter().find(|w| w.id == id).filter(|w| same_weld(&w.settings, settings))?;
+        let held = self.weld_beads.lock().ok()?;
+        if held.early.contains(&id) {
+            return None;
+        }
+        let built = held.built.get(&id).filter(|b| b.failed.is_none() && shape_of(&b.settings) == shape_of(&weld.settings))?;
+        let beads = built.beads.as_ref().ok().filter(|beads| !beads.is_empty() && untouched(built, world))?;
+        Some(BuiltWeld { bodies: beads.iter().map(|b| b.body.clone()).collect(), notices: built.notices.to_vec() })
+    }
+
+    /// The preview of weld `id` opened to be edited, while the panel changes only its look: the
+    /// beads it has ([`Session::weld_stands`]). `None` where it has to be built.
+    pub fn standing_weld_preview(&self, id: u64, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<WeldPreview> {
+        preview_of(Ok(self.standing_beads(id, settings, world)?), settings, world).ok()
+    }
+
+    /// Weld `id`, edited in its look only, keeps its beads in the look it has now.
+    pub(crate) fn restyle_weld(&self, id: u64) {
+        let Some(weld) = self.doc.welds.iter().find(|w| w.id == id) else { return };
+        let Ok(mut held) = self.weld_beads.lock() else { return };
+        let held = &mut *held;
+        if let Some(built) = held.built.get_mut(&id) {
+            built.settings = weld.settings.clone();
+            paint(&mut built.beads, &built.settings, held.standard);
+            held.shown = None;
         }
     }
 
@@ -1025,11 +1207,15 @@ impl Session {
     /// What [`Session::weld_preview`] builds, read quickly: the weld's settings and the model, or
     /// None when it has no picks; why not when `params` are not a weld.
     pub fn weld_preview_plan(&self, params: &serde_json::Value) -> Result<Option<(WeldSettings, Arc<ModelState>)>, String> {
-        let settings = self.weld_settings(params)?;
+        let mut settings = self.weld_settings(params)?;
         if !crate::cmd::weld::has_place(&settings) {
             return Ok(None);
         }
         let world = self.world_state().map_err(|e| e.to_string())?;
+        // the picks weld.create adds, added here as well: a preview without them was never the weld
+        // Done places, which was built again on the window thread (W121)
+        solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &world);
+        solidcraft_doc::weld_path::seam_clicks_on_sketch(&mut settings, &world);
         Ok(Some((settings, world)))
     }
 
@@ -1122,7 +1308,8 @@ impl Session {
                 rebuilt = true;
                 for weld in stale {
                     let beads = build_named(&weld.settings, &world, &weld.name);
-                    keep_rebuilt(held, weld, beads, &model);
+                    let touches = touched(&weld.settings, &model, &beads.0);
+                    keep_rebuilt(held, weld, beads, touches, &model);
                 }
             }
         }

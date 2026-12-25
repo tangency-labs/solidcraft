@@ -245,7 +245,7 @@ pub struct SphereStepInversion {
 /// [`Sphere::radius`] about the Z axis of the placement. STEP parameters are the
 /// longitude `u` (from the X axis about Z) and the latitude `v` (from the equator
 /// towards the Z axis), both in degrees.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Sphere {
     /// The `SmSurfOfRevolution` base object.
     pub base: SurfOfRevolution,
@@ -253,6 +253,30 @@ pub struct Sphere {
     pub radius: f64,
     /// `m_bInsideOut`.
     pub(crate) inside_out: bool,
+    /// Not upstream (solidcraft#37283): whether [`Sphere::step_inversion`] takes every point's
+    /// latitude from its distance to the axis ([`Sphere::set_latitude_from_axis`]).
+    pub(crate) latitude_from_axis: bool,
+    /// Not upstream (solidcraft#35230): whether the sphere of one face may be grown over
+    /// another up to a pole ([`Sphere::set_poles_in`]).
+    pub(crate) poles_in: bool,
+}
+
+/// The derived form, with `latitude_from_axis` and `poles_in` only where they are set: they say
+/// how an operation reads the sphere, not which sphere it is.
+impl std::fmt::Debug for Sphere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Sphere");
+        s.field("base", &self.base)
+            .field("radius", &self.radius)
+            .field("inside_out", &self.inside_out);
+        if self.latitude_from_axis {
+            s.field("latitude_from_axis", &true);
+        }
+        if self.poles_in {
+            s.field("poles_in", &true);
+        }
+        s.finish()
+    }
 }
 
 /// `is >> value` of a double: stores the extracted value unless the stream's sentry
@@ -275,6 +299,11 @@ fn gen_circle<'a>(gen: Option<&'a Curve>, op: &'static str) -> Result<&'a Ellips
     }
 }
 
+/// The distance from a sphere's axis, as a share of its radius, up to which
+/// [`Sphere::step_inversion`] takes a point's latitude from that distance rather than from the
+/// height alone, whose rounding grows as the inverse of this share.
+const NEAR_POLE: f64 = 1e-3;
+
 /// `SM_ARE_SAME_TO_TOL(len, full, tol)` of the closed tests, `tol` in degrees.
 fn closed_tol_deg(radius: f64) -> f64 {
     EFF_ZERO / max2(1.0, radius) * 180.0 / PI
@@ -294,6 +323,8 @@ impl Sphere {
             base: SurfOfRevolution::empty(),
             radius: UNDEF_DOUBLE,
             inside_out: false,
+            latitude_from_axis: false,
+            poles_in: false,
         }
     }
 
@@ -359,6 +390,8 @@ impl Sphere {
             base,
             radius,
             inside_out: opts.inside_out,
+            latitude_from_axis: false,
+            poles_in: false,
         })
     }
 
@@ -564,6 +597,8 @@ impl Sphere {
             base,
             radius,
             inside_out: read.inside_out,
+            latitude_from_axis: false,
+            poles_in: false,
         };
         sphere.rebuild_polar_converter(k)?;
         sphere.sync_domain_with_converters();
@@ -591,6 +626,24 @@ impl Sphere {
     }
 
     // ---- access ---------------------------------------------------------------------
+
+    /// Not upstream (solidcraft#37283): with `on`, [`Sphere::step_inversion`] takes every point's
+    /// latitude from its distance to the axis, the poles and the rest of the sphere alike. The
+    /// two forms differ by roundings, and where edges of ball parts run on each other a boolean
+    /// may build from one and not from the other: the operation that tries the second sets this
+    /// on its own copies of the operands and takes it off the result.
+    pub const fn set_latitude_from_axis(&mut self, on: bool) {
+        self.latitude_from_axis = on;
+    }
+
+    /// Not upstream (solidcraft#35230): with `on`, a face on this sphere is merged with another
+    /// where only the margin of the growth passes a pole: the margin is cut back to it. Some ball
+    /// parts join only with the pole on the merged face and some only without it: the operation
+    /// that tries the first sets this on its own copies of the operands and takes it off the
+    /// result.
+    pub const fn set_poles_in(&mut self, on: bool) {
+        self.poles_in = on;
+    }
 
     /// The `SmSurfOfRevolution` base object.
     #[must_use]
@@ -2984,13 +3037,33 @@ impl Sphere {
         let d_y = vec.dot(y_axis);
         let d_z = vec.dot(z_axis);
 
-        // Not upstream (solidcraft#32271): the latitude from the height against the distance
-        // from the axis, not `asin(d_z / radius)`. Within sqrt(radius ulp(radius)) of a pole
-        // (1.35e-4 at radius 1e4) the height rounds to the radius, so `asin` gave the pole
-        // itself; off the poles the two agree to a few ulps.
+        // Not upstream (solidcraft#32271): near a pole the latitude comes from the height against
+        // the distance from the axis, not `asin(d_z / radius)`. Within sqrt(radius ulp(radius))
+        // of a pole (1.35e-4 at radius 1e4) the height rounds to the radius, so `asin` gave the
+        // pole itself. Further off than `NEAR_POLE` of the radius `asin` is upstream's and good
+        // to a rounding times 1 / `NEAR_POLE`, about 1e-13 of a radian, so the two forms meet
+        // there; its value is kept to the bit, since joins of ball parts whose edges run on each
+        // other turn on it (solidcraft#37283).
+        // Not upstream (solidcraft#37283): a point no farther from the axis than the reach
+        // within which a vertex is taken to be on a pole (`vertex::poles_at`) is at the pole,
+        // where that moves it by no more than the caller's tolerance.
+        // A pole point carries rounding off the axis, so `atan2` puts it a few ulps short of
+        // 90 degrees, which a pole test tighter than that rounding does not take for the pole.
         // Get Spherical Coordinates (degrees)
         let d_u = det::atan2(d_y, d_x) * 180.0 / PI; //  dU range:[-180 to 180]
-        let d_v = det::atan2(d_z, det::hypot(d_x, d_y)) * 180.0 / PI; //  dV range:[-90 to 90]
+        let off_axis = det::hypot(d_x, d_y);
+        let at_pole = (1000.0 * EFF_ZERO)
+            .max(EFF_ZERO * (1.0 + point_on_surf.max_dimension()))
+            .min(d3_tolerance);
+        let d_v = if self.latitude_from_axis {
+            det::atan2(d_z, off_axis) * 180.0 / PI
+        } else if off_axis <= at_pole {
+            90.0_f64.copysign(d_z)
+        } else if off_axis > NEAR_POLE * self.radius {
+            crate::geom::vector3d::asin(d_z / self.radius) * 180.0 / PI
+        } else {
+            det::atan2(d_z, off_axis) * 180.0 / PI //  dV range:[-90 to 90]
+        };
 
         // set output
         let mut uv = Point2::new(d_u, d_v);
@@ -3513,11 +3586,20 @@ impl crate::geom::content::Content for Sphere {
             base,
             radius,
             inside_out,
+            latitude_from_axis,
+            poles_in,
         } = self;
         d.tag(0x5F);
         base.content(d)?;
         d.f64(*radius);
         d.bool(*inside_out);
+        // only where they are set, so that every other sphere keeps the digest it had
+        if *latitude_from_axis || *poles_in {
+            d.bool(*latitude_from_axis);
+        }
+        if *poles_in {
+            d.bool(true);
+        }
         Some(())
     }
 }
@@ -3930,6 +4012,76 @@ mod tests {
                 assert!(
                     back.distance(p) < 1e-9,
                     "g {g}, side {side}: {back:?} for {p:?}"
+                );
+            }
+        }
+    }
+
+    /// solidcraft#37283: a pole point with rounding, or a 1e-10 error, off the axis inverts to
+    /// the pole's own latitude, exactly 90 degrees. A point 1e-10 off the axis of a ball of
+    /// radius 6 stands atan(1e-10 / 6) = 9.5e-10 degrees short of the pole, which the pole
+    /// tests at `SM_EFF_ZERO` = 1e-12 do not take for it. 1e-7 off the axis is past the reach
+    /// (1e-9) and keeps its own latitude, 90 - (1e-7 / 6) * 180 / pi degrees.
+    #[test]
+    fn a_pole_point_off_the_axis_by_rounding_inverts_to_the_pole_latitude() {
+        let k = Kernel::default();
+        let r = 6.0;
+        let s = canonical(&k, r);
+        let o = frame().origin();
+        for side in [1.0, -1.0] {
+            for g in [0.0, 6e-15, 1e-10] {
+                let p = o + Vec3::new(0.6 * g, 0.8 * g, side * r);
+                let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-5, None);
+                assert_eq!(inv.location, LocationType::Pole, "g {g}: {inv:?}");
+                assert_eq!(inv.uv.y, side * 90.0, "g {g}: {inv:?}");
+            }
+            // never by more than the caller's tolerance: at 1e-12 the point keeps its latitude
+            let p = o + Vec3::new(6e-11, 8e-11, side * r);
+            let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-12, None);
+            let want = side * (90.0 - 1e-10 / r * 180.0 / PI);
+            assert!(inv.uv.y != side * 90.0, "{inv:?}");
+            assert!((inv.uv.y - want).abs() < 1e-10, "{inv:?}, want {want}");
+            let p = o + Vec3::new(6e-8, 8e-8, side * r);
+            let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-12, None);
+            let want = side * (90.0 - 1e-7 / r * 180.0 / PI);
+            assert!((inv.uv.y - want).abs() < 1e-10, "{inv:?}, want {want}");
+        }
+    }
+
+    /// Further than [`NEAR_POLE`] from the axis the latitude is `asin`'s to the bit, and across
+    /// that distance the two forms meet: points a millionth part apart on either side of it have
+    /// latitudes as far apart as the points are, within 1e-12 of a radian.
+    #[test]
+    fn the_two_forms_of_the_latitude_meet_near_a_pole() {
+        use crate::geom::vector3d::asin;
+        let k = Kernel::default();
+        let o = frame().origin();
+        for r in [2.0, 6.0, 1e4] {
+            let s = canonical(&k, r);
+            for side in [1.0, -1.0] {
+                let latitude = |share: f64| {
+                    let p = o + Vec3::new(share * r, 0.0, side * r * sqrt(1.0 - share * share));
+                    let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-9, None);
+                    let mut vec = p - o;
+                    vec *= r / vec.length();
+                    (inv.uv.y, asin(vec.z / r) * 180.0 / PI)
+                };
+                for share in [1.1 * NEAR_POLE, 0.01, 0.1, 0.5, 0.9] {
+                    let (got, was) = latitude(share);
+                    assert_eq!(
+                        got.to_bits(),
+                        was.to_bits(),
+                        "r {r} side {side} share {share}"
+                    );
+                }
+                let (inner, outer) = (NEAR_POLE * (1.0 - 1e-6), NEAR_POLE * (1.0 + 1e-6));
+                let step = (latitude(inner).0 - latitude(outer).0).abs() * PI / 180.0;
+                // the colatitude's own step, asin(outer) - asin(inner): the slope of asin at
+                // `NEAR_POLE` is 1 + NEAR_POLE^2 / 2, which adds 1e-15 here
+                assert!(
+                    (step - (outer - inner)).abs() < 1e-12,
+                    "r {r} side {side}: a step of {step:e} for {:e}",
+                    outer - inner
                 );
             }
         }

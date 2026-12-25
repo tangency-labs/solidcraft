@@ -39,6 +39,9 @@ web-time = { workspace = true }
 # Rasterises the host's icon SVGs at the size they are drawn.
 tiny-skia = { workspace = true }
 image = { workspace = true, optional = true }
+# `#[plugin]`: kit functions a plugin panel may call, read from their signatures.
+solidcraft-ui-kit-macros = { workspace = true }
+schemars = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The blur's frame hook in our own window painter, and drawing a run of a frame (`render_run`).
