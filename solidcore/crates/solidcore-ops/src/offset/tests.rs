@@ -18958,6 +18958,80 @@ mod full_round_fallback {
             got.as_ref().err()
         );
     }
+
+    /// bherbruck's lost-hole rib (tangency-labs/solidcraft#34515, review of 12-25): a rib 8 wide
+    /// (y ±4) and 44 long (x 0 to 44), its sides straight to z = 30 under a half-round top r 4,
+    /// with a hole 5.62 across through both walls about z = 28.84 (z 26.03 to 31.65), its sides
+    /// drafted 5° about XY. The hole crosses the line where the walls met the round (z = 30) and
+    /// lies wholly below the one where the drafted walls meet the round that follows them
+    /// (z = 32.98). The draft with the round following built a closed body without the hole, at
+    /// the drafted rib's 7,498.741 mm³, where the drafted rib less the hole is 7,425.471 (drafted
+    /// first, then cut). The hole stays, or the draft is refused as the draft with the round kept
+    /// is.
+    #[test]
+    fn a_hole_through_both_walls_beside_the_round_is_kept_or_refused() {
+        all_fixes();
+        let rib = || {
+            let v = Vec2::new;
+            // the rib's section on YZ (u = y, v = z), extruded along x
+            let region = Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        Seg2::Line {
+                            a: v(-4.0, 0.0),
+                            b: v(4.0, 0.0),
+                        },
+                        Seg2::Line {
+                            a: v(4.0, 0.0),
+                            b: v(4.0, 30.0),
+                        },
+                        Seg2::Arc {
+                            center: v(0.0, 30.0),
+                            radius: 4.0,
+                            start: 0.0,
+                            sweep: PI,
+                        },
+                        Seg2::Line {
+                            a: v(-4.0, 30.0),
+                            b: v(-4.0, 0.0),
+                        },
+                    ],
+                },
+                holes: vec![],
+            };
+            let rib = extrude_planar_regions(&Plane::YZ, &[region], 0.0, 44.0).unwrap();
+            // XZ: sketch x = +X, sketch y = −Z, normal +Y; the hole about (x 22, z 28.84)
+            let hole = extrude_planar_regions(
+                &Plane::XZ,
+                &[Region2 {
+                    outer: Loop2::circle(Vec2::new(22.0, -28.84), 2.81),
+                    holes: vec![],
+                }],
+                -10.0,
+                10.0,
+            )
+            .unwrap();
+            crate::boolean::boolean(rib, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let walls = [[22.0, 4.0, 10.0], [22.0, -4.0, 10.0]];
+        let kept = drafted(&rib, &walls, FIVE, false);
+        match drafted(&rib, &walls, FIVE, true) {
+            Ok(now) => {
+                let got = volume(&now);
+                assert!(
+                    (got - 7_425.471).abs() < 1e-2,
+                    "the hole kept: {got} (7,498.741 is the rib without it)"
+                );
+                assert_eq!(now.check(crate::CheckLevel::All).unwrap().failures, 0);
+            }
+            Err(e) => {
+                let kept = kept.expect_err("refused, but the draft with the round kept builds");
+                assert_eq!(format!("{e:?}"), format!("{kept:?}"), "refused as the round kept is");
+            }
+        }
+    }
 }
 
 /// #25577: rotating a rim notch cannot change the shell's volume. The expected
