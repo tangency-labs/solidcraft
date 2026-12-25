@@ -337,13 +337,17 @@ fn convert_source_with_preview(
 ) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
     validate_definition(definition)?;
     let source = fitted_source_with(definition, tolerance, stars)?;
-    match convert_fitted(definition, tolerance, compact_preview, source) {
+    // What the star points really have here, which may be a plainer fit than asked for.
+    let plainer = match stars {
+        StarFit::Independent | StarFit::SharedTangentPlane => None,
+        _ if source.fit.tied_star_seams => Some(StarFit::SharedWhereItFits),
+        _ if source.fit.shared_star_planes => Some(StarFit::Independent),
+        _ => None,
+    };
+    match (convert_fitted(definition, tolerance, compact_preview, source), plainer) {
         // The patches fit but do not sew into a valid body: those of the plainer fit may.
-        Err(_) if matches!(stars, StarFit::SharedWhereItFits | StarFit::TiedWhereItFits) && !crate::progress::cancelled() => {
-            let plainer = if stars == StarFit::TiedWhereItFits { StarFit::SharedWhereItFits } else { StarFit::Independent };
-            convert_source_with_preview(definition, tolerance, compact_preview, plainer)
-        }
-        converted => converted,
+        (Err(_), Some(plainer)) if !crate::progress::cancelled() => convert_source_with_preview(definition, tolerance, compact_preview, plainer),
+        (converted, _) => converted,
     }
 }
 
@@ -4214,7 +4218,11 @@ mod tests {
         assert_eq!(own(&points_only), record(&points_only, StarFit::SharedWhereItFits));
         assert_ne!(own(&points_only), own(&finished));
         let (before, after) = (convert(&saved, 0.05).unwrap(), convert(&finished, 0.05).unwrap());
-        assert_eq!(before.1.patch_roots, after.1.patch_roots, "the faces are the same, in the same order");
+        // The same faces. Sewing orders them by their shape, so an edit of the cage reorders them
+        // too: a face is named after its cage face, never after its place in the body.
+        let faces = |report: &ConversionReport| report.patch_roots.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(faces(&before.1), faces(&after.1));
+        assert_eq!((before.0.face_count(), before.1.patch_roots.len()), (after.0.face_count(), after.1.patch_roots.len()));
         assert!(after.1.sampled_deviation_mm <= 0.05);
         // The sampling budget has no level both fits reach for this sphere.
         let sphere = made("sphere", [4, 4, 2], true);
