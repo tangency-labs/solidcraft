@@ -207,6 +207,17 @@ pub fn relate_coincident_edges(
         other_face,
         relations,
     )
+    .map(|change| change.count)
+}
+
+/// New relations and, in each operand, the pairs of edges (new mate, old mate)
+/// between which a relation moved. The old mate lies outside the face being
+/// matched, so it stays unrelated for the rest of this walk.
+#[derive(Default)]
+pub(crate) struct EdgeRelations {
+    pub count: usize,
+    pub primary_moves: Vec<(EdgeId, EdgeId)>,
+    pub other_moves: Vec<(EdgeId, EdgeId)>,
 }
 
 /// [`relate_coincident_edges`] using the caller's [`crate::Kernel`] settings for surface
@@ -222,8 +233,8 @@ pub(crate) fn relate_coincident_edges_with_kernel(
     face: FaceId,
     other_face: FaceId,
     relations: &mut Relations,
-) -> Result<usize> {
-    let mut related = 0;
+) -> Result<EdgeRelations> {
+    let mut related = EdgeRelations::default();
     // (each edge once, in id order: a loop walk lists an edge twice when both its uses
     // bound the face, not always next to each other)
     let mut edges = face_edges(primary, face)?;
@@ -309,12 +320,15 @@ pub(crate) fn relate_coincident_edges_with_kernel(
         // the second edge keeps none. The gap above is read against tolerances that relation
         // may have raised to the second edge's: both edges join the same two vertices, so that
         // is the tolerance the place already has.
-        relations.edges.forget(pe);
+        if let Some(mate) = relations.edges.forget(pe) {
+            related.other_moves.push((oe, mate));
+        }
         if let Some(mate) = relations.edges.primary(oe) {
+            related.primary_moves.push((pe, mate));
             relations.edges.forget(mate);
         }
         relations.relate_edges(primary, pe, other, oe)?;
-        related += 1;
+        related.count += 1;
     }
     Ok(related)
 }
