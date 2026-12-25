@@ -41,10 +41,10 @@
 //! Outward: a wall of another kind, or one askew to the plane, two walls that touch at a corner,
 //! sides that only touch at the new plane, though one closes there, a side that closes there
 //! between two that run on as one line or circle (a groove's axis under the side of a boss), or
-//! an inside corner with another face between the two beside the moved ones (a top creased at the
-//! corner, or past it but before the new plane: the crease stays where it is,
-//! [`another_beyond`]), or a side that closes between a valley and an outside corner
-//! ([`zigzag`]).
+//! a wall that rises from the moved faces and at which, from their corner up to the new plane, a
+//! face begins that lies on none of their edges (a creased top, the far half of a creased wall, a
+//! round at its end: [`another_beyond`]), or a side that closes between a valley and an outside
+//! corner ([`zigzag`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! edges of the faces beside the moved ones and, outward, by the pairs of the outline's sides.
@@ -156,9 +156,10 @@ fn runs_into_round(k: &Kernel, b: &mut Brep, m: &Moved<'_>) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether past a corner at which a face rises from the moved ones, before the new plane,
-/// another face begins that bounds the layer there, not the one the layer would run on (the
-/// top of an inside corner of two walls, creased at the corner or a little past it).
+/// Whether a face that lies on no edge of the moved ones begins at a wall that rises from them,
+/// at their corner or up to the new plane (a top creased there, the far half of a creased wall,
+/// a round at its end): the layer knows only the faces beside the moved ones and would run past
+/// it.
 fn another_beyond(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<bool> {
     for &f in m.picked {
         for e in face4::edges(b, f, None, false, None)? {
@@ -180,53 +181,31 @@ fn another_beyond(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result
     Ok(false)
 }
 
-/// [`another_beyond`] for the corner `v` and the face `rising` there: at the corner any face
-/// that lies on no edge of the moved ones counts. From there the edge of the rising face is
-/// followed out of the old plane, and a face that begins on it counts where it falls away from
-/// the rising one. Where it rises further (the far side of a hole) the body is behind it, and
-/// the edge is followed on along that face.
+/// [`another_beyond`] for the corner `v` of the wall `rising`, whose edge is followed from there
+/// out of the old plane.
 fn begins_beyond(
     k: &Kernel,
-    b: &mut Brep,
+    b: &Brep,
     m: &Moved<'_>,
     depth: f64,
-    mut rising: FaceId,
+    rising: FaceId,
     mut v: VertexId,
 ) -> Result<bool> {
     let moved = |g: &FaceId| m.picked.contains(g);
-    let mut known = Vec::new();
-    for e in vertex::edges(b, v, None)? {
-        let faces = edge::faces(b, e, None)?;
-        if faces.iter().any(moved) {
-            known.extend(faces);
-        }
-    }
     let mut seen: Vec<EdgeId> = Vec::new();
     loop {
-        let mut further = vertex::faces(b, v)?;
-        further.retain(|g| !known.contains(g));
-        if further.len() > 1 || (seen.is_empty() && !further.is_empty()) {
+        let at = vertex::faces(b, v)?;
+        if at.iter().any(|g| !moved(g) && !m.beside.contains(g)) {
             return Ok(true);
         }
-        let next = further.first().copied();
         let mut on = None;
         for e in vertex::edges(b, v, None)? {
             let faces = edge::faces(b, e, None)?;
-            if seen.contains(&e)
-                || faces.iter().any(moved)
-                || !faces.contains(&next.unwrap_or(rising))
-            {
-                continue;
-            }
-            if next.is_some() && faces.contains(&rising) {
-                if convex(k, b, e)? {
-                    return Ok(true);
-                }
-            } else if faces.iter().any(|g| known.contains(g)) {
-                on = Some((e, faces));
+            if !seen.contains(&e) && faces.contains(&rising) && !faces.iter().any(moved) {
+                on = Some(e);
             }
         }
-        let Some((e, faces)) = on else {
+        let Some(e) = on else {
             return Ok(false);
         };
         let Some([low, high, ..]) = heights(k, b, e, m.origin, m.way)? else {
@@ -234,14 +213,11 @@ fn begins_beyond(
         };
         let (start, end) = edge::start_end_vertices(b, e)?;
         let other = [start, end].into_iter().flatten().find(|&w| w != v);
-        let (true, Some(to)) = (low >= -m.tol && high < depth - m.tol, other) else {
+        let (true, Some(to)) = (low >= -m.tol && high <= depth + m.tol, other) else {
             return Ok(false);
         };
-        if vertex::faces(b, to)?.iter().any(moved) {
-            return Ok(false);
-        }
         seen.push(e);
-        (rising, v, known) = (next.unwrap_or(rising), to, faces);
+        v = to;
     }
 }
 

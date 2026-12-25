@@ -1,5 +1,6 @@
-//! One wall of a corner moved out where the top of the part changes slope a little beside that
-//! corner, not at it (tangency-labs/solidcraft#33940). Every volume is by hand.
+//! One wall of a corner moved out where the top of the part, or the corner's other wall, changes
+//! slope a little beside that corner, not at it (tangency-labs/solidcraft#33940). Every volume is
+//! by hand.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -9,7 +10,8 @@
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::{offset_faces, Body, BooleanOp, CheckLevel};
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use std::f64::consts::PI;
 
 /// The corner's x.
 const S: f64 = 20.0;
@@ -131,4 +133,87 @@ fn a_wall_moves_out_past_a_valley_beside_an_outside_corner() {
         offset_faces(&b, &order, &[f.expect("a wall")], d).unwrap();
         holds(&b, by_hand(slope, crease, FLAT, upper, [d, 0.0]));
     }
+}
+
+/// The block x 0 to 40, y 0 to 30, z 0 to the lower of 38 + x and 40 + y / 2 with a leg in front
+/// of its wall y = 0, up to x = 40: `side` is the leg's other side, from that wall to the leg's
+/// end. `round` stands in for the last piece of the side.
+fn legged(side: &[[f64; 2]], round: Option<Seg2>) -> Body {
+    let mut corners = vec![[0.0, 0.0]];
+    corners.extend(side);
+    corners.extend([[40.0, side[side.len() - 1][1]], [40.0, 30.0], [0.0, 30.0]]);
+    let corners: Vec<Vec2> = corners.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let mut outer = Loop2::polygon(&corners);
+    if let Some(round) = round {
+        outer.segs[side.len() - 1] = round;
+    }
+    let region = Region2 {
+        outer,
+        holes: vec![],
+    };
+    let mut body = extrude_planar_regions(&Plane::XY, &[region], 0.0, 100.0).unwrap();
+    let left = [[-5.0, -5.0], [45.0, -5.0], [45.0, 83.0], [-5.0, 33.0]];
+    let front = [[-20.0, -5.0], [40.0, -5.0], [40.0, 60.0], [-20.0, 30.0]];
+    for (x, under) in [([1.0, 0.0], left), ([0.0, 1.0], front)] {
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(x[0], x[1], 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let under = prism(&plane, &under, -100.0, 100.0);
+        body = boolean(body, under, BooleanOp::Intersect).unwrap().unwrap();
+    }
+    body
+}
+
+/// The wall beside a leg moved out by more than 4 mm, where the slope 38 + x ends on it, and to or
+/// past the place where the leg's side turns: a valley, a ridge just there, a round.
+///
+/// By hand: the block out to y = -d less the 17^3 / 3 the slope takes off it, and the leg from
+/// there on. Its section at y = -u is (40 - side) (40 - u / 2), exact by Simpson's rule for a
+/// straight side; the round of radius 4 about (24, -6) leaves its square less a quarter disc.
+#[test]
+fn a_wall_moves_out_past_the_place_where_the_leg_beside_it_turns() {
+    let leg = |from: f64, lean: f64| {
+        let at = |u: f64| (20.0 + lean * (u - 5.0)) * (40.0 - u / 2.0);
+        (12.0 - from) / 6.0 * (at(from) + 4.0 * at((from + 12.0) / 2.0) + at(12.0))
+    };
+    let round = Seg2::Arc {
+        center: Vec2::new(24.0, -6.0),
+        radius: 4.0,
+        start: PI,
+        sweep: PI / 2.0,
+    };
+    let cases = [
+        (
+            "a valley",
+            legged(&[[20.0, 0.0], [20.0, -5.0], [14.0, -12.0]], None),
+            7.0,
+            leg(7.0, 6.0 / 7.0),
+        ),
+        (
+            "to a ridge",
+            legged(&[[20.0, 0.0], [20.0, -5.0], [26.0, -12.0]], None),
+            5.0,
+            leg(5.0, -6.0 / 7.0),
+        ),
+        (
+            "to a round",
+            legged(&[[20.0, 0.0], [20.0, -6.0], [24.0, -10.0]], Some(round)),
+            6.0,
+            2880.0 - 576.0 + 148.0 * PI - 32.0 / 3.0,
+        ),
+    ];
+    let mut refused = Vec::new();
+    for (name, b, d, leg) in cases {
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
+        if let Err(e) = offset_faces(&b, &order, &[f.expect("a wall")], d) {
+            refused.push(format!("{name}: {e}"));
+            continue;
+        }
+        let block = 40.0 * (40.0 * (30.0 + d) + (900.0 - d * d) / 4.0);
+        holds(&b, block - 17.0_f64.powi(3) / 3.0 + leg);
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
 }
