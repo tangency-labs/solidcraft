@@ -29,7 +29,7 @@ use crate::{Result, Session};
 
 const CONTRACT: TypedContract<ClearanceParams> = TypedContract::new();
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "Clearance", crate::checked!("inspect.clearance", clearance))
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "Clearance", crate::checked!("inspect.clearance", check_clearance))
     .icon("interference")
     .noundo()
     .contract(&CONTRACT)
@@ -349,7 +349,7 @@ struct PairResult {
     unchecked: Option<String>,
 }
 
-/// What [`check`] found, for a review of it.
+/// What [`clearance`] found, for a review of it.
 pub(super) struct Checked {
     pub reply: ClearanceReply,
     /// Every overlap and every pair closer than the clearance, the ones declared intended among
@@ -372,15 +372,15 @@ pub(super) enum PairAnswer {
     LeftOut,
 }
 
-pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn check_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.clearance";
-    let reply = if super::clash_review::requested(p, cmd)? { super::clash_review::reviewed(s, p, cmd)? } else { check(s, p, cmd, None)?.reply };
+    let reply = if super::clash_review::requested(p, cmd)? { super::clash_review::reviewed(s, p, cmd)? } else { clearance(s, p, cmd, None)?.reply };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The check itself. With `pairs_asked` (pairs of body names), [`Checked`] also says what it found and
 /// how each of those pairs fared; without, only the reply is made.
-pub(super) fn check(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&[[String; 2]]>) -> Result<Checked> {
+pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&[[String; 2]]>) -> Result<Checked> {
     let started = web_time::Instant::now();
     let param = |k: &str, default: f64, max: f64| -> Result<f64> {
         match p.get(k) {

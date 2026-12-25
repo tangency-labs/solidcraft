@@ -242,7 +242,8 @@ impl SavedFinding {
             Some((at(&was, same)?, at(&is, same)?))
         };
         let (Some(a), Some(b)) = (side(&self.a, &now.a), side(&self.b, &now.b)) else {
-            return centers.map(|(was, is)| was.distance(is)).filter(|d| d.is_finite());
+            // Where they stood was not saved: the way of the centre, as seen from the world.
+            return centers.map(|(was, is)| Rigid3::IDENTITY.seen_apart(was, &Rigid3::IDENTITY, is)).filter(|d| d.is_finite());
         };
         let seen = |from: &(Rigid3, Rigid3), other: &(Rigid3, Rigid3)| {
             let body = from.0.seen_apart(other.0.shift, &from.1, other.1.shift);

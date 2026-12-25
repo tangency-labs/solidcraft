@@ -2868,7 +2868,7 @@ fn a_finding_that_was_not_measured_is_never_fixed() {
     // Stopped while it measures: the pair moved, so nothing of it is known from before.
     slide(&mut s, "Clash", [-3.0, 0.0, 0.0]);
     let p = json!({"clearance": 0.5, "review": true});
-    let stopped = solidcraft_kernel::watch::watching(std::sync::Arc::new(Cancelled), || super::clearance(&mut s, &p)).unwrap();
+    let stopped = solidcraft_kernel::watch::watching(std::sync::Arc::new(Cancelled), || super::check_clearance(&mut s, &p)).unwrap();
     assert_eq!(state(&stopped, "Clash", "Plate"), "not_checked", "{stopped}");
 
     // Stopped by the user: no reply, and nothing saved.

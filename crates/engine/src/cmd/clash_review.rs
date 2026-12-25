@@ -6,7 +6,7 @@
 //!
 //! This file finds the bodies of the saved findings in the model again ([`Bodies::find`]); how one
 //! finding compares with another is [`solidcraft_doc::clash_review`]'s. The check itself is
-//! [`super::clearance::check`].
+//! [`super::clearance::clearance`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,7 +18,7 @@ use solidcraft_doc::motion::{ContactSide, IntendedContact};
 use solidcraft_doc::{Document, ModelState};
 
 use super::CommandSpec;
-use super::clearance::{Checked, PairAnswer, check, clearance_worker_limit};
+use super::clearance::{Checked, PairAnswer, clearance_worker_limit};
 use super::intended_contacts::{saved_pair, side_info, sides};
 use super::interference::{Decided, Declared};
 use crate::params::{bad, bool_, finite, num, str_};
@@ -390,7 +390,7 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
         })
         .collect();
     let asked: Vec<[String; 2]> = there.iter().map(|(_, names)| names.clone()).collect();
-    let Checked { reply, found, answers } = check(s, p, cmd, Some(&asked))?;
+    let Checked { reply, found, answers } = super::clearance::clearance(s, p, cmd, Some(&asked))?;
     let answers: HashMap<usize, PairAnswer> = there.iter().map(|(k, _)| *k).zip(answers).collect();
     let check = settings(s, p);
     let decided = Declared::new(s);
