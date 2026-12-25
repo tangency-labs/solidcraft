@@ -138,6 +138,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                             format!("sketch {sk} has no 3D profile {i}")
                         })
                     })?;
+                    if loops_3d.get(k).is_some_and(|l| l.names(ss.feature, *i) && crate::patch_loop_all_new(ss, l)) {
+                        append_warning(
+                            warning,
+                            format!(
+                                "the loop of this patch was drawn again in sketch `{}`: it uses the only 3D loop there now; if that is another one, edit the patch and pick its boundary again",
+                                ss.name
+                            ),
+                        );
+                    }
                     made.push(kernel::patch_region(&p.plane, &p.region)?);
                 }
             }
