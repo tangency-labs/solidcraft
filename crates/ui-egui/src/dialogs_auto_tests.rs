@@ -386,6 +386,49 @@ fn the_point_window_changes_to_the_center_of_mass_and_takes_bodies() {
     assert!(points.len() == 1 && points[0].2.dist(Vec3::new(50.0, 10.0, 10.0)) < 1e-9, "{points:?}");
 }
 
+/// #36623: in a component its body is there once, so the body and its further placement can't be
+/// weighed together. The Point window keeps both in its row and says why, rather than taking one
+/// of them and making a point the user did not ask for.
+#[test]
+fn the_point_window_keeps_bodies_it_cannot_weigh_together_and_says_why() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Block"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.copy", json!({"component":"Part","translate":[200,0,0]})).unwrap();
+    h.app.run("component.activate", json!({"component":"Part"})).unwrap();
+    h.app.start("construct.point");
+    h.frames(2);
+    let mut d = h.app.dialog.take().expect("the Point window");
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    let both = [Sel::Body { name: "Block".into() }, Sel::Body { name: "Block (Part:2)".into() }];
+    d.inputs[0].items = both.to_vec();
+    h.app.dialog = Some(d);
+    h.frames(3);
+    let mut d = h.app.dialog.take().expect("the window stays");
+    // Chosen again with the picks, as it is when one is added.
+    set_method(&h.app, &mut d, "construct.point.vertex");
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    assert_eq!(d.command(), Some("construct.point.mass_center"));
+    assert_eq!(d.items(), both);
+    h.app.dialog = Some(d);
+    h.settle();
+    h.frames(30);
+    // The window shows what its preview says, and OK makes nothing.
+    let refused = |h: &crate::scenario::Harness| {
+        let shown = h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone());
+        assert!(shown.as_ref().is_some_and(|e| e.contains("`Block` is chosen at more than one placement")), "{shown:?}");
+    };
+    refused(&h);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    refused(&h);
+    assert_eq!(h.app.dialog.as_ref().expect("the window stays").items(), both);
+    assert!(solidcraft_engine::view::construction_points(&h.app.session).is_empty());
+}
+
 /// #30164: a fixed point refers to nothing, so a point made at one and changed to another method
 /// in Edit Feature leaves it behind: Point at Average of Points starts empty and averages only
 /// what is picked for it.

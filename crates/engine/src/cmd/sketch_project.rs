@@ -864,8 +864,24 @@ fn state_for_sketch_scoped<'a>(
 /// name, component, occurrence path and frame.
 pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_doc::Mat)>;
 
-/// Sketch links and 3D constraints' faces, combine tools and Split Body's other surface bodies keep a
-/// further placement's body by the name the world gives it (`Block (Part:2)`, #9957), which a rename
+/// The placed bodies of `doc` in the model `st`, for [`follow_placed_renames`] and
+/// [`follow_placements`], with those that a step weighs and a later one used up: `st` no longer
+/// has them.
+pub(super) fn placed_bodies(doc: &Document, st: &solidcraft_doc::ModelState) -> PlacedBodies {
+    let mut placed = doc.body_frames_with_source(st);
+    let mut lost: std::collections::HashSet<&str> = doc.features.iter().flat_map(|f| f.kind.weighed_bodies()).map(|b| b.0.as_str()).collect();
+    if !lost.is_empty() {
+        placed.iter().for_each(|(world, ..)| {
+            lost.remove(world.as_str());
+        });
+        placed.extend(doc.placed_bodies_named(&lost));
+    }
+    placed
+}
+
+/// Sketch links and 3D constraints' faces, combine tools, Split Body's other surface bodies and
+/// the bodies a construction placed by the mass weighs keep a further placement's body by the name
+/// the world gives it (`Block (Part:2)`, #9957), which a rename
 /// of the body or of its component changes: each reference naming one of
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
 /// `renamed` is the body renamed (old name, new name), if one was.
@@ -892,7 +908,104 @@ pub(super) fn follow_placed_renames_batch_session(
     if renames.is_empty() {
         return false;
     }
-    apply_placed_rename_map(s.doc_mut(), &renames)
+    apply_placed_rename_map(s.doc_mut(), &renames, &renames)
+}
+
+/// The placements of the design have changed (one moved into another component, one deleted, one
+/// made a part of its own), and with them the names the world gives the bodies there: what names
+/// one of them by such a name goes on naming it, as [`follow_placed_renames`] has it. `was`: the
+/// design before and its model; `st`: the model `doc` is named in. `now` says where a body (its
+/// own name, its component and the placement it is at) is in `doc`, which it is given, `None` once
+/// that placement is gone.
+///
+/// A step of the root that weighs bodies means them where they are placed, one at its component's
+/// first placement too: it follows that one to another name, and never takes the placement that
+/// is the first from now on for one that is gone. The other references mean the body itself by
+/// its own name, so they keep it.
+pub(super) fn follow_placements(
+    doc: &mut Document,
+    st: &solidcraft_doc::ModelState,
+    was: (&Document, &solidcraft_doc::ModelState),
+    now: impl Fn(&Document, &str, u64, &[u64]) -> Option<(String, u64, Vec<u64>)>,
+) {
+    let names_bodies = |f: &solidcraft_doc::Feature| match &f.kind {
+        FeatureKind::Sketch { sketch, .. } => !sketch.links.is_empty(),
+        FeatureKind::Combine { .. } | FeatureKind::Split { .. } => true,
+        kind => !kind.weighed_bodies().is_empty(),
+    };
+    if !doc.features.iter().any(names_bodies) {
+        return;
+    }
+    let (mut renames, mut weighed) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+    let names = solidcraft_doc::WorldNames::new(doc, st);
+    for (world, own, component, path, _) in placed_bodies(was.0, was.1) {
+        let to = match now(doc, &own, component, &path) {
+            Some((own_now, component, path)) => {
+                let to = names.name(&own_now, component, &path);
+                if world != own && to != own_now {
+                    renames.insert(world.clone(), to.clone());
+                }
+                to
+            }
+            // Its name is another placement's now. It gets the one it would have beside that.
+            None if world == own && doc.occurrence_of(component).is_some() => {
+                let at = |id: &u64| was.0.occurrences.iter().find(|o| o.id == *id).map(|o| o.name.as_str());
+                format!("{own} ({})", path.iter().filter_map(at).collect::<Vec<_>>().join("/"))
+            }
+            None => continue,
+        };
+        weighed.insert(world, to);
+    }
+    renames.retain(|world, to| world != to);
+    weighed.retain(|world, to| world != to);
+    if !weighed.is_empty() {
+        apply_placed_rename_map(doc, &renames, &weighed);
+    }
+}
+
+/// [`follow_placements`] once placements were removed from `s`, each body left where it was.
+pub(super) fn follow_removed_placements(s: &mut Session, was: (&Document, &solidcraft_doc::ModelState)) {
+    let left: std::collections::HashSet<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+    let st = s.model.state();
+    follow_placements(s.doc_mut(), &st, was, |_, own, component, path| {
+        path.iter().all(|o| left.contains(o)).then(|| (own.to_string(), component, path.to_vec()))
+    });
+}
+
+/// [`follow_placements`] once the bodies inside component `top` are in other components of it, or
+/// in itself, than they were (a linked design's, whose components `top` keeps, or no longer
+/// keeps, or whose history it has now): each is still at the same placement of `top`. One whose
+/// component is inside `top` more than once, and was not there before, has no place to follow to.
+pub(super) fn follow_inside(doc: &mut Document, st: &solidcraft_doc::ModelState, was: (&Document, &solidcraft_doc::ModelState), top: u64) {
+    let mut placed_in: std::collections::HashMap<u64, Vec<(u64, u64)>> = std::collections::HashMap::new();
+    for o in &doc.occurrences {
+        placed_in.entry(o.component).or_default().push((o.id, o.parent));
+    }
+    let shows = |id: &u64, component: u64| placed_in.get(&component).is_some_and(|list| list.iter().any(|(o, _)| o == id));
+    follow_placements(doc, st, was, |doc, own, component, path| {
+        let component = st.body(own).map_or(component, |b| doc.model_body_component(b));
+        let Some(at) = path.iter().position(|id| shows(id, top)) else {
+            return Some((own.to_string(), component, path.to_vec()));
+        };
+        let (to_top, inside) = path.split_at(at + 1);
+        let (mut below, mut c) = (Vec::new(), component);
+        while c != top {
+            let list = placed_in.get(&c)?;
+            let (id, parent) = match list.iter().find(|(id, _)| inside.contains(id)) {
+                Some(same) => *same,
+                None => {
+                    let mut within = list.iter().filter(|(_, parent)| doc.component_within(*parent, top));
+                    within.next().filter(|_| within.next().is_none()).copied()?
+                }
+            };
+            if below.contains(&id) {
+                return None;
+            }
+            below.push(id);
+            c = parent;
+        }
+        Some((own.to_string(), component, to_top.iter().chain(below.iter().rev()).copied().collect()))
+    });
 }
 
 fn collect_placed_renames<'r>(
@@ -921,13 +1034,20 @@ fn apply_placed_renames<'r>(
 ) {
     let renames = collect_placed_renames(doc, st, before, resolve_source);
     if !renames.is_empty() {
-        apply_placed_rename_map(doc, &renames);
+        apply_placed_rename_map(doc, &renames, &renames);
     }
 }
 
-fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashMap<String, String>) -> bool {
+/// `weighed`: the new names for the bodies a step of the root weighs, `renames`: for the others.
+fn apply_placed_rename_map(
+    doc: &mut Document,
+    renames: &std::collections::HashMap<String, String>,
+    weighed: &std::collections::HashMap<String, String>,
+) -> bool {
     let mut changed = false;
     for f in &mut doc.features {
+        // A step inside a component has its bodies by their own names.
+        let in_root = f.component == 0;
         match &mut f.kind {
             FeatureKind::Sketch { sketch, .. } => {
                 for link in &mut sketch.links {
@@ -949,6 +1069,15 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
                 for tool in tools {
                     if let Some(new) = renames.get(tool.0.as_str()) {
                         tool.0.clone_from(new);
+                        changed = true;
+                    }
+                }
+            }
+            // And the bodies a construction placed by the mass weighs (#36623).
+            kind if in_root => {
+                for body in kind.weighed_bodies_mut() {
+                    if let Some(new) = weighed.get(body.0.as_str()) {
+                        body.0.clone_from(new);
                         changed = true;
                     }
                 }

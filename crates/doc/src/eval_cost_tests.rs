@@ -4167,6 +4167,64 @@ fn only_a_step_placed_by_the_mass_weighs_bodies_and_only_when_they_change() {
     assert!(at(&model).x > start.x, "{:?} {start:?}", at(&model));
 }
 
+/// #36623: a chosen name that is no body's own, one joined into another before the step or a
+/// further placement's, is weighed again for the material of the body it is now and for no other.
+#[test]
+fn a_step_that_weighs_a_joined_or_placed_body_leaves_other_materials_alone() {
+    let mut doc = Document::new("weighed");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    for (i, name) in ["A", "B", "C", "D"].into_iter().enumerate() {
+        block(&mut doc, name, Vec3::new(20.0 * i as f64, 0.0, 0.0), [20.0; 3]);
+        doc.features.last_mut().unwrap().component = part;
+    }
+    doc.add_occurrence(part, 0, rigid(Vec3::new(0.0, 200.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)).unwrap();
+    let join = FeatureKind::Combine {
+        target: "A".into(),
+        tools: vec!["B".into()],
+        tool_features: Vec::new(),
+        operation: Operation::Join,
+        keep_tools: false,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
+    doc.add_feature(join, None).unwrap();
+    doc.features.last_mut().unwrap().component = part;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    // `B` is part of `A` now; `C (Part:2)` is C where the second placement has it; `B (Part:2)` is both.
+    let names = ["B", "C (Part:2)", "B (Part:2)"];
+    let steps = names.map(|name| {
+        let def = crate::construct::PointDef::MassCenter { bodies: vec![name.into()] };
+        // Not named after its body: a feature called `B` has the Combine that uses body `B` built again.
+        doc.add_feature(FeatureKind::ConstructionPoint { def }, None).unwrap()
+    });
+    let evaluate = |model: &mut Model, doc: &Document| {
+        let ((), work) = measure(|| model.evaluate(doc));
+        (work.weighed, work.measures, model.last_recomputed)
+    };
+    assert_eq!(evaluate(&mut model, &doc), (3, 0, 3));
+    for (id, at) in steps.into_iter().zip([Vec3::new(20.0, 10.0, 10.0), Vec3::new(50.0, 210.0, 10.0), Vec3::new(20.0, 210.0, 10.0)]) {
+        assert!(model.result(id).is_some_and(|r| r.error.is_none()), "{:?}", model.result(id).map(|r| &r.error));
+        match model.state().construct.iter().find(|c| c.feature == id).unwrap().geom {
+            crate::construct::ConstructGeom::Point(p) => assert!(p.dist(at) < 1e-9, "{p:?} {at:?}"),
+            ref other => panic!("{other:?}"),
+        }
+    }
+    doc.materials.insert("D".into(), "Aluminum".into());
+    doc.massless_bodies.insert("D".into());
+    assert_eq!(evaluate(&mut model, &doc), (0, 0, 0), "D is in none of them");
+    // The step's own body is another, though a material still has its old name.
+    doc.materials.insert("B".into(), "Aluminum".into());
+    assert_eq!(evaluate(&mut model, &doc), (0, 0, 0), "B is part of A, which weighs what A's material says");
+    doc.materials.insert("A".into(), "Aluminum".into());
+    assert_eq!(evaluate(&mut model, &doc), (2, 0, 2), "the two that weigh A");
+    doc.materials.insert("C".into(), "Aluminum".into());
+    assert_eq!(evaluate(&mut model, &doc), (1, 0, 1), "the one that weighs C");
+}
+
 /// A cylinder that cuts, standing on `base` along Z.
 fn cutter(base: Vec3, radius: f64, height: f64) -> FeatureKind {
     FeatureKind::Cylinder {
