@@ -1025,6 +1025,22 @@ mod tests {
         );
     }
 
+    /// The wall of `tests/step-regressions/swept_tube_last_wall.step` is a circle of radius 5 swept
+    /// along a 38-point 3D spline (#21379), a tube about a spine that is no circle: no torus. The
+    /// sampled fit this replaced read its iso-circles' centres as a ring of 6.8e6 mm and named it
+    /// a torus. The kernel fits about the axis the wall's normals meet, the tube's own: no torus
+    /// about it holds the wall within the zone tolerance, so it is a spline, and its two caps
+    /// planes.
+    #[test]
+    fn a_tube_swept_along_a_nearly_straight_spline_is_no_torus() {
+        let imp = crate::step_import(include_str!("../../../tests/step-regressions/swept_tube_last_wall.step")).unwrap();
+        let body = &imp.bodies[0].body;
+        let kinds: Vec<FaceSurfaceKind> = (0..body.face_count()).map(|f| face_surface_kind(body, f)).collect();
+        let splines = kinds.iter().filter(|k| **k == FaceSurfaceKind::Spline).count();
+        let planes = kinds.iter().filter(|k| matches!(k, FaceSurfaceKind::Analytic(FaceSurface::Plane { .. }))).count();
+        assert_eq!((kinds.len(), splines, planes), (3, 1, 2), "{kinds:?}");
+    }
+
     /// #24340: a cylinder's faces are one cylinder of its radius and two planes; a face past the
     /// body's is `Other`, not a refusal.
     #[test]
