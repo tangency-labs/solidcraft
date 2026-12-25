@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
+use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind, ViewLabel};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::{DimensionKind, DimensionRole, DimensionTolerance},
@@ -299,12 +299,15 @@ pub(super) struct ViewEdit {
     tangent: TangentEdges,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
-    /// The view's scale, visual style, tangent edges, assembly state and base orientation the
+    /// The view's scale, visual style, tangent edges, assembly state, base orientation, name and title the
     /// fields above were read from. When an Apply, an undo or another command changes them, the
     /// fields are read again, so OK never writes back a value the view no longer has.
-    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String),
+    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, (String, Option<bool>)),
     /// What the person named the view, as the Name field shows it; empty: the name the app gives it.
     name: String,
+    /// Whether a view that needs no letter is titled (#13044), as the Title tick shows it; none for a
+    /// view that needs its letter, whose label is always drawn.
+    title: Option<bool>,
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -452,7 +455,8 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             };
             let display = (settings.visual_style.value, settings.tangent_edges.value);
             let number = drawing.views.iter().filter(|other| other.sheet == view.sheet).position(|other| other.id == view.id).unwrap_or_default() + 1;
-            let names = (view.name.clone(), super::browser::given_view_name(app, drawing, view, number));
+            let title = (!view.needs_letter()).then(|| view.label.as_ref().is_some_and(ViewLabel::is_title));
+            let names = (view.name.clone(), super::browser::given_view_name(app, drawing, view, number), title);
             let scale = ViewScale {
                 drawn: settings.scale.value,
                 own: view.settings.scale.is_some(),
@@ -462,7 +466,8 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name))) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name, title))) = resolved
+    else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -475,7 +480,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut callout = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
-    let read = (scale, style, tangent, exploded, base_direction, name.clone());
+    let read = (scale, style, tangent, exploded, base_direction, (name.clone(), title));
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -484,6 +489,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         ViewEdit {
             view,
             name: name.clone(),
+            title,
             orientation,
             angle,
             scale: scale.text(),
@@ -519,6 +525,11 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             field.request_focus();
         }
         clip_to_bytes(&mut edit.name, MAX_VIEW_NAME_BYTES);
+        // A view that needs no letter can still be titled: its name, and its scale when it isn't the sheet's.
+        if let Some(titled) = edit.title.as_mut() {
+            let tick = ui_kit::checkbox(ui, tr!("ui.drawing_panel.view_title"), titled);
+            crate::scenario::publish_target("drawing:edit:title", tick.rect);
+        }
         if base_direction.is_some() {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
             let pick = super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
@@ -637,8 +648,15 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         return false;
     }
     let mut settings = serde_json::Map::new();
-    if edit.name.trim() != name {
-        settings.insert("name".into(), json!(edit.name.trim()));
+    // A title prints the view's name: ticked on a view nobody has named, it is given the name the
+    // Name field shows greyed.
+    let titling = edit.title == Some(true) && title != Some(true);
+    let named = if titling && edit.name.trim().is_empty() { given_name.as_str() } else { edit.name.trim() };
+    if named != name {
+        settings.insert("name".into(), json!(named));
+    }
+    if edit.title != title {
+        settings.insert("label".into(), if edit.title == Some(true) { json!({"shown": true}) } else { Value::Null });
     }
     if let Some(original) = current_direction
         && let Some(named) = edit.orientation

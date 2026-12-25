@@ -2593,6 +2593,48 @@ mod tests {
         assert_eq!(h.app.drawing_workspace.rename_view, None, "and Edit View's Name field took it");
     }
 
+    /// A view that needs no letter has a Title tick on its panel (#13044): ticked and OK, the view is
+    /// titled, one undo step, and a view nobody named takes the name the app gives it, which the title
+    /// prints; unticked, the title goes. A view placed apart, which its letter names,
+    /// has none: its label is always drawn.
+    #[test]
+    fn a_views_panel_titles_a_view_that_needs_no_letter() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let apart = h.app.run("drawing.view.projected", json!({"parent": made["view"], "side": "right", "place": {"at": [330.0, 150.0]}})).unwrap();
+        let apart = solidcraft_engine::doc::ids::decode(apart["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        let titled = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            drawing.view(base).unwrap().label.as_ref().map(|label| label.is_title())
+        };
+        let steps = h.app.session.undo.len();
+        for (want, step) in [(Some(true), 1), (None, 2)] {
+            edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            h.step(&json!({"widget": "Title"})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(2);
+            assert_eq!((titled(&h), h.app.session.undo.len()), (want, steps + step));
+            if want.is_some() {
+                // Nobody named it: it takes the name its Name field shows greyed, which the title prints.
+                let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+                assert!(drawing.label_text(base).is_some_and(|text| !text.is_empty() && text == drawing.view(base).unwrap().name));
+            }
+        }
+        edit(&mut h.app, apart, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(crate::scenario::handle_at("drawing:edit:title").is_none(), "a view its letter names has no Title tick");
+    }
+
     /// A view's panel has a Tangent edges tick (#26524). It shows the view's value, which a projected
     /// view takes from its parent; OK saves only that setting, as one undo step, and the views that
     /// follow the view draw it too. An undo after Apply reads the tick again.
@@ -4293,12 +4335,15 @@ mod tests {
             assert_eq!(the_drawing(&h).projection, Projection::First);
             assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step, and none for picking it again");
         }
+        h.step(&json!({"click":{"handle":"drawing:drawing_settings:label_side:below"}})).unwrap();
+        h.frames(2);
+        assert_eq!(the_drawing(&h).label_side, solidcraft_engine::doc::drawing::view::LabelSide::Below);
         h.step(&json!({"click":{"handle":"dialog:Line group"}})).unwrap();
         h.frames(3);
         h.step(&json!({"click":{"handle":"dialog:list:drawing_settings_line_group:0.7"}})).unwrap();
         h.frames(2);
         assert_eq!(the_drawing(&h).line_group, LineGroup::Mm0_7);
-        assert_eq!(h.app.session.undo.len(), steps + 2);
+        assert_eq!(h.app.session.undo.len(), steps + 3);
 
         h.app.run("edit.undo", json!({})).unwrap();
         h.frames(2);

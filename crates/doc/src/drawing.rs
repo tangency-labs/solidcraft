@@ -123,7 +123,7 @@ use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
-use view::{View, ViewLetters};
+use view::{LabelSide, View, ViewLetters};
 
 /// The most drawings a design may hold.
 pub const MAX_DRAWINGS: usize = 1000;
@@ -224,6 +224,10 @@ pub struct Drawing {
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
+    /// Which side of their views its labels sit when not moved by hand ([`LabelSide`]). Saved only
+    /// when it isn't the default, above, so a template can carry below into every drawing made from it.
+    #[serde(default, skip_serializing_if = "LabelSide::is_default")]
+    pub label_side: LabelSide,
     /// In order, each behind its own `Arc`, so an undo step shares every sheet it didn't change.
     pub sheets: Vec<Arc<Sheet>>,
     /// By id ([`Drawing::add_views`]), each behind its own `Arc`, as the sheets are.
@@ -311,6 +315,7 @@ const RECORD_FIELDS: &[&str] = &[
     "tangent_edges",
     "dimension_spacing",
     "view_letters",
+    "label_side",
     "sheets",
     "views",
     "dimensions",
@@ -627,6 +632,7 @@ impl Drawing {
             tangent_edges: None,
             dimension_spacing: None,
             view_letters: ViewLetters::default(),
+            label_side: LabelSide::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
             dimensions: Vec::new(),
@@ -1542,6 +1548,8 @@ struct DrawingWire<'a> {
     dimension_spacing: Option<DimensionSpacing>,
     #[serde(default)]
     view_letters: ViewLetters,
+    #[serde(default)]
+    label_side: LabelSide,
     sheets: Vec<Arc<Sheet>>,
     #[serde(default)]
     views: Vec<Arc<View>>,
@@ -1610,6 +1618,7 @@ impl DrawingWire<'_> {
             tangent_edges: self.tangent_edges,
             dimension_spacing: self.dimension_spacing,
             view_letters: self.view_letters,
+            label_side: self.label_side,
             sheets: self.sheets,
             views: self.views,
             dimensions: self.dimensions,

@@ -1037,6 +1037,38 @@ fn a_views_label_reads_its_shown_parts() {
     assert_eq!((d.label_text(top), letter(&d, top).as_deref()), (None, Some("A")), "back in its projection place");
 }
 
+/// A view that needs no letter can be titled (#13044): a label with no letter, which prints the
+/// view's name and its scale when that isn't its sheet's, takes no letter from the sequence and is
+/// called nothing. Placed apart, it is given its letter and shows it; a title on a view that needs a
+/// letter is refused. The title and the drawing's label side are saved.
+#[test]
+fn a_view_that_needs_no_letter_can_be_titled() {
+    let (mut d, _, [_, right, top]) = three();
+    d.give_letter(top).unwrap();
+    view_mut(&mut d, right).label = Some(ViewLabel::title());
+    assert_eq!(d.label_text(right), None, "no name, and the sheet's scale: nothing to print");
+    view_mut(&mut d, right).name = "SIDE".into();
+    view_mut(&mut d, right).settings.scale = Some("2:1".parse().unwrap());
+    assert_eq!(d.label_text(right).as_deref(), Some("SIDE\nSCALE 2:1"));
+    assert_eq!(d.view(right).unwrap().called(), None, "a title has no letter to be called by");
+    d.give_letter(right).unwrap();
+    assert_eq!(letter(&d, right).as_deref(), Some(""), "in its projection place it takes no letter");
+    d.label_side = LabelSide::Below;
+    d.validate().unwrap();
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!((reopened.label_side, &reopened.view(right).unwrap().label), (LabelSide::Below, &d.view(right).unwrap().label), "saved");
+    let mut above = reopened.clone();
+    above.label_side = LabelSide::Above;
+    assert!(!above.to_json().unwrap().contains("label_side"), "above, the default, isn't saved");
+    view_mut(&mut d, right).place = ViewPlace::At([320.0, 100.0]);
+    let refused = d.validate().unwrap_err().to_string();
+    assert!(refused.contains("or none on a view that needs none"), "{refused}");
+    d.give_letter(right).unwrap();
+    assert_eq!(letter(&d, right).as_deref(), Some("B"), "placed apart, it gets the next letter");
+    assert_eq!(d.label_text(right).as_deref(), Some("VIEW B\nSIDE\nSCALE 2:1"), "and shows it");
+    d.validate().unwrap();
+}
+
 /// A view's own name (#24734) prints as its label's name line while the label has none of its
 /// own; the label's wins when it has one, and a view without a label prints it nowhere.
 #[test]
