@@ -3291,6 +3291,59 @@ fn a_chamfer_that_just_covers_a_blind_hole_up_into_the_wall_covers_it_whole() {
     }
 }
 
+/// A blind hole straight up into a wall leaning over a floor, its mouth wholly under the foot's chamfer
+/// by two distances, but further from the foot than the chamfer is wide on the floor: straight down
+/// from it lies the chamfer's slope and then the open. The chamfer covers it, so the part is the
+/// chamfer alone, the section and `a b sin(lean) / 2` more, in one shell, whichever distance is said
+/// first. Such holes were built neither covered nor open.
+#[test]
+#[allow(clippy::disallowed_methods)] // places a test part and works out its volume
+fn a_chamfer_over_a_blind_hole_past_its_foot_on_the_floor_covers_it_whole() {
+    all_fixes();
+    let length = 30.0;
+    // lean, the chamfer along the floor and up the wall, the hole's radius and how far its mouth
+    // ends short of the chamfer's edge
+    for (lean, floor, wall, r, inside) in [
+        (40.0_f64, 1.34, 4.27, 0.41, 0.265),
+        (40.0, 1.42, 3.3, 0.27, 0.233),
+        (40.0, 2.0, 4.04, 0.22, 4.7e-4),
+        (30.0, 1.27, 4.87, 0.5, 7.3e-4),
+        (30.0, 3.36, 4.02, 0.35, 2e-5),
+        (50.0, 2.04, 4.77, 0.3, 0.0208),
+        (60.0, 1.88, 4.64, 0.58, 6.7e-3),
+    ] {
+        let (sin, cos) = (det::sin(lean.to_radians()), det::cos(lean.to_radians()));
+        let high = 10.0 * sin;
+        let section = [
+            (-25.0, -12.0),
+            (25.0, -12.0),
+            (25.0, high),
+            (-10.0 * cos, high),
+            (0.0, 0.0),
+            (-25.0, 0.0),
+        ];
+        let want = length * (600.0 + high * (25.0 + 5.0 * cos) + 0.5 * floor * wall * sin);
+        let u = wall * cos - inside - r;
+        let (from, up) = (0.1 * u * sin / cos, (u + r) * sin / cos + 1.0);
+        for (first, second, facing) in [
+            (floor, wall, [0.0, 1.0, 0.0]),
+            (wall, floor, [-sin, -cos, 0.0]),
+        ] {
+            let what = format!("lean {lean}, {first} by {second}");
+            let tool = make_cylinder([0.0; 3], r, up - from).unwrap();
+            let tool = placed(tool, [-u, from, 12.0], [0.0, 1.0, 0.0]);
+            let b = with_tool(prism(&section, length), tool, BooleanOp::Subtract);
+            let foot = edge_at(&b, [0.0, 0.0, 3.0]);
+            let second = ChamferSecond::Distance(second);
+            chamfer_sides_facing(&b, &[foot], first, second, facing)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
+            let got = b.volume(1e-12).unwrap();
+            assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
+        }
+    }
+}
+
 /// A strip's top edge picked with its two long ones, a small boss on the top beside them (#36478).
 fn strip_beside_a_boss(c: f64, [x, y]: [f64; 2], r: f64) -> (Body, [usize; 3]) {
     let cut = [

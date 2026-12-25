@@ -730,10 +730,12 @@ fn covered(over: &[Vec<Option<PointClass>>]) -> Vec<bool> {
 }
 
 /// Which islands the blend closes: those [`covered`], and the holes with a run ([`Watched::run`])
-/// that are filled with their whole run and mouth. The points over such a hole lie a little outside its
-/// walls, so a blend that ends just past its mouth leaves some of them clear and covers it still. One
-/// point before the mouth may be clear: a blend that ends at the mouth's edge to within tolerance
-/// leaves the one there clear, and one that ends further inside builds the hole open.
+/// that are filled with their whole mouth. The points over such a hole lie a little outside its
+/// walls, so a blend that ends just past its mouth leaves some of them clear and covers it still.
+/// So does one narrower on the other face than the hole is far from its foot: the run comes out
+/// through its slope there. One point before the mouth may be clear: a blend that ends at the
+/// mouth's edge to within tolerance leaves the one there clear, and one that ends further inside
+/// builds the hole open.
 ///
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
@@ -748,11 +750,11 @@ fn closed(made: &Body, watch: &Watch, over: &[Vec<Option<PointClass>>]) -> Resul
         if *closed || !met.get(island).copied().unwrap_or(false) {
             continue;
         }
-        // (the hole itself, and its run out)
+        // (the hole itself: its run may come out through the blend)
         let hole: Vec<[f64; 3]> = watch
             .probes
             .iter()
-            .filter(|w| w.island == island && w.mouth.is_none())
+            .filter(|w| w.island == island && w.mouth.is_none() && !w.run)
             .map(|w| point(&w.probe))
             .collect();
         *closed = clear(&sides(made, &hole)?) == 0;
