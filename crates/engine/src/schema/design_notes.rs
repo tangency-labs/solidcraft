@@ -39,7 +39,8 @@ pub struct DesignNotesClearParams {}
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DesignNotesAddParams {
-    /// What was decided and why (at most 4000 characters); empty only with a request.
+    /// What was decided and why (at most 4000 characters; a longer text is refused);
+    /// empty only with a request.
     pub text: String,
     /// What was asked (at most 500 characters).
     #[serde(default)]
@@ -56,7 +57,8 @@ pub struct DesignNotesAddParams {
 pub struct DesignNotesUpdateParams {
     /// The note's id, as `design_notes.list` gives it.
     pub id: u64,
-    /// What was decided and why; empty takes it out, of a note that still has something else.
+    /// What was decided and why (at most 4000 characters; a longer text is refused);
+    /// empty takes it out, of a note that still has something else.
     #[serde(default)]
     pub text: Option<String>,
     /// What was asked.
@@ -349,6 +351,28 @@ mod tests {
         s.execute("timeline.delete", &json!({"feature": block.to_string()})).unwrap();
         let changed = s.execute("design_notes.update", &json!({"id": id, "text": "gone", "features": [block]})).unwrap();
         assert_eq!(changed["entry"]["about"], json!([block]));
+    }
+
+    /// #33142 (review): a text longer than a note keeps is refused, with the limit and its length, and
+    /// changes nothing: it is never cut without a word. One of exactly that length is kept whole.
+    #[test]
+    fn a_design_note_too_long_is_refused_not_cut() {
+        use solidcraft_doc::design_notes::MAX_TEXT_CHARS;
+        let mut s = Session::default();
+        // (characters, not bytes; the space around a text is not kept and does not count)
+        let fits = "é".repeat(MAX_TEXT_CHARS);
+        let id = s.execute("design_notes.add", &json!({"text": format!(" {fits}\n")})).unwrap()["entry"]["id"].as_u64().unwrap();
+        assert_eq!(s.doc.design_notes.entries[0].text, fits);
+        s.execute("design_notes.update", &json!({"id": id, "text": "short"})).unwrap();
+        let updated = s.execute("design_notes.update", &json!({"id": id, "text": fits})).unwrap();
+        assert_eq!(updated["entry"]["text"], json!(fits));
+        let (undo, kept) = (s.undo.len(), s.doc.design_notes.clone());
+        let long = "é".repeat(MAX_TEXT_CHARS + 21);
+        for (cmd, params) in [("design_notes.add", json!({"text": long})), ("design_notes.update", json!({"id": id, "text": long}))] {
+            let refusal = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(refusal.contains("4021 characters") && refusal.contains("at most 4000"), "{cmd}: {refusal}");
+        }
+        assert_eq!((s.undo.len(), &s.doc.design_notes), (undo, &kept), "a refusal changes nothing");
     }
 
     /// #33142 (review): after the notes are deleted and the design saved, none of what they held is
