@@ -2576,6 +2576,7 @@ impl SolveApp {
         print_face_ui::sync(&mut self.session, &self.preferences);
         dialogs_library::sync(&mut self.session, &self.preferences);
         library_picks::sync(&mut self.session, &self.preferences);
+        library_places::give(&mut self.session, &self.library_places);
         if id == "timeline.play" {
             let reply = self.session.execute(id, &params).map_err(|e| e.to_string())?;
             let action = serde_json::from_value(reply["action"].clone()).map_err(|e| e.to_string())?;
@@ -3194,6 +3195,7 @@ impl SolveApp {
                 if starred_look {
                     render_workspace::library::favorites_changed(self);
                 }
+                library_picks::sync(&mut self.session, &self.preferences);
                 v
             }),
             // The view navigator is the app's too.

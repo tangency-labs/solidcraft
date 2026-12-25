@@ -475,8 +475,20 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 /// step runs as `engine.execute` runs it; the first failure stops the batch and, with
 /// `rollback` (the default), the design goes back to its checkpoint. Step failures are part of
 /// the reply; refusals (`engine.batch unavailable: …`) come before anything runs, so the client
-/// can send the steps one by one instead.
+/// can send the steps one by one instead. A dry run (`discard`) leaves the user's library picks as
+/// they were: its client puts back only the design.
 fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
+    let held = q.discard.then(|| crate::library_picks::Held::of(&app.preferences));
+    let outcome = checked_batch(app, q);
+    if let Some(held) = held {
+        held.put_back(&mut app.preferences);
+        crate::library_picks::sync(&mut app.session, &app.preferences);
+    }
+    outcome
+}
+
+/// [`batch`], its picks held.
+fn checked_batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let steps = &q.commands;
     if steps.len() > MAX_BATCH {
         return err(format!("engine.batch: commands must be an array of at most {MAX_BATCH} steps"));
@@ -528,12 +540,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, app.session.param_check, &["view.pick"]) {
         return ok(refusal.reply(steps.len(), rollback));
     }
-    let held = q.discard.then(|| crate::library_picks::Held::of(&app.preferences));
-    let outcome = batch_steps(app, &q, defer_edit_runs());
-    if let Some(held) = held {
-        held.put_back(&mut app.preferences);
-    }
-    outcome
+    batch_steps(app, &q, defer_edit_runs())
 }
 
 /// Whether a batch's runs of `timeline.edit` steps evaluate the design once
