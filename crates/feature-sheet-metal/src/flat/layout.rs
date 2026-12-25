@@ -1420,7 +1420,7 @@ fn add_zone(
         let (n, f) = if e == 0 { (near.0, far.0) } else { (near.1, far.1) };
         if far_line - near_line > 1e-12 { n + (f - n) * (across - near_line) / (far_line - near_line) } else { n }
     };
-    let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Tear { .. });
+    let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Taper | Relief::Lean { .. } | Relief::Tear { .. });
     // A panel that runs on past an end by less than the bend relief's width keeps none of it in
     // its band: left, it would lie against the zone's end, face on face.
     let narrow = |r: &Relief, run_on: f64| match *r {
@@ -1471,10 +1471,19 @@ fn add_zone(
         // At an end that follows the panels' outlines, the panel's side there bounds what the
         // zone takes: the band runs just past that side, square across, and no further, so that
         // whatever of the panel lies on beyond a gap (a notch in the edge) keeps its band.
-        let side = |relief: &Relief, u: f64, way: f64| match relief {
-            Relief::Outline if tail == Tail::Keep => {
-                side_reach(sheet, panel, place, frame, (line, depth), u, way).map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL))
-            }
+        let follow_side =
+            |u: f64, way: f64| side_reach(sheet, panel, place, frame, (line, depth), u, way).map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL));
+        let side = |relief: &Relief, u: f64, way: f64| match *relief {
+            Relief::Outline | Relief::Taper if tail == Tail::Keep => follow_side(u, way),
+            // The `a` panel (its band runs up from its tangent line) ends square at the end where
+            // it runs on far enough for its relief, and is trimmed past it where it does not; the
+            // `b` panel's side bounds what the zone takes of it.
+            Relief::Lean { width, .. } if tail == Tail::Keep && depth > 0.0 => extent.map(|(lo, hi)| {
+                let run_on = if way < 0.0 { u - lo } else { hi - u };
+                let x = if run_on < width + EDGE_TOL { u + way * reach } else { u };
+                (x, x)
+            }),
+            Relief::Lean { .. } if tail == Tail::Keep => follow_side(u, way),
             _ => None,
         };
         let sides = (side(&bend.relief.0, u0, -1.0), side(&bend.relief.1, u1, 1.0));
@@ -1558,6 +1567,7 @@ fn add_zone(
             let (w, d, round) = match relief {
                 Relief::Slot { width, depth } => (width, depth, false),
                 Relief::Obround { width, depth } => (width, depth, true),
+                Relief::Lean { width, depth: reach_in, round } if depth > 0.0 && width > 0.0 => (width, reach_in, round),
                 _ => continue,
             };
             let runs_on = supported(&relief, u, out_dir) && if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL };

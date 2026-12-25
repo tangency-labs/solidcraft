@@ -216,6 +216,15 @@ pub enum Relief {
     /// line on to the sharp, carried into the zone square through the sheet (the kernel's
     /// `develop::Relief::Outline`).
     Outline,
+    /// A free end, as [`Relief::Outline`], where the `b` panel's side is drawn leaning across the
+    /// bend: past the end both panels stop at their tangent lines, and the zone's end runs straight
+    /// in the flat from its given end on the `a` panel's tangent line to its given end on the `b`
+    /// panel's, so that the side tapers evenly round the bend whichever way it turns.
+    Taper,
+    /// The end of [`Relief::Taper`] where the `a` panel runs on past it: the zone's end runs
+    /// straight in the same way, and the `a` panel alone is cut the bend relief `width` by
+    /// `depth`, its inner end round where `round` (nothing where `width` is 0).
+    Lean { width: f64, depth: f64, round: bool },
     /// A bend relief in each panel that runs on past the end: a slot `width` along past the
     /// end, cut from `depth` inside the panel's tangent line out through its edge. None is cut
     /// in a panel that runs on less far than that.
