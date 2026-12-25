@@ -21,7 +21,7 @@ use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, Mo
 use solidcraft_doc::drawing::dimension::{EdgePick, Reference, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
 use solidcraft_doc::expr::Expr;
-use solidcraft_doc::model_ref::ModelEdge;
+use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::{Document, PlaneRef};
 use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, Standard, Zone, ZoneShape};
 use solidcraft_kernel::api::record::{Plane, Vec3};
@@ -894,6 +894,18 @@ impl PlaneNow {
         measured_references(&self.sketch, c).into_iter().map(|(reference, link)| (reference, stands(link))).collect()
     }
 
+    /// The bodies that dimension `constraint` of `plane` is taken from where nothing says which face,
+    /// edge or corner of them it is, as on the outline of a whole body. Each projection it measures is
+    /// asked for itself: the other end can be on an edge that has a name.
+    pub(super) fn measured_bodies<'a>(&'a self, plane: &'a AnnotationPlane, constraint: &str) -> Vec<&'a str> {
+        let Some((sketch, c)) = self.dimension(plane, constraint) else { return Vec::new() };
+        let unnamed = |link: &&solidcraft_sketch::Link| {
+            let without = |curve: usize| curve_reference(sketch, link, curve).is_none();
+            link_references(sketch, link, c).is_empty() || (is_section(link) && measured_curves(sketch, link, c).into_iter().any(without))
+        };
+        dimension_links(sketch, c).into_iter().filter(unnamed).flat_map(|link| link.source.bodies()).collect()
+    }
+
     /// What dimension `constraint` of `plane` measures now. One that is lost reads what its plane was
     /// saved with, so changing the model alone doesn't change it. An edit of the plane does, when the
     /// dimension runs between two places: see [`PlaneNow::known_reading`].
@@ -931,11 +943,16 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
     for link in sketch.links.iter().filter(|l| l.lost) {
         links.entry(link.id.clone()).or_insert_with(|| stands(link, &link_reference(link).map(|r| r.name).unwrap_or_default()));
     }
-    // The face of a link that is found says nothing of one edge of its outline: the model does.
-    let has = |reference: &ReferenceResult| {
+    // A link that is found says nothing of one edge of its face's outline, or of one face its section
+    // cuts: the model does.
+    let has = |reference: &ReferenceResult, link: &solidcraft_sketch::Link| {
         let ReferenceResult { body, name, path, .. } = reference.clone();
-        let edge = ModelEdge { origin_feature: body_maker(s, &body).unwrap_or_default(), body, name, path };
-        reference.kind != "edge" || s.doc.finds_one(&s.model, Reference::Edge(&edge))
+        let origin_feature = body_maker(s, &body).unwrap_or_default();
+        match reference.kind.as_str() {
+            "edge" => s.doc.finds_one(&s.model, Reference::Edge(&ModelEdge { body, origin_feature, name, path })),
+            "face" if is_section(link) => s.doc.finds_one(&s.model, Reference::Face(&ModelFace { body, origin_feature, name, path })),
+            _ => true,
+        }
     };
     let (mut lost, mut gone) = (Vec::new(), BTreeMap::new());
     for saved in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
@@ -950,7 +967,7 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
         for (reference, link) in measured_references(&plane.sketch, saved) {
             let status = match links.get(&link.id) {
                 Some(status) => status.clone(),
-                None if has(&reference) => Status::Ok,
+                None if has(&reference, link) => Status::Ok,
                 None => stands(link, &reference.name),
             };
             taken_from.push((reference, status));
@@ -979,7 +996,7 @@ pub(super) fn body_maker(s: &Session, name: &str) -> Option<u64> {
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.
-pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
+fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
     let (points, curves) = c.kind.indices();
     let mut ids: Vec<&str> = curves.iter().filter_map(|i| sketch.curves.get(*i).and_then(|cu| cu.link.as_deref())).collect();
     ids.extend(points.iter().chain(sketch.constraint_points(&c.kind).iter()).filter_map(|i| sketch.points.get(*i).and_then(|p| p.link.as_deref())));
@@ -989,29 +1006,46 @@ pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &sol
 }
 
 /// The model faces, edges and corners dimension `c` of `sketch` measures, by persistent name, each
-/// with the link that projects it. Of a face projected whole it is the edges that `c` is taken from:
-/// a hole's rim there gives the hole's size and place, not the face's.
+/// with the link that projects it.
 fn measured_references<'a>(
     sketch: &'a solidcraft_sketch::Sketch,
     c: &solidcraft_sketch::Constraint,
 ) -> Vec<(ReferenceResult, &'a solidcraft_sketch::Link)> {
-    let mut out = Vec::new();
-    for link in dimension_links(sketch, c) {
-        let edges: Vec<ReferenceResult> =
-            measured_curves(sketch, link, c).into_iter().filter_map(|curve| outline_edge(sketch, link, curve)).collect();
-        if edges.is_empty() {
-            out.extend(link_reference(link).map(|reference| (reference, link)));
-        } else {
-            out.extend(edges.into_iter().map(|reference| (reference, link)));
+    let links = dimension_links(sketch, c).into_iter();
+    links.flat_map(|link| link_references(sketch, link, c).into_iter().map(move |reference| (reference, link))).collect()
+}
+
+/// What dimension `c` of `sketch` is taken from on `link`, each once. Of a face projected whole it is the
+/// edges that `c` is taken from: a hole's rim there gives the hole's size and place, not the face's. Of
+/// a section through a body it is the faces, such as the hole's wall. Empty for the outline of a whole
+/// body, which has no names.
+fn link_references(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, c: &solidcraft_sketch::Constraint) -> Vec<ReferenceResult> {
+    let mut named: Vec<ReferenceResult> = Vec::new();
+    for reference in measured_curves(sketch, link, c).into_iter().filter_map(|curve| curve_reference(sketch, link, curve)) {
+        // A section can cut one face twice, as a hole's wall along its axis.
+        if !named.contains(&reference) {
+            named.push(reference);
         }
     }
-    out
+    if named.is_empty() { link_reference(link).into_iter().collect() } else { named }
+}
+
+/// Whether `link` is the section of a whole body, whose curves are named by the faces they lie on.
+fn is_section(link: &solidcraft_sketch::Link) -> bool {
+    use solidcraft_sketch::{LinkKind, LinkSource};
+    link.kind == LinkKind::Intersect && matches!(link.source, LinkSource::Body { .. })
 }
 
 /// The curves of `link` that dimension `c` of `sketch` is taken from: those it names, and those with
 /// a point it names as their centre or an end. A corner is the end of two lines, and only one is
-/// meant where the dimension runs along it, or from it to a line parallel to it.
-pub(super) fn measured_curves(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, c: &solidcraft_sketch::Constraint) -> Vec<usize> {
+/// meant where the dimension runs along it, or from it to a line parallel to it. Of a section it is the
+/// one the distance ends at ([`rules::section_ends`]).
+fn measured_curves(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, c: &solidcraft_sketch::Constraint) -> Vec<usize> {
+    if is_section(link)
+        && let Some(ends) = rules::section_ends(sketch, link, &c.kind)
+    {
+        return ends;
+    }
     let (points, named) = c.kind.indices();
     let own = sketch.link_curves(&link.id);
     let uses = |curve: usize, point: usize| sketch.curves.get(curve).is_some_and(|of| of.kind.uses(point));
@@ -1029,23 +1063,19 @@ pub(super) fn measured_curves(sketch: &solidcraft_sketch::Sketch, link: &solidcr
     own.into_iter().filter(|curve| named.contains(curve) || at_points.contains(curve)).collect()
 }
 
-/// The name that `link` has for its curve `curve` of `sketch`: of the edge it was projected from, or of the
-/// face that a section's curve lies on. The outline of a whole body has none.
-pub(super) fn curve_name<'a>(sketch: &solidcraft_sketch::Sketch, link: &'a solidcraft_sketch::Link, curve: usize) -> Option<&'a str> {
-    let at = sketch.link_curves(&link.id).iter().position(|c| *c == curve)?;
-    link.curve_edges.get(at).map(String::as_str).filter(|name| !name.is_empty())
-}
-
-/// The edge curve `curve` of `sketch` was projected from, when `link` projects a whole face and the
-/// curve is one of its outline.
-fn outline_edge(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, curve: usize) -> Option<ReferenceResult> {
+/// What curve `curve` of `sketch` was taken from, by the name `link` has for it: the edge, when `link`
+/// projects a whole face and the curve is one of its outline, or the face, when it is the section of a
+/// body and the curve lies on that.
+fn curve_reference(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, curve: usize) -> Option<ReferenceResult> {
     use solidcraft_sketch::{LinkKind, LinkSource};
-    let LinkSource::Face { body, .. } = &link.source else { return None };
-    if link.kind != LinkKind::Project {
-        return None;
-    }
-    let name = curve_name(sketch, link, curve)?.to_owned();
-    Some(ReferenceResult { kind: "edge".into(), body: body.clone(), name, path: link_path(link).to_vec() })
+    let (kind, body) = match &link.source {
+        LinkSource::Face { body, .. } if link.kind == LinkKind::Project => ("edge", body),
+        LinkSource::Body { body } if is_section(link) => ("face", body),
+        _ => return None,
+    };
+    let at = sketch.link_curves(&link.id).iter().position(|c| *c == curve)?;
+    let name = link.curve_edges.get(at).filter(|name| !name.is_empty())?;
+    Some(ReferenceResult { kind: kind.into(), body: body.clone(), name: name.clone(), path: link_path(link).to_vec() })
 }
 
 /// The occurrences the part `link` was picked on is placed through: empty for a link that reads its

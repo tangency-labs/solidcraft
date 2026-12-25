@@ -683,6 +683,32 @@ fn ends_taken(sketch: &Sketch, kind: &ConstraintKind) -> Option<[Taken; 2]> {
     }
 }
 
+/// The curves of `link`, a section, that lie at the ends of the distance `kind` of `sketch`. A line of a section
+/// lies on one face and ends on others, so at its end the distance is to the line square to it, where
+/// there is one, and not along the one it runs beside. `None` for a dimension that is no such distance.
+pub(super) fn section_ends(sketch: &Sketch, link: &Link, kind: &ConstraintKind) -> Option<Vec<usize>> {
+    let (taken, dir) = (ends_taken(sketch, kind)?, way(sketch, kind)?);
+    let own = sketch.link_curves(&link.id);
+    let uses = |curve: &usize, p: usize| sketch.curves.get(*curve).is_some_and(|c| c.kind.uses(p));
+    let mut ends = Vec::new();
+    for taken in taken {
+        match taken {
+            Taken::Line(l) => ends.push(l),
+            Taken::Point(p) => {
+                let (across, others): (Vec<usize>, Vec<usize>) =
+                    own.iter().copied().filter(|curve| uses(curve, p)).partition(|curve| is_square(sketch, *curve, dir));
+                ends.extend(if across.is_empty() { others } else { across });
+            }
+        }
+    }
+    Some(own.into_iter().filter(|curve| ends.contains(curve)).collect())
+}
+
+/// Whether curve `curve` of `sketch` is a line square to `dir`.
+fn is_square(sketch: &Sketch, curve: usize, dir: Vec2) -> bool {
+    super::sketch::line_pts(sketch, curve).is_some_and(|(a, b)| parallel([a, b], [Vec2::default(), dir.perp()]))
+}
+
 /// The way the distance `kind` runs in `sketch`.
 fn way(sketch: &Sketch, kind: &ConstraintKind) -> Option<Vec2> {
     let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
@@ -714,7 +740,7 @@ fn end<'a>(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &'a S
     let (link, body, at) = picked(sketch, taken)?;
     let seen = into_plane(s, shown, plane, link, body)?;
     let own = solidcraft_doc::mat_inverse(&seen)?;
-    let square = |curve: &usize| super::sketch::line_pts(sketch, *curve).is_some_and(|(a, b)| parallel([a, b], [Vec2::default(), dir.perp()]));
+    let square = |curve: &usize| is_square(sketch, *curve, dir);
     let (across, others): (Vec<usize>, Vec<usize>) = match taken {
         Taken::Line(l) => (vec![l], Vec::new()),
         Taken::Point(p) => ending_at(sketch, link, p).partition(square),

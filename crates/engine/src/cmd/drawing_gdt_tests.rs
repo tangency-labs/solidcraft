@@ -1366,18 +1366,130 @@ fn a_query_by_step_finds_a_diameter_on_the_outline_and_on_the_section_of_a_whole
                 let wanted = if step == maker { both.clone() } else { Vec::new() };
                 assert_eq!(ids(&found), wanted, "{command}, {step}, suppressed: {suppressed}");
             }
+            let word = if suppressed { "suppressed" } else { "ok" };
             let read = listed(&mut s);
-            let word = read[0].2.clone();
-            assert_eq!(word == "ok", !suppressed, "{command}: {read:?}");
-            assert!(read.len() == 2 && read.iter().all(|(.., status)| *status == word), "{command}: {read:?}");
+            assert!(read.len() == 2 && read.iter().all(|(.., status)| status == word), "{command}: {read:?}");
             assert_eq!(ids(&run(&mut s, "annotation.query", json!({"status": word}))), both, "{command}, {word}");
             if suppressed {
                 let checked = run(&mut s, "annotation.check", json!({}));
                 assert_eq!(checked["counts"], json!([{"kind": word, "count": 2}]), "{command}: {checked}");
-                // The whole pin is away with its step, and comes back with it.
-                assert!(body != "Pin" || word == "suppressed", "{word}");
             }
         }
+    }
+}
+
+/// #36555: a dimension on the section of a whole body is on the faces the section cuts where it is taken from:
+/// a hole's diameter on the hole's wall, a distance on the face at each of its ends, not on the one the
+/// line between them lies on. The block is 80 × 40 × 30 and its left end is cut off at x 10, so the
+/// width is 70, from x 10 to x 80, the height 30 and the hole's axis, x 40, 40 from the right side. The
+/// list, the check and the query say the same of them, also when the hole is away.
+#[test]
+fn a_query_finds_a_dimension_on_a_section_by_the_faces_it_is_taken_from() {
+    let mut s = Session::default();
+    let block = json!({"corner": [0, -20, 0], "length": 80, "width": 40, "height": 30, "body_name": "Box", "name": "Block"});
+    run(&mut s, "solid.box", block);
+    let bore = json!({"radius": 6, "height": 42, "base": [40, -21, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", bore);
+    let end = json!({"corner": [-1, -21, -1], "length": 11, "width": 42, "height": 32, "operation": "cut", "targets": ["Box"], "name": "End"});
+    run(&mut s, "solid.box", end);
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "sketch.intersect", json!({"sketch": plane, "refs": [{"body": "Box"}]}));
+    // The section's line whose middle is at `at` on the plane, or its circle there.
+    let curve = |at: Vec2| {
+        let sketch = &s.doc.annotations.planes[0].sketch;
+        let middle = |c: &solidcraft_sketch::Curve| match c.kind {
+            solidcraft_sketch::CurveKind::Line { a, b } => sketch.point(a).zip(sketch.point(b)).map(|(a, b)| a.lerp(b, 0.5)),
+            solidcraft_sketch::CurveKind::Circle { c, .. } => sketch.point(c),
+            _ => None,
+        };
+        let there = sketch.curves.iter().find(|c| middle(c).is_some_and(|m| m.dist(at) < 1e-6));
+        there.unwrap_or_else(|| panic!("{at:?}: {:?}", sketch.curves)).id.clone()
+    };
+    let (rim, top, right) = (curve(Vec2::new(40.0, 15.0)), curve(Vec2::new(45.0, 30.0)), curve(Vec2::new(80.0, 15.0)));
+    for (entities, kind, text_at) in [
+        (json!([rim]), "diameter", [60, 45]),
+        (json!([format!("{top}.start"), format!("{top}.end")]), "horizontal", [45, 50]),
+        (json!([format!("{right}.start"), format!("{right}.end")]), "vertical", [100, 15]),
+        (json!([format!("{rim}.center"), right]), "auto", [60, -20]),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": kind, "text_at": text_at}));
+    }
+    let straight = json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [60, 60], "characteristic": "straightness", "tolerance_mm": 0.05});
+    let frame = format!("frame/{}", run(&mut s, "annotation.frame.add", straight)["id"]);
+    let size = |k: u32| format!("dimension/{plane}/k{k}");
+    let on_the_hole = vec![size(1), size(4), frame.clone()];
+    let all = run(&mut s, "annotation.query", json!({"members": true}));
+    assert_eq!(ids(&all), [size(1), size(2), size(3), size(4), frame]);
+    let nominal: Vec<f64> = (0..4).map(|i| all["items"][i]["nominal"].as_f64().unwrap()).collect();
+    assert_eq!(nominal, [12.0, 70.0, 30.0, 40.0], "{all}");
+    for (on, wanted) in [
+        (json!({"face": [46, 0, 15]}), on_the_hole.clone()),
+        (json!({"edge": [46, -20, 15]}), on_the_hole.clone()),
+        (json!({"face": [10, 0, 20]}), vec![size(2)]),
+        (json!({"face": [80, 0, 20]}), vec![size(2), size(4)]),
+        (json!({"face": [60, 0, 30]}), vec![size(3)]),
+        (json!({"face": [60, 0, 0]}), vec![size(3)]),
+        (json!({"face": [60, -20, 5]}), vec![]),
+    ] {
+        assert_eq!(ids(&run(&mut s, "annotation.query", json!({"on": on}))), wanted, "{on}");
+    }
+    for (step, wanted) in [("Hole", on_the_hole.clone()), ("End", vec![size(2)]), ("Block", vec![size(2), size(3), size(4)])] {
+        assert_eq!(ids(&run(&mut s, "annotation.query", json!({"feature": step}))), wanted, "{step}");
+    }
+    let wall = all["items"][0]["targets"][0]["name"].clone();
+    let step = s.doc.features.iter().find(|f| f.name == "Hole").unwrap().id;
+    for (command, word) in [("timeline.suppress", "suppressed"), ("timeline.delete", "lost")] {
+        run(&mut s, command, json!({"feature": "Hole"}));
+        for asked in [json!({"on": {"name": wall}}), json!({"feature": step}), json!({"status": word})] {
+            assert_eq!(ids(&run(&mut s, "annotation.query", asked.clone())), on_the_hole, "{word}, {asked}");
+        }
+        let read = run(&mut s, "annotation.list", json!({}));
+        let status: Vec<&Value> = read["items"].as_array().unwrap().iter().map(|i| &i["status"]).collect();
+        assert_eq!(status, [word, "ok", "ok", word, word], "{read}");
+        assert_eq!(read["items"][0]["references"], json!([{"kind": "face", "body": "Box", "name": wall}]), "{read}");
+        let checked = run(&mut s, "annotation.check", json!({}));
+        assert_eq!(checked["counts"], json!([{"kind": word, "count": 3}]), "{checked}");
+    }
+}
+
+/// #36555: each end of a distance says for itself which step it is of. From the axis of a pin, x 120, taken
+/// on the outline of the whole pin, to the right side of a block, x 80, it is 40, and is the pin's and
+/// the block's, whether the edge there was picked or a corner, and also with the pin's step away. The
+/// step of a third body has none of it.
+#[test]
+fn a_query_by_step_finds_a_distance_from_the_outline_of_a_whole_body_to_another_one_by_both() {
+    let mut s = Session::default();
+    let block = json!({"corner": [0, -20, 0], "length": 80, "width": 40, "height": 30, "body_name": "Box", "name": "Block"});
+    run(&mut s, "solid.box", block);
+    let pin = json!({"radius": 10, "height": 40, "base": [120, -20, 15], "axis": "Y", "operation": "new", "body_name": "Pin", "name": "Post"});
+    run(&mut s, "solid.cylinder", pin);
+    let other = json!({"corner": [200, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Cleat", "name": "Cleat"});
+    run(&mut s, "solid.box", other);
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"body": "Pin"}]}));
+    let curves = &s.doc.annotations.planes[0].sketch.curves;
+    let circle = curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. })).unwrap().id.clone();
+    let axis = format!("{circle}.center");
+    for (to, kind, text_at) in [
+        (json!({"edge": [80, -20, 15], "body": "Box"}), "auto", [100, -10]),
+        (json!({"vertex": [80, -20, 30], "body": "Box"}), "horizontal", [100, 50]),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [axis, to], "type": kind, "text_at": text_at}));
+    }
+    let both = [1, 2].map(|k| format!("dimension/{plane}/k{k}"));
+    let all = run(&mut s, "annotation.query", json!({}));
+    assert_eq!(ids(&all), both);
+    for item in all["items"].as_array().unwrap() {
+        assert!((item["nominal"].as_f64().unwrap() - 40.0).abs() < 1e-6, "{item}");
+    }
+    for away in [false, true] {
+        if away {
+            run(&mut s, "timeline.suppress", json!({"feature": "Post"}));
+        }
+        for step in ["Block", "Post"] {
+            assert_eq!(ids(&run(&mut s, "annotation.query", json!({"feature": step}))), both, "{step}, suppressed: {away}");
+        }
+        assert_eq!(run(&mut s, "annotation.query", json!({"feature": "Cleat"}))["total"], 0, "suppressed: {away}");
     }
 }
 

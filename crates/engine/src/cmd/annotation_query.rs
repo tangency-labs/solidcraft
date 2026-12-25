@@ -20,9 +20,7 @@ use solidcraft_doc::persistent_name::{EdgeName, FaceName, same_edge};
 use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance};
 
 use super::CommandSpec;
-use super::annotation::{
-    PlaneNow, body_maker, curve_name, dimension_links, dimension_text, has_component, measured_curves, plane_now, reference_status, references,
-};
+use super::annotation::{PlaneNow, body_maker, dimension_text, has_component, plane_now, reference_status, references};
 use super::annotation_check::{kind_of, on_plane, plane_finding};
 use super::annotation_rules::faces_between;
 use crate::params::bad;
@@ -133,8 +131,8 @@ impl Row<'_> {
 
     /// The features that made what it is on. A distance taken from two corners is on the flat faces
     /// it runs between, not on every feature that has a face at a corner; while the faces at one end
-    /// can't be told, as when a corner is gone, it is on each of them. One that is on no face or edge,
-    /// as on the outline of a whole body, is [`Row::outline_makers`]'.
+    /// can't be told, as when a corner is gone, it is on each of them. An end that has no name, as on the
+    /// outline of a whole body, is the step's that made the body.
     fn makers(&self, s: &Session) -> BTreeSet<u64> {
         let (plane, now) = (self.host.plane, &self.host.now);
         let between = self.record.constraint().and_then(|c| faces_between(s, plane, now, c)).unwrap_or_default();
@@ -148,24 +146,8 @@ impl Row<'_> {
                 makers.extend(features_named(&target.name));
             }
         }
-        if makers.is_empty() { self.outline_makers(s) } else { makers }
-    }
-
-    /// The features that made the bodies whose outline or section the dimension is taken from. A
-    /// section has names for its curves, of the faces they lie on, and those say it first: a hole's
-    /// diameter there is the hole's, not the block's.
-    fn outline_makers(&self, s: &Session) -> BTreeSet<u64> {
-        let mut makers = BTreeSet::new();
-        let dimension = self.record.constraint().and_then(|c| self.host.now.dimension(self.host.plane, c));
-        let Some((sketch, c)) = dimension else { return makers };
-        for link in dimension_links(sketch, c) {
-            let curves = measured_curves(sketch, link, c);
-            let named: Vec<u64> = curves.iter().filter_map(|curve| made_by(s, curve_name(sketch, link, *curve)?)).collect();
-            if named.is_empty() || named.len() < curves.len() {
-                makers.extend(link.source.bodies().into_iter().filter_map(|body| body_maker(s, body)));
-            }
-            makers.extend(named);
-        }
+        let bodies = self.record.constraint().map(|c| now.measured_bodies(plane, c)).unwrap_or_default();
+        makers.extend(bodies.into_iter().filter_map(|body| body_maker(s, body)));
         makers
     }
 
