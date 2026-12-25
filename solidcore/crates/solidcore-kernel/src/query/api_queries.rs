@@ -2053,8 +2053,9 @@ struct NearFace {
     face: FaceId,
     /// `None` where it cannot be made: the face never answers.
     shape: Option<Shape>,
-    /// A box that holds whatever a solve on the face answers; `None` where there is none: the
-    /// face is never ruled out.
+    /// A box that holds whatever a solve on the face answers, as far as its edges and vertices
+    /// lie within their recorded tolerance; `None` where there is none: the face is never ruled
+    /// out.
     held: Option<Extent3d>,
     /// Whether the loose box the solver looks the face up by holds the whole of it. Where it does
     /// not (a bulge between interior knots, [`whole_face_box`]), a solve with a known distance
@@ -2335,7 +2336,7 @@ pub fn nearest_face_distances(
 ) -> Result<Vec<Option<NearestFace>>> {
     use crate::mass::integrator::properties::region_material;
     use crate::query::face::p1::{probe, widest_tolerance};
-    use crate::topology::face::p1::find_if_rectangular_trim;
+    use crate::topology::face::p4::trimmed_rectangle;
     if !slack.is_finite() || slack < 0.0 {
         return Err(SolidError::query(OP, QueryFailure::InvalidReach));
     }
@@ -2343,8 +2344,7 @@ pub fn nearest_face_distances(
     let mut near = Vec::new();
     for &face in faces {
         k.check_cancelled(OP)?;
-        let key_of = |entity| crate::topology::brep::p3::topology_ref(0, entity);
-        let trim = probe(find_if_rectangular_trim(k, brep, face, &key_of))?;
+        let rectangle = probe(trimmed_rectangle(k, brep, face))?.flatten();
         let [up, down] = probe(crate::topology::face::p2::face_side_regions(brep, face))?
             .unwrap_or_default()
             .map(|r| r.and_then(|r| region_material(brep, r).ok()));
@@ -2369,7 +2369,6 @@ pub fn nearest_face_distances(
             }
             _ => None,
         };
-        let rectangle = trim.filter(|t| t.rectangular).map(|t| t.uv_domain);
         let surface = probe(crate::topology::face::p2::surface(brep, face))?.flatten();
         let band = match (surface, &rectangle, widest) {
             (Some(surface), Some(rectangle), Some(tol)) => {

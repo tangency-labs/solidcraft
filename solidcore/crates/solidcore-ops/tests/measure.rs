@@ -778,6 +778,29 @@ fn surface_distances_to_a_cone_are_those_to_its_section() {
     }
 }
 
+/// The side a point past a cone's apex is on, whose nearest point is the apex, the end of the
+/// wall's seam: above it and beside it outside, and never told to be in the material.
+#[test]
+fn surface_distances_past_an_apex_do_not_read_the_end_of_an_edge() {
+    all_fixes();
+    let b = solidcore_ops::make_cone([0.0; 3], 6.0, 0.0, 4.0).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let mut points = vec![[0.0, 0.0, 9.0]];
+    for (x, y) in [(0.3, 0.0), (0.0, 0.3), (-0.3, 0.0), (0.2, -0.2)] {
+        points.push([x, y, 5.0]);
+    }
+    let got = b.surface_distances(&order, &points, 1e-6).unwrap();
+    for (p, n) in points.iter().zip(&got) {
+        let (d, material) = n.unwrap();
+        let up = p[2] - 4.0;
+        let want = (p[0] * p[0] + p[1] * p[1] + up * up).sqrt();
+        assert!(
+            (d - want).abs() < 1e-6 && material != Some(true),
+            "{p:?}: {n:?}, not {want}"
+        );
+    }
+}
+
 /// `material_at_points` along a line at mid height through a cylinder of radius 6 from z = 0 to 4,
 /// in steps of 0.25: inside where |x| < 6, untold on the wall. The same with each point's own
 /// distance to the surface given as clear of faces, where most take their neighbour's side. That

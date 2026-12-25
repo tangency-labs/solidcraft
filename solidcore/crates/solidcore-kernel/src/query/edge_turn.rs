@@ -21,7 +21,7 @@
 //! Deviations: no upstream counterpart.
 
 use crate::blend::fillet_section::interval::Ivl;
-use crate::error::{Result, SolidError};
+use crate::error::{Result, SolidError, SM_FALSE, SM_TRUE};
 use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::interval_vector::{cross as cross_ivl, dot as dot_ivl, norm as norm_ivl};
 use crate::geom::vector2d::Vec2;
@@ -166,11 +166,13 @@ fn material_edgeuses(b: &Brep, e: EdgeId) -> Result<Option<(EdgeuseId, EdgeuseId
 }
 
 /// Whether `point` lies in the material, where the point of the whole body nearest to it is edge
-/// `e`'s at parameter `t`. Off a nearest point inside an edge, a point lies in the cone of the
+/// `e`'s at parameter `t`. A point square off an edge at its nearest point lies in the cone of the
 /// two faces' normals there, all of them out of the material or all into it, so its side is that
-/// of the normals' middle. `None` for an edge not between two face uses round the material,
-/// faces folded onto each other there (their normals have no middle), and a point outside that
-/// cone, whose nearest point is not this one.
+/// of the normals' middle. `None` for an edge not between two faces that each have the material on
+/// one side and a void on the other, faces folded onto each other there (their normals have no
+/// middle), a point no further off than the edge's tolerance, which the faces may pass it by,
+/// one not square off the edge, as past its end, where the faces of the vertex count, and one
+/// outside that cone, whose nearest point is not this one.
 ///
 /// # Errors
 ///
@@ -184,22 +186,44 @@ pub fn material_off(
 ) -> Result<Option<bool>> {
     /// The cosine left for the rounding of the nearest point and the normals.
     const ROUNDING: f64 = 1e-3;
+    // one side of the face of an edge use material and the other void
+    let parts = |b: &Brep, eu: EdgeuseId| -> Result<bool> {
+        let Some(f) = eu1::face(b, eu)? else {
+            return Ok(false);
+        };
+        let [Some(up), Some(down)] = crate::topology::face::p2::face_side_regions(b, f)? else {
+            return Ok(false);
+        };
+        let sides = [b.region(up)?.is_void(), b.region(down)?.is_void()];
+        Ok(sides.contains(&SM_FALSE) && sides.contains(&SM_TRUE))
+    };
     if !edge::is_manifold(b, e)? || eu1::edge_is_lamina(b, e)? {
         return Ok(None);
     }
     let Some((eu0, eu_r)) = material_edgeuses(b, e)? else {
         return Ok(None);
     };
+    if !(parts(b, eu0)? && parts(b, eu_r)?) {
+        return Ok(None);
+    }
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let at = curve.evaluate(k, t, 1, true, true)?;
+    let (Some(&foot), Some(&tangent)) = (at.first(), at.get(1)) else {
+        return Ok(None);
+    };
+    let off = point - foot;
+    let square = off.dot(tangent).abs() <= ROUNDING * off.length() * tangent.length();
+    if !square || off.length() <= edge::tolerance(b, e)? {
+        return Ok(None);
+    }
     let (Some(na), Some(nc)) = (
         face_use_normal(k, b, eu0, t)?,
         face_use_normal(k, b, eu_r, t)?,
     ) else {
         return Ok(None);
     };
-    let Some(curve) = edge::curve(b, e)? else {
-        return Ok(None);
-    };
-    let off = point - curve.evaluate_point(k, t)?;
     let unit = |n: [Ivl; 3]| Vec3::new(n[0].mid(), n[1].mid(), n[2].mid()).unitize();
     // into the material; the length is twice the cosine of half the angle between the normals,
     // the widest a point of their cone is from their middle

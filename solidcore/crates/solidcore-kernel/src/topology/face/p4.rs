@@ -728,6 +728,50 @@ fn face_classify_uv_line(
     Ok(cc.intervals().to_vec())
 }
 
+/// The rectangle of its parameters face `face` is trimmed to, the whole of it and nothing else
+/// (not upstream): [`super::p1::find_if_rectangular_trim`]'s, where that is the box of the trims
+/// as they are (it clamps to the surface's domain) and its middle is inside the face (it does not
+/// read which way round the loop goes, and a loop round a hole of a closed surface is one too).
+/// `None` for any other face.
+///
+/// # Errors
+/// Those of the two boxes and of the classification.
+pub(crate) fn trimmed_rectangle(
+    k: &Kernel,
+    brep: &mut Brep,
+    face: FaceId,
+) -> Result<Option<Extent2d>> {
+    /// The share of a side the two boxes may differ by, for the curves' own rounding.
+    const SAME: f64 = 1e-6;
+    let key_of = |entity| crate::topology::brep::p3::topology_ref(0, entity);
+    let trim = super::p1::find_if_rectangular_trim(k, brep, face, &key_of)?;
+    let (rectangle, size) = (trim.uv_domain, trim.uv_domain.size());
+    if !(trim.rectangular && size.x > 0.0 && size.y > 0.0) {
+        return Ok(None);
+    }
+    let whole =
+        super::p1::calculate_uv_domain_from_uv_trim_curves(k, brep, face, false, false, false)?
+            .domain;
+    let apart = |a: f64, b: f64, side: f64| (a - b).abs() > SAME * side;
+    let (lo, hi, wlo, whi) = (rectangle.min(), rectangle.max(), whole.min(), whole.max());
+    if apart(lo.x, wlo.x, size.x)
+        || apart(hi.x, whi.x, size.x)
+        || apart(lo.y, wlo.y, size.y)
+        || apart(hi.y, whi.y, size.y)
+    {
+        return Ok(None);
+    }
+    let tolerance = tol::zone_tol3d(k, tol::USE_DEFAULT);
+    let mut pc = PointClassification::<EntityRef>::new(tolerance);
+    let options = PointClassifyOptions {
+        src_zone_tol_3d: tolerance,
+        do_boundary_intersections: true,
+        ..PointClassifyOptions::default()
+    };
+    point_classify(k, brep, face, rectangle.mid(), &mut pc, options)?;
+    Ok((pc.point_class() == PointClassType::Face).then_some(rectangle))
+}
+
 /// Access to a face's exact trim intervals and surface derivatives within one kernel call.
 pub struct TrimmedFace<'a> {
     kernel: &'a Kernel,
@@ -796,8 +840,8 @@ impl<'a> TrimmedFace<'a> {
     }
 
     /// The face with its rectangle looked for where its record does not say whether it is trimmed
-    /// to one ([`super::p1::find_if_rectangular_trim`]), as an imported face's does not: its lines
-    /// then need no classification. The face as it was where it is none, or that cannot be told.
+    /// to one ([`trimmed_rectangle`]), as an imported face's does not: its lines then need no
+    /// classification. The face as it was where it is none, or that cannot be told.
     ///
     /// # Errors
     /// A cancellation.
@@ -807,14 +851,10 @@ impl<'a> TrimmedFace<'a> {
         {
             return Ok(self);
         }
-        let key_of = |entity| crate::topology::brep::p3::topology_ref(0, entity);
-        let found = super::p1::find_if_rectangular_trim(self.kernel, self.brep, self.face, &key_of);
-        if let Some(trim) = crate::query::face::p1::probe(found)? {
-            let size = trim.uv_domain.size();
-            if trim.rectangular && size.x > 0.0 && size.y > 0.0 {
-                self.bounds = trim.uv_domain;
-                self.rectangular = true;
-            }
+        let found = trimmed_rectangle(self.kernel, self.brep, self.face);
+        if let Some(rectangle) = crate::query::face::p1::probe(found)?.flatten() {
+            self.bounds = rectangle;
+            self.rectangular = true;
         }
         Ok(self)
     }
