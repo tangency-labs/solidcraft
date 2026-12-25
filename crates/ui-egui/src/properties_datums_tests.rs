@@ -4,6 +4,7 @@ use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::construct::ConstructGeom;
+use solidcraft_engine::geom::Vec3Geom as _;
 
 use crate::scenario::Harness;
 
