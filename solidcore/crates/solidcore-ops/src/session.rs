@@ -399,6 +399,9 @@ pub(crate) struct BallReading {
     /// A face may be grown over another up to a pole of its sphere
     /// ([`solidcore::surface::sphere::Sphere::set_poles_in`]).
     pub(crate) poles_in: bool,
+    /// The merges place the poles of the spheres they keep
+    /// ([`solidcore::surface::sphere::Sphere::set_merged_poles`]).
+    pub(crate) places_poles: bool,
 }
 
 impl BallReading {
@@ -406,20 +409,24 @@ impl BallReading {
     pub(crate) const USUAL: Self = Self {
         from_axis: false,
         poles_in: false,
+        places_poles: false,
     };
-    /// The readings tried after the usual one, in this order.
+    /// The readings tried after the usual one, in this order, before a merge places poles.
     const OTHERS: [Self; 3] = [
         Self {
             from_axis: true,
             poles_in: false,
+            places_poles: false,
         },
         Self {
             from_axis: false,
             poles_in: true,
+            places_poles: false,
         },
         Self {
             from_axis: true,
             poles_in: true,
+            places_poles: false,
         },
     ];
 }
@@ -435,31 +442,70 @@ impl BallReading {
 /// returned, and without one the first of all, with its failure's words and code for
 /// [`take_failure_detail`] and [`take_failure_code`].
 ///
+/// Where that fails too, the merges are allowed to place the poles of the spheres they keep
+/// ([`solidcore::surface::sphere::Sphere::set_merged_poles`], tangency-labs/solidcraft#37410), with
+/// the latitudes taken one way and the other. Whatever builds without that is what it always was.
+/// With poles placed, an answer that stands is tried the other way as well where its last boolean
+/// left the face of one ball in pieces and rests on a placed pole
+/// ([`solidcore::boolean::merge::p1::ball_left_in_pieces`]): the merges stopped there for the same
+/// rounding. The other answer is then returned only where it stands and left none.
+///
 /// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    struct Restore(BallReading);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BALLS.with(|b| b.set(self.0));
-        }
-    }
     let first = attempt();
     if ball_reading() != BallReading::USUAL || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     for reading in BallReading::OTHERS {
-        let answer = {
-            let _restore = Restore(BALLS.with(|b| b.replace(reading)));
-            attempt()
-        };
+        let answer = reading_balls(reading, &mut attempt);
         if stands(&answer) {
             return answer;
         }
     }
+    let placing = |from_axis| BallReading {
+        from_axis,
+        places_poles: true,
+        ..BallReading::USUAL
+    };
+    let placed = reading_balls(placing(false), &mut attempt);
+    let placed_stands = stands(&placed);
+    if placed_stands && !ball_in_pieces() {
+        return placed;
+    }
+    let last = reading_balls(placing(true), &mut attempt);
+    if !(placed_stands && ball_in_pieces()) && stands(&last) {
+        return last;
+    }
+    if placed_stands {
+        return placed;
+    }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// `attempt` with this thread's booleans reading spheres as `reading` says.
+fn reading_balls<T>(reading: BallReading, attempt: impl FnOnce() -> T) -> T {
+    struct Restore(BallReading);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BALLS.with(|b| b.set(self.0));
+        }
+    }
+    let _restore = Restore(BALLS.with(|b| b.replace(reading)));
+    attempt()
+}
+
+/// Says whether the boolean that ran last on this thread left a ball in pieces
+/// ([`settling_latitudes`]).
+pub(crate) fn note_ball_in_pieces(is: bool) {
+    BALL_IN_PIECES.with(|b| b.set(is));
+}
+
+/// What [`note_ball_in_pieces`] was told last.
+fn ball_in_pieces() -> bool {
+    BALL_IN_PIECES.with(Cell::get)
 }
 
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
@@ -965,6 +1011,8 @@ thread_local! {
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// Whether the last boolean on this thread left a ball in pieces ([`note_ball_in_pieces`]).
+    static BALL_IN_PIECES: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());

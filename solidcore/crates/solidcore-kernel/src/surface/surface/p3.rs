@@ -341,6 +341,11 @@ pub struct CoverCoincident {
     /// `pOptCoveredSTEPDomain`: the covered subset in this surface's STEP parameters,
     /// valid when `success`.
     pub covered_step_domain: Option<Extent2d>,
+    /// Not upstream (tangency-labs/solidcraft#37410): the latitudes in degrees of the poles of
+    /// this sphere that `covered_step_domain` reaches only because they were placed in the other
+    /// sphere's domain (`Sphere::pole_reach`), the dropped points having stopped short of them;
+    /// [`Extent1d::has_negative_length`] when there is none.
+    pub placed_poles: Extent1d,
     /// The face owning this surface whose `SmFace::RemoveUVTrimCurves` upstream runs at
     /// the end of a successful call: the caller holding the B-rep runs it
     /// (`topology::face::p1::remove_uv_trim_curves`) right after the call. `None` on
@@ -1231,6 +1236,7 @@ impl Surface {
             success: false,
             max_dist: BIG_DOUBLE,
             covered_step_domain: None,
+            placed_poles: Extent1d::new(),
             remove_uv_trim_curves_of: None,
             fold: None,
         };
@@ -1426,6 +1432,7 @@ impl Surface {
                 success: true,
                 max_dist,
                 covered_step_domain: Some(new_domain),
+                placed_poles: Extent1d::new(),
                 remove_uv_trim_curves_of: self.face_owner(),
                 fold: None,
             });
@@ -1674,6 +1681,25 @@ impl Surface {
             return Ok(failure);
         }
 
+        // Not upstream (tangency-labs/solidcraft#37410): the drops are a grid of points, so a
+        // pole of this sphere between them is not seen, and the domain they give stops short of
+        // it (at 71.6 degrees for a quarter of a ball, `[45, 135]` of longitude, holding the pole
+        // of a ball turned against it). The merged face then has its seam's trims cut off there,
+        // far from the edge. The poles inside the other sphere's domain are placed exactly, where
+        // the operation asks for it: it was refused with the domain the drops give
+        // ([`crate::surface::sphere::Sphere::set_merged_poles`]).
+        let reach = match (self.kind(), other.kind()) {
+            (SurfaceKind::Sphere(this), SurfaceKind::Sphere(that)) if this.places_poles() => {
+                ignored(other.convert_domain_from_nurbs_to_step(k, &other_dom))?
+                    .map(|step| this.pole_reach(that, &step, tol))
+            }
+            _ => None,
+        };
+        let dropped_pole_v = pole_v;
+        if let Some(reach) = reach.filter(|r| !r.poles.has_negative_length()) {
+            pole_v = pole_v.union(&reach.poles);
+        }
+
         // Since we created the new domain just by dropping points, as opposed to dropping
         // boundary curves, we should expand it a bit. A pole the drops reached bounds the
         // domain in v exactly: it joins after the expansion.
@@ -1687,7 +1713,16 @@ impl Surface {
         // (status ignored upstream; passed on as the fork does)
         // Not upstream (tangency-labs/solidcraft#14418): a torus's tube angle within its
         // generator's domain ([`cover_window`]).
-        new_domain = with_pole_v(new_domain.intersect(&window)?, &pole_v);
+        let in_window = new_domain.intersect(&window)?;
+        new_domain = with_pole_v(in_window, &pole_v);
+        // (which of the poles placed above the drops alone would have left out)
+        let without = with_pole_v(in_window, &dropped_pole_v).v_interval();
+        let mut placed_poles = Extent1d::new();
+        for pole in [new_domain.min().y, new_domain.max().y] {
+            if !without.contains_value(pole, EFF_ZERO_SQRT) {
+                placed_poles.add_value(pole);
+            }
+        }
 
         // Now union the projection of Other surface on our domain with our original
         // domain, and update our domain to it.
@@ -1865,6 +1900,19 @@ impl Surface {
             update_domain = clamp(update_domain);
             new_domain = clamp(new_domain);
         }
+        // Not upstream (tangency-labs/solidcraft#37410): round a pole inside the covered domain
+        // every longitude is covered, the turn this sphere spans or its own angles completed.
+        if reach.is_some_and(|r| r.whole_turn) {
+            let own = orig_domain.u_interval();
+            let hi = if own.length() >= 360.0 - EFF_ZERO_SQRT {
+                own.max()
+            } else {
+                own.min() + 360.0
+            };
+            let whole = |d: Extent2d| Extent2d::from_bounds(own.min(), d.min().y, hi, d.max().y);
+            update_domain = whole(update_domain);
+            new_domain = whole(new_domain);
+        }
         // (status ignored upstream; passed on as the fork does)
         self.adjust_step_uv_domain(k, &update_domain)?;
 
@@ -1874,6 +1922,7 @@ impl Surface {
             success: true,
             max_dist,
             covered_step_domain: Some(new_domain),
+            placed_poles,
             remove_uv_trim_curves_of: self.face_owner(),
             fold: None,
         })
@@ -3373,6 +3422,131 @@ mod tests {
             whole
                 .cover_coincident_surface_deferring_trims(&k, &torus, 1.0e-6, None)?
                 .success
+        );
+        Ok(())
+    }
+
+    /// solidcraft#37410: a ball of radius 6 whose axis lies in the equator of another at
+    /// longitude `pole`, its seam through the other's upper pole, covers the other's lune of
+    /// longitudes 45 to 135. The cover's answer, in the first ball's own angles, with the poles
+    /// placed (`places`) or not.
+    fn cover_of_a_lune(pole: f64, places: bool) -> Result<CoverCoincident> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::det;
+        use crate::surface::sphere::{MergedPoles, Sphere};
+        let k = Kernel::default();
+        let ball = |x: Vec3, y: Vec3| -> Result<Surface> {
+            let at = Axis2Placement::new(Vec3::new(1.0, 2.0, 0.5), x, y);
+            Ok(Surface::from(Sphere::create_canonical(&k, &at, 6.0)?))
+        };
+        let (sin, cos) = (det::sin(pole.to_radians()), det::cos(pole.to_radians()));
+        // z = x cross y = (cos, sin, 0)
+        let mut this = ball(Vec3::Z, Vec3::new(sin, -cos, 0.0))?;
+        if let (true, SurfaceKind::Sphere(sphere)) = (places, this.kind_mut()) {
+            sphere.set_merged_poles(MergedPoles::Place);
+        }
+        let other = ball(Vec3::X, Vec3::Y)?;
+        let lune = other.convert_domain_from_step_to_nurbs(
+            &k,
+            &Extent2d::from_bounds(45.0, -90.0, 135.0, 90.0),
+        )?;
+        let covered =
+            this.cover_coincident_surface_deferring_trims(&k, &other, 1.0e-6, Some(&lune))?;
+        assert!(covered.success, "pole {pole}: {covered:?}");
+        Ok(covered)
+    }
+
+    /// What [`cover_of_a_lune`] covers.
+    fn lune_on_a_turned_ball(pole: f64) -> Result<Extent2d> {
+        Ok(cover_of_a_lune(pole, true)?
+            .covered_step_domain
+            .expect("a covered domain"))
+    }
+
+    /// solidcraft#37410: the cover names the pole it placed. In the middle of the lune, 90, none
+    /// of the points dropped is near the pole: the grid's nearest longitudes are 81 and 99 and
+    /// its nearest latitudes -18 and 18, so the nearest point is over 18 degrees off, and the 2%
+    /// added to at most 180 degrees are 3.6. Five degrees outside the lune, 140, there is none.
+    #[test]
+    fn a_cover_names_the_pole_the_dropped_points_missed() -> Result<()> {
+        let placed = cover_of_a_lune(90.0, true)?.placed_poles;
+        assert_eq!((placed.min(), placed.max()), (90.0, 90.0));
+        assert!(cover_of_a_lune(140.0, true)?
+            .placed_poles
+            .has_negative_length());
+        Ok(())
+    }
+
+    /// solidcraft#37410: a sphere that is not asked to place its poles covers what the points
+    /// dropped on it reach and no more. The nearest one to the pole in the middle of the lune is
+    /// 9 degrees of longitude and 18 of latitude away, acos(cos 9 cos 18) = 20.1 degrees, and the
+    /// 2% added are 3.6 at most: 73.5 of 90 degrees.
+    #[test]
+    fn a_cover_places_no_pole_unasked() -> Result<()> {
+        let covered = cover_of_a_lune(90.0, false)?;
+        assert!(covered.placed_poles.has_negative_length());
+        let domain = covered.covered_step_domain.expect("a covered domain");
+        assert!(domain.max().y < 75.0, "{domain:?}");
+        Ok(())
+    }
+
+    /// solidcraft#37410: a pole inside the covered lune, at its middle or anywhere between the
+    /// points dropped on it, is in the covered domain, with every longitude round it. The other
+    /// pole is far outside: every longitude of the lune is less than 90 degrees from `pole`, so
+    /// the whole lune lies within 90 degrees of the pole, at latitudes from 0 up, and the 2% added
+    /// below that are 1.8 degrees.
+    #[test]
+    fn a_sphere_covers_the_pole_inside_the_other_ones_domain() -> Result<()> {
+        for pole in [90.0, 60.0, 107.3, 134.9] {
+            let covered = lune_on_a_turned_ball(pole)?;
+            assert_eq!(covered.max().y, 90.0, "pole {pole}: {covered:?}");
+            assert!(covered.min().y > -2.0, "pole {pole}: {covered:?}");
+            assert_eq!(covered.min().x, 0.0, "pole {pole}: {covered:?}");
+            assert_eq!(covered.max().x, 360.0, "pole {pole}: {covered:?}");
+        }
+        Ok(())
+    }
+
+    /// solidcraft#37410: a pole on the lune's side is in the covered domain; one 5 degrees
+    /// outside is not, and adds nothing: the lune's nearest point is at 85 degrees of latitude,
+    /// its farthest at -5 (longitude 45, 95 degrees from the pole), and 2% of those 90 degrees
+    /// are added, 86.8 at most.
+    #[test]
+    fn a_pole_on_the_side_of_a_covered_domain_counts_and_one_outside_does_not() -> Result<()> {
+        assert_eq!(lune_on_a_turned_ball(135.0)?.max().y, 90.0);
+        let covered = lune_on_a_turned_ball(140.0)?;
+        assert!(
+            covered.max().y > 84.0 && covered.max().y < 87.0,
+            "{covered:?}"
+        );
+        Ok(())
+    }
+
+    /// solidcraft#37410: with both axes one, the poles are the lune's corners: both are in the
+    /// covered domain, and its longitudes stay the lune's (with the 2% added), not a whole turn.
+    #[test]
+    fn a_pole_on_the_corner_of_a_covered_domain_adds_no_longitudes() -> Result<()> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::sphere::{MergedPoles, Sphere};
+        let k = Kernel::default();
+        let at = Axis2Placement::IDENTITY;
+        let mut this = Surface::from(Sphere::create_canonical(&k, &at, 6.0)?);
+        let other = this.clone();
+        if let SurfaceKind::Sphere(sphere) = this.kind_mut() {
+            sphere.set_merged_poles(MergedPoles::Place);
+        }
+        let lune = other.convert_domain_from_step_to_nurbs(
+            &k,
+            &Extent2d::from_bounds(45.0, -90.0, 135.0, 90.0),
+        )?;
+        let covered = this
+            .cover_coincident_surface_deferring_trims(&k, &other, 1.0e-6, Some(&lune))?
+            .covered_step_domain
+            .expect("a covered domain");
+        assert_eq!((covered.min().y, covered.max().y), (-90.0, 90.0));
+        assert!(
+            covered.min().x > 40.0 && covered.max().x < 140.0,
+            "{covered:?}"
         );
         Ok(())
     }

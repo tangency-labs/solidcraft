@@ -4015,6 +4015,84 @@ fn ball(center: [f64; 3], turn: f64) -> Body {
     b
 }
 
+/// The r 6 ball about the origin, turned about z, y and z by `turns`, less the quarter of
+/// longitudes from `from` to `from` + 90, all in degrees. The z axis turned by [a, b, c] stands
+/// `b` from z over the longitude `c`.
+#[allow(clippy::disallowed_methods)] // the test's operand, not ops computing geometry
+fn turned_ball_less_a_quarter(turns: [f64; 3], from: f64) -> Body {
+    // (rows are the images of x, y and z)
+    let about = |body: &Body, z: bool, degrees: f64| {
+        let (s, c) = det::sin_cos(degrees.to_radians());
+        let rows = if z {
+            [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
+        } else {
+            [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0]]
+        };
+        body.transform(&[rows[0], rows[1], rows[2], [0.0, 0.0, 0.0, 1.0]])
+            .unwrap();
+    };
+    let b = make_sphere([0.0; 3], 6.0).unwrap();
+    for (z, degrees) in [true, false, true].into_iter().zip(turns) {
+        about(&b, z, degrees);
+    }
+    let quarter = make_box([0.0, 0.0, -40.0], [60.0, 60.0, 80.0]).unwrap();
+    about(&quarter, true, from);
+    boolean(b, quarter, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The turned ball less its quarter from 45 degrees joined with the unturned one less its quarter
+/// from `other`, as an application joins them: tried a second way where the first answer does not
+/// stand ([`session::settling_latitudes`]).
+fn turned_balls_joined(turns: [f64; 3], other: f64) -> Body {
+    let a = turned_ball_less_a_quarter(turns, 45.0);
+    let b = turned_ball_less_a_quarter([0.0; 3], other);
+    let valid = |body: &Body| body.check(CheckLevel::All).is_ok_and(|c| c.is_valid());
+    session::settling_latitudes(
+        || boolean(a.copy().unwrap(), b.copy().unwrap(), BooleanOp::Union),
+        |r| matches!(r, Ok(Some(body)) if valid(body)),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// solidcraft#37410: two balls of radius 6 on one centre, the first one's axis 50 degrees off z,
+/// lacking the longitudes 45..135 and 135..225. No longitude is lacking in both, so the join is
+/// the whole ball: 4/3 pi 6^3 = 288 pi, and its surface one sphere with nothing on it to divide
+/// it, so one face. The pole of the first ball at longitude 200 stands in the second one's
+/// quarter: with the latitudes taken one way the merges stopped at two faces of that sphere.
+#[test]
+fn issue_37410_two_turned_balls_that_make_a_whole_ball_have_one_face() {
+    all_fixes();
+    let r = turned_balls_joined([300.0, 50.0, 200.0], 135.0);
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(r.solid_count().unwrap(), 1);
+    assert_eq!(r.counts().unwrap()[0], 1, "{:?}", r.counts());
+    assert!(near(volume(&r), 288.0 * PI), "{}", volume(&r));
+}
+
+/// solidcraft#37410: the same with the first ball's axis 50 and 40 degrees off z, and the second
+/// one's quarter beside the first's (135..225) and apart from it (195..285). Neither meets 45..135
+/// in more than a half plane, so each join is the whole ball of 288 pi, one valid solid. How many
+/// faces it comes in is not asked here: a ball in two faces is a sound solid too.
+#[test]
+fn issue_37410_turned_balls_with_quarters_side_by_side_or_apart_make_a_whole_ball() {
+    all_fixes();
+    for tilt in [50.0, 40.0] {
+        for other in [135.0, 195.0] {
+            let r = turned_balls_joined([300.0, tilt, 200.0], other);
+            let report = r.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{tilt} {other}: {}", report.text);
+            assert_eq!(r.solid_count().unwrap(), 1, "{tilt} {other}");
+            assert!(
+                near(volume(&r), 288.0 * PI),
+                "{tilt} {other}: {}",
+                volume(&r)
+            );
+        }
+    }
+}
+
 /// The volume of the r 6 ball about (0, `c`, 20) inside the radius `radius(z)` about the z axis:
 /// the integral over z of the lens areas of the ball's section (radius √(36 - (z-20)²), centred
 /// `c` from the axis) within that radius, by tanh-sinh quadrature over the pieces between the

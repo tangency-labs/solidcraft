@@ -241,6 +241,35 @@ pub struct SphereStepInversion {
     pub answered: bool,
 }
 
+/// What part of another sphere's domain a sphere's own poles and seam lie in
+/// ([`Sphere::pole_reach`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PoleReach {
+    /// The latitudes, in degrees, of the poles within the domain or on its boundary
+    /// ([`Extent1d::has_negative_length`] when there is none).
+    pub(crate) poles: Extent1d,
+    /// Every longitude is reached: a pole lies inside the domain, or the seam runs through its
+    /// inside.
+    pub(crate) whole_turn: bool,
+}
+
+/// Not upstream (solidcraft#37410): what a merge of another face of the same sphere onto a sphere
+/// does about the sphere's own poles ([`Sphere::set_merged_poles`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MergedPoles {
+    /// The merged face reaches as far as the points of the other face dropped on the sphere.
+    /// Every sphere is made so.
+    #[default]
+    AsDropped,
+    /// The poles and the seam are placed in the other face's domain exactly
+    /// (`pole_reach`), and the seam of the sphere that goes is taken out of the merged
+    /// face.
+    Place,
+    /// As [`MergedPoles::Place`], and a merge did place one: a face on this sphere reaches a pole
+    /// that neither the face the sphere came with nor the points dropped on it reached.
+    Placed,
+}
+
 /// A sphere (`SmSphere`): the surface of revolution of a meridian circle of radius
 /// [`Sphere::radius`] about the Z axis of the placement. STEP parameters are the
 /// longitude `u` (from the X axis about Z) and the latitude `v` (from the equator
@@ -259,10 +288,13 @@ pub struct Sphere {
     /// Not upstream (solidcraft#35230): whether the sphere of one face may be grown over
     /// another up to a pole ([`Sphere::set_poles_in`]).
     pub(crate) poles_in: bool,
+    /// Not upstream (solidcraft#37410): what a merge onto this sphere does about its poles
+    /// ([`Sphere::set_merged_poles`]).
+    pub(crate) merged_poles: MergedPoles,
 }
 
-/// The derived form, with `latitude_from_axis` and `poles_in` only where they are set: they say
-/// how an operation reads the sphere, not which sphere it is.
+/// The derived form, with `latitude_from_axis`, `poles_in` and `merged_poles` only where they are
+/// set: they say how an operation reads the sphere, not which sphere it is.
 impl std::fmt::Debug for Sphere {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Sphere");
@@ -274,6 +306,9 @@ impl std::fmt::Debug for Sphere {
         }
         if self.poles_in {
             s.field("poles_in", &true);
+        }
+        if self.places_poles() {
+            s.field("merged_poles", &self.merged_poles);
         }
         s.finish()
     }
@@ -325,6 +360,7 @@ impl Sphere {
             inside_out: false,
             latitude_from_axis: false,
             poles_in: false,
+            merged_poles: MergedPoles::AsDropped,
         }
     }
 
@@ -392,6 +428,7 @@ impl Sphere {
             inside_out: opts.inside_out,
             latitude_from_axis: false,
             poles_in: false,
+            merged_poles: MergedPoles::AsDropped,
         })
     }
 
@@ -599,6 +636,7 @@ impl Sphere {
             inside_out: read.inside_out,
             latitude_from_axis: false,
             poles_in: false,
+            merged_poles: MergedPoles::AsDropped,
         };
         sphere.rebuild_polar_converter(k)?;
         sphere.sync_domain_with_converters();
@@ -643,6 +681,22 @@ impl Sphere {
     /// result.
     pub const fn set_poles_in(&mut self, on: bool) {
         self.poles_in = on;
+    }
+
+    /// Not upstream (solidcraft#37410): sets what a merge onto this sphere does about its poles.
+    /// An operation that was refused with [`MergedPoles::AsDropped`] sets [`MergedPoles::Place`] on
+    /// its own copies of the operands. A merge that places a pole sets [`MergedPoles::Placed`] on
+    /// the sphere it keeps, for the operation to read
+    /// ([`crate::boolean::merge::p1::ball_left_in_pieces`]), which then sets its result's spheres
+    /// back.
+    pub const fn set_merged_poles(&mut self, poles: MergedPoles) {
+        self.merged_poles = poles;
+    }
+
+    /// Whether a merge onto this sphere places its poles ([`Sphere::set_merged_poles`]).
+    #[must_use]
+    pub const fn places_poles(&self) -> bool {
+        !matches!(self.merged_poles, MergedPoles::AsDropped)
     }
 
     /// The `SmSurfOfRevolution` base object.
@@ -3112,6 +3166,99 @@ impl Sphere {
         }
     }
 
+    /// Not upstream (solidcraft#37410): the poles of this sphere that lie in `other_step`, a
+    /// domain of `other` in its STEP parameters, and whether that domain reaches every
+    /// longitude of this sphere. The two are one sphere within `tol`, turned against each other.
+    ///
+    /// The images of a domain's boundary and of any grid of its points do not tell this: round a
+    /// pole they come as near as the grid lies to it and no nearer. A pole is placed in the
+    /// domain by its direction from `other`'s centre, and counts as on the boundary within
+    /// `tol`. One farther outside than that adds nothing.
+    ///
+    /// The seam is half a great circle between the poles. With a pole inside the domain every
+    /// longitude is inside too. Without one the seam can still run inside the domain from a pole
+    /// on its boundary to the other pole on it, which no walk along the boundary sees: then
+    /// three points of it, 45 degrees of latitude apart, are in the domain and not all of them
+    /// on its boundary. A seam that leaves the domain anywhere crosses its boundary there, and
+    /// the walk sees that.
+    #[must_use]
+    pub(crate) fn pole_reach(&self, other: &Self, other_step: &Extent2d, tol: f64) -> PoleReach {
+        // (what the angles below are rounded by: some operations on degrees of up to 180)
+        let rounding = 64.0 * 180.0 * f64::EPSILON;
+        let tol_deg = tol / self.radius * 180.0 / PI + rounding;
+        let position = &self.base.position;
+        let centre = position.origin() - other.base.position.origin();
+        let depth =
+            |direction: Vec3| other.depth_in_domain(other_step, centre + direction * self.radius);
+        let mut reach = PoleReach {
+            poles: Extent1d::new(),
+            whole_turn: false,
+        };
+        for latitude in [-90.0_f64, 90.0] {
+            let at = depth(position.z_axis() * 1.0_f64.copysign(latitude));
+            if at >= -tol_deg {
+                reach.poles.add_value(latitude);
+            }
+            reach.whole_turn |= at > tol_deg;
+        }
+        // (a sphere that is not a whole turn has no seam, only the sides of its own part)
+        let own = self.base.anal_uv_domain;
+        if !reach.whole_turn
+            && reach.poles.length() > 90.0 // both poles
+            && own.x_length() >= 360.0 - EFF_ZERO_SQRT
+        {
+            let seam = deg2rad(own.min().x);
+            let equator = position.x_axis() * det::cos(seam) + position.y_axis() * det::sin(seam);
+            let mut within = true;
+            let mut inside = false;
+            for latitude in [-45.0, 0.0, 45.0] {
+                let v = deg2rad(latitude);
+                let at = depth(equator * det::cos(v) + position.z_axis() * det::sin(v));
+                within &= at >= -tol_deg;
+                inside |= at > tol_deg;
+            }
+            reach.whole_turn = within && inside;
+        }
+        reach
+    }
+
+    /// How far inside `step_domain`, a domain in this sphere's STEP parameters, the direction
+    /// `from_centre` lies, in degrees seen from the centre: negative outside. The two sides of a
+    /// whole turn and a pole the latitudes end at bound nothing. Exact where the answer is small
+    /// against a degree, and of the right sign everywhere.
+    fn depth_in_domain(&self, step_domain: &Extent2d, from_centre: Vec3) -> f64 {
+        let position = &self.base.position;
+        let length = from_centre.length();
+        let x = from_centre.dot(position.x_axis()) / length;
+        let y = from_centre.dot(position.y_axis()) / length;
+        let z = from_centre.dot(position.z_axis()) / length;
+        let off_axis = det::hypot(x, y);
+        let latitude = det::atan2(z, off_axis) * 180.0 / PI;
+        let (low, high) = (step_domain.min(), step_domain.max());
+        let mut depth = f64::INFINITY;
+        if low.y > -90.0 + EFF_ZERO_SQRT {
+            depth = depth.min(latitude - low.y);
+        }
+        if high.y < 90.0 - EFF_ZERO_SQRT {
+            depth = depth.min(high.y - latitude);
+        }
+        let turn = high.x - low.x;
+        if turn < 360.0 - EFF_ZERO_SQRT {
+            // the longitude past the domain's lower side, and how far that is from its sides
+            let past = (det::atan2(y, x) * 180.0 / PI - low.x).rem_euclid(360.0);
+            let (side, sign) = if past <= turn {
+                (past.min(turn - past), 1.0)
+            } else {
+                ((past - turn).min(360.0 - past), -1.0)
+            };
+            // the distance from a side, half a great circle: past a quarter turn its nearest
+            // point is a pole
+            let distance = off_axis * det::sin(deg2rad(side.min(90.0)));
+            depth = depth.min(sign * distance * 180.0 / PI);
+        }
+        depth
+    }
+
     // ---- transform ------------------------------------------------------------------
 
     /// Scales the radius by the optional uniform `scale`, then transforms the surface of
@@ -3588,6 +3735,7 @@ impl crate::geom::content::Content for Sphere {
             inside_out,
             latitude_from_axis,
             poles_in,
+            merged_poles,
         } = self;
         d.tag(0x5F);
         base.content(d)?;
@@ -3599,6 +3747,10 @@ impl crate::geom::content::Content for Sphere {
         }
         if *poles_in {
             d.bool(true);
+        }
+        // (whether a pole was placed already, the face's domain says)
+        if *merged_poles != MergedPoles::AsDropped {
+            d.bool(false);
         }
         Some(())
     }

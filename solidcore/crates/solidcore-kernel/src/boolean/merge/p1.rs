@@ -95,10 +95,13 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions, BrepQuery};
 use crate::topology::brep::p4;
 use crate::topology::edgeuse::p1 as eu;
+use crate::topology::loopuse;
 use crate::topology::shell;
 use crate::topology::topology::{self as topo};
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, ShellId, VertexId};
+use crate::topology::{
+    edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, ShellId, VertexId, VertexuseOwner,
+};
 
 const OP: &str = "boolean::merge::p1";
 
@@ -1173,6 +1176,131 @@ fn edge_has_single_face(b: &Brep, e: EdgeId) -> Result<bool> {
     Ok(first.is_some())
 }
 
+/// Not upstream (tangency-labs/solidcraft#37410): whether `v`, left alone in a loop of its own
+/// when the slit it ended was removed, can be deleted with that loop: its face has an edge loop
+/// too, and the vertex's loop is the face's outer one (the slit was the outer loop until the kept
+/// surface's own seam went in as another), which bounds no area. The edge loop takes its place
+/// first: the only one, or of several the only one with the face on both sides of an edge of it,
+/// the seam. Where that names no loop the vertex stays. So does one in an inner loop: such a face
+/// is valid, and the bodies saved with one are rebuilt with it.
+fn lone_vertex_can_go(brep: &mut Brep, v: VertexId) -> Result<bool> {
+    if !vertex::is_loop_vertex(brep, v)? {
+        return Ok(false);
+    }
+    let Some(&vu) = brep.vertex(v)?.vertexuses.first() else {
+        return Ok(false);
+    };
+    let VertexuseOwner::Loopuse(Some(lu)) = brep.vertexuse(vu)?.owner else {
+        return Ok(false);
+    };
+    let (Some(own), Some(fu)) = (loopuse::loop_(brep, lu)?, loopuse::faceuse(brep, lu)?) else {
+        return Ok(false);
+    };
+    if loopuse::orientation(brep, lu)? != OrientType::Same {
+        return Ok(false);
+    }
+    let Some(face) = eu::faceuse_face(brep, fu)? else {
+        return Ok(false);
+    };
+    let mut edge_loops = Vec::new();
+    for l in crate::topology::face::p2::loops(brep, face, false, None)? {
+        let (side, mate) = loopuse::loop_loopuses(brep, l)?;
+        if l != own && !loopuse::is_vertex_loopuse(brep, side)? {
+            edge_loops.push((side, mate));
+        }
+    }
+    if edge_loops.len() > 1 {
+        let mut with_seam = Vec::new();
+        for sides in edge_loops {
+            let mut seam = false;
+            for e in loopuse::edges(brep, sides.0, None)?.into_iter().flatten() {
+                seam |= edge_has_single_face(brep, e)?;
+            }
+            if seam {
+                with_seam.push(sides);
+            }
+        }
+        edge_loops = with_seam;
+    }
+    let [(side, Some(mate))] = edge_loops[..] else {
+        return Ok(false);
+    };
+    for x in [side, mate] {
+        loopuse::set_orientation(brep, x, OrientType::Same)?;
+        p4::move_loopuse_to_front(brep, x, OP)?;
+    }
+    Ok(true)
+}
+
+/// The sphere face `f` lies on, `None` where its surface is another.
+fn sphere_of(brep: &Brep, f: FaceId) -> Result<Option<&crate::surface::sphere::Sphere>> {
+    let kind = brep
+        .face(f)?
+        .surface
+        .as_ref()
+        .map(crate::surface::surface::Surface::kind);
+    Ok(match kind {
+        Some(crate::surface::surface::SurfaceKind::Sphere(s)) => Some(&**s),
+        _ => None,
+    })
+}
+
+/// Not upstream (tangency-labs/solidcraft#37410): whether the merges of `brep`'s faces place the
+/// poles of the spheres they keep and take out the seams of the ones that go
+/// ([`crate::surface::sphere::Sphere::set_merged_poles`]).
+fn merges_place_poles(brep: &Brep) -> Result<bool> {
+    for &f in brep.face_list() {
+        if sphere_of(brep, f)?.is_some_and(crate::surface::sphere::Sphere::places_poles) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Not upstream (tangency-labs/solidcraft#37410): whether `brep`, a boolean's result, has the
+/// surface of one ball in more pieces than its shape asks for, and one of those pieces rests on a
+/// pole a merge placed ([`crate::surface::sphere::MergedPoles::Placed`]): an edge lies between
+/// two faces of one sphere, which run smoothly into each other there and are no single face with
+/// its seam. Such a body is sound, and the merges stopped where another way of taking the
+/// latitudes may not.
+///
+/// A ball in pieces no pole was placed in is not meant: there the merges go as they always went.
+///
+/// # Errors
+///
+/// Those of reading the B-rep's edges and faces.
+pub fn ball_left_in_pieces(brep: &Brep) -> Result<bool> {
+    let is_placed = |s: &crate::surface::sphere::Sphere| {
+        s.merged_poles == crate::surface::sphere::MergedPoles::Placed
+    };
+    let mut placed = false;
+    for &f in brep.face_list() {
+        placed |= sphere_of(brep, f)?.is_some_and(is_placed);
+    }
+    if !placed {
+        return Ok(false);
+    }
+    let tol = crate::geom::tol::ZONE_TOL_3D;
+    for e in brep_edges(brep)? {
+        let between = edge::faces(brep, e, None)?;
+        let [f, g] = between[..] else {
+            continue;
+        };
+        let (Some(a), Some(b)) = (sphere_of(brep, f)?, sphere_of(brep, g)?) else {
+            continue;
+        };
+        let apart = a
+            .base()
+            .position()
+            .origin()
+            .distance(b.base().position().origin());
+        if (is_placed(a) || is_placed(b)) && apart + (a.radius() - b.radius()).abs() <= tol {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Remove topological intersection edges and redundant vertices. `check_all_edges`
 /// defaults to true upstream; false checks only the intersection lists with live
 /// mates. In both modes the vertex list is the intersection list plus the deleted
@@ -1217,6 +1345,13 @@ pub fn boolean_post_process_with_notifications(
     // WR-459: the input's faces, and each face a merge below makes of one of them: the
     // merged face is that input face continued, whichever of the two ids it keeps.
     let mut kept_faces = relations.kept_faces.clone();
+    // Not upstream (tangency-labs/solidcraft#37410): the ends of the slits removed below.
+    // Nothing is taken out that way unless the operation asks for it.
+    let places_poles = merges_place_poles(brep)?;
+    let mut slit_ends: HashSet<VertexId> = HashSet::new();
+    // The merges of two faces that may still queue edges a second time: no more than the faces
+    // there are to merge, so the queue ends.
+    let mut retests_left = brep.face_list().len();
     let mut next = 0;
     while let Some(&e) = edges.get(next) {
         next += 1;
@@ -1307,6 +1442,22 @@ pub fn boolean_post_process_with_notifications(
             if endpoint_seen.insert(v) {
                 endpoints.push(v);
             }
+            if places_poles && f0 == f1 {
+                slit_ends.insert(v);
+            }
+        }
+        // Not upstream (tangency-labs/solidcraft#37410): the seam of the face whose surface goes
+        // is no seam of the kept one. Tested while it still was one, it stayed; left so, it is a
+        // slit inside the merged face (a piece of one ball's seam, on the other ball's sphere).
+        // The edges with that face on both sides are tested again after the merge.
+        let mut retest = Vec::new();
+        if places_poles && f0 != f1 && retests_left > 0 {
+            retests_left -= 1;
+            for face_edge in face_edges(brep, if keep == f0 { f1 } else { f0 })? {
+                if face_edge != e && edge_has_single_face(brep, face_edge)? {
+                    retest.push(face_edge);
+                }
+            }
         }
         // SER(DeleteEdge(pEdge, pSurfToKeep))
         match notifications.as_deref_mut() {
@@ -1362,6 +1513,16 @@ pub fn boolean_post_process_with_notifications(
                 }
             }
         }
+        for slit in retest {
+            // (one not queued yet is queued below; the seam's completion may have deleted it)
+            if queued.contains(&slit)
+                && brep.edge(slit).is_ok()
+                && edge_has_single_face(brep, slit)?
+            {
+                edges.push(slit);
+                left_inside_face.insert(slit);
+            }
+        }
         // WR-304: an operand edge between two faces that are now one bounds the
         // merged face on both sides (a slit); check it by the same test.
         for face_edge in face_edges(brep, keep)? {
@@ -1383,7 +1544,12 @@ pub fn boolean_post_process_with_notifications(
     // gaps are covered once every deletion is done (`cover_joined_line_gaps`).
     let mut joined = Vec::new();
     for v in vertices {
-        if !check_all_edges && relations.mates.vertices.other(v).is_none() {
+        // Not upstream (tangency-labs/solidcraft#37410): the vertex a removed slit leaves alone
+        // inside its face (the pole at the end of a seam that is none any more) goes with it,
+        // though it is no intersection vertex.
+        let alone =
+            slit_ends.contains(&v) && brep.vertex(v).is_ok() && lone_vertex_can_go(brep, v)?;
+        if !check_all_edges && !alone && relations.mates.vertices.other(v).is_none() {
             continue;
         }
         // Upstream's stale-pointer sanity check, before either vertex query.
