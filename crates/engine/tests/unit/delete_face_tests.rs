@@ -580,3 +580,28 @@ fn all_rounds_of_a_sloping_block_and_one_of_an_upright_block_come_off() {
     assert!((v - want).abs() < 1e-3, "upright: {v} vs {want}");
     assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (14, 3));
 }
+
+/// #38595: `delete-face-bar-without-turning-refused-0.72.0.sc`, saved by the SolidCraft 0.72.0
+/// release, is the bar above, swept turning with its path when its root round was taken off. The
+/// sweep was then set to keep its section parallel, and 0.72.0 refused to take the round off and
+/// saved the part with it. Opened now, the rebuild says that the part came out differently and
+/// keeps it, and Undo shows it with the sharp corner.
+#[test]
+fn the_root_round_0_72_0_refused_on_a_bar_swept_without_turning_comes_off_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-bar-without-turning-refused-0.72.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (reach, sharp) = (122.01121033499219, 171.0);
+    let rounded = (sharp + 25.0 * (1.0 - std::f64::consts::FRAC_PI_4)) * reach;
+    let is = |s: &mut Session, want: f64, when: &str| {
+        let v = volume(s, "Part");
+        assert!((v - want).abs() < 1e-6 * want, "{when}: {v}, want {want}");
+    };
+    is(&mut opened, rounded, "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    is(&mut opened, rounded, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    is(&mut opened, sharp * reach, "rebuilt");
+}
