@@ -2048,13 +2048,17 @@ impl OffsetExecutive {
             return Ok(());
         };
         let offset_brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
-        let rail = edge_of(offset_brep, offset)?;
-        if let Some(segment) = straight_rail(kernel, offset_brep.edge(rail)?)? {
-            let curve = present(
-                offset_brep.edge_mut(rail)?.curve.as_mut(),
-                OFFSET_EDGE_NO_CURVE,
-            )?;
-            *curve.kind_mut() = segment;
+        // In a symmetric thicken the original is itself an offset. Either rail
+        // can pass a short span to both sides of the ruled wall.
+        for (brep, use_id) in [(&mut *original_brep, original), (&mut *offset_brep, offset)] {
+            let rail = edge_of(brep, use_id)?;
+            if let Some(segment) = straight_rail(kernel, brep.edge(rail)?)? {
+                let curve = present(brep.edge_mut(rail)?.curve.as_mut(), OFFSET_EDGE_NO_CURVE)?;
+                *curve.kind_mut() = segment;
+                // The old drop can carry the same short span. Let the face
+                // drop the new segment when it next needs this trim.
+                eu::delete_uv_trim_curve(brep, use_id)?;
+            }
         }
         // cpp:2812: ruled blend (0) between the original edge use and its offset edge use
         // (in the offset B-rep), curves in the same direction (1), no blend options
@@ -6134,7 +6138,7 @@ fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
 /// The ruled wall makes its rails compatible, copying that tiny span onto the other
 /// edge too. Where the span fails the curve check's pole test, use the single segment
 /// only if its distance at **each parameter** is within rounding and the edge tolerance.
-/// This preserves the end points, interval and UV trim, including the direction of travel.
+/// This preserves the end points, interval and direction of travel.
 fn straight_rail(k: &Kernel, rail: &crate::topology::Edge) -> Result<Option<CurveKind>> {
     use crate::curve::joint_copies::joint_knot_tolerance;
     use crate::nurbs::b_spline_curve::BSplineCurve;
