@@ -958,7 +958,8 @@ persistence, thumbnail jobs and recovery decisions.
 
 - `page`, `content` and `rail` own the page background, responsive insets and
   full-height rail fill/clip. `navigation` also supports the narrow navigation menu.
-  Callers supply layout rectangles, scrolling and entry order.
+  Callers supply layout rectangles and entry order. `content` scrolls as a whole; its
+  bar runs in the margin at the window's edge, clear of the cards.
 - `nav_row` accepts a stable id, label, shortcut, selection and enabled state.
   `back_to` accepts a translated `{name}` template, paints the document name
   semibold and reuses the mirrored chevron and outlined keycap. `separator`
@@ -972,6 +973,11 @@ persistence, thumbnail jobs and recovery decisions.
 - `recent_list` owns the rounded border and zero row gap. `recent_row` accepts a
   `RecentRow`, paints internal separators, medium names and workspace dots, and
   retains title/path at narrow widths. Callers handle unavailable-file actions.
+- `recent_files` puts those rows, or the pictures and file names of `recent_card`, in
+  a box laid out by `RecentLayout::new`. The layout fills the room left on the page
+  with whole rows, and scrolls on to a number of files if the caller gives one. Only
+  the entries in sight are asked for. `section_toggles` draws the view switch at the
+  right end of the `section_title` row.
 - `sample_grid(ui, id, &[SampleCard])` measures each row's tallest content and
   stretches cards to equal bottoms without clipping descriptions. Responses stay
   in sample order, with stable `{id}:{index}` ids. Artwork inputs remain unchanged.

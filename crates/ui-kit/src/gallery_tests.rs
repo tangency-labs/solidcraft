@@ -1199,6 +1199,22 @@ pub const ELEMENTS: &[Element] = &[
             },
         );
     }),
+    element!("file_recent_card", |ui, _| {
+        FileView::recent_card(
+            ui,
+            "gallery:file:recent_card",
+            vec2(ui.available_width(), 126.0),
+            RecentRow {
+                title: "Sample Plate",
+                path: "Designs/sample-plate.sc",
+                when: "Open now",
+                workspace: "Design",
+                thumbnail: None,
+                thumbnail_failed: false,
+                security: None,
+            },
+        );
+    }),
     element!("file_sample", |ui, _| {
         FileView::sample_grid(
             ui,
