@@ -1686,7 +1686,7 @@ fn edge_through(
 ///
 /// # Errors
 ///
-/// Those of the closest point and the binormal.
+/// Those of [`wall_binormal`].
 fn wall_rise(
     kernel: &Kernel,
     b: &mut Brep,
@@ -1695,6 +1695,22 @@ fn wall_rise(
     normal: Vec3,
     tol_3d: f64,
 ) -> Result<Option<f64>> {
+    Ok(wall_binormal(kernel, b, wall, p, tol_3d)?.map(|into| into.dot(normal)))
+}
+
+/// The binormal of wall edge `wall`'s first face at `p`: the unit vector into the wall, square
+/// to its edge. `None` where the wall does not pass `p` within `tol_3d`.
+///
+/// # Errors
+///
+/// Those of the closest point and the binormal.
+fn wall_binormal(
+    kernel: &Kernel,
+    b: &mut Brep,
+    wall: EdgeId,
+    p: Point3,
+    tol_3d: f64,
+) -> Result<Option<Vec3>> {
     let Some(cp) = closest_point(kernel, b, wall, p)? else {
         return Ok(None);
     };
@@ -1710,8 +1726,7 @@ fn wall_rise(
         false,
         &eu3::BinormalOptions::default(),
     )?
-    .binormal
-    .dot(normal);
+    .binormal;
     Ok(Some(into))
 }
 
@@ -3279,7 +3294,8 @@ impl OffsetExecutive {
                 _ => continue,
             };
             let place = (crossing.uv, crossing.point);
-            if self.wall_tangent_at(kernel, original, b, f, inner, place, tol_3d)? {
+            let tangent = self.wall_tangent_at(kernel, original, b, f, inner, place, tol_3d)?;
+            if tangent.is_some() {
                 return Ok(true);
             }
         }
@@ -3288,9 +3304,13 @@ impl OffsetExecutive {
 
     /// (not in the fork, solidcraft#39445) Whether a wall across a stretch of an inner loop round
     /// the region `chain` of offset face `f` leaves `f` within the angle tolerance of its surface
-    /// at the stretch's middle. The region lies past the outer loop and is kept as the underside
-    /// of what stands on it ([`Self::floor_is_cavity`]): a round tangent to `f` along that
-    /// stretch would thin to nothing there, whatever walls the outer loop crosses beside it.
+    /// at the stretch's middle, and in over the region. The region lies past the outer loop and
+    /// is kept as the underside of what stands on it ([`Self::floor_is_cavity`]): a round tangent
+    /// to `f` along that stretch would thin to nothing there, whatever walls the outer loop
+    /// crosses beside it.
+    /// A tangent wall that leaves the stretch the other way, out over `f` (a boss whose own
+    /// bottom edge is rounded, standing on what is left flat of its bottom), carries the
+    /// underside on smoothly, and the boss is whole.
     /// A stretch of the outer loop is not asked about: a tangent wall there falls away from the
     /// underside (a block's rounded rim under a boss), and nothing solid lies between the two.
     ///
@@ -3317,16 +3337,24 @@ impl OffsetExecutive {
             let middle = 0.5 * (stretch.lo + stretch.hi);
             let uv = at(uvs, stretch.uv)?.evaluate_point(kernel, middle)?;
             let place = (Point2::new(uv.x, uv.y), stretch.mid);
-            if self.wall_tangent_at(kernel, original, b, f, stretch.edgeuse, place, tol_3d)? {
+            let e = stretch.edgeuse;
+            let Some(into) = self.wall_tangent_at(kernel, original, b, f, e, place, tol_3d)? else {
+                continue;
+            };
+            // the inner loop's binormal on `f` points into `f`, away from the region
+            let options = eu3::BinormalOptions::default();
+            let away = eu3::evaluate_binormal(kernel, b, e, middle, false, &options)?.binormal;
+            if into.dot(away) < 0.0 {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Whether a wall across edge use `edgeuse` of offset face `f` leaves `f` within the angle
-    /// tolerance of its surface at the point `p`, which is `uv` on `f`. `false` where no wall
-    /// passes `p` within `tol_3d` or `f` has no normal there.
+    /// The binormal (into the wall, square to its edge) of a wall across edge use `edgeuse` of
+    /// offset face `f` that leaves `f` within the angle tolerance of its surface at the point
+    /// `p`, which is `uv` on `f`. `None` where no wall that passes `p` within `tol_3d` does, or
+    /// `f` has no normal there.
     ///
     /// # Errors
     ///
@@ -3341,21 +3369,22 @@ impl OffsetExecutive {
         edgeuse: EdgeuseId,
         (uv, p): (Point2, Point3),
         tol_3d: f64,
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec3>> {
         let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
         let Ok(normal) = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?
             .evaluate_normal(kernel, uv, Side::Left, Side::Left)?
             .unitize()
         else {
-            return Ok(false);
+            return Ok(None);
         };
         for wall in self.walls_across(original, b, f, edgeuse)? {
-            let into = wall_rise(kernel, b, wall, p, normal, tol_3d)?;
-            if into.is_some_and(|into| into.abs() <= sine) {
-                return Ok(true);
+            if let Some(into) = wall_binormal(kernel, b, wall, p, tol_3d)? {
+                if into.dot(normal).abs() <= sine {
+                    return Ok(Some(into));
+                }
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// (not in the fork, solidcraft#25317) Drops `orig_e` (and its edge uses) from the kept

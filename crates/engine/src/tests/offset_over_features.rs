@@ -566,6 +566,24 @@ fn a_square_boss_keeps_its_whole_length_past_the_moved_face() {
     }
 }
 
+/// A square boss whose own bottom edge towards the moved side is rounded 1.5 before it is set on the
+/// block, so that it stands on the flat from x = 27 to 35.5: the round is tangent to the block's top
+/// at the foot, but leaves it outwards, away from the boss. Its underside runs on smoothly into the
+/// round where the side is moved in past the foot (#39445), as in the part drawn with a shorter block:
+/// the block's 800 x and the boss's 800 less the round's 10 (1.5^2) (1 - pi/4).
+#[test]
+fn a_boss_with_a_rounded_bottom_edge_keeps_it_past_the_moved_face() {
+    for d in [-4.0, -5.0, -6.0, -10.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [27, 15, 20], "length": 10, "width": 10, "height": 8, "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[37, 20, 20]], "radius": 1.5}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[40, 5, 5]], "distance": d}));
+        let (got, want) = (volume(&mut s), 800.0 * (40.0 + d) + 800.0 - 22.5 * (1.0 - PI / 4.0));
+        assert!((got - want).abs() < 1e-5, "by {d}: {got} against {want}");
+    }
+}
+
 /// #39445: the same boss with the foot edge that faces the moved edge rounded, and the edge moved in
 /// under the round (the first three: it reaches x = 38.5, z = 18 on the side) or past the whole foot.
 /// The edge crosses only the boss's sharp sides, but the round is tangent to the face the boss stands

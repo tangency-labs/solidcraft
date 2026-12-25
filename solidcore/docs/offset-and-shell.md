@@ -738,7 +738,9 @@ face there, so over such an underside it would thin to nothing along the rail. T
 have to run on and cut it, which the unmerged operation does not do, and the move is refused
 (`LoopCrossing::RoundPastEdge`, `round_at_crossing`; solidcraft#38858). A boss whose sharp sides the
 edge crosses is refused in the same way where the part past the edge has such a rail (one foot edge
-of a square boss rounded, `round_over_region`): the underside would run out to it. With the rail on
+of a square boss rounded, `round_over_region`): the underside would run out to it. A boss whose own
+bottom edge is rounded is tangent to the face too, but its round leaves the foot outwards, so the
+underside runs on into it and the boss stays whole. With the rail on
 the face's own side of the edge, or a chamfer at the foot, the boss stays whole, and a hole widened
 under a round keeps the round whole.
 
