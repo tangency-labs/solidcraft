@@ -30,7 +30,8 @@
 //!
 //! **Where it declines** (the shell is then refused, as `eliminated_strip::rails` says): other
 //! ends, such as a blind pocket's; a prism that is not made; a cavity that is no solid once the
-//! prism is taken out; or one that still reaches into the grown hole. The last happens where
+//! prism is taken out; a prism that takes nothing away, the event then being no lost piece of the
+//! hole's wall; or a cavity that still reaches into the grown hole. The last happens where
 //! another wall the hole runs into closes to nothing in the same inset, and it is read off the
 //! cavity itself: no end, quarter or middle of its edges may lie inside the grown hole between
 //! the prism's ends.
@@ -350,6 +351,11 @@ fn carried(a: &Attribute) -> Attribute {
     }
 }
 
+/// How many faces and edges `b` has.
+fn size(b: &Brep) -> Result<[usize; 2]> {
+    Ok([bp1::faces(b, None)?.len(), bp1::edges(b, None)?.len()])
+}
+
 /// The private cavity of `source` (`open` kept) with `pieces` taken out of it, not yet
 /// registered with a caller ([`isolated::adopt`]); `None` where it is not made, `source` then
 /// as it came.
@@ -379,11 +385,15 @@ pub(super) fn cavity(
             loop_gaps,
             &walls,
         )?;
-        let mut holes = Vec::with_capacity(pieces.len());
+        let mut holes = Vec::new();
         for piece in pieces {
             k.check_cancelled(OP)?;
             cavity.refresh_cached_topology();
+            let before = size(&cavity)?;
             cavity = privately(k, |k| boolean_difference(k, cavity, piece.prism))?;
+            if size(&cavity)? == before {
+                return Ok(None);
+            }
             holes.push(piece.grown);
         }
         cavity.refresh_cached_topology();
