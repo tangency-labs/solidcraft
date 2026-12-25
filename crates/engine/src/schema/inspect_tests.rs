@@ -399,7 +399,10 @@ fn describe_returns_both_schemas() {
 #[test]
 fn inspect_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "history", "limit", "measure", "offset", "sketch_counts", "timeline"]);
-    assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
+    assert_keys(
+        input_schema_for::<MeasureParams>(),
+        &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "outside_angle", "within"],
+    );
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
     assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "entry", "material"]);
@@ -483,6 +486,10 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(issues("inspect.measure", json!({"bodies": null, "names_only": null})), none);
     assert_eq!(issues("inspect.measure", json!({"items": pick})), none);
     assert_eq!(issues("inspect.measure", json!({"items": pick, "bodies": 5, "names_only": "yes"})), none);
+    for outside in [json!(true), json!(false), json!(null)] {
+        assert_eq!(issues("inspect.measure", json!({"items": pick, "outside_angle": outside})), none);
+    }
+    assert_eq!(issues("inspect.measure", json!({"items": pick, "outside_angle": 1})), ["`outside_angle` must be true or false"]);
     assert_eq!(issues("inspect.measure", json!({"bodies": 5})), ["`bodies` must be a list of names; it is 5"]);
     assert_eq!(issues("inspect.measure", json!({"bodies": ["A", 7]})), ["`bodies` must list names; the entry 2 is 7"]);
     assert_eq!(issues("inspect.measure", json!({"names_only": "yes"})), ["`names_only` must be true or false"]);
@@ -984,6 +991,10 @@ fn measure_replies_match_its_schema() {
         matches::<MeasureResult>(id, &r, false);
         assert!(r["items"].as_array().is_some_and(|i| i.len() == items.as_array().map_or(0, Vec::len)), "{r}");
     }
+    let edges = json!([{"type": "edge", "body": "Block", "point": [5, 0, 30]}, {"type": "edge", "body": "Block", "point": [0, 10, 30]}]);
+    let corner = run(&mut s, id, json!({"items": edges, "outside_angle": true}));
+    matches::<MeasureResult>(id, &corner, false);
+    assert!((corner["outside_angle"]["angle_deg"].as_f64().unwrap_or_default() - 270.0).abs() < 1e-9, "{corner}");
     let one = run(&mut s, id, json!({"items": [curve("c1")]}));
     assert!(one["diameter"] == 6.0 && one["circumference"].is_number() && one["center"].is_array(), "{one}");
     let arc = run(&mut s, id, json!({"items": [curve("a1")]}));
