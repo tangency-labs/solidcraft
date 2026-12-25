@@ -59,6 +59,16 @@ pub(crate) fn kept<'a>(app: &SolveApp, planes: &'a [SectionPlane]) -> impl Fn(Ve
     move |p| !hidden && crate::view_pick::section_keeps(planes, p)
 }
 
+/// The plane of the section a cut face on `wall` stands for. From behind, a cut face alone lies on
+/// the sliver's other wall, a hair off the plane it is the cut of.
+pub(crate) fn own_plane(app: &SolveApp, wall: SectionPlane) -> SectionPlane {
+    let sliver = faces_only(app) && !app.session.section_slices.contains_key(&wall.id);
+    match app.session.section.iter().find(|c| sliver && c.id == wall.id) {
+        Some(c) => SectionPlane { origin: c.origin, ..wall },
+        None => wall,
+    }
+}
+
 /// A closed body's triangles, for its cut face alone.
 pub(super) fn cut_face(sc: &mut GpuScene, mesh: &solidcraft_engine::geom::Mesh, color: crate::gpu::PaletteIndex) {
     for t in &mesh.triangles {

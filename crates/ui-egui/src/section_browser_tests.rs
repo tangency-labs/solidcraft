@@ -343,6 +343,15 @@ fn a_click_picks_what_the_show_choice_shows() {
     h.app.run("inspect.section", json!({"show_as": "face"})).unwrap();
     h.frames(2);
     assert!(menu_at(&mut h, [10.0, 15.0, 10.0]).contains(&off), "the cut face alone");
+    // From behind too, and it stands for the section's own plane there.
+    crate::context_menu::close(&mut h.app);
+    let front = h.app.cam;
+    h.app.cam.yaw += std::f64::consts::PI;
+    h.frames(2);
+    let p = h.at(&json!({"world": [10, 15, 10]})).unwrap();
+    let behind = crate::view_pick::section_plane_at(&h.app, pos2(p[0], p[1])).expect("the cut face from behind");
+    assert_eq!((behind.origin.y, behind.normal.y), (15.0, 1.0));
+    h.app.cam = front;
     h.app.run("inspect.section", json!({"show_as": "outline"})).unwrap();
     h.frames(2);
     let labels = menu_at(&mut h, [10.0, 0.0, 10.0]);

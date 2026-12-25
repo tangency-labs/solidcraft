@@ -490,7 +490,7 @@ fn section_cap(
 /// than any face the section keeps.
 pub(crate) fn section_plane_at(app: &SolveApp, pos: Pos2) -> Option<SectionPlane> {
     let proj = crate::viewport::projection(app, app.viewport.rect?);
-    cap_at(app, &proj, pos, false).map(|(cap, _)| cap.plane)
+    cap_at(app, &proj, pos, false).map(|(cap, _)| crate::viewport::section_show::own_plane(app, cap.plane))
 }
 
 /// The point of a section's cut face under the viewport point `pos` (window points): where the
