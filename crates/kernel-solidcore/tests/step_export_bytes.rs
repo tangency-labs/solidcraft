@@ -15,6 +15,9 @@
 //! The written file is then read again: the same bodies, each with the same face count and its
 //! volume within 1e-6 (relative) of the first read.
 //!
+//! The merge queue runs this test, and so does a pull request that touches STEP code or one of
+//! these files (`step_export_paths` in `.github/workflows/ci.yml`).
+//!
 //! `STEP_EXPORT_BYTES_PRINT=1` prints the table instead of checking it.
 
 // The adapter's own tests and examples, written against the router's name for it.
@@ -257,6 +260,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "be6493ef95ec5150"),
     ("tests/step-regressions/rod_doubled_edge.step", "60b3649d19a379df"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "7a43b7a79cff260e"),
+    ("tests/step-regressions/shell_ruled_loft_circle_to_slot.step", "b6765a1ca6ff11a5"),
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
     ("tests/step-regressions/stepped_block_plain.step", "444a346a276a2a3d"),
     ("tests/step-regressions/stepped_block_wide_lens.step", "f9629621b8dd20cc"),

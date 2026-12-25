@@ -3444,7 +3444,7 @@ const KNOWN_CORNER_MARCH: f64 = 64.0;
 const TRACE_SPREAD: f64 = 64.0;
 
 /// Not upstream (#34749): whether pieces `a` and `b` of `ssi` are proved to trace one curve of the
-/// intersection of `surfaces`: wherever the two part by more than `within`, the surfaces meet in
+/// intersection of `surfaces`: wherever the two part by more than `near_by`, the surfaces meet in
 /// one curve only over a box that holds both ([`OneBranch`]). How near the surfaces are to each
 /// other between the two is no answer: two curves with next to nothing between them are two.
 /// `pieces` are the pairs of pieces the two are matched by ([`matched_pieces`], `b` run the other
@@ -3457,8 +3457,17 @@ const TRACE_SPREAD: f64 = 64.0;
 /// [`MAX_HALVINGS`] times in all, widest first. Nothing is read at samples; what is not proved
 /// keeps both pieces.
 ///
-/// Pinned by the engine's `the_dome_of_25995_shells_at_every_wall`: without it an edge of the
-/// 2.999, 2.9999 and 4 mm walls ends at the tangent point where its branch comes twice, and
+/// The gaps cost by far the most, and the more the smaller they are asked to be shown. So the
+/// boxes answer first, for a gap of next to nothing: a pair whose box holds more than one curve
+/// even then is halved, and two branches part without a gap worked out. Each box that will do says
+/// how wide a gap it does for ([`OneBranch::widest`]), and the gaps are shown to be within the
+/// narrowest of those over all these pairs at once, or within its own over a pair alone. Asked for
+/// to a hundredth of `within`, whatever the boxes needed, they were 43 % of the time of a shell of
+/// #20595's loft.
+///
+/// Pinned by the engine's `the_dome_of_25995_shells` and `the_dome_of_25995_shells_at_every_wall`:
+/// without it an edge of the 2.999 and 4 mm walls with the bottom open, and of the 2.9999 mm wall
+/// with the wide end open, ends at the tangent point where its branch comes twice, and
 /// those walls are refused. And by `two_curves_with_a_third_midway_between_them_stay_two`: with the
 /// middles between them read at four points of each knot span, one of the two was dropped.
 ///
@@ -3504,16 +3513,23 @@ fn one_band(
         ([(one, *tb1), (two, *tb2)], cb),
     ];
     // how far the two surfaces are from each other at most where a trace says they meet, over a
-    // stretch of either trace; `None` where that is not proved to be anywhere near `within`
-    let apart = |stretches: [[f64; 2]; 2]| -> Result<Option<f64>> {
+    // stretch of either trace, shown no closer than it takes to be within `room`; `None` where that
+    // is not proved to be anywhere near it
+    let apart = |stretches: [[f64; 2]; 2], room: f64| -> Result<Option<f64>> {
         let mut most = 0.0_f64;
         for ((on, curve), range) in sides.into_iter().zip(stretches) {
             let mut both = 0.0;
             for (surface, uv) in on {
-                let ends = [1e-2 * within, 16.0 * within];
-                let floor = 1e-3 * within;
+                let ends = [0.5 * room, 4.0 * room];
                 let gap = trim_same_parameter_gap_bound_within(
-                    k, surface, curve, uv, range, floor, ends, None,
+                    k,
+                    surface,
+                    curve,
+                    uv,
+                    range,
+                    0.125 * room,
+                    ends,
+                    None,
                 )?;
                 let Some(gap) = gap.filter(|gap| gap.is_finite()) else {
                     return Ok(None);
@@ -3533,37 +3549,75 @@ fn one_band(
     };
     let mut todo: std::collections::VecDeque<[f64; 4]> = pieces.into();
     let mut halvings = 0_usize;
-    while let Some([t0, t1, s0, s1]) = todo.pop_front() {
-        k.check_cancelled(OP)?;
-        let (t, s) = ([t0, t1], [s0, s1]);
-        if piece_bound(na, nb, t, s, reversed)?.is_some_and(|far| far <= near_by) {
-            continue;
-        }
-        let ends = [
-            [ca.evaluate_point(k, t0)?, ca.evaluate_point(k, t1)?],
-            [cb.evaluate_point(k, s0)?, cb.evaluate_point(k, s1)?],
-        ];
-        let [[from, to], _] = ends;
-        let along = to - from;
-        let boxes = (
-            box_of(common_pieces(a1, b1, t, s, reversed)?),
-            box_of(common_pieces(a2, b2, t, s, reversed)?),
-        );
-        let told = apart([[t0.min(t1), t0.max(t1)], [s0.min(s1), s0.max(s1)]])?;
-        if let ((Some(one), Some(two)), Ok(along), Some(apart)) = (boxes, along.unitize(), told) {
-            // (from the first end of the trace, so that the rounding follows the traces' size)
-            let ends = ends.map(|trace| trace.map(|p| (p - from).dot(along)));
-            if branch.over([one, two], (along, ends), apart)? {
-                continue;
-            }
-        }
+    // the two halves of a pair, `None` where no more are made
+    let mut halved = |[t0, t1, s0, s1]: [f64; 4]| -> Option<[[f64; 4]; 2]> {
         let (tm, sm) = (t0 + 0.5 * (t1 - t0), s0 + 0.5 * (s1 - s0));
         let inside = t0 < tm && tm < t1 && (s0 < sm) == (sm < s1) && sm != s0 && sm != s1;
-        if halvings >= MAX_HALVINGS || !inside {
-            return Ok(false);
-        }
         halvings += 1;
-        todo.extend([[t0, tm, s0, sm], [tm, t1, sm, s1]]);
+        (halvings <= MAX_HALVINGS && inside).then_some([[t0, tm, s0, sm], [tm, t1, sm, s1]])
+    };
+    let over = |pair: &[f64; 4]| {
+        let [t0, t1, s0, s1] = *pair;
+        [[t0.min(t1), t0.max(t1)], [s0.min(s1), s0.max(s1)]]
+    };
+    while !todo.is_empty() {
+        // the pairs whose boxes will do, each with its box and the widest gap it does for
+        let mut boxed = Vec::new();
+        while let Some(pair) = todo.pop_front() {
+            k.check_cancelled(OP)?;
+            let [t0, t1, s0, s1] = pair;
+            let (t, s) = ([t0, t1], [s0, s1]);
+            if piece_bound(na, nb, t, s, reversed)?.is_some_and(|far| far <= near_by) {
+                continue;
+            }
+            let ends = [
+                [ca.evaluate_point(k, t0)?, ca.evaluate_point(k, t1)?],
+                [cb.evaluate_point(k, s0)?, cb.evaluate_point(k, s1)?],
+            ];
+            let [[from, to], _] = ends;
+            let boxes = (
+                box_of(common_pieces(a1, b1, t, s, reversed)?),
+                box_of(common_pieces(a2, b2, t, s, reversed)?),
+            );
+            if let ((Some(one), Some(two)), Ok(along)) = (boxes, (to - from).unitize()) {
+                // (from the first end of the trace, so that the rounding follows the traces' size)
+                let ends = ends.map(|trace| trace.map(|p| (p - from).dot(along)));
+                let (boxes, along) = ([one, two], (along, ends));
+                if let Some(room) = branch.widest(boxes, along, [2e-2 * within, 16.0 * within])? {
+                    boxed.push((pair, boxes, along, room));
+                    continue;
+                }
+            }
+            let Some(halves) = halved(pair) else {
+                return Ok(false);
+            };
+            todo.extend(halves);
+        }
+        // all of them at once
+        let all = boxed.iter().map(|(pair, .., room)| (over(pair), *room));
+        let all = all.reduce(|([t, s], room), ([t1, s1], room1)| {
+            let hull = |[a, b]: [f64; 2], [c, d]: [f64; 2]| [a.min(c), b.max(d)];
+            ([hull(t, t1), hull(s, s1)], room.min(room1))
+        });
+        let Some((stretches, narrowest)) = all else {
+            return Ok(true);
+        };
+        if apart(stretches, narrowest)?.is_some_and(|gap| gap <= narrowest) {
+            return Ok(true);
+        }
+        for (pair, boxes, along, room) in boxed {
+            k.check_cancelled(OP)?;
+            let proved = match apart(over(&pair), room)? {
+                Some(gap) => gap <= room || branch.over(boxes, along, gap)?,
+                None => false,
+            };
+            if !proved {
+                let Some(halves) = halved(pair) else {
+                    return Ok(false);
+                };
+                todo.extend(halves);
+            }
+        }
     }
     Ok(true)
 }
@@ -14733,6 +14787,21 @@ mod tests {
         )
     }
 
+    /// The surface `z = 10 N(u) (g(0.375)^2 / 100 - y^2)`, `g = 4 u (1 - u)`, over
+    /// `(10 u, 0.6 v - 0.3)`: `N`, a quadratic B-spline, is zero but for `u` in 0.27..0.48.
+    fn with_a_bump() -> Surface {
+        let g = 4.0 * 0.375 * (1.0 - 0.375);
+        let knots = [0.0, 0.0, 0.0, 0.27, 0.34, 0.41, 0.48, 1.0, 1.0, 1.0];
+        over_ten_by_six_tenths_on(&knots, 2, 2, |i, j| {
+            let y2 = if j == 1 { -0.09 } else { 0.09 };
+            if i == 3 {
+                10.0 * (0.01 * g * g - y2)
+            } else {
+                0.0
+            }
+        })
+    }
+
     /// #34749: where two surfaces are nearly tangent, two traces of one branch of their
     /// intersection lie many times the tolerance apart, each within it of both surfaces. The
     /// planes `z = 0` and `z = y / 10` meet in the line `y = 0`; the two traces bow 0.1 mm to
@@ -14842,16 +14911,7 @@ mod tests {
         let k = Kernel::default();
         let flat = over_ten_by_six_tenths(1, 1, |_, _| 0.0);
         let g = |u: f64| 4.0 * u * (1.0 - u);
-        let knots = [0.0, 0.0, 0.0, 0.27, 0.34, 0.41, 0.48, 1.0, 1.0, 1.0];
-        let bump = over_ten_by_six_tenths_on(&knots, 2, 2, |i, j| {
-            let y2 = if j == 1 { -0.09 } else { 0.09 };
-            let high = 10.0 * (0.01 * g(0.375) * g(0.375) - y2);
-            if i == 3 {
-                high
-            } else {
-                0.0
-            }
-        });
+        let bump = with_a_bump();
         let z = |u: f64, y: f64| {
             let uv = Point2::new(u, (y + 0.3) / 0.6);
             bump.evaluate_point(&k, uv).unwrap().z
@@ -14884,6 +14944,38 @@ mod tests {
         let pair = vec![[0.5, 0.5 + step, 0.5, 0.5 - step]];
         let one = one_band(&k, &ssi, [&flat, &low], [0, 1], (true, pair), [0.01; 2]);
         assert!(!one.unwrap());
+    }
+
+    /// (#34749) What a gap between a trace and a surface costs is asked for only where the answer
+    /// hangs on it, and no closer than it does. Two traces of the one line of `z = 0` and
+    /// `z = y / 10`, each 0.005 mm from both planes, are one curve for a gap of more than twice
+    /// that where the planes go on far enough past the traces, and the bound read off the control
+    /// points shows as much: nothing is bisected. The two curves with a bump between them are two
+    /// however small the gap is, so none is worked out. Both were asked for the gaps to a hundredth
+    /// of the tolerance over every quarter of the traces, the second again at each halving.
+    #[test]
+    fn the_gaps_of_two_traces_are_shown_no_closer_than_it_takes() {
+        // `(10 u, 0.6 v - 0.3)` as in the tests above, but for `u` in -1..2 and `v` in -2..3
+        let plane = |tilt: f64| {
+            let row = |x: f64| {
+                [-1.5, 1.5]
+                    .map(|y| CPoint::new(x, y, tilt * y, NOW))
+                    .to_vec()
+            };
+            let (net, u) = ([row(-10.0), row(20.0)], [-1.0, -1.0, 2.0, 2.0]);
+            let v = [-2.0, -2.0, 3.0, 3.0];
+            Surface::from(BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net, &u, &v).unwrap())
+        };
+        for (other, bows, left) in [
+            (plane(0.1), two_bows(0.1, 0.005), 1),
+            (with_a_bump(), two_bows(0.0, 0.004), 2),
+        ] {
+            let k = Kernel::default();
+            let mut ssi = bows;
+            drop_repeated_pieces(&k, &mut ssi, [&plane(0.0), &other], 0.01).unwrap();
+            assert_eq!(ssi.curves_3d.len(), left);
+            assert_eq!(k.work_counters.trim_bisection_pieces(), 0, "{left} left");
+        }
     }
 
     /// #17210: a saddle `z = x y` and the plane `z = 0` are tangent at the origin, where the

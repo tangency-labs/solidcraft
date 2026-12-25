@@ -278,17 +278,24 @@ fn tube_is_clear(
     r: f64,
 ) -> Result<bool> {
     const OP: &str = "step_gaps::tube_is_clear";
-    let ends: Vec<VertexId> = edge::vertices(b, e, None)?.into_iter().flatten().collect();
-    let mut end_zones: Vec<(Point3, f64)> = Vec::new();
-    for &w in &ends {
+    let mut ends: Vec<(Point3, f64)> = Vec::new();
+    for w in edge::vertices(b, e, None)?.into_iter().flatten() {
         let x = b.vertex(w)?;
-        end_zones.push((x.point, x.tolerance));
+        ends.push((x.point, x.tolerance));
     }
     let before = b.edge(e)?.tolerance;
     let stored = b.edge(e)?.curve.clone();
     let stored_ivl = b.edge(e)?.interval;
-    // `w` is an end of `e` or one of its copies, or already lies on `e` as stored (within its
-    // tolerance): what the new curve reaches past that is checked below
+    // the end of `e` that `w` is or is a copy of (the nearest), with the zone the raise takes it to
+    let raised_end = |w: VertexId| -> Result<Option<(Point3, f64)>> {
+        let x = b.vertex(w)?;
+        let near = ends.iter().map(|&(q, t)| (x.point.distance(q), q, t));
+        let near = near.filter(|&(d, _, t)| d <= t + x.tolerance);
+        let nearest = near.min_by(|m, n| m.0.total_cmp(&n.0));
+        Ok(nearest.map(|(_, q, t)| (q, t.max(r))))
+    };
+    // `w` is one of those, or already lies on `e` as stored (within its tolerance): what the new
+    // curve reaches past that is checked below
     let at_an_end = |w: VertexId| -> Result<bool> {
         let x = b.vertex(w)?;
         let on_stored = match stored.as_ref() {
@@ -297,11 +304,7 @@ fn tube_is_clear(
             }
             None => false,
         };
-        Ok(ends.contains(&w)
-            || end_zones
-                .iter()
-                .any(|(q, t)| x.point.distance(*q) <= t + x.tolerance)
-            || on_stored)
+        Ok(on_stored || raised_end(w)?.is_some())
     };
     for &w in b.vertex_list() {
         if at_an_end(w)? {
@@ -330,7 +333,11 @@ fn tube_is_clear(
             }
             let x = b.vertex(w)?;
             let near = r + x.tolerance + o_tol;
-            match joints_at(kernel, (curve, ivl), (&other, &o_ivl), x.point, near)? {
+            // where the two may cross: in the zone of the raised end, also at a copy of it, which the
+            // raise gives nothing; at another vertex, in what it and `e` as stored reach
+            let zone = raised_end(w)?.unwrap_or((x.point, before + x.tolerance));
+            let (own, others) = ((curve, ivl), (&other, &o_ivl));
+            match joints_at(kernel, own, others, (x.point, near), zone)? {
                 Some(found) => joints.extend(found),
                 None => parts = false,
             }
@@ -377,7 +384,7 @@ const JOINT_HALVINGS: usize = 30;
 /// for each side of `a`, where they meet between its ends, and for each end of a closed curve.
 /// `None` where `c` has no end there or `a` does not pass there, and where on one of those sides the
 /// directions of the two meet however short the stretches, or the two start too far apart for the
-/// angle between them ([`running_apart`]).
+/// angle between them to have them cross only in `zone`, about its own point ([`running_apart`]).
 ///
 /// # Errors
 ///
@@ -386,8 +393,8 @@ fn joints_at(
     kernel: &Kernel,
     (a, ia): (&Curve, &Extent1d),
     (c, ic): (&Curve, &Extent1d),
-    p: Point3,
-    near: f64,
+    (p, near): (Point3, f64),
+    zone: (Point3, f64),
 ) -> Result<Option<Vec<Joint>>> {
     let point = |curve: &Curve, t: f64| match curve.evaluate_point(kernel, t) {
         Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
@@ -428,7 +435,7 @@ fn joints_at(
     let mut found = Vec::new();
     for &from_a in &of_a {
         for &from_c in &of_c {
-            match running_apart(a, from_a, c, from_c, near)? {
+            match running_apart(kernel, (a, from_a), (c, from_c), zone)? {
                 Some(joint) => found.push(joint),
                 None => return Ok(None),
             }
@@ -460,31 +467,36 @@ impl Stretch {
 /// The longest halved stretches of `a` and `c` from their starts over which they run apart at a
 /// sine of at least [`LEAVING_SINE`] ([`joints_at`]).
 ///
-/// The sine speaks of two stretches from one point. Here each only starts within `near` of the
-/// joint, the two a distance `d` apart, so a point of `a` at `x` from its start and one of `c` at
-/// `y` from its own are `sine * max(x, y) - d` apart at least: the two can still cross as far as
-/// `d / sine` out. They are taken to run apart only where that is within `near`, in the zone the
-/// joint covers anyway. Pinned by `two_curves_that_start_apart_are_not_left_out_where_they_cross`.
+/// The sine speaks of two stretches from one point. Here each only starts near the vertex at `p`,
+/// the two a distance `d` apart, so a point of `a` at `x` from its start and one of `c` at `y` from
+/// its own are `sine * max(x, y) - d` apart at least: the two can still cross as far as `d / sine`
+/// from either start. They are taken to run apart only where that lies within `zone` of `p`, the
+/// zone of the vertex, which both edges meet in: a crossing past it would be one of its own.
+/// Pinned by `two_curves_that_start_apart_are_not_left_out_where_they_cross`,
+/// `an_edge_that_crosses_another_past_the_raised_corner_is_not_clear` and
+/// `a_copy_of_a_raised_corner_is_given_none_of_the_raise`: with the two edges' tolerances counted
+/// in, a crossing past the vertex was left out.
 ///
 /// # Errors
 ///
 /// The kernel's cancellation.
 fn running_apart(
-    a: &Curve,
-    mut of_a: Stretch,
-    c: &Curve,
-    mut of_c: Stretch,
-    near: f64,
+    kernel: &Kernel,
+    (a, mut of_a): (&Curve, Stretch),
+    (c, mut of_c): (&Curve, Stretch),
+    (p, zone): (Point3, f64),
 ) -> Result<Option<Joint>> {
-    let (p, q) = (of_a.from, of_c.from);
+    let (from, to) = (of_a.from, of_c.from);
     // the starts' distance, with the rounding of the two points
-    let size = [p.x, p.y, p.z, q.x, q.y, q.z]
+    let size = [from.x, from.y, from.z, to.x, to.y, to.z]
         .iter()
         .fold(0.0_f64, |m, x| m.max(x.abs()));
-    let between = p.distance(q) + 64.0 * f64::EPSILON * size;
+    let between = from.distance(to) + 64.0 * f64::EPSILON * size;
+    let room = zone - from.distance(p).min(to.distance(p));
     for _ in 0..JOINT_HALVINGS {
-        let sine = a.leaving_sine((of_a.over, of_a.starts), c, (of_c.over, of_c.starts))?;
-        if sine.is_some_and(|sine| sine >= LEAVING_SINE && between <= sine * near) {
+        let [own, theirs] = [of_a, of_c].map(|s| (s.over, s.starts));
+        let sine = a.leaving_sine(kernel, own, c, theirs)?;
+        if sine.is_some_and(|sine| sine >= LEAVING_SINE && between <= sine * room) {
             return Ok(Some(Joint {
                 a: of_a.over,
                 c: of_c.over,
@@ -7024,7 +7036,7 @@ mod tests {
             };
             let apart = |c: &Curve| {
                 let at = Point3::new(from, 0.0, 0.0);
-                let joints = joints_at(&kernel, (&line, &unit), (c, &unit), at, 1e-6);
+                let joints = joints_at(&kernel, (&line, &unit), (c, &unit), (at, 1e-6), (at, 1e-6));
                 let joints = joints.unwrap().expect("they part");
                 assert_eq!(joints.len(), if from > 0.0 { 2 } else { 1 });
                 let proved = |joints: &[Joint]| {
@@ -7052,14 +7064,53 @@ mod tests {
         let line = |a: [f64; 3], b: [f64; 3]| Curve::from(spline(&[a, b], 1, &knots));
         let a = line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
         let joints = |c: &Curve| {
-            joints_at(&kernel, (&a, &unit), (c, &unit), Point3::ZERO, 0.02)
-                .unwrap()
-                .map(|found| found.len())
+            joints_at(
+                &kernel,
+                (&a, &unit),
+                (c, &unit),
+                (Point3::ZERO, 0.02),
+                (Point3::ZERO, 0.02),
+            )
+            .unwrap()
+            .map(|found| found.len())
         };
         assert_eq!(joints(&line([0.0, -0.01, 0.0], [10.0, 0.01, 0.0])), None);
         assert_eq!(joints(&line([0.0, -0.01, 0.0], [0.0, 9.0, 0.0])), Some(1));
         // from one point the slow pair is a joint, as before
         assert_eq!(joints(&line([0.0, 0.0, 0.0], [10.0, 0.02, 0.0])), Some(1));
+    }
+
+    /// (#34749 review) A curve of more spans than one question for a leaving angle reads is halved
+    /// until it has few enough, and its joint is that part. A curve of 5000 spans runs up from the
+    /// start of a line at a slope of 1/2: their joint is its first half, and past it their boxes hold
+    /// them apart.
+    #[test]
+    fn a_curve_of_many_spans_has_its_joint_over_a_part_of_them() {
+        let kernel = Kernel::default();
+        let points: Vec<[f64; 3]> = (0..=5000)
+            .map(|i| [f64::from(i), 0.5 * f64::from(i), 0.0])
+            .collect();
+        let knots = [0].into_iter().chain(0..=5000).chain([5000]);
+        let knots: Vec<f64> = knots.map(f64::from).collect();
+        let long = Curve::from(spline(&points, 1, &knots));
+        let ends = [[0.0, 0.0, 0.0], [5000.0, 0.0, 0.0]];
+        let line = Curve::from(spline(&ends, 1, &[0.0, 0.0, 1.0, 1.0]));
+        let all = Extent1d::from_min_max(0.0, 5000.0);
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let joints = joints_at(
+            &kernel,
+            (&line, &unit),
+            (&long, &all),
+            (Point3::ZERO, 1e-6),
+            (Point3::ZERO, 1e-6),
+        );
+        let joints = joints.unwrap().expect("they part");
+        let [joint] = joints.as_slice() else {
+            panic!("{} joints", joints.len());
+        };
+        assert_eq!((joint.a, joint.c), ([0.0, 0.5], [0.0, 2500.0]));
+        let apart = curves_apart(&kernel, &line, &unit, &long, &all, 1.0, &joints);
+        assert_eq!(apart.unwrap(), Some(true));
     }
 
     /// The tube's answer for the 10 mm box's bottom right edge, from (10, 0, 0) to (10, 10, 0), on a
@@ -7110,6 +7161,81 @@ mod tests {
         };
         assert!(!clear(8e-4), "the front edge lies in the tube at (5, 0, 0)");
         assert!(clear(0.02), "it lies outside the tube past the corner");
+    }
+
+    /// (#34749 review) Two edges that start apart at the corner they share may cross only within the
+    /// zone the corner has once the edge is raised. The box's bottom right edge starts 0.01 mm beside
+    /// the bottom front edge and crosses it, 0.21 mm from the corner where the slope is 1 in 21, on
+    /// its way to the back. Raised to 0.2 mm, the edge takes the corner's vertex to 0.2 mm with it:
+    /// the crossing lies past that, though within the 0.23 mm the two edges and the vertex reach
+    /// together, so the raise is not clear. At a slope of 1 in 10 they cross 0.1 mm from the corner,
+    /// within its zone, and it is.
+    #[test]
+    fn an_edge_that_crosses_another_past_the_raised_corner_is_not_clear() {
+        let mut kernel = Kernel::default();
+        let make = crate::primitive::api_primitives::create_box;
+        let mut b = make(&mut kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let e = edge_about(&kernel, &b, Point3::new(10.0, 5.0, 0.0));
+        let front = edge_about(&kernel, &b, Point3::new(5.0, 0.0, 0.0));
+        b.edge_mut(front).unwrap().tolerance = 0.01;
+        for v in edge::vertices(&b, e, None).unwrap().into_iter().flatten() {
+            b.vertex_mut(v).unwrap().tolerance = 0.02;
+        }
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let clear = |crosses_at: f64| {
+            let turn = 0.01 * (5.0 - crosses_at) / crosses_at;
+            let points = [
+                [10.0, -0.01, 0.0],
+                [5.0, turn, 0.0],
+                [8.0, 5.0, 0.0],
+                [10.0, 10.0, 0.0],
+            ];
+            let knots = [0.0, 0.0, 0.3, 0.6, 1.0, 1.0];
+            let curve = Curve::from(spline(&points, 1, &knots));
+            raise_is_clear(&kernel, &b, e, (&curve, &unit), 0.2, |_, _| Ok(false)).unwrap()
+        };
+        assert!(clear(0.1), "they cross in the raised corner's zone");
+        assert!(!clear(0.21), "they cross past it");
+    }
+
+    /// (#34749 review) The raise goes to the edge's own end and not to a copy of it. A second box has
+    /// a corner 0.09 mm from the one the bottom right edge starts at, within the 0.05 mm tolerances
+    /// of the two: a copy of it. The edge, 0.05 mm off its own corner at the start, crosses the second
+    /// box's edge from there to the front. Raised to 0.2 mm it is clear where they cross 0.14 mm from
+    /// its corner, and not at 0.24 mm, though that is less than 0.2 mm from the copy.
+    #[test]
+    fn a_copy_of_a_raised_corner_is_given_none_of_the_raise() {
+        let mut kernel = Kernel::default();
+        let copy = Point3::new(10.07, -0.06, 0.0);
+        let mut b = two_boxes(&mut kernel, copy - Vec3::new(4.0, 4.0, 0.0), [4.0; 3]);
+        let e = edge_about(&kernel, &b, Point3::new(10.0, 5.0, 0.0));
+        let mut wide = 0;
+        for v in b.vertex_list().to_vec() {
+            let p = b.vertex(v).unwrap().point;
+            if p.distance(copy)
+                .min(p.distance(Point3::new(10.0, 0.0, 0.0)))
+                < 1e-9
+            {
+                b.vertex_mut(v).unwrap().tolerance = 0.05;
+                wide += 1;
+            }
+        }
+        assert_eq!(wide, 2);
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let clear = |crosses_at: f64| {
+            let slope = (0.05 - crosses_at) / 0.07;
+            let points = [
+                [10.0, -0.05, 0.0],
+                [12.0, -0.05 + 2.0 * slope, 0.0],
+                [16.0, 5.0, 0.0],
+                [10.0, 10.0, 0.0],
+            ];
+            let knots = [0.0, 0.0, 0.3, 0.6, 1.0, 1.0];
+            let curve = Curve::from(spline(&points, 1, &knots));
+            tube_is_clear(&kernel, &b, e, &curve, &unit, 0.2).unwrap()
+        };
+        assert!(clear(0.12), "they cross in the raised corner's zone");
+        assert!(!clear(0.225), "they cross past it");
     }
 
     /// What already lies on a raised edge is not newly reached. Under the 10 mm box stands a second

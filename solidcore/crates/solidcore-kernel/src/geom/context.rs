@@ -524,11 +524,22 @@ impl HeldEdit {
     }
 }
 
+/// The edit that the calls held in a context wait for.
+#[derive(Debug)]
+struct WaitsFor {
+    edit: Arc<HeldEdit>,
+    /// [`HeldCalls::since`] of those calls.
+    since: u64,
+}
+
 /// Calls held back for one edit. Only the observers of the identity domain they were made in know
 /// the objects they name, so they are told to those, wherever a lease has them by then (#34749 review).
 #[derive(Debug)]
 struct HeldCalls {
     edit: Arc<HeldEdit>,
+    /// Which of its observers' queues this was, counted as they began. An outer edit's queue is set
+    /// aside after that of an edit inside it, though its calls were made first (#34749 review).
+    since: u64,
     observers: Weak<()>,
     events: Vec<CallbackEvent>,
 }
@@ -546,7 +557,7 @@ struct ReplacedObservers {
 #[must_use]
 pub(crate) struct CandidateScope {
     outer: Option<Vec<CallbackEvent>>,
-    outer_edit: Option<Arc<HeldEdit>>,
+    outer_edit: Option<WaitsFor>,
     /// The observers of `outer` ([`IdentityDomain::observers`]).
     outer_observers: Weak<()>,
     edit: Arc<HeldEdit>,
@@ -653,7 +664,7 @@ pub struct Context {
     /// Calls awaiting the outcome of an atomic edit, lent alongside the callbacks.
     pending_notifications: Option<Vec<CallbackEvent>>,
     /// The edit `pending_notifications` waits for, lent with them.
-    pending_edit: Option<Arc<HeldEdit>>,
+    pending_edit: Option<WaitsFor>,
     /// Calls that wait for another edit than `pending_edit`, or for observers that are not here.
     late_notifications: Vec<HeldCalls>,
     /// The observers other than this context's own that some of those calls are for.
@@ -704,6 +715,8 @@ struct IdentityDomain {
     /// Tells the domain's observers from others, and lives as long as they do: unlike `token`, no
     /// object keeps it.
     observers: Arc<()>,
+    /// How many queues of held calls began for those observers ([`HeldCalls::since`]).
+    queues_begun: u64,
     geometry_issued: Arc<AtomicU64>,
     breps_issued: u64,
     /// The stand-in a crate edit left while it lends the context's callbacks
@@ -717,6 +730,7 @@ impl IdentityDomain {
         Self {
             token: Arc::new(DomainToken(())),
             observers: Arc::new(()),
+            queues_begun: 0,
             geometry_issued: Arc::new(AtomicU64::new(0)),
             breps_issued: 0,
             lent: false,
@@ -781,7 +795,7 @@ pub struct NotifyLease {
     user: BoxedCallback,
     sys: BoxedCallback,
     pending: Option<Vec<CallbackEvent>>,
-    pending_edit: Option<Arc<HeldEdit>>,
+    pending_edit: Option<WaitsFor>,
     late: Vec<HeldCalls>,
     relay: Option<MetadataRelay>,
     identities: IdentityDomain,
@@ -1194,20 +1208,26 @@ impl Context {
     /// a refused one ([`Context::with_committed_notifications`] for a caller that holds this
     /// context only through the edit's notification environment).
     pub(crate) fn open_candidate(&mut self) -> CandidateScope {
+        let around = self.pending_edit.as_ref().map(|at| Arc::clone(&at.edit));
         let edit = Arc::new(HeldEdit {
             kept: OnceLock::new(),
-            outer: self
-                .pending_edit
-                .clone()
-                .map_or_else(OnceLock::new, OnceLock::from),
+            outer: around.map_or_else(OnceLock::new, OnceLock::from),
         });
+        let waits = self.begin_queue(Arc::clone(&edit));
         CandidateScope {
             outer: self.pending_notifications.replace(Vec::new()),
-            outer_edit: self.pending_edit.replace(Arc::clone(&edit)),
+            outer_edit: self.pending_edit.replace(waits),
             outer_observers: Arc::downgrade(&self.identities.observers),
             edit,
             checkpoint: self.metadata_relay.clone().map(MetadataCheckpoint::new),
         }
+    }
+
+    /// A new queue of calls for the observers here, waiting for `edit`.
+    fn begin_queue(&mut self, edit: Arc<HeldEdit>) -> WaitsFor {
+        let since = self.identities.queues_begun.saturating_add(1);
+        self.identities.queues_begun = since;
+        WaitsFor { edit, since }
     }
 
     /// Ends `scope` ([`Context::open_candidate`]): with `keep`, its observer calls are
@@ -1232,7 +1252,7 @@ impl Context {
             // a lease given back inside this edit put a running one around it
             if let Some(Standing::Open(around)) = edit.outer.get().map(HeldEdit::standing) {
                 self.pending_notifications = Some(Vec::new());
-                self.pending_edit = Some(around);
+                self.pending_edit = Some(self.begin_queue(around));
             }
         }
         self.settle_late();
@@ -1249,12 +1269,16 @@ impl Context {
     /// Sets the calls held here aside for `observers`, which they were made for: the observers here
     /// are others now, and only calls made for them go on into the queue of the running edit.
     fn set_pending_aside(&mut self, observers: Weak<()>) {
-        if let (Some(pending), Some(edit)) = (&mut self.pending_notifications, &self.pending_edit) {
+        let Some(WaitsFor { edit, since }) = self.pending_edit.take() else {
+            return;
+        };
+        self.pending_edit = Some(self.begin_queue(Arc::clone(&edit)));
+        if let Some(pending) = &mut self.pending_notifications {
             let events = std::mem::take(pending);
             if !events.is_empty() {
-                let edit = Arc::clone(edit);
                 self.late_notifications.push(HeldCalls {
                     edit,
+                    since,
                     observers,
                     events,
                 });
@@ -1265,19 +1289,23 @@ impl Context {
     /// Hands on the held calls that need not wait any longer: told to their own observers where every
     /// edit around them was kept, dropped where one was refused. The others go on waiting: with the
     /// calls of the edit that runs here, or on their own for another edit or for observers that a
-    /// lease still has. An edit that only began later has no say in it (#34749 review).
+    /// lease still has. An edit that only began later has no say in it (#34749 review). Each observer
+    /// is told its calls in the order they were made. Pinned by
+    /// `an_observer_replaced_inside_an_inner_edit_is_told_its_calls_in_order`.
     fn settle_late(&mut self) {
         if self.late_notifications.is_empty() && self.replaced_observers.is_empty() {
             return;
         }
         let here = Arc::downgrade(&self.identities.observers);
         let mine = |held: &HeldCalls| held.observers.ptr_eq(&here);
-        for mut held in std::mem::take(&mut self.late_notifications) {
+        let mut late = std::mem::take(&mut self.late_notifications);
+        late.sort_by_key(|held| held.since);
+        for mut held in late {
             match HeldEdit::standing(&held.edit) {
                 Standing::Refused => {}
                 Standing::Open(open) => {
                     let runs_here =
-                        matches!(&self.pending_edit, Some(edit) if Arc::ptr_eq(edit, &open));
+                        matches!(&self.pending_edit, Some(at) if Arc::ptr_eq(&at.edit, &open));
                     match &mut self.pending_notifications {
                         Some(pending) if runs_here && mine(&held) => {
                             pending.append(&mut held.events);
@@ -1447,17 +1475,18 @@ impl Context {
         }
         self.metadata_relay = lease.relay;
         self.late_notifications.extend(lease.late);
-        if let Some(edit) = lease.pending_edit {
+        if let Some(WaitsFor { edit, since }) = lease.pending_edit {
             if let Standing::Open(open) = HeldEdit::standing(&edit) {
                 if let Some(here) = &self.pending_edit {
-                    HeldEdit::put_around(here, &open);
+                    HeldEdit::put_around(&here.edit, &open);
                 } else {
                     self.pending_notifications = Some(Vec::new());
-                    self.pending_edit = Some(open);
+                    self.pending_edit = Some(self.begin_queue(open));
                 }
             }
             self.late_notifications.push(HeldCalls {
                 edit,
+                since,
                 observers: Arc::downgrade(&self.identities.observers),
                 events: lease.pending.unwrap_or_default(),
             });
@@ -2666,6 +2695,45 @@ mod tests {
             );
             let left = &k.context;
             assert!(left.late_notifications.is_empty() && left.replaced_observers.is_empty());
+        }
+    }
+
+    /// (solidcraft#34749 review) Another lease given to a context inside an inner edit replaces the
+    /// observer that both the outer edit and the inner one hold a call for. The inner call is set
+    /// aside then, the outer one only as the inner edit ends; the observer is told the outer one
+    /// first all the same, as it was made first, and the new observer only what came after.
+    #[test]
+    fn an_observer_replaced_inside_an_inner_edit_is_told_its_calls_in_order() {
+        for inner_kept in [true, false] {
+            let [log, new] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+            let mut lender = Kernel::default();
+            lender
+                .context
+                .set_user_notify_callback(Some(Box::new(RelayLog(new.clone()))));
+            let lease = lender.context.take_notify_lease().unwrap();
+            let mut k = Kernel::default();
+            k.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+            let inner = |k: &mut Kernel| {
+                relay_event(&mut k.context, 2);
+                k.context.restore_notify_lease(lease).unwrap();
+                relay_event(&mut k.context, 3);
+            };
+            let outer = |k: &mut Kernel| {
+                relay_event(&mut k.context, 1);
+                Context::with_notifications_kept_if(k, inner, |()| inner_kept);
+                relay_event(&mut k.context, 4);
+            };
+            Context::with_notifications_kept_if(&mut k, outer, |()| true);
+            let want: [&[u64]; 2] = if inner_kept {
+                [&[1, 2], &[3, 4]]
+            } else {
+                [&[1], &[4]]
+            };
+            for (told, want) in [log, new].iter().zip(want) {
+                let want: Vec<ObjectKey> = want.iter().copied().map(ObjectKey).collect();
+                assert_eq!(*told.lock().unwrap(), want, "inner kept {inner_kept}");
+            }
         }
     }
 
