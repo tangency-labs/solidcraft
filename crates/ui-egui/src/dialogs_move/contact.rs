@@ -87,7 +87,7 @@ impl Outcome {
 
     /// Where the move ends: how far it went and what stopped it.
     fn summary(&self, app: &SolveApp) -> String {
-        let length = |mm: f64| crate::prefs::format_length(mm, &app.session.doc.units, app.preferences.length_decimals);
+        let length = |mm: f64| crate::prefs::show_mm(app, mm, 1);
         let (travel, requested, clearance) = (length(self.travel), length(self.requested), length(self.clearance));
         if self.stopped_by.is_none() {
             format("move.stop_free", &[("requested", &requested)])
@@ -129,7 +129,7 @@ fn moves_bodies(d: &Dialog) -> bool {
 
 /// Why the picks and options can't stop at contact: the command moves one free component, from
 /// where it stands, and captures it.
-fn unavailable(app: &SolveApp, d: &Dialog) -> Option<&'static str> {
+pub(super) fn unavailable(app: &SolveApp, d: &Dialog) -> Option<&'static str> {
     if moves_bodies(d) {
         return Some("move.stop_needs_component");
     }
