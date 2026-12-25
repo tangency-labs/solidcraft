@@ -107,7 +107,8 @@
 //!   fill that then still misses the angle tolerance or a point, or folds, is refused; one that
 //!   misses only an order above G1 is the closest the finest space holds, its jumps reported
 //!   ([`Achieved::jumps`]).
-//! - **A crown** fills the middle out along the normals, on control points clear of the rows the
+//! - **A crown** fills the middle out along the normals (parallel to the middle normal if they converge
+//!   enough to reverse a control step), on control points clear of the rows the
 //!   conditions hold, so the loop and the conditions across it do not move.
 //!
 //! The fill's boundary is exact, whatever its inside: a station's gap is nought by construction.
@@ -2605,13 +2606,18 @@ fn crowned(mut quilt: Quilt, stations: &[Station], crown: f64, size: f64, angle_
         let (ring, inside) = (layout == Layout::Ring && k < 4, layout == Layout::Ring && k >= 4);
         let first = |across_loop: bool| if inside || (ring && across_loop) { 0 } else { held };
         let far = |c: usize| if about_centre { c } else { c.saturating_sub(held) };
-        for j in first(false)..far(cv) {
-            for i in first(true)..far(cu) {
-                let Some(Some(id)) = quilt.slots.get(k).and_then(|s| s.get(patch.flat(i, j))) else { continue };
-                let (x, y) = (gu.get(i).copied().unwrap_or(0.5), gv.get(j).copied().unwrap_or(0.5));
-                let Some(n) = patch.normal(x, y) else { continue };
-                let (Some(a), Some(b)) = (fu.get(i), fv.get(j)) else { continue };
-                moved.entry(*id).or_insert_with(|| n * (out * crown * size * a * b));
+        let axis = if about_centre { None } else { patch.normal(0.5, 0.5) };
+        let offsets = solidcore_nurbs::crown_rise::crown_offsets(&patch.net, [&fu, &fv], out * crown * size, axis, |i, j| {
+            if !(first(true)..far(cu)).contains(&i) || !(first(false)..far(cv)).contains(&j) {
+                return None;
+            }
+            patch.normal(*gu.get(i)?, *gv.get(j)?)
+        })
+        .map_err(crate::spline_space::failure)?;
+        let Some(slots) = quilt.slots.get(k) else { continue };
+        for (id, delta) in slots.iter().zip(offsets.cells()) {
+            if let (Some(id), Some(delta)) = (id, delta) {
+                moved.entry(*id).or_insert(*delta);
             }
         }
     }

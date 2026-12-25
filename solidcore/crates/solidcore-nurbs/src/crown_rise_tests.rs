@@ -164,3 +164,48 @@ fn a_space_with_no_room_does_not_rise() {
         .all(|v| *v == 0.0));
     assert_eq!(crown_rise(&even(2, 1), 1, Reach::Up), Err(Refusal::Input));
 }
+
+/// Three controls on a unit circular section, with normals along their
+/// radii. At unit inward travel they meet at the centre. Beyond it the
+/// controls exchange sides. The rise must keep their transverse order
+/// and move the summit the full distance, in either parameter direction.
+#[test]
+fn converging_normals_keep_the_crown_open() {
+    let arc = [Vec3::new(-0.6, 0.0, 0.8), Vec3::Z, Vec3::new(0.6, 0.0, 0.8)];
+    let full = [1.0; 3];
+    let across = [0.0, 0.0, 0.5, 1.0, 0.5, 0.0, 0.0];
+    for transpose in [false, true] {
+        let factors: [&[f64]; 2] = if transpose {
+            [&across, &full]
+        } else {
+            [&full, &across]
+        };
+        let indices = |i: usize, j: usize| if transpose { (j, i) } else { (i, j) };
+        let points = Grid::from_fn(factors.map(<[f64]>::len), |i, j| {
+            let (k, l) = indices(i, j);
+            arc[k] + Vec3::Y * l as f64
+        })
+        .unwrap();
+        for height in [-1.0, -1.5, -3.0, -0.5, 1.0] {
+            let offsets = crown_offsets(points.cells(), factors, height, Some(Vec3::Z), |i, j| {
+                Some(arc[indices(i, j).0])
+            })
+            .unwrap();
+            for (k, n) in arc.iter().enumerate() {
+                for (l, &rise) in across.iter().enumerate() {
+                    let (i, j) = indices(k, l);
+                    let d = offsets.get(i, j).copied().flatten().unwrap();
+                    if height <= -1.0 {
+                        assert_eq!(d.x, 0.0);
+                        assert_eq!(d.y, 0.0);
+                        let broad = height.max(-2.0);
+                        let top = 1.0 - crate::powi(1.0 - rise, 3);
+                        assert_eq!(d.z, broad * top + (height - broad) * rise);
+                    } else {
+                        assert_eq!(d, *n * (height * rise));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -17,6 +17,9 @@
 use crate::ordered_solve::Band;
 use crate::spline::GAUSS_8;
 use crate::spline_space::{Refusal, Result, Space};
+use crate::Grid;
+use cad_geom::vec_geom::Vec3Geom as _;
+use cad_values::Vec3;
 
 /// The greatest bend of the target.
 const BEND: f64 = 4.0;
@@ -180,6 +183,92 @@ pub fn crown_rise(space: &Space, held: usize, reach: Reach) -> Result<Vec<f64>> 
         }
     }
     Ok(values)
+}
+
+/// Displacements of a control net (u fastest) by a product of two crown rises.
+/// `normal` gives the unit normal at each movable control's knot averages.
+/// On a single patch `axis` is the unit normal at the summit. A quilt has no
+/// common axis here, its rises are coupled by the join equations.
+///
+/// In a bend the inward normals converge. For a control step e, the new
+/// step has component |e|² + e·(d₁ − d₀) along e, before division by |e|.
+/// When it runs out, the two sides can exchange places at the summit.
+/// Use one direction for the entire rise in that case. This leaves the
+/// projection perpendicular to the axis unchanged, even for rational nets
+/// (the weights are fixed), and leaves every held row at zero.
+///
+/// # Errors
+///
+/// Mismatched net and rise dimensions or non-finite displacements.
+pub fn crown_offsets(
+    points: &[Vec3],
+    [u, v]: [&[f64]; 2],
+    height: f64,
+    axis: Option<Vec3>,
+    normal: impl Fn(usize, usize) -> Option<Vec3>,
+) -> Result<Grid<Option<Vec3>>> {
+    let count = [u.len(), v.len()];
+    if points.is_empty() || u.len().checked_mul(v.len()) != Some(points.len()) {
+        return Err(Refusal::CurveDefinition);
+    }
+    let mut offsets = Grid::from_fn(count, |i, j| {
+        let (a, b) = (u.get(i)?, v.get(j)?);
+        Some(normal(i, j)? * (height * a * b))
+    })
+    .ok_or(Refusal::Storage)?;
+    let contraction = |stride: usize, k: usize| {
+        let Some(prev) = k.checked_sub(stride) else {
+            return 0.0;
+        };
+        let (Some(p), Some(q)) = (points.get(k), points.get(prev)) else {
+            return 0.0;
+        };
+        let shift = |at: usize| match offsets.cells().get(at) {
+            Some(Some(d)) => *d,
+            _ => Vec3::ZERO,
+        };
+        let step = *p - *q;
+        if step.len2() > 0.0 {
+            step.dot(shift(prev) - shift(k)) / step.len2()
+        } else {
+            0.0
+        }
+    };
+    let squeeze = axis.map_or(0.0, |_| {
+        (0..points.len()).fold(0.0_f64, |most, k| {
+            let v_step = most.max(contraction(u.len(), k));
+            if k.checked_rem(u.len()) == Some(0) {
+                v_step
+            } else {
+                v_step.max(contraction(1, k))
+            }
+        })
+    });
+    if let Some(up) = axis.filter(|_| squeeze >= 1.0) {
+        // A parallel displacement loses the fullness supplied by the sides
+        // moving inwards. Give the summit a level shoulder. The cubic taking
+        // 0 to 0 and 1 to 1 with zero slope and bend at 1 is 1 − (1 − r)³.
+        // It is monotone and keeps the order of contact at the rim.
+        let shoulder = |r: f64| r * (3.0 - r * (3.0 - r));
+        // The normal travel that brings the controls together is height / squeeze.
+        // Beyond twice that travel their separation would grow again in reverse.
+        // Only broaden the part within that diameter. Further travel adds the
+        // original rise, so a deep crown does not drag its shoulders down with it.
+        let broad = height * (2.0 / squeeze).min(1.0);
+        let rise = v.iter().flat_map(|&b| {
+            u.iter()
+                .map(move |&a| broad * shoulder(a) * shoulder(b) + (height - broad) * a * b)
+        });
+        for (offset, h) in offsets.cells_mut().iter_mut().zip(rise) {
+            if let Some(d) = offset {
+                *d = up * h;
+            }
+        }
+    }
+    if offsets.cells().iter().flatten().any(|d| !d.is_finite()) {
+        return Err(Refusal::Numerical);
+    }
+    Ok(offsets)
 }
 
 #[cfg(test)]

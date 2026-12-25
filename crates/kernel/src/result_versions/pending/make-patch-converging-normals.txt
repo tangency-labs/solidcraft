@@ -1,0 +1,1 @@
+make: a crown whose local normals would reverse a control step rises parallel to the middle normal, keeping the patch open across its narrow span

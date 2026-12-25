@@ -689,3 +689,56 @@ fn a_saddle_hole_of_fewer_than_three_corners_is_patched_on_any_count_of_edges() 
         assert!(held, "{name}: {volume} against {cut}");
     }
 }
+
+/// The wall normals converge over the short span. On this rim an inward
+/// crown of 0.1 exchanged the controls either side of the middle. Deeper
+/// crowns even appeared to add volume as the patch passed through itself.
+#[test]
+fn inward_crown_on_a_hollow_block() {
+    let block = box_solid(Vec3::new(-30.65, -11.35, 0.0), Vec3::new(30.65, 11.35, 25.0)).unwrap();
+    let tool = cylinder(Vec3::new(2.0, -150.0, 55.0), Vec3::Y, 47.0, 300.0).unwrap();
+    let cut = boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap();
+    let top = cut.record().faces.iter().position(|f| !matches!(f.parameters(), b::Surface::Plane { .. })).unwrap();
+    let open = crate::remove_faces(&cut, &[top]).unwrap();
+    let rim = [
+        Vec3::new(30.65, 0.3, 17.741745880946056),
+        Vec3::new(0.2, 11.35, 8.034480733201725),
+        Vec3::new(-30.65, -0.4, 21.1920497515747),
+        Vec3::new(-0.3, -11.35, 8.056310328224093),
+    ];
+    for continuity in [Continuity::G1, Continuity::G2] {
+        let mut previous = 0.0;
+        for crown in [-0.3, -0.2, -0.15, -0.1, -0.05, 0.0, 0.05, 0.1, 0.15, 0.4] {
+            let (cover, r) = patch_edges_report(&open, &rim, &PatchSpec { crown, ..spec(continuity) }).unwrap();
+            // The four walls have incompatible tangent planes at the vertices. Check the
+            // interior of each rim edge against its own wall, using the exact pcurve.
+            let record = cover.record();
+            let face = &record.faces[0];
+            let surface = ExactSurface::new(face.parameters()).unwrap();
+            let b::Loop::Edges { edges } = &face.loops[0] else { panic!("expected the rim") };
+            assert_eq!(edges.len(), 4);
+            for edge in edges {
+                let [a, b] = record.edges[edge.edge as usize].interval;
+                for i in 4..=16 {
+                    let [u, v] = solidcore_ops::pcurve::eval(&edge.pcurve, a + (b - a) * f64::from(i) / 20.0).unwrap();
+                    let (p, du, dv) = surface.derivs(u, v).unwrap();
+                    let wall = if (p.x.abs() - 30.65).abs() < 1e-8 { Vec3::X } else { Vec3::Y };
+                    let n = du.cross(dv).normalized().unwrap();
+                    assert!(n.dot(wall).abs() >= PATCH_ANGLE_TOL_DEG.to_radians().det_cos(), "at {p}, normal {n}");
+                }
+            }
+            // Positive weights make the control hull a bound over the entire cover.
+            let b::Surface::RationalSpline { homogeneous, .. } = face.parameters() else { panic!("rational rim") };
+            let low = homogeneous.iter().flatten().map(|h| h[2] / h[3]).fold(f64::INFINITY, f64::min);
+            assert!(low > 0.0, "{continuity:?} {crown}: a control reaches the floor ({low})");
+            let closed = stitch(&[&open, &cover], 0.0).unwrap();
+            assert!(!closed.is_surface());
+            let check = closed.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{}", check.text);
+            assert!(r.normal_deviation_deg <= PATCH_ANGLE_TOL_DEG);
+            let volume = measure(&closed).unwrap().volume;
+            assert!(volume > previous, "{continuity:?} {crown}: volume {volume} after {previous}");
+            previous = volume;
+        }
+    }
+}
