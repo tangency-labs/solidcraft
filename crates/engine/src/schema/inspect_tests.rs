@@ -1636,15 +1636,19 @@ fn curvature(r: &Value) -> [f64; 3] {
 
 /// A cylinder of diameter 20 is bent by 1/10 round its axis and by 0 along it: R 10 at every
 /// point. The middles of the display mesh's triangles lie up to a chord inside it, at each display
-/// quality another one; every one is read on the exact face, with the same values.
+/// quality another one; every one is read on the exact face, with the same values. One fixed point
+/// gives the same reply, to the last digit, whichever quality is set.
 #[test]
 fn value_at_reads_a_cylinder_between_mesh_corners_at_every_display_quality() {
-    use solidcraft_doc::display_quality::DisplayQuality;
+    use solidcraft_doc::display_quality::{DisplayQuality, set_current};
     let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
     run(&mut s, "solid.cylinder", json!({"radius":10, "height":40, "body_name":"Shaft"}));
     let before = s.design_token();
     let mut deepest = 0.0_f64;
+    let mut fixed = Vec::new();
     for quality in DisplayQuality::ALL {
+        set_current(quality);
+        fixed.push(value_at(&mut s, "Shaft", [7.0, 7.0, 13.0], json!([0, 0, 1])));
         let mesh = s.model.state().body("Shaft").unwrap().plan_mesh_at(quality).unwrap();
         let radius = |p: cad_values::Vec3| p.x.det_hypot(p.y);
         let middles = mesh.triangles.iter().map(|t| t.map(|i| mesh.positions[i as usize])).filter(|t| t[0].z != t[1].z || t[1].z != t[2].z);
@@ -1663,6 +1667,8 @@ fn value_at_reads_a_cylinder_between_mesh_corners_at_every_display_quality() {
             assert!((normal - cad_values::Vec3::new(on.x, on.y, 0.0) * 0.1).len() < 1e-7 && num(&r["draft_deg"]).abs() < 1e-7, "{r}");
         }
     }
+    set_current(DisplayQuality::Normal);
+    assert!(fixed.windows(2).all(|pair| pair[0] == pair[1]), "{fixed:?}");
     assert!(deepest > 0.01, "points off the face were read: {deepest}");
     assert_eq!(s.design_token(), before);
 }
