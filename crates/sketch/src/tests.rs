@@ -6889,3 +6889,21 @@ fn a_disc_and_the_plate_it_touches_merge_without_a_lens() {
     let areas: f64 = picked.iter().map(|region| region.area()).sum();
     assert!((merged[0].area() - areas).abs() < 1e-6, "{} not {areas}", merged[0].area());
 }
+
+/// Two regions beside a touch that share no other boundary stay two: a rectangle whose left side is
+/// 0.0000001 mm inside a circle, and one 0.00003 mm inside a circle that a line cuts in half.
+#[test]
+fn regions_that_only_touch_stay_apart() {
+    let mut whole = Sketch::new();
+    whole.add_circle(Vec2::ZERO, 3.0, None, None).unwrap();
+    rect(&mut whole, [v(2.9999999, -4.5), v(8.9999999, -4.5), v(8.9999999, 4.5), v(2.9999999, 4.5)]);
+    let mut halved = Sketch::new();
+    halved.add_circle(v(30.88, -1.914), 10.867, None, None).unwrap();
+    rect(&mut halved, [v(41.74697, -23.648), v(59.892, -23.648), v(59.892, 19.82), v(41.74697, 19.82)]);
+    halved.add_line(v(20.013, -1.914), v(41.747, -1.914), None, None, None).unwrap();
+    for (sk, at) in [(whole, [v(-0.9, 0.3), v(6.0, 0.6)]), (halved, [v(36.3135, 1.3461), v(54.4485, -3.0007)])] {
+        let ps = find_profiles(&sk);
+        let picked = at.map(|p| ps[crate::profile_at_point(&ps, p).unwrap()].region.clone());
+        assert_eq!(crate::merge_regions(&picked).len(), 2, "{at:?}");
+    }
+}

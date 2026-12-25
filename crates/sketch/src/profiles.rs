@@ -4171,44 +4171,69 @@ fn cancel_opposite_pairs(segs: &[Seg2], loop_ids: &[usize], alive: &mut [bool], 
 }
 
 /// Cancel a line of one loop and an arc of another that run against each other between the same two
-/// corners with less than [`LOBE_WIDTH`] between them: where a side touches a circle, the region on
-/// one side of it is bounded by the arc and the one on the other by the line (#40652). Left in the
-/// outline of the two together, the kernel has two edges in one place and refuses it.
-fn cancel_thin_lenses(segs: &[Seg2], loop_ids: &[usize], alive: &mut [bool], tol: f64) -> bool {
+/// corners with less than [`LOBE_WIDTH`] between them, where they go on from a boundary the two
+/// loops share: a side touches a circle, and beside the touch one region is bounded by the arc and
+/// the other by the line (#40652). Left in the outline of the two together, the kernel has two
+/// edges in one place and refuses it. Two regions that share nothing else there stay apart.
+fn cancel_thin_lenses(segs: &[Seg2], loop_ids: &[usize], alive: &mut [bool], tol: f64) {
+    let is_alive = |alive: &[bool], i: usize| alive.get(i).copied().unwrap_or(false);
     let mut arc_ends = PointGrid::new(tol, segs.len());
-    for (j, (seg, _)) in segs.iter().zip(alive.iter()).enumerate().filter(|(_, (_, alive))| **alive) {
-        if matches!(seg, Seg2::Arc { .. }) {
+    let mut gone_ends = PointGrid::new(tol, segs.len());
+    for (j, seg) in segs.iter().enumerate() {
+        if !is_alive(alive, j) {
+            gone_ends.insert(seg.start(), j);
+            gone_ends.insert(seg.end(), j);
+        } else if matches!(seg, Seg2::Arc { .. }) {
             arc_ends.insert(seg.end(), j);
         }
     }
-    let mut shared = false;
+    let mut lenses: Vec<(usize, usize)> = Vec::new();
     for (i, line) in segs.iter().enumerate() {
-        if !matches!(line, Seg2::Line { .. }) || !alive.get(i).copied().unwrap_or(false) {
+        if !matches!(line, Seg2::Line { .. }) || !is_alive(alive, i) {
             continue;
         }
-        let mut twin: Option<usize> = None;
         arc_ends.for_each_near(line.start(), |j| {
-            if twin.is_some_and(|t| t <= j) || !alive.get(j).copied().unwrap_or(false) || loop_ids.get(i) == loop_ids.get(j) {
-                return;
-            }
-            if let Some(arc) = segs.get(j)
+            if loop_ids.get(i) != loop_ids.get(j)
+                && let Some(arc) = segs.get(j)
                 && arc.end().dist(line.start()) <= tol
                 && arc.start().dist(line.end()) <= tol
                 && 2.0 * area_about_start(&[*line, *arc]).abs() < LOBE_WIDTH * (line.length() + arc.length())
             {
-                twin = Some(j);
+                lenses.push((i, j));
             }
         });
-        if let Some(j) = twin {
+    }
+    // One lens can go on from another, so look again after each that went.
+    let mut again = !lenses.is_empty();
+    while again {
+        again = false;
+        for &(i, j) in &lenses {
+            let Some(line) = segs.get(i).filter(|_| is_alive(alive, i) && is_alive(alive, j)) else { continue };
+            let shared_at = |p: Vec2| {
+                let mut of = [false; 2];
+                gone_ends.for_each_near(p, |k| {
+                    let ends_here = segs.get(k).is_some_and(|s| s.start().dist(p) <= tol || s.end().dist(p) <= tol);
+                    for (found, lens) in of.iter_mut().zip([i, j]) {
+                        *found |= ends_here && loop_ids.get(k) == loop_ids.get(lens);
+                    }
+                });
+                of == [true; 2]
+            };
+            if !shared_at(line.start()) && !shared_at(line.end()) {
+                continue;
+            }
             for k in [i, j] {
                 if let Some(a) = alive.get_mut(k) {
                     *a = false;
                 }
+                if let Some(seg) = segs.get(k) {
+                    gone_ends.insert(seg.start(), k);
+                    gone_ends.insert(seg.end(), k);
+                }
             }
-            shared = true;
+            again = true;
         }
     }
-    shared
 }
 
 /// Whether two free-form overlap sub-segments stay within `carrier_tol` across their interior.
@@ -4486,10 +4511,10 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     if split_partial_overlaps(&mut segs, &mut loop_ids, &mut alive, tol) {
         shared |= cancel_opposite_pairs(&segs, &loop_ids, &mut alive, tol);
     }
-    shared |= cancel_thin_lenses(&segs, &loop_ids, &mut alive, tol);
     if !shared {
         return regions.to_vec();
     }
+    cancel_thin_lenses(&segs, &loop_ids, &mut alive, tol);
     // Where the shared boundaries ended, the outline is left split in two: the lines on either
     // side are one edge again (else they make split faces and vertices that booleans trip on).
     let ends: Vec<Vec2> = segs.iter().zip(&alive).filter(|(_, a)| !**a).flat_map(|(s, _)| [s.start(), s.end()]).collect();
