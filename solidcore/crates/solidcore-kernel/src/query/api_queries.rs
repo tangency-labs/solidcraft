@@ -29,6 +29,7 @@
 //! | [`area_samples`], [`AreaSamples`] | not upstream: points on every trimmed face about a spacing apart, each with the area it stands for |
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
 //! | [`farthest_from_plane`], [`farthest_from_box`] | not upstream: the farthest of some points from a plane or a box, the least an extension from them runs to reach it |
+//! | [`mirrored_vertex_off_boundary`] | not upstream: rules a mirror plane out without mirroring the body |
 //! | [`face_reach_box`] | not upstream: a face's loose box grown by its tolerance, for ruling faces out of a closest-point search |
 //! | `count_contained_samples`, `edge_piece_points`, `point_in_solid`, `target_curve_crossings` (private) | `sm_CountContainedSamples`, `sm_PointInSolid`, its `BrepCurveSolve` |
 //! | `solution_point` (private) | `SmSolution::GetPoint` |
@@ -87,7 +88,7 @@ use crate::query::normal::{certify as certify_normal, Sense, UnitVector};
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edgeuse::p3::{evaluate_binormal, evaluate_binormal_in, BinormalOptions};
 use crate::topology::{
@@ -1887,6 +1888,147 @@ pub fn faces_closest_distances_within(
         out.push(row);
     }
     Ok(out)
+}
+
+/// How many times the largest tolerance on a body a vertex image must be from every face for
+/// [`mirrored_vertex_off_boundary`] to count it as off the body: well past the tolerances a
+/// boolean reads two faces as one within.
+const MIRROR_REACH_TOLERANCES: f64 = 10.0;
+
+/// The least distance, in mm, [`mirrored_vertex_off_boundary`] counts as off the body: an
+/// imported body's edges may lie farther off its faces than any tolerance it records.
+const MIRROR_REACH_FLOOR: f64 = 0.05;
+
+/// For [`mirrored_vertex_off_boundary`], a box the whole of `face` lies in, and the face's loose
+/// box ([`face_bounding_box`]) where that one can miss part of the face, `None` elsewhere. The
+/// loose box of a face linear in one direction holds only its edges and vertices, and such a face
+/// can bulge past them between interior knots, so its surface box
+/// ([`crate::query::face::p1::linear_face_surface_box`]) is added. A plane has nothing to bulge.
+pub(crate) fn mirror_face_boxes(
+    k: &Kernel,
+    brep: &Brep,
+    face: FaceId,
+) -> Result<(Extent3d, Option<Extent3d>)> {
+    let loose = face_bounding_box(k, brep, face, false)?;
+    let surface = crate::topology::face::surface(brep, face)?;
+    if surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
+        return Ok((loose, None));
+    }
+    Ok(
+        match crate::query::face::p1::linear_face_surface_box(k, brep, face)? {
+            Some(surface_box) => (loose.union(&surface_box), Some(loose)),
+            None => (loose, None),
+        },
+    )
+}
+
+/// For [`mirrored_vertex_off_boundary`], whether `point` is proved farther than `reach` from
+/// every one of `faces`, given each face's boxes ([`mirror_face_boxes`]) and shape, in the same
+/// order. Only the faces whose whole box holds the point can be that near. `false` where one of
+/// them is, where it has no shape or no answer, and where the point is outside a loose box the
+/// face can reach past, as a far answer of the solve proves nothing there.
+///
+/// # Errors
+///
+/// Those of the solver.
+pub(crate) fn mirror_image_off_faces<O: SolutionObject>(
+    k: &Kernel,
+    faces: &[FaceKey],
+    boxes: &[(Extent3d, Option<Extent3d>)],
+    shapes: &[Option<Shape>],
+    objects: &dyn TopologyObjects<O>,
+    point: Point3,
+    reach: f64,
+) -> Result<bool> {
+    for (f, (whole, loose)) in boxes.iter().enumerate() {
+        if !whole.contains_point(point, reach) {
+            continue;
+        }
+        let (Some(&face), Some(Some(shape))) = (faces.get(f), shapes.get(f)) else {
+            return Ok(false);
+        };
+        // The solve skips a face whose loose box is farther than the nearest edge it has found.
+        if loose.is_some_and(|b| !b.contains_point(point, 0.5 * reach)) {
+            return Ok(false);
+        }
+        let solved = face_closest_point_in_shape(k, shape, objects, face, point);
+        if status_is_no_answer(solved)?.is_none_or(|c| c.distance <= reach) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `brep` is proved not to be its own mirror image in the plane through `origin` square
+/// to `normal`, without mirroring it: the image of one of its vertices is farther from every
+/// face than `MIRROR_REACH_TOLERANCES` times the largest tolerance of the body, its faces,
+/// edges and vertices, and than `MIRROR_REACH_FLOOR`. A solid that is its own mirror image has the image of every boundary
+/// point on its boundary, however either side is split into faces and edges, so only the
+/// boundary's distance is asked for, never a matching vertex.
+///
+/// `true` rules the plane out. `false` proves nothing: the caller still decides. It is `false`
+/// for a body that is not closed and manifold (a vertex may then lie inside the material), for
+/// a `normal` of no length, and wherever the solve answers with a status.
+///
+/// Not upstream (tangency-labs/solidcraft#34228).
+///
+/// # Errors
+///
+/// Those of the topology queries, the face boxes, the shapes and the solver.
+pub fn mirrored_vertex_off_boundary(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    origin: Point3,
+    normal: Vec3,
+) -> Result<bool> {
+    let length = normal.length();
+    if length.is_nan() || length <= EFF_ZERO || !brep_is_closed_manifold(brep)? {
+        return Ok(false);
+    }
+    let n = normal / length;
+    let faces = brep.face_list().to_vec();
+    let mut tolerance = brep.tolerance();
+    for &face in &faces {
+        tolerance = tolerance.max(face_reach_tolerance(brep, face)?);
+    }
+    for &edge in brep.edge_list() {
+        tolerance = tolerance.max(edge::tolerance(brep, edge)?);
+    }
+    let mut images = Vec::new();
+    for &v in brep.vertex_list() {
+        tolerance = tolerance.max(crate::topology::vertex::tolerance(brep, v)?);
+        let p = brep.vertex(v)?.point;
+        images.push(p - n * (2.0 * (p - origin).dot(n)));
+    }
+    let reach = (MIRROR_REACH_TOLERANCES * tolerance).max(MIRROR_REACH_FLOOR);
+    let mut boxes = Vec::new();
+    for &face in &faces {
+        boxes.push(mirror_face_boxes(&*k, brep, face)?);
+    }
+    // an image in no face's whole box is off the body without a solve
+    if images.iter().any(|p| {
+        !boxes
+            .iter()
+            .any(|(whole, _)| whole.contains_point(*p, reach))
+    }) {
+        return Ok(true);
+    }
+    let mut shapes = Vec::new();
+    for &face in &faces {
+        let made = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[]);
+        shapes.push(status_is_no_answer(made)?);
+    }
+    let query = qbrep::BrepQuery::of_brep(brep);
+    let identity = query.effective_identity();
+    let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
+    let keys: Vec<FaceKey> = faces.iter().map(|&face| (id, face)).collect();
+    for p in &images {
+        if mirror_image_off_faces(&*k, &keys, &boxes, &shapes, &objects, *p, reach)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Axis-aligned edge box (`SmApiEdgeBoundingBox`), preserving the distinction
