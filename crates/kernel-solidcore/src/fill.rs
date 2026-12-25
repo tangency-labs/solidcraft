@@ -833,7 +833,7 @@ fn closed_chain(record: &b::Brep, mut picked: Vec<usize>) -> Result<Vec<(usize, 
 }
 
 /// The record edge whose curve comes nearest `p` (by samples along each), within `reach` (a
-/// twentieth of the body's size); where a seam ends on a rim, the rim ([`rim_at_seam_end`]).
+/// twentieth of the body's size); where a seam ends on a sheet's open rim, the rim ([`rim_at_seam_end`]).
 fn nearest_edge(record: &b::Brep, p: Vec3, reach: f64) -> Option<usize> {
     let mut best: Option<(f64, usize)> = None;
     for (i, e) in record.edges.iter().enumerate() {

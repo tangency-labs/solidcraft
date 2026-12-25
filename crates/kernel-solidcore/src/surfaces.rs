@@ -585,8 +585,8 @@ pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
 }
 
 /// The edges of a body the points `at` pick, one per point: each the edge nearest its point
-/// ([`edge_near`]), but at a point where a face's own seam ends on another edge (where a full
-/// cylinder's seam meets its rim, [r, 0, h]) that other edge, as [`rim_at_seam_end`] finds it. Such a
+/// ([`edge_near`]), but at a point where a face's own seam ends on an open edge of the sheet (where a
+/// round tube's seam meets its rim, [r, 0, h]) that open edge, as [`rim_at_seam_end`] finds it. Such a
 /// point stays on the seam where another of the points picks the same seam along its length.
 pub(crate) fn edges_picked(body: &Body, at: &[Vec3]) -> Vec<Option<usize>> {
     let on = body.size() * 1e-9 + 1e-9;
@@ -604,10 +604,13 @@ pub(crate) fn edges_picked(body: &Body, at: &[Vec3]) -> Vec<Option<usize>> {
 }
 
 /// The edge of `record` a pick at `p` takes instead of `taken`, the edge found nearest it: where
-/// `taken` is a face's own seam and `p` is at its end (within `on`), the first edge that ends there
-/// too and is neither a seam nor a pole's edge of no length. `None` where the pick stays.
+/// `taken` is a face's own seam and `p` is at its end (within `on`), the first open edge (one face's,
+/// used once) that ends there too and is not a pole's edge of no length. `None` where the pick stays:
+/// also where the seam ends on an edge between two faces, as a coil's does on its end section, since
+/// a path along the seam is picked by its end there.
 pub(crate) fn rim_at_seam_end(record: &Brep, on: f64, p: Vec3, taken: usize) -> Option<usize> {
     let is_seam = |e: &b::Edge| matches!(e.uses.as_slice(), [first, rest @ ..] if !rest.is_empty() && rest.iter().all(|u| u.face == first.face));
+    let is_open = |e: &b::Edge| matches!(e.uses.as_slice(), [_]);
     let is_here = |c: &ExactCurve, t: f64| c.point(t).is_some_and(|q| q.dist(p) <= on);
     // An edge that ends at `p`, and does not lie there whole.
     let ends_here = |e: &b::Edge| {
@@ -615,7 +618,7 @@ pub(crate) fn rim_at_seam_end(record: &Brep, on: f64, p: Vec3, taken: usize) -> 
         ExactCurve::read(e.parameters()).is_ok_and(|c| (is_here(&c, t0) || is_here(&c, t1)) && !is_here(&c, 0.5 * (t0 + t1)))
     };
     record.edges.get(taken).filter(|e| is_seam(e) && ends_here(e))?;
-    record.edges.iter().position(|e| !is_seam(e) && ends_here(e))
+    record.edges.iter().position(|e| is_open(e) && ends_here(e))
 }
 
 /// A chain of a body's edges: each edge (its index in the body's edge order) and whether the
