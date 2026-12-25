@@ -21,6 +21,15 @@ pub struct StudyVariableInput {
     /// Lower deviation in mm, with its sign (`-0.05`). Default: 0.
     #[serde(default)]
     pub minus: Option<f64>,
+    /// The part this dimension belongs to (at most 200 characters). Only
+    /// `tolerance.study.temperature` uses it, for parts with a temperature of their own.
+    #[serde(default)]
+    pub part: Option<String>,
+    /// Linear coefficient of expansion in µm/(m·K), which is 1e-6/K: 12 for many steels. Only
+    /// `tolerance.study.temperature` uses it, and it needs one for every variable.
+    #[serde(default)]
+    #[schemars(range(min = -1000.0, max = 1000.0))]
+    pub expansion: Option<f64>,
 }
 
 /// One term of a linear equation.

@@ -28,6 +28,7 @@ pub mod equation;
 mod limits;
 mod refusal;
 mod requirement;
+pub mod temperature;
 mod variable;
 
 pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};

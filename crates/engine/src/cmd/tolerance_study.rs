@@ -45,7 +45,7 @@ fn refused(why: StudyRefusal) -> EngineError {
     bad(CMD, why.to_string())
 }
 
-fn variable(index: usize, input: &StudyVariableInput) -> Result<Variable> {
+pub(super) fn variable(index: usize, input: &StudyVariableInput) -> Result<Variable> {
     let name = input.name.trim();
     let refused = |why: &str| bad(CMD, format!("{}: {why}", study::row("variables", index, name)));
     let limits = match (input.tolerance, input.plus, input.minus) {
@@ -76,7 +76,7 @@ fn equation(input: &StudyEquationInput, by_name: &BTreeMap<&str, usize>, row: &s
     }
 }
 
-fn closing_dimension(index: usize, input: &StudyClosingInput, by_name: &BTreeMap<&str, usize>) -> Result<ClosingDimension> {
+pub(super) fn closing_dimension(index: usize, input: &StudyClosingInput, by_name: &BTreeMap<&str, usize>) -> Result<ClosingDimension> {
     let name = input.name.trim();
     let row = study::row("closing_dimensions", index, name);
     Ok(ClosingDimension {
@@ -99,7 +99,7 @@ fn cause(cause: &Cause, variables: &[Variable]) -> Option<StudyCause> {
     })
 }
 
-fn violation(v: &Violation, variables: &[Variable]) -> StudyViolation {
+pub(super) fn violation(v: &Violation, variables: &[Variable]) -> StudyViolation {
     StudyViolation {
         limit: match v.limit {
             Limit::Lower => StudyRequirementLimit::Min,

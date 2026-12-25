@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.tolerance.study.temperature": "Evaluate Tolerance Study at Temperature"
+  },
+  "ar": {
+    "cmd.tolerance.study.temperature": "تقييم دراسة التفاوتات عند درجة حرارة"
+  },
+  "de": {
+    "cmd.tolerance.study.temperature": "Toleranzstudie bei Temperatur auswerten"
+  },
+  "he": {
+    "cmd.tolerance.study.temperature": "הערכת מחקר סיבולות בטמפרטורה"
+  },
+  "ja": {
+    "cmd.tolerance.study.temperature": "公差スタディを温度を指定して評価"
+  },
+  "ko": {
+    "cmd.tolerance.study.temperature": "온도에서 공차 스터디 평가"
+  },
+  "vi": {
+    "cmd.tolerance.study.temperature": "Đánh giá nghiên cứu dung sai theo nhiệt độ"
+  },
+  "zh": {
+    "cmd.tolerance.study.temperature": "按温度评估公差研究"
+  }
+}

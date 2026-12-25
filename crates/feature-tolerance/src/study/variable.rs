@@ -1,6 +1,7 @@
 //! A study's input dimension.
 
 use super::refusal::name_refusal;
+use super::temperature::Thermal;
 use super::{Limit, Limits, VariableRefusal};
 
 /// One dimension of a part, with its limits. Build it with [`Variable::new`], so that a later
@@ -12,12 +13,14 @@ pub struct Variable {
     pub name: String,
     pub nominal: f64,
     pub limits: Limits,
+    /// Its part and expansion, for [`super::temperature`]. Nothing else reads them.
+    pub thermal: Thermal,
 }
 
 impl Variable {
     #[must_use]
     pub fn new(name: impl Into<String>, nominal: f64, limits: Limits) -> Self {
-        Self { name: name.into(), nominal, limits }
+        Self { name: name.into(), nominal, limits, thermal: Thermal::default() }
     }
 
     /// The dimension's size at one of its limits.
