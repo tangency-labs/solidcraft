@@ -7028,7 +7028,7 @@ impl Renderer {
         size: [u32; 2],
         see_through: bool,
     ) {
-        let scale = slope_bias::Scale::for_raster(cb.size_px, size);
+        let scale = slope_bias::Scale::for_raster(device.adapter_info().backend, cb.size_px, size);
         if scale == slope_bias::Scale::ONE {
             self.draw_own_frame_inner(encoder, cb, size, see_through);
             return;
@@ -7036,7 +7036,7 @@ impl Renderer {
         self.select_slope_bias(device, scale);
         // The cap computes the same depth slope with fragment derivatives. Its uniform still
         // carries the logical viewport size for line expansion and section hatching.
-        let slope = (FACE_SLOPE * scale.factor()).to_le_bytes();
+        let slope = (FACE_SLOPE * self.slope_gain * scale.factor()).to_le_bytes();
         queue.write_buffer(&self.uniform, DEPTH_SLOPE_OFFSET, &slope);
         if self.pic.moving_on {
             queue.write_buffer(&self.moving_uniform, DEPTH_SLOPE_OFFSET, &slope);
