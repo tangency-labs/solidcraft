@@ -7,10 +7,15 @@ use solidcraft_theme::Tokens;
 /// its items with it, and a constraint tool the picks it is holding (#28169).
 pub(crate) fn pick_number(painter: &egui::Painter, t: &Tokens, centre: Pos2, n: &str) -> egui::Rect {
     let galley = painter.layout_no_wrap(n.to_owned(), egui::FontId::proportional(t.font_label), t.text);
-    let rect = egui::Rect::from_center_size(centre, galley.size() + vec2(8.0, 4.0));
+    let rect = egui::Rect::from_center_size(centre, pick_number_size(painter, t, n));
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, t.manipulator), egui::StrokeKind::Inside);
     painter.galley(rect.center() - galley.size() * 0.5, galley, t.text);
     rect
+}
+
+/// How large [`pick_number`] draws the number `n`.
+pub(crate) fn pick_number_size(painter: &egui::Painter, t: &Tokens, n: &str) -> egui::Vec2 {
+    painter.layout_no_wrap(n.to_owned(), egui::FontId::proportional(t.font_label), t.text).size() + vec2(8.0, 4.0)
 }
 
 pub(crate) fn snap(painter: &egui::Painter, c: Pos2, tip: Option<Pos2>, kind: SnapKind, col: Color32, tag: Option<&str>) {

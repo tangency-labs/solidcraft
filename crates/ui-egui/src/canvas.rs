@@ -4056,6 +4056,13 @@ impl MeasureLabels {
 
 /// Label `i`, drawn at `rect`, follows a drag of the pointer; a double-click puts it back.
 fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egui::Rect) {
+    drag_label_from(ui, labels, i, rect, egui::Vec2::ZERO);
+}
+
+/// [`drag_label`] for a label that rests `aside` from its own place, clear of the arrowheads: a
+/// drag starts from where it shows, and the offset still counts from its own place, so a label
+/// moved by hand stays there whatever the arrowheads do.
+fn drag_label_from(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egui::Rect, aside: egui::Vec2) {
     labels.set_drawn(i, rect);
     let r = crate::motion::handle(ui, rect, egui::Id::unique(("sc_measure_label", i)), egui::Sense::click_and_drag());
     if r.dragged() {
@@ -4072,7 +4079,7 @@ fn drag_label(ui: &mut egui::Ui, labels: &mut MeasureLabels, i: usize, rect: egu
     {
         // Where it was at the press, plus how far the pointer went since: the label stays under
         // the pointer where it was grabbed.
-        let start = *labels.grab.get_or_insert(now);
+        let start = *labels.grab.get_or_insert(if now == egui::Vec2::ZERO { aside } else { now });
         let moved = start + (to - from);
         // Far enough to leave any view, finite whatever the pointer reports.
         if moved.is_finite() {
@@ -4097,6 +4104,25 @@ fn label_in_view(proj: &Proj, moved: egui::Rect) -> egui::Rect {
         moved.top().clamp(bounds.top(), (bounds.bottom() - moved.height()).max(bounds.top())),
     );
     egui::Rect::from_min_size(min, moved.size())
+}
+
+/// Where a label rests whose own place is `own`: there, unless it would cover one of the
+/// arrowheads `heads`. Then beside `at` on the line running `along`, above it or to its right, or on
+/// the other side where that one is not free. A label that shows in the view stays in it.
+fn clear_of_heads(proj: &Proj, heads: &[egui::Rect], at: Pos2, along: egui::Vec2, own: egui::Rect) -> egui::Rect {
+    let clear = |rect: &egui::Rect| heads.iter().all(|head| !head.intersects(*rect));
+    let normal = along.normalized().rot90();
+    if clear(&own) || !normal.is_finite() {
+        return own;
+    }
+    let normal = if normal.dot(vec2(1.0, -2.0)) < 0.0 { -normal } else { normal };
+    // An arrowhead's length off the line, no arrowhead on it reaches the label at any angle.
+    let reach = (normal.abs() * own.size()).dot(egui::Vec2::splat(0.5)) + MEASURE_ARROW;
+    let beside = |side: f32| {
+        let rect = egui::Rect::from_center_size(at + normal * side * reach, own.size());
+        if proj.rect.intersects(own) { label_in_view(proj, rect) } else { rect }
+    };
+    [1.0, -1.0].map(beside).into_iter().find(clear).unwrap_or(own)
 }
 
 /// The measured distance: a line between the ends of the shown measure (the centres for
@@ -4130,7 +4156,8 @@ fn measure_line(
         return;
     }
     // A radius has one arrowhead, on the circle (ISO 129-1): its centre keeps the dot.
-    let span = measured_span(painter, sa, sb, t.manipulator, [arrows && which != Shown::Radius, arrows]);
+    let span = measured_span(sa, sb, [arrows && which != Shown::Radius, arrows]);
+    span.paint_line(painter, t.manipulator);
     let sign = match which {
         Shown::Diameter => DIAMETER_SIGN,
         Shown::Radius => "R",
@@ -4155,22 +4182,26 @@ fn measure_line(
     // Close up, a circle's rim can be near the view's edge or past it: its label stays in the view,
     // and is dragged from where it shows.
     let own = if circle.is_some() { label_in_view(proj, beside) } else { beside };
-    let rect = moved_label(proj, own, labels.offset(0));
+    let heads: Vec<egui::Rect> = span.head_rects().collect();
+    let rest = clear_of_heads(proj, &heads, at, along, own);
+    let offset = labels.offset(0);
+    let rect = if offset == egui::Vec2::ZERO { rest } else { moved_label(proj, own, offset) };
     crate::scenario::publish_target("measure:label", rect);
     if circle.is_none() {
-        let taken: Vec<egui::Rect> = std::iter::once(rect).chain(span.head_rects()).collect();
+        let taken: Vec<egui::Rect> = std::iter::once(rect).chain(heads).collect();
         pick_numbers(painter, span.reach, &taken);
         if app.preferences.measure_axis_distances {
             measure_components(app, ui, painter, proj, a, b, taken, labels, dual);
         }
     }
     span.paint_heads(painter, t.manipulator);
-    if rect != beside {
+    // A distance's label beside its line needs no leader, a circle's anywhere but past the rim does.
+    if rect != if circle.is_some() { beside } else { rest } {
         painter.line_segment([at, rect.clamp(at)], Stroke::new(1.0, t.manipulator));
     }
     painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
-    drag_label(ui, labels, 0, rect);
+    drag_label_from(ui, labels, 0, rect, rest.min - own.min);
 }
 
 /// How the Measure panel's options draw a measurement in the view.
@@ -4200,6 +4231,8 @@ struct MeasuredSpan {
     reach: [Pos2; 2],
     /// Each arrowhead's tip and the middle of its back.
     heads: Vec<[Pos2; 2]>,
+    /// The ends that have a dot instead.
+    dots: [Option<Pos2>; 2],
 }
 
 impl MeasuredSpan {
@@ -4208,6 +4241,14 @@ impl MeasuredSpan {
         self.heads.iter().map(|[tip, back]| egui::Rect::from_two_pos(*tip, *back).expand(MEASURE_ARROW / 3.0))
     }
 
+    fn paint_line(&self, painter: &egui::Painter, colour: Color32) {
+        painter.line_segment(self.reach, Stroke::new(2.0, colour));
+        for at in self.dots.into_iter().flatten() {
+            measure_end(painter, at);
+        }
+    }
+
+    /// Painted after what else lies on the line.
     fn paint_heads(&self, painter: &egui::Painter, colour: Color32) {
         for [tip, back] in &self.heads {
             crate::icons::markers::dimension_arrow_rimmed(painter, *tip, *back, MEASURE_ARROW, colour, END_RING);
@@ -4215,15 +4256,13 @@ impl MeasuredSpan {
     }
 }
 
-/// Paint a measured line from `a` to `b` on screen. Each end has a dot or, where `arrows` says so,
-/// the shared dimension arrow with its tip on the end, for [`MeasuredSpan::paint_heads`] to paint
-/// over what else lies on the line. Where the arrows go is the sketch dimensions' rule: between
-/// the ends, or outside pointing in when the span is too short for them. Ends less than a pixel
-/// apart have no direction to point in and keep their dots.
-fn measured_span(painter: &egui::Painter, a: Pos2, b: Pos2, colour: Color32, arrows: [bool; 2]) -> MeasuredSpan {
+/// A measured line from `a` to `b` on screen. Each end has a dot or, where `arrows` says so, the
+/// shared dimension arrow with its tip on the end. Where the arrows go is the sketch dimensions'
+/// rule: between the ends, or outside pointing in when the span is too short for them. Ends less
+/// than a pixel apart have no direction to point in and keep their dots.
+fn measured_span(a: Pos2, b: Pos2, arrows: [bool; 2]) -> MeasuredSpan {
     use solidcraft_engine::sketch::{DimFrame, DimSizes, DimText, dim_layout_sized};
-    let mut span = MeasuredSpan { reach: [a, b], heads: Vec::new() };
-    let mut dots = [Some(a), Some(b)];
+    let mut span = MeasuredSpan { reach: [a, b], heads: Vec::new(), dots: [Some(a), Some(b)] };
     let at = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
     if arrows.contains(&true)
         && (b - a).length() >= 1.0
@@ -4235,16 +4274,12 @@ fn measured_span(painter: &egui::Painter, a: Pos2, b: Pos2, colour: Color32, arr
         let layout = dim_layout_sized(&frame, DimText::At(Vec2::ZERO), &sizes, Vec2::ZERO, [None, None]);
         let line = layout.lines.into_iter().nth(layout.extensions).unwrap_or_default();
         let drawn = line.into_iter().zip(layout.arrows).zip(arrows);
-        for (((to, (_, dir)), arrow), (end, dot)) in drawn.zip(span.reach.iter_mut().zip(&mut dots)) {
+        for (((to, (_, dir)), arrow), (end, dot)) in drawn.zip(span.reach.iter_mut().zip(&mut span.dots)) {
             if arrow && let Some(tip) = dot.take() {
                 *end = egui::pos2(to.x as f32, to.y as f32);
                 span.heads.push([tip, tip - vec2(dir.x as f32, dir.y as f32) * MEASURE_ARROW]);
             }
         }
-    }
-    painter.line_segment(span.reach, Stroke::new(2.0, colour));
-    for at in dots.into_iter().flatten() {
-        measure_end(painter, at);
     }
     span
 }
@@ -4267,31 +4302,53 @@ fn measure_spacing(
     let order: Vec<u64> = sp["order"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_u64).collect();
     let odd = |g: usize| sp["odd_gaps"].as_array().is_some_and(|o| o.iter().any(|v| v.as_u64() == Some(g as u64)));
     let gaps = sp["gaps"].as_array().into_iter().flatten().zip(sp["gap_points"].as_array().into_iter().flatten());
-    for (g, (gap, ends)) in gaps.enumerate().take(GAP_LABELS) {
-        let (Some(d), Some(a), Some(b)) = (gap.as_f64(), crate::dialogs::vec3_of(&ends[0]), crate::dialogs::vec3_of(&ends[1])) else { continue };
-        let (Some(sa), Some(sb)) = (proj.to_screen(a), proj.to_screen(b)) else { continue };
-        if !d.is_finite() || !sa.is_finite() || !sb.is_finite() {
-            continue;
-        }
+    // Where each gap's line goes, before any is drawn: a label or a number keeps clear of the
+    // neighbouring gaps' arrowheads too.
+    let spans: Vec<_> = gaps
+        .enumerate()
+        .take(GAP_LABELS)
+        .filter_map(|(g, (gap, ends))| {
+            let (d, a, b) = (gap.as_f64()?, crate::dialogs::vec3_of(&ends[0])?, crate::dialogs::vec3_of(&ends[1])?);
+            let (sa, sb) = (proj.to_screen(a)?, proj.to_screen(b)?);
+            (d.is_finite() && sa.is_finite() && sb.is_finite()).then(|| (g, d, [sa, sb], measured_span(sa, sb, [look.arrows; 2])))
+        })
+        .collect();
+    let heads: Vec<egui::Rect> = spans.iter().flat_map(|(.., span)| span.head_rects()).collect();
+    let gap_labels: Vec<_> = spans
+        .iter()
+        .map(|(g, d, [sa, sb], _)| {
+            let mid = *sa + (*sb - *sa) * 0.5;
+            let galley = painter.layout_no_wrap(crate::prefs::show_measure(app, *d, 1, look.dual), font.clone(), t.text);
+            let own = egui::Rect::from_center_size(mid + vec2(0.0, -16.0), galley.size() + vec2(10.0, 6.0));
+            let rest = clear_of_heads(proj, &heads, mid, *sb - *sa, own);
+            let offset = labels.offset(PAIR_LABELS + g);
+            let rect = if offset == egui::Vec2::ZERO { rest } else { moved_label(proj, own, offset) };
+            (mid, galley, own, rest, rect)
+        })
+        .collect();
+    let mut taken: Vec<egui::Rect> = heads.iter().copied().chain(gap_labels.iter().map(|(.., rect)| *rect)).collect();
+    for ((g, _, [sa, sb], span), (mid, galley, own, rest, rect)) in spans.into_iter().zip(gap_labels) {
         let colour = if odd(g) { t.warning } else { t.manipulator };
-        measured_span(painter, sa, sb, colour, [look.arrows; 2]).paint_heads(painter, colour);
+        span.paint_line(painter, colour);
+        span.paint_heads(painter, colour);
         // The first centre of each gap takes its item's number; a row's last centre, which
         // starts no gap, takes its own below.
-        let number = |k: usize, at: Pos2| {
+        let mut number = |k: usize, at: Pos2| {
             let Some(n) = order.get(k).map(|i| (i + 1).to_string()) else { return };
-            let rect = crate::icons::markers::pick_number(painter, &t, at + vec2(0.0, 16.0), &n);
+            let size = crate::icons::markers::pick_number_size(painter, &t, &n);
+            let below = egui::Rect::from_center_size(at + vec2(0.0, 16.0), size);
+            let covers = heads.iter().any(|head| head.intersects(below));
+            let place = if covers { free_beside(at, below, &taken) } else { below };
+            let rect = crate::icons::markers::pick_number(painter, &t, place.center(), &n);
+            taken.push(rect);
             crate::scenario::publish_target(&format!("measure:item:{n}"), rect);
         };
         number(g, sa);
         if g + 1 == order.len().saturating_sub(1) && sp["pattern"].as_str() != Some("circle") {
             number(g + 1, sb);
         }
-        let mid = sa + (sb - sa) * 0.5;
-        let galley = painter.layout_no_wrap(crate::prefs::show_measure(app, d, 1, look.dual), font.clone(), t.text);
-        let own = egui::Rect::from_center_size(mid + vec2(0.0, -16.0), galley.size() + vec2(10.0, 6.0));
-        let rect = moved_label(proj, own, labels.offset(PAIR_LABELS + g));
         crate::scenario::publish_target(&format!("measure:gap:{}", g + 1), rect);
-        if rect != own {
+        if rect != rest {
             painter.line_segment([mid, rect.clamp(mid)], Stroke::new(1.0, colour));
         }
         painter.rect(
@@ -4302,7 +4359,7 @@ fn measure_spacing(
             egui::StrokeKind::Inside,
         );
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
-        drag_label(ui, labels, PAIR_LABELS + g, rect);
+        drag_label_from(ui, labels, PAIR_LABELS + g, rect, rest.min - own.min);
     }
 }
 
@@ -4330,21 +4387,25 @@ fn pick_number_rects(sa: Pos2, sb: Pos2, size: egui::Vec2, taken: &[egui::Rect])
     let along = (sb - sa).normalized();
     // Ends on one spot (or one behind the other): side by side above it.
     let (out_a, out_b) = if along.is_finite() && along.length_sq() > 0.5 { (-along, along) } else { (vec2(-0.7, -0.7), vec2(0.7, -0.7)) };
+    let first = |at: Pos2, out: egui::Vec2| egui::Rect::from_center_size(at + out * reach, vec2(side, size.y));
+    let a = free_beside(sa, first(sa, out_a), taken);
+    let b = free_beside(sb, first(sb, out_b), &[taken, &[a]].concat());
+    [a, b]
+}
+
+/// `first`, a pick's number beside its end `at` of a line, or where that covers something `taken`
+/// the first free spot around the end; `first` when there is none.
+fn free_beside(at: Pos2, first: egui::Rect, taken: &[egui::Rect]) -> egui::Rect {
+    let reach = first.width().max(first.height()) * 0.5 + 8.0;
     // Below, left, then the other ways round; the distance label sits up and to the right.
     let around =
         [vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(-0.7, 0.7), vec2(0.0, -1.0), vec2(-0.7, -0.7), vec2(1.0, 0.0), vec2(0.7, 0.7), vec2(0.7, -0.7)];
-    let place = |at: Pos2, out: egui::Vec2, other: Option<egui::Rect>| {
-        let towards = |d: egui::Vec2| egui::Rect::from_center_size(at + d * reach, vec2(side, size.y));
-        let first = towards(out);
-        std::iter::once(first)
-            .chain(around.iter().map(|d| towards(*d)))
-            .chain(around.iter().map(|d| towards(*d * 2.0)))
-            .find(|r| taken.iter().chain(&other).all(|t| !r.intersects(*t)))
-            .unwrap_or(first)
-    };
-    let a = place(sa, out_a, None);
-    let b = place(sb, out_b, Some(a));
-    [a, b]
+    let towards = |d: egui::Vec2| egui::Rect::from_center_size(at + d * reach, first.size());
+    std::iter::once(first)
+        .chain(around.iter().map(|d| towards(*d)))
+        .chain(around.iter().map(|d| towards(*d * 2.0)))
+        .find(|r| taken.iter().all(|t| !r.intersects(*t)))
+        .unwrap_or(first)
 }
 
 /// A world-axis-aligned chain between the same two measured points. Zero-length and
@@ -5451,6 +5512,34 @@ mod tests {
         let [a, b] = pick_number_rects(sa, sb, size, &[label_at(sa, sb)]);
         let along = (sb - sa).normalized();
         assert!((a.center() - (sa - along * 17.0)).length() < 1e-3 && (b.center() - (sb + along * 17.0)).length() < 1e-3, "{a:?} {b:?}");
+    }
+
+    /// A distance's label keeps clear of its own arrowheads however long the line is and whichever
+    /// way it runs, beside the middle of the line, and it keeps its own place where that is free.
+    #[test]
+    fn a_distances_label_keeps_clear_of_its_arrowheads() {
+        let view = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let cam = solidcraft_viewport::Camera::default();
+        let proj = Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect: view, bounds: None };
+        let (mid, size) = (egui::pos2(400.0, 300.0), vec2(70.0, 22.0));
+        let own = egui::Rect::from_min_size(mid + vec2(10.0, -14.0), size);
+        for degrees in (0..360).step_by(5) {
+            let along = egui::Vec2::angled((degrees as f32).to_radians());
+            for length in [2.0, 12.0, 28.0, 32.0, 60.0, 100.0, 150.0, 400.0] {
+                let half = along * length * 0.5;
+                let heads: Vec<egui::Rect> = measured_span(mid - half, mid + half, [true; 2]).head_rects().collect();
+                let rect = clear_of_heads(&proj, &heads, mid, half, own);
+                assert!(heads.len() == 2 && heads.iter().all(|head| !head.intersects(rect)), "{degrees}°, {length}: {rect:?} {heads:?}");
+                assert!(rect == own || rect.distance_to_pos(mid) < 20.0, "{degrees}°, {length}: {rect:?} is far from the line");
+            }
+        }
+        assert_eq!(clear_of_heads(&proj, &[], mid, vec2(20.0, 0.0), own), own, "dots leave it where it is");
+        // At the view's top edge the label goes below the line instead.
+        let top = egui::pos2(400.0, 20.0);
+        let own = egui::Rect::from_min_size(top + vec2(10.0, -14.0), size);
+        let heads: Vec<egui::Rect> = measured_span(top - vec2(10.0, 0.0), top + vec2(10.0, 0.0), [true; 2]).head_rects().collect();
+        let rect = clear_of_heads(&proj, &heads, top, vec2(20.0, 0.0), own);
+        assert!(view.contains_rect(rect) && rect.top() > top.y, "{rect:?}");
     }
 
     /// The arrow's point on a picked edge: one point, a zero-length piece, a click past the end.

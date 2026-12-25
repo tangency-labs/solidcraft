@@ -148,7 +148,11 @@ fn painted_segments(h: &mut Harness, width: f32) -> Vec<[egui::Pos2; 2]> {
 
 /// The arrowheads painted in the view: each one's tip and the middle of its back, on screen.
 fn painted_arrows(h: &mut Harness) -> Vec<[egui::Pos2; 2]> {
-    let ink = solidcraft_theme::Tokens::get().manipulator;
+    painted_arrows_in(h, solidcraft_theme::Tokens::get().manipulator)
+}
+
+/// The arrowheads painted in the colour `ink`.
+fn painted_arrows_in(h: &mut Harness, ink: egui::Color32) -> Vec<[egui::Pos2; 2]> {
     let arrow = |s: &egui::epaint::ClippedShape| match &s.shape {
         egui::Shape::Path(path) if path.closed && path.fill == ink => match path.points.as_slice() {
             [tip, left, right] => Some([*tip, *left + (*right - *left) * 0.5]),
@@ -157,6 +161,12 @@ fn painted_arrows(h: &mut Harness) -> Vec<[egui::Pos2; 2]> {
         _ => None,
     };
     painted_shapes(h).iter().filter_map(arrow).collect()
+}
+
+/// Whether the label or number `handle` lies over one of `arrows`, whose heads are 12 long and 8 wide.
+fn covers_an_arrowhead(handle: &str, arrows: &[[egui::Pos2; 2]]) -> bool {
+    let rect = crate::scenario::rect_of(handle).unwrap();
+    arrows.iter().any(|[tip, back]| egui::Rect::from_two_pos(*tip, *back).expand(4.0).intersects(rect))
 }
 
 /// The dots painted at the ends of measured lines, on screen.
@@ -733,6 +743,22 @@ fn arrowheads_of_a_short_distance_point_in_from_outside() {
                 "{what}: {n} covers its arrowhead"
             );
         }
+        for handle in ["measure:label", "measure:item:1", "measure:item:2"] {
+            assert!(!covers_an_arrowhead(handle, &arrows), "{what}: {handle} covers an arrowhead");
+        }
+    }
+    // Dragged from where it rests, clear of the arrowheads, the label follows the pointer and then
+    // stays there with the arrowheads on or off.
+    let rest = crate::scenario::rect_of("measure:label").unwrap();
+    let from = rest.left_top() + egui::vec2(6.0, 4.0);
+    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x - 90.0, "y1": from.y - 70.0, "steps": 6}));
+    h.frames(2);
+    let moved = crate::scenario::rect_of("measure:label").unwrap();
+    assert!((moved.min - rest.min - egui::vec2(-90.0, -70.0)).length() < 1.0, "{rest:?} {moved:?}");
+    for _ in 0..2 {
+        h.step(&json!({"click":{"handle":"measure:arrows"}})).unwrap();
+        h.frames(3);
+        assert_eq!(crate::scenario::rect_of("measure:label").unwrap(), moved, "a label moved by hand stays");
     }
     h.call("ui.view", json!({"view":"right"}));
     h.frames(3);
@@ -1325,10 +1351,30 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     assert!(painted_arrows(&mut h).is_empty());
     h.step(&json!({"click":{"handle":"measure:arrows"}})).unwrap();
     h.frames(3);
-    let holes = [22.5, 111.25, 200.0].map(|x| cad_values::Vec3::new(x, 20.0, 5.0));
-    let [first, second, third] = on_screen(&mut h, holes);
-    let tips: Vec<f32> = painted_arrows(&mut h).iter().map(|[tip, _]| tip.x).collect();
-    assert!(tips.len() == 4 && tips.iter().zip([first, second, second, third]).all(|(x, p)| (x - p.x).abs() < 0.1), "{tips:?}");
+    let tokens = solidcraft_theme::Tokens::get();
+    let holes = [22.5, 111.25, 200.0, 377.5].map(|x| cad_values::Vec3::new(x, 20.0, 5.0));
+    // Along the screen, down it and up it, from far to near: a row's numbers and labels keep clear of
+    // every gap's arrowheads.
+    let (roll, distance) = (h.app.cam.roll, h.app.cam.distance);
+    for turn in [0.0, 0.5, -0.5, 0.25] {
+        for zoom in [8.0, 4.0, 2.0, 1.0] {
+            h.app.cam.roll = roll + turn * std::f64::consts::PI;
+            h.app.cam.distance = distance * zoom;
+            h.frames(3);
+            let what = format!("turned {turn}, {zoom} times as far");
+            let [first, second, third, last] = on_screen(&mut h, holes);
+            let (even, odd) = (painted_arrows(&mut h), painted_arrows_in(&mut h, tokens.warning));
+            for (arrows, ends) in [(&even, vec![first, second, second, third]), (&odd, vec![third, last])] {
+                assert!(arrows.len() == ends.len() && arrows.iter().zip(ends).all(|([tip, _], p)| tip.distance(p) < 0.1), "{what}: {arrows:?}");
+            }
+            let arrows = [even, odd].concat();
+            for handle in ["measure:item:1", "measure:item:2", "measure:item:3", "measure:item:4", "measure:gap:2", "measure:gap:3"] {
+                assert!(!covers_an_arrowhead(handle, &arrows), "{what}: {handle} covers an arrowhead");
+            }
+        }
+    }
+    (h.app.cam.roll, h.app.cam.distance) = (roll, distance);
+    h.frames(3);
 
     // Something that is not round among them is said, not measured.
     let top = {
