@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use solidcore_record::Vec3;
 use solidcraft_geom::Mesh;
 
-use crate::body::Body;
+use crate::body::{Body, FaceInfo};
 use crate::{KernelError, Result};
 
 /// Most triangles in one mesh body: kernel-api's, so every build names it.
@@ -91,6 +91,19 @@ impl TriMesh {
             .map(|(a, b, c)| a.dot(b.cross(*c)))
             .sum()
     }
+}
+
+/// The one face that a mesh body reports, measured on its oriented facets.
+pub(crate) fn face_info(points: &[Vec3], triangles: &[[u32; 3]]) -> Result<FaceInfo> {
+    let measures = cad_geom::mass::faceted_area_properties(points, triangles, crate::watch::stopped);
+    let (area, centroid, plane_normal) = measures.ok_or_else(|| {
+        if crate::watch::stopped() {
+            KernelError::Stopped("mesh face measurement cancelled".into())
+        } else {
+            KernelError::Invalid("mesh face area or centroid unavailable".into())
+        }
+    })?;
+    Ok(FaceInfo { index: 0, area, centroid, plane_normal })
 }
 
 #[derive(PartialEq, Eq)]
@@ -456,5 +469,27 @@ mod point_inside_tests {
         let moved = placed.point_inside_face(0).unwrap();
         assert!(near(moved, Vec3::new(13.0, 2.0, 5.0)), "the placed copy's point is placed: {moved:?}");
         assert!(body.point_inside_face(7).is_err(), "a facet with no triangle has no inside point");
+    }
+}
+
+impl Body {
+    /// An authored vertex on a mesh facet group, avoiding a rounded area centroid
+    /// when choosing the group's attachment plane origin.
+    pub fn mesh_facet_point(&self, face: usize, tol: f64) -> Result<Option<Vec3>> {
+        if !self.is_mesh() {
+            return Err(KernelError::Invalid("facet point requires a mesh body".into()));
+        }
+        let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
+        Ok(cad_geom::mesh_facet::point(&mesh, face))
+    }
+
+    /// Distance to a flat facet group of a mesh body, whose triangles are its model geometry.
+    /// B-rep callers must use the exact face queries instead.
+    pub fn mesh_facet_distance(&self, face: usize, at: Vec3, tol: f64) -> Result<f64> {
+        if !self.is_mesh() {
+            return Err(KernelError::Invalid("facet distance requires a mesh body".into()));
+        }
+        let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
+        Ok(cad_geom::mesh_facet::distance(&mesh, face, at))
     }
 }

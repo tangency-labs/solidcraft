@@ -82,6 +82,9 @@
 //! - **Extrusion origin zero (WR-511, #1508).** Test 8 point-solves the origin with
 //!   `SM_EFF_ZERO * (1 + origin.max_dimension())`, where upstream uses an unscaled
 //!   `SM_EFF_ZERO`; that solve only.
+//! - **Extrusion rounding.** Tests 5 and 9 allow the same zero at their own points, where
+//!   upstream's limits do not know the coordinates: test 5 as an angle of the generator
+//!   (`arc_angle_rounding`), test 9 as the distance it is.
 //! - `SmSTEPSurface` has no override and runs the base check.
 //! - **Contained checks.** Curve-bounded basis checks carry an explicit nesting
 //!   counter bounded by `MAX_GEOMETRY_NESTING` (32; fixtures reach at most 3).
@@ -132,15 +135,16 @@ use crate::geom::assert_array::{
 };
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{line_point_distance, plane_point_distance};
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{OperandObject, SolutionType};
 use crate::geom::tol::{
-    approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, is_degenerate_curve, is_zero,
-    is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d_of_curve, SmallTopoType,
-    ANG_TOL_DEG, ZONE_TOL_3D,
+    approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, contact_reach, is_degenerate_curve,
+    is_zero, is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, zone_tol_3d_of_curve,
+    SmallTopoType, ANG_TOL_DEG, ZONE_TOL_3D,
 };
 use crate::geom::vector3d::asin as sm_asin;
 use crate::kernel::Kernel;
@@ -152,7 +156,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::ControlPointNet;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
-use crate::nurbs::knots::Side;
+use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{gamma, UNIT};
 use crate::surface::cone::Cone;
 use crate::surface::plane::Plane;
@@ -638,7 +642,7 @@ fn assert_test_surface5(k: &Kernel, s: &Surface) -> Result<bool> {
 
 /// `SmTol::GetApproxTol3d(pSurface)`: half the zone tolerance of the surface's face,
 /// else of the system.
-fn surface_approx_tol(k: &Kernel, s: &Surface) -> Result<f64> {
+pub(crate) fn surface_approx_tol(k: &Kernel, s: &Surface) -> Result<f64> {
     if let Some(zone) = s.face_zone_tol_3d()? {
         return Ok(approx_tol3d(k, 0.5 * zone));
     }
@@ -652,77 +656,89 @@ fn assert_test_surface6(k: &Kernel, s: &Surface) -> Result<bool> {
     let a_tol = surface_approx_tol(k, s)?;
 
     // Compare opposite boundaries for overlap
-    for ii in 0..2 {
-        // U direction 1st pass, V dir second.
-        let dir = if ii == 1 {
-            SurfParamType::V
-        } else {
-            SurfParamType::U
-        };
-
-        // Okay if the surface is closed
-        let domain = s.natural_uv_domain_with_nurb(k)?;
-        let (closed, _) = s.is_closed(k, &domain, dir, None, false)?;
-        if closed {
-            continue;
-        }
-
-        // Get iso parameter boundaries
-        // (a failed CreateIsoBoundaries leaves the curves uninitialised upstream;
-        // boundaries that cannot be built or compared fail the test, as the fork does,
-        // WR-663, tangency-labs/smlib 21dcf69)
-        let (crv1, crv2) = match s.create_iso_boundaries(k, dir, a_tol) {
-            Ok(Some(c)) => c,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => return Ok(false),
-            _ => {
-                return Err(invalid(
-                    "no iso boundaries (upstream reads uninitialised curves)",
-                ))
-            }
-        };
-
-        if crv1.is_degenerate(k, EFF_ZERO, None)? || crv2.is_degenerate(k, EFF_ZERO, None)? {
-            continue;
-        }
-
-        // Look for partial coincidence or G0 discontinuous
-        let x_tol = xsect_tol_3d_from_zones(
-            k,
-            zone_tol_3d_of_curve(k, &crv1)?,
-            zone_tol_3d_of_curve(k, &crv2)?,
-        );
-        let ivl1 = crv1.natural_interval();
-        let ivl2 = crv2.natural_interval();
-        let found = match crv1.global_coincidence_checker(
-            k,
-            &ivl1,
-            &crv2,
-            &ivl2,
-            x_tol,
-            true,
-            [
-                Some(OperandObject::Curve(0, ivl1)),
-                Some(OperandObject::Curve(1, ivl2)),
-            ],
-        ) {
-            Ok(f) => f,
-            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
-            Err(e) => return Err(e),
-        };
-
-        // Range of Values implies G0 discontinuous non-seam closure of surface
-        if found
-            .solutions
-            .iter()
-            .any(|sol| sol.solution_type == SolutionType::RangeOfValues)
-        {
+    // U direction 1st pass, V dir second.
+    for dir in [SurfParamType::U, SurfParamType::V] {
+        // boundaries that cannot be built or compared fail the test
+        if opposite_boundaries_coincide(k, s, dir, a_tol)? != Some(false) {
             return Ok(false);
         }
     }
 
     // Good Surfaces are closed or don't have a non-seam closure
     Ok(true)
+}
+
+/// Test #6 ([`Surface::assert_valid`]) in one direction, with `a_tol` the approximation
+/// tolerance of `s`'s face (`SmTol::GetApproxTol3d`): whether `s`'s opposite natural
+/// boundaries in `dir` coincide over a range (`Some(true)`, a failure of the test), or the
+/// surface is closed in `dir`, a boundary degenerate or the two apart (`Some(false)`), or
+/// the boundaries could not be built or compared (`None`, which fails the test as well).
+///
+/// # Errors
+///
+/// Those of the domain, closure and degeneracy queries; an unported or cancelled boundary
+/// build or comparison; `InvalidInput` where no boundaries are given.
+pub(crate) fn opposite_boundaries_coincide(
+    k: &Kernel,
+    s: &Surface,
+    dir: SurfParamType,
+    a_tol: f64,
+) -> Result<Option<bool>> {
+    // Okay if the surface is closed
+    let domain = s.natural_uv_domain_with_nurb(k)?;
+    let (closed, _) = s.is_closed(k, &domain, dir, None, false)?;
+    if closed {
+        return Ok(Some(false));
+    }
+
+    // Get iso parameter boundaries
+    // (a failed CreateIsoBoundaries leaves the curves uninitialised upstream;
+    // boundaries that cannot be built or compared fail the test, as the fork does,
+    // WR-663, tangency-labs/smlib 21dcf69)
+    let (crv1, crv2) = match s.create_iso_boundaries(k, dir, a_tol) {
+        Ok(Some(c)) => c,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+        _ => {
+            return Err(invalid(
+                "no iso boundaries (upstream reads uninitialised curves)",
+            ))
+        }
+    };
+
+    if crv1.is_degenerate(k, EFF_ZERO, None)? || crv2.is_degenerate(k, EFF_ZERO, None)? {
+        return Ok(Some(false));
+    }
+
+    // Look for partial coincidence or G0 discontinuous
+    let x_tol = xsect_tol_3d_from_zones(
+        k,
+        zone_tol_3d_of_curve(k, &crv1)?,
+        zone_tol_3d_of_curve(k, &crv2)?,
+    );
+    let ivl1 = crv1.natural_interval();
+    let ivl2 = crv2.natural_interval();
+    let found = match crv1.global_coincidence_checker(
+        k,
+        &ivl1,
+        &crv2,
+        &ivl2,
+        x_tol,
+        true,
+        [
+            Some(OperandObject::Curve(0, ivl1)),
+            Some(OperandObject::Curve(1, ivl2)),
+        ],
+    ) {
+        Ok(f) => f,
+        Err(e) if !e.is_unported_or_cancelled() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+
+    // Range of Values implies G0 discontinuous non-seam closure of surface
+    Ok(Some(found.solutions.iter().any(|sol| {
+        sol.solution_type == SolutionType::RangeOfValues
+    })))
 }
 
 // ---- SmBSplineSurface ---------------------------------------------------------------
@@ -848,7 +864,8 @@ fn b_spline_surface_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) 
 /// neither one point nor one curve, without internal pole or degenerate row): whether its
 /// control net `part` doubles back on itself, a row or column turning back by more than 170
 /// degrees between neighbouring steps, where knots inserted into an open net do not certify
-/// it monotone after all ([`certify_monotone_net`]).
+/// it monotone after all ([`certify_monotone_net`]) and the surface is not proved to lie over
+/// a plane without folding ([`certify_over_plane`]).
 fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) -> Result<bool> {
     let uv_domain = s.natural_uv_domain_with_nurb(k)?;
     let (closed_row, _) = s.is_closed(k, &uv_domain, SurfParamType::U, Some(tol), false)?;
@@ -862,13 +879,20 @@ fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) ->
     // which one ulp of a coordinate is above past about 8192 mm from the origin, so
     // it reads a collapsed pole row carrying one ulp of noise as a zigzag that
     // reverses at every point (WR-737, #2560)
-    let non_monotonic = grid_has_non_monotonic_points_to_rounding(
+    // a net closed within `tol` ends where it starts: the step between the two is the gap the
+    // closure allows, not a step of the net
+    let non_monotonic = grid_non_monotonic(
         &net.points,
         net.v_count,
         closed_row,
         closed_col,
+        Zero::Rounding,
+        Poles::of(&net, tol)?,
+        tol,
     )?;
-    Ok(non_monotonic && (closed_row || closed_col || !certify_monotone_net(part, &net)?))
+    Ok(non_monotonic
+        && (closed_row || closed_col || !certify_monotone_net(part, &net)?)
+        && !certify_over_plane(part, &net)?)
 }
 
 /// (not upstream) Whether `s` fails `SmBSplineSurface` test #5 as [`Surface::assert_valid`]
@@ -886,8 +910,9 @@ pub(crate) fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
     };
     // A net whose rows and columns, each taken as closed, never turn back passes: closing a
     // line only adds turns to compare (its last step against the closing one, and that against
-    // its first), so the test's own scan finds none either. Most nets end here, without the
-    // degeneracy and closure evaluations below.
+    // its first), and the test's readings of a seam gap and of a pole only pass more lines, so
+    // the test's own scan finds none either. Most nets end here, without the degeneracy and
+    // closure evaluations below.
     let net = part.control_point_net()?;
     if !grid_has_non_monotonic_points_to_rounding(&net.points, net.v_count, true, true)? {
         return Ok(false);
@@ -944,6 +969,141 @@ fn advancing_control_lines(net: &ControlPointNet, interior: bool) -> Result<bool
         u.checked_mul(nv)
             .is_some_and(|start| advances(start, 1, nv))
     }) && (skip..nv - skip).all(|v| advances(v, nv, nu)))
+}
+
+/// Whether the surface of `net` is proved to project one to one onto a plane, so that it is
+/// regular everywhere and does not cross itself, however sharply its net turns out of that
+/// plane (a steep bump on a flat outline turns a control line by nearly 180 degrees at its
+/// top).
+///
+/// The plane's normal `d` is the net's vector area. A polynomial B-spline's derivative in u
+/// is a combination, with coefficients not below zero, of the differences of control points
+/// successive in u, and likewise in v. So where `(a x b) . d > 0` for every difference `a`
+/// in u and every difference `b` in v (seen along `d`), the same holds for every mean of the
+/// derivatives over the domain: the normal never turns across the plane, and no two
+/// parameter points project to the same point. `false` is no proof of a fold: a knot that
+/// lets the surface jump, differences spread over half a turn or more, or weights too far
+/// apart for the bound below are not decided here.
+///
+/// A rational net whose weights are all `w (1 + e_ij)`, `|e_ij| <= D`, is held to the same
+/// condition with each difference widened by `2 D R`, `R` the diagonal of the net's box. With
+/// `B_ij` the basis functions, `'` the derivative in u and `S` the surface's point,
+///
+/// `S' (1 + sum B_ij e_ij) = sum B'_ij (1 + e_ij) (P_ij - S) = T' + E`,
+///
+/// where, `sum B'_ij` being 0, `T' = sum B'_ij P_ij` is the polynomial surface's derivative
+/// and `E = sum B'_ij e_ij (P_ij - S)`. Write `T' = sum c_k a_k`, `a_k` the net's differences
+/// in u weighted by the v basis and `c_k >= 0` from the lower degree basis in u. Each
+/// `B'_i` is `c_i - c_(i+1)`, so `sum |B'_i| <= 2 C`, `C = sum c_k`; and `S` lies among the
+/// control points, weights above 0, so `|P_ij - S| <= R`. Hence `|E| <= 2 D R C`, and
+/// `S' (1 + sum B_ij e_ij) / C` is a mean of `a_k + E / C`: differences each moved by at
+/// most `2 D R`. The factor on `S'` is above 0 and turns nothing, and likewise in v. `R`
+/// and the differences come from control points relative to each other, so a surface far
+/// from the origin is not refused for that.
+fn certify_over_plane(part: &BSplineSurface, net: &ControlPointNet) -> Result<bool> {
+    // the least sine of the angle between the two directions that counts as a turn
+    const MIN_SINE: f64 = 1e-9;
+    let (nu, nv) = (net.u_count, net.v_count);
+    if nu < 2 || nv < 2 || net.weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+        return Ok(false);
+    }
+    for direction in [SurfParamType::U, SurfParamType::V] {
+        let (_, multiplicities) = part.knots(direction, None)?;
+        let degree = part.degree(direction);
+        let inner = multiplicities.len().saturating_sub(2);
+        if multiplicities
+            .iter()
+            .skip(1)
+            .take(inner)
+            .any(|&m| m > degree)
+        {
+            return Ok(false);
+        }
+    }
+    let at = |u: usize, v: usize| net.points.get(u.checked_mul(nv)?.checked_add(v)?).copied();
+    let mut area = Vec3::new(0.0, 0.0, 0.0);
+    for u in 1..nu {
+        for v in 1..nv {
+            let (Some(p00), Some(p01), Some(p10), Some(p11)) =
+                (at(u - 1, v - 1), at(u - 1, v), at(u, v - 1), at(u, v))
+            else {
+                return Ok(false);
+            };
+            area += (p11 - p00).cross(p01 - p10);
+        }
+    }
+    let length = area.length();
+    if !(length.is_finite() && length > 0.0) {
+        return Ok(false);
+    }
+    let d = area * (1.0 / length);
+    // `D` about the middle of the weights (none: a polynomial net), and `R`
+    let least = net.weights.iter().copied().reduce(min2).unwrap_or(1.0);
+    let most = net.weights.iter().copied().reduce(max2).unwrap_or(1.0);
+    let half = 0.5 * (most - least);
+    let Some(&corner) = net.points.first() else {
+        return Ok(false);
+    };
+    let (low_corner, high_corner) = net.points.iter().fold((corner, corner), |(low, high), p| {
+        (
+            Point3::new(min2(low.x, p.x), min2(low.y, p.y), min2(low.z, p.z)),
+            Point3::new(max2(high.x, p.x), max2(high.y, p.y), max2(high.z, p.z)),
+        )
+    });
+    let rational =
+        (1.0 + gamma(8)) * 2.0 * (half / (least + half)) * (high_corner - low_corner).length();
+    // The differences seen along `d`, each with a bound on its rounding.
+    let step = |p: Option<Point3>, q: Option<Point3>| {
+        let (p, q) = p.zip(q)?;
+        let s = q - p;
+        let flat = s - d * s.dot(d);
+        let error = step_within_rounding(p, q) + gamma(8) * s.length() + rational;
+        (flat.length() > error).then_some((flat, error))
+    };
+    let along_u: Option<Vec<(Vec3, f64)>> = (1..nu)
+        .flat_map(|u| (0..nv).map(move |v| (u, v)))
+        .map(|(u, v)| step(at(u - 1, v), at(u, v)))
+        .collect();
+    let along_v: Option<Vec<(Vec3, f64)>> = (0..nu)
+        .flat_map(|u| (1..nv).map(move |v| (u, v)))
+        .map(|(u, v)| step(at(u, v - 1), at(u, v)))
+        .collect();
+    let (Some(along_u), Some(along_v)) = (along_u, along_v) else {
+        return Ok(false);
+    };
+    let turn = |a: Vec3, b: Vec3| a.cross(b).dot(d);
+    // The u differences within a quarter turn of their mean direction span a cone narrower
+    // than half a turn, so its two outermost stand for all of them.
+    let mean = along_u
+        .iter()
+        .fold(Vec3::new(0.0, 0.0, 0.0), |sum, &(a, _)| {
+            sum + a * (1.0 / a.length())
+        });
+    let Some(&start) = along_u.first() else {
+        return Ok(false);
+    };
+    let (mut low, mut high) = (start.0, start.0);
+    // The most the direction of any one of them may be off: a short one inside the cone can be
+    // less certain than the outermost, so both of those are given all of it.
+    let mut spread = 0.0_f64;
+    for &(a, error) in &along_u {
+        spread = spread.max(error / a.length());
+        if a.dot(mean) <= error * mean.length() {
+            return Ok(false);
+        }
+        if turn(low, a) < 0.0 {
+            low = a;
+        }
+        if turn(high, a) > 0.0 {
+            high = a;
+        }
+    }
+    Ok([low, high].iter().all(|&a| {
+        along_v.iter().all(|&(b, eb)| {
+            let (la, lb) = (a.length(), b.length());
+            turn(a, b) > spread * la * lb + eb * la + MIN_SINE * la * lb
+        })
+    }))
 }
 
 /// Knot insertion preserves the surface and its parameterization. A high-degree
@@ -1071,6 +1231,14 @@ pub fn has_knot_multiplicity_greater_than_degree(b: &BSplineSurface) -> Result<b
 
 /// The Euclidean control point `Pw[i][j]` of `net` (`v_count` points per row).
 fn net_point(points: &[Point3], v_count: usize, i: i64, j: i64) -> Result<Point3> {
+    points
+        .get(net_index(v_count, i, j)?)
+        .copied()
+        .ok_or_else(|| invalid("control point index past the net"))
+}
+
+/// The index of control point `(i, j)` in a net stored row by row, `v_count` per row.
+fn net_index(v_count: usize, i: i64, j: i64) -> Result<usize> {
     let (Ok(i), Ok(j)) = (usize::try_from(i), usize::try_from(j)) else {
         return Err(invalid("control point index before the net"));
     };
@@ -1079,8 +1247,6 @@ fn net_point(points: &[Point3], v_count: usize, i: i64, j: i64) -> Result<Point3
     }
     i.checked_mul(v_count)
         .and_then(|x| x.checked_add(j))
-        .and_then(|x| points.get(x))
-        .copied()
         .ok_or_else(|| invalid("control point index past the net"))
 }
 
@@ -1291,17 +1457,60 @@ pub fn has_internal_pole(_k: &Kernel, _s: &Surface, b: &BSplineSurface, tol: f64
 }
 
 /// `SmBSplineSurface::HasDegenerateControlPointRow`: some interior row (or column) of
-/// control points has a box whose largest absolute coordinate
-/// (`SmExtent3d::GetMaxDimension`) is within `tol` (`<= 0`: `SM_ZONE_TOL_3D`).
-/// `false` without NURB.
+/// control points has a box whose longest side is within `tol` (`<= 0`:
+/// `SM_ZONE_TOL_3D`), and the surface has a point iso line there. `false` without NURB.
+///
+/// The box's size, not [`Extent3d::max_dimension`] (its largest absolute coordinate),
+/// so the verdict does not depend on where the row sits (#33735 entry 128).
+///
+/// Not upstream: a collapsed row is degenerate only when the surface collapses with it,
+/// that is when every row of the support of the iso line at some interior knot is
+/// collapsed (for a knot of multiplicity `m` the `degree + 1 - m` rows whose basis
+/// functions are not zero there; one row at a knot of multiplicity `degree`). A
+/// collapsed row elsewhere only steers the surface: the middle row of a quadratic loft
+/// through three concentric circles, the larger two at the ends, sits on the axis
+/// (`2 C(1/2) - (C(0) + C(1)) / 2`, the waist circle's double less the mean of the end
+/// ones) while every section is a circle of radius at least the waist's; a horn
+/// torus's tube meets its axis with its tangent row there, as does a pipe whose bend
+/// radius equals its profile's, and a Duffy pole chart of a surface with `S_u = S_v`
+/// at the pole. Upstream's check, measuring the box's largest coordinate, never saw
+/// these rows away from the origin. A run of `degree` collapsed rows across a simple
+/// knot collapses the iso line there, and is still degenerate.
+///
+/// Not upstream: with weights, collapsed support lines alone do not make the iso line a
+/// point. At a knot `t*` across the lines, the iso line is the rational B-spline curve
+/// with control points `C_k = sum_l N_l w_(k,l) P_(k,l) / sum_l N_l w_(k,l)` and weights
+/// `sum_l N_l w_(k,l)`, `l` over the support's lines, `N_l` their basis values at `t*`,
+/// `P_(k,l)` and `w_(k,l)` the `k`-th point of line `l` and its weight. With positive
+/// weights the curve is a point exactly when its control points coincide, so the
+/// support makes the iso line a point when the box of the `C_k` has no side longer
+/// than the tolerance. The test is conservative: the box of the control points bounds
+/// the curve's coordinate spans, not its arc length, and a point needs the whole box
+/// within the tolerance. The combination is taken on the offsets `P_(k,l) - P_ref` from
+/// a point of the support (its first line's first point), so that its rounding, and the
+/// verdict, do not depend on where the surface sits; and the box must be within the
+/// tolerance with a margin for that rounding, `(5 + 8 degree) EPSILON M`, `M` the largest
+/// coordinate of the support's points (derived where it is computed), so that a point
+/// verdict is certified: where the margin alone reaches the tolerance (`M` past about
+/// `1e8` for a cubic at the check's `1e-6`) the surface is not called degenerate. The
+/// margin is on this box only: the box test of each collapsed line stays as upstream's.
+/// Without weights (all 1) the `C_k` of collapsed lines always
+/// coincide; with them, lines collapsed onto different points give a curve between
+/// them wherever the weights' ratio changes along it, and the surface is regular there.
+///
+/// Not upstream: every interior row and every interior column is read. Upstream's loops
+/// run `while (... && bDegen)`, the flag carried from one line to the next and from the
+/// rows to the columns, so its scan stops at the first line that is not collapsed: it
+/// reads row 1 only (column 1 only when there is no interior row), and a pinch further
+/// on, or across the columns, is never seen (#34157).
 ///
 /// # Errors
 ///
 /// Those of the control net query.
 pub fn has_degenerate_control_point_row(b: &BSplineSurface, tol: f64) -> Result<bool> {
-    if b.gw_nurb().is_none() {
+    let Some(nurb) = b.gw_nurb() else {
         return Ok(false);
-    }
+    };
 
     let tolerance = if tol > 0.0 { tol } else { ZONE_TOL_3D };
 
@@ -1309,52 +1518,199 @@ pub fn has_degenerate_control_point_row(b: &BSplineSurface, tol: f64) -> Result<
     let pt = |i: i64, j: i64| net_point(&net.points, net.v_count, i, j);
     let i_n = count(net.u_count)? - 1; // max 1st index in PW
     let i_m = count(net.v_count)? - 1; // max 2nd index in PW
-    let mut row_box = Extent3d::new();
-    let mut degen = true;
+    let degree_u = count(b.degree(SurfParamType::U))?;
+    let degree_v = count(b.degree(SurfParamType::V))?;
 
-    let mut ii = 1;
-    while ii < i_n && degen {
-        let p = pt(ii, 0)?;
-        degen = true;
-        row_box.init();
-        row_box.add_point(p);
-        let mut jj = 1;
-        while jj <= i_m && degen {
-            let next = pt(ii, jj)?;
-            row_box.add_point(next);
-            if row_box.max_dimension() > tolerance {
-                degen = false;
+    // whether the control points `(i, j)` for `k` in `0..=last` (`at(k)` gives the
+    // index pair) all lie in a box no side of which is longer than the tolerance
+    let collapsed = |last: i64, at: &dyn Fn(i64) -> (i64, i64)| -> Result<bool> {
+        let (i, j) = at(0);
+        let mut row_box = Extent3d::new();
+        row_box.add_point(pt(i, j)?);
+        for k in 1..=last {
+            let (i, j) = at(k);
+            row_box.add_point(pt(i, j)?);
+            if row_box.size().max_dimension() > tolerance {
+                return Ok(false);
             }
-            jj += 1;
         }
-        if degen {
-            return Ok(degen);
+        Ok(true)
+    };
+    let row = |ii: i64| collapsed(i_m, &|jj| (ii, jj));
+    let column = |jj: i64| collapsed(i_n, &|ii| (ii, jj));
+
+    // the weight of control point `(i, j)`: 1 in a non-rational net, and for a
+    // non-rational point of a rational one (whose weight the net holds as 0)
+    let weight = |i: i64, j: i64| -> Result<f64> {
+        if net.weights.is_empty() {
+            return Ok(1.0);
         }
-        ii += 1;
+        let w = *net
+            .weights
+            .get(net_index(net.v_count, i, j)?)
+            .ok_or_else(|| invalid("control point index past the net"))?;
+        Ok(if w == 0.0 { 1.0 } else { w })
+    };
+    // whether the iso line supported by the collapsed lines from `lo` on, with basis
+    // values `n` at its knot, is one point: the box of its control points `C_k` (point
+    // `k` in `0..=last` of line `l` at `at(l, k)`) has no side longer than the tolerance;
+    // weights that are not positive leave the collapsed lines to decide, as without them;
+    // the `C_k` are taken as offsets from the first point of line `lo`, so that their
+    // rounding does not grow with the distance from the origin
+    let one_point = |lo: i64,
+                     n: &[f64],
+                     degree: i64,
+                     last: i64,
+                     at: &dyn Fn(i64, i64) -> (i64, i64)|
+     -> Result<bool> {
+        let (i, j) = at(lo, 0);
+        let reference = pt(i, j)?;
+        let mut largest = 0.0_f64; // the support's largest coordinate, `M`
+        let mut iso = Extent3d::new();
+        for k in 0..=last {
+            let (mut x, mut y, mut z, mut total) = (0.0, 0.0, 0.0, 0.0);
+            for (l, &n_l) in (lo..).zip(n) {
+                let (i, j) = at(l, k);
+                let p = pt(i, j)?;
+                largest = largest.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+                let nw = n_l * weight(i, j)?;
+                x += nw * (p.x - reference.x);
+                y += nw * (p.y - reference.y);
+                z += nw * (p.z - reference.z);
+                total += nw;
+            }
+            if total.is_nan() || total <= 0.0 {
+                return Ok(true);
+            }
+            iso.add_point(Point3::new(x / total, y / total, z / total));
+            if iso.size().max_dimension() > tolerance {
+                return Ok(false);
+            }
+        }
+        // the rounding of the C_k, in units of u = EPSILON / 2 times M (every
+        // coordinate within M, every offset within 2M, and the convex combination
+        // C_k too): each Euclidean point carries u (its division by the weight), so an
+        // offset 2u, plus u of its own 2M: 4; the products and the sums of the L lines
+        // (L <= degree) 2u(L + 1) on the numerator and as much again through the
+        // denominator and the division: 4L + 4; the basis values' relative error
+        // (degree levels of a product, a quotient and a sum each, 3 degree u) moves a
+        // convex combination of offsets at most 4M apart by 12 degree; the box's
+        // difference of two values within 2M, 2. Together at most 10 + 16 degree,
+        // that is (5 + 8 degree) EPSILON M. A box within the tolerance only after
+        // that margin is a certified point; where the margin alone reaches the
+        // tolerance no collapse can be certified.
+        let factor = u16::try_from(degree).map_or(f64::INFINITY, |d| 5.0 + 8.0 * f64::from(d));
+        let margin = factor * f64::EPSILON * largest;
+        Ok(iso.size().max_dimension() + margin <= tolerance)
+    };
+    let rows_point = |lo: i64, n: &[f64]| one_point(lo, n, degree_u, i_m, &|l, k| (l, k));
+    let columns_point = |lo: i64, n: &[f64]| one_point(lo, n, degree_v, i_n, &|l, k| (k, l));
+    let (_, mults_u) = b.knots(SurfParamType::U, None)?;
+    let (_, mults_v) = b.knots(SurfParamType::V, None)?;
+    // every interior row, then every interior column (upstream stops at the first line
+    // that is not collapsed, so it reads row 1 only)
+    for ii in 1..i_n {
+        if row(ii)?
+            && iso_line_collapses(
+                ii,
+                i_n,
+                degree_u,
+                nurb.u_knots(),
+                &mults_u,
+                &row,
+                &rows_point,
+            )?
+        {
+            return Ok(true);
+        }
     }
-
-    let mut jj = 1;
-    while jj < i_m && degen {
-        let p = pt(0, jj)?;
-        degen = true;
-        row_box.init();
-        row_box.add_point(p);
-        let mut ii = 1;
-        while ii <= i_n && degen {
-            let next = pt(ii, jj)?;
-            row_box.add_point(next);
-            if row_box.max_dimension() > tolerance {
-                degen = false;
-            }
-            ii += 1;
+    for jj in 1..i_m {
+        if column(jj)?
+            && iso_line_collapses(
+                jj,
+                i_m,
+                degree_v,
+                nurb.v_knots(),
+                &mults_v,
+                &column,
+                &columns_point,
+            )?
+        {
+            return Ok(true);
         }
-        if degen {
-            return Ok(degen);
-        }
-        jj += 1;
     }
 
     Ok(false)
+}
+
+/// Whether the collapsed control line `at` (of `0..=last`, `line(l)` telling whether line
+/// `l` is collapsed) makes an iso line of the surface a point: an interior knot of
+/// multiplicity `m` whose first index is `k` (of the knot vector `knots`, `mults` the
+/// multiplicities of its values, degree `degree`) has the lines `k + m - 1 - degree ..= k - 1`
+/// as the support of its iso line (the lines whose basis functions are not zero there; past `m = degree`,
+/// line `k - 1` on one side and line `k + m - 1 - degree` on the other), and that iso line
+/// is a point when every line of a support holding `at` is collapsed and, for a support of
+/// more than one line, `one_point(lo, n)` says the iso line is one point (`n` the basis
+/// values of lines `lo..=hi` at the knot).
+fn iso_line_collapses(
+    at: i64,
+    last: i64,
+    degree: i64,
+    knots: &[f64],
+    mults: &[usize],
+    line: &dyn Fn(i64) -> Result<bool>,
+    one_point: &dyn Fn(i64, &[f64]) -> Result<bool>,
+) -> Result<bool> {
+    let mut c = 0;
+    for (i, &m) in mults.iter().enumerate() {
+        let m = count(m)?;
+        c += m;
+        if i == 0 || i + 1 == mults.len() {
+            continue;
+        }
+        let k = c - m;
+        let (lo, hi) = (k + m - 1 - degree, k - 1);
+        let supports = if lo <= hi {
+            [(lo, hi), (lo, hi)]
+        } else {
+            [(hi, hi), (lo, lo)]
+        };
+        for (lo, hi) in supports {
+            if lo < 0 || hi > last || at < lo || at > hi {
+                continue;
+            }
+            let mut all = true;
+            for l in lo..=hi {
+                all &= line(l)?;
+            }
+            if all && (lo == hi || one_point(lo, &support_basis(knots, degree, k, lo, hi)?)?) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The basis values of degree `degree` of lines `lo..=hi` at knot index `k` of `knots`
+/// (the support of the iso line there, more than one line, so the knot's multiplicity is
+/// below the degree and its basis continuous).
+fn support_basis(knots: &[f64], degree: i64, k: i64, lo: i64, hi: i64) -> Result<Vec<f64>> {
+    let u = *usize::try_from(k)
+        .ok()
+        .and_then(|k| knots.get(k))
+        .ok_or_else(|| invalid("knot index past the knots"))?;
+    let p = usize::try_from(degree).map_err(|_| invalid("negative degree"))?;
+    let basis = KnotVector::from_slice(knots)?.basis_eval(p, u, Side::Left)?;
+    let first = count(basis.span)? - degree;
+    Ok((lo..=hi)
+        .map(|l| {
+            usize::try_from(l - first)
+                .ok()
+                .and_then(|i| basis.values.get(i))
+                .copied()
+                .unwrap_or(0.0)
+        })
+        .collect())
 }
 
 /// `SmPointGrid(sPoints, lRowSize, dTol3d, bClosedCol, bClosedRow, ...)` followed by
@@ -1382,7 +1738,15 @@ pub fn grid_has_non_monotonic_points(
     closed_col: bool,
     closed_row: bool,
 ) -> Result<bool> {
-    grid_non_monotonic(points, row_size, closed_col, closed_row, Zero::Absolute)
+    grid_non_monotonic(
+        points,
+        row_size,
+        closed_col,
+        closed_row,
+        Zero::Absolute,
+        Poles::default(),
+        0.0,
+    )
 }
 
 /// [`grid_has_non_monotonic_points`] taking a step for no step when it is within the
@@ -1419,7 +1783,15 @@ pub fn grid_has_non_monotonic_points_to_rounding(
     closed_col: bool,
     closed_row: bool,
 ) -> Result<bool> {
-    grid_non_monotonic(points, row_size, closed_col, closed_row, Zero::Rounding)
+    grid_non_monotonic(
+        points,
+        row_size,
+        closed_col,
+        closed_row,
+        Zero::Rounding,
+        Poles::default(),
+        0.0,
+    )
 }
 
 /// A bound on the rounding of the step from `p0` to `p1`, both Euclidean control points of
@@ -1470,21 +1842,101 @@ impl Zero {
     }
 }
 
+/// The end rows and columns of a net that are poles: every control point within a tolerance
+/// of the others. The surface is one point along such a line, so its steps are the noise of
+/// whatever made the net and carry no direction, however they compare with the rounding of
+/// their own points ([`Zero::Rounding`]): the corner patch of a shell, 3000 mm from the
+/// origin, has a pole whose five points alternate by 7.3e-12, sixteen units in the last
+/// place (tangency-labs/solidcraft#32234). An interior line within the tolerance is no
+/// pole; tests #2 and #3 speak for it, at the same tolerance and by the same box.
+///
+/// The surface along the line lies in the hull of its control points only where their weights
+/// are positive. With a zero or negative weight a line of close points can carry a long curve,
+/// so a line with such a weight, or one that is not finite, is no pole.
+#[derive(Clone, Copy, Default)]
+struct Poles {
+    /// The first and the last row.
+    rows: [bool; 2],
+    /// The first and the last column.
+    cols: [bool; 2],
+}
+
+impl Poles {
+    /// The poles of `net`: its end lines whose points lie in a box no side of which is
+    /// longer than `tol` and whose weights are finite and positive.
+    fn of(net: &ControlPointNet, tol: f64) -> Result<Self> {
+        let (rows, cols) = (net.u_count, net.v_count);
+        if rows == 0 || cols == 0 {
+            return Ok(Self::default());
+        }
+        let pole = |start: usize, step: usize, len: usize| -> Result<bool> {
+            let mut line = Extent3d::new();
+            for l in 0..len {
+                let at = start + l * step;
+                // (a non-rational net has no weights)
+                if net
+                    .weights
+                    .get(at)
+                    .is_some_and(|w| !w.is_finite() || *w <= 0.0)
+                {
+                    return Ok(false);
+                }
+                let p = net.points.get(at);
+                line.add_point(*p.ok_or_else(|| invalid("point grid index past the points"))?);
+            }
+            Ok(line.size().max_dimension() <= tol)
+        };
+        Ok(Self {
+            rows: [pole(0, 1, cols)?, pole((rows - 1) * cols, 1, cols)?],
+            cols: [pole(0, cols, rows)?, pole(cols - 1, cols, rows)?],
+        })
+    }
+
+    /// Whether row `i` of `count` is a pole.
+    const fn row(self, i: usize, count: usize) -> bool {
+        (self.rows[0] && i == 0) || (self.rows[1] && i + 1 == count)
+    }
+
+    /// Whether column `j` of `count` is a pole.
+    const fn col(self, j: usize, count: usize) -> bool {
+        (self.cols[0] && j == 0) || (self.cols[1] && j + 1 == count)
+    }
+}
+
 /// Test #5's turn between two successive differences that carry a direction.
 fn turns_back(v1: Vec3, v0: Vec3) -> bool {
     let ang_rad = v1.angle_between(v0).unwrap_or(0.0); // out: 0 to Pi
     rad_to_deg(ang_rad) > 170.0
 }
 
+/// Whether a closed line turns back at its seam, `last` being its last step and `first` its
+/// first, over a closing step `gap` that is only the line's closure (`None` where the closing
+/// step has no direction or is a step of the line, `first` then being that step). The turn
+/// between the two has to be a reversal, and one read through the gap as well: two turns that
+/// share a sharp corner at the seam between them pass with the gap as a step, and passing over
+/// it must not refuse them.
+fn seam_turns_back(first: Vec3, last: Vec3, gap: Option<Vec3>) -> bool {
+    turns_back(first, last) && gap.is_none_or(|gap| turns_back(gap, last) || turns_back(first, gap))
+}
+
 /// [`grid_has_non_monotonic_points`] over a way of recognising a step that carries no
 /// direction (`zero`), passing over such a step instead of making it the last difference
-/// where `zero` says so.
+/// where `zero` says so, and over the steps along the net's `poles`.
+///
+/// The step of a closed line from its last point to its first carries no direction where it
+/// is `seam_gap` or shorter: the tolerance the line was found closed within, 0 for none. A
+/// section whose end misses its start by a rounding error closes with a step of that error,
+/// which points any way, and read as a direction it refuses a sound loft. The turn between the
+/// steps on either side of the seam is still compared ([`seam_turns_back`]), so a `seam_gap`
+/// only ever passes more lines than 0 does.
 fn grid_non_monotonic(
     points: &[Point3],
     row_size: usize,
     closed_col: bool,
     closed_row: bool,
     zero: Zero,
+    poles: Poles,
+    seam_gap: f64,
 ) -> Result<bool> {
     if row_size == 0 {
         return Err(invalid("point grid row size is zero"));
@@ -1505,6 +1957,11 @@ fn grid_non_monotonic(
     let mut idx = 0;
     let mut ii = 0;
     while ii < row_cnt && monotonic_row {
+        if poles.row(ii, row_cnt) {
+            idx += row_size;
+            ii += 1;
+            continue;
+        }
         // pick iteration bounds for closed and open cases
         let (mut j0, mut j1) = if closed_row {
             (idx + row_size - 1, idx)
@@ -1515,6 +1972,8 @@ fn grid_non_monotonic(
         // get first point pair difference
         let mut vec0 = at(j1)? - at(j0)?;
         let mut zero0 = zero.is_zero(vec0, at(j0)?, at(j1)?);
+        let gap = (closed_row && !zero0 && vec0.length() <= seam_gap).then_some(vec0);
+        zero0 |= gap.is_some();
         let mut first_direction = (!zero0).then_some(vec0);
 
         // next row start
@@ -1558,7 +2017,10 @@ fn grid_non_monotonic(
             j1 += 1;
             j0 = j1 - 1;
         }
-        if closed_row && !zero0 && first_direction.is_some_and(|first| turns_back(first, vec0)) {
+        if closed_row
+            && !zero0
+            && first_direction.is_some_and(|first| seam_turns_back(first, vec0, gap))
+        {
             monotonic_row = false;
         }
         ii += 1;
@@ -1568,6 +2030,11 @@ fn grid_non_monotonic(
     let mut idx = 0;
     let mut jj = 0;
     while jj < col_cnt && monotonic_col {
+        if poles.col(jj, col_cnt) {
+            idx += 1;
+            jj += 1;
+            continue;
+        }
         // pick iteration bounds for closed and open cases
         let (mut i0, mut i1) = if closed_col {
             ((idx + size).wrapping_sub(row_size), idx)
@@ -1578,6 +2045,8 @@ fn grid_non_monotonic(
         // get first point pair difference
         let mut vec0 = at(i1)? - at(i0)?;
         let mut zero0 = zero.is_zero(vec0, at(i0)?, at(i1)?);
+        let gap = (closed_col && !zero0 && vec0.length() <= seam_gap).then_some(vec0);
+        zero0 |= gap.is_some();
         let mut first_direction = (!zero0).then_some(vec0);
 
         // next col start
@@ -1616,7 +2085,10 @@ fn grid_non_monotonic(
             i1 += row_size;
             i0 = i1 - row_size;
         }
-        if closed_col && !zero0 && first_direction.is_some_and(|first| turns_back(first, vec0)) {
+        if closed_col
+            && !zero0
+            && first_direction.is_some_and(|first| seam_turns_back(first, vec0, gap))
+        {
             monotonic_row = false;
         }
         jj += 1;
@@ -1790,8 +2262,200 @@ fn plane_of(s: &Surface) -> Result<&Plane> {
     }
 }
 
+/// Certified O(1), zero-allocation validity proof for a clean `Plane` that already carries
+/// its 2×2 clamped degree-(1,1) non-rational NURB (`p.base().gw_nurb().is_some()`).
+///
+/// Returns `Ok(true)` only when every test of `SmSurface::AssertValid`,
+/// `SmBSplineSurface::AssertValid`, `SmAxis2Placement::AssertValid`, and
+/// `SmPlane::AssertValid` is mathematically guaranteed to pass without mutation; otherwise
+/// returns `Ok(false)` so the caller runs the full validator verbatim.
+fn clean_plane_with_nurb_valid(k: &Kernel, s: &Surface, p: &Plane) -> Result<bool> {
+    let Some(nurb) = p.base().gw_nurb() else {
+        return Ok(false);
+    };
+    // SmSurface test 0: owner type
+    let owner_ok = s.owner().is_none_or(|o| {
+        matches!(
+            o.type_code,
+            FACE_TYPE
+                | OFFSET_SURFACE_TYPE
+                | CRV_ON_SURF_TYPE
+                | TANGENT_FIELD_TYPE
+                | SRF_IN_VOLUME_TYPE
+        )
+    });
+    if !owner_ok {
+        return Ok(false);
+    }
+
+    // SmAxis2Placement tests 0..=2: finite orthonormal x/y axes
+    let pos = p.position();
+    let origin = pos.origin();
+    let x = pos.x_axis();
+    let y = pos.y_axis();
+    let finite_bounded = |v: Vec3| {
+        v.x.is_finite()
+            && v.y.is_finite()
+            && v.z.is_finite()
+            && v.x.abs() < 1.0e140
+            && v.y.abs() < 1.0e140
+            && v.z.abs() < 1.0e140
+    };
+    if !finite_bounded(origin) || !finite_bounded(x) || !finite_bounded(y) {
+        return Ok(false);
+    }
+    if x.dot(y).abs() >= EFF_ZERO
+        || (x.dot(x) - 1.0).abs() >= EFF_ZERO
+        || (y.dot(y) - 1.0).abs() >= EFF_ZERO
+    {
+        return Ok(false);
+    }
+
+    // SmPlane tests 0, 1, 3, 4: positive finite analytic domain and UV scales
+    let anal = p.step_uv_domain();
+    let scale = p.uv_scale();
+    let anal_u_len = anal.x_length();
+    let anal_v_len = anal.y_length();
+    if !(anal.u_min().is_finite()
+        && anal.u_max().is_finite()
+        && anal.v_min().is_finite()
+        && anal.v_max().is_finite()
+        && anal_u_len.is_finite()
+        && anal_v_len.is_finite()
+        && anal_u_len > EFF_ZERO
+        && anal_v_len > EFF_ZERO
+        && scale.x.is_finite()
+        && scale.y.is_finite()
+        && scale.x > EFF_ZERO
+        && scale.y > EFF_ZERO)
+    {
+        return Ok(false);
+    }
+
+    // Single-span clamped degree-(1,1) 2×2 non-rational NURB ->
+    //   * SmBSplineSurface test 0 (has NURB), test 1 (knot mult <= deg+1, no interior knots),
+    //     test 2 (no interior knots -> no internal pole), test 3 (2×2 -> no interior row/col),
+    //     test 5 (2×2 open net -> 1 step per line -> strictly monotone) all pass.
+    //   * SmSurface test 4 (no interior knots -> C_inf >= G1) passes.
+    if nurb.p() != 1 || nurb.q() != 1 || nurb.n() != 1 || nurb.m() != 1 {
+        return Ok(false);
+    }
+    let u_knots = nurb.u_knots();
+    let v_knots = nurb.v_knots();
+    let (&[u0, u0b, u1a, u1], &[v0, v0b, v1a, v1]) = (u_knots, v_knots) else {
+        return Ok(false);
+    };
+    if !(u0.is_finite()
+        && u1.is_finite()
+        && v0.is_finite()
+        && v1.is_finite()
+        && u0 == u0b
+        && u1a == u1
+        && u0 < u1
+        && v0 == v0b
+        && v1a == v1
+        && v0 < v1)
+    {
+        return Ok(false);
+    }
+
+    // SmPlane test 2: natural NURB domain matches analytic domain within EFF_ZERO
+    let natural = Extent2d::from_bounds(u0, v0, u1, v1);
+    if !natural.are_equal(&anal, EFF_ZERO) {
+        return Ok(false);
+    }
+
+    // All 4 control points: non-rational, finite, bounded, matching analytic corners within
+    // scaled_zero (SmPlane test 5 checks (u0,v0) and (u1,v1); checking all 4 also certifies
+    // exact rectangle geometry for SmSurface tests 1, 2, 3, 5, 6 and closure in test 5/6).
+    let (Ok(c00), Ok(c01), Ok(c10), Ok(c11)) = (
+        nurb.cpt(0, 0),
+        nurb.cpt(0, 1),
+        nurb.cpt(1, 0),
+        nurb.cpt(1, 1),
+    ) else {
+        return Ok(false);
+    };
+    let mut max_coord = 0.0_f64;
+    let corners = [
+        (Point2::new(u0, v0), c00),
+        (Point2::new(u0, v1), c01),
+        (Point2::new(u1, v0), c10),
+        (Point2::new(u1, v1), c11),
+    ];
+    for (uv, cp) in corners {
+        if cp.w != crate::nurbs::math::NOW {
+            return Ok(false);
+        }
+        let nurb_pt = Point3::new(cp.x, cp.y, cp.z);
+        if !finite_bounded(nurb_pt) {
+            return Ok(false);
+        }
+        let anal_pt = p.evaluate_point(uv);
+        if !finite_bounded(anal_pt) {
+            return Ok(false);
+        }
+        let scaled_zero = EFF_ZERO * (1.0 + anal_pt.max_dimension());
+        if !anal_pt.closer_than(scaled_zero, nurb_pt) {
+            return Ok(false);
+        }
+        max_coord = max_coord
+            .max(nurb_pt.max_dimension())
+            .max(anal_pt.max_dimension());
+    }
+
+    // Conservative tolerance floor covering SmSurface tests 1, 2, 3, 5, 6 and
+    // SmBSplineSurface closure/degeneracy queries: every side must strictly exceed 100× it.
+    let face_z = s.face_zone_tol_3d()?.unwrap_or(0.0);
+    let a_tol = surface_approx_tol(k, s)?;
+    let z_sys = zone_tol_3d(k, SmallTopoType::NormalSize);
+    let x_tol = xsect_tol_3d_from_zones(k, z_sys, z_sys);
+    if !(face_z.is_finite()
+        && face_z >= 0.0
+        && a_tol.is_finite()
+        && z_sys.is_finite()
+        && x_tol.is_finite())
+    {
+        return Ok(false);
+    }
+    let safe_tol = EFF_ZERO_DEG
+        .max(ZONE_TOL_3D)
+        .max(z_sys)
+        .max(x_tol)
+        .max(face_z)
+        .max(a_tol);
+    let min_side = 100.0 * (safe_tol + EFF_ZERO * (1.0 + max_coord));
+    let u_len_3d = anal_u_len * scale.x;
+    let v_len_3d = anal_v_len * scale.y;
+    if !(u_len_3d.is_finite() && v_len_3d.is_finite() && u_len_3d > min_side && v_len_3d > min_side)
+    {
+        return Ok(false);
+    }
+    let p00 = Point3::new(c00.x, c00.y, c00.z);
+    let p01 = Point3::new(c01.x, c01.y, c01.z);
+    let p10 = Point3::new(c10.x, c10.y, c10.z);
+    let p11 = Point3::new(c11.x, c11.y, c11.z);
+    if p00.distance(p10) <= min_side
+        || p01.distance(p11) <= min_side
+        || p00.distance(p01) <= min_side
+        || p10.distance(p11) <= min_side
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// `SmPlane::AssertValid`.
 fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bool> {
+    let p = plane_of(s)?;
+    if k.memoize_curve_caches && r.bases() && clean_plane_with_nurb_valid(k, s, p)? {
+        k.check_cancelled("surface::surface::assert_valid")?;
+        if let Some(l) = r.list.as_deref_mut() {
+            l.set_last_add(false);
+        }
+        return Ok(true);
+    }
+
     let mut rtn = true;
 
     rtn &= if r.bases() {
@@ -1800,7 +2464,6 @@ fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<b
         true
     };
 
-    let p = plane_of(s)?;
     rtn &= placement_assert_valid(p.position(), r)?;
 
     let anal = p.step_uv_domain();
@@ -1839,7 +2502,12 @@ fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<b
         ] {
             let anal_pt = s.evaluate_point(k, uv)?;
             let nurb_pt = p.base().evaluate_point(uv)?;
-            let scaled_zero = EFF_ZERO * (1.0 + anal_pt.max_dimension());
+            // Not upstream (solidcraft#32209): both points are sums from the plane's origin, so a
+            // point near zero on a plane whose origin is far from it carries the rounding of
+            // those sums, more than its own size shows.
+            let origin = p.position().origin();
+            let size = origin.max_dimension() + anal_pt.distance(origin);
+            let scaled_zero = contact_reach(EFF_ZERO * (1.0 + anal_pt.max_dimension()), size);
             rtn &= r.report(
                 PLANE_TYPE,
                 5,
@@ -1975,7 +2643,11 @@ fn revolution_generator_samples(
         };
         let raw = gen_b.evaluate_point(ivl.evaluate(param))?;
         let (d_r, _) = line_point_distance(o, z, raw);
-        let p = raw - d_r * x + d_r * (cos * x + sin * y);
+        // the generator turned about the axis from where it lies, as the evaluation turns it
+        // (not upstream, which takes it to lie along the placement's X axis)
+        let (along_x, along_y) = ((raw - o).dot(x), (raw - o).dot(y));
+        let p = raw - (along_x * x + along_y * y)
+            + (along_x * (cos * x + sin * y) + along_y * (cos * y - sin * x));
         *slot = p;
         if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && d_r.is_finite() {
             if ii == 0 {
@@ -2319,6 +2991,27 @@ fn no_tangent_along(k: &Kernel, gen: &Curve, extrusion_vec: Vec3, tol: f64) -> R
     }
 }
 
+/// The angle (degrees) by which the STEP angle `step_deg` of a circle or ellipse may come
+/// back changed from its NURB parameter; `0` for every other generator, whose conversion goes
+/// through no point. Not upstream.
+///
+/// The way back reads the angle from the NURB's point, whose coordinates are rounded at their
+/// own size, however small the arc is. An error `e` of the point turns the angle by up to
+/// `e / r` radians, `r` the smaller radius (`d theta = (x dy - y dx) / r^2`). `e` is the
+/// coordinate-aware zero `SM_EFF_ZERO (1 + |p|)`, within which the conversion itself takes two
+/// points for one ([`crate::curve::ellipse::PolarConversion::convert_to_nurbs_parameter`]).
+fn arc_angle_rounding(gen: Option<&Curve>, step_deg: f64) -> f64 {
+    let Some(CurveKind::Ellipse(arc)) = gen.map(Curve::kind) else {
+        return 0.0;
+    };
+    let radius = min2(arc.radius_x.abs(), arc.radius_y.abs());
+    if radius > 0.0 {
+        EFF_ZERO * (1.0 + arc.step_point(step_deg).max_dimension()) / radius * 180.0 / PI
+    } else {
+        0.0
+    }
+}
+
 /// `SmSurfOfExtrusion::AssertValid`.
 #[allow(clippy::too_many_lines)]
 fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bool> {
@@ -2402,10 +3095,11 @@ fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>)
                 let nurb_uv = s.convert_uv_from_step_to_nurbs(k, step_uv)?;
                 let test_step_uv = s.convert_uv_from_nurbs_to_step(k, nurb_uv)?;
 
-                let good_u = is_zero_to_tol(step_uv.x - test_step_uv.x, tol_u);
+                let turn_tol = tol_u + arc_angle_rounding(extrusion_of(s)?.gen_curve(), step_uv.x);
+                let good_u = is_zero_to_tol(step_uv.x - test_step_uv.x, turn_tol);
                 let good_v = is_zero_to_tol(step_uv.y - test_step_uv.y, tol_v);
                 if !good_u || !good_v {
-                    rtn &= r.report(CLASS, 5, 0, good_u, tol_u, step_uv.x - test_step_uv.x)?;
+                    rtn &= r.report(CLASS, 5, 0, good_u, turn_tol, step_uv.x - test_step_uv.x)?;
                     rtn &= r.report(CLASS, 5, 0, good_v, tol_v, step_uv.y - test_step_uv.y)?;
                 }
 
@@ -2472,14 +3166,39 @@ fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>)
         // m_vCurvePoint = Point on line, m_vCurveVec = Line Tangent
         let (dist, _) = line_point_distance(lin.line_point, lin.line_tangent, curve_point);
         let (parallel, off) = parallel_angle(angle_or_zero(lin.line_tangent, curve_vec));
-        rtn &= r.report(CLASS, 11, 0, is_zero_to_tol(dist, EFF_ZERO), EFF_ZERO, dist)?;
+        // Not upstream (WR-511, #34632): coordinate-aware zero matching Test #8 above,
+        // where upstream's unscaled EFF_ZERO (1e-12) is under 1 ULP at 30 m coordinates.
+        let point_tol = EFF_ZERO
+            * (1.0
+                + curve_point
+                    .max_dimension()
+                    .max(lin.line_point.max_dimension()));
+        rtn &= r.report(
+            CLASS,
+            11,
+            0,
+            is_zero_to_tol(dist, point_tol),
+            EFF_ZERO,
+            dist,
+        )?;
         rtn &= r.report(CLASS, 12, 0, parallel, EFF_ZERO_RAD, off)?;
     } else if planar.is_planar {
         // m_vCurvePoint = Point on Plane, m_vCurveVec = Plane Normal
         let dist = plane_point_distance(planar.point, planar.normal, curve_point)
             .map_err(|_| invalid("plane distance not computed (uninitialised upstream)"))?;
         let (parallel, off) = parallel_angle(angle_or_zero(planar.normal, curve_vec));
-        rtn &= r.report(CLASS, 9, 0, is_zero_to_tol(dist, EFF_ZERO), EFF_ZERO, dist)?;
+        // Not upstream: the coordinate-aware zero of test 8. A moved surface's point and the
+        // plane found again from its moved generator are each rounded at their coordinates.
+        let plane_tol =
+            EFF_ZERO * (1.0 + max2(curve_point.max_dimension(), planar.point.max_dimension()));
+        rtn &= r.report(
+            CLASS,
+            9,
+            0,
+            is_zero_to_tol(dist, plane_tol),
+            plane_tol,
+            dist,
+        )?;
         rtn &= r.report(CLASS, 10, 0, parallel, EFF_ZERO_RAD, off)?;
     }
 
@@ -2886,7 +3605,334 @@ mod tests {
         Surface::from(BSplineSurface::from_nurb(nurb, false))
     }
 
+    /// The biquadratic Bezier patch with the 3 x 3 control points `pts` (row `i` = u).
+    fn biquadratic(pts: &[[f64; 3]; 9]) -> BSplineSurface {
+        let k = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| {
+                        let c = pts[i * 3 + j];
+                        CPoint::new(c[0], c[1], c[2], NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let nurb = NlSurface::new(net, 2, 2, k.to_vec(), k.to_vec()).unwrap();
+        BSplineSurface::from_nurb(nurb, false)
+    }
+
+    /// #33735 entry 128: whether an interior row of control points is degenerate
+    /// depends on the row's extent, not on where the row sits. Collapsed rows far
+    /// from the origin that make an iso line a point are degenerate; a row spanning more than `tol` is not, even
+    /// when every coordinate in it is within `tol` of zero.
+    #[test]
+    fn degenerate_control_point_row_ignores_placement() {
+        let tol = 1e-3;
+
+        // Interior rows (u indices 1 and 2, the support of the quadratic's interior
+        // knot) collapsed onto one point at (1000, 1000, 1000): the iso line there is
+        // that point.
+        let c = 1000.0;
+        let far = quadratic_rows(&[
+            [
+                [c - 10.0, c - 10.0, c],
+                [c - 10.0, c, c],
+                [c - 10.0, c + 10.0, c],
+            ],
+            [[c, c, c]; 3],
+            [[c, c, c]; 3],
+            [
+                [c + 10.0, c - 10.0, c],
+                [c + 10.0, c, c],
+                [c + 10.0, c + 10.0, c],
+            ],
+        ]);
+        assert!(has_degenerate_control_point_row(&far, tol).unwrap());
+
+        // A small net around the origin: the interior row and column each span
+        // 1.8 * tol, every coordinate is within 0.9 * tol of zero.
+        let d = 0.9 * tol;
+        let mut small = [[0.0; 3]; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                small[i * 3 + j] = [d * (j as f64 - 1.0), d * (i as f64 - 1.0), 0.0];
+            }
+        }
+        assert!(!has_degenerate_control_point_row(&biquadratic(&small), tol).unwrap());
+    }
+
+    /// The quadratic-by-quadratic patch with the control rows `rows` (each 3 points
+    /// across v), clamped uniform knots along u.
+    fn quadratic_rows(rows: &[[[f64; 3]; 3]]) -> BSplineSurface {
+        let spans = rows.len() - 2;
+        let mut ku = vec![0.0; 3];
+        ku.extend((1..spans).map(|s| s as f64 / spans as f64));
+        ku.extend([1.0; 3]);
+        quadratic_rows_knots(rows, ku)
+    }
+
+    /// [`quadratic_rows`] with the knots `ku` along u.
+    fn quadratic_rows_knots(rows: &[[[f64; 3]; 3]], ku: Vec<f64>) -> BSplineSurface {
+        let kv = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| CPoint::new(c[0], c[1], c[2], NOW))
+                    .collect()
+            })
+            .collect();
+        let nurb = NlSurface::new(net, 2, 2, ku, kv).unwrap();
+        BSplineSurface::from_nurb(nurb, false)
+    }
+
+    /// A row collapsed beside a pole row is the pole's fan, not a degenerate row: the
+    /// horn torus's quarter tube from its outer top to where it touches the axis (major
+    /// = minor = 1, axis z through the origin, the sweep a quarter turn about it) has
+    /// its pole row on the axis at the origin and its middle row, the tube's tangent
+    /// control point, on the axis at (0, 0, 1). The swept turns of a round about a boss
+    /// are such tori. A run of collapsed rows through a whole span (here the first
+    /// three of four rows of a quadratic) leaves that span a curve, and stays
+    /// degenerate; so does a collapsed row the surface passes through (at a knot of
+    /// multiplicity equal to the degree).
+    #[test]
+    fn a_pole_fan_is_not_a_degenerate_row() {
+        let tol = 1e-6;
+        // rows: the tube's top (ρ = 1, h = 1), its tangent point on the axis (0, 1),
+        // the pole (0, 0); across each, a quarter circle of radius ρ about z
+        let ring = |rho: f64, h: f64| [[rho, 0.0, h], [rho, rho, h], [0.0, rho, h]];
+        let horn_quarter = quadratic_rows(&[ring(1.0, 1.0), ring(0.0, 1.0), ring(0.0, 0.0)]);
+        assert!(!has_degenerate_control_point_row(&horn_quarter, tol).unwrap());
+        // the same tube run the other way: the pole row first
+        let from_pole = quadratic_rows(&[ring(0.0, 0.0), ring(0.0, 1.0), ring(1.0, 1.0)]);
+        assert!(!has_degenerate_control_point_row(&from_pole, tol).unwrap());
+        // three collapsed rows of a quadratic: the first span is a curve
+        let span = quadratic_rows(&[
+            ring(0.0, 0.0),
+            ring(0.0, 1.0),
+            ring(0.0, 2.0),
+            ring(1.0, 3.0),
+        ]);
+        assert!(has_degenerate_control_point_row(&span, tol).unwrap());
+        // a collapsed row the surface passes through (a double knot of a quadratic
+        // there): the surface pinches to a point between two rings
+        let pinched = quadratic_rows_knots(
+            &[
+                ring(1.0, 0.0),
+                ring(0.0, 1.0),
+                ring(0.0, 2.0),
+                ring(1.0, 3.0),
+                ring(1.0, 4.0),
+            ],
+            vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        );
+        assert!(has_degenerate_control_point_row(&pinched, tol).unwrap());
+    }
+
+    /// A collapsed middle row of a single quadratic span is not a degenerate row: the
+    /// quadratic loft through the circles of radius 20, 10, 20 at z = 0, 20, 40 (the
+    /// kernel rig's ladder case `007-loft-three-circles`) interpolates its middle
+    /// section, so its middle control row is `2 C(1/2) - (C(0) + C(1)) / 2`: every
+    /// point of it at (0, 0, 20), on the axis, while each section is a circle of
+    /// radius `r(t) = 20 (1 - t)^2 + 20 t^2 >= 10`. No iso line of the surface is a
+    /// point, so the surface is regular; the row only steers it. Away from the origin,
+    /// as here, upstream's check (the box's largest coordinate) passed it too.
+    #[test]
+    fn a_collapsed_row_inside_a_span_is_not_degenerate() {
+        let tol = ZONE_TOL_3D / 10.0;
+        let ring = |rho: f64, h: f64| [[rho, 0.0, h], [rho, rho, h], [0.0, rho, h]];
+        let waist = quadratic_rows(&[ring(20.0, 0.0), ring(0.0, 20.0), ring(20.0, 40.0)]);
+        assert!(!has_degenerate_control_point_row(&waist, tol).unwrap());
+    }
+
+    /// The B-spline surface of degrees `p`, `q` over the knots `ku`, `kv` with the
+    /// control rows `rows` (row `i` = u, each across v).
+    fn net_surface(
+        p: usize,
+        q: usize,
+        ku: &[f64],
+        kv: &[f64],
+        rows: &[Vec<[f64; 3]>],
+    ) -> BSplineSurface {
+        let net = rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| CPoint::new(c[0], c[1], c[2], NOW))
+                    .collect()
+            })
+            .collect();
+        let nurb = NlSurface::new(net, p, q, ku.to_vec(), kv.to_vec()).unwrap();
+        BSplineSurface::from_nurb(nurb, false)
+    }
+
+    /// #34157: every interior row and column is read, not only the first row. The
+    /// scan stopped at the first row that was not collapsed, so a pinch further on, or
+    /// across the columns, was never seen.
+    #[test]
+    fn a_degenerate_row_past_the_first_or_a_column_is_found() {
+        let tol = 1e-6;
+        let ring = |rho: f64, h: f64| vec![[rho, 0.0, h], [rho, rho, h], [0.0, rho, h]];
+        let ku = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let k3 = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+
+        // the surface pinches to a point at its double knot, through row 2; row 1 is
+        // a ring
+        let pinched_row = net_surface(
+            2,
+            2,
+            &ku,
+            &k3,
+            &[
+                ring(1.0, 0.0),
+                ring(1.0, 1.0),
+                ring(0.0, 2.0),
+                ring(1.0, 3.0),
+                ring(1.0, 4.0),
+            ],
+        );
+        assert!(has_degenerate_control_point_row(&pinched_row, tol).unwrap());
+
+        // the same pinch across v: column 2 collapsed onto (2, 0, 0), each row dipping
+        // to it, so no interior row is collapsed
+        let width = [1.0, 1.0, 0.0, 1.0, 1.0];
+        let rows: Vec<Vec<[f64; 3]>> = (0..3)
+            .map(|i| {
+                (0..5)
+                    .map(|j| [j as f64, f64::from(i) * width[j], 0.0])
+                    .collect()
+            })
+            .collect();
+        let pinched_column = net_surface(2, 2, &k3, &ku, &rows);
+        assert!(has_degenerate_control_point_row(&pinched_column, tol).unwrap());
+
+        // a plain grid with the same knots has no degenerate row or column
+        let rows: Vec<Vec<[f64; 3]>> = (0..5)
+            .map(|i| (0..5).map(|j| [f64::from(j), f64::from(i), 0.0]).collect())
+            .collect();
+        let grid = net_surface(2, 2, &ku, &ku, &rows);
+        assert!(!has_degenerate_control_point_row(&grid, tol).unwrap());
+    }
+
+    /// A rational net of lines across the knots `knots` (degree `degree`), each line 3
+    /// points along a single quadratic span: line `l` is `lines[l] = (x, collapsed, w)`,
+    /// its points (x, 0, 0) when `collapsed`, else (x, k, 0) for point `k`, with the
+    /// weights `w`, the whole net moved by `offset`. `transpose` makes the lines rows
+    /// instead of columns.
+    fn rational_lines(
+        degree: usize,
+        knots: &[f64],
+        lines: &[(f64, bool, [f64; 3])],
+        offset: [f64; 3],
+        transpose: bool,
+    ) -> BSplineSurface {
+        let k3 = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let point = |k: usize, l: usize| {
+            let (x, collapsed, w) = lines[l];
+            let y = if collapsed { 0.0 } else { k as f64 };
+            let p = [x + offset[0], y + offset[1], offset[2]];
+            CPoint::new(p[0] * w[k], p[1] * w[k], p[2] * w[k], w[k])
+        };
+        let (rows, cols) = if transpose {
+            (lines.len(), 3)
+        } else {
+            (3, lines.len())
+        };
+        let net = (0..rows)
+            .map(|r| {
+                (0..cols)
+                    .map(|c| if transpose { point(c, r) } else { point(r, c) })
+                    .collect()
+            })
+            .collect();
+        let nurb = if transpose {
+            NlSurface::new(net, degree, 2, knots.to_vec(), k3.to_vec())
+        } else {
+            NlSurface::new(net, 2, degree, k3.to_vec(), knots.to_vec())
+        };
+        BSplineSurface::from_nurb(nurb.unwrap(), false)
+    }
+
+    /// Collapsed support lines make the iso line a point only when its control points
+    /// `C_k = sum_l N_l w_(k,l) P_l / sum_l N_l w_(k,l)` coincide. A quadratic with a
+    /// simple knot at 1/2 (basis values 1/2, 1/2 there), its lines 1 and 2 collapsed onto
+    /// (1, 0, 0) and (2, 0, 0), line 2's weights `w`: `x_k = (1 + 2 w_k) / (1 + w_k)`.
+    /// Weights 1, 2, 3 give 1.5, 5/3, 1.75, a segment, and the surface is regular there;
+    /// weights 2, 2, 2 give 5/3 throughout, a point; lines collapsed onto one point make a
+    /// point whatever their weights. A cubic with a simple knot at 1/2 (basis values `a`,
+    /// `b`, `a`), its lines 1, 2, 3 collapsed onto x = 0, 1, 2 with weights `1 + k`, 1,
+    /// `1 + k`: `x_k = (b + 2 a (1 + k)) / (2 a (1 + k) + b) = 1`, a point, though the
+    /// points differ and the weight profiles are not proportional (`a = 1/4`, `b = 1/2`).
+    /// Line 3 moved to `2 + d` spreads the `x_k` by `d / 8`: 4 tol is not a point,
+    /// tol / 4 is. Moved by (1e6, -1e6, 1e6) (every coordinate an integer, so exact; far
+    /// inside `limits::MAX_COORDINATE_MAGNITUDE`, 1e150), the verdicts stay: the cubic's
+    /// rounding margin there is 29 EPSILON 1e6, about 6.4e-9, under a hundredth of tol.
+    /// Moved by (1e9, -1e9, 1e9) the margin is about 6.4e-6, past tol: the collapse can no
+    /// longer be certified, and the surface is not called degenerate.
+    #[test]
+    fn collapsed_lines_with_unlike_weights_are_not_a_degenerate_row() {
+        let tol = 1e-6;
+        let quadratic = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        let cubic = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let one = [1.0; 3];
+        let rising = [1.0, 2.0, 3.0];
+        // (as columns, as rows)
+        let far = [1e6, -1e6, 1e6];
+        let moved =
+            |degree: usize, knots: &[f64], lines: &[(f64, bool, [f64; 3])], offset: [f64; 3]| {
+                [false, true].map(|transpose| {
+                    let s = rational_lines(degree, knots, lines, offset, transpose);
+                    has_degenerate_control_point_row(&s, tol).unwrap()
+                })
+            };
+        let verdicts = |degree: usize, knots: &[f64], lines: &[(f64, bool, [f64; 3])]| {
+            moved(degree, knots, lines, [0.0; 3])
+        };
+        let two_lines = |x2: f64, w2: [f64; 3]| {
+            [
+                (0.0, false, one),
+                (1.0, true, one),
+                (x2, true, w2),
+                (3.0, false, one),
+            ]
+        };
+        let two = |x2: f64, w2: [f64; 3]| verdicts(2, &quadratic, &two_lines(x2, w2));
+        assert_eq!(two(2.0, rising), [false, false], "a segment");
+        assert_eq!(two(2.0, [2.0; 3]), [true, true], "proportional weights");
+        assert_eq!(two(1.0, rising), [true, true], "one point");
+        let three_lines = |x3: f64| {
+            [
+                (-1.0, false, one),
+                (0.0, true, rising),
+                (1.0, true, one),
+                (x3, true, rising),
+                (3.0, false, one),
+            ]
+        };
+        let three = |x3: f64| verdicts(3, &cubic, &three_lines(x3));
+        assert_eq!(three(2.0), [true, true], "three lines, balanced weights");
+        assert_eq!(three(2.0 + 32.0 * tol), [false, false], "spread 4 tol");
+        assert_eq!(three(2.0 + 2.0 * tol), [true, true], "spread tol / 4");
+        assert_eq!(
+            moved(3, &cubic, &three_lines(2.0), far),
+            [true, true],
+            "three lines, far from the origin"
+        );
+        assert_eq!(
+            moved(3, &cubic, &three_lines(2.0), [1e9, -1e9, 1e9]),
+            [false, false],
+            "three lines, too far from the origin to certify"
+        );
+        assert_eq!(
+            moved(2, &quadratic, &two_lines(2.0, rising), far),
+            [false, false],
+            "a segment, far from the origin"
+        );
+    }
+
     use crate::curve::curve::Curve;
+    use crate::curve::ellipse::{Ellipse, EllipseOptions};
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;
     use crate::nurbs::b_spline_curve::p2::ControlPointForm;
@@ -3705,6 +4751,200 @@ mod tests {
         assert!(fails_net_fold_test(&k, &folded).unwrap());
     }
 
+    /// tangency-labs/solidcraft#36482: a steep bump over a flat square turns the control lines
+    /// through it by 180 - 2 atan(1 / 20) = 174.3 degrees at its top, more than test #5's 170.
+    /// The control points are over (i, j), so x = 3u and y = 3v: the surface is the graph of a
+    /// height over the plane and nowhere folds. With the point also moved back past its
+    /// neighbour (x from 1 to -1, the step from x = 0 then pointing backwards) it is no longer
+    /// proved so, and fails as before.
+    #[test]
+    fn issue_36482_a_steep_bump_over_a_plane_is_not_a_fold() {
+        let k = Kernel::default();
+        let mut pts = Vec::new();
+        for i in 0..4 {
+            for j in 0..4 {
+                pts.push([f64::from(i), f64::from(j), 0.0]);
+            }
+        }
+        pts[4 + 1] = [1.0, 1.0, 20.0];
+        let bump = bspline(3, 3, &BEZ3, &BEZ3, &pts);
+        assert_eq!(failed_tests(&k, &bump), (true, vec![]));
+        assert!(!fails_net_fold_test(&k, &bump).unwrap());
+        pts[4 + 1] = [-1.0, 1.0, 20.0];
+        let folded = bspline(3, 3, &BEZ3, &BEZ3, &pts);
+        assert!(fails_net_fold_test(&k, &folded).unwrap());
+    }
+
+    /// tangency-labs/solidcraft#36482: Boundary Surface stores its crowned sheets as rational,
+    /// with weights that are 1 up to rounding. The bump of
+    /// `issue_36482_a_steep_bump_over_a_plane_is_not_a_fold`, moved 10000 mm from the origin,
+    /// with weights 1 - 2^-52, 1 and 1 + 2^-52: `D` = 2^-52 and the net's box has diagonal
+    /// sqrt(9 + 9 + 400) = 20.4, so a step is moved by 2 D R = 9e-15 at most against its
+    /// length of 1 mm: still proved to lie over the plane. With the raised point's weight 2,
+    /// `D` = 1/3 and 2 D R = 13.6 mm, more than the step: not decided here.
+    #[test]
+    fn issue_36482_weights_equal_up_to_rounding_are_proved_over_the_plane() {
+        let k = Kernel::default();
+        let surface = |weight: &dyn Fn(usize) -> f64| {
+            let net = (0..4_u32)
+                .map(|i| {
+                    (0..4_u32)
+                        .map(|j| {
+                            let w = weight((4 * i + j) as usize);
+                            let z = if (i, j) == (1, 1) { 20.0 } else { 0.0 };
+                            let (x, y) = (10_000.0 + f64::from(i), -10_000.0 + f64::from(j));
+                            CPoint::new(x * w, y * w, z * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let nurb = NlSurface::new(net, 3, 3, BEZ3.to_vec(), BEZ3.to_vec()).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nurb, false))
+        };
+        let proved = |s: &Surface| {
+            let part = make_nurb(&k, s).unwrap().unwrap();
+            certify_over_plane(&part, &part.control_point_net().unwrap()).unwrap()
+        };
+        let rounded = surface(&|n| [1.0 - f64::EPSILON, 1.0, 1.0 + f64::EPSILON][n % 3]);
+        assert!(proved(&rounded));
+        assert!(!fails_net_fold_test(&k, &rounded).unwrap());
+        assert!(!proved(&surface(&|n| if n == 5 { 2.0 } else { 1.0 })));
+    }
+
+    /// tangency-labs/solidcraft#32234: the closed shell of a rounded block has a corner patch
+    /// whose pole, one point 7681 mm from the origin, was control points 2^-37 (7.3e-12) to
+    /// either side of it in turn: steps of 1.5e-11, where the rounding of two such points is
+    /// 8.5e-12, so each step looked like the net turning back. The end line lies within the
+    /// tolerance tests #2 and #3 take a line for collapsed at, so it is a pole and has no
+    /// direction. Here a flat fan of four lines out of that point, its pole each of the four
+    /// end lines in turn. A pole 2e-8 mm across still counts as one for the fold test, though
+    /// such a side, a point only nearly, fails `SmSurface` test #5. An end line that zigzags
+    /// over 2e-2 mm is no pole, nor does a pole hide the line beside it doubling back.
+    #[test]
+    fn issue_32234_a_noisy_pole_line_is_not_a_reversal() {
+        // `noise`: how far the pole's points are apart along x; `beside`: the y of the four
+        // points of the line beside the pole
+        let fan = |noise: f64, beside: [f64; 4]| -> Vec<[f64; 3]> {
+            let zigzag = [0.0, -noise, noise, -noise];
+            let mut pts = Vec::new();
+            for (i, spread) in [-1.5, -0.5, 0.5, 1.5].into_iter().enumerate() {
+                pts.push([3000.0 + zigzag[i], 5000.0, 5000.0]);
+                pts.push([3100.0, 5000.0 + beside[i], 5000.0]);
+                pts.push([3200.0, 5000.0 + 100.0 * spread, 5000.0]);
+                pts.push([3300.0, 5000.0 + 150.0 * spread, 5000.0]);
+            }
+            pts
+        };
+        // the four nets with the pole as first column, last column, first row and last row
+        let turned = |pts: &[[f64; 3]]| -> [Vec<[f64; 3]>; 4] {
+            let of = |at: fn(usize, usize) -> usize| -> Vec<[f64; 3]> {
+                (0..16).map(|l| pts[at(l / 4, l % 4)]).collect()
+            };
+            [
+                of(|i, j| 4 * i + j),
+                of(|i, j| 4 * i + 3 - j),
+                of(|i, j| 4 * j + i),
+                of(|i, j| 4 * j + 3 - i),
+            ]
+        };
+        let k = Kernel::default();
+        let even = [-75.0, -25.0, 25.0, 75.0];
+        let two_to_minus_37 = 1.0 / 137_438_953_472.0;
+        let folded = vec![(B_SPLINE_SURFACE_TYPE, 5)];
+        let nearly_a_point = vec![(SURFACE_TYPE, 5)];
+        for (what, noise, beside, failed) in [
+            ("an exact pole", 0.0, even, vec![]),
+            ("the issue's pole", two_to_minus_37, even, vec![]),
+            ("a pole 2e-8 across", 1.0e-8, even, nearly_a_point),
+            ("an end line 2e-2 long", 1.0e-2, even, folded.clone()),
+            (
+                "a line beside the pole that doubles back",
+                two_to_minus_37,
+                [-75.0, 200.0, -200.0, 75.0],
+                folded.clone(),
+            ),
+        ] {
+            for (side, pts) in turned(&fan(noise, beside)).iter().enumerate() {
+                let s = bspline(3, 3, &BEZ3, &BEZ3, pts);
+                assert_eq!(
+                    failed_tests(&k, &s),
+                    (failed.is_empty(), failed.clone()),
+                    "{what}, side {side}"
+                );
+                assert_eq!(
+                    fails_net_fold_test(&k, &s).unwrap(),
+                    failed == folded,
+                    "{what}, side {side}: the fold test alone"
+                );
+            }
+        }
+    }
+
+    /// An end line of close control points is a pole only where its weights are positive: with
+    /// the weights 1, -1/2, -1/2, 1 the denominator of the line has a zero, so the four points,
+    /// 7.3e-12 to either side of one another, carry a curve that runs to infinity. The fold test
+    /// reads the steps of such a line, as it did before poles were passed over; with weights
+    /// that are positive the line is a pole.
+    #[test]
+    fn issue_32234_a_close_end_line_with_a_weight_not_positive_is_no_pole() {
+        let k = Kernel::default();
+        let step = 1.0 / 137_438_953_472.0;
+        // the pole is the first row, 3000 mm out; the rows after it fan out
+        let mut points = Vec::new();
+        for x in [0.0, 100.0, 200.0, 300.0] {
+            for (j, spread) in [-1.5, -0.5, 0.5, 1.5].into_iter().enumerate() {
+                let noise = [0.0, -step, step, -step][j];
+                points.push(Point3::new(
+                    3000.0 + if x == 0.0 { noise } else { x },
+                    5000.0 + 0.5 * x * spread,
+                    5000.0,
+                ));
+            }
+        }
+        // powers of two, so the homogeneous points hold the noise exactly
+        for (first_row, pole) in [
+            ([1.0, 0.5, 0.5, 1.0], true),
+            ([1.0, -0.5, -0.5, 1.0], false),
+            ([1.0, 1.0, -0.5, 1.0], false),
+        ] {
+            let weight = |l: usize| first_row.get(l).copied().unwrap_or(1.0);
+            let rows = (0..4)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| CPoint::weighted(points[4 * i + j], weight(4 * i + j)))
+                        .collect()
+                })
+                .collect();
+            let nurb = NlSurface::new(rows, 3, 3, BEZ3.to_vec(), BEZ3.to_vec()).unwrap();
+            let s = Surface::from(BSplineSurface::from_nurb(nurb, false));
+            assert_eq!(
+                fails_net_fold_test(&k, &s).unwrap(),
+                !pole,
+                "weights {first_row:?}"
+            );
+        }
+        // the net itself, for weights that leave no Euclidean point to read back
+        for (w, pole) in [
+            (0.5, true),
+            (0.0, false),
+            (-0.5, false),
+            (f64::NAN, false),
+            (f64::INFINITY, false),
+        ] {
+            let mut weights = vec![1.0; points.len()];
+            weights[1] = w;
+            let net = ControlPointNet {
+                u_count: 4,
+                v_count: 4,
+                points: points.clone(),
+                weights,
+            };
+            let poles = Poles::of(&net, ZONE_TOL_3D / 10.0).unwrap();
+            assert_eq!(poles.rows, [pole, false], "weight {w}");
+            assert_eq!(poles.cols, [false, false], "weight {w}");
+        }
+    }
+
     /// A grid whose one line walks `back` along x while its neighbour walks `straight`,
     /// laid out twice: down a column (row size 2, so no row holds two steps to compare)
     /// and along a row (two rows of four, so no column holds two). Only the pass along
@@ -3817,6 +5057,148 @@ mod tests {
             !grid_has_non_monotonic_points_to_rounding(&points, 4, false, true).unwrap(),
             "the closing step is within the rounding of its own two points"
         );
+    }
+
+    /// A closed line whose last point misses its first by less than the tolerance it was found
+    /// closed within: the gap points anywhere, and is not a step. A gap past that tolerance is
+    /// one, and a line that turns back across the seam still does, gap or not.
+    #[test]
+    fn a_closed_lines_gap_within_its_closure_tolerance_is_not_a_reversal() {
+        const TOL: f64 = 1.0e-6;
+        let folds = |line: &[Point3], seam_gap: f64| {
+            let up = Vec3::new(0.0, 0.0, 10.0);
+            let points: Vec<_> = line
+                .iter()
+                .copied()
+                .chain(line.iter().map(|&p| p + up))
+                .collect();
+            grid_non_monotonic(
+                &points,
+                line.len(),
+                false,
+                true,
+                Zero::Rounding,
+                Poles::default(),
+                seam_gap,
+            )
+            .unwrap()
+        };
+        let p = |x, y| Point3::new(x, y, 0.0);
+        // a square ring from the middle of a side, travelling up, ending `gap` past its start
+        let ring = |gap: f64| {
+            [
+                p(1.0, 0.0),
+                p(1.0, 1.0),
+                p(-1.0, 1.0),
+                p(-1.0, -1.0),
+                p(1.0, -1.0),
+                p(1.0, gap),
+            ]
+        };
+        for gap in [1.0e-11, 1.0e-9, 0.9 * TOL] {
+            assert!(
+                folds(&ring(gap), 0.0),
+                "{gap}: read as a step, it turns back"
+            );
+            assert!(!folds(&ring(gap), TOL), "{gap}: within the closure");
+            assert!(!folds(&ring(-gap), TOL), "{gap}: short of the start");
+        }
+        assert!(
+            folds(&ring(2.0 * TOL), TOL),
+            "a step past the closure is a step"
+        );
+        // (0, 0) to (2, 0) and back to a gap from the start, which it leaves along +x again
+        for gap in [0.0, 1.0e-9] {
+            let line = [
+                p(0.0, 0.0),
+                p(2.0, 0.0),
+                p(2.0, 1.0),
+                p(3.0, 0.0),
+                p(gap, 0.0),
+            ];
+            assert!(
+                folds(&line, TOL),
+                "{gap}: the steps beside the seam turn back"
+            );
+        }
+        // a corner of 174 degrees at the seam, with the gap square to it: a turn of 87 degrees
+        // to the gap and one of 87 from it, which reading the gap as a step passes
+        let (sin, cos) = (det::sin(3f64.to_radians()), det::cos(3f64.to_radians()));
+        let corner = |gap: f64| {
+            [
+                p(0.0, 0.0),
+                p(cos, sin),
+                p(3.0, -1.0),
+                p(2.0, -2.0),
+                p(cos, -sin - gap),
+                p(0.0, -gap),
+            ]
+        };
+        assert!(folds(&corner(0.0), TOL), "no gap: a turn of 174 degrees");
+        assert!(!folds(&corner(1.0e-9), 0.0), "the gap read as a step");
+        assert!(
+            !folds(&corner(1.0e-9), TOL),
+            "a gap passed over refuses nothing the gap as a step passes"
+        );
+    }
+
+    /// A pole and the gap of a closed line are read apart: a net of rings that end a rounding
+    /// error from their start, closing on a noisy point, passes only with both, and a ring that
+    /// turns back is refused with both. The rings run along rows, then along columns.
+    #[test]
+    fn a_noisy_pole_and_a_closed_lines_gap_are_each_passed_over_on_their_own() {
+        const TOL: f64 = 1.0e-6;
+        const NOISE: f64 = 1.0e-9;
+        let p = Point3::new;
+        // the pole's points alternate along x; each ring is a square from the middle of a side
+        let pole = [0.0, NOISE, 0.0, NOISE, 0.0, NOISE].map(|x| p(x, 0.0, 0.0));
+        let ring = |r: f64| {
+            [
+                p(r, 0.0, r),
+                p(r, r, r),
+                p(-r, r, r),
+                p(-r, -r, r),
+                p(r, -r, r),
+                p(r, NOISE, r),
+            ]
+        };
+        let mut back = ring(2.0);
+        back[2] = p(2.0, 1.0, 2.0);
+        for (last, turns) in [(ring(2.0), false), (back, true)] {
+            let lines = [pole, ring(1.0), last];
+            let rows: Vec<_> = lines.iter().flatten().copied().collect();
+            let cols: Vec<_> = (0..6).flat_map(|j| lines.map(|line| line[j])).collect();
+            for (what, points, u_count, v_count) in [("rows", rows, 3, 6), ("columns", cols, 6, 3)]
+            {
+                let net = ControlPointNet {
+                    u_count,
+                    v_count,
+                    points,
+                    weights: Vec::new(),
+                };
+                let poles = Poles::of(&net, TOL).unwrap();
+                let along_rows = what == "rows";
+                assert_eq!(poles.rows, [along_rows, false], "{what}");
+                assert_eq!(poles.cols, [!along_rows, false], "{what}");
+                let folds = |poles, seam_gap| {
+                    let (zero, points) = (Zero::Rounding, &net.points);
+                    grid_non_monotonic(
+                        points,
+                        v_count,
+                        !along_rows,
+                        along_rows,
+                        zero,
+                        poles,
+                        seam_gap,
+                    )
+                    .unwrap()
+                };
+                assert!(folds(Poles::default(), 0.0), "{what}: neither");
+                assert!(folds(poles, 0.0), "{what}: the gap read as a step");
+                assert!(folds(Poles::default(), TOL), "{what}: the pole read");
+                assert_eq!(folds(poles, TOL), turns, "{what}: both passed over");
+            }
+        }
     }
 
     /// Put the same closed line along rows and columns. The other direction has only
@@ -4299,6 +5681,79 @@ mod tests {
         assert_clean(&with_nurb(s));
     }
 
+    /// A quarter circle of radius `r` about `center`, from 20 degrees past an axis that lies
+    /// along none of the coordinates', swept 2 along its normal.
+    fn corner_round(center: Point3, r: f64) -> Surface {
+        let k = Kernel::default();
+        let x = Vec3::new(0.36, 0.48, 0.8);
+        let y = Vec3::new(-0.8, 0.6, 0.0);
+        let turn = Extent1d::from_min_max(20.0, 110.0);
+        let opts = EllipseOptions::default();
+        let arc = Curve::from(Ellipse::new_circle(&k, center, x, y, turn, r, &opts).unwrap());
+        let origin = arc.evaluate_point(&k, 0.3).unwrap();
+        let d = Extent2d::from_bounds(20.0, 0.0, 110.0, 2.0);
+        with_nurb(Surface::from(
+            SurfOfExtrusion::new(&k, arc, origin, x.cross(y), d, false).unwrap(),
+        ))
+    }
+
+    /// The failed tests of the surface of extrusion itself.
+    fn extrusion_failures(s: &Surface) -> BTreeSet<u64> {
+        let (_, failed) = failures(s, 2);
+        let own = failed.iter().filter(|f| f.0 == SURF_OF_EXTRUSION_TYPE);
+        own.map(|f| f.1).collect()
+    }
+
+    /// A true corner round is valid wherever it stands, as built and after rigid moves: its
+    /// angle comes back from a point (test 5) and its plane is found again from moved points
+    /// (test 9), both rounded at the size of the coordinates and not of the round.
+    #[test]
+    fn a_corner_round_is_valid_however_far_from_the_origin() {
+        let k = Kernel::default();
+        for d in [0.0, 1e2, 1e3, 1e4, 1e5] {
+            for r in [0.01, 0.1, 1.0, 10.0] {
+                let mut s = corner_round(Vec3::new(d, -d, d), r);
+                assert_clean(&s);
+                for (x, y) in [
+                    (Vec3::new(0.6, 0.8, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+                    (Vec3::new(0.0, 0.28, 0.96), Vec3::new(1.0, 0.0, 0.0)),
+                    (Vec3::new(0.48, 0.6, 0.64), Vec3::new(-0.8, 0.6, 0.0)),
+                ] {
+                    let turn = Axis2Placement::new(Vec3::new(d / 3.0, d / 7.0, -d / 9.0), x, y);
+                    s.transform(&k, &turn, None).unwrap();
+                    assert_eq!(
+                        extrusion_failures(&s),
+                        BTreeSet::new(),
+                        "at {d}, radius {r}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What tests 5 and 9 allow is the coordinates' zero, as a length on the surface: 1e-9 at
+    /// 1000. Ten times that is refused: a domain that runs past its arc by tests 5, 7 and 25, a
+    /// plane point off the arc's plane by test 9 alone. A tenth of it, off the plane, is not.
+    #[test]
+    fn a_corner_round_wrong_by_more_than_its_coordinates_round_is_refused() {
+        let wrong = |change: &dyn Fn(&mut SurfOfExtrusion)| {
+            let mut s = corner_round(Vec3::new(1e3, -1e3, 1e3), 0.02);
+            let SurfaceKind::SurfOfExtrusion(e) = s.kind_mut() else {
+                unreachable!("built as an extrusion")
+            };
+            change(e);
+            extrusion_failures(&s)
+        };
+        let past = 1e-8 / 0.02 * 180.0 / PI;
+        let domain =
+            wrong(&|e| e.anal_uv_domain = Extent2d::from_bounds(20.0, 0.0, 110.0 + past, 2.0));
+        assert_eq!(domain, BTreeSet::from([5, 7, 25]));
+        let off =
+            |by: f64| wrong(&move |e| e.set_curve_point(e.curve_point() + e.curve_vec() * by));
+        assert_eq!(off(1e-8), BTreeSet::from([9]));
+        assert_eq!(off(1e-10), BTreeSet::new());
+    }
+
     #[test]
     fn extrusion_without_extent() {
         let s = extrusion(Vec3::new(0.0, 0.0, 1.0), (1.0, 1.0), None);
@@ -4329,6 +5784,39 @@ mod tests {
                 8,
                 "Origin",
                 "m_vOrigin is a point on m_pGenCurve",
+            )],
+        );
+    }
+
+    #[test]
+    fn extrusion_planar_curve_point_tolerance_scales_with_coordinates() {
+        let k = Kernel::default();
+        let shift = 30_000.0;
+        let pts = vec![
+            CPoint::new(shift, shift, shift, NOW),
+            CPoint::new(shift + 100.0, shift + 100.0, shift, NOW),
+            CPoint::new(shift + 200.0, shift, shift, NOW),
+        ];
+        let arc = NlCurve::new(pts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let gen = Curve::from(BSplineCurve::from_nurb(arc, 3, false));
+        let origin = gen.evaluate_point(&k, 0.3).unwrap();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 200.0);
+        let mut ext =
+            SurfOfExtrusion::new(&k, gen, origin, Vec3::new(0.0, 0.0, 1.0), d, false).unwrap();
+        let cp = ext.curve_point();
+        // A 1-ULP offset at 30_000 (~3.64e-12 > EFF_ZERO = 1e-12) must still pass Test #9.
+        ext.set_curve_point(cp + Vec3::new(0.0, 0.0, 3.7e-12));
+        assert_clean(&Surface::from(ext.clone()));
+        // A genuinely stale cached curve_point far off the plane still fails Test #9.
+        ext.set_curve_point(cp + Vec3::new(0.0, 0.0, 0.1));
+        expect(
+            &Surface::from(ext),
+            0,
+            &[(
+                SURF_OF_EXTRUSION_TYPE,
+                9,
+                "Planar",
+                "m_vCurvePoint is on plane",
             )],
         );
     }
@@ -4504,5 +5992,130 @@ mod curve_bounded_tests {
         assert!(surface
             .assert_valid_with_walk(&k, None, 0, ObjectKey(1), &mut walk, None)
             .is_err());
+    }
+
+    #[test]
+    fn plane_certified_fast_path_matches_full_validator() {
+        let k = Kernel::default();
+        let make_plane = |size: f64, nurb: bool| -> Surface {
+            let dom = Extent2d::from_bounds(0.0, 0.0, size, size);
+            let mut p = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::new(1.0, 1.0), &dom);
+            if nurb {
+                p.make_nurb().unwrap();
+            }
+            Surface::from(p)
+        };
+
+        // 1. Clean plane with NURB: fast path certifies valid, clears last_add, and matches
+        //    the reference validator (`memoize_curve_caches = false`) in verdict and reports.
+        let clean = make_plane(10.0, true);
+        let SurfaceKind::Plane(clean_p) = clean.kind() else {
+            panic!("expected plane");
+        };
+        assert!(clean_plane_with_nurb_valid(&k, &clean, clean_p).unwrap());
+        let mut list = AssertArray::new();
+        list.set_last_add(true);
+        let fast_ok = clean
+            .assert_valid(&k, Some(&mut list), 2, ObjectKey(1))
+            .unwrap();
+        let k_full = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let mut full_list = AssertArray::new();
+        full_list.set_last_add(true);
+        let full_ok = clean
+            .assert_valid(&k_full, Some(&mut full_list), 2, ObjectKey(1))
+            .unwrap();
+        assert!(fast_ok);
+        assert_eq!(fast_ok, full_ok);
+        assert!(list.is_empty());
+        assert_eq!(list.len(), full_list.len());
+        assert!(!list.last_add());
+        assert_eq!(list.last_add(), full_list.last_add());
+
+        // 1b. Cancellation is propagated before clearing last_add or returning valid.
+        let mut k_cancel = Kernel::default();
+        let cancel = crate::kernel::CancelToken::new();
+        cancel.cancel();
+        k_cancel.set_cancel_token(cancel);
+        let mut cancel_list = AssertArray::new();
+        cancel_list.set_last_add(true);
+        assert!(matches!(
+            clean.assert_valid(&k_cancel, Some(&mut cancel_list), 2, ObjectKey(1)),
+            Err(SolidError::Cancelled { .. })
+        ));
+        assert!(cancel_list.last_add());
+
+        // 2. Plane without NURB: fast path declines so lazy NURB creation still runs.
+        let no_nurb = make_plane(10.0, false);
+        let SurfaceKind::Plane(no_nurb_p) = no_nurb.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &no_nurb, no_nurb_p).unwrap());
+        assert!(no_nurb.assert_valid(&k, None, 2, ObjectKey(2)).unwrap());
+        assert!(no_nurb_p.base().gw_nurb().is_some());
+
+        // 3. Tiny plane: fast path declines; full validator runs.
+        let tiny = make_plane(1.0e-7, true);
+        let SurfaceKind::Plane(tiny_p) = tiny.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &tiny, tiny_p).unwrap());
+        let mut tiny_list = AssertArray::new();
+        let _ = tiny
+            .assert_valid(&k, Some(&mut tiny_list), 2, ObjectKey(3))
+            .unwrap();
+
+        // 4. Invalid owner type: fast path declines and full validator reports test 0.
+        let mut bad_owner = make_plane(10.0, true);
+        bad_owner.set_owner(Some(ObjectRef {
+            type_code: 999_999,
+            key: crate::geom::attribute::ObjectKey(7),
+        }));
+        let SurfaceKind::Plane(bad_owner_p) = bad_owner.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &bad_owner, bad_owner_p).unwrap());
+        let mut bad_list = AssertArray::new();
+        assert!(!bad_owner
+            .assert_valid(&k, Some(&mut bad_list), 2, ObjectKey(4))
+            .unwrap());
+        assert!(!bad_list.is_empty());
+
+        // 5. Negative UV scale: fast path declines and full validator fails test 3.
+        let neg_dom = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
+        let mut neg_plane =
+            Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::new(-1.0, 1.0), &neg_dom);
+        neg_plane.make_nurb().unwrap();
+        let neg_scale = Surface::from(neg_plane);
+        let SurfaceKind::Plane(neg_p) = neg_scale.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &neg_scale, neg_p).unwrap());
+        assert!(!neg_scale.assert_valid(&k, None, 2, ObjectKey(5)).unwrap());
+
+        // 6. Mismatched NURB corner (translated NURB): fast path declines and full validator fails test 5.
+        let mut shifted_plane = Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+        );
+        shifted_plane.make_nurb().unwrap();
+        shifted_plane
+            .base_mut()
+            .transform(
+                &Axis2Placement::new(Vec3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Y),
+                None,
+            )
+            .unwrap();
+        let shifted = Surface::from(shifted_plane);
+        let SurfaceKind::Plane(shifted_p) = shifted.kind() else {
+            panic!("expected plane");
+        };
+        assert!(!clean_plane_with_nurb_valid(&k, &shifted, shifted_p).unwrap());
+        assert!(!shifted.assert_valid(&k, None, 2, ObjectKey(6)).unwrap());
     }
 }

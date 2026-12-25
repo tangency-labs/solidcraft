@@ -8,8 +8,6 @@
 macro_rules! tools_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
-            /// Explicit assembly Move uses joint handles; off keeps the previous Move panel.
-            assembly_move_handles: bool = true, PAGE_TOOLS => check_id("joint_move.use_handles");
             /// Feature windows choose Join, New Body or Cut from what their material touches (`op_auto`,
             /// #6901). Off: they keep the operation they open with (Extrude its own Join or Cut), as before.
             auto_operation: bool = true, PAGE_TOOLS => check_id("prefs.auto_operation");

@@ -5,9 +5,10 @@
 //! sphere or torus is one of those exactly: a line square to the axis, a line along it, a line in a plane through it, a
 //! circle centred on it, a circle in a plane through it. A rational spline that is a circular arc
 //! swept straight along its axis (truck's extruded circles) is a cylinder. Each such face becomes
-//! that analytic surface with the face's range on it, checked point by point over the face's
-//! domain; where the analytic surface's natural normal is the other way round, the face is turned
-//! over (its loops reversed, its uses in the shells flipped), which leaves the solid as it was.
+//! that analytic surface with the face's range on it, checked point by point over the part of
+//! the record it was found on (a revolution's domain, an extruded circle's trims); where the
+//! analytic surface's natural normal is the other way round, the face is turned over (its loops
+//! reversed, its uses in the shells flipped), which leaves the solid as it was.
 //!
 //! A revolution of any other profile, or one placed by a matrix that is not a rigid motion,
 //! stays a revolution, which the import sends as its exact rational B-spline; any other spline
@@ -42,12 +43,14 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
     let mut out: Option<b::Brep> = None;
     let mut turned = Vec::new();
     for (i, f) in brep.faces.iter().enumerate() {
+        // The analytic surface, its range, and the box of the record's parameters it was found
+        // over, which `agree` checks it on.
         let found = match &f.surface {
             // One that is none of the analytic kinds goes as its exact rational B-spline
             // (`super::revolution`).
             b::Surface::PlacedRevolution { profile, origin, axis, matrix, forward } => {
                 match Revolution::new(profile, *origin, *axis, matrix, *forward).and_then(|r| r.analytic(f.domain)) {
-                    Ok(found) => Some(found),
+                    Ok((surface, range)) => Some((surface, range, f.domain)),
                     Err(Unsupported::NotYet(_)) => None,
                     Err(e) => return Err(e),
                 }
@@ -55,15 +58,17 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
             b::Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
                 // A face with a vertex loop has no trim box (`trimmed` gives none) and stays the
                 // spline it is, as any spline that is not a cylinder does.
-                let found = trimmed(brep, f)?.and_then(|trims| extruded_circle(u_knots, v_knots, homogeneous, trims, 1e-9 * size.max(1.0)));
+                let found = trimmed(brep, f)?.and_then(|trims| {
+                    extruded_circle(u_knots, v_knots, homogeneous, trims, 1e-9 * size.max(1.0)).map(|(surface, range)| (surface, range, trims))
+                });
                 // A face's trims run at most one turn round a cylinder (SMLib refuses more): one
                 // that winds further (a thread's flank) stays the spline it is, which holds any
                 // number of turns.
-                found.filter(|(_, range)| range[0][1] - range[0][0] <= TAU * (1.0 + 1e-9))
+                found.filter(|(_, range, _)| range[0][1] - range[0][0] <= TAU * (1.0 + 1e-9))
             }
             _ => None,
         };
-        let Some((mut surface, mut range)) = found else { continue };
+        let Some((mut surface, mut range, checked)) = found else { continue };
         // The angle about the axis starts at 0: the frame turns to the face's first angle (SMLib
         // refuses an analytic range past 360°). A torus's tube angle can't turn so: it is moved by
         // whole turns to lie within one turn either way ([`first_turn`]).
@@ -74,7 +79,11 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
         if matches!(surface, b::Surface::Torus { .. }) {
             range[1] = first_turn(range[1]);
         }
-        let flip = agree(i, (&f.surface, f.domain), (&surface, range), tol)?;
+        // An extruded circle is checked over its trims' box, where it was found and the range
+        // it takes, not over the whole domain: the spline may run on past the face off the
+        // circle (an arc extended by a straight run-off, then split along the old edge), and
+        // that part is no part of the face. SMLib gets the cylinder over the range alone.
+        let flip = agree(i, (&f.surface, checked), (&surface, range), tol)?;
         let face = out.get_or_insert_with(|| brep.clone()).faces.get_mut(i).ok_or(Unsupported::Invalid("face"))?;
         face.surface = surface;
         // A face with a NURBS form keeps its domain: it is the form's (its trims are on the form),
@@ -136,8 +145,11 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         .map(|(c, r, n)| (Vec3::new(c[0], c[1], c[2]), r, Vec3::new(n[0], n[1], n[2])))
         .filter(aligned)
         .or_else(|| fit.filter(aligned))?;
-    let x = (arc.point(arc_range[0])? - center).normalized()?;
-    let y = z.cross(x);
+    // Square to the axis (`frame_axes`: `b` along the start's part square to `z`, `a = b × z`):
+    // a small arc far out reads its start an ulp off the circle's plane, a lean that a long
+    // cylinder carries past its radius (#30027).
+    let [a, b] = cad_geom::affine::frame_axes(arr(z), arr(arc.point(arc_range[0])? - center))?;
+    let (x, y) = (v3(b), v3([-a[0], -a[1], -a[2]]));
     let on_circle = |q: Vec3| solidcore_ops::curve_fit::point_on_circle(arr(q), [arr(x), arr(y), arr(z)], radius, tol);
     if !quadratic && !on_circle(arc.point(arc_range[0])? - center) {
         return None;
@@ -581,7 +593,8 @@ fn analytic_uv(s: &b::Surface, p: Vec3, near: [f64; 2]) -> Option<[f64; 2]> {
     })
 }
 
-/// Checks the analytic surface against the record's over the face's domain, 5 × 5 points within
+/// Checks the analytic surface against the record's over `domain` (the face's domain for a
+/// revolution, its trims' box for an extruded circle), 5 × 5 points within
 /// `tol`, and says whether their natural normals are opposite (the face must be turned over),
 /// read at the domain's middle.
 fn agree(face: usize, (record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b::Surface, [[f64; 2]; 2]), tol: f64) -> R<bool> {
@@ -760,5 +773,60 @@ mod tests {
         let net: Vec<_> = row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y, z + w, w]]).collect();
         let (surface, _) = extruded_circle(&knots, &[0.0, 0.0, 1.0, 1.0], &net, [[0.0, 1.0]; 2], 1e-7).unwrap();
         assert!(matches!(surface, b::Surface::Cylinder { radius, .. } if (radius - 100.0).abs() < 1e-10));
+    }
+
+    /// #30027: the crown at scale 1000 shelled 3000 with its top loop rounded 3000.0001 leaves an
+    /// inside round of radius 1e-4 along its top edge, 57000 from the origin and 24000 long. Its
+    /// face, as the shell leaves it (the arc with the ends of its extension clipped to the face),
+    /// is that cylinder, its frame square to the axis, and the cylinder agrees with the face
+    /// within the body's tolerance over the face's whole range. A frame whose first axis is the
+    /// start's direction from the centre as read leans 9.1e-9 off square (the start an ulp of 8000
+    /// off the centre along the axis); 12000 along the axis that moves the cylinder 1.1e-4, and
+    /// the sample at the face's edge there lands 9.1e-5 off the face, past the tolerance.
+    #[test]
+    fn a_small_extruded_arc_far_from_the_origin_is_a_cylinder_square_to_its_axis() {
+        let e = -1.000_000_051_448_789_4e-5;
+        let f = 1.000_020_000_000_257_3;
+        let u_knots = vec![e, e, e, 0.0, 0.0, 1.0, 1.0, f, f, f];
+        let v_knots = vec![6.191_343_344_056_227e-17, 6.191_343_344_056_227e-17, 1.0, 1.0];
+        let net = vec![
+            vec![
+                [57_000.333_801_612_98, 8_000.046_863_384_561, 22_000.128_874_307_527, 1.000_005_857_923_069_5],
+                [57_000.333_801_612_97, 32_000.187_453_538_227, 22_000.128_874_307_527, 1.000_005_857_923_069_5],
+            ],
+            vec![
+                [57_000.166_849_136_99, 8_000.023_431_457_967, 22_000.064_436_509_398, 1.000_002_928_932_245_4],
+                [57_000.166_849_136_986, 32_000.093_725_831_85, 22_000.064_436_509_398, 1.000_002_928_932_245_4],
+            ],
+            vec![[56_999.999_9, 8_000.000_000_000_002, 22_000.0, 1.0], [56_999.999_899_999_995, 32_000.0, 22_000.0, 1.0]],
+            vec![
+                [40_305.086_527_633_21, 5_656.854_249_492_383, 15_556.349_186_104_05, std::f64::consts::FRAC_1_SQRT_2],
+                [40_305.086_527_633_204, 22_627.416_997_969_525, 15_556.349_186_104_05, std::f64::consts::FRAC_1_SQRT_2],
+            ],
+            vec![[57_000.0, 8_000.000_000_000_002, 21_999.999_900_000_006, 1.0], [56_999.999_999_999_99, 32_000.0, 21_999.999_900_000_006, 1.0]],
+            vec![
+                [57_000.333_898_248_48, 8_000.046_862_912_070_5, 22_000.128_773_006_192, 1.000_005_857_864_008_3],
+                [57_000.333_898_248_47, 32_000.187_451_648_268, 22_000.128_773_006_192, 1.000_005_857_864_008_3],
+            ],
+            vec![
+                [57_000.667_809_852_89, 8_000.093_727_698_653, 22_000.257_651_167_3, 1.000_011_715_962_331_4],
+                [57_000.667_809_852_88, 32_000.374_910_794_606, 22_000.257_651_167_3, 1.000_011_715_962_331_4],
+            ],
+        ];
+        let domain = [[e, f], [6.191_343_344_056_227e-17, 1.0]];
+        // the body's tolerance: 1e-9 of its extent
+        let tol = 7.632_168_761_236_874e-5;
+        let (mut surface, mut range) = extruded_circle(&u_knots, &v_knots, &net, domain, tol).unwrap();
+        turn_frame(&mut surface, range[0][0]);
+        range[0] = [0.0, range[0][1] - range[0][0]];
+        let b::Surface::Cylinder { frame, radius } = &surface else { panic!("{surface:?}") };
+        assert!((radius - 1e-4).abs() < 1e-9, "{radius}");
+        // the face's quarter turn (its trims run 1e-5 and 2e-5 of the parameter onto the
+        // extension's ends, a few 1e-5 of a radian) and its whole length along the axis
+        assert!((range[0][1] - FRAC_PI_2).abs() < 1e-4 && range[1][0].abs() < 1e-6 && (range[1][1] - 24_000.0).abs() < 1e-6, "{range:?}");
+        let axis = v3(frame.x_axis).cross(v3(frame.y_axis));
+        assert!(axis.x.abs() <= 1e-12 && axis.z.abs() <= 1e-12, "{frame:?}");
+        let record = b::Surface::RationalSpline { u_knots, v_knots, homogeneous: net };
+        assert!(agree(18, (&record, domain), (&surface, range), tol).is_ok(), "{surface:?} {range:?}");
     }
 }

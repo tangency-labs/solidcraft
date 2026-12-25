@@ -522,3 +522,27 @@ fn bodies_from_another_design_keep_their_material_and_look() {
     assert_eq!(run(&mut other, "component.paste_from_design", json!({}))["bodies"], json!(["Peg (2)"]));
     assert_eq!(alloy(&other, "Peg (2)"), Some(20.0));
 }
+
+/// A solid and a closed surface copied together from another design keep their own names: the
+/// pasted Block is the 20 mm box, Can the closed surface.
+#[test]
+fn a_solid_and_a_closed_surface_from_another_design_keep_their_names() {
+    let mut source = design("Parts");
+    run(&mut source, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    let made = run(&mut source, "sketch.line", json!({"points": [[0, 0], [5, 0], [5, 10], [0, 10]]}));
+    let curves = made["created"]["curves"].clone();
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "surface.revolve", json!({"sketch": "Profile", "curves": curves, "axis": "y", "body_name": "Can"}));
+    run(&mut source, "appearance.assign", json!({"bodies": ["Block"], "color": "#abcdef"}));
+    let mut s = design("Target");
+    s.foreign_copy = ForeignCopy::of(&source, vec!["Block".into(), "Can".into()], Vec::new()).ok().map(Arc::new);
+    run(&mut s, "component.paste_from_design", json!({}));
+    let state = s.model.state();
+    let kinds: Vec<_> = state.bodies.iter().map(|b| (b.name.clone(), b.is_surface(), b.body.exact_bounds().map(|x| x.min.x.round()))).collect();
+    let block = state.body("Block").unwrap_or_else(|| panic!("{kinds:?}"));
+    let can = state.body("Can").unwrap_or_else(|| panic!("{kinds:?}"));
+    assert!(!block.is_surface() && can.is_surface(), "{kinds:?}");
+    let volume = solidcraft_kernel::measure(&block.body).unwrap().volume;
+    assert!((volume - 8000.0).abs() < 1e-6, "{volume}: {kinds:?}");
+}

@@ -1,0 +1,1 @@
+exchange: Repair Part closes a flat side on planar walls in its own plane regardless of boundary edge order (#39293)
