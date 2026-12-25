@@ -983,8 +983,8 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
 
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
 /// vertices against one another, bounded sketch lines and axes against trimmed body faces, edges and
-/// whole bodies, points against whole bodies, and two whole bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
-/// triangles are their geometry.
+/// whole bodies, points, edges and faces against whole bodies, and two whole bodies against each other.
+/// Returns `None` for unsupported pairs and mesh bodies, whose triangles are their geometry.
 fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
     use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
     let body = |name: &str| st.body(name).map(|b| &b.body).ok_or_else(|| format!("no body named '{name}'"));
@@ -1057,6 +1057,27 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
             let y = body(y)?;
             let faces: Vec<usize> = (0..y.face_count()).collect();
             point_closest(*p, y, Members::Faces(&faces))
+        }
+        // Edges or faces and a whole body, likewise.
+        (Some(Exact::Edges { body: x, edges }), Some(Exact::Body { body: y })) => {
+            let y = body(y)?;
+            let faces: Vec<usize> = (0..y.face_count()).collect();
+            edges_closest(body(x)?, edges, y, Members::Faces(&faces))
+        }
+        (Some(Exact::Body { body: x }), Some(Exact::Edges { body: y, edges })) => {
+            let x = body(x)?;
+            let faces: Vec<usize> = (0..x.face_count()).collect();
+            edges_closest(body(y)?, edges, x, Members::Faces(&faces)).map(swap)
+        }
+        (Some(Exact::Faces { body: x, faces }), Some(Exact::Body { body: y })) => {
+            let y = body(y)?;
+            let to: Vec<usize> = (0..y.face_count()).collect();
+            faces_closest(body(x)?, faces, y, &to)
+        }
+        (Some(Exact::Body { body: x }), Some(Exact::Faces { body: y, faces: to })) => {
+            let x = body(x)?;
+            let faces: Vec<usize> = (0..x.face_count()).collect();
+            faces_closest(x, &faces, body(y)?, to)
         }
         // Two whole bodies: the kernel's own minimum distance between their exact faces, edges
         // and vertices (#28236). A mesh body gives `None`, and keeps the display mesh's answer.
