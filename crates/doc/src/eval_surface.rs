@@ -3471,10 +3471,10 @@ fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
 
 /// What a Surface Extend up to the whole body `target` says where it ends past that body
 /// ([`kernel::ExtendNote::EndsPastBody`]): a point of the end that stays free and how far from the
-/// body it runs, to a thousandth of a mm; nothing of another note.
+/// body it runs, to a thousandth of a mm (never told as none); nothing of another note.
 fn ends_past_body(n: &kernel::ExtendNote, target: &str) -> Option<String> {
     let kernel::ExtendNote::EndsPastBody { at, farthest, edges } = n else { return None };
-    let far = super::show_mm((farthest * 1000.0).round() / 1000.0);
+    let far = super::show_mm((farthest * 1000.0).round().max(1.0) / 1000.0);
     let place = match edges {
         0 | 1 => format!("near {} mm", seam_point(*at)),
         n => format!("at {n} edges, the first near {} mm", seam_point(*at)),
@@ -3580,6 +3580,8 @@ mod tests {
             ends_past_body(&note(2), "F"),
             Some(format!("Surface Extend: the extension ends past `F` at 2 edges, the first near [45, 17.5, 0] mm: {end}"))
         );
+        let near = kernel::ExtendNote::EndsPastBody { at: Vec3::ZERO, farthest: 0.0002, edges: 1 };
+        assert!(ends_past_body(&near, "F").is_some_and(|w| w.contains("up to 0.001 mm")));
         assert_eq!(ends_past_body(&kernel::ExtendNote::TangentFollowsSurface, "F"), None);
         assert_eq!(tangent_bends(&note(1)), None);
     }
