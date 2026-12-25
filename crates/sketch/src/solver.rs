@@ -696,9 +696,8 @@ impl State<'_> {
             None => Vec::new(),
         }
     }
-    /// The gap at which free-form curve `f` comes nearest to touching the line or round `o`, read
-    /// from its exact shape. `None` when `o` is free-form too, or `f` has no exact shape.
-    fn exact_touch_gap(&self, f: usize, o: usize) -> Option<f64> {
+    /// How near free-form curve `f` is to touching the line or round `o`, read from its exact shape. `None` when `o` is free-form too, or `f` has no exact shape.
+    fn exact_touch(&self, f: usize, o: usize) -> Option<Touch> {
         let other = if self.is_line(o) {
             let (a, b) = self.line(o);
             Partner::Line(a, b)
@@ -986,6 +985,40 @@ impl Partner {
             Partner::Round(c, _) => (q - c).dot(d),
         }
     }
+    /// The sine of the angle at `q` between a curve running along `d` and it.
+    fn sine(self, q: Vec2, d: Vec2) -> f64 {
+        let d = d.normalized().unwrap_or(Vec2::ZERO);
+        match self {
+            Partner::Line(..) => self.rate(q, d),
+            Partner::Round(c, _) => (q - c).normalized().unwrap_or(Vec2::ZERO).dot(d),
+        }
+    }
+}
+
+/// How near a free-form curve is to touching a line or a round.
+#[derive(Clone, Copy, Debug)]
+struct Touch {
+    /// The gap where it turns, smallest of those along the curve.
+    turn: Option<f64>,
+    /// At the nearer end of an open curve: the gap there, and the sine of the angle between the
+    /// two over the curve's length. Both are zero where they touch at the end.
+    end: Option<[f64; 2]>,
+}
+
+impl Touch {
+    /// The one residual of a Tangent: the smallest turn's gap, or an end's gap and sine together.
+    /// The sine pulls a curve that only passes through the end round until the gap turns, where the
+    /// sine is zero and this is that turn's gap. It has no sign: with the gap's it would jump where
+    /// the gap is zero, just where a curve through the end starts, and the solver could not turn it.
+    fn gap(self) -> Option<f64> {
+        let end = self.end.map(|[gap, sine]| gap.det_hypot(sine));
+        [self.turn, end].into_iter().flatten().min_by(|a, b| a.abs().total_cmp(&b.abs()))
+    }
+    /// The rows of [`Block::Touching`]: a turn's gap alone while there is one, else an end's gap and
+    /// sine each for itself.
+    fn rows(self) -> [f64; 2] {
+        self.turn.map(|gap| [gap, 0.0]).or(self.end).unwrap_or_default()
+    }
 }
 
 /// How far from its start a piece of a free-form curve can go: it stays among its control points.
@@ -1007,27 +1040,36 @@ fn piece_reach(seg: &Seg2) -> f64 {
 /// from piece `i`'s start that none of it is farther away than: moving by that much changes the gap by
 /// no more, so a piece that can't come as near as a turn already found is not walked. `None`: no
 /// exact curve.
-fn turning_gap(pieces: usize, at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>, reach: &dyn Fn(usize) -> f64, other: Partner) -> Option<f64> {
+fn turning_gap(pieces: usize, at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>, reach: &dyn Fn(usize) -> f64, other: Partner) -> Option<Touch> {
     let last = pieces.checked_sub(1)?;
-    let (start, end) = (at(0, 0.0)?.0, at(last, 1.0)?.0);
-    let closed = start.dist(end) < 1e-9;
-    let best = std::cell::Cell::new(None::<f64>);
+    // Where the derivative vanishes (control points on one spot) the curve still has a direction,
+    // that of the points beside it.
+    let at = |i: usize, t: f64| {
+        let (q, d) = at(i, t)?;
+        let d = if d.len() > 1e-12 { d } else { at(i, if t < 0.5 { t + 1e-6 } else { t - 1e-6 })?.1 };
+        Some((q, d))
+    };
+    let (start, end) = (at(0, 0.0)?, at(last, 1.0)?);
+    let closed = start.0.dist(end.0) < 1e-9;
+    let turn = std::cell::Cell::new(None::<f64>);
     let take = |g: f64| {
-        if best.get().is_none_or(|b| g.abs() < b.abs()) {
-            best.set(Some(g));
+        if turn.get().is_none_or(|b| g.abs() < b.abs()) {
+            turn.set(Some(g));
         }
     };
     let turns = |x: f64, y: f64| (x <= 0.0 && y >= 0.0) || (x >= 0.0 && y <= 0.0);
-    // An open curve's ends count too, as in [`touch_gap`].
-    if !closed {
-        take(other.gap(start));
-        take(other.gap(end));
+    // The nearest any point of each piece can be, those that can be nearest first; and about how long
+    // the curve is, over the middle of each piece.
+    let mut length = 0.0;
+    let mut nearest = Vec::with_capacity(pieces);
+    for i in 0..pieces {
+        let (q, middle) = (at(i, 0.0)?.0, at(i, 0.5)?.0);
+        length += q.dist(middle) + middle.dist(at(i, 1.0)?.0);
+        nearest.push((other.gap(q).abs() - reach(i), i));
     }
-    // The nearest any point of each piece can be, those that can be nearest first.
-    let mut nearest = (0..pieces).map(|i| Some((other.gap(at(i, 0.0)?.0).abs() - reach(i), i))).collect::<Option<Vec<_>>>()?;
     nearest.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     for (least, i) in nearest {
-        if best.get().is_some_and(|b| least > b.abs()) {
+        if turn.get().is_some_and(|b| least > b.abs()) {
             break;
         }
         let (q, d) = at(i, 0.0)?;
@@ -1050,7 +1092,10 @@ fn turning_gap(pieces: usize, at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>, r
             from = to;
         }
     }
-    best.get()
+    // An open curve's end is a touch only where the curve also runs along the other there.
+    let ends = [start, end].map(|(q, d)| [other.gap(q), length * other.sine(q, d)]);
+    let nearer = |a: &[f64; 2], b: &[f64; 2]| a[0].det_hypot(a[1]).total_cmp(&b[0].det_hypot(b[1]));
+    Some(Touch { turn: turn.get(), end: ends.into_iter().min_by(nearer).filter(|_| !closed) })
 }
 
 /// The point where the gap's rate is zero between the parameters `lo` and `hi`, each with its
@@ -1192,7 +1237,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             if s.is_freeform(a) || s.is_freeform(b) {
                 // Without a shared end point: the curves touch (an extremum of the gap is zero).
                 let (f, o) = if s.is_freeform(a) { (a, b) } else { (b, a) };
-                if let Some(d) = s.exact_touch_gap(f, o) {
+                if let Some(d) = s.exact_touch(f, o).and_then(Touch::gap) {
                     out.push(if d.is_finite() { d } else { 0.0 });
                     return;
                 }
@@ -1492,7 +1537,35 @@ enum Block<'a> {
     /// A rectangular pattern with a driven spacing: its copies, at a spacing the solve finds.
     Pattern(std::rc::Rc<crate::pattern::DrivenPattern>),
     User(usize, &'a ConstraintKind),
+    /// A Tangent of free-form curve `f` and the line or round `o` as two rows ([`Touch::rows`]), for a
+    /// second solve where its one row left the first at an open curve's end ([`touching_blocks`]).
+    Touching {
+        f: usize,
+        o: usize,
+    },
     TangentAt(usize, &'a ConstraintKind, usize),
+}
+
+/// `blocks` with each Tangent held at a free-form curve's end or turn as [`Block::Touching`]: from a
+/// line at a steep angle through a spline's end, say, the one row of the Tangent has no slope that
+/// leads to the touch (#39670). `None` without such a Tangent.
+fn touching_blocks<'a>(sk: &Sketch, blocks: &[(Block<'a>, Vec<usize>)]) -> Option<Vec<(Block<'a>, Vec<usize>)>> {
+    let freeform = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.is_freeform());
+    let open = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.ends().is_some());
+    let mut any = false;
+    let split = blocks.iter().map(|(block, vars)| {
+        let block = match block {
+            Block::User(_, ConstraintKind::Tangent { a, b }) if freeform(*a) != freeform(*b) => {
+                let (f, o) = if freeform(*a) { (*a, *b) } else { (*b, *a) };
+                any |= open(f);
+                if open(f) { Block::Touching { f, o } } else { copy_block(block) }
+            }
+            other => copy_block(other),
+        };
+        (block, vars.clone())
+    });
+    let split = split.collect();
+    any.then_some(split)
 }
 
 fn copy_block<'a>(b: &Block<'a>) -> Block<'a> {
@@ -1506,6 +1579,7 @@ fn copy_block<'a>(b: &Block<'a>) -> Block<'a> {
         Block::Offset(o) => Block::Offset(o.clone()),
         Block::Pattern(p) => Block::Pattern(p.clone()),
         Block::User(i, k) => Block::User(*i, k),
+        Block::Touching { f, o } => Block::Touching { f: *f, o: *o },
         Block::TangentAt(i, k, p) => Block::TangentAt(*i, k, *p),
     }
 }
@@ -1537,6 +1611,7 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
         Block::Offset(o) => o.rows(&|p| s.p(p), &|c| s.round(c), out),
         Block::Pattern(p) => p.rows(&|i| s.p(i), &|l| s.line(l), out),
         Block::User(_, k) => residuals(s, k, out),
+        Block::Touching { f, o } => out.extend(s.exact_touch(*f, *o).map_or([0.0; 2], Touch::rows).map(|r| if r.is_finite() { r } else { 0.0 })),
         Block::TangentAt(_, k, p) => {
             let ConstraintKind::Tangent { a, b } = **k else { return };
             let pt = s.p(*p);
@@ -1891,6 +1966,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             SymmetricLines { a, b, l } => vec![L(a), L(b), L(l)],
             Fix { .. } | OffsetDistance { .. } | PatternSpacing { .. } | Pierce { .. } => vec![],
         },
+        Block::Touching { f, o } => vec![C(*f), C(*o)],
         Block::TangentAt(_, k, p) => match **k {
             ConstraintKind::Tangent { a, b } if freeform(a) || freeform(b) => vec![P(*p), C(a), C(b)],
             ConstraintKind::Tangent { a, b } => [P(*p)].into_iter().chain(tangent(a, b)).collect(),
@@ -5567,6 +5643,23 @@ fn solve_inner(
                 let (its, r) = lm_in(sk, &lay, &sub, vars, &mut x, &col, budget, give_up);
                 iterations += its;
                 residual = r;
+            }
+            // A Tangent the solve left at a spline's end is solved once more with its touch as two
+            // rows, and that touch is then judged by the Tangent's own.
+            if !(residual < ACCEPT)
+                && let Some(touching) = touching_blocks(sk, &sub)
+            {
+                let left: Vec<f64> = vars.iter().filter_map(|v| x.get(*v).copied()).collect();
+                put_back(&mut x, vars, &start);
+                let (its, _) = lm_in(sk, &lay, &touching, vars, &mut x, &col, budget, give_up);
+                iterations += its;
+                let (its, r) = lm_in(sk, &lay, &sub, vars, &mut x, &col, budget, give_up);
+                iterations += its;
+                if r < ACCEPT {
+                    residual = r;
+                } else {
+                    put_back(&mut x, vars, &left);
+                }
             }
             // A status-only solve is polished too: it places the geometry as a full one (a drag
             // keeps what it places). A pinned solve that succeeded was polished above, with its

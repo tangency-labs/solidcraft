@@ -647,6 +647,122 @@ fn a_circle_tangent_to_a_spline_touches_it_at_any_size() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A line tangent to an open spline follows it where they touch. Passing through the spline's end
+/// point at an angle was taken for a touch, the line 4.9 mm from the spline (#39670).
+#[test]
+fn a_line_tangent_to_a_spline_does_not_just_pass_through_its_end() {
+    let mut wrong = Vec::new();
+    for (what, curve) in
+        [("S", [v(0.0, 0.0), v(10.0, 60.0), v(50.0, -40.0), v(100.0, 30.0)]), ("arch", [v(0.0, 0.0), v(20.0, 40.0), v(60.0, 40.0), v(80.0, 0.0)])]
+    {
+        for (a, b) in [
+            (v(0.0, 25.0), v(60.0, 26.0)),
+            (v(0.0, 40.0), v(60.0, 40.0)),
+            (v(0.0, -10.0), v(60.0, -12.0)),
+            (v(-20.0, 0.0), v(-10.0, 50.0)),
+            (v(110.0, 0.0), v(105.0, 50.0)),
+        ] {
+            let mut sk = Sketch::new();
+            let s = held_control_spline(&mut sk, &curve);
+            let l = sk.add_line(a, b, None, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l, b: s }, None).unwrap();
+            let rep = solve(&mut sk);
+            let (p, q) = line_pts(&sk, l);
+            let along = (q - p).normalized().unwrap();
+            let miss = touch_miss(&sk, s, |x| along.cross(x - p), |_, u| along.cross(u));
+            if !rep.ok() || miss > 1e-3 {
+                wrong.push(format!("{what} from {a:?} {b:?}: solved {}, {miss:.4} mm from touching, line {p:?} {q:?}", rep.ok()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A large circle beside an open spline touches it as well, where it was left on the spline's end
+/// (#39670); an almost closed spline's end is no touch either.
+#[test]
+fn a_large_circle_tangent_to_a_spline_is_not_left_on_its_end() {
+    let arch = [v(0.0, 0.0), v(20.0, 40.0), v(60.0, 40.0), v(80.0, 0.0)];
+    let almost_closed = [v(0.0, 0.0), v(60.0, 50.0), v(-60.0, 50.0), v(0.001, 0.0)];
+    let mut wrong = Vec::new();
+    for (what, curve, r, at) in [
+        ("arch", arch, 50.0, v(-30.0, 20.0)),
+        ("arch", arch, 50.0, v(100.0, 30.0)),
+        ("arch", arch, 50.0, v(-10.0, 40.0)),
+        ("arch", arch, 50.0, v(40.0, 60.0)),
+        ("almost closed", almost_closed, 10.0, v(3.0, -12.0)),
+        ("almost closed", almost_closed, 10.0, v(20.0, 5.0)),
+    ] {
+        let mut sk = Sketch::new();
+        let s = held_control_spline(&mut sk, &curve);
+        let c = sk.add_circle(at, r, None, None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c, value: r }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Tangent { a: c, b: s }, None).unwrap();
+        let rep = solve(&mut sk);
+        let center = sk.center(c).unwrap();
+        let miss = touch_miss(&sk, s, |q| q.dist(center) - r, |q, u| (q - center).normalized().unwrap_or(Vec2::X).dot(u));
+        if !rep.ok() || miss > 1e-3 {
+            wrong.push(format!("{what} from {at:?}: solved {}, {miss:.4} mm from touching, centre {center:?}", rep.ok()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A line that follows an open spline at its very end touches it: the tangent keeps it there and
+/// takes one freedom, there and just beside it (#39670).
+#[test]
+fn a_line_along_a_spline_at_its_end_is_tangent_there() {
+    for turned in [0.0, 1e-4, -1e-4] {
+        let mut sk = Sketch::new();
+        let s = held_control_spline(&mut sk, &[v(0.0, 0.0), v(20.0, 40.0), v(60.0, 40.0), v(80.0, 0.0)]);
+        let along = v(1.0 - 2.0 * turned, 2.0 + turned);
+        let l = sk.add_line(along * -20.0, along * -5.0, None, None, None).unwrap();
+        let free = solve(&mut sk).dof;
+        sk.add_constraint(ConstraintKind::Tangent { a: l, b: s }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "turned {turned}: {rep:?}");
+        assert_eq!(rep.dof + 1, free, "turned {turned}: the tangent takes one freedom");
+        let (p, q) = line_pts(&sk, l);
+        assert!(p.dist(along * -20.0) < 0.05 && q.dist(along * -5.0) < 0.05, "turned {turned}: moved to {p:?} {q:?}");
+    }
+}
+
+/// A line or circle that starts exactly through an open spline's end at an angle, as a tangent
+/// left it before #39670, is turned until it touches.
+#[test]
+fn a_tangent_left_through_a_splines_end_is_put_right() {
+    let mut wrong = Vec::new();
+    for degrees in [-80.0, -50.0, -20.0, 10.0, 40.0, 70.0, 100.0_f64] {
+        for (end, away) in [(v(0.0, 0.0), 1.0), (v(80.0, 0.0), -1.0)] {
+            for round in [false, true] {
+                let mut sk = Sketch::new();
+                let s = held_control_spline(&mut sk, &[v(0.0, 0.0), v(20.0, 40.0), v(60.0, 40.0), v(80.0, 0.0)]);
+                let (sin, cos) = degrees.to_radians().det_sin_cos();
+                let along = v(cos * away, sin);
+                let (rep, miss) = if round {
+                    let c = sk.add_circle(end + along * 15.0, 15.0, None, None).unwrap();
+                    sk.add_constraint(ConstraintKind::Radius { c, value: 15.0 }, None).unwrap();
+                    sk.add_constraint(ConstraintKind::Tangent { a: c, b: s }, None).unwrap();
+                    let rep = solve(&mut sk);
+                    let center = sk.center(c).unwrap();
+                    (rep, touch_miss(&sk, s, |q| q.dist(center) - 15.0, |q, u| (q - center).normalized().unwrap_or(Vec2::X).dot(u)))
+                } else {
+                    let l = sk.add_line(end + along * 5.0, end + along * 45.0, None, None, None).unwrap();
+                    sk.add_constraint(ConstraintKind::Tangent { a: l, b: s }, None).unwrap();
+                    let rep = solve(&mut sk);
+                    let (p, q) = line_pts(&sk, l);
+                    let along = (q - p).normalized().unwrap();
+                    (rep, touch_miss(&sk, s, |x| along.cross(x - p), |_, u| along.cross(u)))
+                };
+                if !rep.ok() || miss > 1e-3 {
+                    wrong.push(format!("round {round}, {degrees} degrees at {end:?}: solved {}, {miss:.4} mm from touching", rep.ok()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The same beside every kind of free-form curve, a weighted cubic spline (no exact pieces) among
 /// them, and within the last of the solver's steps before a spline's end; the tangent takes one
 /// freedom each time (#39671).
