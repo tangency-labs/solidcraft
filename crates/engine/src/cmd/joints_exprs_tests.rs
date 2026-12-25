@@ -220,7 +220,6 @@ fn text_that_names_no_parameter_is_kept_as_a_number() {
     assert!((j.offset - 3.0).abs() < 1e-12 && j.values.first().is_some_and(|v| (v - 4.0).abs() < 1e-12), "{j:?}");
 }
 
-/// A limit typed as an expression follows its parameter, and the value is held inside the new
 /// In an inch design a slider's value and limit typed as `w + 0.1` and `w + 0.3` read the bare
 /// numbers in inches, as a feature's distance and a plane's offset do (#31221): with `w` at
 /// 0.2 in the slider stands 0.3 in (7.62 mm) out, held at 0.5 in (12.7 mm), and both follow `w`.
@@ -263,8 +262,20 @@ fn in_an_inch_design_joint_commands_read_a_length_beside_a_parameter_as_the_refr
     assert!(close(z(&s), 40.0), "the slider stays at 30 mm: {}", z(&s));
     run(&mut s, "joint.drive", json!({"joint": "Rail", "value": "1 - w"}));
     assert!(close(z(&s), 10.0 + 20.32), "{}", z(&s));
+    // Read this way, a number with a thousands separator is still refused, as wherever a value is
+    // given (#37974): a joint's limit and drive, and a move's translation.
+    let b = occ(&s, "B");
+    for (cmd, p) in [
+        ("joint.limits", json!({"joint": "Rail", "min": 0, "max": "1 000 - w"})),
+        ("joint.drive", json!({"joint": "Rail", "value": "1 000"})),
+        ("occurrence.move", json!({"occurrence": b, "translate": ["1 000 - w", 0, 0]})),
+    ] {
+        let why = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(why.contains("write the digits without a space"), "{cmd}: {why}");
+    }
 }
 
+/// A limit typed as an expression follows its parameter, and the value is held inside the new
 /// limits (#20242).
 #[test]
 fn a_limit_typed_as_an_expression_follows_its_parameter() {

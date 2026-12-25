@@ -1600,7 +1600,8 @@ pub fn reads_length_in_design_unit(doc: &Document) -> bool {
 /// `placed`, the same design with its expressions worked out again and its joints solved, puts
 /// them. A design saved before joint lengths like `1 - w` read their bare number in the design's
 /// unit placed them by the millimetre reading; the refresh that ends the open moves them, and they
-/// must not move without a word. Nothing is said for a design in millimetres or without such a
+/// must not move without a word. A last line says how to keep the old place: the unit written in
+/// the length (`1 mm - w`). Nothing is said for a design in millimetres or without such a
 /// length ([`reads_length_in_design_unit`], which the caller asks first so as to solve nothing).
 pub fn moving_after_open(saved: &Document, placed: &Document) -> Vec<String> {
     /// The most parts named one by one.
@@ -1626,6 +1627,12 @@ pub fn moving_after_open(saved: &Document, placed: &Document) -> Vec<String> {
         .collect();
     if moving.len() > NAMED {
         said.push(format!("{} more parts are placed elsewhere for the same reason", moving.len() - NAMED));
+    }
+    // Once, after the parts: how to have the old place back, if it was the right one.
+    if !moving.is_empty() {
+        said.push(
+            "To keep a part where the design was saved, write the unit in the length that places it: `1 mm - w` in place of `1 - w`".to_string(),
+        );
     }
     said
 }

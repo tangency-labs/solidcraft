@@ -5794,8 +5794,9 @@ fn opening_a_mirror_of_a_part_placed_at_the_millimetre_reading_names_the_copy_to
 
 /// `joint-offset-beside-parameter-0.68.0.sc` was saved by the SolidCraft 0.68.0 release CLI from
 /// [`joint_offset_beside_a_parameter`]: that release read the joint's `1 - w` in millimetres and
-/// saved PartA's bottom at -4.08 mm. Opened now, the part goes to 20.32 mm (0.8 in) and the open
-/// names it.
+/// saved PartA's bottom at -4.08 mm. Opened now, the part goes to 20.32 mm (0.8 in), and the open
+/// names it and says how to keep the old place. Done as it says (`1 mm - w`), the part is back at
+/// -4.08 mm.
 #[test]
 fn a_part_placed_by_a_joint_in_a_design_saved_by_0_68_0_moves_to_the_new_reading_and_says_so() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/joint-offset-beside-parameter-0.68.0.sc");
@@ -5807,8 +5808,12 @@ fn a_part_placed_by_a_joint_in_a_design_saved_by_0_68_0_moves_to_the_new_reading
     let reply = run(&mut opened, "doc.open", json!({"path": path.to_str().unwrap(), "reuse_import": false}));
     let said = reply["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
     assert!(said.contains(&format!("{} is placed elsewhere than where the design was saved", part.name)), "{said}");
+    assert!(said.contains("write the unit in the length that places it: `1 mm - w` in place of `1 - w`"), "{said}");
     let at = place(&opened, "PartA", Vec3::new(25.0, 5.0, 0.0));
     assert!(near(at, Vec3::new(25.0, 5.0, 20.32)), "{at:?}");
+    run(&mut opened, "joint.edit", json!({"joint": "Rest", "offset": "1 mm - w"}));
+    let at = place(&opened, "PartA", Vec3::new(25.0, 5.0, 0.0));
+    assert!(near(at, Vec3::new(25.0, 5.0, -4.08)), "{at:?}");
 }
 
 #[test]
