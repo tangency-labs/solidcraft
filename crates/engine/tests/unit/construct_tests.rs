@@ -3255,7 +3255,8 @@ fn picks_with_the_design_active_are_named_on_the_part_they_lie_on() {
 }
 
 /// Two placements of a component share the names of their faces and edges: a pick on the second
-/// stays on it, and one where the same face of two placements lies takes the first.
+/// stays on it. One where the same face of two placements lies goes by its place, and stays right
+/// when either of them moves away.
 #[test]
 fn picks_on_a_second_placement_stay_on_it() {
     let mut s = crate::session();
@@ -3264,7 +3265,7 @@ fn picks_on_a_second_placement_stay_on_it() {
     run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": "h", "corner": [0, 0, 0], "body_name": "Block"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}));
-    let middle = json!({"type": "snap", "of": {"type": "edge", "at": [118, 0, 30]}, "kind": "middle", "at": [120, 0, 30]});
+    let middle = json!({"type": "snap", "of": {"type": "face", "at": [118, 8, 30]}, "kind": "middle", "at": [120, 0, 30]});
     run(&mut s, "construct.point.vertex", json!({"point": middle, "name": "Middle"}));
     run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [140, 0, 30]}, "name": "Corner"}));
     run(&mut s, "construct.plane.midplane", json!({"a": {"face": [100, 8, 14]}, "b": {"face": [140, 8, 14]}, "name": "Half"}));
@@ -3279,6 +3280,59 @@ fn picks_on_a_second_placement_stay_on_it() {
     run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}));
     run(&mut s, "construct.plane.midplane", json!({"a": {"face": [100, 8, 14]}, "b": {"face": [140, 8, 14]}, "name": "Shared"}));
     assert!(on_plane(&plane(&s, "Shared"), Vec3::new(120.0, 0.0, 0.0)), "{:?}", plane(&s, "Shared"));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "translate": [500, 0, 0]}));
+    assert!(on_plane(&plane(&s, "Shared"), Vec3::new(120.0, 0.0, 0.0)), "{:?}", plane(&s, "Shared"));
+    assert!(on_plane(&plane(&s, "Half"), Vec3::new(620.0, 0.0, 0.0)), "{:?}", plane(&s, "Half"));
+}
+
+/// An edge picked on the second placement of a component is that edge or none: neither moving the
+/// placement away nor picking it from inside a component takes the first placement's edge, which
+/// has the same name.
+#[test]
+fn an_edge_picked_on_a_second_placement_is_never_the_first_ones() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 200, 0], "body_name": "Peg"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [0, 300, 0]}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}));
+    let edge = |at: [f64; 3], middle: [f64; 3]| json!({"type": "snap", "of": {"type": "edge", "at": at}, "kind": "middle", "at": middle});
+    let second = edge([118.0, 0.0, 30.0], [120.0, 0.0, 30.0]);
+    // A component's features see each other component at its first placement alone.
+    for component in ["Part", "Other"] {
+        run(&mut s, "component.activate", json!({"component": component}));
+        let error = s.execute("construct.point.vertex", &json!({"point": second, "name": "Inside"})).unwrap_err().to_string();
+        assert!(error.contains("no edge at"), "{component}: {error}");
+    }
+    run(&mut s, "construct.point.vertex", json!({"point": edge([18.0, 0.0, 30.0], [20.0, 0.0, 30.0]), "name": "First"}));
+    assert!(near(point(&s, "First"), Vec3::new(20.0, 0.0, 30.0)), "{:?}", point(&s, "First"));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "construct.point.vertex", json!({"point": second, "name": "Second"}));
+    assert!(near(point(&s, "Second"), Vec3::new(120.0, 0.0, 30.0)), "{:?}", point(&s, "Second"));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "translate": [500, 0, 0]}));
+    let left = construction_points(&s).into_iter().find(|p| p.1 == "Second").map(|p| p.2);
+    assert!(left.is_none(), "{left:?}");
+}
+
+/// Two placements that touch with the same face look opposite ways there: which one is meant is
+/// asked for, as for the halves of a split body.
+#[test]
+fn a_face_two_placements_touch_with_is_asked_for_by_body() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part"}));
+    // Half a turn about Z, from x = 40 to 80: its end at x = 40 is the face the first one ends with.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "to_matrix": [[-1, 0, 0, 80], [0, -1, 0, 20], [0, 0, 1, 0]]}));
+    let between = |a: Value| json!({"a": a, "b": {"face": [80, 8, 14]}, "name": "Half"});
+    let error = s.execute("construct.plane.midplane", &between(json!({"face": [40, 8, 14]}))).unwrap_err().to_string();
+    assert!(error.contains("name one with `body`"), "{error}");
+    run(&mut s, "construct.plane.midplane", between(json!({"face": [40, 8, 14], "body": "Block (Part:2)"})));
+    assert!(on_plane(&plane(&s, "Half"), Vec3::new(60.0, 0.0, 0.0)), "{:?}", plane(&s, "Half"));
 }
 
 /// Snapping SnapAt::Centre on a spherical cap face returns the center of the sphere,

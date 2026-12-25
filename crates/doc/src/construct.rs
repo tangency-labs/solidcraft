@@ -2415,13 +2415,58 @@ impl GeoRef {
         }
     }
 
-    /// Take a vertex pick's edge names away where they find another corner than the picked one: the
-    /// placements of one component share their edge names, and the names find the first one's.
-    pub fn drop_names_of_another_corner(&mut self, st: &ModelState) {
-        let GeoRef::Vertex { at, edges } = self else { return };
-        let reach = bodies(st).map(|b| (b.body.size() * 1e-3).max(1e-3)).fold(1e-3, f64::max);
-        if edges.as_deref().and_then(|names| named_vertex(st, *at, names)).is_some_and(|v| v.dist(*at) > reach) {
-            *edges = None;
+    /// Whether this is a picked edge or corner, or a snap point of one, with no names yet.
+    pub fn is_unnamed_edge_or_corner(&self) -> bool {
+        match self {
+            GeoRef::Edge { name: None, .. } | GeoRef::Vertex { edges: None, .. } => true,
+            GeoRef::Snap { of, .. } => of.is_unnamed_edge_or_corner(),
+            _ => false,
+        }
+    }
+
+    /// Take the names a new edge or corner pick got in `st` away where they do not keep it on the
+    /// picked part: the placements of one component share their edge names. A corner's names find
+    /// the first placement's corner, and an edge's find another placement's edge once the picked
+    /// one has moved away. Such a pick goes by its place. An edge that `unplaced`, the model as it
+    /// was made, names the same there keeps its name: it stands where it was made.
+    pub fn drop_names_of_another_placement(&mut self, st: &ModelState, unplaced: &ModelState) {
+        match self {
+            GeoRef::Snap { of, .. } => of.drop_names_of_another_placement(st, unplaced),
+            GeoRef::Edge { at, name } => {
+                let Some(n) = name.as_deref() else { return };
+                if bodies(st).filter(|b| crate::name_lookup::locate_edge(b, n, *at).is_ok()).nth(1).is_none() {
+                    return;
+                }
+                let mut made = GeoRef::Edge { at: *at, name: None };
+                made.name_picks(unplaced);
+                if !matches!(&made, GeoRef::Edge { name: Some(there), .. } if there == n) {
+                    *name = None;
+                }
+            }
+            GeoRef::Vertex { at, edges } => {
+                let reach = bodies(st).map(|b| (b.body.size() * 1e-3).max(1e-3)).fold(1e-3, f64::max);
+                if edges.as_deref().and_then(|names| named_vertex(st, *at, names)).is_some_and(|v| v.dist(*at) > reach) {
+                    *edges = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the faces this pick's name finds at its point on the bodies `on`
+    /// ([`Self::face_bodies`]) all face the same way there.
+    pub fn faces_point_one_way(&self, st: &ModelState, on: &[String]) -> bool {
+        match self {
+            GeoRef::Face { at, name: Some(name), .. } => {
+                let mut normals = on.iter().map(|body| {
+                    let hit = crate::name_lookup::locate_face_on_body(st, Some(body), name, *at)?;
+                    st.bodies.get(hit.body)?.body.face_normal_at(hit.face, *at).ok().flatten()
+                });
+                let Some(Some(first)) = normals.next() else { return false };
+                normals.all(|n| n.is_some_and(|n| kernel::points::same_direction(first.into(), n.into())))
+            }
+            GeoRef::Snap { of, .. } => of.faces_point_one_way(st, on),
+            _ => false,
         }
     }
 

@@ -1838,6 +1838,15 @@ fn a_reference_picked_on_a_part_in_a_pose_is_refused_and_one_on_a_part_as_design
     ] {
         told(command, &refused(&mut s, command, params));
     }
+    // A snap point of a posed edge, and a member between two of them, take no name that would find
+    // the edge where the design has it.
+    let middle = |at: [f64; 3], middle: [f64; 3]| json!({"type": "snap", "of": {"type": "edge", "at": at}, "kind": "middle", "at": middle});
+    let (right, left) = (middle([2.0, 20.0, 59.0], [2.0, 25.0, 59.0]), middle([-2.0, 20.0, 59.0], [-2.0, 25.0, 59.0]));
+    let member = json!({"pairs": [{"a": right, "b": left}], "profile": {"kind": "bar", "width": 1, "height": 1}});
+    for (command, params) in [("construct.point.vertex", json!({"point": right})), ("frame.member", member)] {
+        let why = refused(&mut s, command, params);
+        assert!(why.contains("no edge at"), "{command}: {why}");
+    }
     assert_eq!(s.doc, before, "nothing was made");
     // A sketch of the design projects what the design has, too.
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
