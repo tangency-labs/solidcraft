@@ -4940,6 +4940,12 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
         j.constraint = None;
     }
     j.values.resize(k.dofs().len(), 0.0);
+    // A value that changes unit with the type starts at 0, as on a new joint: a turn's 30 degrees
+    // kept as 0.524 mm slid the part, and Revert Position slid it to a captured turn likewise.
+    zero_changed_units(&mut j.values, was, k);
+    if let Some(captured) = &mut j.captured {
+        zero_changed_units(captured, was, k);
+    }
     j.limits.resize(k.dofs().len(), None);
     // A limit whose value changes unit with the type goes, as its expression does below: a turn's
     // 0..90 degrees kept as a slide's 0..1.5708 mm held the slide at 1.57 mm.
@@ -4976,6 +4982,7 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
     } else {
         if let Some(base) = &mut j.base_values {
             base.resize(k.dofs().len(), 0.0);
+            zero_changed_units(base, was, k);
         }
         j.base_exprs.truncate(k.dofs().len());
         for (i, slot) in j.base_exprs.iter_mut().enumerate() {
@@ -4984,6 +4991,35 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
             }
         }
         j.base_exprs = crate::normalize_joint_exprs(&j.base_exprs, k.dofs().len());
+    }
+}
+
+/// Sets to 0 each value of a joint that is an angle for one of the types `was` and `k` and a
+/// distance for the other.
+fn zero_changed_units(values: &mut [f64], was: JointKind, k: JointKind) {
+    for (i, v) in values.iter_mut().enumerate() {
+        if was.is_angle(i) != k.is_angle(i) {
+            *v = 0.0;
+        }
+    }
+}
+
+/// A change of joint `id`'s type in the timeline's Capture Position records: a value that changes
+/// unit is recorded as 0 with no expression, as the joint's own value is.
+fn reset_incompatible_captures(doc: &mut Document, id: u64, was_kind: JointKind, k: JointKind) {
+    if k == was_kind {
+        return;
+    }
+    for f in &mut doc.features {
+        let solidcraft_doc::FeatureKind::CapturePosition { joints, .. } = &mut f.kind else { continue };
+        for captured in joints.iter_mut().filter(|c| c.joint == id) {
+            zero_changed_units(&mut captured.values, was_kind, k);
+            for (i, e) in captured.exprs.iter_mut().enumerate() {
+                if was_kind.is_angle(i) != k.is_angle(i) {
+                    *e = None;
+                }
+            }
+        }
     }
 }
 
@@ -5191,6 +5227,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         }
         if let Some(k) = kind {
             clear_incompatible_study_keys(&mut trial, id, was_kind, k);
+            reset_incompatible_captures(&mut trial, id, was_kind, k);
         }
         let changed = reexpressed(&trial, &st);
         set_reexpressed(&mut trial, changed);
@@ -5232,6 +5269,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         }
         if let Some(k) = kind {
             clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
+            reset_incompatible_captures(s.doc_mut(), id, was_kind, k);
         }
         s.pending_joint_bases.remove(&id);
         let sol = resolve(s);
@@ -5320,6 +5358,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     }
     if let Some(k) = kind {
         clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
+        reset_incompatible_captures(s.doc_mut(), id, was_kind, k);
     }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
     // is now, keeping the turn the joint was given within a half turn (#22215). A relation's
