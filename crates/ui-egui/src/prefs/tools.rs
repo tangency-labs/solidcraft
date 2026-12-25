@@ -84,6 +84,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let response = setting::drive_joints_ghost(app, ui);
                 crate::scenario::publish_target("prefs:drive_joints_ghost", response.rect);
                 ui.horizontal_wrapped(|ui| {
+                    let tip = tr!(app, "prefs.align_from_moves_component.help");
+                    let response = setting::align_from_moves_component(app, ui).backing_on_hover_text(tip);
+                    crate::scenario::publish_target("prefs:align_from_moves_component", response.rect);
+                    if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                        ui_kit::help_icon(ui, tip);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
                     let tip = tr!(app, "prefs.move_drag_highlights_tip");
                     let response = setting::move_drag_highlights(app, ui).backing_on_hover_text(tip);
                     crate::scenario::publish_target("prefs:move_drag_highlights", response.rect);

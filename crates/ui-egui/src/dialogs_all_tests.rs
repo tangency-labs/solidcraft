@@ -5161,6 +5161,56 @@ fn coil_keeps_face_placement_until_the_user_picks_an_axis() {
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["base"], pt(origin));
 }
 
+/// The owner's hand test (#33676): two clicks in the view, From on the Nozzle's top face (inside
+/// Extruder inside Toolhead) and To on the loose body's top. The From chip names the face that was
+/// clicked, and only the Extruder turns over: the Nozzle ends Z 10..30 with the face that was its
+/// top at Z 10, facing down (its bottom slid up onto the target ends at Z 10..30 too), and the
+/// Mount stays.
+#[test]
+fn align_from_a_clicked_top_face_keeps_that_face_and_turns_the_extruder_over() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let head = h.app.run("component.create", json!({"name": "Toolhead", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 5, "body_name": "Mount"})).unwrap();
+    let ext = h.app.run("component.create", json!({"name": "Extruder", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 20, "body_name": "Nozzle"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [60, 0, 0], "body_name": "Loose"})).unwrap();
+    let (nozzle, mount) = (world_name(&h, "Nozzle"), world_name(&h, "Mount"));
+    let top = cad_values::Vec3::new(3.0, 4.0, 20.0);
+    let Some(Sel::Face { index: top_index, .. }) = crate::dialogs::face_sel(&h.app.session, top) else { panic!("no face at the Nozzle's top") };
+    h.app.cam.distance = 200.0;
+    h.settle();
+    h.app.start("solid.align");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [top.x, top.y, top.z]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let from = d.inputs[1].items.clone();
+    let [Sel::Face { body, index, point }] = from.as_slice() else { panic!("From holds the clicked face: {from:?}") };
+    assert_eq!((body, *index), (&nozzle, top_index), "the chip names the clicked face: {from:?}");
+    assert!((point.z - 20.0).abs() < 1e-6, "the pick is on the top: {point:?}");
+    assert!(matches!(d.kind, Kind::Align { components: true, .. }), "the From pick turns Object Type to Components");
+    h.step(&json!({"click": {"world": [65.0, 5.0, 10.0]}})).unwrap();
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!((cmd.as_str(), &p["paths"]), ("occurrence.align", &json!([[head, ext]])), "{p}");
+    assert!((p["from_face"][2].as_f64().unwrap() - 20.0).abs() < 1e-6, "from the Nozzle's top: {p}");
+    h.app.run(&cmd, p).unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let z = |name: &str| {
+        let b = st.body(name).unwrap().mesh().bounds();
+        (b.min.z, b.max.z)
+    };
+    let (lo, hi) = z(&nozzle);
+    assert!((lo - 10.0).abs() < 1e-6 && (hi - 30.0).abs() < 1e-6, "the Nozzle turned over onto the Loose top: {lo}..{hi}");
+    let (lo, hi) = z(&mount);
+    assert!(lo.abs() < 1e-6 && (hi - 5.0).abs() < 1e-6, "the Mount stays: {lo}..{hi}");
+    let faces = h.app.run("model.faces", json!({"body": nozzle})).unwrap();
+    let faces = faces.as_array().or_else(|| faces["faces"].as_array()).unwrap();
+    let was_top = faces.iter().find(|f| f["name"].as_str().is_some_and(|n| n.ends_with(":+z"))).unwrap();
+    let (at, normal) = (was_top["centroid"][2].as_f64().unwrap(), was_top["plane_normal"][2].as_f64().unwrap());
+    assert!((at - 10.0).abs() < 1e-6 && normal < -0.99, "the clicked top face lies on the target, facing down: {was_top}");
+}
+
 /// Coil from an end face: with the Axis field active, a click on a shaft's flat top takes the face
 /// itself (not a placement on it), fills Diameter with its round edge's, and the coil cut from
 /// there grooves the shaft's wall with the triangle section.
@@ -7942,4 +7992,358 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     let first = scenario::rect_of("dialog:extent1").unwrap();
     let second = scenario::rect_of("dialog:extent2").unwrap();
     assert_ne!(first, second);
+}
+
+/// Toolhead holds a Mount body and an Extruder component, which holds a Nozzle body. Returns the
+/// Toolhead and Extruder placements and the world names of the Mount and Nozzle bodies; the design
+/// is active, as when a user picks in the view.
+fn toolhead_fixture() -> (Harness, u64, u64, String, String) {
+    let mut h = Harness::new();
+    let head = h.app.run("component.create", json!({"name": "Toolhead", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 5, "body_name": "Mount"})).unwrap();
+    let ext = h.app.run("component.create", json!({"name": "Extruder", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Nozzle"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let names: Vec<String> = crate::open_meshing::session_world(&h.app.session).bodies.iter().map(|b| b.name.clone()).collect();
+    let find = |part: &str| names.iter().find(|n| n.contains(part)).cloned().unwrap_or_else(|| panic!("{part} in {names:?}"));
+    let (mount, nozzle) = (find("Mount"), find("Nozzle"));
+    (h, head, ext, mount, nozzle)
+}
+
+/// What a click on a body picks as an Align component: the innermost component that owns the body,
+/// not the top-level one (Toolhead grabbed the whole head when the Extruder was meant).
+#[test]
+fn align_component_pick_in_the_view_takes_the_innermost_component() {
+    let (mut h, head, ext, mount, nozzle) = toolhead_fixture();
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![head] }];
+    h.app.start("solid.align");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items.clear();
+    d.active = 0;
+    assert!(d.takes_components());
+    let click = |body: &str| crate::viewport::Hit::Face { body: body.into(), index: 0, point: cad_values::Vec3::ZERO };
+    assert_eq!(d.candidate_on(&h.app.session, &click(&nozzle), None), Some(Sel::Occurrence { path: vec![head, ext] }), "the nozzle is in Extruder");
+    assert_eq!(d.candidate_on(&h.app.session, &click(&mount), None), Some(Sel::Occurrence { path: vec![head] }), "the mount is in Toolhead");
+}
+
+/// Align with no component picked moves the component that holds the From face: the innermost.
+#[test]
+fn align_from_a_face_moves_the_innermost_component() {
+    let (mut h, head, ext, mount, nozzle) = toolhead_fixture();
+    h.app.start("solid.align");
+    let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: cad_values::Vec3::ZERO };
+    for (from, want) in [(&nozzle, vec![head, ext]), (&mount, vec![head])] {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items.clear();
+        d.inputs[1].items = vec![face(from)];
+        d.inputs[2].items = vec![face("elsewhere")];
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(align_components(&h.app, d), Ok(vec![want]), "From a face of {from}");
+    }
+}
+
+/// Bodies picked and then handed over to Components (a selection from the model) become the
+/// innermost component too.
+#[test]
+fn align_components_from_a_picked_body_is_the_innermost_component() {
+    let (h, head, ext, mount, nozzle) = toolhead_fixture();
+    let mut h = h;
+    h.app.start("solid.align");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: nozzle }, Sel::Body { name: mount }];
+    let got = align_components(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!(got, Ok(vec![vec![head, ext], vec![head]]));
+}
+
+/// Two clicks and Apply: with nothing picked in Selection, the From pick decides what moves. A
+/// face of a body inside a component moves the innermost component that owns it; a loose body of
+/// the design moves as a body. The To pick says where.
+#[test]
+fn align_from_pick_decides_what_moves_with_nothing_selected() {
+    let (mut h, head, ext, _mount, nozzle) = toolhead_fixture();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Loose", "base": [100, 0, 0], "operation": "new"})).unwrap();
+    let loose = crate::open_meshing::session_world(&h.app.session).bodies.iter().map(|b| b.name.clone()).find(|n| n.contains("Loose")).unwrap();
+    let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: cad_values::Vec3::ZERO };
+    h.app.start("solid.align");
+    for (from, to) in [(&nozzle, &loose), (&loose, &nozzle)] {
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(matches!(d.kind, Kind::Align { components: false, .. }), "opened with nothing selected: Bodies");
+        d.inputs[0].items.clear();
+        d.inputs[1].items = vec![face(from)];
+        d.inputs[2].items = vec![face(to)];
+        let (_, p) = crate::dialogs_align::command(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        if from == &nozzle {
+            assert_eq!(p["paths"], json!([[head, ext]]), "{p}");
+        } else {
+            assert_eq!(p["bodies"], json!([loose]), "{p}");
+        }
+    }
+}
+
+/// Object Type follows the From pick while Bodies or Components is empty, so the window says what
+/// will move: a face in a component reads Components, then a loose body's reads Bodies.
+#[test]
+fn align_object_type_follows_the_from_pick() {
+    let (mut h, head, ext, _mount, nozzle) = toolhead_fixture();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Loose", "base": [100, 0, 0], "operation": "new"})).unwrap();
+    let loose = crate::open_meshing::session_world(&h.app.session).bodies.iter().map(|b| b.name.clone()).find(|n| n.contains("Loose")).unwrap();
+    let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: cad_values::Vec3::ZERO };
+    h.app.start("solid.align");
+    for (body, want) in [(&nozzle, true), (&loose, false)] {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[1].items.clear();
+        d.active = 1;
+        d.pick(&h.app.session, face(body));
+        assert!(matches!(d.kind, Kind::Align { components, .. } if components == want), "From a face of {body}");
+        assert_eq!(d.inputs[0].label, if want { "Components" } else { "Bodies" });
+    }
+    // The same for a face selected before Align opened.
+    h.app.dialog = None;
+    h.app.session.selection = vec![face(&nozzle)];
+    h.app.start("solid.align");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Align { components: true, .. }), "a preselected face is the From pick");
+    assert_eq!(align_components(&h.app, d), Ok(vec![vec![head, ext]]));
+}
+
+/// What Align would run on a From and a To face, picked as clicks in the view.
+fn align_picked(h: &mut Harness, from: &str, to: &str) -> (&'static str, serde_json::Value) {
+    h.app.dialog = None;
+    h.app.start("solid.align");
+    for (input, body) in [(1, from), (2, to)] {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = input;
+        d.pick(&h.app.session, Sel::Face { body: body.into(), index: 0, point: cad_values::Vec3::ZERO });
+    }
+    crate::dialogs_align::command(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()
+}
+
+fn world_name(h: &Harness, part: &str) -> String {
+    let world = crate::open_meshing::session_world(&h.app.session);
+    world.bodies.iter().map(|b| b.name.clone()).find(|n| n.contains(part)).unwrap_or_else(|| panic!("{part}"))
+}
+
+/// Inside the active component nothing changes: two bodies of the part being edited align as
+/// bodies, and only a component under it is taken.
+#[test]
+fn align_in_the_active_component_moves_the_body_not_the_component() {
+    let (mut h, head, ext, mount, nozzle) = toolhead_fixture();
+    h.app.run("component.activate", json!({"component": "Extruder"})).unwrap();
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "Tip", "operation": "new"})).unwrap();
+    let (nozzle2, tip) = (world_name(&h, "Nozzle"), world_name(&h, "Tip"));
+    let (cmd, p) = align_picked(&mut h, &nozzle2, &tip);
+    assert_eq!((cmd, &p["bodies"]), ("solid.align", &json!([nozzle2])), "{p}");
+    // Editing the Toolhead, the Extruder under it is taken.
+    h.app.run("component.activate", json!({"component": "Toolhead"})).unwrap();
+    let (cmd, p) = align_picked(&mut h, &nozzle, &mount);
+    assert_eq!((cmd, &p["paths"]), ("occurrence.align", &json!([[head, ext]])), "{p}");
+    // A To pick in the same component: the body moves.
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let (nozzle3, tip3) = (world_name(&h, "Nozzle"), world_name(&h, "Tip"));
+    let (cmd, p) = align_picked(&mut h, &tip3, &nozzle3);
+    assert_eq!((cmd, &p["bodies"]), ("solid.align", &json!([tip3])), "{p}");
+}
+
+/// A design's first part is grounded by default: it cannot be moved as a component, so the body
+/// moves as before.
+#[test]
+fn align_from_a_grounded_first_part_moves_its_body() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Frame"})).unwrap();
+    assert!(h.app.session.doc.occurrences[0].grounded, "the first part is grounded");
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 5, "body_name": "Rail"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Loose", "operation": "new"})).unwrap();
+    let (rail, loose) = (world_name(&h, "Rail"), world_name(&h, "Loose"));
+    let (cmd, p) = align_picked(&mut h, &rail, &loose);
+    assert_eq!((cmd, &p["bodies"]), ("solid.align", &json!([rail])), "{p}");
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Align { components: false, .. }));
+}
+
+/// `align_from_moves_component` off: the From pick moves the body, and a Components pick takes the
+/// component under the active one.
+#[test]
+fn align_preference_off_keeps_the_body_and_the_top_level_component() {
+    let (mut h, head, _ext, mount, nozzle) = toolhead_fixture();
+    h.app.preferences.align_from_moves_component = false;
+    let (cmd, p) = align_picked(&mut h, &nozzle, &mount);
+    assert_eq!((cmd, &p["bodies"]), ("solid.align", &json!([nozzle])), "{p}");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.component_path_of_body(&h.app.session, &nozzle), Some(vec![head]));
+}
+
+/// An Object Type set by hand stays, whatever the From pick is on.
+#[test]
+fn align_keeps_an_object_type_set_by_hand() {
+    let (mut h, _head, _ext, mount, nozzle) = toolhead_fixture();
+    h.app.start("solid.align");
+    let d = h.app.dialog.as_mut().unwrap();
+    set_align_object(d, true);
+    set_align_object(d, false);
+    d.active = 1;
+    for (input, body) in [(1, &nozzle), (2, &mount)] {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = input;
+        d.pick(&h.app.session, Sel::Face { body: body.clone(), index: 0, point: cad_values::Vec3::ZERO });
+    }
+    let (cmd, p) = crate::dialogs_align::command(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!((cmd, &p["bodies"]), ("solid.align", &json!([nozzle])), "{p}");
+}
+
+/// Once the From pick has turned Object Type to Components, From and To take no sketch geometry;
+/// back on a loose body they do again.
+#[test]
+fn align_picks_follow_the_object_type_the_from_pick_chose() {
+    let (mut h, _head, _ext, _mount, nozzle) = toolhead_fixture();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Loose", "operation": "new"})).unwrap();
+    let loose = world_name(&h, "Loose");
+    h.app.start("solid.align");
+    let point = Sel::SketchPoint { id: "1:p".into() };
+    for (body, takes) in [(&nozzle, false), (&loose, true)] {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[1].items.clear();
+        d.active = 1;
+        d.pick(&h.app.session, Sel::Face { body: body.clone(), index: 0, point: cad_values::Vec3::ZERO });
+        assert_eq!(!d.inputs[2].rejects(&point) && d.inputs[2].accept & crate::selection::POINTS != 0, takes, "From a face of {body}");
+    }
+}
+
+/// Matching frames, the From pick decides the same way: the component it is on, whatever frame it
+/// goes to, unless that frame is its own. The direction picks and the frames From and To take are
+/// kept when Object Type follows, and a From pick on no body leaves Object Type as it is.
+#[test]
+fn align_matching_frames_moves_the_component_the_from_pick_is_on() {
+    use crate::dialogs_align::frames;
+    let (mut h, head, ext, _mount, nozzle) = toolhead_fixture();
+    h.app.start("solid.align");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.extra.insert("match_axes".into(), json!([true, true, true, false, false, true]));
+    frames::configure(d, true);
+    let direction = d.inputs[3].accept;
+    d.active = 1;
+    d.pick(&h.app.session, Sel::Face { body: nozzle, index: 0, point: cad_values::Vec3::ZERO });
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(matches!(d.kind, Kind::Align { components: true, .. }), "a face of the Extruder");
+    assert_eq!([d.inputs[3].accept, d.inputs[4].accept], [direction; 2], "the direction picks");
+    let frame = crate::selection::OCCURRENCES | crate::selection::AXES | crate::selection::CONSTRUCTION_POINTS;
+    assert!(d.inputs[1..3].iter().all(|i| i.accept & frame == frame), "From and To take a component's frame");
+    if let Kind::Align { angle, .. } = &mut d.kind {
+        *angle = "30 deg".into();
+    }
+    let origin = |path: &[u64]| Sel::ConstructionPoint { name: solidcraft_engine::origins::key(path, "O"), feature: None };
+    for (target, moves) in [
+        (Sel::Occurrence { path: vec![head] }, Some(vec![head, ext])),
+        (origin(&[head]), Some(vec![head, ext])),
+        (Sel::Occurrence { path: vec![head, ext] }, None),
+        (origin(&[head, ext]), None),
+    ] {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[2].items = vec![target.clone()];
+        assert_eq!(crate::dialogs::align_auto(&h.app.session, d), Some(moves), "to {target:?}");
+    }
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[2].items.clear();
+    d.active = 1;
+    d.pick(&h.app.session, origin(&[head, ext]));
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Align { components: true, .. }), "a component's own origin");
+    assert_eq!(align_components(&h.app, d), Ok(vec![vec![head, ext]]));
+}
+
+/// Object Type says what OK moves after Match, an axis or the angle changes with the picks made:
+/// an angle moves the body, and matching frames the component takes one.
+#[test]
+fn align_object_type_follows_match_axes_and_angle() {
+    let (mut h, ..) = toolhead_fixture();
+    h.app.start("solid.align");
+    h.frames(2);
+    for (input, at) in [(1, cad_values::Vec3::new(5.0, 5.0, 10.0)), (2, cad_values::Vec3::new(20.0, 10.0, 2.5))] {
+        let face = crate::dialogs::face_sel(&h.app.session, at).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = input;
+        d.pick(&h.app.session, face);
+    }
+    let says = |h: &mut Harness, want: bool, what: &str| {
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::Align { components, .. } if components == want), "{what}: the window");
+        assert_eq!(crate::dialogs::align_auto(&h.app.session, d).map(|moves| moves.is_some()), Some(want), "{what}: what moves");
+        // Face to face takes all three axes: with one off, OK says so.
+        if matches!(d.kind, Kind::Align { axes, .. } if axes != [true; 3]) {
+            return;
+        }
+        let (cmd, p) = crate::dialogs_align::command(&h.app, d).unwrap();
+        assert_eq!(cmd, if want { "occurrence.align" } else { "solid.align" }, "{what}: {p}");
+    };
+    let set = |h: &mut Harness, all_axes: bool, text: &str| {
+        if let Some(Kind::Align { axes, angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            (*axes, *angle) = ([true, true, all_axes], text.into());
+        }
+    };
+    let toggle = |h: &mut Harness| h.step(&json!({"click": {"handle": "dialog:align:match"}})).unwrap();
+    says(&mut h, true, "picked");
+    toggle(&mut h);
+    says(&mut h, true, "Match on");
+    set(&mut h, true, "30 deg");
+    says(&mut h, true, "Match on, an angle");
+    toggle(&mut h);
+    says(&mut h, false, "Match off, an angle");
+    toggle(&mut h);
+    says(&mut h, true, "Match on again");
+    toggle(&mut h);
+    set(&mut h, true, "");
+    says(&mut h, true, "the angle cleared");
+    set(&mut h, false, "");
+    says(&mut h, false, "an axis off");
+    set(&mut h, true, "");
+    says(&mut h, true, "the axis on again");
+}
+
+/// The shared-subassembly warning looks at the component the From pick moves, with nothing in
+/// Components.
+#[test]
+fn align_from_pick_in_a_shared_subassembly_warns() {
+    let (mut h, _head, _ext, _mount, nozzle) = toolhead_fixture();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Loose", "operation": "new"})).unwrap();
+    let loose = world_name(&h, "Loose");
+    align_picked(&mut h, &nozzle, &loose);
+    assert!(!crate::dialogs::align_moves_shared_picks(&h.app, h.app.dialog.as_ref().unwrap()), "one Toolhead");
+    h.app.dialog = None;
+    h.app.run("occurrence.copy", json!({"occurrence": "Toolhead:1", "translate": [200, 0, 0]})).unwrap();
+    let nozzle = world_name(&h, "Nozzle");
+    let loose = world_name(&h, "Loose");
+    align_picked(&mut h, &nozzle, &loose);
+    assert!(crate::dialogs::align_moves_shared_picks(&h.app, h.app.dialog.as_ref().unwrap()), "both Toolheads hold the Extruder");
+    // What the rows show follows the picks.
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(align_facts(&h.app, &mut d).1);
+    assert!(align_facts(&h.app, &mut d).1, "asked again with nothing changed");
+    d.inputs[1].items = d.inputs[2].items.clone();
+    assert!(!align_facts(&h.app, &mut d).1, "the From pick is now on the loose body");
+}
+
+/// Scan Align takes the component under the active one, as before.
+#[test]
+fn scan_align_component_picks_are_unchanged() {
+    let (mut h, head, _ext, _mount, nozzle) = toolhead_fixture();
+    h.app.start("scan.align");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.component_path_of_body(&h.app.session, &nozzle), Some(vec![head]));
+    assert_eq!(occurrence_paths(&h.app.session, &[Sel::Body { name: nozzle }]), vec![vec![head]]);
+}
+
+/// A body row in the Browser picked into Components takes what a click on the body in the view
+/// takes: its innermost component, or with the preference off the one under the active component.
+#[test]
+fn align_browser_body_row_takes_the_component_a_view_click_takes() {
+    for innermost in [true, false] {
+        let (mut h, head, ext, _mount, nozzle) = toolhead_fixture();
+        h.app.preferences.align_from_moves_component = innermost;
+        h.app.start("occurrence.align");
+        // The Components box clicked: it opens on From.
+        h.app.dialog.as_mut().unwrap().active = 0;
+        crate::browser::pick_from_browser(&mut h.app, Sel::Body { name: nozzle }, None);
+        let want = if innermost { vec![head, ext] } else { vec![head] };
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Occurrence { path: want }]);
+    }
 }
