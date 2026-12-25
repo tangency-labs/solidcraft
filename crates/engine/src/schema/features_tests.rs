@@ -1279,6 +1279,8 @@ fn mirror_check_takes_what_the_schema_allows() {
         (json!({"features": "Extrude1", "plane": "top"}), true),
         (json!({"bodies": ["B"], "plane": 7}), true),
         (json!({"bodies": "B", "plane": {"origin": [0, "w", 0], "normal": [1, 0, 0]}, "combine": true, "name": "M", "body_name": "C"}), true),
+        (json!({"faces": [[25, 0, 13], "F2:top"], "body": "B", "plane": "YZ"}), true),
+        (json!({"faces": 5, "plane": "YZ"}), false),
         (json!({"bodies": ["B"], "plane": {"x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "features": null, "combine": null}), true),
         (json!({"plane": "XY"}), true),
         (json!({"bodies": ["B"]}), false),

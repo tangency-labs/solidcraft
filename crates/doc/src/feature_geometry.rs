@@ -100,7 +100,8 @@ impl FeatureKind {
             | FeatureKind::SurfaceFair { .. }
             | FeatureKind::SurfaceRebuild { .. }
             | FeatureKind::SurfaceMorph { .. }
-            | FeatureKind::Pattern { .. } => &["faces"],
+            | FeatureKind::Pattern { .. }
+            | FeatureKind::Mirror { .. } => &["faces"],
             FeatureKind::PartingDraft { .. } => &["exclude"],
             FeatureKind::SplitFace { .. } => &["faces", "face_bodies", "tool"],
             FeatureKind::Split { .. } => &["tool", "tool_faces"],
@@ -152,7 +153,9 @@ impl FeatureKind {
             | FeatureKind::SurfaceRebuild { body, .. }
             | FeatureKind::EditFace { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),
-            FeatureKind::Pattern { faces, faces_body, .. } if !faces.is_empty() => faces_body.as_deref(),
+            FeatureKind::Pattern { faces, faces_body, .. } | FeatureKind::Mirror { faces, faces_body, .. } if !faces.is_empty() => {
+                faces_body.as_deref()
+            }
             _ => None,
         }
     }

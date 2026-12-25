@@ -85,6 +85,8 @@ fn a_mirror_through_the_origin_writes_no_negative_zero() {
             bodies: vec![solidcraft_doc::BodyName("Body1".into())],
             combine: false,
             placements: Vec::new(),
+            faces: Vec::new(),
+            faces_body: None,
         },
         None,
     )
