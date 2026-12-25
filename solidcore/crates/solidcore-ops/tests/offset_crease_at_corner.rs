@@ -138,3 +138,21 @@ fn a_crease_at_a_corner_stays_when_a_wall_beside_it_moves() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The first wall moved out 9 at an inside corner where the upper face falls 2.9 before the crease:
+/// carried on to the walls' new corner at x = 38 that half lies at z = -12.2, below the lower face,
+/// and the other half at z = 41.8. The corner's edge ends at 41.8, the cut it reaches last from
+/// below, though the other is further from its middle.
+#[test]
+fn a_crease_stays_where_a_steep_face_would_pass_the_corner_s_other_end() {
+    let (lower, upper) = ([0.0, 0.0], [-2.9, 0.1]);
+    let b = part(-0.5, lower, upper);
+    let order = b.to_record().unwrap().1;
+    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
+    offset_faces(&b, &order, &[f.expect("a wall")], 9.0).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let want = by_hand(-0.5, lower, upper, [9.0, 0.0]);
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-8 * want, "{got}, not {want}");
+}

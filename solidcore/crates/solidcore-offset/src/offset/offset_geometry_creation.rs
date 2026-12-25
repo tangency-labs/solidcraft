@@ -8123,6 +8123,7 @@ impl OffsetGeometryCreation {
         // local operation (a face moved or drafted, and some outward shells); a whole offset, other
         // shells and other mixes keep the nearest.
         let convex_count = kinds.iter().filter(|&&(convex, _)| convex).count();
+        let mut by_turns = false;
         let last = if !sided {
             None
         } else if convex_count == 0 || convex_count == kinds.len() {
@@ -8135,6 +8136,7 @@ impl OffsetGeometryCreation {
                 .map(|&(_, touches)| !touches)
         } else if moves && kinds.len() == 4 && convex_count == 2 {
             // by turns: the edge across the vertex is as the base edge is
+            by_turns = true;
             let across = kinds.iter().find(|&&(_, touches)| !touches);
             base_convex
                 .filter(|&convex| across.is_some_and(|&(other, _)| other == convex))
@@ -8207,7 +8209,24 @@ impl OffsetGeometryCreation {
             return Ok(None);
         };
         let d_mid = first_sol.start.param(0)?;
-        let p0_first = (p0 - d_mid).abs() <= (p1 - d_mid).abs();
+        // By turns, a cut may lie past the edge's other end (a steep face carried far along its
+        // neighbour), where it is the first from there and yet far from the middle: such cuts are
+        // told apart along the curve, towards this vertex. Round a closed curve there is no such
+        // order, and the distance from the middle decides.
+        let curve = curve_of(brep, curve_3d)?;
+        let mut order = 0.0;
+        if by_turns && !curve.is_closed(k, &curve.natural_interval(), same_tol)? {
+            let at_mid = curve.evaluate(k, d_mid, 1, true, true)?;
+            let tangent = at_mid.get(1).copied().ok_or(dangling("tangent missing"))?;
+            order = tangent.dot(base_point - mid);
+        }
+        let p0_first = if order > 0.0 {
+            p0 <= p1
+        } else if order < 0.0 {
+            p0 >= p1
+        } else {
+            (p0 - d_mid).abs() <= (p1 - d_mid).abs()
+        };
         Ok(Some(if p0_first == (last == Some(true)) {
             p1
         } else {
