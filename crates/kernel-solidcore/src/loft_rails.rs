@@ -9,7 +9,10 @@
 //! in every section (a half body's face on its symmetry plane) stays in it when a rail lies in
 //! that plane: the station is sized along and across the plane instead of turned, where the
 //! sizes the rails ask keep every such plane (decided from the geometry; else it turns:
-//! solidcore's `loft_side_planes` and `move_rail_station`, #7746).
+//! solidcore's `loft_side_planes` and `move_rail_station`, #7746). Between two sections in
+//! parallel planes, a closed loft's stations that one or two rails' turn would fold back through one another are
+//! turned about the planes' normal instead, so each stays parallel to the sections ([`unfolded`],
+//! #38029).
 //! At the sections the move is none,
 //! so the sections and the loft's caps stay exactly as drawn; the loft's smooth surfaces then run
 //! through the sections and the stations together. The stations are evenly spaced, twice as
@@ -22,6 +25,7 @@
 //! those of an arc or a spline against it (#12512); a station's control points then go straight
 //! between the sections' and its weights with them, so the weights need not agree either.
 
+use solidcore_ops::sweep::railed::LoftFold;
 use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::bspline::{CurveN, HPoint};
 use solidcraft_geom::prelude::*;
@@ -504,20 +508,74 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
             track.push(a1.on);
         }
         let mut cursors = start;
-        for s in spaced(&tracks, per, 0.5 * tol, at) {
-            let f = at(s);
-            let Guided { station, pairs, gs, normal } = guided(f, &mut cursors)?;
-            if many {
-                out.push(warped(&station, &gs, &pairs, normal, size, fit)?);
-            } else {
-                out.push(moved(&station, &pairs, middle(v0 + f * (v1 - v0))?, fit, size, &planes)?);
+        let stations = spaced(&tracks, per, 0.5 * tol, at)
+            .into_iter()
+            .map(|s| -> Result<(f64, Guided)> {
+                let f = at(s);
+                Ok((v0 + f * (v1 - v0), guided(f, &mut cursors)?))
+            })
+            .collect::<Result<Vec<(f64, Guided)>>>()?;
+        if many {
+            for (_, g) in &stations {
+                out.push(warped(&g.station, &g.gs, &g.pairs, g.normal, size, fit)?);
             }
-            out_along.push(v0 + f * (v1 - v0));
+        } else {
+            // Each station turned about `about`, or about the loft's direction there.
+            let turned = |about: Option<Vec3>| -> Result<Vec<Vec<CurveN<4>>>> {
+                stations
+                    .iter()
+                    .map(|(v, g)| {
+                        let (mid, dir) = middle(*v)?;
+                        moved(&g.station, &g.pairs, (mid, about.unwrap_or(dir)), fit, size, &planes)
+                    })
+                    .collect()
+            };
+            let ends = sections.get(i).zip(sections.get(i + 1)).ok_or_else(|| fail("sections"))?;
+            // An open sheet keeps its stations as they come: turned about the planes' normal, the
+            // skin through them swings past a section (#38029).
+            out.extend(if closed { unfolded(ends, (n0, n1), tol, turned)? } else { turned(None)? });
         }
+        out_along.extend(stations.iter().map(|(v, _)| *v));
     }
     out.push(sections.last().map(|s| s.curves.clone()).ok_or_else(|| fail("sections"))?);
     out_along.push(along.last().copied().ok_or_else(|| fail("sections"))?);
     Ok((out, out_along))
+}
+
+/// The stations of the span between the sections `ends` (their normals `normals`), as `turned`
+/// gives them: turned about the loft's direction, which leans from the planes' normal where the
+/// sections' middles move sideways and then tips each station out of its plane. Between two
+/// parallel planes, where the stations so tipped fold back through one another or through a
+/// section, they are turned about the planes' normal instead, and each stays in the plane
+/// through its rails' points. Stations not proven to fold back are left as they are, as are those
+/// whose move about the normal is refused or is not proven to run on in order.
+fn unfolded(
+    ends: (&Section, &Section),
+    normals: (Vec3, Vec3),
+    tol: f64,
+    turned: impl Fn(Option<Vec3>) -> Result<Vec<Vec<CurveN<4>>>>,
+) -> Result<Vec<Vec<CurveN<4>>>> {
+    let stations = turned(None)?;
+    let (Some(a), Some(b)) = (ends.0.plane, ends.1.plane) else { return Ok(stations) };
+    let arr = |p: Vec3| [p.x, p.y, p.z];
+    let from = (arr(a.origin), arr(normals.0));
+    let to = (arr(b.origin), arr(normals.1));
+    let Some(normal) = solidcore_ops::sweep::railed::loft_span_normal(from, to, tol) else { return Ok(stations) };
+    let folds = |stations: &[Vec<CurveN<4>>]| -> Result<LoftFold> {
+        let rows: Vec<Vec<solidcore_ops::sweep::LoftCurve>> = std::iter::once(&ends.0.curves)
+            .chain(stations)
+            .chain(std::iter::once(&ends.1.curves))
+            .map(|row| row.iter().map(loft_curve).collect())
+            .collect();
+        solidcore_ops::sweep::railed::loft_stations_fold_back(&rows, normal, tol).map_err(|e| KernelError::Failed(format!("loft rails: {e}")))
+    };
+    if folds(&stations)? != LoftFold::Back {
+        return Ok(stations);
+    }
+    match turned(Some(Vec3::new(normal[0], normal[1], normal[2]))) {
+        Ok(kept) if folds(&kept)? == LoftFold::Nowhere => Ok(kept),
+        _ => Ok(stations),
+    }
 }
 
 /// A station of the plain loft before the rails move it: its curves, each guided point of it

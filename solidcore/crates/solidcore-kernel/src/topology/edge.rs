@@ -1805,6 +1805,22 @@ pub fn start_end_vertices(b: &Brep, e: EdgeId) -> Result<(Option<VertexId>, Opti
     }
 }
 
+/// Not upstream: the middle of the closed edge `e`, by its curve's parameter; `None` for an edge
+/// that is not closed or has no curve.
+///
+/// # Errors
+/// Those of [`start_end_vertices`] and of the curve's evaluation.
+pub fn closed_edge_middle(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Point3>> {
+    let (start, end) = start_end_vertices(b, e)?;
+    let rec = b.edge(e)?;
+    match rec.curve.as_ref() {
+        Some(curve) if start.is_some() && start == end => curve
+            .evaluate_point(k, rec.interval.evaluate(0.5))
+            .map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// `GetStartVertex`.
 pub fn start_vertex(b: &Brep, e: EdgeId) -> Result<Option<VertexId>> {
     let prim = primary_deref(b, e)?;
