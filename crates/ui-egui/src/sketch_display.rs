@@ -352,7 +352,7 @@ struct SketchBudget {
 
 impl Default for SketchBudget {
     fn default() -> Self {
-        Self { sampling: SamplingBudget::new(131_072, 1_048_576), fills: SamplingBudget::new(65_536, 524_288), curves: 0, profiles: 0 }
+        Self { sampling: SamplingBudget::new(262_144, 2_000_000), fills: SamplingBudget::new(65_536, 524_288), curves: 0, profiles: 0 }
     }
 }
 
@@ -427,8 +427,10 @@ impl Uncached {
     }
 }
 
-/// The most curves and profiles one sketch caches per model state and view.
-const SKETCH_CURVES: usize = 4096;
+/// The most curves and profiles one sketch caches per model state and view. The curves are as many
+/// as a sketch takes by default (Preferences › Sketch › Largest sketch): below that, the newest
+/// ones, as a text's outline, were not drawn and nothing said so (#38984).
+const SKETCH_CURVES: usize = 20_000;
 const SKETCH_PROFILES: usize = 1024;
 /// The most curves (and profiles) cached for every sketch together: a bound on memory however
 /// many sketches are shown.
