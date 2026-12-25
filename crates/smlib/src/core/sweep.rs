@@ -23,6 +23,7 @@
 
 use std::f64::consts::{PI, TAU};
 
+use solidcore::SolidError;
 use solidcore::curve::arc::ArcDefinition;
 use solidcore::curve::curve::p3::compute_crvs_normal;
 use solidcore::curve::curve::{Curve, CurveKind};
@@ -33,9 +34,8 @@ use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::sweep::api_brep::{CornerRefusal, OffsetCornerType, TaperExtrude, create_taper_extrude_along};
-use solidcore::topology::brep::p2::is_manifold_solid;
-use solidcore::SolidError;
 use solidcore::topology::Brep;
+use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore_ops::sweep::{ClosingPart as KPart, skin_with_round_walls};
 
 use super::blend::status;

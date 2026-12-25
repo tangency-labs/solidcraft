@@ -1351,8 +1351,11 @@ fn one_line(k: &Kernel, path: &[KCurve]) -> solidcore::Result<PathShape<LinePath
         return Ok(PathShape::Not);
     };
     let (start, end) = (first.ends(k)?.start, last.ends(k)?.end);
-    let whole = KCurve::from(directed::segment_apart(start, end, PATH.length)?);
-    path::path_as_line(k, &[&whole], &PATH)
+    // (a run that comes back to its start is no line)
+    let Ok(whole) = directed::segment_apart(start, end, PATH.length) else {
+        return Ok(PathShape::Not);
+    };
+    path::path_as_line(k, &[&KCurve::from(whole)], &PATH)
 }
 
 /// The exact sweep of a profile along an open path: the linear sweep along a path that is one
@@ -1455,10 +1458,11 @@ pub fn sweep_along_open_path(
 
 /// `profile` swept along `path`, with the rigid motions that placed it at the start, half way
 /// and the end, and the route taken ([`SweepRoute`]). Along a path proved straight, or of lines
-/// that meet and lie on one line to the zone tolerance, the sweep is the linear sweep; with [`SweepFrame::Follow`], along arcs proved about one axis the
-/// rotational sweep, and along lines and arcs proved end to end the exact sweep piece by
-/// piece, open or round one closed loop ([`sweep_round_closed_path`]; where that refuses round
-/// a closed loop, the curve sweep is tried). Any other path takes the kernel's curve sweep,
+/// that meet and lie on one line to the zone tolerance, the sweep is the linear sweep; with
+/// [`SweepFrame::Follow`], along arcs proved about one axis the rotational sweep, and along lines
+/// and arcs proved end to end the exact sweep piece by piece, open or round one closed loop
+/// ([`sweep_round_closed_path`]; where that refuses round a closed loop, the curve sweep is
+/// tried). Any other path takes the kernel's curve sweep,
 /// once every join of the path is proved to meet (to the path gap).
 ///
 /// With [`SweepFrame::Upright`] a straight path is the linear sweep as with any frame, and any
