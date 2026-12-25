@@ -13,6 +13,7 @@
 //! step, and Escape leaves it as it was. A value that is an expression has no arrowhead to drag,
 //! so a drag never replaces the parameter it reads.
 
+use solidcraft_display_units::Signed;
 use std::cell::RefCell;
 
 use cad_values::Vec3;
@@ -304,17 +305,16 @@ fn shown_text(app: &SolveApp, input: &Input, value: f64) -> String {
     match input.kind {
         Kind::Length => {
             let units = &app.session.doc.units;
-            format!("{} {units}", crate::prefs::length_number(value, units, app.preferences.length_decimals))
+            format!("{} {units}", crate::prefs::shown_length_number(value, units, app.preferences.length_decimals))
         }
-        Kind::Angle => format!("{:.*}°", usize::from(app.preferences.angle_decimals.min(6)), value),
+        Kind::Angle => format!("{:.*}°", usize::from(app.preferences.angle_decimals.min(6)), Signed(value)),
         _ => trimmed(value, 6),
     }
 }
 
 fn trimmed(v: f64, decimals: u8) -> String {
-    let text = format!("{:.*}", usize::from(decimals.min(8)), v);
-    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
-    if text == "-0" { "0".into() } else { text.into() }
+    let text = format!("{:.*}", usize::from(decimals.min(8)), Signed(v));
+    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').into() } else { text }
 }
 
 /// The feature's values as they are drawn, a dragged one where the drag has it.

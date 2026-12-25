@@ -4,6 +4,7 @@ use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::doc::render_settings::{RenderJob, RenderSetup};
 use solidcraft_theme::Tokens;
 use std::sync::{Arc, Weak};
@@ -209,7 +210,7 @@ pub(super) fn ring_overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: egui
         egui::Id::unique("render_environment_rotation"),
         ring.center + egui::vec2(0.0, ring.radius - t.control_height - t.space_8),
         egui::Align2::CENTER_BOTTOM,
-        |ui| ui_kit::text(ui, &format!("{angle:.0}°"), ui_kit::Text::Inline).backing_on_hover_text(tr!(app, "render.env_ring_help")),
+        |ui| ui_kit::text(ui, &format!("{:.0}°", Signed(angle)), ui_kit::Text::Inline).backing_on_hover_text(tr!(app, "render.env_ring_help")),
     );
     crate::scenario::publish_target("render:environment:ring-degrees", chip.response.rect);
 }

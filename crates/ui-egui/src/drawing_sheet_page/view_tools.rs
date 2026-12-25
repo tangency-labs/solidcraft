@@ -1,6 +1,7 @@
 //! Selection and move interaction on a drawing sheet. What is selected is the session's
 //! selection (`Sel::Drawing`), picked with the same click, Shift/Ctrl and box rules as the model,
 //! so Delete, Escape and Select All work on it through the shared paths.
+use solidcraft_display_units::Signed;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
@@ -914,7 +915,7 @@ impl Canvas<'_> {
         let corners = [from, pos2(destination.x, from.y), destination];
         self.painter.extend(egui::Shape::dashed_line(&corners, line, t.space_4, t.space_4));
         let offset = after - drag.from;
-        let text = tr!("ui.drawing_view_selection.offset", x = &format!("{:+.1}", offset.x), y = &format!("{:+.1}", offset.y));
+        let text = tr!("ui.drawing_view_selection.offset", x = &format!("{:+.1}", Signed(offset.x)), y = &format!("{:+.1}", Signed(offset.y)));
         self.painter.text(destination + egui::vec2(t.space_8, t.space_8), Align2::LEFT_TOP, text, egui::FontId::proportional(t.font_label), t.accent);
     }
 }

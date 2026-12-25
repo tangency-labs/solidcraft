@@ -4,6 +4,7 @@ use crate::{
     ui_kit::{DetailEvent, DetailFinding, DetailKey, DetailSetting, DetailValue, Details},
 };
 use serde_json::{Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::{
     status_details::ContinuityDetail,
     status_items::{StatusItem, StatusSetting},
@@ -28,9 +29,8 @@ fn axis(value: [f64; 3]) -> DetailValue {
     } else {
         // Rounded as the card's other numbers are: a tilted normal reads (0.707, 0.707, 0).
         let short = |v: f64| {
-            let s = format!("{v:.3}");
-            let s = s.trim_end_matches('0').trim_end_matches('.');
-            if s == "-0" { "0".to_string() } else { s.to_string() }
+            let s = format!("{:.3}", Signed(v));
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
         };
         let [x, y, z] = value.map(short);
         format!("({x}, {y}, {z})")

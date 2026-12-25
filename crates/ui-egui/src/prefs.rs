@@ -3,6 +3,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use cad_geom::det::DetMath;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -3045,7 +3046,7 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
         _ => "",
     };
     let value = v * k.det_powi(power);
-    format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), value)
+    format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), Signed(value))
 }
 
 /// The unit symbol paired with the design's primary unit when Dual units is on:
@@ -3067,7 +3068,7 @@ pub(crate) fn show_measure_secondary(app: &SolveApp, v: f64, power: i32) -> Stri
         3 => "³",
         _ => "",
     };
-    format!("{value:.precision$} {suffix}{sup}")
+    format!("{:.precision$} {suffix}{sup}", Signed(value))
 }
 
 /// Measure's optional second unit. Metric designs add inches; inch/foot designs add mm.
@@ -3082,7 +3083,19 @@ pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> St
 
 /// Numbers in millimetres, in the design's units without the unit name.
 pub fn show_mm_bare(app: &SolveApp, v: f64) -> String {
-    length_number(v, &app.session.doc.units, app.preferences.length_decimals)
+    shown_length_number(v, &app.session.doc.units, app.preferences.length_decimals)
+}
+
+/// [`length_number`] for people to read: a real minus sign, and none on a rounded zero. The text
+/// of a field and anything stored, copied or exported takes `length_number`, which writes `-`.
+pub(crate) fn shown_length_number(mm: f64, units: &str, decimals: u8) -> String {
+    let value = mm * unit_scale(units).0;
+    format!("{:.*}", length_precision(value, units, decimals), Signed(value))
+}
+
+/// [`format_length`] for people to read, as [`shown_length_number`] is.
+pub(crate) fn shown_length(mm: f64, units: &str, decimals: u8) -> String {
+    format!("{} {}", shown_length_number(mm, units, decimals), unit_scale(units).1)
 }
 
 /// Graphics API choices offered by the native build; unavailable platform APIs are omitted.

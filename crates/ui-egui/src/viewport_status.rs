@@ -5,6 +5,7 @@ use crate::{
     ui_kit::{self, StatusAction, StatusItem, StatusKind},
 };
 use cad_geom::det::DetMath;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::status_items::{StatusId, StatusItem as Effect, StatusSetting};
 
 /// An Isolate is in effect and no navigation bar shows an Isolate slot for it (the bar has none,
@@ -77,9 +78,8 @@ pub(crate) fn section_setting(app: &SolveApp, origin: [f64; 3], normal: [f64; 3]
 
 /// An angle to a tenth of a degree, without a trailing ".0".
 pub(crate) fn short_angle(deg: f64) -> String {
-    let s = format!("{deg:.1}");
-    let s = s.strip_suffix(".0").unwrap_or(&s);
-    if s == "-0" { "0".into() } else { s.into() }
+    let s = format!("{:.1}", Signed(deg));
+    s.strip_suffix(".0").unwrap_or(&s).into()
 }
 
 /// The origin plane a normal is nearest ("YZ" for X, "XZ" for Y, "XY" for Z) and the X and Y
@@ -132,7 +132,7 @@ pub(crate) fn direction(value: [f64; 3]) -> String {
             return format!("−{axis}");
         }
     }
-    let [x, y, z] = value;
+    let [x, y, z] = value.map(Signed);
     format!("({x:.2}, {y:.2}, {z:.2})")
 }
 

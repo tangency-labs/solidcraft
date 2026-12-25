@@ -12,6 +12,7 @@
 
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Accessory, Field as ToolField};
+use solidcraft_display_units::shown;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -1501,7 +1502,7 @@ fn readouts(host: &mut impl ToolBody, doc: &Document, s: &Spline) {
     let preview = s.preview();
     let n = preview.map(|p| &p.numbers);
     let none = || "\u{2013}".to_string();
-    let length = |mm: Option<f64>| mm.map_or_else(none, |v| crate::length_input::shown(doc, v));
+    let length = |mm: Option<f64>| mm.map_or_else(none, |v| shown(&crate::length_input::shown(doc, v)).into_owned());
     let mut rows = vec![
         ("shaft_spline.positions", n.map_or_else(none, |n| n.positions.to_string())),
         ("shaft_spline.turning_play", n.map_or_else(none, |n| format!("±{}°", plain(n.turning_play, 3)))),

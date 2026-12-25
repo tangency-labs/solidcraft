@@ -23,7 +23,7 @@ use std::sync::Arc;
 use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
-use solidcraft_display_units::typed;
+use solidcraft_display_units::{Signed, typed};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_engine::sketch::{
@@ -2535,9 +2535,9 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
     let decimals = if authored_four { decimals.max(4) } else { decimals };
     // A length says its unit, as the value inputs and the pointer's coordinates do (#1155).
     let num = if k.is_angle() {
-        format!("{:.*}°", usize::from(angle_decimals.min(6)), v.to_degrees())
+        format!("{:.*}°", usize::from(angle_decimals.min(6)), Signed(v.to_degrees()))
     } else {
-        format!("{} {units}", crate::prefs::length_number(v, units, decimals))
+        format!("{} {units}", crate::prefs::shown_length_number(v, units, decimals))
     };
     let num = match k {
         ConstraintKind::Radius { .. } if radius_mark => format!("R{num}"),

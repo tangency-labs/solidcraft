@@ -16,6 +16,7 @@
 //! names come from `parameters.complete`, cached per document revision by [`publish`].
 
 use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_display_units::{Signed, shown, typed};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -504,8 +505,8 @@ const INDENT: &str = "\u{2003}\u{2003}";
 
 fn show_value(r: &Row) -> String {
     match r.value {
-        Some(v) if r.unit.is_empty() => format!("{v:.4}"),
-        Some(v) => format!("{v:.4} {}", r.unit),
+        Some(v) if r.unit.is_empty() => format!("{:.4}", Signed(v)),
+        Some(v) => format!("{:.4} {}", Signed(v), r.unit),
         None => r.text.clone().unwrap_or_else(|| "—".into()),
     }
 }
@@ -786,7 +787,7 @@ fn check(app: &mut SolveApp, e: &str, unit: &str) -> Result<String, String> {
         return Ok(text.to_string());
     }
     if r["ok"].as_bool().unwrap_or(false) {
-        let v = r["display_value"].as_f64().unwrap_or(0.0);
+        let v = Signed(r["display_value"].as_f64().unwrap_or(0.0));
         Ok(if unit.is_empty() { format!("{v:.4}") } else { format!("{v:.4} {unit}") })
     } else {
         Err(r["error"].as_str().unwrap_or("invalid").to_string())
@@ -970,7 +971,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             NAME => Cow::Borrowed(&r.name),
             UNIT => Cow::Borrowed(unit_label(&r.unit)),
             EXPRESSION => Cow::Borrowed(self.expression(r)),
-            VALUE => Cow::Owned(self.shown(r).0),
+            // What the cell copies: its number with the `-` a file or a formula reads.
+            VALUE if is_text_param(r) => Cow::Owned(self.shown(r).0),
+            VALUE => Cow::Owned(typed(&self.shown(r).0).into_owned()),
             COMMENT => Cow::Borrowed(self.d.comments.get(&r.name).unwrap_or(&r.comment)),
             redesign::MEASURES => Cow::Borrowed(&r.measures),
             redesign::USED => Cow::Owned(r.readers.len().to_string()),
@@ -1061,6 +1064,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 Some(response)
             }
             UNIT if r.source != "user" => Some(ui_kit::text(ui, unit_label(&r.unit), ui_kit::Text::MonoCell)),
+            EXPRESSION if r.read_only && !is_text_param(r) => Some(ui_kit::text(ui, &shown(&r.expression), ui_kit::Text::MonoCell)),
             EXPRESSION if r.read_only => Some(ui_kit::text(ui, &r.expression, ui_kit::Text::MonoCell)),
             VALUE => {
                 let (shown, error) = self.shown(r);

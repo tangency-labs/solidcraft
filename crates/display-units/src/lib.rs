@@ -78,6 +78,26 @@ impl fmt::Display for Signed {
             Some(places) => format!("{size:.places$}"),
             None => format!("{size}"),
         };
+        self.write(f, &digits)
+    }
+}
+
+/// `{:e}`, with a real minus sign in the exponent too: `1.5e−3`.
+impl fmt::LowerExp for Signed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let size = self.0.abs();
+        let digits = match f.precision() {
+            Some(places) => format!("{size:.places$e}"),
+            None => format!("{size:e}"),
+        };
+        self.write(f, &digits.replace('-', "\u{2212}"))
+    }
+}
+
+impl Signed {
+    /// Writes `digits`, the number without its sign, with the sign and padding `f` asks for.
+    fn write(&self, f: &mut fmt::Formatter<'_>, digits: &str) -> fmt::Result {
+        let size = self.0.abs();
         let zero = size.is_finite() && !digits.bytes().any(|b| matches!(b, b'1'..=b'9'));
         let sign = match self.0.is_sign_negative() {
             _ if zero || self.0.is_nan() => None,
@@ -89,9 +109,9 @@ impl fmt::Display for Signed {
                 f.write_char(sign)?;
             }
             fill(f, '0', zeros)?;
-            f.write_str(&digits)
+            f.write_str(digits)
         };
-        let missing = f.width().unwrap_or(0).saturating_sub(digits.len() + usize::from(sign.is_some()));
+        let missing = f.width().unwrap_or(0).saturating_sub(digits.chars().count() + usize::from(sign.is_some()));
         // Zeros go between the sign and the digits.
         if f.sign_aware_zero_pad() {
             return write(f, missing);
@@ -271,6 +291,18 @@ mod tests {
                 assert_eq!(signed, plain.replace('-', "−"), "{v}");
             }
         }
+        // Exponents: the sign of the number and the one of its exponent.
+        for (signed, plain) in [
+            (format!("{:.1e}", Signed(-0.00123)), format!("{:.1e}", -0.00123)),
+            (format!("{:e}", Signed(0.0000117)), format!("{:e}", 0.0000117)),
+            (format!("{:>10.2e}|", Signed(-0.05)), format!("{:>10.2e}|", -0.05)),
+            (format!("{:010.2e}", Signed(-0.05)), format!("{:010.2e}", -0.05)),
+            (format!("{:+.1e}", Signed(2500.0)), format!("{:+.1e}", 2500.0)),
+        ] {
+            assert_eq!(signed, plain.replace('-', "−"));
+            assert_eq!(typed(&signed), plain);
+        }
+        assert_eq!(format!("{:.1e}", Signed(-0.0)), "0.0e0");
         // A rounded zero keeps its width without a sign.
         assert_eq!(format!("{:7.2}|{:+.1}|{:06.2}", Signed(-0.001), Signed(0.0), Signed(-0.001)), "   0.00|0.0|000.00");
     }

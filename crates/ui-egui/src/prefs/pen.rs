@@ -2,6 +2,7 @@
 //! do, the settings for it, and the touchscreen's. Features are named generically (barrel button,
 //! eraser), never by device.
 use super::*;
+use solidcraft_display_units::Signed;
 
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_page(ui, |ui| {
@@ -407,7 +408,7 @@ fn reports(app: &mut SolveApp, ui: &mut egui::Ui) {
         |p| if (p - 0.5).abs() < f32::EPSILON { format!("{p:.2}, {}", tr!(app, "ui.pen_report_maybe_default")) } else { format!("{p:.2}") },
     );
     let tilt = reading.map(|r| r.sample.tilt).and_then(|t| match (t.x, t.y, t.altitude, t.azimuth) {
-        (Some(x), Some(y), _, _) => Some(format!("x {x:.0}°, y {y:.0}°")),
+        (Some(x), Some(y), _, _) => Some(format!("x {:.0}°, y {:.0}°", Signed(x.into()), Signed(y.into()))),
         (_, _, Some(alt), Some(az)) => Some(format!("{:.0}° / {:.0}°", alt.to_degrees(), az.to_degrees())),
         _ => None,
     });

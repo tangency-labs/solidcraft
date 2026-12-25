@@ -1,5 +1,6 @@
 //! Submitted gesture transforms and acceptance status, never measured shape motion.
 use super::*;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::forms_prototype::validation::Stamp;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,7 +84,7 @@ pub(super) fn current(app: &SolveApp) -> Option<Snapshot> {
 }
 pub(super) fn text(app: &SolveApp, snapshot: Snapshot) -> String {
     let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-    let length = |v: f64| crate::prefs::format_length(if v.abs() < 1e-12 { 0.0 } else { v }, &app.session.doc.units, app.preferences.length_decimals);
+    let length = |v: f64| crate::prefs::shown_length(v, &app.session.doc.units, app.preferences.length_decimals);
     let value = match snapshot.value {
         Value::Move(delta) => {
             let (magnitude, components) = solidcraft_kernel::form_maths::translation_measure(delta, snapshot.basis);
@@ -91,7 +92,7 @@ pub(super) fn text(app: &SolveApp, snapshot: Snapshot) -> String {
             tr!(locale, "forms.feedback.move", distance = &length(magnitude), x = &components[0], y = &components[1], z = &components[2])
         }
         Value::Rotate { axis, angle } => {
-            let angle = format!("{:.*}°", usize::from(app.preferences.angle_decimals), angle.to_degrees());
+            let angle = format!("{:.*}°", usize::from(app.preferences.angle_decimals), Signed(angle.to_degrees()));
             tr!(locale, "forms.feedback.rotate", axis = ["X", "Y", "Z"][axis.min(2)], angle = &angle)
         }
         Value::Scale(factors) => {

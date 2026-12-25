@@ -5,7 +5,7 @@ use crate::tool_form::Field;
 #[cfg(test)]
 use crate::ui_kit;
 use crate::ui_kit::parse_number;
-use solidcraft_display_units::typed;
+use solidcraft_display_units::{Signed, typed};
 use solidcraft_engine::kernel::Continuity;
 
 /// The command whose icon and label head a dialog of `kind`, when it has one.
@@ -2635,7 +2635,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 enter |= crate::primitive_placement::rows(host, &app.session, cmd, &mut d.extra, &mut d.other_primitive_position);
             }
             if let Some((p, _)) = *at {
-                let coords = format!("{:.2}, {:.2}, {:.2}", p.x, p.y, p.z);
+                let coords = format!("{:.2}, {:.2}, {:.2}", Signed(p.x), Signed(p.y), Signed(p.z));
                 // A cylinder's or cone's place is cleared through its Face pick.
                 if crate::hole_refs::stands(cmd) {
                     render(host, [Field::value("position", "Position", &coords)]);
@@ -3036,7 +3036,9 @@ fn measure_rows(
     }
     let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
-    let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
+    // What Copy puts on the clipboard has `-` for the shown `−`: a spreadsheet reads `−5` as text.
+    let copied = |value: f64| typed(&crate::prefs::show_measure(app, value, 1, *dual)).into_owned();
+    let copy_mm = |value: &Value| value.as_f64().map(copied).unwrap_or_default();
     let mut rows = Vec::new();
     let mut measurements = Vec::new();
     for (i, item) in r["items"].as_array().into_iter().flatten().enumerate() {
@@ -3072,7 +3074,7 @@ fn measure_rows(
                 solidcraft_ui_text::tr_label("Distance").to_owned(),
                 crate::prefs::show_mm(app, distance, 1),
                 (*dual).then(|| crate::prefs::show_measure_secondary(app, distance, 1)),
-                crate::prefs::show_measure(app, distance, 1, *dual),
+                copied(distance),
                 None,
                 true,
             ));
@@ -3083,7 +3085,7 @@ fn measure_rows(
                 label.to_owned(),
                 crate::prefs::show_mm(app, value, 1),
                 (*dual).then(|| crate::prefs::show_measure_secondary(app, value, 1)),
-                crate::prefs::show_measure(app, value, 1, *dual),
+                copied(value),
                 None,
                 true,
             ));

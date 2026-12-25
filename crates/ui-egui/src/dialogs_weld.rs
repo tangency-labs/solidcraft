@@ -6,6 +6,7 @@ use crate::{
     weld_panel::{Face, NoticeKind, Picks, SpotRow, WeldNotice, WeldPanelEvent, WeldPanelState, curved},
 };
 use serde_json::{Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::kernel::Body;
 use solidcraft_engine::doc::weld::{WeldPick, WeldSettings};
@@ -1614,7 +1615,7 @@ fn chip(sel: &Sel) -> Option<String> {
     match sel {
         Sel::Face { body, index, .. } => Some(tr!("ui.weld.pick.face", body = body, index = &index.to_string()).to_string()),
         Sel::Edge { body, index, .. } => Some(tr!("ui.weld.pick.edge", body = body, index = &index.to_string()).to_string()),
-        Sel::Vertex { point, .. } => Some(format!("{:.1}, {:.1}, {:.1}", point.x, point.y, point.z)),
+        Sel::Vertex { point, .. } => Some(format!("{:.1}, {:.1}, {:.1}", Signed(point.x), Signed(point.y), Signed(point.z))),
         Sel::SketchCurve { id, .. } | Sel::ExternalSketchCurve { id, .. } => Some(id.clone()),
         Sel::Profile { index, .. } => Some(format!("Contour {}", index + 1)),
         _ => None,

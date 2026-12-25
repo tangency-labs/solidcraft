@@ -8,6 +8,7 @@
 
 use cad_geom::det::DetMath;
 use serde_json::{Map, Value};
+use solidcraft_display_units::{Signed, shown};
 
 use solidcraft_ui_text::{format as trf, tr_command};
 
@@ -213,7 +214,7 @@ fn bbox_size(body: &Value, u: Units) -> Option<String> {
 /// Millimetre lengths as "40 × 30 × 20 mm" in the design's units.
 fn lengths(mm: &[f64], u: Units) -> String {
     let unit = crate::prefs::unit_scale(u.units).1;
-    let numbers: Vec<String> = mm.iter().map(|v| compact(&crate::prefs::length_number(*v, u.units, u.decimals))).collect();
+    let numbers: Vec<String> = mm.iter().map(|v| compact(&crate::prefs::shown_length_number(*v, u.units, u.decimals))).collect();
     format!("{} {unit}", numbers.join(" × "))
 }
 
@@ -221,7 +222,7 @@ fn lengths(mm: &[f64], u: Units) -> String {
 fn length(v: &Value, u: Units) -> Option<String> {
     match v {
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).map(|mm| lengths(&[mm], u)),
-        Value::String(s) if !s.trim().is_empty() => Some(word(s)),
+        Value::String(s) if !s.trim().is_empty() => Some(shown(&word(s)).into_owned()),
         _ => None,
     }
 }
@@ -229,8 +230,8 @@ fn length(v: &Value, u: Units) -> Option<String> {
 /// An angle parameter: a number (degrees), or the expression as written.
 fn angle(v: &Value) -> Option<String> {
     match v {
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).map(|d| format!("{}°", compact(&format!("{d:.2}")))),
-        Value::String(s) if !s.trim().is_empty() => Some(word(s)),
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).map(|d| format!("{}°", compact(&format!("{:.2}", Signed(d))))),
+        Value::String(s) if !s.trim().is_empty() => Some(shown(&word(s)).into_owned()),
         _ => None,
     }
 }
@@ -255,7 +256,7 @@ fn volume(mm3: f64, u: Units) -> Option<String> {
 /// "10.00" → "10", "2.50" → "2.5", "-0.00" → "0".
 fn compact(number: &str) -> String {
     let s = if number.contains('.') { number.trim_end_matches('0').trim_end_matches('.') } else { number };
-    if s == "-0" { "0".to_string() } else { s.to_string() }
+    s.to_string()
 }
 
 /// A count's messages: one, and more.
