@@ -742,7 +742,7 @@ where
                         crate::fuel::within(fuel, || match &token {
                             Some(t) => crate::cancel::within(t, run_loop),
                             None => run_loop(),
-                        })
+                        });
                     });
                 });
             });
