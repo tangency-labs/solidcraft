@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
          coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
          features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
-         design does not have. Also listed in omitted, having no step: drawings, notes, design notes, model annotations, welds, \
+         design does not have; something that reads a joint's value by its name. Also listed in omitted, having no step: drawings, notes, design notes, model annotations, welds, \
          weld standard and symbol appearance, bodies excluded from mass, component mass overrides, joint dynamics, names of joint values, \
          BOM types of placed parts, saved BOM item numbers, intended contacts, links from mirrored parts to their sources, \
          named selections, spur gear settings, collision shapes, edge display of bodies, construction plane sizes, \
@@ -604,6 +604,12 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         || doc.features.iter().any(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. }))
     {
         return Err(not_supported("bodies moved between components"));
+    }
+    // No step names a joint's value, and joints come after features: a replay would stop at what
+    // reads the name. One that nothing reads is listed as left out.
+    if let Some((name, users)) = doc.assembly.joints.iter().find_map(|j| doc.joint_value_users(j.id, 0).into_iter().next()) {
+        let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+        return Err(not_supported(&format!("something that reads a joint's value by its name (`{name}`, used by {})", list.join(", "))));
     }
     let mut required_ns: BTreeSet<u64> = BTreeSet::new();
     let numbers = doc.params.iter().filter(|p| !p.model).map(|p| &p.name);
