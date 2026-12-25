@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.rib_thickness_side": "Thickness side"
+  },
+  "ar": {
+    "ui.rib_thickness_side": "جهة السُمك"
+  },
+  "de": {
+    "ui.rib_thickness_side": "Wandseite"
+  },
+  "he": {
+    "ui.rib_thickness_side": "צד העובי"
+  },
+  "ja": {
+    "ui.rib_thickness_side": "厚みの側"
+  },
+  "ko": {
+    "ui.rib_thickness_side": "두께 방향"
+  },
+  "vi": {
+    "ui.rib_thickness_side": "Phía độ dày"
+  },
+  "zh": {
+    "ui.rib_thickness_side": "厚度方向"
+  }
+}

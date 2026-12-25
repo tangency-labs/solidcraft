@@ -97,6 +97,25 @@ pub fn offset_owners(curves: &[Vec<Seg2>], region: &Region2, left: f64, right: f
     region.outer.segs.iter().chain(region.holes.iter().flat_map(|h| h.segs.iter())).map(|s| (*s, owner(s))).collect()
 }
 
+/// [`offset_owners`] of a wall that keeps its chain's direction ([`thin_wall_regions_along`]):
+/// where the wall has no thickness on one side, a piece on its curve is that side's, as rounding
+/// alone would put it on either.
+pub fn offset_owners_along(curves: &[Vec<Seg2>], region: &Region2, left: f64, right: f64) -> Vec<(Seg2, Option<(usize, bool)>)> {
+    let on_curve = |s: &Seg2, k: usize| {
+        let m = s.point_at(0.5);
+        curves.get(k).is_some_and(|pieces| pieces.iter().any(|p| p.point_at(p.closest_param(m)).dist(m) < 0.5 * left.max(right)))
+    };
+    let mut owners = offset_owners(curves, region, left, right);
+    for (s, owner) in &mut owners {
+        if let Some((k, on_left)) = owner
+            && on_curve(s, *k)
+        {
+            *on_left = left < right;
+        }
+    }
+    owners
+}
+
 fn bad(message: impl Into<String>) -> SketchError {
     SketchError::Invalid(message.into())
 }
@@ -108,11 +127,25 @@ pub fn thin_wall_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64) -> Res
     Ok(thin_wall_regions_closed(curves, inside, outside)?.into_iter().map(|(region, _)| region).collect())
 }
 
+/// [`thin_wall_regions`], but every chain keeps the direction of the first listed of its curves
+/// instead of turning so that it bends to the left: the wall is `left` thick to the left of that
+/// direction and `right` thick to its right, whichever way the curves bend (Rib and Web's
+/// thickness side). List a chain's curves each in the direction the chain runs.
+pub fn thin_wall_regions_along(curves: &[Vec<Seg2>], left: f64, right: f64) -> Result<Vec<Region2>> {
+    Ok(wall_regions(curves, left, right, true)?.into_iter().map(|(region, _)| region).collect())
+}
+
 /// [`thin_wall_regions`], each region with whether it is the wall of one closed chain that no
 /// other curve meets, built from its own two sides: its outline is then the chain's outer side
 /// and its one hole the chain's inner side, whole. False for an open chain's wall and for every
 /// region the union builds. A tapered Thin Extrude leans both sides of such a wall the same way.
 pub fn thin_wall_regions_closed(curves: &[Vec<Seg2>], inside: f64, outside: f64) -> Result<Vec<(Region2, bool)>> {
+    wall_regions(curves, inside, outside, false)
+}
+
+/// The regions of a wall along `curves`; `along`: its chains keep their direction
+/// ([`thin_wall_regions_along`]).
+fn wall_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64, along: bool) -> Result<Vec<(Region2, bool)>> {
     if !(inside.is_finite() && outside.is_finite()) || inside < 0.0 || outside < 0.0 {
         return Err(bad("the wall thickness must be a positive length"));
     }
@@ -140,7 +173,7 @@ pub fn thin_wall_regions_closed(curves: &[Vec<Seg2>], inside: f64, outside: f64)
     if segs.is_empty() {
         return Err(bad("a thin wall needs at least one curve"));
     }
-    let chains = chains(&segs)?;
+    let chains = chains(&segs, along)?;
     // Every segment's offsets, both sides: a wall thicker than a free-form curve bends is
     // refused here, whichever way its chain is then built.
     let mut offsets: Vec<[Vec<Vec<Seg2>>; 2]> = Vec::with_capacity(chains.len());
@@ -194,7 +227,7 @@ pub fn thin_wall_regions_closed(curves: &[Vec<Seg2>], inside: f64, outside: f64)
 #[cfg(test)]
 pub(crate) fn union_only_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64) -> Result<Vec<Region2>> {
     let segs: Vec<(usize, Seg2)> = curves.iter().enumerate().flat_map(|(k, curve)| curve.iter().map(move |s| (k, *s))).collect();
-    let chains = chains(&segs)?;
+    let chains = chains(&segs, false)?;
     let all: Vec<(usize, &Chain)> = chains.iter().enumerate().collect();
     Ok(union_wall(&all, inside, outside, false)?.into_iter().map(|(_, region)| region).collect())
 }
@@ -465,8 +498,8 @@ struct Chain {
 }
 
 /// The segments walked into chains: maximal runs through vertices where exactly two segments
-/// meet, each oriented as the module docs say.
-fn chains(segs: &[(usize, Seg2)]) -> Result<Vec<Chain>> {
+/// meet, each oriented as the module docs say, or (`along`) the way its first listed curve runs.
+fn chains(segs: &[(usize, Seg2)], along: bool) -> Result<Vec<Chain>> {
     let mut vertices = VertexIndex::default();
     let mut vertex = |p: Vec2| vertices.find_or_add(p);
     let ends: Vec<(usize, usize)> = segs.iter().map(|(_, s)| (vertex(s.start()), vertex(s.end()))).collect();
@@ -538,10 +571,10 @@ fn chains(segs: &[(usize, Seg2)]) -> Result<Vec<Chain>> {
         // area and gave it a side. About that point an open chain's closing term is zero.
         let o = first.start();
         let area: f64 = path.iter().map(|s| s.mapped(|p| p - o, ArcMap::turn(0.0, false)).area_term()).sum();
-        let backwards = if area.abs() > 1e-9 * length * length {
+        let backwards = if !along && area.abs() > 1e-9 * length * length {
             area < 0.0
         } else {
-            // Straight: the way the first listed curve of the chain was drawn.
+            // Straight, or kept as listed: the way the first listed curve of the chain was drawn.
             run.iter().min_by_key(|(e, _)| segs.get(*e).map_or(usize::MAX, |(k, _)| *k)).is_some_and(|(_, rev)| *rev)
         };
         if backwards {
