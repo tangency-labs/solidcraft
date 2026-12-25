@@ -10,6 +10,7 @@ use solidcraft_doc::ModelBody;
 use solidcraft_doc::progress::Progress;
 use solidcraft_geom::Mesh;
 use solidcraft_kernel::{MeshTolerance, query::Query};
+use solidcraft_viewport::NOT_COMPARED;
 
 use super::{COMMAND, MapAsked};
 use crate::params::bad;
@@ -37,8 +38,8 @@ pub struct ShownDistances {
     /// The first body's mesh the colours are drawn on; `None` for a body with too many points to
     /// colour.
     pub mesh: Option<Arc<Mesh>>,
-    /// The distance at each of the mesh's positions, in order, as the viewport colours by; NaN
-    /// where nothing is opposite.
+    /// The distance at each of the mesh's positions, in order, as the viewport colours by;
+    /// [`NOT_COMPARED`] where nothing is opposite.
     pub values: Arc<Vec<f32>>,
 }
 
@@ -199,7 +200,7 @@ fn measure_shown(a: &ModelBody, b: &ModelBody, asked: Arc<MapAsked>) -> Result<S
     let mesh = colour_mesh(a);
     let points = mesh.as_ref().map_or(&[][..], |m| m.positions.as_slice());
     let (measured, at) = super::measure(a, b, &asked, points)?;
-    let values = at.into_iter().map(|d| d.map_or(f32::NAN, |d| d as f32)).collect();
+    let values = at.into_iter().map(|d| d.map_or(NOT_COMPARED, |d| d as f32)).collect();
     Ok(ShownDistances { asked, measured, mesh, values: Arc::new(values) })
 }
 

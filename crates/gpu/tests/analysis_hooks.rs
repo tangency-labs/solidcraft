@@ -13,7 +13,7 @@
 use solidcraft_color::AnalysisColors;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_kernel_api::Vec3;
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneMesh, StandardView};
+use solidcraft_viewport::{AnalysisMode, Camera, NOT_COMPARED, Rgb, Scene, SceneAnalysis, SceneMesh, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
 use std::sync::Arc;
@@ -232,6 +232,14 @@ fn distances_colour_evenly_and_leave_what_is_not_compared() {
     let plain = picture(c, quad(-15.0, 15.0), None, mode);
     assert_eq!(at(&part, 8.0, -8.0), at(&plain, 8.0, -8.0), "no distance: the body's own colour");
     assert_eq!(at(&part, -8.0, 8.0), at(&even(0.1), -8.0, 8.0));
+    // A corner with nothing opposite: the body's own colour, with dark lines over it.
+    let grey = picture(c, quad(-15.0, 15.0), Some(vec![0.1, NOT_COMPARED, 0.1, 0.1]), mode);
+    let own = at(&plain, 8.0, -8.0);
+    let along: Vec<[u8; 4]> = (0..40).map(|k| at(&grey, 4.0 + 0.2 * f64::from(k), -8.0)).collect();
+    let dark = |p: &[u8; 4]| (0..3).all(|k| p[k] + 20 < own[k]);
+    assert!(along.iter().any(|p| near(*p, own, 1)) && along.iter().any(dark), "hatched over {own:?}: {along:?}");
+    assert!(along.iter().all(|p| near(*p, own, 1) || (0..3).all(|k| p[k] < own[k])), "no other colour than its own: {along:?}");
+    assert_eq!(at(&grey, -8.0, 8.0), at(&even(0.1), -8.0, 8.0));
 }
 
 /// Thickness mode (#27198): below `min` clips to black with a light +45° hatch (even when colour

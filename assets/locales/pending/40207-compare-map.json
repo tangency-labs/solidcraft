@@ -1,72 +1,72 @@
 {
   "en": {
     "ui.compare_map_caption": "{body} by its distance to {to}",
-    "ui.compare_map_fit": "Fit range to the largest",
+    "ui.compare_map_fit": "Fit range",
     "ui.compare_map_high": "Range to",
     "ui.compare_map_largest_minus": "Largest, minus side",
     "ui.compare_map_largest_plus": "Largest, plus side",
-    "ui.compare_map_limit": "Limit the distance",
+    "ui.compare_map_limit": "Limit",
     "ui.compare_map_low": "Range from",
     "ui.compare_map_mean": "Mean",
     "ui.compare_map_measuring": "Measuring…",
     "ui.compare_map_not_compared": "Not compared",
-    "ui.compare_map_within": "Compare up to"
+    "ui.compare_map_within": "Within"
   },
   "ar": {
     "ui.compare_map_caption": "{body} حسب بُعده عن {to}",
-    "ui.compare_map_fit": "ملاءمة المدى مع الأكبر",
+    "ui.compare_map_fit": "ملاءمة المدى",
     "ui.compare_map_high": "المدى إلى",
     "ui.compare_map_largest_minus": "الأكبر، الجانب السالب",
     "ui.compare_map_largest_plus": "الأكبر، الجانب الموجب",
-    "ui.compare_map_limit": "تحديد المسافة",
+    "ui.compare_map_limit": "حد المسافة",
     "ui.compare_map_low": "المدى من",
     "ui.compare_map_mean": "المتوسط",
     "ui.compare_map_measuring": "جارٍ القياس…",
     "ui.compare_map_not_compared": "غير مقارَن",
-    "ui.compare_map_within": "المقارنة حتى"
+    "ui.compare_map_within": "ضمن"
   },
   "de": {
     "ui.compare_map_caption": "{body} nach Abstand zu {to}",
-    "ui.compare_map_fit": "Bereich an größten Wert anpassen",
+    "ui.compare_map_fit": "Anpassen",
     "ui.compare_map_high": "Bereich bis",
     "ui.compare_map_largest_minus": "Größter Wert, Minusseite",
     "ui.compare_map_largest_plus": "Größter Wert, Plusseite",
-    "ui.compare_map_limit": "Abstand begrenzen",
+    "ui.compare_map_limit": "Begrenzen",
     "ui.compare_map_low": "Bereich von",
     "ui.compare_map_mean": "Mittelwert",
     "ui.compare_map_measuring": "Wird gemessen…",
     "ui.compare_map_not_compared": "Nicht verglichen",
-    "ui.compare_map_within": "Vergleichen bis"
+    "ui.compare_map_within": "Innerhalb"
   },
   "he": {
     "ui.compare_map_caption": "{body} לפי המרחק אל {to}",
-    "ui.compare_map_fit": "התאמת הטווח לערך הגדול ביותר",
+    "ui.compare_map_fit": "התאמת טווח",
     "ui.compare_map_high": "טווח עד",
     "ui.compare_map_largest_minus": "הגדול ביותר, צד המינוס",
     "ui.compare_map_largest_plus": "הגדול ביותר, צד הפלוס",
-    "ui.compare_map_limit": "הגבלת המרחק",
+    "ui.compare_map_limit": "הגבלה",
     "ui.compare_map_low": "טווח מ-",
     "ui.compare_map_mean": "ממוצע",
     "ui.compare_map_measuring": "מתבצעת מדידה…",
     "ui.compare_map_not_compared": "לא הושווה",
-    "ui.compare_map_within": "השוואה עד"
+    "ui.compare_map_within": "עד"
   },
   "ja": {
     "ui.compare_map_caption": "{to}までの距離で表示した{body}",
-    "ui.compare_map_fit": "範囲を最大値に合わせる",
+    "ui.compare_map_fit": "自動範囲",
     "ui.compare_map_high": "範囲の上限",
     "ui.compare_map_largest_minus": "最大(マイナス側)",
     "ui.compare_map_largest_plus": "最大(プラス側)",
-    "ui.compare_map_limit": "距離を制限",
+    "ui.compare_map_limit": "距離制限",
     "ui.compare_map_low": "範囲の下限",
     "ui.compare_map_mean": "平均",
     "ui.compare_map_measuring": "測定中…",
     "ui.compare_map_not_compared": "比較対象外",
-    "ui.compare_map_within": "比較する最大距離"
+    "ui.compare_map_within": "上限距離"
   },
   "ko": {
     "ui.compare_map_caption": "{to}까지의 거리로 표시한 {body}",
-    "ui.compare_map_fit": "범위를 최댓값에 맞춤",
+    "ui.compare_map_fit": "범위 맞춤",
     "ui.compare_map_high": "범위 끝",
     "ui.compare_map_largest_minus": "최대(음의 쪽)",
     "ui.compare_map_largest_plus": "최대(양의 쪽)",
@@ -75,24 +75,24 @@
     "ui.compare_map_mean": "평균",
     "ui.compare_map_measuring": "측정 중…",
     "ui.compare_map_not_compared": "비교하지 않음",
-    "ui.compare_map_within": "비교 한계 거리"
+    "ui.compare_map_within": "한계 거리"
   },
   "vi": {
     "ui.compare_map_caption": "{body} theo khoảng cách đến {to}",
-    "ui.compare_map_fit": "Khớp phạm vi với giá trị lớn nhất",
+    "ui.compare_map_fit": "Khớp phạm vi",
     "ui.compare_map_high": "Phạm vi đến",
     "ui.compare_map_largest_minus": "Lớn nhất, phía âm",
     "ui.compare_map_largest_plus": "Lớn nhất, phía dương",
-    "ui.compare_map_limit": "Giới hạn khoảng cách",
+    "ui.compare_map_limit": "Giới hạn",
     "ui.compare_map_low": "Phạm vi từ",
     "ui.compare_map_mean": "Trung bình",
     "ui.compare_map_measuring": "Đang đo…",
     "ui.compare_map_not_compared": "Không so sánh",
-    "ui.compare_map_within": "So sánh đến"
+    "ui.compare_map_within": "Tối đa"
   },
   "zh": {
     "ui.compare_map_caption": "{body} 到 {to} 的距离",
-    "ui.compare_map_fit": "范围适应最大值",
+    "ui.compare_map_fit": "适应范围",
     "ui.compare_map_high": "范围上限",
     "ui.compare_map_largest_minus": "最大值(负侧)",
     "ui.compare_map_largest_plus": "最大值(正侧)",
@@ -101,6 +101,6 @@
     "ui.compare_map_mean": "平均值",
     "ui.compare_map_measuring": "正在测量…",
     "ui.compare_map_not_compared": "未比较",
-    "ui.compare_map_within": "比较上限"
+    "ui.compare_map_within": "距离上限"
   }
 }

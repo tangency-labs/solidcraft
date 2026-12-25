@@ -105,7 +105,7 @@ pub(crate) fn legend(app: &SolveApp) -> Option<AnalysisLegend> {
         rows.push((col(ramp[0]), signed(app, low), false));
     }
     if app.session.distances_kept().is_some_and(|m| !m.measured.not_compared.faces.is_empty()) {
-        rows.push((t.body, tr!("ui.compare_map_not_compared").to_owned(), false));
+        rows.push((t.body, tr!("ui.compare_map_not_compared").to_owned(), true));
     }
     Some((title, None, rows))
 }

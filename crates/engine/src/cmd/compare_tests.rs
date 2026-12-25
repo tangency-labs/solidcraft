@@ -188,7 +188,7 @@ fn a_part_with_nothing_opposite_is_not_compared() {
     let shown = s.distances_on("Up").expect("coloured");
     let mesh = shown.mesh.as_ref().expect("a mesh to colour");
     for (p, v) in mesh.positions.iter().zip(shown.values.iter()) {
-        assert_eq!(v.is_nan(), p.x > 20.011, "{v} at {p:?}");
+        assert_eq!(*v == solidcraft_viewport::NOT_COMPARED, p.x > 20.011, "{v} at {p:?}");
     }
 
     sheet(&mut s, "Plane", [-10.0, 0.0], [50.0, 0.0], [-10.0, 50.0]);

@@ -823,9 +823,9 @@ second body's normals point to (outside a solid), minus on the other. A ring wit
 largest distance on each side, and the second body is left out of the view meanwhile, as it would
 cover the colours. Click the analysis at the bottom of the view for the colour key and to type the
 range the colours run between; by default it reaches as far as the largest distance, the same both
-ways. **Limit the distance** leaves out what is further away than the length typed. What has
+ways. **Limit** leaves out what is further away than the length typed under **Within**. What has
 nothing of the second body opposite it, past that length or past the edge of a surface body, is
-grey and counts neither in the largest distance nor in the mean. The colours change nothing in the
+hatched grey and counts neither in the largest distance nor in the mean. The colours change nothing in the
 design and are no undo step; the × of the analysis turns them off.
 
 A command gets the same with `map`:

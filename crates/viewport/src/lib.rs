@@ -31,6 +31,7 @@ pub mod vec;
 mod view_spec;
 
 pub use analysis::AnalysisMode;
+pub use analysis::NOT_COMPARED;
 pub use analysis::SceneAnalysis;
 pub use camera::Camera;
 pub use camera::CameraAnim;
