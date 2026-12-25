@@ -355,6 +355,7 @@ fn a_complete_sheet_splits_a_closed_sheet_into_open_regions() {
 /// tolerance that keeps the lines apart serves that cut alone: the pieces have the sheet's own,
 /// as a solid's have (solidcraft#21194).
 #[test]
+#[allow(clippy::disallowed_methods)] // the closed form, not ops computing geometry
 fn a_wall_a_hair_through_a_sheet_leaves_the_pieces_its_tolerance() {
     let flat = planar_faces(&polygon(&[
         [0.0, 0.0, 0.0],
