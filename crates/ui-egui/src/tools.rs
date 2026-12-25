@@ -603,12 +603,13 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 }
             } else if !shift {
                 let first = tool.point_picks.first().cloned();
-                let (line_id, undo_before) = match hit {
+                let (line_id, before) = match hit {
                     Some(Hit::SketchCurve { id, straight: true, .. }) => (Some(id.clone()), None),
                     _ => match crate::viewport::preview_handle_line_at(app, Some(&tool), proj, pos) {
                         Some((spline, k, _, _)) => {
-                            let before = (app.session.undo.len(), crate::undo_merge::GestureStart::of(&app.session.undo));
-                            (crate::viewport::store_preview_handle_line(app, &spline, k), Some(before))
+                            let start = crate::undo_merge::GestureStart::of(&app.session.undo);
+                            let history = (app.session.undo.clone(), app.session.redo.clone());
+                            (crate::viewport::store_preview_handle_line(app, &spline, k), Some((start, history)))
                         }
                         None => (None, None),
                     },
@@ -636,17 +637,20 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     if let Some(params) = params
                         && app.run(tool.cmd, params).is_ok()
                     {
-                        if let Some((_, before)) = undo_before {
-                            before.fold(&mut app.session.undo);
+                        if let Some((start, _)) = before {
+                            start.fold(&mut app.session.undo);
                         }
                         tool.point_picks.clear();
                         if tool.preselected {
                             return;
                         }
-                    } else if let Some((before, _)) = undo_before
-                        && app.session.undo.len() > before
+                    } else if let Some((start, history)) = before
+                        && !start.is_at(&app.session.undo)
+                        && app.session.execute("edit.undo", &json!({})).is_ok()
                     {
-                        let _ = app.session.execute("edit.undo", &json!({}));
+                        // The click changed nothing: no handle line to redo, and a full history keeps
+                        // the oldest step that storing the handles had dropped.
+                        (app.session.undo, app.session.redo) = history;
                     }
                 }
             }

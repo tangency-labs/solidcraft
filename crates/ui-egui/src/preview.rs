@@ -179,6 +179,9 @@ pub struct Built {
     /// The bodies a Combine that cuts, or a Pattern or Mirror of cuts, leaves a closed cavity in
     /// ([`PreviewState::sealed`]).
     pub sealed: Vec<String>,
+    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
+    /// the Hole window shows it.
+    pub hole_past_body: Option<String>,
     /// Extent of what the preview shows (the view's depth range must cover it).
     pub bounds: Aabb3,
     /// The smallest and largest radius a fillet used when it reduced one too large for its edges
@@ -454,6 +457,8 @@ pub struct PreviewState {
     /// (#35111): a tool feature's preview shows its tool alone, and [`crate::op_auto`] runs its Cut.
     /// They stay while the preview of newer inputs is worked out, as that check's do.
     pub sealed: Vec<String>,
+    /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
+    pub hole_past_body: Option<String>,
     /// A preview is being computed.
     pub busy: bool,
     /// Extent of the preview scene.
@@ -742,6 +747,7 @@ impl PreviewState {
         self.plugin_view = None;
         self.warning = None;
         self.sealed.clear();
+        self.hole_past_body = None;
         self.applied = None;
         self.stopped = None;
         self.placed = None;
@@ -884,6 +890,7 @@ impl PreviewState {
                 self.refused = b.refused;
                 self.warning = b.warning;
                 self.sealed = b.sealed;
+                self.hole_past_body = b.hole_past_body;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
                 self.placed = b.placed;
@@ -940,6 +947,7 @@ impl PreviewState {
                 self.refused = None;
                 self.warning = None;
                 self.sealed.clear();
+                self.hole_past_body = None;
                 self.applied = None;
                 self.stopped = None;
                 self.placed = None;
@@ -1008,6 +1016,7 @@ impl PreviewState {
             }
             self.refused = None;
             self.warning = None;
+            self.hole_past_body = None;
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
@@ -1217,6 +1226,16 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
+            // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while
+            // the next computes. Its placement, axis, section shape, ends and operation are its
+            // setup.
+            "solid.coil" => &["diameter", "revolutions", "turns", "height", "pitch", "section_size", "start_angle"],
+            "solid.box" => &["length", "width", "height"],
+            "solid.cylinder" => &["radius", "diameter", "height"],
+            "solid.cone" => &["radius", "diameter", "top_radius", "top_diameter", "height"],
+            "solid.sphere" => &["radius", "diameter"],
+            "solid.torus" => &["major", "minor"],
+            "solid.wedge" => &["length", "width", "height", "top_x_min", "top_x_max", "top_z_min", "top_z_max"],
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.
@@ -1897,6 +1916,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
     b.sealed = p.model.sealed_by_cut(&p.doc, features());
+    // Read from the result, as a timeline edit's reply carries no warning.
+    let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
+    b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -2207,6 +2229,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         refused: None,
         warning: None,
         sealed: Vec::new(),
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2311,6 +2334,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         refused: None,
         warning: None,
         sealed: Vec::new(),
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -2837,6 +2861,7 @@ fn build_scene(
         refused: None,
         warning: None,
         sealed: Vec::new(),
+        hole_past_body: None,
         bounds: Aabb3::EMPTY,
         applied: None,
         tapered: Vec::new(),
@@ -3572,6 +3597,7 @@ mod tests {
             refused: None,
             warning: None,
             sealed: Vec::new(),
+            hole_past_body: None,
             bounds: Aabb3::EMPTY,
             applied: None,
             tapered: Vec::new(),
