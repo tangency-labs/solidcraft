@@ -65,11 +65,11 @@
 //! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]).
 
 use solidcore::blend::round_into_wall::{
-    end_points, on_feet, plan, plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall,
-    WallColumn, WallPiece,
+    any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
+    plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall, WallColumn, WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
-use solidcore::topology::edge;
+use solidcore::topology::{edge, EdgeId};
 use solidcore::{EntityRef, Vec3};
 
 use super::{
@@ -106,6 +106,38 @@ pub(super) enum IntoWalls {
     /// the construction failed with this error (a sweep's or a boolean's, or the check of the
     /// body built refusing it). No refusal of the size: the error is the blend's.
     Failed(Error),
+}
+
+/// Which edges [`blend_into_walls`] blends where the cut that took the walls away parted a picked
+/// edge (tangency-labs/solidcraft#39360): those through the picked edges' middles, or all its
+/// pieces, joined.
+#[derive(Clone, Copy)]
+pub(super) enum Pieces<'a> {
+    /// The middles', and all where that blend leaves part of a picked edge sharp. Where it is
+    /// refused the caller's other answers come first, and the cell is set.
+    WhereSharp(&'a std::cell::Cell<bool>),
+    /// All, the middles' having been refused.
+    All,
+    /// The middles', and all where that blend is refused or leaves part sharp.
+    Either,
+}
+
+/// Picked edges blended together.
+struct Set {
+    /// Their middles.
+    mids: Vec<[f64; 3]>,
+    /// The edges, on the body as it was given.
+    picked: Vec<EdgeId>,
+}
+
+/// The edges of a [`Set`] found again on another body, by index in its edge list.
+struct Found {
+    /// Those through the middles.
+    at: Vec<usize>,
+    /// Whether those run no further than the picked edges did.
+    stops: bool,
+    /// The other pieces of the picked edges.
+    missed: Vec<usize>,
 }
 
 /// What [`blend_through`] made of a blend.
@@ -183,36 +215,148 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
     )
 }
 
-/// The blend of `steps` on the edges of `on` through the points `mids` (within
-/// `tolerance`), built in place, the faces it made marked as blend `blend`'s
-/// ([`IntoWallMade`]): whether it was built. Not [`Through::Made`], `on` is as it was.
+/// The blend of `steps` on the edges `set` of `snapshot`, the body as it was given, found again
+/// on `on` through their middles (within `tolerance`), built in place, the faces it made marked
+/// as blend `blend`'s ([`IntoWallMade`]): whether it was built.
 /// `columns`: on the part without the walls of these columns, where the edges found must run
 /// no further than the picked edges' end points ([`Steps::ends`], [`run_no_further`]), where
 /// those are asked; [`Through::Refused`] where one does.
 ///
+/// (tangency-labs/solidcraft#39360) The cut of a wall's box can part a picked edge. The blend of
+/// the piece through its middle may run on over the others, and a design saved with it has a face
+/// for each piece, which its later features name: it stands where it leaves none of them sharp.
+/// Else the pieces are joined and blended whole, as [`Steps::pieces`] says.
+///
 /// # Errors
-/// The blend's cancellation and the session running out of fuel.
+/// The blend's cancellation and the session running out of fuel, and those of joining the pieces.
 fn blend_through(
     on: &Body,
-    mids: &[[f64; 3]],
+    snapshot: &Body,
+    set: &Set,
     blend: usize,
     tolerance: f64,
     steps: Steps<'_>,
     columns: Option<&[WallColumn]>,
 ) -> Result<Through> {
-    let Steps {
-        ends,
-        kind,
-        size,
-        options,
-        split,
-        ..
-    } = steps;
-    let found = with_body("blend_into_walls", on, |k, b| {
+    let find = || find_again(on, snapshot, set, tolerance, steps.ends, columns);
+    let Some(mut found) = find()? else {
+        return Ok(Through::Refused);
+    };
+    if found.missed.is_empty() {
+        if !found.stops {
+            return Ok(Through::Refused);
+        }
+        return blend_edges(on, &found.at, blend, steps);
+    }
+    // points along the picked edges and the pieces missed, outside the walls given back: none
+    // may lie on an edge of the body blended
+    let within = columns.unwrap_or_default();
+    let mut asked = with_body("blend_into_walls", snapshot, |k, b| {
+        Ok(Ok::<_, Error>(picked_points(k, b, &set.picked, within)?))
+    })??;
+    asked.extend(with_body("blend_into_walls", on, |k, b| {
+        let native = b.edge_list();
+        let missed: Vec<EdgeId> = found
+            .missed
+            .iter()
+            .filter_map(|&i| native.get(i).copied())
+            .collect();
+        Ok(Ok::<_, Error>(picked_points(k, b, &missed, within)?))
+    })??);
+    let sharp = |body: &Body| {
+        with_body("blend_into_walls", body, |k, b| {
+            Ok(Ok::<_, Error>(any_on_an_edge(k, b, &asked, tolerance)?))
+        })?
+    };
+    if found.stops && !matches!(steps.pieces, Pieces::All) {
+        let first = on.copy()?;
+        match blend_edges(&first, &found.at, blend, steps)? {
+            Through::Made => {
+                if !sharp(&first)? {
+                    on.take_from(&first);
+                    return Ok(Through::Made);
+                }
+            }
+            refused => {
+                if let Pieces::WhereSharp(missed) = steps.pieces {
+                    missed.set(true);
+                    return Ok(refused);
+                }
+            }
+        }
+    }
+    let picked_ends = with_body("blend_into_walls", snapshot, |_, b| {
+        Ok(Ok::<_, Error>(end_points(b, &set.picked)?))
+    })??;
+    let joined = with_body("blend_into_walls", on, |k, b| {
+        let native = b.edge_list().to_vec();
+        let pieces: Vec<EdgeId> = found
+            .at
+            .iter()
+            .chain(&found.missed)
+            .filter_map(|&i| native.get(i).copied())
+            .collect();
+        Ok(Ok::<_, Error>(join_pieces(
+            k,
+            b,
+            &pieces,
+            &picked_ends,
+            tolerance,
+        )?))
+    })??;
+    if joined {
+        let Some(again) = find()? else {
+            return Ok(Through::Refused);
+        };
+        found = again;
+    }
+    let every: Vec<usize> = found.at.iter().chain(&found.missed).copied().collect();
+    if let (Some(ends), Some(columns)) = (steps.ends, columns) {
+        let stops = with_body("blend_into_walls", on, |_, b| {
+            let native = b.edge_list();
+            let every: Vec<EdgeId> = every
+                .iter()
+                .filter_map(|&i| native.get(i).copied())
+                .collect();
+            Ok(Ok::<_, Error>(run_no_further(b, &every, columns, ends)?))
+        })??;
+        if !stops {
+            return Ok(Through::Refused);
+        }
+    }
+    match blend_edges(on, &every, blend, steps)? {
+        Through::Made if sharp(on)? => Ok(Through::Refused),
+        made => Ok(made),
+    }
+}
+
+/// The edges of `set` found again on `on` (within `tolerance`). `None` where no edge runs through
+/// one of the middles. `snapshot`: the body as it was given. `columns`: as [`blend_through`]'s.
+fn find_again(
+    on: &Body,
+    snapshot: &Body,
+    set: &Set,
+    tolerance: f64,
+    ends: Option<&[Vec3]>,
+    columns: Option<&[WallColumn]>,
+) -> Result<Option<Found>> {
+    let samples = with_body("blend_into_walls", on, |k, b| {
+        Ok(Ok::<_, Error>(edge_samples(k, b)?))
+    })??;
+    let pieces = with_body("blend_into_walls", snapshot, |k, b| {
+        Ok(Ok::<_, Error>(on_picked(
+            k,
+            b,
+            &set.picked,
+            &samples,
+            tolerance,
+        )?))
+    })??;
+    with_body("blend_into_walls", on, |k, b| {
         let native = b.edge_list().to_vec();
         let mut at = Vec::new();
         let mut found = Vec::new();
-        for m in mids {
+        for m in &set.mids {
             let through = solidcore::blend::past_opening::edges_through(
                 k,
                 b,
@@ -234,22 +378,35 @@ fn blend_through(
         // (an open run of square walls) an edge found that runs on past the picked edges'
         // ends, but not within the columns, is joined to an edge not picked where the walls
         // between them were taken away (the next window's), whose blend would stay
-        if let (Some(ends), Some(columns)) = (ends, columns) {
-            if !run_no_further(b, &found, columns, ends)? {
-                return Ok(Ok(None));
-            }
-        }
-        Ok(Ok(Some(at)))
-    })??;
-    let Some(at) = found else {
-        return Ok(Through::Refused);
-    };
+        let stops = match (ends, columns) {
+            (Some(ends), Some(columns)) => run_no_further(b, &found, columns, ends)?,
+            _ => true,
+        };
+        let missed = pieces
+            .iter()
+            .enumerate()
+            .filter(|&(i, &piece)| piece && !at.contains(&i))
+            .map(|(i, _)| i)
+            .collect();
+        Ok(Ok(Some(Found { at, stops, missed })))
+    })?
+}
+
+/// The blend of `steps` on the edges of `on` at `at`, in place, as [`blend_through`] says.
+fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Result<Through> {
+    let Steps {
+        kind,
+        size,
+        options,
+        split,
+        ..
+    } = steps;
     let sizes = vec![size; at.len()];
     let blended = match blend_impl_in(
         on,
         None,
         kind,
-        &at,
+        at,
         &sizes,
         &[],
         &[],
@@ -304,7 +461,8 @@ fn blend_through(
 /// walls square to the face on feet that close into loops stands. `split`: the End split along
 /// a notch's line the blends are built with ([`SplitEnds`]). `square_runs`: the last answer to
 /// the refusal, with the open runs of walls all square to the face planned too; `None` where
-/// none is planned (the build without them was tried first).
+/// none is planned (the build without them was tried first). `pieces`: which edges are blended
+/// where the cut parts a picked one ([`Pieces`]).
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -319,6 +477,7 @@ pub(super) fn blend_into_walls(
     no_room: bool,
     split: SplitEnds,
     square_runs: bool,
+    pieces: Pieces<'_>,
 ) -> Result<Option<IntoWalls>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -404,10 +563,10 @@ pub(super) fn blend_into_walls(
         };
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
         Ok(Ok::<_, Error>(Some((
-            columns, spheres, mids, order, ends, expect,
+            columns, spheres, picked, mids, order, ends, expect,
         ))))
     })??;
-    let Some((columns, spheres, mids, order, ends, expect)) = planned else {
+    let Some((columns, spheres, picked, mids, order, ends, expect)) = planned else {
         return Ok(None);
     };
     let ends = ends.as_deref();
@@ -427,11 +586,19 @@ pub(super) fn blend_into_walls(
     let mut refusal = None;
     // the picked edges again, through their middles: those of each first blend, and those
     // blended next
-    let through = |places: &[usize]| -> Vec<[f64; 3]> {
-        places
+    let through = |places: &[usize]| Set {
+        mids: places
             .iter()
             .filter_map(|&i| mids.get(i).copied())
-            .collect()
+            .collect(),
+        picked: places
+            .iter()
+            .filter_map(|&i| picked.get(i).copied())
+            .collect(),
+    };
+    let every_edge = || Set {
+        mids: mids.clone(),
+        picked: picked.clone(),
     };
     let steps = Steps {
         ends,
@@ -440,12 +607,13 @@ pub(super) fn blend_into_walls(
         size,
         options,
         split,
+        pieces,
     };
     // (#36232) with walls on a sphere alone the flat faces' columns are not tried
     if let Some(order) = order.as_ref().filter(|_| !columns.is_empty()) {
-        let first: Vec<Vec<[f64; 3]>> = order.first.iter().map(|set| through(set)).collect();
+        let first: Vec<Set> = order.first.iter().map(|set| through(set)).collect();
         let second = through(&order.second);
-        if let Some(&at) = first.iter().flatten().next() {
+        if let Some(&at) = first.iter().flat_map(|set| &set.mids).next() {
             let built = build(&snapshot, &columns, &[], &first, &second, steps);
             // another opening within the columns' outlines (the next window, a thin wall
             // away): once more with the outlines close beside the walls, where the first gave
@@ -505,8 +673,14 @@ pub(super) fn blend_into_walls(
             .cloned()
             .collect();
         if !closed.is_empty() {
-            let all = [mids.clone()];
-            match build(&snapshot, &closed, &[], &all, &[], steps) {
+            match build(
+                &snapshot,
+                &closed,
+                &[],
+                &[every_edge()],
+                &through(&[]),
+                steps,
+            ) {
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                 Ok(Some(Built::Made(out, made))) => return take(&out, made),
                 Ok(Some(Built::TooLarge { .. }) | None) | Err(_) => {}
@@ -534,8 +708,8 @@ pub(super) fn blend_into_walls(
                     })
                     .cloned()
                     .collect(),
-                vec![mids.clone()],
-                Vec::new(),
+                vec![every_edge()],
+                through(&[]),
             ),
         };
         match build(&snapshot, &flat, &spheres, &first, &second, steps) {
@@ -637,6 +811,8 @@ struct Steps<'a> {
     options: BlendOptions,
     /// The End split along a notch's line ([`SplitEnds`]).
     split: SplitEnds,
+    /// Which edges are blended where the cut parts a picked one.
+    pieces: Pieces<'a>,
 }
 
 /// What [`build`] made of the planned columns.
@@ -727,8 +903,8 @@ fn build(
     snapshot: &Body,
     columns: &[WallColumn],
     spheres: &[SphereWall],
-    first: &[Vec<[f64; 3]>],
-    second: &[[f64; 3]],
+    first: &[Set],
+    second: &Set,
     steps: Steps<'_>,
 ) -> Result<Option<Built>> {
     let Steps {
@@ -893,10 +1069,18 @@ fn build(
         ..steps
     };
     for (blend, set) in first.iter().enumerate() {
-        let Some(&at) = set.first() else {
+        let Some(&at) = set.mids.first() else {
             return Ok(None);
         };
-        match blend_through(&without, set, blend, tolerance, inner, Some(columns))? {
+        match blend_through(
+            &without,
+            snapshot,
+            set,
+            blend,
+            tolerance,
+            inner,
+            Some(columns),
+        )? {
             Through::Made => {}
             // (SolidCraft #18424) too large without the walls, so too large with them: the
             // kernel's reason kept
@@ -938,7 +1122,7 @@ fn build(
             if left.contains(&blend) {
                 continue;
             }
-            let Some(&at) = set.first() else {
+            let Some(&at) = set.mids.first() else {
                 return Ok(None);
             };
             return Ok(Some(Built::TooLarge {
@@ -950,8 +1134,8 @@ fn build(
     // (SolidCraft #18424) the picked edges blended next, on what the first blends left, the
     // walls given back: those past a foot's end, each ending there as a blend ends alone,
     // and those that meet no edge of a planned face
-    if let Some(&at) = second.first() {
-        match blend_through(&out, second, first.len(), tolerance, inner, None)? {
+    if let Some(&at) = second.mids.first() {
+        match blend_through(&out, snapshot, second, first.len(), tolerance, inner, None)? {
             Through::Made => {}
             // too large on the body with its walls: the kernel's reason kept, and its edge
             Through::TooLarge { why, at: found } => {

@@ -101,11 +101,14 @@
 use crate::blend::fill_past_rim::{exact_implicit_of, exact_ruling, Ruling, SQUARE};
 use crate::blend::fillet_overflow::outward_plane;
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::blend::past_opening::join_run_on;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface::p1::BSplineSurface;
-use crate::query::api_queries::{brep_bounding_box, edge_closest_point, face_normal_at_edge};
+use crate::query::api_queries::{
+    brep_bounding_box, edge_bounding_box, edge_closest_point, face_normal_at_edge,
+};
 use crate::surface::implicit::Implicit;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::face::p4 as face4;
@@ -1189,6 +1192,151 @@ pub fn run_no_further(
     Ok(end_points(b, found)?.iter().all(|&p| {
         columns.iter().any(|c| c.covers(p, tolerance)) || is_an_end(p, picked, tolerance)
     }))
+}
+
+/// Where along an edge [`edge_samples`] reads it to tell what it lies on.
+const ALONG: [f64; 3] = [0.25, 0.5, 0.75];
+
+/// Points inside each edge of `b`, in the order of its edge list, for [`on_picked`]. Empty for
+/// an edge without a curve.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+pub fn edge_samples(k: &Kernel, b: &Brep) -> Result<Vec<Vec<Point3>>> {
+    b.edge_list()
+        .iter()
+        .map(|&e| {
+            if edge::curve(b, e)?.is_none() {
+                return Ok(Vec::new());
+            }
+            ALONG.iter().map(|&s| edge_point(k, b, e, s)).collect()
+        })
+        .collect()
+}
+
+/// Whether each of `edges`, an edge of the body without the walls as its [`edge_samples`], lies
+/// along one of the edges `picked` of the part `b`, within `tolerance`.
+///
+/// Taking a wall away can part an edge the blend was asked for in more than one: the outline of
+/// the box cut away on the face leaves a vertex where it crosses the face's rim. The piece
+/// through the picked edge's middle is then not the whole of it (#39360).
+///
+/// # Errors
+/// The kernel's errors reading the edges and measuring the points from them.
+pub fn on_picked(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    edges: &[Vec<Point3>],
+    tolerance: f64,
+) -> Result<Vec<bool>> {
+    let mut boxes = Vec::new();
+    for &e in picked {
+        boxes.push((e, edge_bounding_box(k, b, e, false)?));
+    }
+    let along = |points: &[Point3]| -> Result<bool> {
+        for (e, bounds) in &boxes {
+            let mut on =
+                !points.is_empty() && points.iter().all(|&p| bounds.contains_point(p, tolerance));
+            for &p in points {
+                on = on
+                    && crate::query::edge::closest_point(k, b, *e, p)?
+                        .is_some_and(|c| c.distance <= tolerance);
+            }
+            if on {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    edges.iter().map(|points| along(points)).collect()
+}
+
+/// The edges `found` of the body `b` without the walls, joined again where taking the walls away
+/// parted one picked edge: at each vertex two of them share that is not an end of a picked edge
+/// (`picked`, [`end_points`]), as [`join_run_on`] joins them. Whether there was such a vertex:
+/// the edges are then to be found again.
+///
+/// # Errors
+/// Those of [`join_run_on`]; the body is then left as the failing step left it.
+pub fn join_pieces(
+    k: &mut Kernel,
+    b: &mut Brep,
+    found: &[EdgeId],
+    picked: &[Point3],
+    tolerance: f64,
+) -> Result<bool> {
+    let mut seen = Vec::new();
+    let mut parted = Vec::new();
+    for &e in found {
+        let Some([v, w]) = ends(b, e)? else {
+            continue;
+        };
+        if v == w {
+            continue;
+        }
+        for v in [v, w] {
+            if !seen.contains(&v) {
+                seen.push(v);
+            } else if !is_an_end(vertex::point(b, v)?, picked, tolerance) {
+                parted.push(v);
+            }
+        }
+    }
+    if parted.is_empty() {
+        return Ok(false);
+    }
+    join_run_on(k, b, &parted)?;
+    Ok(true)
+}
+
+/// How many points of each picked edge [`picked_points`] gives.
+const COVER: u32 = 32;
+
+/// Points along each of the edges `picked` of the part `b`, ends left out, but for those within
+/// an outline of `columns`, where the part's material is given back.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+pub fn picked_points(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    columns: &[WallColumn],
+) -> Result<Vec<Point3>> {
+    let mut points = Vec::new();
+    for &e in picked {
+        for i in 0..COVER {
+            let p = edge_point(k, b, e, (f64::from(i) + 0.5) / f64::from(COVER))?;
+            if !columns.iter().any(|c| c.covers(p, c.tolerance)) {
+                points.push(p);
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// Whether any of `points` ([`picked_points`]) lies on an edge of `b`: of the body blended, where
+/// the blend left the picked edge sharp.
+///
+/// # Errors
+/// The kernel's errors reading the edges and measuring the points from them.
+pub fn any_on_an_edge(k: &Kernel, b: &Brep, points: &[Point3], tolerance: f64) -> Result<bool> {
+    for &e in b.edge_list() {
+        if edge::curve(b, e)?.is_none() {
+            continue;
+        }
+        let bounds = edge_bounding_box(k, b, e, false)?;
+        for &p in points {
+            if bounds.contains_point(p, tolerance)
+                && crate::query::edge::closest_point(k, b, e, p)?
+                    .is_some_and(|c| c.distance <= tolerance)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Each wall loop a blend of `size` on the edges `picked` runs into, as the column the
