@@ -369,12 +369,16 @@ fn whole_request(session: &solidcraft_engine::Session, req: &ControlRequest) -> 
     }
     let (command, _) = executed(&req.params)?;
     let id = spec_id(command).filter(|id| crate::deferred::computes_whole(id))?;
-    // Refused at once while a sketch is open: nothing to compute.
-    if id == crate::sketch_from_section::CMD && (session.active_sketch.is_some() || session.active_sheet_sketch.is_some()) {
+    let params = crate::control_params::parse::<crate::control_params::Execute>(&req.params).ok()?.params();
+    if id != crate::sketch_from_section::CMD {
+        return Some((id, params));
+    }
+    // Refused at once while a sketch is open, or when the section has no such plane: nothing to
+    // compute. The worker's copy has no section, so the plane goes with the request.
+    if session.active_sketch.is_some() || session.active_sheet_sketch.is_some() {
         return None;
     }
-    let params = crate::control_params::parse::<crate::control_params::Execute>(&req.params).ok()?.params();
-    Some((id, params))
+    solidcraft_engine::cmd::section_plane_written_out(session, &params).map(|params| (id, params))
 }
 
 /// The command an `engine.execute` request (its `params`) runs and its parameters.
@@ -5319,7 +5323,9 @@ mod tests {
 
     /// An agent's Create Sketch from Section cuts the bodies on a worker, too, and its finished
     /// sketch lands (#40164): the window evaluates nothing, and it is one undo step. The box is cut
-    /// in 40 x 20 mm. While a sketch is open the window refuses it at once.
+    /// in 40 x 20 mm at Y = 10 and in 30 x 20 mm at X = 5. The plane is the section's, named or the
+    /// only one on show, though the worker's copy has no section. With no such plane, or while a
+    /// sketch is open, the window refuses it at once.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_sketch_from_a_section_runs_whole_on_a_worker() {
@@ -5332,8 +5338,11 @@ mod tests {
 
         h.app.apply_off_thread = Some(std::time::Duration::ZERO);
         h.app.preferences.agent_off_thread = true;
-        let request = || ControlRequest::new("engine.execute", json!({"command": "sketch.from_section"}));
-        let (req, reply) = request();
+        let request = |params: Value| ControlRequest::new("engine.execute", json!({"command": "sketch.from_section", "params": params}));
+        let areas = |h: &crate::scenario::Harness| -> Vec<f64> {
+            h.app.session.model.state().sketches.last().unwrap().profiles.iter().map(|p| p.area.round()).collect()
+        };
+        let (req, reply) = request(json!({}));
         assert!(req.ticket.take());
         assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "it leaves the window thread");
         assert!(matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::BreakLink { command: "sketch.from_section", .. })));
@@ -5348,11 +5357,34 @@ mod tests {
         assert_eq!(got["ok"], true, "{got}");
         assert_eq!(got["result"]["bodies"].as_array().map(Vec::len), Some(1), "{got}");
         assert_eq!((h.app.session.doc.features.len(), h.app.session.undo.len()), (features + 1, undo + 1));
-        let areas: Vec<f64> = h.app.session.model.state().sketches.last().unwrap().profiles.iter().map(|p| p.area.round()).collect();
-        assert_eq!((areas, h.app.session.section.len()), (vec![800.0], 1));
+        assert_eq!((areas(&h), h.app.session.section.len()), (vec![800.0], 1));
 
+        h.app.run("inspect.section", json!({"plane": "YZ", "at": 5, "add": true})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        let second = h.app.session.section[1].id;
+        for shown in [true, false] {
+            if !shown {
+                h.app.run("inspect.section", json!({"hide": second})).unwrap();
+            }
+            let (req, reply) = request(json!({"section": second}));
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "shown: {shown}");
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            let got = reply.try_recv().expect("answered");
+            assert_eq!((&got["ok"], areas(&h)), (&json!(true), vec![600.0]), "shown: {shown}, {got}");
+        }
+
+        h.app.run("inspect.section", json!({"show": second})).unwrap();
+        for (params, why) in [(json!({}), "2 planes on show"), (json!({"section": 77}), "no plane 77")] {
+            let (req, reply) = request(params);
+            assert!(req.ticket.take() && whole_request(&h.app.session, &req).is_none());
+            h.app.run_control(&h.ctx, req);
+            let got = reply.try_recv().expect("refused at once");
+            assert!(got["ok"] == false && got["error"].as_str().is_some_and(|e| e.contains(why)), "{got}");
+        }
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
-        assert!(whole_request(&h.app.session, &request().0).is_none());
+        assert!(whole_request(&h.app.session, &request(json!({"section": second})).0).is_none());
     }
 
     /// #35347: `component.break_link` targeting a background tab runs on a worker without switching

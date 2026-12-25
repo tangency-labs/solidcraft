@@ -3948,6 +3948,11 @@ impl SolveApp {
             self.break_links_of_selected_components();
             return;
         }
+        // From command search or a key: computed beside the window, as from the section's menu.
+        if id == sketch_from_section::CMD {
+            sketch_from_section::run(self, json!({}));
+            return;
+        }
         if render_workspace::start_interactive(self, id) {
             return;
         }

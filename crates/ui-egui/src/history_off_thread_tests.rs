@@ -4081,4 +4081,16 @@ fn a_sketch_from_a_section_computes_off_the_window_thread() {
     until_settled(&mut h);
     assert!(status(&h).is_some_and(|(why, error)| error && why.contains("cuts no visible solid body")), "{:?}", status(&h));
     assert_eq!(h.app.session.doc.features.len(), features + 1);
+
+    // From command search, on the section on show; with none it says so.
+    h.app.start("sketch.from_section");
+    until_settled(&mut h);
+    let mut areas: Vec<f64> = h.app.session.model.state().sketches.last().unwrap().profiles.iter().map(|p| p.area.round()).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!((h.app.session.doc.features.len(), areas), (features + 2, vec![95.0, 495.0]), "{:?}", status(&h));
+    h.app.run("inspect.section", json!({"clear": true})).unwrap();
+    h.app.start("sketch.from_section");
+    until_settled(&mut h);
+    assert!(status(&h).is_some_and(|(why, error)| error && why.contains("no section is on show")), "{:?}", status(&h));
+    assert_eq!(h.app.session.doc.features.len(), features + 2);
 }

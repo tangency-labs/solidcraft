@@ -52,12 +52,19 @@ fn computing(app: &SolveApp) -> bool {
     app.deferred.as_ref().is_some_and(|job| job.command.0 == CMD) || app.deferred_queue.iter().any(|(id, _, _)| id == CMD)
 }
 
-/// Makes the sketch. Asked for again while it computes, it is made once.
+/// Makes the sketch. Asked for again while it computes, it is made once. The copy it is computed
+/// on has no section, so the plane goes with it; with no such plane the command says so at once.
 pub(crate) fn run(app: &mut SolveApp, params: Value) {
     if computing(app) {
         return;
     }
-    let made = app.run_heavy(CMD, params);
+    let made = match solidcraft_engine::cmd::section_plane_written_out(&app.session, &params) {
+        Some(params) => app.run_heavy(CMD, params),
+        None => app.run(CMD, params),
+    };
+    if made.is_err() {
+        app.restore_command_tab();
+    }
     if !computing(app) {
         finished(app, &made);
     }

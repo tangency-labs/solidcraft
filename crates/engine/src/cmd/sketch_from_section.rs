@@ -71,10 +71,33 @@ fn from_section(s: &mut Session, p: &Value) -> Result<Value> {
     Err(bad(CMD, if why.is_empty() { "the plane cuts no visible solid body".to_string() } else { format!("nothing to sketch: {}", why.join(", ")) }))
 }
 
-/// The plane to sketch on, in the world: the section's own, or the one given.
+/// `p` with the plane of the section it is about written out as `plane`, to run on a copy of the
+/// session: a copy has no section ([`Session::scratch`]). None when the section has no such plane;
+/// the command run on the session itself then says why.
+pub fn section_plane_written_out(s: &Session, p: &Value) -> Option<Value> {
+    let (origin, normal) = cut_place(s, p).ok()?;
+    let mut out = p.clone();
+    if p.get("plane").is_none_or(Value::is_null) {
+        let fields = out.as_object_mut()?;
+        fields.remove("section");
+        let at = |v: Vec3| [v.x, v.y, v.z];
+        fields.insert("plane".into(), json!({"origin": at(origin), "normal": at(normal)}));
+    }
+    Some(out)
+}
+
+/// The plane to sketch on, in the world.
 fn cut_plane(s: &Session, p: &Value) -> Result<Plane> {
+    let (origin, normal) = cut_place(s, p)?;
+    Plane::from_normal(origin, normal)
+        .filter(|c| c.origin.is_finite() && c.x.is_finite() && c.y.is_finite())
+        .ok_or_else(|| bad(CMD, "the plane must be finite"))
+}
+
+/// A point on the plane to sketch on and its normal: the section's own, or the one given.
+fn cut_place(s: &Session, p: &Value) -> Result<(Vec3, Vec3)> {
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let (origin, normal) = match (given("section"), given("plane")) {
+    Ok(match (given("section"), given("plane")) {
         (true, true) => return Err(bad(CMD, "give either `section` (a plane of the section) or `plane`, not both")),
         (_, true) => super::section::plane(s, p, CMD).map(|(origin, normal, _)| (origin, normal))?,
         (true, _) => {
@@ -93,10 +116,7 @@ fn cut_plane(s: &Session, p: &Value) -> Result<Plane> {
                 ));
             }
         },
-    };
-    Plane::from_normal(origin, normal)
-        .filter(|c| c.origin.is_finite() && c.x.is_finite() && c.y.is_finite())
-        .ok_or_else(|| bad(CMD, "the plane must be finite"))
+    })
 }
 
 /// Which bodies `cut` goes through: of `named`, or of the visible solid bodies.
