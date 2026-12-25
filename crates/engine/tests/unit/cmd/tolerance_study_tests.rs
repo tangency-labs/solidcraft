@@ -172,6 +172,15 @@ fn expressions_follow_the_design() {
     assert!(e.ends_with("measure `Assembly gap`: row 1: the variable is an angle, but a sum takes lengths"), "{e}");
 }
 
+/// JSON has no infinity: a distance too large for a number is refused, not left out.
+#[test]
+fn a_distance_past_the_largest_number_is_refused() {
+    for requirement in [json!({"target": "-1e308 mm"}), json!({"upper": "-1e308 mm"})] {
+        let p = study(json!([size("far", "1e308 mm", json!("exact"))]), &[("far", 1.0)], requirement);
+        assert_eq!(refusal(&p), "measure `Assembly gap`: the values overflowed finite double precision");
+    }
+}
+
 #[test]
 fn a_refused_study_names_the_row_or_the_measure() {
     let base = gap("0.3 mm", "0.4 mm", json!({"lower": "0 mm"}));

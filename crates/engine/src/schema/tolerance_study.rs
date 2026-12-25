@@ -393,8 +393,8 @@ pub struct StudyViolation {
     pub actual: f64,
     /// How far `actual` is past `required`, in mm, above 0.
     pub by: f64,
-    /// Whether the nominal value is past the limit too, so that tighter tolerances alone cannot
-    /// meet it.
+    /// Whether the nominal value is past the limit too. Where every variable's limits enclose its
+    /// nominal size, tighter tolerances alone cannot meet it then.
     pub nominal_outside: bool,
     /// The variables whose tolerance moves the measure towards this limit, the largest move first.
     /// Empty when only the nominal value is wrong.

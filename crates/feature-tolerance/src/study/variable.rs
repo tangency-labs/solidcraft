@@ -54,6 +54,9 @@ impl Variable {
         if lower > upper {
             return Err(VariableRefusal::LimitsCrossed { lower, upper });
         }
+        if ![Limit::Lower, Limit::Upper].iter().all(|limit| self.at(*limit).is_finite()) {
+            return Err(VariableRefusal::Overflow);
+        }
         if self.unit == Unit::Degree && [self.at(Limit::Lower), self.nominal, self.at(Limit::Upper)].iter().any(|a| a.abs() > MAX_ANGLE) {
             return Err(VariableRefusal::Angle);
         }

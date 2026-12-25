@@ -88,6 +88,9 @@ impl ClosingDimension {
 
     pub(super) fn evaluate(&self, variables: &[Variable]) -> Result<ClosingResult, ClosingRefusal> {
         let closing = self.equation.closing(variables)?;
+        if self.requirement.is_some_and(|r| r.overflows(&closing)) {
+            return Err(ClosingRefusal::Overflow);
+        }
         let violations = self.requirement.map_or_else(Vec::new, |r| r.violations(&closing));
         let checks = self.requirement.map_or_else(Vec::new, |r| r.checks(&closing));
         let undecided = checks.iter().filter(|c| c.status == Status::Undecided).map(|c| c.limit).collect();

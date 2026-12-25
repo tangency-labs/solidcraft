@@ -44,6 +44,8 @@ pub enum VariableRefusal {
     Limits,
     #[error("the lower limit ({lower}) must be <= the upper limit ({upper})")]
     LimitsCrossed { lower: f64, upper: f64 },
+    #[error("the sizes at the limits overflowed finite double precision")]
+    Overflow,
     #[error("an angle must stay between -{MAX_ANGLE} and {MAX_ANGLE} degrees")]
     Angle,
 }
