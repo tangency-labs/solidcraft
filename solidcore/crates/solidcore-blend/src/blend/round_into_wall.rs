@@ -65,17 +65,19 @@
 //! runs joined end to end, and a run within the blend's reach is planned as a column of
 //! half-spaces ([`WallColumn::half_spaces`]): each wall carried on through the face along
 //! its own slope, their common part where the walls bound a convex piece of material, their
-//! union where the run wraps round a gap.
+//! union where the run wraps round a gap. A cylinder about an axis along the face (a round hub
+//! that a flat arm runs into) meets it in straight feet too: it joins these runs, carried on as
+//! its whole cylinder.
 //!
 //! Where the two meet on one face. The feet of the walls ruled along the normal are settled
 //! first: they are accounted for where each of their chains closes into a loop or is a
 //! cylinder's foot carried on, and the loops and cylinders are then planned beside the runs of
 //! the planes off square. Where they are not (a chain left open that is no such cylinder's,
 //! or feet that run in no chains), no loop and no cylinder of that face is planned, and the
-//! planes square to the face join the planes off square in their runs; only a run with a
-//! wall leaning over the face is planned. So a cylinder's foot left open is planned as a
-//! column swept along the normal, as a loop is, and never as a half-space; a planar wall's is
-//! planned as a half-space, and only in a run that leans. [`WallColumn::open`] tells either
+//! planes square to the face join the other open runs; only a run with a wall leaning over the
+//! face or round along it is planned. So the foot left open of a cylinder square to the face is
+//! planned as a column swept along the normal, as a loop is, and never as a half-space; a planar
+//! wall's is planned as a half-space, and only in such a run. [`WallColumn::open`] tells either
 //! from a loop's column, and [`WallColumn::leaves_no_room`] tells the walls beside which a
 //! blend of any size has no room on the face.
 //!
@@ -92,7 +94,7 @@
 //! | [`turns`]     | the picked edges blended without the walls, and those blended after  |
 //! | [`WallColumn`] | the loop's pieces and the column's reach either side of the face    |
 //! | [`WallPiece`] | one piece of a loop: a line, a circular arc, or an edge's own NURBS  |
-//! | [`HalfSpace`] | one planar wall of an open run, carried on along its slope           |
+//! | [`HalfSpace`] | one wall of an open run, carried on along its slope or its axis      |
 //! | [`plan_on_spheres`] | each wall loop on a sphere a picked edge's round can run into  |
 //! | [`SphereWall`] | the box round the loop and how far the wall is carried on           |
 //! | [`sphere_faces`] | the faces of the wall's solid on the sphere, and their outline    |
@@ -294,18 +296,43 @@ impl WallColumn {
     }
     /// Whether a wall of the column leans over its face: a half-space whose slope is more than
     /// [`LEANS`] off square to the face. A column of walls all square to the face (a boss, a
-    /// cavity's sides) does not.
+    /// cavity's sides) does not. A round wall whose axis lies along the face counts as leaning:
+    /// its slope is that axis.
     pub fn leans(&self) -> bool {
         self.half_spaces
             .iter()
             .any(|h| -h.slope.dot(self.up) < 1.0 - LEANS)
     }
 
+    /// Whether a wall of the column is a cylinder about an axis along the face, carried on as its
+    /// whole cylinder ([`Self::half_spaces`]).
+    pub fn round(&self) -> bool {
+        let mut pieces = self.half_spaces.iter().flat_map(|h| &h.pieces);
+        pieces.any(|p| matches!(p, WallPiece::Arc { .. }))
+    }
+
+    /// Whether the column holds part of an edge of `picked` that lies above its face, within the
+    /// blend's `size` of its outline: the material given back there would undo that edge's blend.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the edges.
+    pub fn holds_above(&self, k: &Kernel, b: &Brep, picked: &[EdgeId], size: f64) -> Result<bool> {
+        for &e in picked {
+            for i in 0..=2 * SAMPLES {
+                let p = edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?;
+                if (p - self.at).dot(self.up) > self.tolerance && self.covers(p, size) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether the column is of walls whose feet close no loop on the face: a foot left open,
-    /// carried on as its wall's cylinder ([`Self::open_ends`]), or an open run of planar
-    /// walls, each carried on along its slope ([`Self::half_spaces`]). Where the application's
-    /// build with such columns fails, the loops' columns alone are what it built before feet
-    /// that close no loop were planned.
+    /// carried on as its wall's cylinder ([`Self::open_ends`]), or an open run of planar walls
+    /// and cylinders along the face, each carried on as itself ([`Self::half_spaces`]). Where
+    /// the application's build with such columns fails, the loops' columns alone are what it
+    /// built before feet that close no loop were planned.
     pub fn open(&self) -> bool {
         self.open_ends.is_some() || !self.half_spaces.is_empty()
     }
@@ -1732,13 +1759,22 @@ struct Feet {
     walls: Vec<(EdgeId, Wall)>,
     /// The feet among [`Self::edges`] whose wall is a plane.
     planar: Vec<Foot>,
-    /// The feet of plane walls at any other slope and of cylinders about an axis along the face.
+    /// The feet of plane walls at any other slope and, where asked for, of cylinders about an axis
+    /// along the face.
     slanted: Vec<Foot>,
 }
 
 /// The concave edges of the flat face `f` (outward normal `up`) that are not in `picked`, with
-/// the one wall each is the foot of.
-fn feet_on(k: &Kernel, b: &mut Brep, f: FaceId, up: Vec3, picked: &[EdgeId]) -> Result<Feet> {
+/// the one wall each is the foot of. `round_walls`: also the feet of cylinders about an axis along
+/// the face.
+fn feet_on(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    up: Vec3,
+    picked: &[EdgeId],
+    round_walls: bool,
+) -> Result<Feet> {
     let mut out = Feet {
         edges: Vec::new(),
         walls: Vec::new(),
@@ -1762,7 +1798,9 @@ fn feet_on(k: &Kernel, b: &mut Brep, f: FaceId, up: Vec3, picked: &[EdgeId]) -> 
             }
             out.edges.push(g);
             out.walls.push((g, wall));
-        } else if outward_plane(k, b, *w).is_ok() || cylinder_along(k, b, *w, up)?.is_some() {
+        } else if outward_plane(k, b, *w).is_ok()
+            || (round_walls && cylinder_along(k, b, *w, up)?.is_some())
+        {
             out.slanted.push((g, *w));
         }
     }
@@ -1772,14 +1810,19 @@ fn feet_on(k: &Kernel, b: &mut Brep, f: FaceId, up: Vec3, picked: &[EdgeId]) -> 
 /// Each wall loop a blend of `size` on the edges `picked` runs into, as the column the
 /// application sweeps from it (the module docs), each wall whose foot is left open with both
 /// ends on the picked edges and stands outside its circle, as its cylinder carried on whole
-/// ([`WallColumn::open_ends`]), and each open run of planar walls with one leaning over the
-/// face, as their half-spaces ([`WallColumn::half_spaces`]). Empty where there is none.
+/// ([`WallColumn::open_ends`]), and each open run of walls with one leaning over the face or
+/// round along it, as their half-spaces ([`WallColumn::half_spaces`]). Empty where there is
+/// none.
 ///
 /// `square_runs`: also open runs of walls all square to the face that a straight picked edge
 /// runs into at its end; without it only open runs with a wall leaning over the face or
 /// round along it are planned. The application asks for those last, after its other answers to the
 /// refusal: they would take the place of a different result there (a tapered blend, the corners of
 /// later edges).
+///
+/// `round_walls`: the cylinders about an axis along the face join the open runs. Without it no
+/// foot of theirs is read, and the planes beside them are planned alone. Asked for last too, so
+/// that a blend that builds beside those planes stays as it is.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for no edges or a size not finite and positive; the kernel's
@@ -1790,6 +1833,7 @@ pub fn plan(
     picked: &[EdgeId],
     size: f64,
     square_runs: bool,
+    round_walls: bool,
 ) -> Result<Vec<WallColumn>> {
     if picked.is_empty() || !(size.is_finite() && size > 0.0) {
         return Err(invalid("no edges, or a size not finite and positive"));
@@ -1816,7 +1860,7 @@ pub fn plan(
                 mut walls,
                 planar,
                 slanted,
-            } = feet_on(k, b, f, up, picked)?;
+            } = feet_on(k, b, f, up, picked, round_walls)?;
             if feet.is_empty() && slanted.is_empty() {
                 continue;
             }
@@ -1861,7 +1905,7 @@ pub fn plan(
                         {
                             continue;
                         }
-                        let more = feet_on(k, b, g, up, picked)?;
+                        let more = feet_on(k, b, g, up, picked, round_walls)?;
                         if more.slanted.is_empty() {
                             all.0.extend(more.edges);
                             all.1.extend(more.walls);
@@ -2047,18 +2091,20 @@ pub fn plan(
 pub struct Turns {
     /// The blends on the part without the walls, before the walls are given back: each the
     /// places of the picked edges of one blend, in order. One blend of every picked edge
-    /// where no foot is left open.
+    /// where no foot is left open and no wall is round along its face.
     pub first: Vec<Vec<usize>>,
     /// The places of the picked edges blended after, on what the first blends left with the
-    /// walls given back, in one blend. Empty where no foot is left open.
+    /// walls given back, in one blend. Empty where no foot is left open and no wall is round
+    /// along its face.
     pub second: Vec<usize>,
 }
 
 /// Not the fork's (SolidCraft #18424): when each of the edges `picked` is blended, for the
 /// blend into the walls of `columns`.
 ///
-/// Where no foot is left open ([`WallColumn::open_ends`]) every picked edge is blended at
-/// once, on the part without the walls ([`Turns::first`], one blend).
+/// Where no foot is left open ([`WallColumn::open_ends`]) and no wall is round along its face
+/// ([`WallColumn::round`]) every picked edge is blended at once, on the part without the walls
+/// ([`Turns::first`], one blend).
 ///
 /// Where one is, the picked edges are taken in sets linked through shared vertices that are
 /// no foot's end (the edges of one set meet in corners, so one blend builds them):
@@ -2076,6 +2122,9 @@ pub struct Turns {
 ///   walls, and what a blend takes off an edge within the column there is given back with it.
 ///   Blended after, on the body with its walls, each is the blend it is alone.
 ///
+/// Beside round walls with no foot left open, the sets with an edge of a planned flat face are
+/// one blend together, and the others are blended after.
+///
 /// `None` where a set has both an edge of a planned flat face and an edge past a foot's end:
 /// no order builds both.
 ///
@@ -2088,7 +2137,7 @@ pub fn turns(b: &Brep, picked: &[EdgeId], columns: &[WallColumn]) -> Result<Opti
             steps.push((v, column.face));
         }
     }
-    if steps.is_empty() {
+    if steps.is_empty() && !columns.iter().any(WallColumn::round) {
         return Ok(Some(Turns {
             first: vec![(0..picked.len()).collect()],
             second: Vec::new(),
@@ -2165,6 +2214,13 @@ pub fn turns(b: &Brep, picked: &[EdgeId], columns: &[WallColumn]) -> Result<Opti
         } else {
             turns.second.extend(of);
         }
+    }
+    // beside round walls alone no foot's end parts the sets: one blend, as where every picked edge
+    // is blended at once
+    if steps.is_empty() {
+        let mut every: Vec<usize> = turns.first.into_iter().flatten().collect();
+        every.sort_unstable();
+        turns.first = vec![every];
     }
     turns.second.sort_unstable();
     Ok(Some(turns))
