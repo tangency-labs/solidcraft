@@ -30,7 +30,6 @@ A command that changes the design is undoable by default (the session snapshots 
 L0 `geom` -> L1 `sketch`, `kernel`, `render` -> L2 `doc` -> L3 `io` -> L4 `engine` -> L5 `ui-egui` -> apps.
 
 - Nothing below L5 depends on egui, eframe, winit, wgpu or rfd. The UI crate is swappable.
-- solidcore only via adapters (`crates/kernel-solidcore`, `crates/smlib`).
 - Solidcore only through `solidcore-ops` (STEP too; `solidcore_ops::Order`), `-tess`, `-record`; exceptions: `xtask/solidcore-seam.txt`, shrink only.
 - The UI is thin: panels read engine state and act through `app.run(id, params)` or `app.start(id)`.
 - A new module's `mod` line goes into the existing sorted group, not a new group at the end (`cargo fmt` keeps each group sorted).
