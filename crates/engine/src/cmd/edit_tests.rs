@@ -444,27 +444,30 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     let f = s.doc.find_feature("Fillet1").unwrap();
     assert_eq!(f.id, id);
     assert!(matches!(&f.kind, FeatureKind::Fillet { style: FilletStyle::Curvature, .. }));
-    // Use a fixed fine chord tolerance for the analytic comparison; Measure's
-    // adaptive display tolerance is coarser and need not satisfy this bound.
+    // Integrated on the exact faces: a mesh's volume is also wrong where the mesher leaves a face
+    // out.
     let volume = |s: &Session| {
         let bodies = &s.model.state().bodies;
         assert_eq!(bodies.len(), 1);
-        bodies.first().unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.0001)).unwrap().measure().volume
+        solidcraft_kernel::measure(&bodies.first().unwrap().body).unwrap().volume
     };
-    // The curvature section at its equal-area thumbweight removes (1 - pi/4) r² at the square
-    // corner, first moment 0.0474559669443 r³ (Green's theorem on the section).
+    // The block is a trapezoid of parallel sides 40 and 20, 20 apart and 20 thick: 12000. At y in
+    // from the picked edge it is 40 - y long, so the round takes off 40 A - M, its section's area A
+    // and first moment M = ∫y dA. The curvature section at its equal-area thumbweight has
+    // A = (1 - pi/4) r² at the square corner and M = 0.0474559669443 r³ (Green's theorem on the
+    // section).
     let expected = |r: f64| 12000.0 - 40.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r.det_powi(2) + 0.0474559669443 * r.det_powi(3);
     let actual = volume(&s);
-    assert!((actual - expected(5.0)).abs() < 0.05, "{actual} vs {}", expected(5.0));
+    assert!((actual - expected(5.0)).abs() < 1e-8 * 12000.0, "{actual} vs {}", expected(5.0));
     let edited = s.doc.clone();
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc, original);
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(s.doc, edited);
     let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
-    assert!((volume(&reopened) - expected(5.0)).abs() < 0.05);
+    assert!((volume(&reopened) - expected(5.0)).abs() < 1e-8 * 12000.0);
     run(&mut reopened, "timeline.edit", json!({"feature": id, "set": {"radius": "3"}}));
-    assert!((volume(&reopened) - expected(3.0)).abs() < 0.05);
+    assert!((volume(&reopened) - expected(3.0)).abs() < 1e-8 * 12000.0);
     let before = reopened.doc.clone();
     assert!(
         reopened
@@ -475,7 +478,29 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
             .is_err()
     );
     assert_eq!(reopened.doc, before);
-    assert!((volume(&reopened) - expected(3.0)).abs() < 0.05);
+    assert!((volume(&reopened) - expected(3.0)).abs() < 1e-8 * 12000.0);
+}
+
+/// A session that keeps failed features (#34504, Allow acceptance of failed features) keeps an
+/// edit that makes a fillet fail, with the fillet in its failed state, as one undo step; off, the
+/// edit is refused.
+#[test]
+fn a_session_that_keeps_failed_features_keeps_an_edit_that_fails() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2, "name": "Round"}))["feature"].as_u64().unwrap();
+    let edit = json!({"feature": id, "command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 100}});
+    let before = s.doc.clone();
+    assert!(s.execute("timeline.redefine", &edit).is_err());
+    assert_eq!(s.doc, before);
+    s.set_keep_failed_features(true);
+    let reply = run(&mut s, "timeline.redefine", edit);
+    let error = reply["error"].as_str().map(str::to_string);
+    assert!(error.is_some(), "{reply}");
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), error);
+    assert_ne!(s.doc, before, "the edit is kept");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
 }
 
 #[test]
@@ -6789,6 +6814,76 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
 }
 
 #[test]
+fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
+    // A sheet lofted straight between two curves, its left side the line from (0, 0, 0) to
+    // (0, 2, 25). The strip on it has two handles on its far edge, 6 mm behind the sheet.
+    let mut s = Session::default();
+    for (plane, name, points) in [("XY", "S1", json!([[0, 0], [8, 6], [22, 3], [32, 0]])), ("Up", "S2", json!([[0, 2], [9, 9], [21, 6], [32, 3]]))] {
+        if plane == "Up" {
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "Up"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "S1", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Skin"}));
+    let handles = json!([[[8.0, -6.0, 8.0], [8.0, -6.0, 17.0]]]);
+    let (left, right) = (json!([0, 1, 12.5]), json!([32, 1.5, 12.5]));
+    let strip = json!({"body": "Skin", "edges": [left], "distance": 4, "mode": "normal"});
+    let mut shaped = strip.clone();
+    shaped["far"] = handles.clone();
+    shaped["body_name"] = json!("Strip");
+    shaped["name"] = json!("Strip1");
+    let id = run(&mut s, "surface.ruled", shaped)["feature"].as_u64().unwrap();
+    let area = |s: &Session| s.world_state().unwrap().body("Strip").unwrap().measure().unwrap().area;
+    let far = |s: &Session| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::SurfaceRuled { far, .. } => json!(far),
+        other => panic!("{other:?}"),
+    };
+    let made = area(&s);
+    // The area of the same strip made anew, with `far` and `distance` as given.
+    let fresh = |s: &Session, distance: f64, far: &Value| {
+        let mut s = s.scratch();
+        let made =
+            run(&mut s, "surface.ruled", json!({"body": "Skin", "edges": [[0, 1, 12.5]], "distance": distance, "far": far, "body_name": "Fresh"}));
+        assert!(made["feature"].is_u64(), "{made}");
+        s.world_state().unwrap().body("Fresh").unwrap().measure().unwrap().area
+    };
+    let edit = |s: &mut Session, params: &Value| {
+        s.execute("timeline.redefine", &json!({"feature": "Strip1", "command": "surface.ruled", "params": params})).map_err(|e| e.to_string())
+    };
+
+    // As the window sends it, picked where it was and elsewhere along the same edge.
+    let mut elsewhere = strip.clone();
+    elsewhere["edges"] = json!([[0, 0.4, 5]]);
+    for params in [&strip, &elsewhere] {
+        edit(&mut s, params).unwrap();
+        assert_eq!(far(&s), handles, "{params}");
+        assert!((area(&s) - made).abs() < 1e-6, "{params}: {made} mm² became {}", area(&s));
+    }
+    let mut wider = strip.clone();
+    wider["distance"] = json!(6);
+    edit(&mut s, &wider).unwrap();
+    assert_eq!(far(&s), handles, "a new distance keeps them");
+    assert!((area(&s) - fresh(&s, 6.0, &handles)).abs() < 1e-6, "6 mm wide with the same handles: {}", area(&s));
+    edit(&mut s, &strip).unwrap();
+
+    // On another edge they fit nothing: refused, and the strip is as it was.
+    let mut other = strip.clone();
+    other["edges"] = json!([right]);
+    let refused = edit(&mut s, &other).unwrap_err();
+    assert!(refused.contains("handles on its far edge"), "{refused}");
+    assert!((area(&s) - made).abs() < 1e-6);
+    // `null` takes them away: the strip is the plain one.
+    let mut plain = strip.clone();
+    plain["far"] = Value::Null;
+    edit(&mut s, &plain).unwrap();
+    assert_eq!(far(&s), json!([]));
+    assert!((area(&s) - fresh(&s, 4.0, &Value::Null)).abs() < 1e-6 && area(&s) < made - 50.0, "{} mm², {made} mm² with them", area(&s));
+}
+
+#[test]
 fn redefining_an_extrude_keeps_what_its_window_has_no_control_for() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -6865,6 +6960,42 @@ fn redefining_a_join_with_another_touching_choice_takes_it() {
     assert_eq!(redefined("one_body", join("separate")), 2);
     // An edit that doesn't name it keeps the feature's own.
     assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
+}
+
+/// A Coil's sizing record (#31021) stays only while it still gives the coil: a timeline edit
+/// of either given input, the derived one or (for an overall height) the section size leaves the
+/// record's height apart from turns times pitch, and the record goes. An edit that keeps them
+/// equal (the diameter of a centre-line height) keeps it.
+#[test]
+fn editing_a_coil_does_not_leave_a_stale_sizing_record() {
+    let coil = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["body_name"] = json!("Coil");
+        run(s, "solid.coil", p);
+        s.doc.features.last().unwrap().id
+    };
+    let sizing_of = |s: &Session, id| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+        _ => panic!("not a coil"),
+    };
+    let by_pitch = json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2});
+    let by_turns = json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2});
+    let overall = json!({"diameter": 20, "height": 50, "pitch": 5, "section_size": 2, "height_measure": "overall"});
+    for (made, set, kept) in [
+        (&by_pitch, json!({"turns": 8}), false),
+        (&by_pitch, json!({"pitch": 6}), false),
+        (&by_pitch, json!({"diameter": 30}), true),
+        (&by_turns, json!({"pitch": 6}), false),
+        (&by_turns, json!({"turns": 8}), false),
+        (&overall, json!({"section_size": 3}), false),
+        (&overall, json!({"diameter": 30}), true),
+    ] {
+        let mut s = Session::default();
+        let id = coil(&mut s, made.clone());
+        assert!(sizing_of(&s, id).is_some(), "{made}");
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+        assert_eq!(sizing_of(&s, id).is_some(), kept, "{made} then {set}");
+    }
 }
 
 /// A linked design's feature keeps the design's bodies as B-rep records. `timeline.inspect` leaves
