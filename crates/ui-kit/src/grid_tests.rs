@@ -17,8 +17,6 @@ struct Sheet {
     drawn: usize,
     /// The Name column's room for its controls: wider than the screen makes the grid overflow.
     min_width: f32,
-    /// What the Value column holds.
-    value_kind: CellKind,
 }
 
 impl Sheet {
@@ -31,7 +29,6 @@ impl Sheet {
             value_kind: CellKind::Text,
             drawn: 0,
             min_width: 0.0,
-            value_kind: CellKind::Text,
         }
     }
 
