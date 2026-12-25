@@ -4152,6 +4152,14 @@ fn only_a_step_placed_by_the_mass_weighs_bodies_and_only_when_they_change() {
     // A later feature leaves the step as it was built.
     block(&mut doc, "D", Vec3::new(0.0, 80.0, 0.0), [20.0; 3]);
     assert_eq!(evaluate(&mut model, &doc), (0, 0, 1), "only the new block");
+    // An axis along a principal axis is keyed on the same things.
+    let def = crate::construct::AxisDef::Principal { bodies: vec!["A".into(), "B".into()], number: 1 };
+    doc.add_feature(FeatureKind::ConstructionAxis { def, reverse: false }, Some("Spin")).unwrap();
+    assert_eq!(evaluate(&mut model, &doc), (2, 0, 1), "the axis' two bodies");
+    doc.materials.insert("D".into(), "Steel".into());
+    assert_eq!(evaluate(&mut model, &doc), (0, 0, 0), "D is not one of them");
+    doc.materials.insert("B".into(), "Aluminum".into());
+    assert_eq!(evaluate(&mut model, &doc), (4, 0, 2), "a lighter B, for the point and for the axis");
 }
 
 /// A cylinder that cuts, standing on `base` along Z.
