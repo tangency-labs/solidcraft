@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::schema::compare_map::LargestDistance;
 use solidcraft_engine::status_items::StatusSetting;
 use solidcraft_theme::Tokens;
-use solidcraft_ui_text::{msg, tr, tr_by_id};
+use solidcraft_ui_text::tr_by_id;
 
 use crate::SolveApp;
 use crate::operations::Outcome;
