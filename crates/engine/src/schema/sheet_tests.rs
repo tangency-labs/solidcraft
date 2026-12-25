@@ -955,7 +955,7 @@ fn quiet(s: &mut Session, id: &str, p: Value) -> Value {
     r
 }
 
-/// The wall bracket of the path flange tests in `cmd/sheet_tests.rs`, in Warn: a 150 × 100 base
+/// The wall bracket of the path flange tests in `crates/engine-sheet/src/sheet_tests.rs`, in Warn: a 150 × 100 base
 /// of a 2 mm rule with a 40 mm wall up its edge at x = 0, and the lines `p1` and `p2` of sketch
 /// `Path` drawn across the wall's end edge (y = 0) at half its height.
 fn path_bracket() -> Session {

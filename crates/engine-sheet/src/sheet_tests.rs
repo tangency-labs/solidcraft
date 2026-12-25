@@ -23,6 +23,42 @@ fn dxf_count(text: &str, predicate: impl Fn(&DxfShape) -> bool) -> usize {
     solidcraft_io::read_dxf_file(text).unwrap().entities().iter().filter(|entity| predicate(entity.geometry())).count()
 }
 
+/// A design in the engine's folder of saved designs, which the tests of every crate share.
+pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures").join(name)
+}
+
+/// A copy of the saved design `path`, written into `dir`, with each feature's result numbers set to
+/// this build's. A file another build saved is evaluated again on open; this copy opens the way
+/// one this build saved does, so only a salt in a feature's fingerprint rebuilds it. A saved-design
+/// test for a salt opens the file as saved and this copy.
+pub(crate) fn retagged(path: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    use std::io::{Read as _, Write as _};
+    let to = dir.join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&to).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+    to
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
@@ -752,7 +788,8 @@ fn a_sheet_part_pasted_into_a_design_in_other_units_keeps_its_thickness() {
     base(&mut source, 100.0, 60.0);
     assert!(rel(volume(&mut source), 100.0 * 60.0 * 1.27) < 1e-9, "{}", volume(&mut source));
     let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occurrence]]).unwrap();
-    let mut s = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Default::default() };
+    let mut s = Session::default();
+    s.foreign_copy = Some(std::sync::Arc::new(copy));
     run(&mut s, "component.paste_from_design", json!({}));
     assert!(rel(volume(&mut s), 100.0 * 60.0 * 1.27) < 1e-9, "{}", volume(&mut s));
 }
@@ -798,7 +835,8 @@ fn what_is_typed_into_a_pasted_rule_reads_in_the_designs_unit() {
     run(&mut source, "component.activate", json!({"component": part}));
     base(&mut source, 100.0, 60.0);
     let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occurrence]]).unwrap();
-    let mut s = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Default::default() };
+    let mut s = Session::default();
+    s.foreign_copy = Some(std::sync::Arc::new(copy));
     run(&mut s, "component.paste_from_design", json!({}));
     retype_bend_radius(&mut s, "Thickness + 1");
     let rule = s.doc.sheet_rule(Some("R"));
@@ -1871,7 +1909,7 @@ fn a_strip_between_two_bends_may_be_rounded_and_the_width_asked_for_is_enough() 
 /// `First` alone, and Redo the saved body again.
 #[test]
 fn flanges_whose_bends_overlap_saved_by_0_69_0_say_so_on_open_and_keep_the_saved_body() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flanges-overlap-0.69.0.sc");
+    let path = fixture("sheet-flanges-overlap-0.69.0.sc");
     // The base less the first bend's setback, 5, and the first bend; then what is past it. As saved,
     // the second bend and its leg of 20 - 5, as if the flat between had room (it lacks 3). Rebuilt,
     // the first flange's own leg of 7 - 5.
@@ -1883,7 +1921,8 @@ fn flanges_whose_bends_overlap_saved_by_0_69_0_say_so_on_open_and_keep_the_saved
         let second = s.doc.find_feature("Second").unwrap().id;
         s.model.result(second).and_then(|r| r.error.as_deref()).is_some_and(|e| e.contains(refusal))
     };
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("Plate came out differently") && said.contains("The body as it was saved is kept"), "{said}");
@@ -2432,8 +2471,9 @@ fn a_hole_drilled_on_a_flanges_outer_face_goes_through_its_bend() {
 
     // The part as 0.70.0 saved it, in two pieces, opens as saved, says that it came out differently, and
     // Undo shows it with its bend.
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-face-drill-0.70.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let path = fixture("flange-face-drill-0.70.0.sc");
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut s, "doc.open", json!({"path": path}));
     let saved = 17132.66945;
     assert!((volume(&mut s) - saved).abs() < 1e-3, "opened as 0.70.0 saved it");
@@ -4306,7 +4346,7 @@ fn flanges_at_an_inside_corner_are_the_gap_apart_where_they_come_closest() {
 fn a_tray_saved_with_less_than_the_gap_at_an_inside_corner_says_it_came_out_differently() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inside-corner-gap.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-inside-corner-gap-0.69.1.sc")).unwrap();
+    std::fs::copy(fixture("sheet-inside-corner-gap-0.69.1.sc"), &path).unwrap();
     let mut s = Session::default();
     let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(opened.to_string().contains("came out differently"), "{opened}");
@@ -10325,10 +10365,11 @@ fn a_flange_on_a_wall_at_a_corner_join_keeps_the_joins_gap() {
 /// its bend at 97.5 - 3, the join's gap, and says the body came out differently.
 #[test]
 fn a_flange_on_a_corner_join_saved_by_0_66_0_rebuilds_with_the_joins_gap() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-stacked-flange-corner-join-0.66.0.sc");
+    let path = fixture("sheet-stacked-flange-corner-join-0.66.0.sc");
     let dir = tempfile::tempdir().unwrap();
     for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
         let opened = bend_lengths(&mut s);
         assert!(opened.len() == 3 && (opened[2] - 95.732_233).abs() < 1e-6, "{file:?}: as saved {opened:?}");
@@ -10907,8 +10948,9 @@ fn a_flange_on_a_base_too_shallow_for_its_bend_saved_by_0_69_0_is_kept_when_open
         let (v, f) = (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["faces"].as_u64().unwrap());
         assert!(rel(v, want) < 1e-8 && f == faces, "{when}: {v}, {f} faces");
     };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-on-shallow-base-0.69.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let path = fixture("flange-on-shallow-base-0.69.0.sc");
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut s, "doc.open", json!({"path": path}));
     // The bend 100·π/4·(5² − 3²) and the leg 100·2·15, without the base.
     let saved = 400.0 * PI + 3000.0;
@@ -15855,7 +15897,7 @@ fn a_hole_beside_a_sharp_bend_saved_by_0_70_0_says_it_came_out_differently() {
     use std::io::{Read as _, Write as _};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hole-beside-sharp-bend.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-hole-beside-sharp-bend-0.70.0.sc")).unwrap();
+    std::fs::copy(fixture("sheet-hole-beside-sharp-bend-0.70.0.sc"), &path).unwrap();
     // The same file with each feature's result tag at this build's numbers.
     let retagged = dir.path().join("retagged.sc");
     let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
@@ -15884,7 +15926,8 @@ fn a_hole_beside_a_sharp_bend_saved_by_0_70_0_says_it_came_out_differently() {
     let strip = 5.0 * 150.0_f64.to_radians() + 70.0 - 6.0 * (2.0 + 3.0f64.sqrt());
     let whole = 100.0 * 60.0 * 2.0 + 60.0 * 2.0 * strip - PI * 25.0 * 2.0;
     for file in [path, retagged] {
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
         assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
         let said = s.settle_recheck(true).join(" ");
@@ -15907,38 +15950,17 @@ fn a_hole_beside_a_sharp_bend_saved_by_0_70_0_says_it_came_out_differently() {
 /// is kept and said; Undo shows the cut bend.
 #[test]
 fn a_slot_under_a_bend_saved_by_0_66_0_says_it_came_out_differently() {
-    use std::io::{Read as _, Write as _};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("slot-under-bend.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-slot-under-bend-0.66.0.sc")).unwrap();
+    std::fs::write(&path, std::fs::read(fixture("sheet-slot-under-bend-0.66.0.sc")).unwrap()).unwrap();
     // The same file with each feature's result tag at this build's numbers.
-    let retagged = dir.path().join("retagged.sc");
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
-    let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).unwrap();
-        let name = entry.name().unwrap().to_string();
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data).unwrap();
-        if name == "cache/model.json" {
-            let mut cache: Value = serde_json::from_slice(&data).unwrap();
-            for feature in cache["model"]["features"].as_array_mut().unwrap() {
-                for (family, number) in feature["results"].as_object_mut().unwrap() {
-                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
-                    *number = json!(solidcraft_kernel::result_versions::version(family));
-                }
-            }
-            data = serde_json::to_vec(&cache).unwrap();
-        }
-        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        out.write_all(&data).unwrap();
-    }
-    out.finish().unwrap();
+    let retagged = retagged(&path, dir.path());
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
     let saved = 16470.478;
     let cut = 6.0 * 0.75f64.det_atan() / 2.0 * (4.0 * 4.0 - 2.0 * 2.0);
     for file in [path, retagged] {
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
         assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
         let said = s.settle_recheck(true).join(" ");
@@ -15955,12 +15977,12 @@ fn a_slot_under_a_bend_saved_by_0_66_0_says_it_came_out_differently() {
 /// sheet with its body. Use Rebuilt Body gives the flat pattern of what this version builds.
 #[test]
 fn a_sheet_kept_as_an_earlier_release_saved_it_is_still_sheet_metal() {
-    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
     let sheets = |s: &Session| s.model.state().surface_sheets.iter().map(|sheet| sheet.body.clone()).collect::<Vec<_>>();
     for file in ["sheet-slot-under-bend-0.66.0.sc", "sheet-mitred-flange-overhang-0.69.0.sc", "sheet-inside-corner-gap-0.69.1.sc"] {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        run(&mut s, "doc.open", json!({"path": fixtures.join(file).to_string_lossy()}));
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut s, "doc.open", json!({"path": fixture(file).to_string_lossy()}));
         let before = sheets(&s);
         assert_eq!(before.len(), 1, "{file}: {before:?}");
         let said = s.settle_recheck(true).join(" ");
@@ -15987,7 +16009,7 @@ fn a_sheet_kept_as_an_earlier_release_saved_it_is_still_sheet_metal() {
 /// and after a save and an open, without Use Rebuilt Body.
 #[test]
 fn a_sheet_an_earlier_release_saved_that_rebuilds_the_same_gives_its_flat_pattern_at_once() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-converted-keys-0.66.0.sc");
+    let path = fixture("sheet-converted-keys-0.66.0.sc");
     let dir = tempfile::tempdir().unwrap();
     let made = |s: &mut Session, when: &str| {
         let body = s.model.state().surface_sheets.iter().map(|sheet| sheet.body.clone()).next().unwrap();
@@ -15997,7 +16019,8 @@ fn a_sheet_an_earlier_release_saved_that_rebuilds_the_same_gives_its_flat_patter
         run(s, "sheet.export_bend_table", json!({"body": body, "path": dir.path().join("bends.csv")}));
         area
     };
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut s, "doc.open", json!({"path": path}));
     let features = s.doc.features.len();
     let opened = made(&mut s, "opened");
@@ -16476,9 +16499,10 @@ fn a_hem_clear_of_an_edge_bend_or_on_a_folds_flat_does_not_warn() {
 /// came out differently and keeps it as saved, and Undo shows the rebuilt one, each hem ending
 /// where the bend starts.
 fn opens_hems_saved_past_a_bend(fixture: &str) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let path = self::fixture(fixture);
     let fresh = volume(&mut contour_u_with_hems(&json!([[-398.5, -159.25, 400], [0, -348.5, 400]])));
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut s, "doc.open", json!({"path": path}));
     let saved = volume(&mut s);
     // 90 mm of hem at 23.8 mm³ a mm is 2142 mm³, less what the two share where they cross.
@@ -16669,7 +16693,7 @@ fn a_rules_bare_lengths_are_in_the_designs_unit() {
 fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("outward-return.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-outward-return-0.62.0.sc")).unwrap();
+    std::fs::write(&path, std::fs::read(fixture("sheet-outward-return-0.62.0.sc")).unwrap()).unwrap();
     let mut s = Session::default();
     let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(opened.to_string().contains("came out differently"), "{opened}");
@@ -16863,7 +16887,7 @@ fn scaling_a_perforated_sheet_scales_its_holes() {
 fn a_saved_scale_of_a_perforated_sheet_opens_with_its_holes_scaled() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("perforation-scaled.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-perforation-scaled-0.62.0.sc")).unwrap();
+    std::fs::write(&path, std::fs::read(fixture("sheet-perforation-scaled-0.62.0.sc")).unwrap()).unwrap();
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     let want = (160.0 - 2.0 * PI * 0.8) * 8.0;
@@ -17053,7 +17077,7 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
     use std::io::{Read as _, Write as _};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mitred-flange-overhang.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-mitred-flange-overhang-0.69.0.sc")).unwrap();
+    std::fs::copy(fixture("sheet-mitred-flange-overhang-0.69.0.sc"), &path).unwrap();
     let retagged = dir.path().join("retagged.sc");
     let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
     let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
@@ -17088,7 +17112,8 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
             .to_string()
     };
     for file in [path, retagged] {
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
         assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 2, "{file:?} saved as 2 shells");
@@ -17182,10 +17207,11 @@ fn a_hem_closed_almost_flat_builds() {
 fn a_tab_lying_on_a_wall_saved_by_0_69_0_says_it_came_out_differently() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tab-on-a-wall.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-tab-on-a-wall-0.69.0.sc")).unwrap();
+    std::fs::copy(fixture("sheet-tab-on-a-wall-0.69.0.sc"), &path).unwrap();
     let saved = 45990.335931458656;
     let want = exact_volume(&lapped_box(0.0)) - PI * 1.65 * 1.65 * 2.5;
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!((volume(&mut s) - saved).abs() < 0.01, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
@@ -17204,8 +17230,8 @@ fn a_tab_lying_on_a_wall_saved_by_0_69_0_says_it_came_out_differently() {
 fn a_flange_on_a_lapped_wall_saved_by_0_70_0_stays_on_that_wall() {
     let bend = PI / 2.0 * 2.5 * 3.75 * 75.0;
     let boxed = exact_volume(&lapped_box(0.0));
-    let one: &[u8] = include_bytes!("../tests/fixtures/sheet-lap-flange-one-0.70.0.sc");
-    let both: &[u8] = include_bytes!("../tests/fixtures/sheet-lap-flange-both-0.70.0.sc");
+    let one = std::fs::read(fixture("sheet-lap-flange-one-0.70.0.sc")).unwrap();
+    let both = std::fs::read(fixture("sheet-lap-flange-both-0.70.0.sc")).unwrap();
     for (name, file, x, flanges) in [("one", one, [-5.0, 112.5], 1.0), ("both", both, [-12.5, 112.5], 2.0)] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lap.sc");
@@ -17324,8 +17350,9 @@ fn a_cut_beside_a_bend_end_keeps_the_strip_it_leaves() {
     let f = flat(&mut s);
     assert_eq!(f["outline"].as_array().map(Vec::len), Some(2), "the strip is in the flat too: {f}");
 
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-beside-bend-end-0.70.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let path = fixture("sheet-cut-beside-bend-end-0.70.0.sc");
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut s, "doc.open", json!({"path": path}));
     let without = cut - 48.0 * 2.0 + 2.0 * 2.0;
     holds(&mut s, "opened as 0.70.0 saved it", without, 1, ["outside", "outside"]);
@@ -17377,9 +17404,9 @@ fn a_flange_beside_a_cut_keeps_the_strip_past_its_bends_end() {
     assert_eq!(f["outline"].as_array().map(Vec::len), Some(2), "the strip is in the flat too: {f}");
 
     for (version, saved, shells) in [("0.69.0", cut, 2), ("0.70.0", cut - 48.0 * 2.0, 1)] {
-        let file = format!("src/tests/fixtures/sheet-bend-end-beside-a-cut-{version}.sc");
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let path = fixture(&format!("sheet-bend-end-beside-a-cut-{version}.sc"));
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": path}));
         holds(&mut s, &format!("opened as {version} saved it"), saved, shells);
         let said = s.settle_recheck(true).join(" ");
@@ -17547,9 +17574,10 @@ fn a_flange_beside_a_cut_with_a_rounded_corner_keeps_the_strip() {
     // The issue's part as two releases saved it: 0.70.0's opens as saved, says that it came out
     // differently, and Undo shows it with the strip.
     for (version, saved, shells) in [("0.69.0", expected(4.5), 2), ("0.70.0", 26_649.227_092, 1)] {
-        let file = format!("src/tests/fixtures/sheet-bend-end-beside-a-rounded-cut-{version}.sc");
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let file = format!("sheet-bend-end-beside-a-rounded-cut-{version}.sc");
+        let path = fixture(&file);
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": path}));
         holds(&mut s, &format!("opened as {version} saved it"), saved, shells);
         let said = s.settle_recheck(true).join(" ");

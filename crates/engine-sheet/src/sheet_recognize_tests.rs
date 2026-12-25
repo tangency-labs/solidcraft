@@ -1171,9 +1171,10 @@ fn a_lofted_transition_with_planar_sides_still_recognizes() {
 /// rebuilding must keep that result, while saying where its material is missing.
 #[test]
 fn a_sheet_recognition_saved_by_0_69_0_rebuilds_with_missing_material_warning() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-recognize-hem-on-bend-0.69.0.sc");
+    let path = crate::tests::fixture("sheet-recognize-hem-on-bend-0.69.0.sc");
     let expected = 880.0 + 159.0 * std::f64::consts::PI;
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let mut opened = Session::default();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((volume(&mut opened) - expected).abs() < 1e-5);
     let said = opened.settle_recheck(true).join(" ");

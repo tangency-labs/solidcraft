@@ -6982,6 +6982,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-engine-sheet"
+version = "0.72.0"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "craft-plugin",
+ "craft-plugin-wasm",
+ "serde_json",
+ "sha2 0.10.9",
+ "solidcraft-derive",
+ "solidcraft-doc",
+ "solidcraft-engine",
+ "solidcraft-engine-app",
+ "solidcraft-feature-sheet-metal",
+ "solidcraft-geom",
+ "solidcraft-io",
+ "solidcraft-kernel",
+ "solidcraft-profile",
+ "solidcraft-render",
+ "solidcraft-sketch",
+ "solidcraft-testkit",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "solidcraft-exchange"
 version = "0.72.0"
 dependencies = [

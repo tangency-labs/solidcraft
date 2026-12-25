@@ -2875,10 +2875,11 @@ fn a_converted_sheets_panel_keeps_its_key_when_the_body_before_changes_its_faces
 /// the hole where it was and the body the same, 15285.929 mm³, and nothing is said.
 #[test]
 fn a_converted_sheet_saved_by_0_66_0_rebuilds_with_its_panels_keyed_by_face_name() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-converted-keys-0.66.0.sc");
+    let path = crate::tests::fixture("sheet-converted-keys-0.66.0.sc");
     let dir = tempfile::tempdir().unwrap();
     for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
         let said = s.settle_recheck(true).join(" ");
         assert!(!said.contains("came out differently") && !said.contains("attach"), "{file:?}: {said:?}");

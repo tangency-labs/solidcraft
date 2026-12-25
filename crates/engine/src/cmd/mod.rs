@@ -518,6 +518,10 @@ mod sketch_store;
 pub mod family_support {
     pub use super::sketch::edit as sketch_edit;
     pub use super::sketch_store::{active as active_sketch, read as read_sketch};
+    /// What the sheet metal tests (crates/engine-sheet) read of the sheet commands.
+    pub mod sheet {
+        pub use super::super::sheet::{DxfOptions, body_paths, flat_loop_shapes, loop_circle, loop_shape, summary_outline_shape, surface_dxf};
+    }
 }
 mod socket_reach;
 mod solid_sweep;
