@@ -21,7 +21,7 @@ impl Input {
     fn on_face(&self, body: String, at: Vec3, direction: SurfaceDirection, past_edge: bool) -> LinkSource {
         match self {
             Self::Curve(sketch, curve) => {
-                LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body, at, direction, past_edge, whole: false }
+                LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body, at, direction, past_edge, whole: false, by_tangent: false }
             }
             Self::Profile(sketch, boundary, sides) => {
                 LinkSource::ProfileOnSurface { sketch: *sketch, boundary: boundary.clone(), sides: sides.clone(), body, at, direction }

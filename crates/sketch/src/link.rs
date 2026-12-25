@@ -191,6 +191,9 @@ pub enum LinkSource {
     /// stops at the edge. `whole`: a curve that runs on round the face is kept or left out whole,
     /// not cut to the side the projection meets first (a design saved by 0.69.0 or before, whose
     /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it.
+    /// `by_tangent`: where the curve turns behind the face is looked for by its tangents alone, so
+    /// a fitted curve round a cylinder can stop short of the outline (a design saved by 0.70.0 or
+    /// before, whose projections stay as they are).
     OnSurface {
         sketch: u64,
         curve: String,
@@ -202,6 +205,8 @@ pub enum LinkSource {
         past_edge: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_tangent: bool,
     },
     /// The trimmed outline of one profile, including holes. Sorted boundary ids and
     /// the sides of the outer curves distinguish regions such as two halves of a circle.

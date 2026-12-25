@@ -71,6 +71,7 @@ fn project_to_surface_selections_match_the_schema_and_the_handler() {
         (json!({"sources":[{"sketch":"Src"}],"face":[10,10,10],"body":"Block","direction":"curve"}), 2),
         (json!({"curves":[curve],"faces":[target]}), 1),
         (json!({"sources":[curve],"faces":[target,{"body":"Block","face":[15,15,10]}]}), 1),
+        (json!({"sources":[curve],"faces":[target],"past_edge":true}), 1),
     ] {
         assert!(conforms(&schema, &schema, &p), "{p}");
         let off = scene(ParamCheck::Off).execute(cmd, &p).unwrap();
@@ -99,6 +100,7 @@ fn project_to_surface_selections_match_the_schema_and_the_handler() {
         json!({"sources":[{"body":"Pin","edge":[1e9,10,25]}],"faces":[target]}),
         json!({"sources":[curve],"faces":[{"face":[10,10,10]}]}),
         json!({"sources":[curve],"faces":[{"body":"Block","face":[10,10]}]}),
+        json!({"sources":[curve],"faces":[target],"past_edge":"yes"}),
     ] {
         assert!(!conforms(&schema, &schema, &p), "{p}");
         assert!(!issues(cmd, &p).is_empty(), "{p}");
