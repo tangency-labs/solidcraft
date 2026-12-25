@@ -3032,11 +3032,12 @@ impl Dialog {
     }
 
     /// Whether a round edge kept in `inp` stands for its centre: a construction point's input,
-    /// or Move's pivot and points (`dialogs_move::sel_point`). Other point inputs take the
-    /// centre as a vertex (`circle_centre_pick`).
+    /// Scale's base point, or Move's pivot and points (`dialogs_move::sel_point`). Other point
+    /// inputs take the centre as a vertex (`circle_centre_pick`).
     pub(crate) fn edge_is_centre(&self, inp: &SelInput) -> bool {
         !inp.is_axis()
-            && (matches!(self.kind, Kind::Move { .. }) || (matches!(self.kind, Kind::Construct { .. }) && inp.accept & selection::VERTICES != 0))
+            && (matches!(self.kind, Kind::Move { .. })
+                || (matches!(self.kind, Kind::Construct { .. } | Kind::Scale { .. }) && inp.accept & selection::VERTICES != 0))
     }
 
     /// Does the active input pick component occurrences rather than bodies?

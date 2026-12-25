@@ -290,14 +290,17 @@ fn hovering_a_round_pick_draws_its_axis_or_centre() {
         d.inputs[1].items = vec![rim.clone()];
     }
     assert_eq!(crate::viewport::round_pick_feedback(&h.app).0.len(), 1);
-    // In a point input a circle shows its centre.
-    h.app.dialog = None;
-    h.app.start("construct.point.vertex");
-    h.app.viewport.hover = Some(hit(&rim));
-    let (axes, centres) = crate::viewport::round_pick_feedback(&h.app);
-    assert!(axes.is_empty());
-    assert_eq!(centres.len(), 1);
-    assert!(centres[0].dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-6);
+    // In a point input a circle shows its centre, and so it does in Scale's Base point.
+    for (cmd, input) in [("solid.scale", 1), ("construct.point.vertex", 0)] {
+        h.app.dialog = None;
+        h.app.start(cmd);
+        h.app.dialog.as_mut().unwrap().active = input;
+        h.app.viewport.hover = Some(hit(&rim));
+        let (axes, centres) = crate::viewport::round_pick_feedback(&h.app);
+        assert!(axes.is_empty(), "{cmd}");
+        assert_eq!(centres.len(), 1, "{cmd}");
+        assert!(centres[0].dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-6, "{cmd}: {centres:?}");
+    }
     assert!(!matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Revolve { .. })));
 }
 

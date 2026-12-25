@@ -1638,8 +1638,9 @@ fn scale_takes_and_follows_a_construction_point_an_edge_middle_and_a_round_edge(
         (json!([40, 30, 20]), "construct_point", [[-40, -30, -20], [40, 30, 20]], [[-80, -30, -20], [80, 30, 20]]),
         // The middle (l / 2, 0, 20) of the top front edge.
         (json!([20, 0, 20]), "snap", [[-20, 0, -20], [60, 60, 20]], [[-40, 0, -20], [120, 60, 20]]),
-        // The rim of the hole at (l - 10, 15), 5 in radius, on the top face: its centre.
-        (json!([30, 10, 20]), "edge", [[-30, -15, -20], [50, 45, 20]], [[-70, -15, -20], [90, 45, 20]]),
+        // The rim of the hole at (l - 10, 15), 5 in radius, on the top face: its centre. The near
+        // side of the rim is under the factor's box in the view.
+        (json!([30, 20, 20]), "edge", [[-30, -15, -20], [50, 45, 20]], [[-70, -15, -20], [90, 45, 20]]),
     ];
     for (click, saved, before, after) in cases {
         let mut h = Harness::new();
@@ -1663,6 +1664,10 @@ fn scale_takes_and_follows_a_construction_point_an_edge_middle_and_a_round_edge(
         h.step(&json!({"click": {"world": click}})).unwrap();
         let d = h.app.dialog.take().unwrap();
         assert_eq!(d.inputs[1].items.len(), 1, "{saved}: {:?}", d.inputs[1].items);
+        if saved == "edge" {
+            let label = selection_label(&h.app.session, h.app.preferences.origin_plane_names, &d, &d.inputs[1], &d.inputs[1].items[0]);
+            assert_eq!(label, "Box · circle centre");
+        }
         for (command, params) in apply_commands(&h.app, &d).unwrap() {
             h.app.run(&command, params).unwrap();
         }
