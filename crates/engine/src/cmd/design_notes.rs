@@ -7,7 +7,7 @@
 //! by hand, or by the agent during a turn, whose entry then holds it as the reason.
 
 use serde_json::{Value, json};
-use solidcraft_doc::design_notes::DesignNote;
+use solidcraft_doc::design_notes::{DesignNote, MAX_TEXT_CHARS};
 
 use super::CommandSpec;
 use crate::params::bad;
@@ -30,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<DesignNotesWritten>)
-        .params("text: what was decided and why, features?: [feature ids it is about] → entry. While the Assistant answers a message, the text becomes the reason in that message's own entry"),
+        .params("text: what was decided and why (at most 4000 characters), features?: [feature ids it is about] → entry. While the Assistant answers a message, the text becomes the reason in that message's own entry"),
     CommandSpec::new("design_notes.clear", "Delete Saved Notes", crate::checked!("design_notes.clear", clear))
         .icon("delete")
         .contract(&CLEAR)
@@ -58,7 +58,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("edit")
         .contract(&UPDATE)
         .output(output_schema_for::<DesignNotesWritten>)
-        .params("id, text?: what was decided and why, request?: what was asked, features?: [feature ids it is about] → entry. What is left out stays; the features and parameters the turn changed always stay"),
+        .params("id, text?: what was decided and why (at most 4000 characters), request?: what was asked, features?: [feature ids it is about] → entry. What is left out stays; the features and parameters the turn changed always stay"),
 ];
 
 /// Turn recording on or off, or read it. Setting what it already is changes nothing (no undo step).
@@ -143,7 +143,23 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 /// A note's text, without the space around it: a note says something.
 fn reason(cmd: &str, text: &str) -> Result<String> {
     let text = text.trim();
-    if text.is_empty() { Err(bad(cmd, "text is empty")) } else { Ok(text.to_owned()) }
+    if text.is_empty() {
+        return Err(bad(cmd, "text is empty"));
+    }
+    whole(cmd, text)?;
+    Ok(text.to_owned())
+}
+
+/// Refuse a text longer than a note keeps: it is never cut without a word.
+fn whole(cmd: &str, text: &str) -> Result<()> {
+    let length = text.trim().chars().count();
+    if length > MAX_TEXT_CHARS {
+        return Err(bad(
+            cmd,
+            format!("text has {length} characters and a note holds at most {MAX_TEXT_CHARS}: shorten it, or write it as several notes"),
+        ));
+    }
+    Ok(())
 }
 
 /// The features a note is about, each once: ones the design has, or ones the note named already
