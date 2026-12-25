@@ -1208,3 +1208,50 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     assert!(ok(&s), "the fillet still finds its edge");
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }
+
+/// #38626: a wavy fit spline swept along the second line of a path, half a degree off the
+/// spline's plane, was refused: the check took a point of the wall's edge to the wall's next fold,
+/// 0.0052 mm away. Such a sweep makes the wall one at 25 degrees makes, with the same face and
+/// edge names, in the area worked out apart from the kernel (the line's length times the integral
+/// of the spline's speed across it, for the natural cubic spline with chord-length knots). It is
+/// the same after the design is saved and reopened.
+#[test]
+fn a_wavy_spline_sweeps_parallel_along_a_line_close_to_its_plane() {
+    let mut names: Option<(Vec<String>, Vec<String>)> = None;
+    // The path's line, from where to where, and the area.
+    for (from, to, want) in [
+        ([0.0, 0.0], [-19.37867310241765, 9.036423672539636], 239.219269),
+        ([-2.4808, 20.2985], [-23.8619, 20.5033], 228.352440),
+        ([0.0, 0.0], [-21.300635034597704, 1.863564091430427], 228.920845),
+        ([0.0, 0.0], [-21.173911845832258, 2.9757992447281194], 229.750703),
+        ([0.0, 0.0], [-20.914751998890235, 4.4455677730653305], 231.335921),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [from, to], "ids": ["way"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({"points": [[-3.0, 0.763], [-1.5, -0.044], [0.0, -2.476], [1.5, 2.031], [3.0, -0.849]], "ids": ["wave"]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "surface.sweep",
+            json!({"sketch": "S", "curves": ["wave"], "path_sketch": "P", "path": ["way"], "orientation": "parallel", "body_name": "W"}),
+        );
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut reopened] {
+            let area = measure(s, "W").area;
+            assert!((area - want).abs() < 1e-5, "to {to:?}: {area} vs {want}");
+            let edges = run(s, "model.edges", json!({"body": "W"}));
+            let mut edges: Vec<String> = edges["edges"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_owned()).collect();
+            edges.sort();
+            let got = (face_names(s, "W"), edges);
+            assert_eq!((got.0.len(), got.1.len()), (1, 4), "{got:?}");
+            assert_eq!(names.get_or_insert_with(|| got.clone()), &got, "to {to:?}");
+        }
+    }
+}

@@ -6427,6 +6427,66 @@ mod tests {
         assert!((a.area - w.area).abs() < 1e-9 * a.area, "the same sheet: {} and {}", a.area, w.area);
     }
 
+    /// #38626: a fit spline through five points moved along a line close to its own plane, where
+    /// the wall's folds lie beside each other and the check took a point of an edge to the next
+    /// fold. Each angle to the plane gives the wall's exact area (the line's length times the
+    /// integral of the curve's speed across the line, by the midpoint rule), one wall from the
+    /// four spans, kept parallel or turning with the path (along a line the same sweep), along
+    /// one line or three end to end; closed by a line, that line's flat wall as well.
+    #[test]
+    fn a_wavy_spline_sweeps_along_a_shallow_line() {
+        let cubic = |p: [[f64; 2]; 4]| {
+            let [p0, p1, p2, p3] = p.map(|[x, y]| Vec2::new(x, y));
+            Seg2::Cubic { p0, p1, p2, p3 }
+        };
+        // The natural cubic spline with chord-length knots through (-3, 0.763), (-1.5, -0.044),
+        // (0, -2.476), (1.5, 2.031) and (3, -0.849).
+        let wave = vec![
+            cubic([[-3.0, 0.763], [-2.4656015108142206, 0.5918173052456057], [-1.9312030216284413, 0.4206346104912111], [-1.5, -0.044]]),
+            cubic([[-1.5, -0.044], [-0.7766351721915709, -0.8234480051241899], [-0.3436805060445027, -2.4287212165890932], [0.0, -2.476]]),
+            cubic([[0.0, -2.476], [0.571328248688512, -2.554595393253928], [0.895946146866329, 1.672347915814418], [1.5, 2.031]]),
+            cubic([[1.5, 2.031], [1.9129407116494905, 2.2761802039004526], [2.456470355824745, 0.7135901019502262], [3.0, -0.849]]),
+        ];
+        let mut closed = wave.clone();
+        closed.push(Seg2::Line { a: Vec2::new(3.0, -0.849), b: Vec2::new(-3.0, 0.763) });
+        let upright = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let one_curve = |s: &Seg2, t: &Seg2| !matches!(s, Seg2::Line { .. }) && !matches!(t, Seg2::Line { .. });
+        let length = 21.382;
+        for degrees in [0.5f64, 0.55, 1.0, 5.0, 8.0, 12.0, 25.0, 90.0] {
+            let (sin, cos) = (degrees.to_radians().det_sin(), degrees.to_radians().det_cos());
+            let area = |segs: &[Seg2]| {
+                let n = 20_000;
+                let speed = |s: &Seg2, i: i32| {
+                    let d = s.derivative((f64::from(i) + 0.5) / f64::from(n));
+                    ((d.x * sin).powi(2) + d.y * d.y).sqrt() / f64::from(n)
+                };
+                length * segs.iter().map(|s| (0..n).map(|i| speed(s, i)).sum::<f64>()).sum::<f64>()
+            };
+            let along = |t: f64| Vec3::new(-cos, sin, 0.0) * (length * t);
+            let one = vec![crate::PathSeg::Line { a: along(0.0), b: along(1.0) }];
+            let three = [0.0, 0.25, 0.6, 1.0].windows(2).map(|w| crate::PathSeg::Line { a: along(w[0]), b: along(w[1]) }).collect::<Vec<_>>();
+            for orientation in [crate::SweepOrientation::Parallel, crate::SweepOrientation::Perpendicular] {
+                let options = crate::SweepOptions { orientation, ..crate::SweepOptions::default() };
+                for path in [&one, &three] {
+                    let at = format!("{degrees} degrees, {orientation:?}, {} lines", path.len());
+                    let sheet = sweep_sheet_whole_curves(&upright, std::slice::from_ref(&wave), path, &options, &one_curve)
+                        .unwrap_or_else(|e| panic!("{at}: {e}"));
+                    assert_eq!((faces_from(&sheet), sheet.edge_count()), (vec![vec![0, 1, 2, 3]], 4), "{at}");
+                    let (got, want) = (measure(&sheet).unwrap().area, area(&wave));
+                    assert!(rel(got, want) < 1e-7, "{at}: {got} vs {want}");
+                }
+            }
+            let options = crate::SweepOptions { orientation: crate::SweepOrientation::Parallel, ..crate::SweepOptions::default() };
+            let tube = sweep_sheet_whole_curves(&upright, std::slice::from_ref(&closed), &one, &options, &one_curve)
+                .unwrap_or_else(|e| panic!("closed, {degrees} degrees: {e}"));
+            let mut from = faces_from(&tube);
+            from.sort();
+            assert_eq!(from, vec![vec![0, 1, 2, 3], vec![4]], "closed, {degrees} degrees");
+            let (got, want) = (measure(&tube).unwrap().area, area(&closed));
+            assert!(rel(got, want) < 1e-7, "closed, {degrees} degrees: {got} vs {want}");
+        }
+    }
+
     #[test]
     fn extrude_sheet_tapered_refuses_bad_input() {
         let corner = [crate::DraftCorner::default()];

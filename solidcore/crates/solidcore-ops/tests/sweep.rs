@@ -8599,3 +8599,146 @@ fn a_narrow_bump_in_a_straight_spline_side_is_extruded() {
         assert!((got - want).abs() < 1e-7, "{h}: {got}, not {want}");
     }
 }
+
+/// tangency-labs/solidcraft#38626's spline: the natural cubic spline through (-3, 0.763),
+/// (-1.5, -0.044), (0, -2.476), (1.5, 2.031) and (3, -0.849) with chord-length knots, as the
+/// Bezier points of its four spans in the plane y = 0 (x and z of each).
+const WAVE: [[[f64; 2]; 4]; 4] = [
+    [
+        [-3.0, 0.763],
+        [-2.4656015108142206, 0.5918173052456057],
+        [-1.9312030216284413, 0.4206346104912111],
+        [-1.5, -0.044],
+    ],
+    [
+        [-1.5, -0.044],
+        [-0.7766351721915709, -0.8234480051241899],
+        [-0.3436805060445027, -2.4287212165890932],
+        [0.0, -2.476],
+    ],
+    [
+        [0.0, -2.476],
+        [0.571328248688512, -2.554595393253928],
+        [0.895946146866329, 1.672347915814418],
+        [1.5, 2.031],
+    ],
+    [
+        [1.5, 2.031],
+        [1.9129407116494905, 2.2761802039004526],
+        [2.456470355824745, 0.7135901019502262],
+        [3.0, -0.849],
+    ],
+];
+
+/// The ends of [`WAVE`]'s spans on its parameter: the lengths of its chords, added up.
+const WAVE_KNOTS: [f64; 5] = [
+    0.0,
+    1.703305316142705,
+    4.560685934821287,
+    9.310743723943435,
+    12.55795791459979,
+];
+
+/// The sheet of [`WAVE`] moved 21.382 along the line at `degrees` to its plane.
+fn moved_wave(degrees: f64, frame: SweepFrame) -> solidcore_ops::Result<Body> {
+    let mut points: Vec<[f64; 4]> = Vec::new();
+    for (i, span) in WAVE.iter().enumerate() {
+        points.extend(
+            span.iter()
+                .skip(usize::from(i > 0))
+                .map(|p| [p[0], 0.0, p[1], 1.0]),
+        );
+    }
+    let mut knots = vec![WAVE_KNOTS[0]];
+    knots.extend(WAVE_KNOTS.iter().flat_map(|&t| [t; 3]));
+    knots.push(WAVE_KNOTS[4]);
+    let profile = [Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    }];
+    let (s, c) = det::sin_cos(degrees.to_radians());
+    let path = [line([0.0; 3], [-21.382 * c, 21.382 * s, 0.0])];
+    sweep_placed(&profile, &path, frame, false).map(|(b, _, route)| {
+        assert_eq!(route, SweepRoute::Line, "{degrees}");
+        b
+    })
+}
+
+/// The area [`moved_wave`] has: the length of the line times the integral of
+/// `|C' x d| = sqrt((x' sin a)^2 + z'^2)` over the spline, by the midpoint rule on 20000 pieces
+/// of each span.
+fn moved_wave_area(degrees: f64) -> f64 {
+    let s = det::sin(degrees.to_radians());
+    let n = 20000;
+    let mut sum = 0.0;
+    for p in &WAVE {
+        for j in 0..n {
+            let t = (f64::from(j) + 0.5) / f64::from(n);
+            let u = 1.0 - t;
+            let d = |k: usize| {
+                3.0 * (u * u * (p[1][k] - p[0][k])
+                    + 2.0 * u * t * (p[2][k] - p[1][k])
+                    + t * t * (p[3][k] - p[2][k]))
+            };
+            sum += ((d(0) * s).powi(2) + d(1).powi(2)).sqrt() / f64::from(n);
+        }
+    }
+    21.382 * sum
+}
+
+/// tangency-labs/solidcraft#38626: a wavy spline moved along a line close to its own plane. Seen
+/// along the line the wall's folds lie beside each other, `sin a` times as far apart as in the
+/// plane, and the check's drop of a point of the wall's far edge stopped on the next fold: it
+/// refused the exact wall for a gap of 0.0047 mm at 0.5 degrees, 0.0212 at 5 and 0.0490 at 12.
+#[test]
+fn a_wavy_spline_moved_along_a_shallow_line_is_valid() {
+    rig_fixes();
+    for degrees in [0.5, 0.55, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 25.0, 45.0, 90.0] {
+        for frame in [SweepFrame::Translate, SweepFrame::Follow] {
+            let b = moved_wave(degrees, frame).unwrap();
+            assert_eq!(b.counts().unwrap(), [1, 4, 4], "{degrees}");
+            let (got, want) = (b.area(1e-8).unwrap(), moved_wave_area(degrees));
+            assert!(rel(got, want) < 1e-7, "{degrees}: area {got}, not {want}");
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{degrees} {frame:?}: {report}");
+        }
+    }
+}
+
+/// An edge that is off its wall still shows it: the far edge of the wall at 5 degrees, its curve
+/// lifted 0.01 mm off the wall with its trim left on the wall. The gap measured is no more than
+/// the 0.01 the trim shows, and at the spline's end, where the wall stops, most of it.
+#[test]
+fn an_edge_lifted_off_a_wavy_wall_shows_its_gap() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::topology::edgeuse::p1::max_edge_face_gap;
+    use solidcore::{Kernel, Vec3};
+    rig_fixes();
+    let body = moved_wave(5.0, SweepFrame::Translate).unwrap();
+    let mut b = body.lock();
+    let k = Kernel::default();
+    let edges: Vec<_> = b.edges().ids().collect();
+    let mut long = 0;
+    for e in edges {
+        let uses = b.edge(e).unwrap().edgeuses.clone();
+        let on = max_edge_face_gap(&k, &mut b, uses[0], true)
+            .unwrap()
+            .unwrap();
+        assert!(on.gap_3d < 1e-9, "{e:?} lies on its wall: {}", on.gap_3d);
+        let mut up = Axis2Placement::default();
+        up.translate(Vec3::new(0.0, 0.0, 0.01));
+        let curve = b.edge_mut(e).unwrap().curve.as_mut().unwrap();
+        curve.transform(&k, &up, None).unwrap();
+        let off = max_edge_face_gap(&k, &mut b, uses[0], true)
+            .unwrap()
+            .unwrap();
+        assert!(
+            off.gap_3d > 5e-3 && off.gap_3d < 0.01 + 1e-9,
+            "{e:?}: gap {}",
+            off.gap_3d
+        );
+        long += 1;
+    }
+    assert_eq!(long, 4);
+}
