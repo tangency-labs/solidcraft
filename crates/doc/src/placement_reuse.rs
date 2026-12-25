@@ -928,6 +928,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             copy_frames: _,
             carry,
             leave,
+            // A turn about the bodies' centre is found from their own geometry.
+            follows_bodies: _,
         } => {
             no_attachments(f)
                 && body_features.is_empty()
@@ -1511,6 +1513,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         made_component,
         link_faces,
         link_threads,
+        require_sheet_faces,
         profile_frame,
         kind,
     } = a;
@@ -1546,6 +1549,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
+        && *require_sheet_faces == b.require_sheet_faces
         && match (kind, &b.kind) {
             (FeatureKind::MeshImport { file: a, meshes }, FeatureKind::MeshImport { file: b, meshes: other }) => {
                 a == b
