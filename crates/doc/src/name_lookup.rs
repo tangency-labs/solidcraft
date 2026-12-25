@@ -30,6 +30,7 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::midsurface::OutwardPlane;
 
 use crate::history_names::{Match, Names};
 use crate::naming::{self, closest, face_names, strip_piece};
@@ -2717,6 +2718,34 @@ fn sheets_beside<'a>(st: &'a ModelState, body: Option<&str>, name: &str) -> Opti
     holders.next().filter(|_| holders.next().is_none())
 }
 
+/// The plane of the flat face `face` of `b`; `None` for any other face.
+fn sheet_plane(b: &ModelBody, face: usize) -> Option<OutwardPlane> {
+    match solidcraft_kernel::face_surface(&b.body, face) {
+        Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) => {
+            Some(OutwardPlane { point: point.into(), outward: Vec3::from(normal).into() })
+        }
+        _ => None,
+    }
+}
+
+/// How far `q` is above the plane `on`, the way that faces; negative below it.
+fn above(on: &OutwardPlane, q: Vec3) -> Option<f64> {
+    solidcraft_kernel::midsurface::along_axis_to_plane(on, q.into(), on.outward).ok().flatten().map(|down| -down)
+}
+
+/// Whether the face `face` of `b`, in the plane `on`, is across from `q`.
+fn is_across(b: &ModelBody, face: usize, on: &OutwardPlane, q: Vec3) -> bool {
+    solidcraft_kernel::midsurface::onto_plane(on, q.into())
+        .is_ok_and(|foot| b.body.point_lies_on_face(face, foot.into(), saved_point_tolerance(b)).ok().flatten().is_some())
+}
+
+/// The sheet `face` of the body at `at` in its state, `b`, at its point nearest `p`.
+fn sheet_hit(b: &ModelBody, (at, face): (usize, usize), p: Vec3, verified: bool) -> Option<FaceHit> {
+    let near = b.body.closest_on_faces(&[(face, p.into())]).ok()?.into_iter().next()??;
+    let point = Vec3::from(near.to);
+    Some(FaceHit { body: at, face, point, verified, on_point: point.dist(p) <= saved_point_tolerance(b) })
+}
+
 /// How well the sheet `face` of `b` fits between the two walls `pair` of a Midsurface, or `None` where
 /// it does not lie flat halfway between them or is across from neither. `walls` are the names of the
 /// Midsurface's walls and `now` the points on them, two of each a sheet. A wall it is across from
@@ -2724,14 +2753,13 @@ fn sheets_beside<'a>(st: &'a ModelState, body: Option<&str>, name: &str) -> Opti
 fn fits_between(b: &ModelBody, face: usize, pair: usize, (walls, now): (&[String], &[Vec3])) -> Option<usize> {
     let tol = saved_point_tolerance(b);
     let (own, [a, c]) = (walls.as_chunks::<2>().0.get(pair)?, *now.as_chunks::<2>().0.get(pair)?);
-    let solidcraft_kernel::FaceSurface::Plane { normal, point } = solidcraft_kernel::face_surface(&b.body, face)? else { return None };
-    let above = |q: Vec3| (q - point).dot(normal.vec());
-    if above(a).abs() <= tol || (above(a) + above(c)).abs() > tol {
+    let on = sheet_plane(b, face)?;
+    let (up, down) = (above(&on, a)?, above(&on, c)?);
+    if up.abs() <= tol || (up + down).abs() > tol {
         return None;
     }
-    let across = |q: Vec3| b.body.point_lies_on_face(face, q - normal.vec() * above(q), tol).ok().flatten().is_some();
     let counts = |wall: &String| if walls.iter().filter(|w| *w == wall).count() == 1 { 3 } else { 1 };
-    let fit = own.iter().zip([a, c]).filter(|(_, q)| across(*q)).map(|(wall, _)| counts(wall)).sum::<usize>();
+    let fit = own.iter().zip([a, c]).filter(|(_, q)| is_across(b, face, &on, *q)).map(|(wall, _)| counts(wall)).sum::<usize>();
     (fit > 0).then_some(fit)
 }
 
@@ -2819,19 +2847,16 @@ pub(crate) fn midsurface_sheet_between(
         several => {
             let names = naming::names(b);
             let numbered = several.iter().copied().find(|&f| names.faces.get(f).is_some_and(|own| own == name));
-            let across = |f: &usize| {
-                let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = solidcraft_kernel::face_surface(&b.body, *f) else {
-                    return false;
-                };
-                let foot = p - normal.vec() * (p - point).dot(normal.vec());
-                b.body.point_lies_on_face(*f, foot, tol).ok().flatten().is_some()
-            };
+            let across = |f: &usize| sheet_plane(b, *f).is_some_and(|on| is_across(b, *f, &on, p));
             let mut reached = several.iter().copied().filter(across);
             let reached = reached.next().filter(|_| reached.next().is_none());
             let unmoved = saved.len() == now.len()
                 && saved.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0).all(|([a, c], [a_now, c_now])| {
-                    let across = (*a - *c) * (1.0 / a.dist(*c).max(tol));
-                    (*a_now - *a).dot(across).abs() <= tol && (*c_now - *c).dot(across).abs() <= tol
+                    // Each wall by its own plane, square to the way through the two.
+                    let still = |was: &Vec3, is: &Vec3| {
+                        above(&OutwardPlane { point: (*was).into(), outward: (*a - *c).into() }, *is).is_some_and(|moved| moved.abs() <= tol)
+                    };
+                    still(a, a_now) && still(c, c_now)
                 });
             match (numbered, reached) {
                 (_, Some(reached)) if unmoved => (reached, false),
@@ -2840,9 +2865,8 @@ pub(crate) fn midsurface_sheet_between(
             }
         }
     };
-    let (_, point) = nearest_on_face(&b.mesh(), face, p)?;
     // The names of the walls tell, not the place: that is as certain as a face's own name.
-    Some((FaceHit { body: at, face, point, verified: true, on_point: point.dist(p) <= tol }, doubtful))
+    Some((sheet_hit(b, (at, face), p, true)?, doubtful))
 }
 
 /// The sheet of a Midsurface saved as `name` (`F3:face:0`) at the point `p`, found by its walls:
@@ -2883,24 +2907,19 @@ pub(crate) fn midsurface_sheet_by_walls(
     // the place the point went to with them.
     let mut found: Vec<(usize, bool, usize)> = Vec::new();
     for &face in &sheets {
-        let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = solidcraft_kernel::face_surface(&b.body, face) else { continue };
-        let (n, origin) = (normal.vec(), point);
-        let above = |q: Vec3| (q - origin).dot(n);
+        let Some(plane) = sheet_plane(b, face) else { continue };
+        let Some(up) = above(&plane, p) else { continue };
         for (pair, (was, is)) in saved.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0).enumerate() {
-            let ([a, c], [a_now, c_now]) = (*was, *is);
-            let between = above(a_now).abs() > tol && (above(a_now) + above(c_now)).abs() <= tol;
-            let picked = ((p - a).dot(n) + (p - c).dot(n)).abs() <= 2.0 * tol;
-            if between && picked && [a_now, c_now].into_iter().any(|q| on(face, q - n * above(q))) {
-                let reaches = on(face, p - n * above(p));
-                found.push((face, reaches, pair));
+            let [Some(a), Some(c), Some(a_now), Some(c_now)] = [was[0], was[1], is[0], is[1]].map(|q| above(&plane, q)) else { continue };
+            let between = a_now.abs() > tol && (a_now + c_now).abs() <= tol;
+            let picked = (2.0 * up - a - c).abs() <= 2.0 * tol;
+            if between && picked && is.iter().any(|q| is_across(b, face, &plane, *q)) {
+                found.push((face, is_across(b, face, &plane, p), pair));
                 break;
             }
         }
     }
-    let hit = |face: usize| {
-        let (_, point) = nearest_on_face(&b.mesh(), face, p)?;
-        Some(FaceHit { body: at, face, point, verified: names.verified(face), on_point: false })
-    };
+    let hit = |face: usize| sheet_hit(b, (at, face), p, names.verified(face)).map(|hit| FaceHit { on_point: false, ..hit });
     // Whether two pairs of walls have one in common: two parts of one plate.
     let parted = |i: usize, k: usize| {
         let of = |pair: usize| walls.get(2 * pair..2 * pair + 2).unwrap_or_default();
@@ -2915,22 +2934,19 @@ pub(crate) fn midsurface_sheet_by_walls(
     // Whether the walls of the sheet found, and all beside it, are where they were: then none can
     // have stood where another was when the point was picked.
     let unmoved = |face: usize| {
-        let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(&b.body, face) else { return false };
-        saved.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0).all(|([a, c], [a_now, c_now])| {
-            let along = |q: Vec3| q.dot(normal.vec()).abs();
-            let across = *a_now - *c_now;
-            along(across) < 0.5 * across.dot(across).sqrt() || along(*a_now - *a) <= tol && along(*c_now - *c) <= tol
+        let Some(plane) = sheet_plane(b, face) else { return false };
+        saved.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0).all(|(was, is)| {
+            let [Some(a), Some(c), Some(a_now), Some(c_now)] = [was[0], was[1], is[0], is[1]].map(|q| above(&plane, q)) else { return false };
+            (a_now - c_now).abs() < 0.5 * is[0].dist(is[1]) || (a_now - a).abs() <= tol && (c_now - c).abs() <= tol
         })
     };
     // The number's own sheet, where it is beside the one found and reaches across from the point: the
     // point may have been picked on that, after its walls had moved to where the others were. Unless
     // the sheet found holds the point, or no wall moved, that one stands.
     let beside = |face: usize| {
-        numbered.filter(|&f| own.is_none() && !flat_and_not_parallel(b, f, face)).filter(|&f| {
-            let plane = solidcraft_kernel::face_surface(&b.body, f);
-            let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = plane else { return false };
-            on(f, p - normal.vec() * (p - point).dot(normal.vec()))
-        })
+        numbered
+            .filter(|&f| own.is_none() && !flat_and_not_parallel(b, f, face))
+            .filter(|&f| sheet_plane(b, f).is_some_and(|plane| is_across(b, f, &plane, p)))
     };
     let (face, doubtful) = match (own, found.as_slice(), first, second) {
         (Some((own, false, i)), _, Some((face, _, k)), None) => {
@@ -2952,13 +2968,7 @@ pub(crate) fn midsurface_sheet_by_walls(
 
 /// Whether faces `f` and `g` of `b` both lie in planes, and those are not parallel.
 fn flat_and_not_parallel(b: &ModelBody, f: usize, g: usize) -> bool {
-    let plane = |face| match solidcraft_kernel::face_surface(&b.body, face) {
-        Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) => {
-            Some(solidcraft_kernel::midsurface::OutwardPlane { point: point.into(), outward: Vec3::from(normal).into() })
-        }
-        _ => None,
-    };
-    plane(f).zip(plane(g)).is_some_and(|(f, g)| solidcraft_kernel::midsurface::planes_angle(&f, &g).is_ok_and(|a| !a.parallel))
+    sheet_plane(b, f).zip(sheet_plane(b, g)).is_some_and(|(f, g)| solidcraft_kernel::midsurface::planes_angle(&f, &g).is_ok_and(|a| !a.parallel))
 }
 
 /// Whether two faces are certainly no rigid copies of each other: surfaces of different kinds,
