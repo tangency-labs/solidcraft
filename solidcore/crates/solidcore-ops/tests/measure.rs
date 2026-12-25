@@ -679,6 +679,58 @@ fn surface_distances_tell_the_side_off_an_edge() {
     }
 }
 
+/// `surface_distances` along the top of a 40 x 30 x 10 plate across its bore of radius 5 at
+/// (20, 15): 0 on the plate, and over the bore the way back to its rim, 5 - |x - 20|. Most of the
+/// way each point follows the last inside the face without its trims being walked, which must
+/// end at the rim, an edge of an inner loop.
+#[test]
+fn surface_distances_across_a_bore_end_at_its_rim() {
+    all_fixes();
+    let plate = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+    let bore = make_cylinder([20.0, 15.0, -1.0], 5.0, 12.0).unwrap();
+    let bored =
+        solidcore_ops::boolean::boolean(plate, bore, solidcore_ops::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    let (_, order) = bored.to_record().unwrap();
+    let points: Vec<[f64; 3]> = (0..=144)
+        .map(|i| [2.0 + 0.25 * f64::from(i), 15.0, 10.0])
+        .collect();
+    let got = bored.surface_distances(&order, &points, 1e-6).unwrap();
+    for (p, n) in points.iter().zip(&got) {
+        let want = (5.0 - (p[0] - 20.0).abs()).max(0.0);
+        let (d, _) = n.unwrap();
+        assert!((d - want).abs() < 2e-6, "{p:?}: {d}, not {want}");
+    }
+}
+
+/// A body read from a record does not say which of its faces are rectangles; `area_samples` finds
+/// that out, and gives the points it gives on the body the record was made from: a cylinder's of
+/// radius 6 and height 4, whose wall's areas add up to 48 pi.
+#[test]
+fn area_samples_of_a_read_body_are_those_of_the_made_one() {
+    all_fixes();
+    let made = make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
+    let (record, order) = made.to_record().unwrap();
+    let (read, read_order) = Body::from_record(&record, true).unwrap();
+    let of_made = made.area_samples(&order, 0.5, 100_000).unwrap().points;
+    let of_read = read.area_samples(&read_order, 0.5, 100_000).unwrap().points;
+    assert_eq!(of_made.len(), of_read.len());
+    for (x, y) in of_made.iter().zip(&of_read) {
+        let same = (0..3).all(|i| (x.point[i] - y.point[i]).abs() < 1e-9);
+        assert!(
+            same && x.face == y.face && (x.area - y.area).abs() < 1e-9,
+            "{x:?}, {y:?}"
+        );
+    }
+    let wall: f64 = of_read
+        .iter()
+        .filter(|p| (p.point[0] * p.point[0] + p.point[1] * p.point[1] - 36.0).abs() < 1e-9)
+        .map(|p| p.area)
+        .sum();
+    assert!((wall - 48.0 * PI).abs() < 1e-9, "{wall}");
+}
+
 /// `material_at_points` along a line at mid height through a cylinder of radius 6 from z = 0 to 4,
 /// in steps of 0.25: inside where |x| < 6, untold on the wall. The same with each point's own
 /// distance to the surface given as clear of faces, where most take their neighbour's side. That

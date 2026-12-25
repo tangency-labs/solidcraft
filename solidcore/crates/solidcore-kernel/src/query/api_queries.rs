@@ -1154,7 +1154,9 @@ pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Re
         k.check_cancelled(OP)?;
         let measured = match face::upward_faceuse(brep, f)? {
             Some(fu) => unsampled_or(
-                TrimmedFace::new(k, brep, f, fu).and_then(|face| face.parameter_lengths()),
+                TrimmedFace::new(k, brep, f, fu)
+                    .and_then(TrimmedFace::with_rectangle)
+                    .and_then(|face| face.parameter_lengths()),
             )?,
             None => None,
         };
@@ -1201,7 +1203,9 @@ pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Re
             (Some([lu, lv]), Some(fu)) => {
                 let counts = [pieces(*lu, h) as u32, pieces(*lv, h) as u32];
                 unsampled_or(
-                    TrimmedFace::new(k, brep, f, fu).and_then(|mut face| face.area_samples(counts)),
+                    TrimmedFace::new(k, brep, f, fu)
+                        .and_then(TrimmedFace::with_rectangle)
+                        .and_then(|mut face| face.area_samples(counts)),
                 )?
             }
             _ => None,
@@ -1394,25 +1398,31 @@ fn point_on_surface_near(
 /// The distance from `point` to a point of face `n` and that point's parameters, by a local solve
 /// from `start` (not upstream): `Some` only for a point of the face, so the face comes at least
 /// that near, though it may come nearer elsewhere. That is a point in its rectangle, for a face
-/// trimmed to a rectangle of its parameters, else one inside its trims, away from its edges. `None` says nothing about the face. A `point` that may lie on the face, within `on`, is
-/// looked for there first ([`point_on_surface_near`]).
+/// trimmed to a rectangle of its parameters, else one inside its trims, away from its edges: on a
+/// plane also one nearer to a point known to be inside than any edge is (`at.clear`, kept for the
+/// next point). `None` says nothing about the face. Where the last point lay on the face, `point`
+/// is looked for on it first, within `slack` ([`point_on_surface_near`]).
 fn face_point_near<O: SolutionObject>(
     k: &Kernel,
     objects: &dyn TopologyObjects<O>,
     id: BrepId,
     n: &NearFace,
     point: Point3,
-    start: Point2,
-    on: Option<f64>,
+    slack: f64,
+    at: &mut Follow,
 ) -> Result<Option<(f64, Point2)>> {
+    let Some(start) = at.start else {
+        return Ok(None);
+    };
     let face = objects.shape_member_object(ShapeMember::Face((id, n.face)))?;
     let surface = objects.surface(objects.face_surface(face)?)?;
     let domain = n
         .rectangle
         .map_or_else(|| objects.face_uv_domain(face), Ok)?;
-    let there = match on {
-        Some(within) => point_on_surface_near(k, surface, &domain, point, start, within)?,
-        None => None,
+    let there = if at.on {
+        point_on_surface_near(k, surface, &domain, point, start, slack)?
+    } else {
+        None
     };
     let (distance, uv) = if let Some(there) = there {
         there
@@ -1432,11 +1442,32 @@ fn face_point_near<O: SolutionObject>(
     if n.rectangle.is_some() {
         return Ok(Some((distance, uv)));
     }
+    let foot = match n.edges {
+        Some(_) => surface.evaluate_point(k, uv)?,
+        None => Point3::UNDEF,
+    };
+    if at
+        .clear
+        .is_some_and(|(inside, by)| foot.distance(inside) < by)
+    {
+        return Ok(Some((distance, uv)));
+    }
     let tol = crate::geom::tol::ZONE_TOL_3D;
     let class = objects
         .classify_face_point(k, face, uv, tol, true, false)
         .transpose()?;
-    Ok((class == Some(PointClassType::Face.code())).then_some((distance, uv)))
+    if class != Some(PointClassType::Face.code()) {
+        return Ok(None);
+    }
+    if let Some(edges) = &n.edges {
+        let foot_box = Extent3d::from_point(foot);
+        let by = edges
+            .iter()
+            .map(|x| foot_box.min_distance(x))
+            .fold(f64::INFINITY, f64::min);
+        at.clear = Some((foot, by));
+    }
+    Ok(Some((distance, uv)))
 }
 
 /// A copy of edge `id`'s curve with the edge's own interval of it (not upstream): the curve to
@@ -2033,6 +2064,72 @@ struct NearFace {
     rectangle: Option<Extent2d>,
     /// Whether the side its surface's normal points to and the other one are material.
     sides: [Option<bool>; 2],
+    /// Boxes that hold its edges, piece by piece, for a face on a plane that is no rectangle
+    /// ([`edge_pieces`]).
+    edges: Option<Vec<Extent3d>>,
+}
+
+/// Where the points of [`nearest_face_distances`] have got to.
+#[derive(Default)]
+struct Follow {
+    /// The index of the face nearest the last point.
+    last: usize,
+    /// The parameters there, where they are known.
+    start: Option<Point2>,
+    /// Whether that point lay on the face.
+    on: bool,
+    /// A point inside the face, for one on a plane, and a distance no edge of it is nearer than.
+    clear: Option<(Point3, f64)>,
+}
+
+/// Boxes that hold the edges of `face`, each cut into pieces, for a face on a plane: a point of
+/// the plane nearer to a point inside the face than any of them is inside the face too. `None`
+/// for a face on another surface, or with an edge whose curve has no box by its own form (its
+/// control points, or a line's or a conic's).
+///
+/// # Errors
+///
+/// Those of the topology queries and the curves' boxes.
+fn edge_pieces(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Option<Vec<Extent3d>>> {
+    use crate::curve::curve::CurveKind;
+    /// Pieces an edge is cut into: enough that a circle's boxes leave the inside of it free.
+    const PIECES: u32 = 32;
+    let on = crate::topology::face::p2::surface(brep, face)?;
+    if !on.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
+        return Ok(None);
+    }
+    let request = BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+    let mut pieces = Vec::new();
+    for e in crate::topology::topology_traverser::face_edges(brep, face)? {
+        let Some(curve) = edge::curve(brep, e)? else {
+            return Ok(None);
+        };
+        if !matches!(
+            curve.kind(),
+            CurveKind::Line(_) | CurveKind::BSpline(_) | CurveKind::Ellipse(_)
+        ) {
+            return Ok(None);
+        }
+        let (whole, tolerance) = (edge::interval(brep, e)?, edge::tolerance(brep, e)?);
+        let at =
+            |i: u32| whole.min() + (whole.max() - whole.min()) * (f64::from(i) / f64::from(PIECES));
+        for i in 0..PIECES {
+            let piece = Extent1d::from_min_max(at(i), at(i + 1));
+            let made = curve
+                .calculate_bounding_box(k, &piece, request, true)?
+                .normal;
+            let Some(mut made) = made else {
+                return Ok(None);
+            };
+            made.expand_absolute(tolerance);
+            pieces.push(made);
+        }
+    }
+    Ok(Some(pieces))
 }
 
 /// A point's nearest face ([`nearest_face_distances`]).
@@ -2198,13 +2295,18 @@ pub fn nearest_face_distances(
             }
             _ => None,
         };
+        let rectangle = trim.filter(|t| t.rectangular).map(|t| t.uv_domain);
         near.push(NearFace {
             face,
             shape: probe(made)?,
             held,
             bounded,
-            rectangle: trim.filter(|t| t.rectangular).map(|t| t.uv_domain),
+            rectangle,
             sides: [up, down],
+            edges: match rectangle {
+                Some(_) => None,
+                None => probe(edge_pieces(k, brep, face))?.flatten(),
+            },
         });
     }
     let query = qbrep::BrepQuery::of_brep(brep);
@@ -2244,14 +2346,13 @@ pub fn nearest_face_distances(
     // The points no face tells the side of, nearest to an edge perhaps: their place in `out`,
     // the face and where on it their nearest point is.
     let mut open: Vec<(usize, FaceId, Foot, Point3)> = Vec::new();
-    // The face nearest the last point, with the parameters there where they are known, and
-    // whether that point lay on it.
-    let (mut last, mut start, mut on) = (0, None, false);
+    let mut follow = Follow::default();
     for (j, &p) in points.iter().enumerate() {
         k.check_cancelled(OP)?;
         let mut best: Nearest = None;
-        if let (Some(uv), Some(n)) = (start, near.get(last)) {
-            let found = face_point_near(k, &objects, id, n, p, uv, on.then_some(slack));
+        let last = follow.last;
+        if let Some(n) = near.get(last) {
+            let found = face_point_near(k, &objects, id, n, p, slack, &mut follow);
             if let Some((d, uv)) = probe(found)?.flatten() {
                 best = Some((d, last, Foot::Face(uv)));
             }
@@ -2304,11 +2405,15 @@ pub fn nearest_face_distances(
                     open.push((out.len(), n.face, foot, p));
                 }
             }
-            start = match foot {
-                Foot::Face(uv) => Some(uv),
-                _ => start.filter(|_| at == last),
+            follow = Follow {
+                last: at,
+                start: match foot {
+                    Foot::Face(uv) => Some(uv),
+                    _ => follow.start.filter(|_| at == last),
+                },
+                on: d <= slack,
+                clear: follow.clear.filter(|_| at == last),
             };
-            (last, on) = (at, d <= slack);
         }
         let known = unanswered >= least(best) - slack;
         out.push(

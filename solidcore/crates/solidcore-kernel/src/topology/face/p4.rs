@@ -795,6 +795,30 @@ impl<'a> TrimmedFace<'a> {
         })
     }
 
+    /// The face with its rectangle looked for where its record does not say whether it is trimmed
+    /// to one ([`super::p1::find_if_rectangular_trim`]), as an imported face's does not: its lines
+    /// then need no classification. The face as it was where it is none, or that cannot be told.
+    ///
+    /// # Errors
+    /// A cancellation.
+    pub fn with_rectangle(mut self) -> Result<Self> {
+        if self.rectangular
+            || super::p2::rectangular_trim(self.brep, self.face)? != super::p2::UNSURE
+        {
+            return Ok(self);
+        }
+        let key_of = |entity| crate::topology::brep::p3::topology_ref(0, entity);
+        let found = super::p1::find_if_rectangular_trim(self.kernel, self.brep, self.face, &key_of);
+        if let Some(trim) = crate::query::face::p1::probe(found)? {
+            let size = trim.uv_domain.size();
+            if trim.rectangular && size.x > 0.0 && size.y > 0.0 {
+                self.bounds = trim.uv_domain;
+                self.rectangular = true;
+            }
+        }
+        Ok(self)
+    }
+
     /// Parameter ranges in u, v order.
     pub fn uv_bounds(&self) -> [[f64; 2]; 2] {
         let lo = self.bounds.min();
