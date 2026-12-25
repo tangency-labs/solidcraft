@@ -1,1 +1,0 @@
-boolean: a Boolean covers a wide edge by what the coarser body allows, and only where the check refuses the result, so both orders give the same answer (#32173)

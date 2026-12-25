@@ -1050,6 +1050,13 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
         if let Some((_, s, across)) = beside {
             return Some((s, across));
         }
+        // The panel's edge runs on along its anchor either side of the end: no side of the panel ends
+        // there. A cut-out that only touches the edge at the end (one drawn from the corner of a tear
+        // relief's slit) has sides through it, and bounds nothing of the bend (#36777).
+        let runs_on = |(p, q): ((f64, f64), (f64, f64))| on_anchor(p) && on_anchor(q) && p.0.min(q.0) < end - tol && p.0.max(q.0) > end + tol;
+        if lines.iter().flatten().flatten().any(|&l| runs_on(l)) {
+            return None;
+        }
         let mut found = None;
         for &(p, q) in lines.iter().flatten().flatten() {
             let (ds, dy) = (q.0 - p.0, q.1 - p.1);
@@ -4610,8 +4617,14 @@ pub enum PanelMade {
     /// A contour flange's panel along its sketch curve `curve`.
     Contour { feature: u64, curve: String },
     /// A panel a bend makes (a flange, a hem, a path flange's first) on the rim `on` of another
-    /// panel; none where what made that rim is not known.
-    Bend { feature: u64, on: Option<SheetPart> },
+    /// panel; none where what made that rim is not known, or where the rim is on an edge of the
+    /// body the sheet was converted from: `edge` is that rim then (#38345).
+    Bend {
+        feature: u64,
+        on: Option<SheetPart>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge: Option<SheetPart>,
+    },
     /// A path flange's panel along its path's sketch line `curve`, past its first.
     Chain { feature: u64, curve: String },
     /// A piece of panel `from` a fold parted off, the `place`th (from 1) the fold parted off it in
