@@ -1567,6 +1567,93 @@ fn a_wide_low_boss_foot_round_rolls_onto_the_round_above_it() {
     assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
 
+/// What rounding the top edge of a boss of radius `radius` and height `height` by `top`, then
+/// its foot by `foot` onto that round, adds to the volume, over pi: the sections of
+/// [`boss_rounded_top_then_foot`], with a = `radius` - `top` and zc = `height` - `top`.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn low_boss_rounds_change(radius: f64, height: f64, top: f64, foot: f64) -> f64 {
+    let g = |c: f64, s: f64, r: f64, t: f64| {
+        let chord = (r * r - t * t).max(0.0).sqrt();
+        c * c * t + s * c * (t * chord + r * r * det::asin(t / r)) + r * r * t - t * t * t / 3.0
+    };
+    let (a, zc) = (radius - top, height - top);
+    let reach = top + foot;
+    let q = a + (reach * reach - (foot - zc) * (foot - zc)).sqrt();
+    let zt = zc + (foot - zc) * top / reach;
+    let off = radius * radius * top - g(a, 1.0, top, top);
+    let added = g(q, -1.0, foot, zt - foot)
+        - g(q, -1.0, foot, -foot)
+        - radius * radius * zc
+        - g(a, 1.0, top, zt - zc);
+    added - off
+}
+
+/// A boss's foot rounded by more than the boss is high, after its top edge: the ball touches
+/// the line of the boss wall above the wall's end, and rolls on the top's round (SolidCraft
+/// #37515). The boss of radius 10, 1 high, on a disc r 20, 10 high: 12913.305. The wide boss
+/// of radius 36.09, 1.946 high, on a disc r 81.1827, 7.218 thick: 157550.264.
+#[test]
+fn a_foot_round_taller_than_its_boss_rolls_onto_the_round_above_it() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    for (disc, thick, radius, height, top, foot, volume_wanted) in [
+        (20.0, 10.0, 10.0, 1.0, 0.2, 2.5, 12_913.305),
+        (81.1827, 7.218, 36.09, 1.946, 0.7227, 2.07, 157_550.264),
+    ] {
+        let plate = make_cylinder([0.0; 3], disc, thick).unwrap();
+        let boss = make_cylinder([0.0, 0.0, thick], radius, height).unwrap();
+        let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let at = [edge_at(&part, [0.0, -radius, thick + height])];
+        blend(&part, Blend::Round, &at, &[top], &[], Corners::Filled).unwrap();
+        let at = [edge_at(&part, [0.0, -radius, thick])];
+        blend(&part, Blend::Round, &at, &[foot], &[], Corners::Filled).unwrap();
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        let want = pi
+            * (disc * disc * thick
+                + radius * radius * height
+                + low_boss_rounds_change(radius, height, top, foot));
+        assert!((want - volume_wanted).abs() < 1e-3, "{want}");
+        let got = volume(&part);
+        assert!(rel(got, want) < 1e-7, "{radius}: {got} {want}");
+    }
+}
+
+/// The roll above the wall's end that then fails is refused as it is without the roll, naming the
+/// size that fits (SolidCraft #37515): a boss of radius 10.538, 0.4748 high, on a disc r 20, 5
+/// thick, its top rounded by 0.178, then its foot by 0.7084. The wall left under the top's round
+/// is 0.4748 - 0.178 = 0.2968 high, so the size named is under that. At the named size r the foot
+/// round is the square r by r less a quarter disc, turned about the axis: area r^2 (1 - pi/4),
+/// first moment about the wall r^3 (5/6 - pi/4), so it adds 2 pi r^2 (R (1 - pi/4) +
+/// r (5/6 - pi/4)) (Pappus).
+#[test]
+fn a_foot_round_too_large_for_its_low_boss_names_a_size_that_fits() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let (disc, thick, radius, height, top, foot) = (20.0, 5.0, 10.538, 0.4748, 0.178, 0.7084);
+    let plate = make_cylinder([0.0; 3], disc, thick).unwrap();
+    let boss = make_cylinder([0.0, 0.0, thick], radius, height).unwrap();
+    let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let at = [edge_at(&part, [0.0, -radius, thick + height])];
+    blend(&part, Blend::Round, &at, &[top], &[], Corners::Filled).unwrap();
+    let at = [edge_at(&part, [0.0, -radius, thick])];
+    let refused = blend(&part, Blend::Round, &at, &[foot], &[], Corners::Filled);
+    let Err(Error::TooLarge {
+        size, builds: true, ..
+    }) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert!(size > 0.29 && size < height - top, "{size}");
+    blend(&part, Blend::Round, &at, &[size], &[], Corners::Filled).unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+    // the top round takes the same section off the boss's corner, its moment inward
+    let added = 2.0 * size * size * (radius * (1.0 - pi / 4.0) + size * (5.0 / 6.0 - pi / 4.0));
+    let taken = 2.0 * top * top * (radius * (1.0 - pi / 4.0) - top * (5.0 / 6.0 - pi / 4.0));
+    let want = pi * (disc * disc * thick + radius * radius * height + added - taken);
+    let got = volume(&part);
+    assert!(rel(got, want) < 1e-7, "{got} {want}");
+}
+
 /// SolidCraft #19967's block, 5 tall: a tangent chain (the wall x = 4.5 and the arc r 4.5 on to
 /// `P`) and the V edge from `Q` to the origin, with a 0.687 wall `PQ` between them, and the
 /// mirror image on the left. Returns the part and the bottom edges of the chain and of the V.
@@ -1782,11 +1869,10 @@ fn a_foot_round_that_just_reaches_the_far_side_of_the_boss_beside_it_builds() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// Four square spherical caps joined at their sides. The valleys meet at one vertex.
-/// Each arm is split at a meridian, so all eight edge pieces are picked.
-#[test]
-fn a_round_builds_at_the_crossing_of_spherical_valleys() {
-    all_fixes();
+/// Four square spherical caps of R30 spheres centred 20 below their 20 x 20 squares, at
+/// (0, 0), (20, 0), (0, 20) and (20, 20), joined at their sides. The valleys run along
+/// x = 10 and y = 10 and meet at one vertex.
+fn four_spherical_caps() -> Body {
     let cap = |x, y| {
         let sphere = make_sphere([x, y, -20.0], 30.0).unwrap();
         let box_ = make_box([x - 10.0, y - 10.0, 0.0], [20.0; 3]).unwrap();
@@ -1803,23 +1889,35 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
         .unwrap()
         .unwrap();
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    body
+}
 
+/// The valley edges of [`four_spherical_caps`] picked at these stations: the x = 10 arm
+/// at y = -5, 5, 15 and 25, then the y = 10 arm at x = -5, 5, 15 and 25. Each arm is
+/// split at a meridian, so the eight stations are eight distinct edge pieces.
+fn valley_edges(body: &Body, x_arm: &[f64], y_arm: &[f64]) -> Vec<usize> {
     // At these stations, the perpendicular distance to either sphere centre is sqrt(125)
     // in the XY plane. The shared edge lies on the upper hemisphere of both spheres.
     let z = det::sqrt(30.0 * 30.0 - 125.0) - 20.0;
-    let mut edges = [
-        [10.0, -5.0, z],
-        [10.0, 5.0, z],
-        [10.0, 15.0, z],
-        [10.0, 25.0, z],
-        [-5.0, 10.0, z],
-        [5.0, 10.0, z],
-        [15.0, 10.0, z],
-        [25.0, 10.0, z],
-    ]
-    .map(|point| edge_at(&body, point));
+    let mut edges: Vec<usize> = x_arm
+        .iter()
+        .map(|&y| edge_at(body, [10.0, y, z]))
+        .chain(y_arm.iter().map(|&x| edge_at(body, [x, 10.0, z])))
+        .collect();
     edges.sort_unstable();
     assert!(edges.windows(2).all(|pair| pair[0] != pair[1]));
+    edges
+}
+
+const ARM: [f64; 4] = [-5.0, 5.0, 15.0, 25.0];
+
+/// Four square spherical caps joined at their sides. The valleys meet at one vertex.
+/// Each arm is split at a meridian, so all eight edge pieces are picked.
+#[test]
+fn a_round_builds_at_the_crossing_of_spherical_valleys() {
+    all_fixes();
+    let body = four_spherical_caps();
+    let edges = valley_edges(&body, &ARM, &ARM);
 
     let made = blend(&body, Blend::Round, &edges, &[1.0], &[], Corners::Filled)
         .unwrap_or_else(|error| panic!("{error:?}: {:?}", session::take_failure_detail()));
@@ -1854,6 +1952,77 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
         corner_faces += 1;
     }
     assert_eq!(corner_faces, 2);
+}
+
+/// The radii and picks of #33159 that #33593 left out, on the caps of
+/// [`a_round_builds_at_the_crossing_of_spherical_valleys`]: all eight pieces at r 0.5 and
+/// r 4 meet in one ball on the shared offset centre, the issue's partial pick builds (the
+/// whole x = 10 arm and the y = 10 arm's half at x < 10: five edges on the issue's design,
+/// six pieces here, where each arm is split at a meridian), and each arm alone builds, the
+/// two arms adding the same volume by symmetry.
+#[test]
+fn rounds_at_the_crossing_of_spherical_valleys_build_at_other_radii_and_picks() {
+    all_fixes();
+    let base = volume(&four_spherical_caps());
+    // The round fills the valley, so it adds volume. The arguments are stations on the arms.
+    let added = |x_arm: &[f64], y_arm: &[f64], r: f64| {
+        let body = four_spherical_caps();
+        let edges = valley_edges(&body, x_arm, y_arm);
+        let made = blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap_or_else(
+            |error| panic!("r {r}: {error:?}: {:?}", session::take_failure_detail()),
+        );
+        assert_eq!(made.dropped, vec![false; edges.len()], "r {r}");
+        assert_eq!(body.solid_count().unwrap(), 1, "r {r}");
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let grown = volume(&body) - base;
+        (body, grown)
+    };
+
+    let mut grown_by_radius = Vec::new();
+    for r in [0.5, 4.0] {
+        let (body, grown) = added(&ARM, &ARM, r);
+        assert!(grown > 0.0, "r {r}: {grown}");
+        // The four caps' R(30 + r) offsets meet above the crossing.
+        let centre = Vec3::new(
+            10.0,
+            10.0,
+            det::sqrt((30.0 + r) * (30.0 + r) - 200.0) - 20.0,
+        );
+        let brep = body.kernel();
+        let mut balls = 0;
+        for &face in brep.face_list() {
+            let surface = brep.face(face).unwrap().surface.as_ref().unwrap();
+            let Some(BlendRef::Corner { corner, .. }) = surface.procedural_blend() else {
+                continue;
+            };
+            let Some(patch) = corner.as_ball() else {
+                continue;
+            };
+            assert_eq!(patch.radius(), r);
+            let actual = patch.centre();
+            assert!((actual.x - centre.x).abs() < 1e-8, "r {r}: {actual:?}");
+            assert!((actual.y - centre.y).abs() < 1e-8, "r {r}: {actual:?}");
+            assert!((actual.z - centre.z).abs() < 1e-8, "r {r}: {actual:?}");
+            balls += 1;
+        }
+        assert_eq!(balls, 2, "r {r}");
+        grown_by_radius.push(grown);
+    }
+
+    let (_, x_arm_and_left_half) = added(&ARM, &ARM[..2], 1.0);
+    let (_, x_arm) = added(&ARM, &[], 1.0);
+    let (_, y_arm) = added(&[], &ARM, 1.0);
+    let (_, all) = added(&ARM, &ARM, 1.0);
+    assert!(rel(x_arm, y_arm) < 1e-9, "{x_arm} against {y_arm}");
+    assert!(
+        x_arm < x_arm_and_left_half && x_arm_and_left_half < all,
+        "{x_arm} < {x_arm_and_left_half} < {all}"
+    );
+    // A larger ball fills more of the valley.
+    assert!(
+        grown_by_radius[0] < all && all < grown_by_radius[1],
+        "{grown_by_radius:?} around {all}"
+    );
 }
 
 /// Two rounds that meet where the edge turns by a fraction of a degree, just where the flat top runs
