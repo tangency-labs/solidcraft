@@ -572,8 +572,8 @@ At a smooth star point (other than four cage edges meet there, none of them
 creased for good) Finish gives the patches one tangent plane, so they meet there
 without a kink. Along the seams that end there a kink of up to about 2° can
 remain; a smaller fit tolerance makes it smaller. Where that fit doesn't reach
-the tolerance, and for a Form with refined faces or a Match, Finish fits each
-patch on its own, and the normals at the point can be up to about 20° apart. A
+the tolerance, for a Form with refined faces or a Match, and for one with a
+point where only two cage edges meet, Finish fits each patch on its own, and the normals at the point can be up to about 20° apart. A
 Form finished before SolidCraft had this fit keeps the body it was saved with, fitted that way,
 until it is edited and finished again.
 

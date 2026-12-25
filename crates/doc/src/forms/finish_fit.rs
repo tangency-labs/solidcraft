@@ -36,6 +36,10 @@ fn fitted(definition: &Definition, tolerance: f64) -> Result<(Body, ConversionRe
 }
 
 impl Definition {
+    /// Whether this is the Form `saved` is, whichever fit that was saved with.
+    pub fn is_unchanged_from(&self, saved: &Self) -> bool {
+        Self { smooth_star_points: saved.smooth_star_points, ..self.clone() } == *saved
+    }
     /// This definition as Finish saves it: marked smooth at its star points only where that fit
     /// holds at `tolerance`. A Form without a star point, or whose fit falls back to each patch on
     /// its own, has no mark. The body this makes is kept for [`convert_settled`], so finishing

@@ -1004,8 +1004,19 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         .map(|v| format!("{v} mm").into())
         .or_else(|| form.finish_options.tolerance.as_ref().map(|text| text.clone().into()))
         .unwrap_or_else(|| previous.as_ref().map_or_else(|| crate::forms_prototype::DEFAULT_FINISH_TOLERANCE.into(), |p| p.0.clone()));
+    // Finished again as it was saved, a Form keeps its fit: there is nothing to settle or rebuild.
+    let unchanged = form.editing_feature.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
+        crate::doc::FeatureKind::Form { definition: saved, tolerance, .. } if *tolerance == fit_tolerance && definition.is_unchanged_from(saved) => {
+            Some(saved.clone())
+        }
+        _ => None,
+    });
+    let definition = match unchanged {
+        Some(saved) => saved,
+        None => Box::new(super::sheet::at_design_rigor(s, || definition.settle_star_points(tolerance))?),
+    };
     let kind = crate::doc::FeatureKind::Form {
-        definition: Box::new(super::sheet::at_design_rigor(s, || definition.settle_star_points(tolerance))?),
+        definition,
         tolerance: fit_tolerance.clone(),
         operation,
         targets: if p.get("targets").is_none() {
@@ -1050,7 +1061,8 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     };
     let mut made = Vec::new();
     for part in parts.values() {
-        let definition = super::sheet::at_design_rigor(s, || part.definition.as_ref().clone().settle_star_points(tolerance))?;
+        let definition =
+            super::sheet::at_design_rigor(s, || part.definition.as_ref().clone().with_smooth_star_points().settle_star_points(tolerance))?;
         let kind = crate::doc::FeatureKind::Form {
             definition: Box::new(definition),
             tolerance: fit_tolerance.clone(),
@@ -2411,8 +2423,9 @@ mod tests {
         assert_eq!(s.doc.features[1].name, "Imported second");
         for f in &s.doc.features {
             assert!(s.model.result(f.id).unwrap().error.is_none());
-            let crate::doc::FeatureKind::Form { tolerance, .. } = &f.kind else { panic!("imported Form") };
+            let crate::doc::FeatureKind::Form { tolerance, definition, .. } = &f.kind else { panic!("imported Form") };
             assert_eq!(tolerance.as_str(), "0.05 mm", "every imported part uses the staged Finish tolerance");
+            assert!(definition.smooth_star_points, "{}: every imported part is smooth at its star points", f.name);
         }
         let encoded = serde_json::to_vec(s.doc.as_ref()).unwrap();
         let saved: crate::doc::Document = serde_json::from_slice(&encoded).unwrap();
@@ -9247,6 +9260,21 @@ mod tests {
                     s.execute("form.prototype.commit", &json!({})).unwrap();
                     let fits = crate::doc::forms::fits_on_this_thread() - before;
                     assert_eq!(fits, 1, "{primitive} {segments:?} finished again, certify {certify}");
+                    // Finished again as it is, a Form is as it was saved, with the new fit or the old
+                    // one (a Form from before that fit has no mark), and nothing is fitted.
+                    for marked in [true, false] {
+                        if !marked {
+                            let crate::doc::FeatureKind::Form { definition, .. } = &mut s.doc_mut().features[0].kind else { panic!("Form") };
+                            definition.smooth_star_points = false;
+                            s.refresh();
+                        }
+                        let saved = s.doc.features[0].kind.clone();
+                        s.execute("form.edit", &json!({"feature":id})).unwrap();
+                        let before = crate::doc::forms::fits_on_this_thread();
+                        s.execute("form.prototype.commit", &json!({})).unwrap();
+                        assert_eq!(crate::doc::forms::fits_on_this_thread(), before, "{primitive} {segments:?} unchanged, certify {certify}");
+                        assert_eq!(s.doc.features[0].kind, saved);
+                    }
                 }
             }
         });
