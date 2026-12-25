@@ -17373,7 +17373,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     })
                 })
                 .unwrap_or_else(|| feature_frame(s, f.component));
-            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame);
+            // Where a turn that follows its bodies goes now, as the step itself finds it.
+            let followed = solidcraft_engine::doc::followed_turn_point(&s.doc, &s.model.state_before(f.id), kind).ok().flatten();
+            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame, followed);
             d
         }
         FeatureKind::CapturePosition { moves, joints } => {
@@ -17468,6 +17470,8 @@ pub(crate) fn legacy_closed_sheet(app: &SolveApp, f: &solidcraft_engine::doc::Fe
     let extended = match &f.kind {
         FeatureKind::SurfaceRevolve { stays_surface: false, .. }
         | FeatureKind::SurfaceSweep { stays_surface: false, .. }
+        // Saved before a sweep along a body's edges followed the setting (#36288).
+        | FeatureKind::SurfaceSweep { path_body: Some(_), edge_path_stays: false, .. }
         | FeatureKind::SurfaceLoft { stays_surface: false, .. }
         | FeatureKind::SurfaceOffset { stays_surface: false, .. }
         | FeatureKind::SurfaceRuled { stays_surface: false, .. } => None,

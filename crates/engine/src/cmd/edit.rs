@@ -2661,6 +2661,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if coil_record_stale && let FeatureKind::Coil { sizing, .. } = &mut nf.kind {
         *sizing = None;
     }
+    // A saved recognition keeps its compatibility behaviour until its definition changes.
+    nf.require_sheet_faces = f.require_sheet_faces || (matches!(nf.kind, FeatureKind::SheetRecognize { .. }) && nf.kind != f.kind);
     // The default pick stays with the features whose default it is, also across an edit that
     // turns an extrude thin (#33362).
     super::features::check_drawn_material(&nf.kind, cmd)?;
@@ -2772,6 +2774,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         *clearance = None;
     }
     solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
+
+    // A turn point given by an edit is where the turn goes, no longer one that follows the bodies.
+    if let FeatureKind::Move { follows_bodies, .. } = &mut nf.kind
+        && ["origin", "rotate_about"].iter().any(|k| sets_path(set, k))
+        && !sets_path(set, "follows_bodies")
+    {
+        *follows_bodies = None;
+    }
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -5857,7 +5867,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // A redefine keeps what the feature's result was (#21969): a surface body where it closes,
-    // or a solid there in a feature saved before `stays_surface`.
+    // or a solid there in a feature saved before `stays_surface`. A null setting is none.
+    let names_stays = params.get("stays_surface").is_some_and(|v| !v.is_null());
     let stays = match &old.kind {
         FeatureKind::SurfaceSweep { stays_surface, .. } if cid == "surface.sweep" => Some(*stays_surface),
         FeatureKind::SurfaceLoft { stays_surface, .. } if cid == "surface.loft" => Some(*stays_surface),
@@ -5867,9 +5878,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     if let Some(stays) = stays
+        && !names_stays
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.entry("stays_surface").or_insert_with(|| json!(stays));
+        parameters.insert("stays_surface".into(), json!(stays));
     }
     // The Extend window has no box for growing the target (#31077): an edit that names none keeps
     // it while the extension still goes up to a whole body (a face, a plane or a distance can't
@@ -6354,6 +6366,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             *after = listed;
         }
     }
+    // Saved before a sweep along a body's edges followed `stays_surface` (#36288): redefined along
+    // edges without naming the setting, it keeps both the solid it made and the setting it saved,
+    // which it follows once it is moved onto a sketch's curves.
+    if !names_stays
+        && let (
+            FeatureKind::SurfaceSweep { path_body: Some(_), edge_path_stays: false, .. },
+            FeatureKind::SurfaceSweep { path_body: Some(_), edge_path_stays, .. },
+        ) = (&old.kind, &mut new.kind)
+    {
+        *edge_path_stays = false;
+    }
     // The trial turned to the reference to see that the revolve builds. The feature keeps the
     // reference as it is stored, and its point.
     if swapped_revolve_to
@@ -6679,6 +6702,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *swept_through = true;
         }
+        slot.require_sheet_faces = old.require_sheet_faces || (matches!(kind, FeatureKind::SheetRecognize { .. }) && kind != old.kind);
         slot.kind = kind;
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
