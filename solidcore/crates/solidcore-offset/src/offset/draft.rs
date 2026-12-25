@@ -686,18 +686,31 @@ fn prepare_draft_face(
     };
     let outward = b.faceuse(fu)?.orientation == OrientType::Same;
     let ready = match surf.kind_with_nurb(k)? {
-        SurfaceKind::Cone(c) => match c.drafted_about_plane(k, outward, draft)? {
-            Ok(cone) => Surface::from(cone),
-            // (solidcraft#38627) closed by no more than the rounding of its angle, or not at all:
-            // a small end far from the origin
-            Err(DraftRefusal::ConeCloses) => {
-                match on_its_net(k, b, f, faces, surf, outward, draft)? {
-                    Some((tipped, _)) => return Ok(Ok(PendingDraftFace::Ready(Box::new(tipped)))),
-                    None => return Ok(Err(DraftRefusal::ConeCloses)),
+        SurfaceKind::Cone(c) => {
+            let axial_span = crate::topology::face::p1::certified_uv_trim_domain(k, b, f)?
+                .and_then(|dom| {
+                    let (lo, hi) = if c.rev.swap_uv() {
+                        (dom.u_min(), dom.u_max())
+                    } else {
+                        (dom.v_min(), dom.v_max())
+                    };
+                    (lo.is_finite() && hi.is_finite() && lo < hi).then_some([lo, hi])
+                });
+            match c.drafted_about_plane_in_span(k, outward, draft, axial_span)? {
+                Ok(cone) => Surface::from(cone),
+                // (solidcraft#38627) closed by no more than the rounding of its angle, or not at
+                // all: a small end far from the origin
+                Err(DraftRefusal::ConeCloses) => {
+                    match on_its_net(k, b, f, faces, surf, outward, draft)? {
+                        Some((tipped, _)) => {
+                            return Ok(Ok(PendingDraftFace::Ready(Box::new(tipped))));
+                        }
+                        None => return Ok(Err(DraftRefusal::ConeCloses)),
+                    }
                 }
+                Err(refusal) => return Ok(Err(refusal)),
             }
-            Err(refusal) => return Ok(Err(refusal)),
-        },
+        }
         SurfaceKind::Plane(plane) => {
             let mut n = plane.position().z_axis();
             if !outward {

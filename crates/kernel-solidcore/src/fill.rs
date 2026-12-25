@@ -886,6 +886,14 @@ impl Side {
     }
 }
 
+/// Repair finds connected edges in no particular order. Walk them head to tail
+/// before checking the boundary curves against the plane as Patch does.
+pub(crate) fn planar_boundary(record: &b::Brep, edges: &[u32], tol: f64) -> bool {
+    let Ok(chain) = closed_chain(record, edges.iter().map(|&e| e as usize).collect()) else { return false };
+    let Ok(mut sides) = chain.iter().map(|&(e, forward)| Side::new(record, e, forward)).collect::<Result<Vec<_>>>() else { return false };
+    flat_loop(record, &chain, &mut sides, tol).is_some()
+}
+
 /// The plane of the loop when its edges certainly lie in one within `tol`, `None` otherwise
 /// ([`FlatLoop::through`]).
 fn planar(record: &b::Brep, chain: &[(usize, bool)], sides: &mut [Side], tol: f64) -> Option<b::Surface> {

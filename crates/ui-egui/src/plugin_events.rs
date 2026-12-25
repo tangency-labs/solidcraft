@@ -284,7 +284,12 @@ fn tick_with_spawner(
     }
     if let Some(job) = app.plugins.events.job.take() {
         match job.done.try_recv() {
-            Ok(state) => completed(app, job, state),
+            Ok(state) => {
+                completed(app, job, state);
+                // This frame's panels are drawn already, so the answer needs one more frame: at
+                // rest the next would come only with the next input.
+                ctx.request_repaint();
+            }
             Err(mpsc::TryRecvError::Empty) => app.plugins.events.job = Some(job),
             Err(mpsc::TryRecvError::Disconnected) => {
                 log::error!("design-changed command worker disconnected");
