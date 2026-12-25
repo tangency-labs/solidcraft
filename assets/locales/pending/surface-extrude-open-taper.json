@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.surface_extrude_taper_tip": "The angle the walls lean by. Positive leans the walls of a closed profile outward. Open curves lean away from the side they bend toward, a straight line to the right of the way it was drawn. Negative leans them the other way."
+  },
+  "ar": {
+    "ui.surface_extrude_taper_tip": "الزاوية التي تميل بها الجدران. القيمة الموجبة تميل جدران المقطع المغلق إلى الخارج. تميل المنحنيات المفتوحة بعيدًا عن الجهة التي تنحني نحوها، ويميل الخط المستقيم إلى يمين اتجاه رسمه. القيمة السالبة تعكس اتجاه الميل."
+  },
+  "de": {
+    "ui.surface_extrude_taper_tip": "Der Winkel, um den sich die Wände neigen. Positive Werte neigen die Wände eines geschlossenen Profils nach außen. Offene Kurven neigen sich von der Seite weg, zu der sie sich biegen, eine gerade Linie nach rechts, in Zeichenrichtung gesehen. Negative Werte neigen sie zur anderen Seite."
+  },
+  "he": {
+    "ui.surface_extrude_taper_tip": "הזווית שבה הדפנות נוטות. ערך חיובי מטה את הדפנות של פרופיל סגור החוצה. עקומות פתוחות נוטות הרחק מהצד שאליו הן מתעקלות, וקו ישר נוטה ימינה ביחס לכיוון שבו שורטט. ערך שלילי מטה אותן לצד השני."
+  },
+  "ja": {
+    "ui.surface_extrude_taper_tip": "壁を傾ける角度です。正の値では、閉じたプロファイルの壁は外側に傾きます。開いた曲線の壁は曲がっていく側と反対側に、直線の壁は描いた向きに対して右側に傾きます。負の値では逆側に傾きます。"
+  },
+  "ko": {
+    "ui.surface_extrude_taper_tip": "벽이 기울어지는 각도입니다. 양수이면 닫힌 프로파일의 벽이 바깥쪽으로 기울어집니다. 열린 곡선의 벽은 곡선이 휘는 쪽의 반대쪽으로, 직선의 벽은 그린 방향의 오른쪽으로 기울어집니다. 음수이면 반대쪽으로 기울어집니다."
+  },
+  "vi": {
+    "ui.surface_extrude_taper_tip": "Góc nghiêng của các thành. Giá trị dương làm thành của biên dạng kín nghiêng ra ngoài. Đường cong hở nghiêng ra xa phía mà nó uốn về, còn đường thẳng nghiêng sang bên phải theo hướng vẽ. Giá trị âm làm thành nghiêng sang phía ngược lại."
+  },
+  "zh": {
+    "ui.surface_extrude_taper_tip": "侧壁倾斜的角度。正值使封闭轮廓的侧壁向外倾斜。开放曲线的侧壁朝其弯曲方向的另一侧倾斜，直线的侧壁则朝绘制方向的右侧倾斜。负值则向相反一侧倾斜。"
+  }
+}

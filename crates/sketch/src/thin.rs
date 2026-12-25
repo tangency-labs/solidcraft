@@ -28,7 +28,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{Aabb2, ArcMap, regions_apart};
+use solidcraft_geom::{Aabb2, regions_apart};
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{PI, TAU};
 
@@ -531,15 +531,12 @@ fn chains(segs: &[(usize, Seg2)]) -> Result<Vec<Chain>> {
             run.iter().filter_map(|(e, rev)| segs.get(*e).map(|(_, s)| if *rev { s.reversed() } else { *s })).collect()
         };
         let path = oriented(&run);
-        let Some(first) = path.first() else { continue };
-        let length: f64 = path.iter().map(Seg2::length).sum();
-        // Summed about the chain's first point, not the sketch origin: far from the origin each
-        // term about it is the distance squared, whose rounding swamps a straight chain's zero
-        // area and gave it a side. About that point an open chain's closing term is zero.
-        let o = first.start();
-        let area: f64 = path.iter().map(|s| s.mapped(|p| p - o, ArcMap::turn(0.0, false)).area_term()).sum();
-        let backwards = if area.abs() > 1e-9 * length * length {
-            area < 0.0
+        if path.is_empty() {
+            continue;
+        }
+        let bend = cad_geom::leaning_chain::bend(&path);
+        let backwards = if bend != 0.0 {
+            bend < 0.0
         } else {
             // Straight: the way the first listed curve of the chain was drawn.
             run.iter().min_by_key(|(e, _)| segs.get(*e).map_or(usize::MAX, |(k, _)| *k)).is_some_and(|(_, rev)| *rev)
