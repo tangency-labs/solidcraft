@@ -772,6 +772,10 @@ pub struct SurfaceIntersector<'s> {
     pub(crate) advanced: bool,
     /// Cached interior `C0` knot lines for both surfaces and the domains they were built for.
     pub(crate) knot_lines: Option<([Extent2d; 2], [KnotLines; 2])>,
+    /// Whether `KnotLines::of_trace` includes `OffsetSurface` knot lines / extension boundaries.
+    /// Off on the first pass (matching `main`), enabled only on retry when an offset intersection
+    /// fails or leaves a curve failing `assert_valid_on` (#36079 review).
+    pub(crate) offset_knot_lines: bool,
 }
 
 fn bad_id() -> SolidError {
@@ -993,6 +997,7 @@ impl<'s> SurfaceIntersector<'s> {
             deferred_touching: Vec::new(),
             advanced: false,
             knot_lines: None,
+            offset_knot_lines: false,
         })
     }
 

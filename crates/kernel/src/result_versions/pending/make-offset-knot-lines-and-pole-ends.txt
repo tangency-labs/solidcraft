@@ -1,0 +1,1 @@
+make: honour C0 knot lines on extended offset surfaces and collapse singular-pole crawls (#36079)

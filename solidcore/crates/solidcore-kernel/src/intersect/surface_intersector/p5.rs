@@ -485,17 +485,20 @@ pub fn do_intersection(
     crate::profile::profile_scope!(k, "intersect::ssi::do_intersection");
     let surfaces = [surface1, surface2];
     let run = || -> Result<SurfaceIntersection> {
-        let mut caches: Vec<SurfaceCache<IntersectionSurface>>;
-        let mut ssi: AdvSurfaceIntersector<'_, '_, IntersectionSurface> =
-            AdvSurfaceIntersector::new(k, surface1, uv_domain1, surface2, uv_domain2, false)?;
-        ssi.base
-            .set_use_surface_edges(use_surface_edges[0], use_surface_edges[1]);
-        caches = intersection_surface_caches(
-            k,
-            &ssi.base,
-            [IntersectionSurface::First, IntersectionSurface::Second],
-        )?;
-        ssi.do_intersection_with_caches(k, &mut caches, opt_approx_tol_3d, opt_ang_tol_rad)
+        with_offset_knot_lines_fallback(k, surfaces, |offset_knot_lines| {
+            let mut caches: Vec<SurfaceCache<IntersectionSurface>>;
+            let mut ssi: AdvSurfaceIntersector<'_, '_, IntersectionSurface> =
+                AdvSurfaceIntersector::new(k, surface1, uv_domain1, surface2, uv_domain2, false)?;
+            ssi.base.offset_knot_lines = offset_knot_lines;
+            ssi.base
+                .set_use_surface_edges(use_surface_edges[0], use_surface_edges[1]);
+            caches = intersection_surface_caches(
+                k,
+                &ssi.base,
+                [IntersectionSurface::First, IntersectionSurface::Second],
+            )?;
+            ssi.do_intersection_with_caches(k, &mut caches, opt_approx_tol_3d, opt_ang_tol_rad)
+        })
     };
     if !surfaces.into_iter().any(is_procedural_blend) || NetScope::is_active(k) {
         return run();
@@ -525,20 +528,23 @@ pub fn do_intersection_with_context<O: SolutionObject + Copy + PartialEq>(
 ) -> Result<SurfaceIntersection> {
     let surfaces = [surface1, surface2];
     let mut run = || -> Result<SurfaceIntersection> {
-        let mut caches: Vec<SurfaceCache<O>>;
-        let mut ssi: AdvSurfaceIntersector<'_, '_, O> =
-            AdvSurfaceIntersector::new(k, surface1, uv_domain1, surface2, uv_domain2, false)?;
-        ssi.base
-            .set_use_surface_edges(use_surface_edges[0], use_surface_edges[1]);
-        caches = intersection_surface_caches_with_context(k, &ssi.base, handles, context)?;
-        ssi.do_intersection_in(
-            k,
-            &mut caches,
-            opt_approx_tol_3d,
-            opt_ang_tol_rad,
-            context.face_queries(),
-            true,
-        )
+        with_offset_knot_lines_fallback(k, surfaces, |offset_knot_lines| {
+            let mut caches: Vec<SurfaceCache<O>>;
+            let mut ssi: AdvSurfaceIntersector<'_, '_, O> =
+                AdvSurfaceIntersector::new(k, surface1, uv_domain1, surface2, uv_domain2, false)?;
+            ssi.base.offset_knot_lines = offset_knot_lines;
+            ssi.base
+                .set_use_surface_edges(use_surface_edges[0], use_surface_edges[1]);
+            caches = intersection_surface_caches_with_context(k, &ssi.base, handles, context)?;
+            ssi.do_intersection_in(
+                k,
+                &mut caches,
+                opt_approx_tol_3d,
+                opt_ang_tol_rad,
+                context.face_queries(),
+                true,
+            )
+        })
     };
     if !surfaces.into_iter().any(is_procedural_blend) || NetScope::is_active(k) {
         return run();
@@ -567,6 +573,87 @@ fn intersection_tolerance(
     let ssi: AdvSurfaceIntersector<'_, '_, IntersectionSurface> =
         AdvSurfaceIntersector::new(k, s1, d1, s2, d2, false)?;
     Ok(ssi.base.this_approx_tol_3d)
+}
+
+/// Whether `surface` is an offset surface (through a curve bounded surface's basis).
+fn is_offset_surface(surface: &Surface) -> bool {
+    let mut s = surface;
+    while let SurfaceKind::CurveBounded(c) = s.kind() {
+        s = c.basis();
+    }
+    matches!(s.kind(), SurfaceKind::OffsetSurface(_))
+}
+
+/// Number of non-point intersection curves in `found` whose 3D or UV B-spline curve fails
+/// `assert_valid_on` (the same check [`super::node_ends::passes`] runs).
+fn invalid_curve_count(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    found: &SurfaceIntersection,
+) -> Result<usize> {
+    let mut bad = 0_usize;
+    for (i, c3) in found.curves_3d.iter().enumerate() {
+        if matches!(found.curve_types.get(i), Some(TsectCurveType::Touching)) {
+            continue;
+        }
+        let ok3 = super::node_ends::passes(k, c3, None)?;
+        let ok1 = found
+            .surface1_uv_curves
+            .get(i)
+            .and_then(Option::as_ref)
+            .map_or(Ok(true), |u| {
+                super::node_ends::passes(k, u, Some(surfaces[0]))
+            })?;
+        let ok2 = found
+            .surface2_uv_curves
+            .get(i)
+            .and_then(Option::as_ref)
+            .map_or(Ok(true), |u| {
+                super::node_ends::passes(k, u, Some(surfaces[1]))
+            })?;
+        if !(ok3 && ok1 && ok2) {
+            bad += 1;
+        }
+    }
+    Ok(bad)
+}
+
+/// Keep `main`'s trace (`offset_knot_lines = false`) whenever all curves already pass
+/// `assert_valid_on`; retry with `offset_knot_lines = true` only when an offset surface is
+/// involved and the default run fails or leaves a curve failing the check (#36079 review).
+fn with_offset_knot_lines_fallback(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    mut run: impl FnMut(bool) -> Result<SurfaceIntersection>,
+) -> Result<SurfaceIntersection> {
+    let first = run(false);
+    if !surfaces.into_iter().any(is_offset_surface) {
+        return first;
+    }
+    match first {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(found) => {
+            let bad_first = invalid_curve_count(k, surfaces, &found)?;
+            if bad_first == 0 {
+                return Ok(found);
+            }
+            match run(true) {
+                Err(e) if e.is_cancelled() => Err(e),
+                Ok(retry)
+                    if !retry.curves_3d.is_empty()
+                        && invalid_curve_count(k, surfaces, &retry)? < bad_first =>
+                {
+                    Ok(retry)
+                }
+                _ => Ok(found),
+            }
+        }
+        Err(first_err) => match run(true) {
+            Err(e) if e.is_cancelled() => Err(e),
+            Ok(retry) if invalid_curve_count(k, surfaces, &retry)? == 0 => Ok(retry),
+            _ => Err(first_err),
+        },
+    }
 }
 
 /// Whether `surface` is a procedural blend (through a curve bounded surface's basis): the

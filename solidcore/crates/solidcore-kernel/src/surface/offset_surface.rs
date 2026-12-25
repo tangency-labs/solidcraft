@@ -961,6 +961,42 @@ impl OffsetSurface {
         self.allow_extension
     }
 
+    /// Live periodicity and singularity flags of `base` (when `k` is available, reading
+    /// `base.is_periodic` and `base_singularities` rather than the cached fields, which
+    /// `reverse` and `swap_uv` do not refresh), falling back to the cached fields otherwise.
+    fn live_boundary_flags(&self, k: Option<&Kernel>, base: &Surface) -> Result<([bool; 2], u32)> {
+        if let Some(k) = k {
+            let domain = base.natural_uv_domain_with_nurb(k)?;
+            let periodic = [
+                base.is_periodic(k, &domain, SurfParamType::U)?,
+                base.is_periodic(k, &domain, SurfParamType::V)?,
+            ];
+            let singularities = base_singularities(k, base)?;
+            Ok((periodic, singularities))
+        } else {
+            Ok((
+                [self.is_periodic_on_u != 0, self.is_periodic_on_v != 0],
+                self.singularities,
+            ))
+        }
+    }
+
+    /// Extension, periodicity, and singularity flags for knot-line detection
+    /// (`intersect::surface_drop_lib::knot_lines`). Reads live periodicity and singularities
+    /// from the base surface when `k` is supplied so `reverse` / `swap_uv` cannot leave
+    /// stale boundary classifications.
+    pub(crate) fn extension_boundary_info(
+        &self,
+        k: Option<&Kernel>,
+    ) -> Result<(bool, [bool; 2], u32)> {
+        let base = match self.surface.kind() {
+            SurfaceKind::OffsetSurface(inner) => inner.base_surface(),
+            _ => &self.surface,
+        };
+        let (periodic, singularities) = self.live_boundary_flags(k, base)?;
+        Ok((self.allow_extension, periodic, singularities))
+    }
+
     /// `SetAllowExtension`.
     pub fn set_allow_extension(&mut self, allow_extension: bool) {
         self.allow_extension = allow_extension;
@@ -1749,7 +1785,7 @@ impl OffsetSurface {
                 highest_u_deriv,
                 highest_v_deriv,
                 flags,
-                DEFAULT_BASE_SIDES,
+                None,
             )
         })
     }
@@ -1759,7 +1795,10 @@ impl OffsetSurface {
     /// the base from its default side for every offset distance but zero, as upstream
     /// (the module notes), so at a knot across which the base is only `C0` it answers
     /// with the derivatives of the span past the knot whatever side is asked; this
-    /// answers with those of the side asked. The two agree wherever the base is smooth.
+    /// answers with those of the side asked. Where `uv` sits on a non-periodic,
+    /// non-singular boundary of the base surface's natural domain and the asked side
+    /// steps outside it, the extended base surface is evaluated on that side (creating
+    /// it when `allow_extension` is set). The two agree wherever the base is smooth.
     ///
     /// # Errors
     ///
@@ -1781,7 +1820,7 @@ impl OffsetSurface {
                 highest_u_deriv,
                 highest_v_deriv,
                 flags,
-                [flags.u_side, flags.v_side],
+                Some([flags.u_side, flags.v_side]),
             )
         })
     }
@@ -1827,7 +1866,7 @@ impl OffsetSurface {
                 highest_u_deriv,
                 highest_v_deriv,
                 flags,
-                DEFAULT_BASE_SIDES,
+                None,
             )
         })
     }
@@ -2112,6 +2151,89 @@ impl OffsetSurface {
         Ok((use_ext, uv, domain))
     }
 
+    /// [`OffsetSurface::select_surface`] for [`OffsetSurface::evaluate_on_sides`]: when `uv`
+    /// lies on a non-periodic, non-singular boundary of `base`'s natural UV domain and the
+    /// requested `base_sides` step outside that domain, select (or build, when
+    /// `allow_extension` is set) the extended base surface while keeping `uv` on the knot.
+    fn select_surface_for_sides(
+        &self,
+        k: &Kernel,
+        ext: &mut Extension<'_>,
+        base: &Surface,
+        cr_uv: Point2,
+        [base_u_side, base_v_side]: [Side; 2],
+    ) -> Result<(bool, Point2, Extent2d)> {
+        let (mut use_ext, uv, mut domain) = self.select_surface(k, ext, base, cr_uv)?;
+        if use_ext {
+            return Ok((use_ext, uv, domain));
+        }
+        let (periodic, singularities) = self.live_boundary_flags(Some(k), base)?;
+        let u_len = (domain.max().x - domain.min().x).max(0.0);
+        let v_len = (domain.max().y - domain.min().y).max(0.0);
+        let zero_u = crate::math::EFF_ZERO_PARAM * u_len.max(1.0);
+        let zero_v = crate::math::EFF_ZERO_PARAM * v_len.max(1.0);
+        let du = if !periodic[0]
+            && (singularities & SS_UMIN) == 0
+            && base_u_side == Side::Right
+            && (uv.x - domain.min().x).abs() <= zero_u
+        {
+            -1.0
+        } else if !periodic[0]
+            && (singularities & SS_UMAX) == 0
+            && base_u_side == Side::Left
+            && (uv.x - domain.max().x).abs() <= zero_u
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let dv = if !periodic[1]
+            && (singularities & SS_VMIN) == 0
+            && base_v_side == Side::Right
+            && (uv.y - domain.min().y).abs() <= zero_v
+        {
+            -1.0
+        } else if !periodic[1]
+            && (singularities & SS_VMAX) == 0
+            && base_v_side == Side::Left
+            && (uv.y - domain.max().y).abs() <= zero_v
+        {
+            1.0
+        } else {
+            0.0
+        };
+        if du == 0.0 && dv == 0.0 {
+            return Ok((use_ext, uv, domain));
+        }
+        let step_u = 1e-4 * u_len.max(1.0);
+        let step_v = 1e-4 * v_len.max(1.0);
+        let mut probe = Point2::new(uv.x + du * step_u, uv.y + dv * step_v);
+        if let Some(e) = ext.current() {
+            let ext_dom = e.natural_uv_domain_with_nurb(k)?;
+            if ext_dom.contains_point(probe, 0.0) {
+                return Ok((true, uv, ext_dom));
+            }
+        }
+        if self.allow_extension {
+            let current = ext.current().map(Surface::natural_uv_domain_if_built);
+            if let Some(e) = extend_surface(
+                k,
+                base,
+                &mut probe,
+                periodic[0],
+                periodic[1],
+                singularities,
+                current,
+            )? {
+                let ext_dom = e.natural_uv_domain_with_nurb(k)?;
+                ext.made = Some(Box::new(e));
+                use_ext = true;
+                domain = ext_dom;
+            }
+        }
+        Ok((use_ext, uv, domain))
+    }
+
     /// The body of [`OffsetSurface::evaluate_point`] with the extension of the call.
     /// The surface `uv` is evaluated on, with `uv` on it: the base or its extension, as
     /// [`OffsetSurface::select_surface`] picks it.
@@ -2199,7 +2321,7 @@ impl OffsetSurface {
         hu: usize,
         hv: usize,
         flags: EvaluateFlags,
-        base_sides: [Side; 2],
+        base_sides: Option<[Side; 2]>,
     ) -> Result<Vec<Vec<Vec3>>> {
         // (checked before the array is sized, once: the step-off recursion passes it on)
         let hod = match highest_offset_deriv(hu, hv, flags.only_upper_half) {
@@ -2242,16 +2364,20 @@ impl OffsetSurface {
         cr_uv: Point2,
         [hu, hv]: [usize; 2],
         [u_side, v_side]: [Side; 2],
-        [base_u_side, base_v_side]: [Side; 2],
+        base_sides: Option<[Side; 2]>,
         only_upper_half: bool,
         out: &mut [Vec3],
     ) -> Result<()> {
         // locals
         let hb = hod + 1;
+        let [base_u_side, base_v_side] = base_sides.unwrap_or(DEFAULT_BASE_SIDES);
 
         // when base surface is also an offset surface
         let (base, offset_distance) = self.nested_base(OP_EVAL)?;
-        let (use_ext, uv, domain) = self.select_surface(k, ext, base, cr_uv)?;
+        let (use_ext, uv, domain) = match base_sides {
+            Some(sides) => self.select_surface_for_sides(k, ext, base, cr_uv, sides)?,
+            None => self.select_surface(k, ext, base, cr_uv)?,
+        };
         let surface = if use_ext {
             ext.current().ok_or_else(|| {
                 Failure::new(
@@ -2567,7 +2693,7 @@ impl OffsetSurface {
                 step_uv,
                 [hu, hv],
                 [u_side, v_side],
-                [base_u_side, base_v_side],
+                base_sides,
                 only_upper_half,
                 &mut mat1,
             )?;
@@ -2581,7 +2707,7 @@ impl OffsetSurface {
                 step_uv,
                 [hu, hv],
                 [u_side, v_side],
-                [base_u_side, base_v_side],
+                base_sides,
                 only_upper_half,
                 &mut mat2,
             )?;
@@ -2882,7 +3008,7 @@ impl OffsetSurface {
                             cr_uv + param_step,
                             [hu, hv],
                             [u_side, v_side],
-                            [base_u_side, base_v_side],
+                            base_sides,
                             only_upper_half,
                             &mut mat1,
                         )?;
@@ -2895,7 +3021,7 @@ impl OffsetSurface {
                             cr_uv + 2.0 * param_step,
                             [hu, hv],
                             [u_side, v_side],
-                            [base_u_side, base_v_side],
+                            base_sides,
                             only_upper_half,
                             &mut mat2,
                         )?;
@@ -5325,7 +5451,7 @@ impl SurfaceEvaluate for OffsetEval<'_> {
                 highest_u_deriv,
                 highest_v_deriv,
                 flags,
-                DEFAULT_BASE_SIDES,
+                None,
             )
         })
     }
@@ -5975,6 +6101,84 @@ mod tests {
                 ((0, 1), 1, DOME_13610_B),
                 ((1, 1), 0, DOME_13610_C),
             ],
+        );
+    }
+
+    /// Issue #36079 review: `extension_boundary_info` and `evaluate_on_sides` read live
+    /// periodicity and singularities from the base surface so `reverse` and `swap_uv` do
+    /// not leave stale boundary classifications on an extended offset surface.
+    #[test]
+    fn extension_boundary_info_and_sided_eval_follow_reverse_and_swap_uv() {
+        let k = &Kernel::default();
+        let mut reversed = dome_13610();
+        reversed.set_allow_extension(true);
+        reversed.reverse(k, SurfParamType::U).unwrap();
+        let (allow, periodic, sing) = reversed.extension_boundary_info(Some(k)).unwrap();
+        assert!(allow);
+        assert_eq!(periodic, [false, false]);
+        assert_eq!(sing & (SS_UMIN | SS_UMAX), SS_UMAX);
+        // `u = 0` is now the non-singular boundary (after reversing U from `u = 1`), so
+        // `Side::Right` builds and steps into the extension (`u < 0`) while `Side::Left`
+        // stays on the base. Calling `evaluate_on_sides` first creates the pending extension
+        // on `u < 0`, which `evaluate_point` then evaluates directly for the finite difference.
+        let m_right = reversed
+            .evaluate_on_sides(
+                k,
+                Point2::new(0.0, 0.5),
+                1,
+                1,
+                EvaluateFlags {
+                    u_side: Side::Right,
+                    v_side: Side::Left,
+                    only_upper_half: true,
+                    non_zero_tangents: true,
+                },
+            )
+            .unwrap();
+        let p_in = reversed.evaluate_point(k, Point2::new(-1e-5, 0.5)).unwrap();
+        let p_on = reversed.evaluate_point(k, Point2::new(0.0, 0.5)).unwrap();
+        let fd_ext = (p_on - p_in) * 1e5;
+        assert!(
+            (m_right[1][0] - fd_ext).length() < 1e-2 * fd_ext.length(),
+            "reversed U extension derivative {:?} vs finite difference {:?}",
+            m_right[1][0],
+            fd_ext
+        );
+
+        let mut swapped = dome_13610();
+        swapped.set_allow_extension(true);
+        swapped.swap_uv(k).unwrap();
+        let (allow, periodic, sing) = swapped.extension_boundary_info(Some(k)).unwrap();
+        assert!(allow);
+        assert_eq!(periodic, [false, false]);
+        assert_eq!(sing & (SS_VMIN | SS_VMAX), SS_VMIN);
+        assert_eq!(sing & (SS_UMIN | SS_UMAX), 0);
+        // `v = 1` is non-singular after swap_uv; `Side::Left` builds and steps into the
+        // extension (`v > 1`).
+        let m_left = swapped
+            .evaluate_on_sides(
+                k,
+                Point2::new(0.5, 1.0),
+                1,
+                1,
+                EvaluateFlags {
+                    u_side: Side::Left,
+                    v_side: Side::Left,
+                    only_upper_half: true,
+                    non_zero_tangents: true,
+                },
+            )
+            .unwrap();
+        let p_out = swapped
+            .evaluate_point(k, Point2::new(0.5, 1.0 + 1e-5))
+            .unwrap();
+        let p_at = swapped.evaluate_point(k, Point2::new(0.5, 1.0)).unwrap();
+        let fd_v = (p_out - p_at) * 1e5;
+        assert!(
+            (m_left[0][1] - fd_v).length() < 1e-2 * fd_v.length(),
+            "swapped UV extension derivative {:?} vs finite difference {:?}",
+            m_left[0][1],
+            fd_v
         );
     }
 

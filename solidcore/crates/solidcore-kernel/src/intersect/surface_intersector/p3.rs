@@ -121,7 +121,9 @@ use crate::geom::solution_array::{
 use crate::geom::tol::{is_zero, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::intersect::surface_drop_lib::knot_lines::{KnotLine, KnotLines};
+use crate::intersect::surface_drop_lib::knot_lines::{
+    evaluate_1st_derivatives_on_sides, KnotLine, KnotLines,
+};
 use crate::kernel::Kernel;
 use crate::math::{max2, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
@@ -2310,7 +2312,7 @@ impl SurfaceIntersector<'_> {
             }
         }
 
-        let mut eval_sides = [(Side::Left, Side::Left); 2];
+        let mut eval_sides = None;
         let smooth_knot = self.crossing_at_smooth_knot(k, &prev_tsp, next_uvs)?;
         let search_uvs = smooth_knot.as_ref().map_or(next_uvs, |(arriving, _)| {
             [
@@ -2333,7 +2335,7 @@ impl SurfaceIntersector<'_> {
                 step_size = dist_3d;
             }
             next_uvs = on_uvs;
-            eval_sides = came_sides;
+            eval_sides = Some(came_sides);
             res.clipped = true;
         } else if let Some((arriving, mut departing)) = smooth_knot {
             res.clipped = true;
@@ -2354,14 +2356,23 @@ impl SurfaceIntersector<'_> {
         // flag (and frozen tangent) from an earlier trial step.
         let mut next_tsp = self.point(next)?.clone();
         next_tsp.point_type = IntersectionPointType::Unknown;
-        let r = self.compute_point_values_on(
-            k,
-            next_uvs,
-            &mut next_tsp,
-            Some(&prev_tsp),
-            Some(step_size),
-            eval_sides,
-        );
+        let r = match eval_sides {
+            Some(sides) => self.compute_point_values_on(
+                k,
+                next_uvs,
+                &mut next_tsp,
+                Some(&prev_tsp),
+                Some(step_size),
+                sides,
+            ),
+            None => self.compute_point_values(
+                k,
+                next_uvs,
+                &mut next_tsp,
+                Some(&prev_tsp),
+                Some(step_size),
+            ),
+        };
         if ignored(r)?.is_none() {
             *self.point_mut(next)? = next_tsp;
             res.boundary_hit = true; // causes termination of current tracing
@@ -3168,8 +3179,10 @@ impl SurfaceIntersector<'_> {
     /// touched: only a stalled trace turns a corner.
     ///
     /// The point is evaluated and the span tested by this intersector's own methods, not
-    /// through `IntersectorVirtuals`: a trace that overrides them (the fillet trace) runs on
-    /// offset surfaces, which [`KnotLines::of_trace`] gives no lines, so it never gets here.
+    /// through `IntersectorVirtuals`: `turn_corner_at_stall` and `turn_corner_at_crossing`
+    /// skip derived intersectors whose `IntersectorVirtuals::uses_base_evaluation` is
+    /// `false` (such as `FilletDispatch`), even though `KnotLines::of_trace` now reports
+    /// `C0` lines on offset surfaces.
     ///
     /// # Errors
     ///
@@ -3196,7 +3209,12 @@ impl SurfaceIntersector<'_> {
             .zip(leaving.iter_mut());
         for ((((s, domain), uv), (came, goes)), leaving) in per_surface {
             let along = last.uv_deriv(s);
-            let lines = KnotLines::of_trace(k, self.surface(s), domain)?;
+            let lines = KnotLines::of_trace_with_offset(
+                k,
+                self.surface(s),
+                domain,
+                self.offset_knot_lines,
+            )?;
             let Some(line) = lines.ahead_within_zero(*uv, along) else {
                 continue;
             };
@@ -3297,8 +3315,18 @@ impl SurfaceIntersector<'_> {
             }
         }
         let lines = [
-            KnotLines::of_trace(k, self.surface(SrfIndex::First), &self.uv_domains[0])?,
-            KnotLines::of_trace(k, self.surface(SrfIndex::Second), &self.uv_domains[1])?,
+            KnotLines::of_trace_with_offset(
+                k,
+                self.surface(SrfIndex::First),
+                &self.uv_domains[0],
+                self.offset_knot_lines,
+            )?,
+            KnotLines::of_trace_with_offset(
+                k,
+                self.surface(SrfIndex::Second),
+                &self.uv_domains[1],
+                self.offset_knot_lines,
+            )?,
         ];
         self.knot_lines = Some((self.uv_domains, lines.clone()));
         Ok(lines)
@@ -3583,7 +3611,7 @@ impl SurfaceIntersector<'_> {
         let s_cross = self.surface(cross_srf);
         let s_other = self.surface(other_srf);
         let eval_pair = |w_val: f64, uo_val: f64, vo_val: f64| -> Result<Option<KnotEval>> {
-            let Some((pc, duc, dvc)) = ignored(evaluate_1st_derivatives(
+            let Some((pc, duc, dvc)) = ignored(evaluate_1st_derivatives_on_sides(
                 k,
                 s_cross,
                 make_c(w_val),
