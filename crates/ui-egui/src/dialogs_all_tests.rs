@@ -3278,6 +3278,57 @@ fn trim_gives_each_of_several_other_surfaces_its_own_points() {
     }
 }
 
+/// A surface clicked again in the view leaves the box, but the point picked on it stays: OK stays
+/// off and names the surface until that point is taken out, then trims the two that are left. A
+/// point on the surface being trimmed is named the same way, and has a row under the cards.
+#[test]
+fn trim_names_the_points_left_by_a_surface_clicked_again() {
+    let mut h = Harness::new();
+    crossing_sheets(&mut h);
+    h.call("ui.view", json!({"view": "iso"}));
+    h.frames(10);
+    let face = |h: &Harness, name: &str, p: [f64; 3]| crate::dialogs::face_sel_on(&h.app.session, Some(name), Vec3::new(p[0], p[1], p[2])).unwrap();
+    let body = |name: &str| Sel::Body { name: name.into() };
+    let (on_z, on_x, on_y) = (face(&h, "Z0", [5.0, 5.0, 0.0]), face(&h, "X0", [0.0, 5.0, 5.0]), face(&h, "Y0", [5.0, 0.0, 5.0]));
+    h.app.start("surface.trim");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![body("Z0")];
+        d.inputs[2].items = vec![on_z.clone()];
+        d.inputs[3].items = vec![body("X0"), body("Y0")];
+        d.inputs[4].items = vec![on_x.clone(), on_y.clone(), on_z];
+        d.active = 3;
+    }
+    h.frames(3);
+    assert_eq!(trim_sent(&h), Err(tr!("ui.trim_keep_on_no_pick", surface = "Z0")));
+    h.step(&json!({"click": {"handle": "dialog:list:trim_stray:Z0:0:remove"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[4].items, [on_x.clone(), on_y.clone()], "the row's point alone");
+    assert_eq!(trim_sent(&h).unwrap()["with"], json!(["X0", "Y0"]));
+
+    h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((&d.inputs[3].items, &d.inputs[4].items), (&vec![body("X0")], &vec![on_x.clone(), on_y]), "Y0 is out, its point is not");
+    assert_eq!(trim_sent(&h), Err(tr!("ui.trim_keep_on_no_pick", surface = "Y0")));
+    assert!(scenario::rect_of("dialog:trim_missing_input").is_some(), "the window says why");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_some(), "OK is refused");
+
+    // With one other surface left the points are listed in their own box.
+    h.step(&json!({"click": {"handle": "dialog:list_toggle:ui.trim_others_keep"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:list:ui.trim_others_keep:1:remove"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[4].items, [on_x]);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.step(&json!({"until": {"dialog": null}})).unwrap();
+    for (area, kept) in areas_of(&mut h, ["Z0", "X0", "Y0"]).into_iter().zip([800.0, 800.0, 1600.0]) {
+        assert!((area - kept).abs() < 1e-6, "{area}, not {kept}");
+    }
+}
+
 /// Edit Feature of a trim of three surfaces shows all of them with their points. OK without a
 /// change saves the feature as it was, also with a point that lies off its surface; a new point on
 /// one surface leaves the others' alone; and a surface taken out stays out.
