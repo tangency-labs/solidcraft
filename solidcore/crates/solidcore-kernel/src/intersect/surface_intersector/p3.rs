@@ -150,7 +150,6 @@ use super::p1::{
 };
 use super::p2::{LawPointOptions, TsectCurves};
 use super::tangent_curves::remove_curve;
-use super::tangent_tracer::CONTACT_GAP;
 
 const OP_FBSP: &str =
     "intersect::surface_intersector::p3::SurfaceIntersector::find_boundary_start_points";
@@ -2679,23 +2678,6 @@ impl SurfaceIntersector<'_> {
             }
             *self.point_mut(next)? = next_tsp;
             return Ok(res);
-        }
-
-        // (not upstream, #37154) two branches cross only where the surfaces meet. Where the point
-        // has parallel normals but the surfaces are apart, by more than the gap up to which the
-        // curves are split at a branch point (`TangentTracer::solve`), the branches pass each
-        // other, and a step onto the point leads straight through onto the other one. The step
-        // is refused even where the span to it keeps within the tolerance, and the trace goes
-        // round on its own branch in shorter ones.
-        if next_tsp.point_type == IntersectionPointType::Singularity {
-            let gap = next_tsp
-                .srf_pos(s0)
-                .distance(next_tsp.srf_pos(SrfIndex::Second));
-            if gap > CONTACT_GAP * self.this_approx_tol_3d {
-                next_tsp.point_type = IntersectionPointType::Crossing;
-                *self.point_mut(next)? = next_tsp;
-                return Ok(res);
-            }
         }
 
         // let NextTSP param = TsectPnt.Param + 3DCurve ArcLength
