@@ -2558,6 +2558,12 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
     } else {
         crate::documents::request_quit(app);
     }
+    // A quit without prompts doesn't ask about the programs still at work from this installation
+    // either, even one already asking: they are left running (update::at_quit). Only a quit
+    // that is going ahead says so; a refused one leaves the next quit's question as it was.
+    if app.quit_requested {
+        app.updater.at_quit.unattended = !q.ask;
+    }
     if app.ready_to_quit() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -3460,7 +3466,7 @@ pub(crate) mod tests {
         let base = crate::timeline::kept_tip(&h.app.session.doc, kept[0].base).unwrap();
         assert!(base.contains("Body1 as it was saved") && base.contains("Use Rebuilt Body"), "{base}");
         assert!(crate::timeline::kept_tip(&h.app.session.doc, kept[0].remove.unwrap()).is_some());
-        assert_eq!(crate::timeline::kept_items(&h.app.session.doc, kept[0].base).len(), 1);
+        assert_eq!(crate::timeline::kept_items(&h.app.session, kept[0].base).len(), 1);
         let box1 = h.app.session.doc.features[0].id;
         assert!(crate::timeline::kept_tip(&h.app.session.doc, box1).is_none());
 
@@ -3503,6 +3509,64 @@ pub(crate) mod tests {
         assert!(!h.app.offers_rebuilt());
         h.frame();
         assert!(!h.app.offers_rebuilt());
+    }
+
+    /// #38721: a join an older design had suppressed is brought back: the window says which step to check.
+    #[test]
+    fn a_join_brought_back_says_the_step_to_check() {
+        let mut h = crate::scenario::Harness::new();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/spoked-wheel-9-0.69.0.sc");
+        let mut doc = solidcraft_engine::io::read_design(&std::fs::read(fixture).unwrap()).unwrap();
+        for f in doc.features.iter_mut().filter(|f| ["J", "Pat"].contains(&f.name.as_str())) {
+            f.suppressed = true;
+        }
+        let path = std::env::temp_dir().join(format!("solidcraft-join-brought-back-{}.json", std::process::id()));
+        std::fs::write(&path, doc.to_json()).unwrap();
+        h.app.run("doc.open", json!({"path": path})).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // Evaluated on another thread, as the timeline's menu runs it.
+        h.app.apply_off_thread = Some(std::time::Duration::from_secs(60));
+        h.app.run_heavy("timeline.suppress", json!({"features": ["J", "Pat"], "suppressed": false})).unwrap();
+        let (said, _, error) = h.app.status.clone().unwrap();
+        assert!(said.contains("check that Mv, made on one of them") && !error, "{said}");
+    }
+
+    /// #37253: a wheel whose hub and rim 0.69.0 saved as one body opens as one. The message says so with
+    /// the button that makes them two, which the menus of the steps that keep it one have too.
+    #[test]
+    fn a_body_saved_as_one_offers_its_separate_bodies() {
+        let mut h = crate::scenario::Harness::new();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
+        let reply = h.app.run("doc.open", json!({"path": fixture})).unwrap();
+        h.app.home.open = false;
+        let wheels = |h: &crate::scenario::Harness| h.app.session.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).count();
+        assert_eq!(wheels(&h), 1);
+        h.app.set_status(reply["warnings"].to_string(), false);
+        crate::timeline::offer_rebuilt(&mut h.app, &reply);
+        h.frame();
+        assert!(h.app.offers_rebuilt(), "{reply}");
+        let pattern = h.app.session.doc.features.iter().find(|f| f.name == "Pat").unwrap().id;
+        let items = |h: &crate::scenario::Harness| crate::timeline::kept_items(&h.app.session, pattern).len();
+        assert_eq!(items(&h), 1);
+        let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+        let module = modules.into_iter().find(|m| m["role"] == "notices").unwrap();
+        let entries = module["root"]["kind"]["feed"]["entries"].as_array().unwrap();
+        let switch = entries
+            .iter()
+            .flat_map(|n| n["kind"]["notice"]["actions"].as_array().unwrap())
+            .find(|a| a["id"].as_str().is_some_and(|id| id.ends_with("/use_rebuilt")))
+            .unwrap();
+        h.call_queued("ui.intent", json!({"node": switch["id"], "instance": module["instance"], "act": "activate", "phase": "commit"}));
+        for _ in 0..2000 {
+            if wheels(&h) == 2 {
+                break;
+            }
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!((wheels(&h), items(&h)), (2, 0));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!((wheels(&h), items(&h)), (1, 1));
     }
 
     /// The edit window of the feature that made a kept body sends the body's name back: OK leaves the

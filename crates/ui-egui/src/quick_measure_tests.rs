@@ -81,7 +81,7 @@ fn a_round_edge_shows_its_diameter_radius_and_circumference() {
     };
     h.app.session.selection = vec![edge(&h, on_rim)];
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("Ø", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
     assert_eq!(rows.get(1), Some(&row("R", crate::prefs::show_mm(&h.app, 5.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
 }
@@ -102,7 +102,7 @@ fn a_flat_round_end_shows_its_diameter_and_radius() {
     h.app.session.selection = vec![face_at_height(&h, 10.0)];
     let mm = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
     let tau = std::f64::consts::TAU;
-    let want = vec![row("Ø", mm(10.0, 1)), row("R", mm(5.0, 1)), row("Area", mm(12.5 * tau, 2)), row("Perimeter", mm(5.0 * tau, 1))];
+    let want = vec![row("⌀", mm(10.0, 1)), row("R", mm(5.0, 1)), row("Area", mm(12.5 * tau, 2)), row("Perimeter", mm(5.0 * tau, 1))];
     assert_eq!(readout(&mut h), want);
 }
 
@@ -227,7 +227,7 @@ fn a_circle_picked_as_the_pieces_of_its_rim_is_one_edge() {
     };
     h.app.session.selection = rim.clone();
     let rows = readout(&mut h);
-    assert_eq!(rows.first(), Some(&row("Ø", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
+    assert_eq!(rows.first(), Some(&row("⌀", crate::prefs::show_mm(&h.app, 10.0, 1))), "{rows:?}");
     assert!(rows.iter().any(|(l, _)| l == "Circumference"), "{rows:?}");
     assert!(!rows.iter().any(|(l, _)| l.contains("edges")), "one edge, not a total: {rows:?}");
     // With the bottom circle as well: two edges, each circumference once.
