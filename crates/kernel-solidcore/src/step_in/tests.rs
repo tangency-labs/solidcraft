@@ -3889,6 +3889,103 @@ fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
     assert!(imp.bodies.iter().all(|b| b.color == Some([1.0, 0.5, 0.0])));
 }
 
+/// A unit square at z = 5 as a surface model (#968), styled and listed by a
+/// `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` in context #20: a construction plane.
+fn construction_plane() -> String {
+    let mut t = String::new();
+    let corners = [(0, 0), (1, 0), (1, 1), (0, 1)];
+    for (i, (x, y)) in corners.iter().enumerate() {
+        t += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,5.));\n#{}=VERTEX_POINT('',#{});\n", 900 + i, 910 + i, 900 + i);
+    }
+    let mut oes = Vec::new();
+    for i in 0..4 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        t += &format!("#{}=DIRECTION('',({}.,{}.,0.));\n#{}=VECTOR('',#{},1.);\n", 920 + 2 * i, b.0 - a.0, b.1 - a.1, 921 + 2 * i, 920 + 2 * i);
+        t += &format!("#{}=LINE('',#{},#{});\n", 930 + i, 900 + i, 921 + 2 * i);
+        t += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", 940 + i, 910 + i, 910 + (i + 1) % 4, 930 + i);
+        t += &format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n", 950 + i, 940 + i);
+        oes.push(format!("#{}", 950 + i));
+    }
+    t += &format!("#960=EDGE_LOOP('',({}));\n#961=FACE_OUTER_BOUND('',#960,.T.);\n", oes.join(","));
+    t += "#962=CARTESIAN_POINT('',(0.,0.,5.));\n#963=DIRECTION('',(0.,0.,1.));\n#964=AXIS2_PLACEMENT_3D('',#962,#963,$);\n#965=PLANE('',#964);\n";
+    t += "#966=ADVANCED_FACE('',(#961),#965,.T.);\n#967=OPEN_SHELL('',(#966));\n#968=SHELL_BASED_SURFACE_MODEL('Datum',(#967));\n";
+    t += "#969=STYLED_ITEM('',(),#968);\n#970=CONSTRUCTIVE_GEOMETRY_REPRESENTATION('supplemental geometry',(#968),#20);\n";
+    t
+}
+
+/// A construction plane, a surface model only a `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` and its
+/// style refer to, is no body of the part (#37224), with a product structure or without one; the
+/// warnings count it. It stays a body where the shape representation lists it too, where the file
+/// holds nothing else, and for a design saved before the change.
+#[test]
+fn supplemental_geometry_is_no_body_of_the_part() {
+    let file = |product_structure: bool, shape: Option<&str>| {
+        let mut t = String::from(HEAD);
+        t += &construction_plane();
+        t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        if let Some(items) = shape {
+            t += &cube_entities();
+            t += &format!("#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',({items}),#20);\n");
+            if product_structure {
+                t += &product(50, "Block");
+                t += "#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+            }
+        }
+        t += TAIL;
+        t
+    };
+    let items = |imp: &StepImport| imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>();
+    let said = |imp: &StepImport| imp.warnings.iter().filter(|w| w.contains("supplemental")).cloned().collect::<Vec<_>>();
+    let line = "1 item of supplemental (construction) geometry is not part of a body and was not imported";
+    for product_structure in [true, false] {
+        let block = file(product_structure, Some("#101"));
+        let imp = step_import(&block).unwrap();
+        assert_eq!(items(&imp), [101], "{:?}", imp.warnings);
+        assert_eq!(said(&imp), [line]);
+
+        let saved_before = StepReadMode { leave_out_supplemental: false, ..StepReadMode::default() };
+        let imp = step_import_selection_shared_mode(&block, None, saved_before).unwrap();
+        let mut both = items(&imp);
+        both.sort_unstable();
+        assert_eq!(both, [101, 968], "{:?}", imp.warnings);
+        assert!(said(&imp).is_empty(), "{:?}", imp.warnings);
+
+        let imp = step_import(&file(product_structure, Some("#101,#968"))).unwrap();
+        let mut both = items(&imp);
+        both.sort_unstable();
+        assert_eq!(both, [101, 968], "{:?}", imp.warnings);
+        assert!(said(&imp).is_empty(), "{:?}", imp.warnings);
+    }
+    let imp = step_import(&file(false, None)).unwrap();
+    assert_eq!(items(&imp), [968], "{:?}", imp.warnings);
+    assert!(said(&imp).is_empty(), "{:?}", imp.warnings);
+}
+
+/// The construction plane is left out only for something the reader plans (#37224): a
+/// tessellation no representation lists is planned by nothing, so the plane is then the file's
+/// one body and stays; a solid no representation lists is read from the topology instead.
+#[test]
+fn supplemental_geometry_stays_unless_another_body_can_be_planned() {
+    let file = |other: &str| {
+        let mut t = String::from(HEAD);
+        t += &construction_plane();
+        t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        t += other;
+        t += TAIL;
+        t
+    };
+    let items = |imp: &StepImport| imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>();
+    let said = |imp: &StepImport| imp.warnings.iter().filter(|w| w.contains("supplemental")).count();
+    let mesh = format!("#771=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n#770={TETRAHEDRON};\n");
+    let imp = step_import(&file(&mesh)).unwrap();
+    assert_eq!(items(&imp), [968], "{:?}", imp.warnings);
+    assert_eq!(said(&imp), 0, "{:?}", imp.warnings);
+
+    let imp = step_import(&file(&cube_entities())).unwrap();
+    assert_eq!(items(&imp), [101], "{:?}", imp.warnings);
+    assert_eq!(said(&imp), 1, "{:?}", imp.warnings);
+}
+
 /// A part the file declares a surface (a surface model of open shells, as PCB exports write
 /// silkscreen and soldermask: one open shell of one planar face) is open by definition: it comes
 /// in as a surface body with no open-body note. The note is for a shell the file calls closed
@@ -14618,9 +14715,10 @@ fn benchmark_structure_read() {
 fn a_loose_part_reads_the_same_with_certify_geometry_off() {
     use crate::rigor::{Rigor, with_rigor};
     let text = include_str!("../../tests/fixtures/loose_step_part.step");
-    let read = |rigor, closed_surface_models| {
+    let read = |rigor, new_design| {
         forget_recent_step_imports();
-        with_rigor(rigor, || step_import_selection_shared_mode(text, None, closed_surface_models)).unwrap()
+        let mode = StepReadMode { closed_surface_models: new_design, leave_out_supplemental: new_design };
+        with_rigor(rigor, || step_import_selection_shared_mode(text, None, mode)).unwrap()
     };
     let want = read(Rigor::Certified, true);
     let [part] = want.bodies.as_slice() else { panic!("{:?}", want.warnings) };

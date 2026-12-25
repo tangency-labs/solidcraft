@@ -45,6 +45,8 @@ pub struct ReadOptions {
     pub reader: StepReader,
     /// Only this body occurrence of a STEP file.
     pub body_index: Option<usize>,
+    /// How STEP text is read: a file read again keeps the reading its import was made with.
+    pub step_mode: solidcraft_kernel::StepReadMode,
     /// Millimetres in one of the file's units, for a file that does not say its own.
     pub mm_per_unit: f64,
     /// Points kept from a scan.
@@ -53,7 +55,14 @@ pub struct ReadOptions {
 
 impl Default for ReadOptions {
     fn default() -> Self {
-        Self { names: StepNames::default(), reader: StepReader::default(), body_index: None, mm_per_unit: 1.0, max_points: crate::DEFAULT_MAX_POINTS }
+        Self {
+            names: StepNames::default(),
+            reader: StepReader::default(),
+            body_index: None,
+            step_mode: solidcraft_kernel::StepReadMode::default(),
+            mm_per_unit: 1.0,
+            max_points: crate::DEFAULT_MAX_POINTS,
+        }
     }
 }
 

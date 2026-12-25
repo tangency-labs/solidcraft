@@ -53,7 +53,7 @@ pub(super) fn read(file: &SourceFile<'_>, options: &ReadOptions) -> Result<Impor
         crate::records_import_feature(records, file.path, options.names)?
     } else {
         let (text, warnings) = crate::native_cad_to_step(file.bytes, file.path).map_err(IoError::Invalid)?;
-        crate::restated_import_feature(text, warnings, file.bytes, file.path, options.names, None)?
+        crate::restated_import_feature(text, warnings, file.bytes, file.path, options.names, None, options.step_mode)?
     };
     Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
 }

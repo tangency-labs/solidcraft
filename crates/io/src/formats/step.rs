@@ -42,7 +42,7 @@ impl FormatReader for Reader {
             let records = crate::cadmpeg_step_records(file.bytes, file.path).map_err(IoError::Invalid)?;
             crate::records_import_feature(records, file.path, options.names)?
         } else {
-            crate::step_text_import_feature(file.bytes, file.path, options.names, options.body_index)?
+            crate::step_text_import_feature(file.bytes, file.path, options.names, options.body_index, options.step_mode)?
         };
         Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
     }
