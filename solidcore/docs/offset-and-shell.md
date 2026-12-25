@@ -1236,7 +1236,10 @@ its seam goes where the band is longest, since on the short side the offset of t
 or turns round, and the vertex at which the boolean starts the ellipse is taken out. In a thick
 wall the offsets of the ring and the ellipse cross, on either side of the seam; the face is cut
 there like any other whose loop crosses itself, its seam being its own edge
-(`offset_executive/crossing_loops.rs`). The second shell is the same solid as the first would be, and the first refusal stands where the
+(`offset_executive/crossing_loops.rs`). Last, by the same check, comes a cone that trims a prism's
+corners (#37653): where the offset of its small circle runs past the offset of a flat, the edge
+between the two is left as two, and a seam that ends on it is refused. The seam goes to the middle of
+the widest edge on a flat the circle does not run past. The second shell is the same solid as the first would be, and the first refusal stands where the
 second is refused too. A face that is not such a band is left, and the reason is kept as
 a value (`Leave`), not as an error. A turn that is tried and fails is a failure: the face keeps
 the seam it had, and the turn's typed cause goes into the shell's `SeamReport`

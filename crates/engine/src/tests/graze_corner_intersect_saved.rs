@@ -95,3 +95,41 @@ fn a_prism_over_typed_corners_is_trimmed_at_every_one_by_a_cone_that_touches_its
         assert!(rel(got, expected) < 1e-6, "{got}, by hand {expected}");
     }
 }
+
+/// #37653: a box with one side a hair outside a cone's small circle, all four corners trimmed by
+/// the cone, then hollowed with its top open. The shell comes out the same whichever way round the
+/// box stands. The cone's surface starts at +X, so turning the box takes that start from side to
+/// side: on or beside the near side the shell was refused, for a boolean may start a cone anywhere.
+///
+/// The box is 7 high, its sides 4.00003, 4.9, 4.6, and 4.9 from the axis. The cone has radius 4 at
+/// z = 0 and widens by 1.25 per mm. Cut across at z, the part is the box's rectangle within the
+/// circle of the cone's radius there, 567.804435 in all. The hollow, from z = 0.4 up, is the
+/// rectangle with sides 0.4 further in, within the circle 0.4 sqrt(1 + 1.25^2) smaller. That leaves
+/// 117.174017.
+#[test]
+fn a_coned_box_is_hollowed_the_same_wherever_the_cone_s_surface_starts() {
+    let thirteenth = |a: f64, b: f64| (a / 13.0, b / 13.0);
+    // turned by 0, 23, 37, 53, 90, 180, -90, -37 and -23 degrees
+    let turns =
+        [(1.0, 0.0), thirteenth(12.0, 5.0), (0.8, 0.6), (0.6, 0.8), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0), (0.8, -0.6), thirteenth(12.0, -5.0)];
+    for (cos, sin) in turns {
+        let corner = |x: f64, y: f64| json!([x * cos - y * sin, x * sin + y * cos]);
+        let sides = [corner(4.00003, 4.9), corner(-4.6, 4.9), corner(-4.6, -4.9), corner(4.00003, -4.9), corner(4.00003, 4.9)];
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": sides}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 7, "operation": "new", "body_name": "N"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [4, 0], [9, -4], [9, -20], [0, -20], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Sketch2", "axis": "Z", "angle": "360 deg", "operation": "intersect", "targets": ["N"]}));
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let whole = volume(&mut s);
+        assert!((whole - 567.804_435).abs() < 1e-3, "{cos} {sin}: {whole}");
+        run(&mut s, "solid.shell", json!({"faces": [[0, 0, 7]], "thickness": 0.4}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{cos} {sin}: {:?}", s.model.results);
+        let hollow = volume(&mut s);
+        assert!((hollow - 117.174_017).abs() < 1e-3, "{cos} {sin}: {hollow}");
+    }
+}
