@@ -9,6 +9,7 @@
 //! - the reader names a record and its line says something else;
 //! - more lines say `silent` than at the base: `git merge-base HEAD REF` with `--base REF`, else the
 //!   one [`find_base`] picks. On main itself that only warns. Without git history it is not judged.
+//!   A line that was wrong before does not count ([`CORRECTED`]).
 //!
 //! A name matched in part (`name.ends_with("REPRESENTATION")`) names no record.
 
@@ -67,6 +68,11 @@ const MENTIONS: &[(&str, &[&str], &str)] = &[
     ("solidcore/crates/solidcore-step/src/topology.rs:map_edge", &["offset_curve_3d"], "the message that refuses it"),
 ];
 
+/// Records whose line said `named` or `helper` by mistake and says `silent` now, and why that is
+/// right: the reader loses no more than before, so they don't count as newly silent. An entry can
+/// go once main has the line.
+const CORRECTED: &[(&str, &str)] = &[];
+
 /// What the reader does with a record type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum State {
@@ -118,7 +124,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let names = reader_names(root)?;
     errors.extend(judge(&list, &names, MENTIONS));
     if let (Some(base), Some(before)) = (&base, &before)
-        && let Some(e) = newly_silent(&list, before)
+        && let Some(e) = newly_silent(&list, before, CORRECTED)
     {
         match base.mode {
             Mode::Gate => errors.push(e),
@@ -247,16 +253,20 @@ fn is_at(name: &Name, place: &str) -> bool {
     }
 }
 
-/// Says which records became `silent` when more are than `before`.
-fn newly_silent(list: &BTreeMap<String, State>, before: &BTreeMap<String, State>) -> Option<String> {
-    let silent = |l: &BTreeMap<String, State>| l.values().filter(|s| **s == State::Silent).count();
-    let (now, then) = (silent(list), silent(before));
+/// Says which records became `silent` when more are than `before`, those of `corrected` aside.
+fn newly_silent(list: &BTreeMap<String, State>, before: &BTreeMap<String, State>, corrected: &[(&str, &str)]) -> Option<String> {
+    let was_wrong = |r: &str| matches!(before.get(r), Some(State::Named | State::Helper)) && corrected.iter().any(|(c, _)| *c == r);
+    let silent: Vec<&str> = list.iter().filter(|(r, s)| **s == State::Silent && !was_wrong(r)).map(|(r, _)| r.as_str()).collect();
+    let (now, then) = (silent.len(), before.values().filter(|s| **s == State::Silent).count());
     if now <= then {
         return None;
     }
-    let new: Vec<String> =
-        list.iter().filter(|(r, s)| **s == State::Silent && before.get(*r) != Some(&State::Silent)).map(|(r, _)| format!("`{r}`")).collect();
-    Some(format!("{now} record types are `silent`, {then} before, and the number may only fall. New: {}", new.join(", ")))
+    let new: Vec<String> = silent.iter().filter(|r| before.get(**r) != Some(&State::Silent)).map(|r| format!("`{r}`")).collect();
+    Some(format!(
+        "{now} record types are `silent`, {then} before, and the number may only fall. New: {}. If the line was wrong before, name the \
+         record in CORRECTED in xtask/src/step_records.rs",
+        new.join(", ")
+    ))
 }
 
 /// Every record name in the reader's non-test code.
@@ -475,10 +485,22 @@ mod tests {
     #[test]
     fn more_silent_records_fail_and_are_named() {
         let (before, more) = (list(LINES), list(&LINES.replace("direction helper", "direction silent")));
-        assert_eq!(newly_silent(&before, &before), None);
-        assert_eq!(newly_silent(&before, &more), None, "fewer may land");
-        let e = newly_silent(&more, &before).unwrap();
-        assert_eq!(e, "2 record types are `silent`, 1 before, and the number may only fall. New: `direction`");
+        assert_eq!(newly_silent(&before, &before, &[]), None);
+        assert_eq!(newly_silent(&before, &more, &[]), None, "fewer may land");
+        let e = newly_silent(&more, &before, &[]).unwrap();
+        assert!(e.starts_with("2 record types are `silent`, 1 before, and the number may only fall. New: `direction`."), "{e}");
+    }
+
+    /// A line that was wrong can be put right, by name: another record is still counted, and so is
+    /// one that was read before.
+    #[test]
+    fn a_corrected_line_does_not_count_as_newly_silent() {
+        let before = list(LINES);
+        let more = list(&LINES.replace("direction helper", "direction silent"));
+        assert_eq!(newly_silent(&more, &before, &[("direction", "why")]), None);
+        assert!(newly_silent(&more, &before, &[("plane", "why")]).is_some());
+        let lost = list(&LINES.replace("plane used", "plane silent"));
+        assert!(newly_silent(&lost, &before, &[("plane", "why")]).unwrap().contains("New: `plane`."));
     }
 
     /// A commit from before the list has none, which is no error. A list git names and can't read is

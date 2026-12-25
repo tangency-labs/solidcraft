@@ -1,10 +1,11 @@
 # What SolidCraft does with each record type of STEP AP242 when it reads a file, one a line, sorted:
 # `<record type> <state> <first edition>-<last edition> <area>`. The names and editions are those of the
-# four published schemas (Editions 1 to 4, 2417 names); no text of the standard is here.
+# four published schemas (Editions 1 to 4, 2417 names); no text of the standard is here. ISO's list in
+# solidcore/crates/solidcore-record/src/step/short_names.rs has 2407 of them, with their short names.
 #
 #   used    the reader names it and it ends in the design (PMI: when the import is asked for it)
 #   kept    stored with the part and written back unchanged
-#   named   not brought in, and the import says so
+#   named   not brought in, and the import says so (PMI: when the import is asked for it)
 #   helper  never worth a message of its own: a unit, a point, a role, a supertype, a list. It serves another record
 #   silent  lost without a message
 #
@@ -12,7 +13,8 @@
 # listed twice, on `used` where the reader's code (crates/kernel-solidcore/src/step_in and
 # solidcore/crates/solidcore-step, without the writer) has no such name, on another state where it
 # has one, and when more lines say `silent` than at the merge base. Change the state of a record in the
-# pull request that changes what the reader does with it.
+# pull request that changes what the reader does with it. Where `named` or `helper` was wrong from the
+# start and `silent` is right, CORRECTED in xtask/src/step_records.rs takes the record and why.
 a3m_data_quality_criteria_representation helper 4-4 quality reports
 a3m_data_quality_criterion helper 4-4 quality reports
 a3m_data_quality_criterion_specific_applied_value helper 4-4 quality reports
