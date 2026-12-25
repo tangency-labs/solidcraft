@@ -247,6 +247,7 @@ mod tests {
     use super::{
         closed_mesh_mass_properties, closed_surface_volume, weighted_center, weighted_inertia,
     };
+    use crate::vec_geom::Vec3Geom as _;
     use cad_values::Vec3;
 
     /// Two 20 mm cubes 80 mm apart: midway at one density, (10·1 + 90·2)/3 = 63.333 with the far
