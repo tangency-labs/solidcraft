@@ -2871,7 +2871,7 @@ fn picked_chains(r: &brep::Brep, at: &[Vec3], picked: &[(usize, usize)]) -> Resu
 /// The flat run-off of the picked edges by a distance or up to a target: for each chain of them
 /// ([`picked_chains`]) the law strip at 0° off `body` as it is, all of them sewn to it at once,
 /// so each is the strip it would be alone. Refused where one of them is, where two of them run
-/// into each other, or for any other limit.
+/// into each other or one runs into the surface ([`strip_meets_surface`]), or for any other limit.
 fn flat_off_each_chain(body: &Body, at: &[Vec3], record: &brep::Brep, picked: &[(usize, usize)], limit: ExtendLimit) -> Result<Body> {
     let chains = picked_chains(record, at, picked)?;
     let strips = chains
@@ -2890,7 +2890,40 @@ fn flat_off_each_chain(body: &Body, at: &[Vec3], record: &brep::Brep, picked: &[
             }
         }
     }
+    for (strip, chain) in strips.iter().zip(&chains) {
+        if strip_meets_surface(body, record, strip, &chain.edges)? {
+            return Err(KernelError::Invalid("a flat strip off the picked edges would run into the surface".into()));
+        }
+    }
     sewn_to(body, &strips, chains.iter().map(|c| c.edges.len()).sum())
+}
+
+/// Whether `strip`, a flat run-off standing on `edges` of `body` (whose record is `r`), meets a face
+/// of `body` anywhere but along those edges: a strip long enough runs through the sheet's opposite
+/// bend. The strip's lines are tangent to the face they stand on. A line tangent to a cylinder, a
+/// cone or a sphere meets it nowhere else, unless it lies on it, so those faces are not asked about
+/// their own strip.
+fn strip_meets_surface(body: &Body, r: &brep::Brep, strip: &Body, edges: &BTreeSet<usize>) -> Result<bool> {
+    let mut under: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &e in edges {
+        for u in &record_edge(r, e)?.uses {
+            under.entry(u.face as usize).or_default().push(e);
+        }
+    }
+    let others: Vec<usize> = (0..r.faces.len()).filter(|g| !under.contains_key(g)).collect();
+    if !others.is_empty() && meet(strip, None, body, Some(&others))? {
+        return Ok(true);
+    }
+    for (&g, shared) in &under {
+        let touches_once = matches!(
+            crate::face_surface(body, g),
+            Some(crate::FaceSurface::Cylinder { .. } | crate::FaceSurface::Cone { .. } | crate::FaceSurface::Sphere { .. })
+        );
+        if !touches_once && meets_off_shared(strip, body, g, shared)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `strips` sewn to `body` along the `count` edges they stand on: one surface body whose history

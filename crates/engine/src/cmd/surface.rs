@@ -1831,6 +1831,35 @@ mod tests {
         assert!((area(&s, "W") / want - 1.0).abs() < 1e-6, "{} != {want}", area(&s, "W"));
     }
 
+    /// #38598: a flat of 4 between a bend of radius 2, 135°, and one of radius 12, 170°, 10 wide,
+    /// written to STEP and read back. Both ends run off flat in tangent mode. The strip off the
+    /// small bend leaves (-2 - √2, -2 - √2) at 45° down, and is 12 from the big bend's axis at
+    /// (2, -12) after 21.69: 15 further builds, (4 + 2 · 3π/4 + 12 · 17π/18 + 2 · 15) · 10, and 25
+    /// further is refused, as the strip would run through the big bend.
+    #[test]
+    fn tangent_extend_never_runs_one_end_through_the_sheets_other_bend() {
+        let path = std::env::temp_dir().join(format!("solidcraft-extend-into-bend-{}.step", std::process::id()));
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let (small, big) = ([-3.414_213_562, -3.414_213_562], [4.083_778_132, -23.817_693_036]);
+        run(&mut s, "sketch.arc.three_point", json!({"start": small, "through": [-3.847_759_065, -1.234_633_135], "end": [-2.0, 0.0]}));
+        run(&mut s, "sketch.line", json!({"points": [[-2.0, 0.0], [2.0, 0.0]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [2.0, 0.0], "through": [13.954_336_377, -10.954_131_087], "end": big}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a1", "l1", "a2"], "distance": 10, "body_name": "W"}));
+        run(&mut s, "file.export_step", json!({"path": path.to_string_lossy()}));
+        run(&mut s, "solid.remove", json!({"bodies": ["W"]}));
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_file(&path);
+        let bent = (4.0 + (1.5 + 12.0 * 17.0 / 18.0) * std::f64::consts::PI) * 10.0;
+        let extend = |d: f64| json!({"body": "W", "edges": [[small[0], small[1], 5.0], [big[0], big[1], 5.0]], "distance": d, "mode": "tangent"});
+        assert!(s.execute("surface.extend", &extend(25.0)).is_err(), "the strip would run through the other bend");
+        assert!((area(&s, "W") / bent - 1.0).abs() < 1e-6, "left as it was: {} != {bent}", area(&s, "W"));
+        run(&mut s, "surface.extend", extend(15.0));
+        let want = bent + 300.0;
+        assert!((area(&s, "W") / want - 1.0).abs() < 1e-6, "{} != {want}", area(&s, "W"));
+    }
+
     /// #38598: `extend-two-trimmed-ends-follow-the-bend-0.70.0.sc`, saved by 0.70.0, is the sheet above
     /// with both ends 3 further in tangent mode. 0.70.0 carried them on round the bends, to
     /// 45° + 3 / 5 rad about (±12.928932, -5). It opens as saved. Once checked, it says that it came out
