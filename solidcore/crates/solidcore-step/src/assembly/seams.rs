@@ -53,7 +53,7 @@ use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface, Vertex};
 
-use super::{Assembly, Bound, EdgeB, MAX_NAMED_FAILURES, R, index, unsupported};
+use super::{Assembly, Bound, EdgeB, FaceB, MAX_NAMED_FAILURES, R, index, unsupported};
 use solidcore::math::det;
 
 /// A vertex this near to its place (mm) is on it.
@@ -3869,17 +3869,37 @@ impl Assembly<'_> {
         let Some(face) = self.faces.get(fi) else {
             return Ok(None);
         };
-        let [Bound::Edges(a), Bound::Edges(b)] = face.loops.as_slice() else {
-            return Ok(None);
+        let [a, b] = match face.loops.as_slice() {
+            [Bound::Edges(a), Bound::Edges(b)] if a.len() == 1 && b.len() == 1 => [a, b].map(|l| l.first()),
+            _ => return Ok(None),
         };
-        let ([a], [b]) = (a.as_slice(), b.as_slice()) else {
-            return Ok(None);
-        };
+        let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
+        self.starts_of_wall(face, [*a, *b])
+    }
+
+    /// The two closed edges at the ends of face `fi`, a whole wall with a seam of the file's: its one loop runs round the
+    /// one, along the seam, round the other and back. `None` for any other face, and for one with pcurves of its own.
+    fn circles_of_own_seam(&self, fi: usize) -> Option<[(u32, bool); 2]> {
+        let face = self.faces.get(fi).filter(|f| f.given.is_none())?;
+        let [Bound::Edges(es)] = face.loops.as_slice() else { return None };
+        let &[a, b, c, d] = es.as_slice() else { return None };
+        let along = |x: (u32, bool), y: (u32, bool)| x.0 == y.0 && x.1 != y.1;
+        if along(b, d) {
+            Some([a, c])
+        } else if along(a, c) {
+            Some([b, d])
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::wall_starts`] of `face` with the closed edges `a` and `b` at its ends.
+    fn starts_of_wall(&self, face: &FaceB, [a, b]: [(u32, bool); 2]) -> R<Option<[u32; 2]>> {
         let Some(ax) = axis(&face.surface).filter(|ax| matches!(ax.kind, Kind::Ruled | Kind::Sphere(_) | Kind::Torus { .. })) else {
             return Ok(None);
         };
-        let ends = [self.start(*a)?, self.start(*b)?];
-        if ends[0] == ends[1] || ends != [self.end(*a)?, self.end(*b)?] {
+        let ends = [self.start(a)?, self.start(b)?];
+        if ends[0] == ends[1] || ends != [self.end(a)?, self.end(b)?] {
             return Ok(None);
         }
         let eval = SurfaceEval::new(&face.surface).map_err(|e| e.to_string())?;
@@ -3893,15 +3913,18 @@ impl Assembly<'_> {
         Ok(ends.iter().any(|v| self.within_reach(*v, gap)).then_some(ends))
     }
 
-    /// Both loops of face `fi` go once round its axis, not round a torus's tube.
+    /// The edges at both ends of face `fi`, a wall, go once round its axis, not round a torus's tube.
     fn both_wind_round_the_axis(&self, fi: usize) -> R<bool> {
         let face = self.faces.get(fi).ok_or("face reference")?;
         let eval = SurfaceEval::new(&face.surface).map_err(|e| e.to_string())?;
         let periods = super::natural_periods(&face.surface).map(|n| n.then_some(TAU));
         let poles: Vec<Vec3> = axis(&face.surface).iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
-        for l in &face.loops {
-            let Bound::Edges(es) = l else { return Ok(false) };
-            if !matches!(self.winding(&eval, es, periods, &poles)?, [1 | -1, 0]) {
+        let ends: Vec<Vec<(u32, bool)>> = match self.circles_of_own_seam(fi) {
+            Some(circles) => circles.map(|c| vec![c]).to_vec(),
+            None => face.loops.iter().map(|l| if let Bound::Edges(es) = l { es.clone() } else { Vec::new() }).collect(),
+        };
+        for es in &ends {
+            if es.is_empty() || !matches!(self.winding(&eval, es, periods, &poles)?, [1 | -1, 0]) {
                 return Ok(false);
             }
         }
@@ -3911,7 +3934,12 @@ impl Assembly<'_> {
     /// The vertices at the ends of the seams the file has: edges that a face round a cylinder, cone, sphere or torus
     /// runs along both ways.
     fn seam_ends_as_written(&self) -> HashSet<u32> {
-        let round = self.faces.iter().filter(|f| axis(&f.surface).is_some());
+        self.seam_ends_but_of(&HashSet::new())
+    }
+
+    /// [`Self::seam_ends_as_written`], without the seams of the faces `but`.
+    fn seam_ends_but_of(&self, but: &HashSet<usize>) -> HashSet<u32> {
+        let round = self.faces.iter().enumerate().filter(|(fi, f)| !but.contains(fi) && axis(&f.surface).is_some()).map(|(_, f)| f);
         let mut ends = HashSet::new();
         for es in round.flat_map(|f| &f.loops).filter_map(|l| if let Bound::Edges(es) = l { Some(es) } else { None }) {
             let ways: HashSet<(u32, bool)> = es.iter().copied().collect();
@@ -3928,12 +3956,22 @@ impl Assembly<'_> {
     /// angle. Seated one wall at a time ([`Self::seat_on_ruling`]), a vertex between two walls would leave the first
     /// one's seam for the second's. A run of walls with a vertex that is out of reach of every angle tried is left to
     /// that.
+    ///
+    /// Where the file's own seams along a run are not all at one angle themselves, no angle suits each of them, and a wall
+    /// between two of them would slant whatever is done: those seams are taken out, to be made again at the one angle with
+    /// the rest. A run in which every wall has its seam is as the file has it.
     fn align_wall_starts(&mut self) -> R<()> {
         self.seam_ends = self.seam_ends_as_written();
         let mut walls: Vec<(usize, [u32; 2])> = Vec::new();
+        let mut seamed: HashSet<usize> = HashSet::new();
         for fi in 0..self.faces.len() {
             if let Some(ends) = self.wall_starts(fi)? {
                 walls.push((fi, ends));
+            } else if let (Some(circles), Some(face)) = (self.circles_of_own_seam(fi), self.faces.get(fi))
+                && let Some(ends) = self.starts_of_wall(face, circles)?
+            {
+                walls.push((fi, ends));
+                seamed.insert(fi);
             }
         }
         let mut at: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -3958,26 +3996,58 @@ impl Assembly<'_> {
                 }
             }
             let run: Vec<(usize, [u32; 2])> = run.iter().filter_map(|w| walls.get(*w).copied()).collect();
-            let Some(mut seats) = self.seats_at_one_angle(&run)? else { continue };
+            if run.iter().all(|(fi, _)| seamed.contains(fi)) {
+                continue;
+            }
+            let own: Vec<(usize, [u32; 2])> = run.iter().filter(|(fi, _)| seamed.contains(fi)).copied().collect();
+            let remade = if self.at_one_angle(&run, &own)? { None } else { self.seats_without_seams(&run, &own)? };
+            let remake = remade.is_some();
+            let Some(mut seats) = (if remake { remade } else { self.seats_at_one_angle(&run, &self.seam_ends)? }) else { continue };
             seats.retain(|v, on| self.vpoint(*v).is_ok_and(|p| on.dist(p) > SEATED));
             let mut round = !seats.is_empty();
             for (fi, _) in &run {
                 round = round && self.both_wind_round_the_axis(*fi)?;
             }
             if round {
+                for (fi, _) in own.iter().filter(|_| remake) {
+                    self.take_seam_out(*fi);
+                }
                 for (v, on) in seats {
                     self.move_vertex(v, on)?;
                 }
             }
         }
+        self.seam_ends = self.seam_ends_as_written();
         Ok(())
     }
 
-    /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]); `None`
+    /// The ends of the seams of `own`, walls of `run`, are all at one angle.
+    fn at_one_angle(&self, run: &[(usize, [u32; 2])], own: &[(usize, [u32; 2])]) -> R<bool> {
+        let Some((_, [v, _])) = own.first() else { return Ok(true) };
+        let Some(seats) = self.seated_along(run, BTreeMap::from([(*v, self.vpoint(*v)?)]))? else { return Ok(false) };
+        Ok(own.iter().flat_map(|(_, ends)| ends).all(|v| self.vpoint(*v).is_ok_and(|p| seats.get(v).is_some_and(|on| on.dist(p) <= SEATED))))
+    }
+
+    /// [`Self::seats_at_one_angle`] with the seams of `own` taken out: only seams of other faces keep their ends.
+    fn seats_without_seams(&self, run: &[(usize, [u32; 2])], own: &[(usize, [u32; 2])]) -> R<Option<BTreeMap<u32, Vec3>>> {
+        let own: HashSet<usize> = own.iter().map(|(fi, _)| *fi).collect();
+        self.seats_at_one_angle(run, &self.seam_ends_but_of(&own))
+    }
+
+    /// Face `fi`, a wall with a seam of its own, is bounded by the closed edges at its ends alone.
+    fn take_seam_out(&mut self, fi: usize) {
+        if let Some(circles) = self.circles_of_own_seam(fi)
+            && let Some(face) = self.faces.get_mut(fi)
+        {
+            face.loops = circles.map(|c| Bound::Edges(vec![c])).to_vec();
+        }
+    }
+
+    /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]), those in `stay` where they are; `None`
     /// when they are, or no angle tried is within reach of all of them.
-    fn seats_at_one_angle(&self, run: &[(usize, [u32; 2])]) -> R<Option<BTreeMap<u32, Vec3>>> {
+    fn seats_at_one_angle(&self, run: &[(usize, [u32; 2])], stay: &HashSet<u32>) -> R<Option<BTreeMap<u32, Vec3>>> {
         let mut kept = BTreeMap::new();
-        for v in run.iter().flat_map(|(_, ends)| ends).filter(|v| self.seam_ends.contains(v)) {
+        for v in run.iter().flat_map(|(_, ends)| ends).filter(|v| stay.contains(v)) {
             kept.insert(*v, self.vpoint(*v)?);
         }
         if !kept.is_empty() {

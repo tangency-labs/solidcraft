@@ -14779,6 +14779,27 @@ fn turned_without_seams_in_order(rims: &[(f64, f64, f64)], walls: &[&str], order
     t
 }
 
+/// `text` of [`turned_without_seams`] with a seam up its wall `k`, a cylinder: the wall's two bounds made one, up and down
+/// a line between the start points of its circles.
+fn with_the_files_seam(text: &str, k: usize) -> String {
+    let (n, id, rim) = (1000 + 20 * k, 700 + 10 * k, 102 + 10 * k);
+    let (above, two) = (format!("#{}=EDGE_LOOP('',(#{n}));\n", n + 1), format!("(#{},#{})", n + 2, n + 6));
+    assert!(text.contains(&above) && text.contains(&two));
+    let line = format!(
+        "#{id}=DIRECTION('',(0.,0.,1.));\n#{}=VECTOR('',#{id},1.);\n#{}=LINE('',#{rim},#{});\n#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n",
+        id + 1,
+        id + 2,
+        id + 1,
+        id + 3,
+        rim + 1,
+        rim + 11,
+        id + 2
+    );
+    let uses = format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n#{}=ORIENTED_EDGE('',*,*,#{},.F.);\n", id + 4, id + 3, id + 5, id + 3);
+    let round = format!("#{}=EDGE_LOOP('',(#{},#{},#{n},#{}));\n", n + 1, n + 4, id + 4, id + 5);
+    text.replacen(&above, &(line + &uses + &round), 1).replacen(&two, &format!("(#{})", n + 2), 1)
+}
+
 /// `text` is one closed solid of `volume` that SMLib's check takes.
 fn assert_passes_the_check(text: &str, volume: f64, what: &str) {
     let imp = step_import(text).unwrap();
@@ -14831,11 +14852,7 @@ fn a_seam_beside_the_files_own_ends_where_that_one_does() {
     for shifts in [[3.5e-8, 3.5e-8, 0.0], [3.5e-8, 3.5e-8, -7.0e-8], [0.7, 0.7, 0.7 + 3.5e-8]] {
         let rims = [(-3.0, 6.0, shifts[0]), (0.0, 6.0, shifts[1]), (2.0, 4.0, shifts[2])];
         let text = turned_without_seams(&rims, &walls);
-        // the shaft is the first face: its two bounds made one, up and down a line between their start points
-        let line = "#80=DIRECTION('',(0.,0.,1.));\n#81=VECTOR('',#80,1.);\n#82=LINE('',#102,#81);\n#83=EDGE_CURVE('',#103,#113,#82,.T.);\n\
-             #84=ORIENTED_EDGE('',*,*,#83,.T.);\n#85=ORIENTED_EDGE('',*,*,#83,.F.);\n#1001=EDGE_LOOP('',(#1004,#84,#1000,#85));\n";
-        let with_seam = text.replacen("#1001=EDGE_LOOP('',(#1000));\n", line, 1).replacen("(#1002,#1006)", "(#1002)", 1);
-        assert_ne!(with_seam, text);
+        let with_seam = with_the_files_seam(&text, 0);
         assert_passes_the_check(&with_seam, volume, &format!("the file's seam, {shifts:?}"));
     }
     for together in [1.0e-8, 1.0e-7, -3.0e-7] {
@@ -14859,6 +14876,23 @@ fn walls_get_seams_that_pass_the_check_whatever_order_their_faces_are_in() {
             let text = turned_without_seams_in_order(&rims, &walls, &order);
             assert_passes_the_check(&text, volume, &format!("{shifts:?}, faces in order {order:?}"));
         }
+    }
+}
+
+/// #35873: a rounded edge without a seam between two shafts whose seams the file has, straight, but a hair apart round the
+/// axis. A seam between the two slants, and one end moved leaves the seam it belongs to, so all three are made at one
+/// angle. The part of the test above.
+#[test]
+fn a_wall_between_two_of_the_files_seams_a_hair_apart_gets_a_seam_that_passes_the_check() {
+    use std::f64::consts::PI;
+    let volume = PI * (108.0 + 48.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
+    let walls = ["CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)", "CYLINDRICAL_SURFACE('',#14,4.)"];
+    for [below, above] in [[-2.0e-8, 6.0e-8], [3.5e-8, -7.0e-8], [0.4049, 0.4049 + 8.0e-8]] {
+        let rims = [(-3.0, 6.0, below), (0.0, 6.0, below), (2.0, 4.0, above), (5.0, 4.0, above)];
+        let text = with_the_files_seam(&with_the_files_seam(&turned_without_seams(&rims, &walls), 0), 2);
+        assert_passes_the_check(&text, volume, &format!("{below}, {above}"));
+        // four circles and a seam up each wall: those taken out are gone
+        assert_eq!(step_import(&text).unwrap().bodies[0].body.edge_count(), 7, "{below}, {above}");
     }
 }
 
