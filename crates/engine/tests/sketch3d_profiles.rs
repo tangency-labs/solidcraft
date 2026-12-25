@@ -386,6 +386,8 @@ fn a_solid_loft_through_a_bent_loop_says_what_it_does_not_take() {
         json!({ "centerline": rail }),
         "not supported yet: a centerline on a loft through a 3D sketch loop that is not flat",
     );
+    let connector = json!([[{ "curve": "w1", "at": 0.5 }, { "curve": "w1", "at": 0.5 }]]);
+    refused(&mut s, two.clone(), json!({ "connectors": connector }), "not supported yet: connectors on a loft");
     refused(&mut s, two.clone(), json!({ "leave": [{ "angle": 10 }, null] }), "not supported yet: end angles or strengths on a loft");
     refused(&mut s, two.clone(), json!({ "continuity": ["g0", "g1"] }), "not supported yet: ends above g0 on a loft");
     refused(&mut s, json!([{ "sketch": "Lo" }, { "sketch": "Holed", "profiles_3d": [holed] }]), json!({}), "loft section 2 has a hole");
@@ -406,6 +408,83 @@ fn a_solid_loft_through_a_bent_loop_says_what_it_does_not_take() {
     run(&mut s, "sketch.finish", json!({}));
     let err = s.model.results.last().unwrap().error.as_ref().map(ToString::to_string).unwrap_or_default();
     assert!(err.contains("no closed 3D loop through the curves w1, w2, w3, w4 any more (`w2` is not there)"), "{err}");
+}
+
+/// A 3D sketch of a 20 × 20 square at height `z` with one corner `rise` higher (an expression), and
+/// a circle of radius 5 at its middle when `holed`.
+fn raised_square(s: &mut Session, name: &str, z: f64, rise: &str, holed: bool) {
+    let c = [json!([-10, -10, z]), json!([10, -10, z]), json!([10, 10, format!("{z} mm + {rise}")]), json!([-10, 10, z])];
+    run(s, "sketch.create3d", json!({ "name": name }));
+    for k in 0..4 {
+        run(s, "sketch.line3d", json!({ "points": [c[k], c[(k + 1) % 4]] }));
+    }
+    if holed {
+        run(s, "sketch.arc3d", json!({ "start": [5, 0, z], "through": [0, 5, z], "end": [-5, 0, z] }));
+        run(s, "sketch.arc3d", json!({ "start": [-5, 0, z], "through": [0, -5, z], "end": [5, 0, z] }));
+    }
+    run(s, "sketch.finish", json!({}));
+}
+
+/// What the last feature of the timeline failed with and warns of.
+fn last_says(s: &Session) -> (Option<String>, Option<String>) {
+    let r = s.model.results.last().unwrap();
+    (r.error.clone(), r.warning.clone())
+}
+
+/// A parameter that raises one corner of a loft's first section by b takes the loop from flat to
+/// bent and back, in one loft: its lower end's mean height rises by b/4, so the volume to the flat
+/// square 30 above is 400 · (30 − b/4). Made while the loop is flat, and while it is bent.
+#[test]
+fn a_parameter_bends_a_lofts_loop_and_flattens_it_again() {
+    for start in [0.0, 2.0] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.change", json!({ "name": "b", "expression": format!("{start} mm") }));
+        raised_square(&mut s, "Lo", 0.0, "b", false);
+        loops_sketch(&mut s, "Level", &[&square_at(30.0, 0.0)], &[]);
+        let sections = json!([{ "sketch": "Lo" }, { "sketch": "Level" }]);
+        run(&mut s, "solid.loft", json!({ "sections": sections, "operation": "new", "body_name": "B" }));
+        for b in [start, 2.0, 0.0, -1.0, 0.0, 0.5] {
+            run(&mut s, "parameters.change", json!({ "name": "b", "expression": format!("{b} mm") }));
+            assert_eq!(last_says(&s), (None, None), "made at {start}, b = {b}");
+            near_to(body_volume(&mut s, "B"), 400.0 * (30.0 - b / 4.0), 1e-6, &format!("made at {start}, b = {b}"));
+            assert_eq!(body_faces(&mut s, "B"), (6, if b == 0.0 { 6 } else { 5 }), "made at {start}, b = {b}");
+        }
+    }
+}
+
+/// Two flat square loops with a round hole in each, 30 apart, lofted: 400 · 30 less 25π · 30. A
+/// parameter then bends both outlines: a loop that is not flat takes no holes, so the loft is full,
+/// 400 · 30 (both ends rise alike), and warns of the curves it leaves out in each section. Flat
+/// again, it has its hole back and no warning.
+#[test]
+fn a_loft_warns_of_the_holes_a_bent_loop_leaves_out() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.change", json!({ "name": "b", "expression": "0 mm" }));
+    let mut sections = Vec::new();
+    for (name, z) in [("Lo", 0.0), ("Hi", 30.0)] {
+        raised_square(&mut s, name, z, "b", true);
+        let si = run(&mut s, "sketch.inspect", json!({ "sketch": name }));
+        let holed = si["profiles_3d"].as_array().unwrap().iter().position(|p| p["holes"].as_array().is_some_and(|h| !h.is_empty())).unwrap();
+        sections.push(json!({ "sketch": name, "profiles_3d": [holed] }));
+    }
+    run(&mut s, "solid.loft", json!({ "sections": sections, "operation": "new", "body_name": "B" }));
+    let holed = 30.0 * (400.0 - 25.0 * std::f64::consts::PI);
+    near_to(body_volume(&mut s, "B"), holed, 1e-6, "flat, with the hole");
+    assert_eq!(last_says(&s), (None, None));
+
+    run(&mut s, "parameters.change", json!({ "name": "b", "expression": "2 mm" }));
+    near_to(body_volume(&mut s, "B"), 12_000.0, 1e-6, "bent, without it");
+    let (error, warning) = last_says(&s);
+    let warning = warning.unwrap_or_default();
+    assert_eq!(error, None);
+    for said in ["loft section 1 is a loop of `Lo`", "loft section 2 is a loop of `Hi`"] {
+        assert!(warning.contains(said), "{said}: {warning}");
+    }
+    assert_eq!(warning.matches("(`w5`, `w6`) make no hole").count(), 2, "{warning}");
+
+    run(&mut s, "parameters.change", json!({ "name": "b", "expression": "0 mm" }));
+    near_to(body_volume(&mut s, "B"), holed, 1e-6, "flat again");
+    assert_eq!(last_says(&s), (None, None));
 }
 
 /// The curves of a 3D sketch in the plane at height z: a line through two points, a spline through

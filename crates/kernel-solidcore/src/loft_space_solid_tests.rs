@@ -6,6 +6,7 @@
 
 use std::f64::consts::PI;
 
+use cad_geom::det::DetMath as _;
 use solidcore_record::brep::Surface;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
@@ -29,6 +30,25 @@ fn square(h: f64, z: f64) -> SpaceLoftSection {
     let c = [Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)];
     let plane = Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y };
     SpaceLoftSection::Planar { plane, segs: (0..4).map(|k| Seg2::Line { a: c[k], b: c[(k + 1) % 4] }).collect() }
+}
+
+/// Four arcs over the sides of the square of half side `h` at height `z`, its corners at that
+/// height: the middles of the sides at x = ±`h` are `b` higher, those at y = ±`h` `b` lower.
+fn arched(h: f64, z: f64, b: f64) -> SpaceLoftSection {
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let c = [v(h, -h, z), v(h, h, z), v(-h, h, z), v(-h, -h, z)];
+    // Over a chord 2h, b high: its centre r − b to the other side of the chord.
+    let r = (h * h + b * b) / (2.0 * b);
+    let angle = 2.0 * h.det_atan2(r - b);
+    let (up, down) = (z + b - r, z - b + r);
+    let sides = [
+        (c[0], v(h, 0.0, up), v(-1.0, 0.0, 0.0)),
+        (c[1], v(0.0, h, down), v(0.0, 1.0, 0.0)),
+        (c[2], v(-h, 0.0, up), v(1.0, 0.0, 0.0)),
+        (c[3], v(0.0, -h, down), v(0.0, -1.0, 0.0)),
+    ];
+    let pieces = sides.map(|(a, center, axis)| PointPiece::Spans(vec![PathSeg::Arc { a, center, axis, angle }]));
+    SpaceLoftSection::Space(PointPath { pieces: pieces.into() })
 }
 
 fn loft(sections: &[SpaceLoftSection]) -> crate::Result<(Body, Vec<Vec<usize>>)> {
@@ -60,6 +80,9 @@ fn caps(b: &Body) -> [usize; 2] {
 /// - Bent by 2 to the flat profile, either way up: 12000, the flat end an exact plane.
 /// - Bent by 30, as deep as the loft is long: 12000.
 /// - Bent, flat, bent: 12000.
+/// - A 40 × 40 square of arcs, 8 up over two sides and 8 down over the others, moved 30 up:
+///   1600 · 30 = 48000. Its ends reach 8 below the first section's mean plane and 8 above the
+///   last's, and each has a saddle point in its own.
 ///
 /// Every solid has six faces and the box's twelve edges.
 #[test]
@@ -71,11 +94,13 @@ fn upright_lofts_between_bent_squares_have_the_volume_between_their_ends() {
         ("flat to bent", vec![square(10.0, 0.0), quad(10.0, 30.0, 2.0, 0, false)]),
         ("bent to flat", vec![quad(10.0, 0.0, 2.0, 0, false), square(10.0, 30.0)]),
         ("three sections", vec![quad(10.0, 0.0, 2.0, 0, false), square(10.0, 15.0), quad(10.0, 30.0, 2.0, 0, false)]),
+        ("arcs", vec![arched(20.0, 0.0, 8.0), arched(20.0, 30.0, 8.0)]),
     ];
     for (what, sections) in cases {
+        let want = if what == "arcs" { 48_000.0 } else { 12_000.0 };
         let (b, numbers) = loft(&sections).unwrap_or_else(|e| panic!("{what}: {e}"));
         let v = solid(&b, 6, 12, what);
-        assert!(close(v, 12_000.0, 1e-6), "{what}: {v}");
+        assert!(close(v, want, 1e-6), "{what}: {v}");
         assert_eq!(numbers, vec![vec![0, 1, 2, 3]; sections.len()], "{what}: a segment a side");
         // The start cap is at the first section, the end cap at the last (each within 2 mm of its
         // height, but for the deep one's).
@@ -141,8 +166,71 @@ fn a_loft_that_would_pass_through_itself_is_refused() {
     let near = refusal(&[quad(10.0, 0.0, 2.0, 0, false), quad(10.0, 1.0, -2.0, 0, false)]);
     assert!(matches!(&near, KernelError::Invalid(m) if m.contains("sections 1 and 2, meet or pass through each other")), "{near:?}");
     let back = refusal(&[quad(10.0, 0.0, 2.0, 0, false), square(10.0, 30.0), square(14.0, 10.0)]);
-    assert!(matches!(&back, KernelError::Failed(m) if m.contains("pass through itself")), "{back:?}");
+    assert!(matches!(&back, KernelError::Failed(m) if m.contains("would pass through itself")), "{back:?}");
     let open = SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, 30.0), Vec3::new(9.0, 0.0, 31.0)])] });
     let open = refusal(&[quad(10.0, 0.0, 2.0, 0, false), open]);
     assert!(matches!(&open, KernelError::Invalid(m) if m.contains("section 2 is not closed")), "{open:?}");
+}
+
+/// An end that passes through the walls outside the sections' planes: from a 40 × 40 square of
+/// arcs, 8 up over two sides and 8 down over the others, to a flat 8 × 8 square 1 above its corners
+/// (sewn by hand a closed body of 661 mm³), and to one 3 above. Under a side that dips, the wall
+/// to the small square starts out flatter than the end over the loop: at the share v of the way
+/// up, over the middle of the side, it is at −8 (1 − v) + v, the end there about
+/// −8 (1 − 0.8 v)², higher by v (3.8 − 5.12 v). So the wall is under the end until v = 0.74, all
+/// of it below the first section's plane, where cuts between the two sections see nothing.
+#[test]
+fn an_end_that_passes_through_the_walls_below_the_first_section_is_refused() {
+    for z in [1.0, 3.0] {
+        let crossed = loft(&[arched(20.0, 0.0, 8.0), square(4.0, z)]).map(|(b, _)| measure(&b).unwrap().volume).unwrap_err();
+        assert!(matches!(&crossed, KernelError::Failed(m) if m.contains("would pass through itself")), "{z} above: {crossed:?}");
+        // The other way up, past the last section's plane.
+        let crossed = loft(&[square(4.0, -z), arched(20.0, 0.0, 8.0)]).map(|(b, _)| measure(&b).unwrap().volume);
+        let crossed = crossed.err().unwrap_or_else(|| panic!("{z} below: made"));
+        assert!(matches!(&crossed, KernelError::Failed(m) if m.contains("would pass through itself")), "{z} below: {crossed:?}");
+    }
+}
+
+/// The look for a crossing, stopped at its first check for a stop or a later one, says it was
+/// stopped, not that the solid is sound or that it is not.
+#[test]
+fn a_stopped_look_for_a_crossing_is_a_stop() {
+    let (b, _) = loft(&[quad(10.0, 0.0, 2.0, 0, false), quad(10.0, 30.0, 2.0, 0, false)]).unwrap();
+    let planes = [0.0, 30.0].map(|z| Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y });
+    let look = || crate::validity::passes_through_itself(&b, &planes, 24);
+    assert!(!look().unwrap());
+    for polls in [1, 10, 40] {
+        let (answer, spent) = solidcraft_smlib::stop::within_polls(polls, look);
+        assert!(spent && matches!(answer, Err(KernelError::Stopped(_))), "at {polls}: {answer:?}");
+    }
+}
+
+/// Sixty-four walls through ten sections 10 apart: a flat ring of 64 sides at each end and eight
+/// between whose corners go 1 up and 1 down in turn. The walls are upright, so the volume is the
+/// ring's area, ½ · 64 · 40² · sin(2π/64), times 90. It prints what the loft takes and what the
+/// look for a crossing takes of it.
+#[test]
+fn a_loft_of_many_walls_and_sections_is_checked_in_bounded_time() {
+    let at = |k: u32| std::f64::consts::TAU * f64::from(k % 64) / 64.0;
+    let corner = |k: u32| Vec2::new(40.0 * at(k).det_cos(), 40.0 * at(k).det_sin());
+    let ring = |z: f64, a: f64| -> SpaceLoftSection {
+        if a == 0.0 {
+            let plane = Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y };
+            return SpaceLoftSection::Planar { plane, segs: (0..64).map(|k| Seg2::Line { a: corner(k), b: corner(k + 1) }).collect() };
+        }
+        let p = |k: u32| Vec3::new(corner(k).x, corner(k).y, z + if k % 2 == 0 { a } else { -a });
+        SpaceLoftSection::Space(PointPath { pieces: (0..64).map(|k| PointPiece::Polyline(vec![p(k), p(k + 1)])).collect() })
+    };
+    let heights: Vec<f64> = (0..10).map(|k| 10.0 * f64::from(k)).collect();
+    let sections: Vec<SpaceLoftSection> = heights.iter().map(|z| ring(*z, if *z > 0.0 && *z < 90.0 { 1.0 } else { 0.0 })).collect();
+    let start = std::time::Instant::now();
+    let (b, _) = loft(&sections).unwrap();
+    let whole = start.elapsed();
+    let v = solid(&b, 66, 192, "64 walls");
+    let want = 0.5 * 64.0 * 1600.0 * at(1).det_sin() * 90.0;
+    assert!(close(v, want, 1e-6), "{v} vs {want}");
+    let planes: Vec<Plane> = heights.iter().map(|z| Plane { origin: Vec3::new(0.0, 0.0, *z), x: Vec3::X, y: Vec3::Y }).collect();
+    let start = std::time::Instant::now();
+    assert!(!crate::validity::passes_through_itself(&b, &planes, 24).unwrap());
+    eprintln!("64 walls through 10 sections: the loft {whole:?}, the look for a crossing {:?} of it", start.elapsed());
 }
