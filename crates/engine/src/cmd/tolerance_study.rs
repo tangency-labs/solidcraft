@@ -4,25 +4,33 @@
 //! Reads the request and writes the reply. The types and the check are
 //! [`solidcraft_feature_tolerance::study`]'s. A further kind of equation adds a variant to
 //! `StudyEquationInput` and an arm to [`equation`].
+//!
+//! A variable may also say how its production spreads (#36588). That adds a `spread` to the reply and
+//! changes nothing about the worst case or `satisfied`.
 
 use std::collections::BTreeMap;
 
+use cad_geom::process_spread::ProcessKind;
 use serde_json::Value;
 use solidcraft_feature_tolerance::study::{
-    self, Cause, ClosingDimension, ClosingResult, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES, Requirement, Study,
-    StudyRefusal, Term, Variable, Violation, equation::MAX_TERMS,
+    self, Cause, ClosingDimension, ClosingResult, ClosingSpread, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES,
+    NormalSpread, Process, RANGE_SIGMAS, Requirement, Shape, Study, StudyRefusal, Term, Variable, Violation, equation::MAX_TERMS,
 };
 
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
-    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyRequirement, StudyRequirementLimit,
-    StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
+    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyFailures, StudyProcessInput, StudyProcessKind,
+    StudyProcessReport, StudyProcessShape, StudyRequirement, StudyRequirementLimit, StudySpreadReport, StudyVariableInput, StudyVariableLimit,
+    StudyVarianceShare, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "tolerance.study.evaluate";
+
+/// Parts per million of a share.
+pub(super) const PPM: f64 = 1e6;
 
 const CONTRACT: TypedContract<ToleranceStudyParams> = TypedContract::new();
 
@@ -37,8 +45,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "variables: [{name, nominal: mm, tolerance?: ±mm | plus?/minus?: mm with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
-     → satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}]}]",
+    "variables: [{name, nominal: mm, tolerance?: ±mm | plus?/minus?: mm with sign (default 0), process?: {kind: normal, mean?: mm, sigma?: mm | sigma_level?: number (default 3)} | {kind: bounded, shape?: uniform|triangular, min?: mm, max?: mm} | {kind: limits_only} (default)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
+     → satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}], spread?: {mean_min, mean_max, sigma, range_sigmas, min, max, all_normal, limits_only, variance_shares: [{variable, share}], failures?: {below_ppm, above_ppm, outside_ppm}}}], processes: [{variable, kind, mean, sigma, min?, max?, from_limits}]",
 )];
 
 fn refused(why: StudyRefusal) -> EngineError {
@@ -54,7 +62,53 @@ fn variable(index: usize, input: &StudyVariableInput) -> Result<Variable> {
         (Some(_), ..) => return Err(refused("give `tolerance` or `plus`/`minus`, not both")),
         (None, plus, minus) => Limits { lower: minus.unwrap_or(0.0), upper: plus.unwrap_or(0.0) },
     };
-    Ok(Variable::new(name, input.nominal, limits))
+    let mut variable = Variable::new(name, input.nominal, limits);
+    if let Some(input) = &input.process {
+        variable.process = process(input).map_err(|why| refused(&format!("`process`: {why}")))?;
+    }
+    Ok(variable)
+}
+
+fn process(input: &StudyProcessInput) -> std::result::Result<Process, &'static str> {
+    Ok(match *input {
+        StudyProcessInput::LimitsOnly {} => Process::LimitsOnly,
+        StudyProcessInput::Normal { mean, sigma, sigma_level } => Process::Normal {
+            mean,
+            spread: match (sigma, sigma_level) {
+                (Some(_), Some(_)) => return Err("give `sigma` or `sigma_level`, not both"),
+                (Some(sigma), None) => NormalSpread::Sigma(sigma),
+                (None, Some(level)) => NormalSpread::Level(level),
+                (None, None) => NormalSpread::default(),
+            },
+        },
+        StudyProcessInput::Bounded { shape, min, max } => Process::Bounded {
+            shape: match shape {
+                Some(StudyProcessShape::Triangular) => Shape::Triangular,
+                Some(StudyProcessShape::Uniform) | None => Shape::Uniform,
+            },
+            min,
+            max,
+        },
+    })
+}
+
+/// The numbers the study uses for a variable's process, `None` when only its limits are known.
+pub(super) fn process_report(variable: &Variable) -> Option<StudyProcessReport> {
+    // Refused numbers were refused with the study.
+    let spread = variable.spread().ok()??;
+    Some(StudyProcessReport {
+        variable: variable.name.clone(),
+        kind: match spread.kind {
+            ProcessKind::Normal => StudyProcessKind::Normal,
+            ProcessKind::Uniform => StudyProcessKind::Uniform,
+            ProcessKind::Triangular => StudyProcessKind::Triangular,
+        },
+        mean: spread.mean,
+        sigma: spread.sigma,
+        min: spread.ends.map(|e| e.min),
+        max: spread.ends.map(|e| e.max),
+        from_limits: spread.from_limits,
+    })
 }
 
 /// The equation with its variables looked up by name. `row` names the closing dimension.
@@ -113,8 +167,24 @@ fn violation(v: &Violation, variables: &[Variable]) -> StudyViolation {
     }
 }
 
+fn spread_report(spread: &ClosingSpread, variables: &[Variable]) -> StudySpreadReport {
+    let name = |index: usize| variables.get(index).map(|v| v.name.clone());
+    StudySpreadReport {
+        mean_min: spread.mean.min,
+        mean_max: spread.mean.max,
+        sigma: spread.sigma,
+        range_sigmas: RANGE_SIGMAS,
+        min: spread.range.min,
+        max: spread.range.max,
+        all_normal: spread.all_normal,
+        limits_only: spread.limits_only.iter().filter_map(|&i| name(i)).collect(),
+        variance_shares: spread.shares.iter().filter_map(|s| Some(StudyVarianceShare { variable: name(s.variable)?, share: s.share })).collect(),
+        failures: spread.failures.map(|f| StudyFailures { below_ppm: f.below * PPM, above_ppm: f.above * PPM, outside_ppm: f.outside * PPM }),
+    }
+}
+
 fn report(dimension: &ClosingDimension, result: &ClosingResult, variables: &[Variable]) -> StudyClosingReport {
-    let ClosingResult { closing, violations } = result;
+    let ClosingResult { closing, violations, spread } = result;
     StudyClosingReport {
         name: dimension.name.clone(),
         nominal: closing.nominal,
@@ -135,6 +205,7 @@ fn report(dimension: &ClosingDimension, result: &ClosingResult, variables: &[Var
                 })
             })
             .collect(),
+        spread: spread.as_ref().map(|s| spread_report(s, variables)),
     }
 }
 
@@ -158,6 +229,7 @@ fn evaluate(_: &mut Session, p: &Value) -> Result<Value> {
     let reply = ToleranceStudyReply {
         satisfied: results.iter().all(|r| r.violations.is_empty()),
         closing_dimensions: study.closing_dimensions.iter().zip(&results).map(|(d, r)| report(d, r, &study.variables)).collect(),
+        processes: study.variables.iter().filter_map(process_report).collect(),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))

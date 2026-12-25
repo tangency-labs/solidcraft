@@ -1,7 +1,7 @@
 //! A study's input dimension.
 
 use super::refusal::name_refusal;
-use super::{Limit, Limits, VariableRefusal};
+use super::{Limit, Limits, Process, VariableRefusal};
 
 /// One dimension of a part, with its limits. Build it with [`Variable::new`], so that a later
 /// field with a neutral default breaks no caller.
@@ -12,12 +12,14 @@ pub struct Variable {
     pub name: String,
     pub nominal: f64,
     pub limits: Limits,
+    /// How its production spreads. [`Variable::new`] leaves it at [`Process::LimitsOnly`].
+    pub process: Process,
 }
 
 impl Variable {
     #[must_use]
     pub fn new(name: impl Into<String>, nominal: f64, limits: Limits) -> Self {
-        Self { name: name.into(), nominal, limits }
+        Self { name: name.into(), nominal, limits, process: Process::LimitsOnly }
     }
 
     /// The dimension's size at one of its limits.
@@ -40,6 +42,6 @@ impl Variable {
         if lower > upper {
             return Err(VariableRefusal::LimitsCrossed { lower, upper });
         }
-        Ok(())
+        self.spread().map(|_| ()).map_err(VariableRefusal::Process)
     }
 }

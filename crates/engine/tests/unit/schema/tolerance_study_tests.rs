@@ -31,6 +31,19 @@ fn tolerance_study_replies_with_its_schema() {
         assert!(r.get("param_warnings").is_none(), "{r}");
         session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &request(&requirement)).unwrap();
     }
+    // Every kind of process, and a spread with and without failure rates.
+    for (requirement, process) in [
+        (json!({"min": 0}), json!({"kind": "normal", "sigma": 0.003})),
+        (json!(null), json!({"kind": "bounded", "shape": "uniform", "min": 9.99})),
+        (json!({"max": 1}), json!({"kind": "limits_only"})),
+    ] {
+        let mut p = request(&requirement);
+        p["variables"][0]["process"] = process;
+        p["variables"][1]["process"] = json!({"kind": "normal"});
+        let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
+        assert!(r["closing_dimensions"][0]["spread"].is_object(), "{r}");
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+    }
     let mut misspelt = request(&json!({"min": 0}));
     misspelt["unit"] = json!("mm");
     let r = session_at(ParamCheck::Warn).execute("tolerance.study.evaluate", &misspelt).unwrap();

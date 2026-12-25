@@ -40,6 +40,31 @@ housing at 30.3 mm. The variable that moves the gap most comes first.
 - **`nominal_outside`** says that the nominal value is past the limit too, so tighter tolerances alone
   cannot meet the requirement.
 
+## How production spreads
+
+The limits of a drawing say which parts are accepted. A variable's `process` says which parts are
+made, and the two are kept apart: a process changes neither the worst case nor `satisfied`. Its values
+are sizes in mm.
+
+- **`{"kind": "normal"}`** is a normal distribution. Give the measured `mean` and `sigma`. Without them
+  the mean is the middle of the limits and the limits are 3 standard deviations (`sigma_level`) away.
+- **`{"kind": "bounded"}`** never leaves `min` to `max`, by default the limits. `shape` is `uniform` (the
+  default) or `triangular`.
+- **`{"kind": "limits_only"}`**, or no process, says that nothing but the limits is known.
+
+`processes` in the reply lists the numbers used. `from_limits` marks those that were assumed from the
+limits and not given.
+
+With `"process": {"kind": "normal"}` on both parts of the example, the gap gets a `spread`: σ is
+√(0.1² + 0.1333²) = 0.166667 mm, so 99.73 % of the gaps lie within ±3σ, from -0.1 to 0.9 mm. The insert
+makes 64 % of the variance and the housing 36 %. About 8,198 of a million gaps are below 0 and 159 above
+1 mm.
+
+A variable known only by its limits is counted at its worst: it moves the mean (`mean_min`, `mean_max`)
+by its whole range, and the failure rate on each side is the one at the worse end. `all_normal: false`
+says that other shapes took part, so the failure rate is an estimate. The variables are taken as
+independent of each other.
+
 A refusal names the row, counted from 0, and its name:
 ``closing_dimensions[0] (`Gap`): terms[1]: the study has no variable `Insrt` ``.
 

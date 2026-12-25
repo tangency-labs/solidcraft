@@ -109,6 +109,7 @@ pub mod simplify;
 pub mod sketch;
 pub mod space_section;
 pub mod split_curve;
+pub mod spread_sum;
 pub mod stepped_lines;
 pub mod strip;
 pub mod surf;

@@ -1,7 +1,7 @@
 //! The dimension a chain of variables closes with.
 
 use super::refusal::name_refusal;
-use super::{ClosingRefusal, Equation, EquationKind, Limit, Range, Requirement, Variable, Violation};
+use super::{ClosingRefusal, ClosingSpread, Equation, EquationKind, Limit, Range, Requirement, Variable, Violation};
 
 /// A dimension that results from others, such as a gap.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +48,8 @@ pub struct ClosingResult {
     /// The limits of the requirement that the worst case passes: none, one or both, the lower one
     /// first. Always empty without a requirement.
     pub violations: Vec<Violation>,
+    /// How it spreads in production, when at least one of its variables has a known process.
+    pub spread: Option<ClosingSpread>,
 }
 
 impl ClosingDimension {
@@ -61,6 +63,7 @@ impl ClosingDimension {
     pub(super) fn evaluate(&self, variables: &[Variable]) -> Result<ClosingResult, ClosingRefusal> {
         let closing = self.equation.closing(variables)?;
         let violations = self.requirement.map_or_else(Vec::new, |r| r.violations(&closing));
-        Ok(ClosingResult { closing, violations })
+        let spread = ClosingSpread::of(&closing, self.requirement, variables)?;
+        Ok(ClosingResult { closing, violations, spread })
     }
 }

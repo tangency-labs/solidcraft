@@ -21,6 +21,56 @@ pub struct StudyVariableInput {
     /// Lower deviation in mm, with its sign (`-0.05`). Default: 0.
     #[serde(default)]
     pub minus: Option<f64>,
+    /// How its production spreads. Default: only the limits are known.
+    #[serde(default)]
+    pub process: Option<StudyProcessInput>,
+}
+
+/// How the production of a dimension spreads. The limits say which parts are accepted, a process
+/// which parts are made: it changes neither the worst case nor `satisfied`. Its values are sizes in
+/// mm, not deviations.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StudyProcessInput {
+    /// Only the limits are known. No size within them is called likelier than another.
+    LimitsOnly {},
+    /// A normal distribution. It has no ends, so some parts fall outside the limits.
+    Normal {
+        /// Mean size. Default: the middle of the limits.
+        #[serde(default)]
+        mean: Option<f64>,
+        /// Measured standard deviation in mm. Cannot be combined with `sigma_level`.
+        #[serde(default)]
+        #[schemars(range(min = 0.0))]
+        sigma: Option<f64>,
+        /// Takes half the width of the limits as this many standard deviations. Default: 3. Above 0
+        /// and at most 12.
+        #[serde(default)]
+        #[schemars(schema_with = "super::tolerance_stack::sigma_schema")]
+        sigma_level: Option<f64>,
+    },
+    /// Never outside two ends, as after sorting.
+    Bounded {
+        /// Which sizes between the ends are likely. Default: uniform.
+        #[serde(default)]
+        shape: Option<StudyProcessShape>,
+        /// Smallest size made. Default: the lower limit.
+        #[serde(default)]
+        min: Option<f64>,
+        /// Largest size made. Default: the upper limit.
+        #[serde(default)]
+        max: Option<f64>,
+    },
+}
+
+/// Which sizes between its ends a bounded process makes.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyProcessShape {
+    /// All alike.
+    Uniform,
+    /// Mostly the middle, falling in a straight line to none at the ends.
+    Triangular,
 }
 
 /// One term of a linear equation.
@@ -147,6 +197,89 @@ pub struct StudyViolation {
     pub causes: Vec<StudyCause>,
 }
 
+/// The kind of a known process.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyProcessKind {
+    /// A normal distribution.
+    Normal,
+    /// Bounded, all sizes alike.
+    Uniform,
+    /// Bounded, mostly the middle.
+    Triangular,
+}
+
+/// The numbers used for one variable's process.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyProcessReport {
+    /// The variable's name.
+    pub variable: String,
+    /// Its distribution.
+    pub kind: StudyProcessKind,
+    /// Mean size in mm.
+    pub mean: f64,
+    /// Standard deviation in mm.
+    pub sigma: f64,
+    /// Smallest size made, in mm. Absent for a normal process, which has no ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    /// Largest size made, in mm. Absent for a normal process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    /// Whether a number was left out and taken from the drawing's limits: an assumption, not a
+    /// measurement.
+    pub from_limits: bool,
+}
+
+/// A variable's share of a closing dimension's variance.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyVarianceShare {
+    /// The variable's name.
+    pub variable: String,
+    /// 0 to 1. All shares add up to 1, or are 0 when nothing varies.
+    pub share: f64,
+}
+
+/// Expected failures in a million assemblies.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyFailures {
+    /// Below the requirement's `min`. 0 without one.
+    pub below_ppm: f64,
+    /// Above the requirement's `max`. 0 without one.
+    pub above_ppm: f64,
+    /// Either.
+    pub outside_ppm: f64,
+}
+
+/// How a closing dimension spreads, its variables independent of each other.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudySpreadReport {
+    /// Lowest mean in mm. Below `mean_max` only when `limits_only` names variables: each may sit
+    /// anywhere in its limits.
+    pub mean_min: f64,
+    /// Highest mean in mm.
+    pub mean_max: f64,
+    /// Standard deviation in mm of the variables with a process.
+    pub sigma: f64,
+    /// How many standard deviations `min` and `max` are beyond the mean.
+    pub range_sigmas: f64,
+    /// Lower end of the statistical range in mm, no lower than bounded processes allow.
+    pub min: f64,
+    /// Upper end of the statistical range in mm, no higher than bounded processes allow.
+    pub max: f64,
+    /// Whether every process is normal. If not, `failures` takes the sum as normal all the same and
+    /// is an estimate.
+    pub all_normal: bool,
+    /// The variables without a process.
+    pub limits_only: Vec<String>,
+    /// What each variable with a process adds to the variance, in the equation's order.
+    pub variance_shares: Vec<StudyVarianceShare>,
+    /// Expected failures; with `limits_only` variables the most there can be. Absent without a
+    /// requirement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failures: Option<StudyFailures>,
+}
+
 /// One evaluated closing dimension.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyClosingReport {
@@ -168,6 +301,9 @@ pub struct StudyClosingReport {
     pub violations: Vec<StudyViolation>,
     /// What each variable of the equation adds, in the equation's order.
     pub contributions: Vec<StudyContribution>,
+    /// How it spreads in production. Absent when none of its variables has a process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spread: Option<StudySpreadReport>,
 }
 
 /// `tolerance.study.evaluate`'s reply.
@@ -177,6 +313,8 @@ pub struct ToleranceStudyReply {
     pub satisfied: bool,
     /// The closing dimensions in the request's order.
     pub closing_dimensions: Vec<StudyClosingReport>,
+    /// The processes as used, in the request's order. Empty when it gives none.
+    pub processes: Vec<StudyProcessReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

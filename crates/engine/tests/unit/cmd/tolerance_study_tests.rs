@@ -146,3 +146,61 @@ fn a_refused_study_names_the_row_and_the_reason() {
     let e = refusal(&with("/closing_dimensions/0/requirement", json!({"min": 0, "maximum": 1})));
     assert!(e.contains("maximum"), "{e}");
 }
+
+/// The tracker's example of #36588: sigma 0.166667 mm, -0.1 to 0.9 mm, shares of 36 % and 64 %. The
+/// worst case and `satisfied` are the same with and without processes.
+#[test]
+fn normal_processes_give_the_gap_a_spread() {
+    let mut p = gap(0.3, 0.4, json!({"min": 0, "max": 1}));
+    let plain = run(&p);
+    assert_eq!(plain["processes"], json!([]));
+    assert!(plain["closing_dimensions"][0].get("spread").is_none(), "{plain:#}");
+    p["variables"][0]["process"] = json!({"kind": "normal"});
+    p["variables"][1]["process"] = json!({"kind": "normal", "sigma_level": 3});
+    let r = run(&p);
+    let d = &r["closing_dimensions"][0];
+    for key in ["satisfied", "min", "max", "violations"] {
+        assert_eq!(d[key], plain["closing_dimensions"][0][key], "{key}");
+    }
+    let spread = &d["spread"];
+    near(&spread["sigma"], 1.0 / 6.0);
+    near(&spread["min"], -0.1);
+    near(&spread["max"], 0.9);
+    near(&spread["variance_shares"][0]["share"], 0.36);
+    near(&spread["variance_shares"][1]["share"], 0.64);
+    assert_eq!(spread["failures"]["below_ppm"].as_f64().unwrap().round(), 8198.0);
+    assert_eq!(spread["failures"]["above_ppm"].as_f64().unwrap().round(), 159.0);
+    assert_eq!(r["processes"][1]["from_limits"], true);
+}
+
+#[test]
+fn a_measured_process_is_used_as_given() {
+    let mut p = gap(0.3, 0.4, json!({"min": 0}));
+    p["variables"][0]["process"] = json!({"kind": "normal", "mean": 30.1, "sigma": 0.02});
+    p["variables"][1]["process"] = json!({"kind": "bounded", "shape": "triangular", "min": 29.5, "max": 29.8});
+    let r = run(&p);
+    assert_eq!(r["processes"][0], json!({"variable": "Housing", "kind": "normal", "mean": 30.1, "sigma": 0.02, "from_limits": false}));
+    let insert = &r["processes"][1];
+    assert_eq!((&insert["kind"], &insert["min"], &insert["from_limits"]), (&json!("triangular"), &json!(29.5), &json!(false)));
+    // 30.1 - 29.65; the triangle's half width over sqrt 6.
+    let spread = &r["closing_dimensions"][0]["spread"];
+    near(&spread["mean_min"], 0.45);
+    near(&spread["sigma"], (0.02_f64.powi(2) + 0.15_f64.powi(2) / 6.0).sqrt());
+    assert_eq!(spread["all_normal"], false);
+
+    p["variables"][1]["process"] = json!({"kind": "limits_only"});
+    let r = run(&p);
+    assert_eq!(r["processes"].as_array().unwrap().len(), 1);
+    assert_eq!(r["closing_dimensions"][0]["spread"]["limits_only"], json!(["Insert"]));
+
+    for (process, why) in [
+        (json!({"kind": "normal", "sigma": 0.1, "sigma_level": 3}), "give `sigma` or `sigma_level`, not both"),
+        (json!({"kind": "normal", "sigma": -0.1}), "`sigma` must be finite and >= 0"),
+        (json!({"kind": "bounded", "min": 2, "max": 1}), "`min` (2) must be <= `max` (1)"),
+    ] {
+        p["variables"][1]["process"] = process;
+        assert_eq!(refusal(&p), format!("variables[1] (`Insert`): `process`: {why}"));
+    }
+    p["variables"][1]["process"] = json!({"kind": "normal", "sigm": 0.1});
+    assert!(refusal(&p).contains("sigm"));
+}

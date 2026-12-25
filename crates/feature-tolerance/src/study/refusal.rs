@@ -4,7 +4,7 @@
 use thiserror::Error;
 
 use super::equation::MAX_TERMS;
-use super::{MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_VARIABLES, RequirementRefusal};
+use super::{MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_VARIABLES, ProcessRefusal, RequirementRefusal};
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum StudyRefusal {
@@ -43,6 +43,8 @@ pub enum VariableRefusal {
     Limits,
     #[error("the lower limit ({lower}) must be <= the upper limit ({upper})")]
     LimitsCrossed { lower: f64, upper: f64 },
+    #[error("`process`: {0}")]
+    Process(ProcessRefusal),
 }
 
 /// Why a closing dimension is refused. An equation kind of its own may add its reasons here.

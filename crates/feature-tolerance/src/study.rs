@@ -6,6 +6,10 @@
 //! carry a [`Requirement`]. [`evaluate`] gives each closing dimension's nominal value and worst
 //! case, checks both limits of its requirement and names the variables behind each violated one.
 //!
+//! How a dimension comes out of production is a [`Process`], kept apart from its limits: limits say
+//! what a drawing allows, a process what is made. Where processes are known, a result also has a
+//! [`ClosingSpread`]. The worst case and the requirement check never read a process.
+//!
 //! Every length is in mm. Variables are named by their index here; names are for messages.
 //!
 //! # Adding to a study
@@ -15,9 +19,10 @@
 //! - **An equation kind** (an angle, a path in space): a file under `study/equation/` with a type
 //!   that implements [`EquationKind`], and one variant of [`Equation`]. A [`Closing`] is all that
 //!   [`evaluate`] and the requirement check read, so neither changes.
-//! - **A process kind, a temperature** or anything else about a variable: a module beside
+//! - **A temperature** or anything else about a variable: a module beside
 //!   [`variable`] with its own type, held by one new field of [`Variable`] that [`Variable::new`]
 //!   leaves neutral. Callers build variables with `new`, so none of them breaks.
+//! - **A process kind:** a variant of [`Process`] with its [`Spread`].
 //! - **A saved record:** the saved type lives in the crate that saves it, with its conversion to a
 //!   [`Study`]. The types here have no serialised form, so they can change without a format change.
 
@@ -26,15 +31,19 @@ use std::collections::BTreeMap;
 mod closing;
 pub mod equation;
 mod limits;
+mod process;
 mod refusal;
 mod requirement;
+mod spread;
 mod variable;
 
 pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};
 pub use equation::{Equation, EquationKind, Linear, Term};
 pub use limits::{Limit, Limits, Range};
+pub use process::{NormalSpread, Process, ProcessRefusal, Shape, Spread};
 pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, row, shown};
 pub use requirement::{Cause, Requirement, RequirementRefusal, Violation};
+pub use spread::{ClosingSpread, FailureRates, RANGE_SIGMAS, VarianceShare};
 pub use variable::Variable;
 
 /// Most variables of one study.
