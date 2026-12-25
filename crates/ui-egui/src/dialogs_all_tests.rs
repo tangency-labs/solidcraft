@@ -6108,7 +6108,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
     /// instead of adding it here. Living Hinge's Anchor takes fewer kinds until its command keeps
     /// the point picked. Align's sides take no component for bodies, which follow a frame on their
     /// own component only, and no sketch point for components. Free Move's fields take more: a body,
-    /// which has a frame of its own there, and a point of a 3D sketch curve.
+    /// which has a frame of its own there, and a sketch point kept with its sketch.
     const EXCEPTIONS: [&str; 8] = [
         "construct.plane.axis_point: Axis",
         "occurrence.align, frames: From",

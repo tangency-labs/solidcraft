@@ -88,6 +88,8 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
         Sel::Body { .. } => object_frame(app, pick)?,
         Sel::Occurrence { .. } | Sel::JointOrigin { .. } => shared()?,
         Sel::ConstructionPoint { name, feature: None } if s.origin_point(name).is_some() => shared()?,
+        // Its row in the Browser is a pick while its Origin folder is hidden, too.
+        Sel::Plane { name, feature: None } if s.origin_plane(name).is_some() => shared()?,
         Sel::Plane { name, feature } => {
             let pl = crate::dialogs::plane_of_pick(s, name, *feature)?;
             joints::frame_of(pl.origin, pl.normal(), Some(pl.x))?
@@ -235,7 +237,7 @@ pub(super) fn with_motion(mut p: Value, m: &Mat) -> Value {
 }
 
 /// Free Move's Pivot and Reference: a field for a frame, which here also takes a body (it has a
-/// frame of its own) and a point of a 3D sketch curve.
+/// frame of its own) and a sketch point kept with its sketch, as one of a 3D sketch curve is.
 pub(crate) fn input(label: &'static str) -> SelInput {
     let frame = SelInput::frame(label);
     SelInput { accept: frame.accept | BODIES | EXTERNAL_POINTS, ..frame }.tip("move.frame_pick")

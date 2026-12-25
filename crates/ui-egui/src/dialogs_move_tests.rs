@@ -2121,8 +2121,9 @@ fn free_move_takes_the_frames_align_takes() {
                 assert_eq!(items(window, i), std::slice::from_ref(&pick), "{} takes it", window.inputs[i].label);
             }
         }
-        let shared = crate::pick_frame::world(&h.app, &align.inputs[2], &pick).unwrap();
-        for m in [shared, picked_frame(&h.app, &d, &pick).unwrap()] {
+        let shared = crate::pick_frame::world(&h.app, &align.inputs[2], &pick);
+        for m in [shared, picked_frame(&h.app, &d, &pick)] {
+            let m = m.unwrap_or_else(|| panic!("no frame for {pick:?}"));
             assert!(apply_point(&m, Vec3::ZERO).dist(at) < 1e-7, "{pick:?}: {m:?}");
             assert!(z.is_none_or(|z| apply_vector(&m, Vec3::Z).dist(z) < 1e-7), "{pick:?}: {m:?}");
         }
@@ -5356,7 +5357,7 @@ fn the_free_move_pivot_takes_the_points_rotates_pivot_takes() {
         h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
         h.frames(2);
         let mut d = h.app.dialog.clone().unwrap();
-        assert!(matches!(items(&d, 1), [Sel::SketchPoint { .. } | Sel::ConstructionPoint { .. }]), "{:?}", items(&d, 1));
+        assert!(matches!(items(&d, 1), [Sel::ExternalSketchPoint { .. } | Sel::ConstructionPoint { .. }]), "{:?}", items(&d, 1));
         near(super::triad(&h.app, &d).unwrap().center, at);
         if let Kind::Move { rz, .. } = &mut d.kind {
             *rz = "90 deg".into();
