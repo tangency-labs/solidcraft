@@ -308,8 +308,8 @@ mod tests {
                 .unwrap();
         assert!((center - at(70.0 / 3.0)).len() < 1e-12);
         assert!((sum[0][0] - 1.5 * half[0][0]).abs() < 1e-6, "{sum:?}");
-        let far = 2000.0 * crate::det::powi(40.0 / 3.0, 2)
-            + 4000.0 * crate::det::powi(20.0 / 3.0, 2);
+        let far =
+            2000.0 * crate::det::powi(40.0 / 3.0, 2) + 4000.0 * crate::det::powi(20.0 / 3.0, 2);
         assert!((sum[1][1] - 1.5 * half[1][1] - far).abs() < 1e-6, "{sum:?}");
         assert_eq!(weighted_inertia(&[]), None);
         assert_eq!(
