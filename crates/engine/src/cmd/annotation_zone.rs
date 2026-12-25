@@ -27,6 +27,7 @@ use super::CommandSpec;
 use super::drawing_dimension::status_words;
 use crate::params::bad;
 use crate::schema::annotation_zone::{CoveredFace, MiddlePlane, ZoneDescription, ZoneFreedom, ZoneParams, ZoneResult, ZoneShapeWord};
+use crate::schema::component::OccurrencePath;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -46,9 +47,9 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(ZONE, "Inspect Toleranc
 const SAME_ANGLE: f64 = PARALLEL_ANGLE.to_degrees();
 
 /// Why a frame has no zone to describe, with the word its reply gives.
-struct NoZone {
-    status: &'static str,
-    why: String,
+pub(super) struct NoZone {
+    pub(super) status: &'static str,
+    pub(super) why: String,
 }
 
 impl NoZone {
@@ -73,10 +74,10 @@ impl NoZone {
 }
 
 /// Where a frame's face and datums are looked up.
-struct Place<'a> {
+pub(super) struct Place<'a> {
     /// The design, with the moves of its parts that aren't captured yet.
     doc: &'a Document,
-    model: &'a Model,
+    pub(super) model: &'a Model,
     /// The frame's component.
     component: u64,
     /// Where that component stands, for its own faces: the placement asked for, else the one the
@@ -88,46 +89,89 @@ struct Place<'a> {
 }
 
 /// A flat datum a frame names.
-struct FlatDatum<'a> {
+pub(super) struct FlatDatum<'a> {
     letters: &'a str,
-    face: FlatFace,
+    pub(super) face: FlatFace,
+}
+
+/// What a frame's zone is made from, found on the model.
+pub(super) struct ZoneParts<'a> {
+    /// The face the frame is on, by name.
+    named: &'a ModelFace,
+    /// That face where it stands.
+    pub(super) own: FlatFace,
+    /// The datums, primary first.
+    pub(super) datums: Vec<FlatDatum<'a>>,
+    /// The angle between the face and its first datum, 0 to 90 degrees; `None` without a datum.
+    angle: Option<f64>,
+    pub(super) held: Vec<ZoneFreedom>,
+    pub(super) free: Vec<ZoneFreedom>,
 }
 
 fn zone(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ZoneParams = crate::schema::read(ZONE, p)?;
     let id = request.frame;
     let doc = s.design_document();
-    let (plane, frame) = doc.annotations.frame(id).ok_or_else(|| bad(ZONE, format!("no feature control frame {id}")))?;
-    let path = request.occurrence.map(|path| path.0);
-    if let Some(path) = &path {
-        match doc.path_placement(path) {
-            Some((component, _)) if component == plane.component => {}
-            Some((component, _)) => {
-                return Err(bad(
-                    ZONE,
-                    format!("that occurrence places component {component}, and the frame belongs to component {}", plane.component),
-                ));
-            }
-            None => return Err(bad(ZONE, "that occurrence path is not in the design")),
-        }
-    }
-    let picked = match &frame.controls {
-        ModelControls::Face { face, .. } if doc.body_component(&face.body, face.origin_feature) == plane.component => Some(&face.path),
-        _ => None,
-    };
-    let place =
-        Place { doc: &doc, model: &s.model, component: plane.component, path: path.as_ref().or(picked).map(Vec::as_slice), asked: path.is_some() };
+    let (frame, place) = Place::of_frame(ZONE, &doc, &s.model, id, request.occurrence.as_ref())?;
     let (status, why, zone) = match place.describe(frame) {
         Ok(zone) => ("ok", None, Some(zone)),
         Err(none) => (none.status, Some(none.why), None),
     };
-    let datums = frame.datums.iter().map(|d| d.identifier.clone()).collect();
-    serde_json::to_value(ZoneResult { frame: id, status: status.into(), why, datums, zone }).map_err(EngineError::from)
+    serde_json::to_value(ZoneResult { frame: id, status: status.into(), why, datums: letters(frame), zone }).map_err(EngineError::from)
 }
 
-impl Place<'_> {
+/// The datums `frame` names, by letters, primary first.
+pub(super) fn letters(frame: &ModelFrame) -> Vec<String> {
+    frame.datums.iter().map(|d| d.identifier.clone()).collect()
+}
+
+impl<'a> Place<'a> {
+    /// The frame `id`, and where its face and datums are looked up: at `occurrence`, a placement of
+    /// its component, when that is given. `cmd` refuses a frame or a placement that isn't there.
+    pub(super) fn of_frame(
+        cmd: &str,
+        doc: &'a Document,
+        model: &'a Model,
+        id: u64,
+        occurrence: Option<&'a OccurrencePath>,
+    ) -> Result<(&'a ModelFrame, Place<'a>)> {
+        let (plane, frame) = doc.annotations.frame(id).ok_or_else(|| bad(cmd, format!("no feature control frame {id}")))?;
+        let asked = occurrence.map(|path| path.0.as_slice());
+        if let Some(path) = asked {
+            match doc.path_placement(path) {
+                Some((component, _)) if component == plane.component => {}
+                Some((component, _)) => {
+                    return Err(bad(
+                        cmd,
+                        format!("that occurrence places component {component}, and the frame belongs to component {}", plane.component),
+                    ));
+                }
+                None => return Err(bad(cmd, "that occurrence path is not in the design")),
+            }
+        }
+        let picked = match &frame.controls {
+            ModelControls::Face { face, .. } if doc.body_component(&face.body, face.origin_feature) == plane.component => Some(face.path.as_slice()),
+            _ => None,
+        };
+        Ok((frame, Place { doc, model, component: plane.component, path: asked.or(picked), asked: asked.is_some() }))
+    }
+
     /// The zone `frame` asks for here.
     fn describe(&self, frame: &ModelFrame) -> std::result::Result<ZoneDescription, NoZone> {
+        let ZoneParts { named, own, angle, held, free, .. } = self.parts(frame)?;
+        Ok(ZoneDescription {
+            shape: ZoneShapeWord::BetweenTwoPlanes,
+            width_mm: frame.zone.value_mm,
+            middle: MiddlePlane { point: own.middle.into(), normal: own.normal.into() },
+            angle_deg: angle.filter(|_| frame.characteristic == Characteristic::Angularity),
+            covers: CoveredFace { body: named.body.clone(), face: named.name.clone(), path: self.path.unwrap_or(&named.path).to_vec() },
+            held,
+            free,
+        })
+    }
+
+    /// The face and the datums of `frame` here, and what the datums hold of its zone.
+    pub(super) fn parts<'f>(&self, frame: &'f ModelFrame) -> std::result::Result<ZoneParts<'f>, NoZone> {
         use Characteristic::*;
         let standard = self.doc.annotations.standard_in_use(self.component, &self.doc.units);
         frame.frame(standard).validate().map_err(|e| NoZone::invalid(e.0))?;
@@ -162,15 +206,7 @@ impl Place<'_> {
             return Err(NoZone::invalid(format!("{needs}, and {} is at {}°", first.letters, (angle * 100.0).round() / 100.0)));
         }
         let (held, free) = freedoms(&own, &datums);
-        Ok(ZoneDescription {
-            shape: ZoneShapeWord::BetweenTwoPlanes,
-            width_mm: frame.zone.value_mm,
-            middle: MiddlePlane { point: own.middle.into(), normal: own.normal.into() },
-            angle_deg: angles.first().copied().filter(|_| frame.characteristic == Angularity),
-            covers: CoveredFace { body: face.body.clone(), face: face.name.clone(), path: self.path.unwrap_or(&face.path).to_vec() },
-            held,
-            free,
-        })
+        Ok(ZoneParts { named: face, own, datums, angle: angles.first().copied(), held, free })
     }
 
     /// The flat face `face` names here; `None` when it isn't flat. `what` is what the reason calls it.
@@ -192,7 +228,7 @@ impl Place<'_> {
 
     /// The flat face that the datum `named` is, for a zone along `own`. A datum of another shape, or
     /// one with a material modifier, gives a reason: what it holds isn't worked out yet.
-    fn flat_datum<'a>(&self, named: &'a DatumReference, own: &FlatFace) -> std::result::Result<FlatDatum<'a>, NoZone> {
+    fn flat_datum<'f>(&self, named: &'f DatumReference, own: &FlatFace) -> std::result::Result<FlatDatum<'f>, NoZone> {
         let letters = named.identifier.as_str();
         let unknown = |why: &str| NoZone::not_yet(format!("datum {letters} {why}: what it holds isn't worked out yet"));
         let mut found = self.doc.annotations.datums_of(self.component).filter(|d| d.letters == letters);
