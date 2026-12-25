@@ -155,6 +155,7 @@ mod tests {
     use super::*;
     use crate::surface_extend::{ExtendLimit, ExtendMode, ExtendOptions, extend_surface};
     use solidcore_record::{Plane, Seg2, Vec2};
+    use solidcraft_geom::prelude::*;
 
     const EDGE: [Vec3; 1] = [Vec3::new(0.0, 0.0, 10.0)];
     /// The plane y = 0, x across and z up (its normal is −Y).
