@@ -167,6 +167,7 @@ fn a_grazing_barrel_join_saved_by_0_69_0_reopens_as_saved_and_meshes() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/graze-cylinder-slope-join-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(opened.rechecking(), "the saved join must be rechecked");
     meshed_volume(&opened, want);
     let said = opened.settle_recheck(true);
     assert!(said.is_empty() && !opened.is_dirty(), "the same body: {said:?}");
