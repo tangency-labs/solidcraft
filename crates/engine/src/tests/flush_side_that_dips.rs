@@ -248,14 +248,15 @@ fn a_box_cut_by_a_side_that_rises_before_it_dips_is_not_refused() {
     assert!(volume.as_ref().is_ok_and(|v| (v - 140.061494380979).abs() < 2e-6), "{volume:?}");
 }
 
-/// #37415: a plate whose lower side waves through the box's top at a clear angle, joined to the box
-/// and cut by it. Each came out with one rise or dip of the side lost, 0.0085 and 0.138 mm³ too large:
+/// #37415: a plate whose lower side waves through the box's top at a clear angle, joined to the box,
+/// to the box and a peg that stands 2 mm out of it (1 x 2 x 4 mm more) at once, and cut by a box. The
+/// first join and the cut came out with a rise or dip of the side lost, 0.0085 and 0.138 mm³ too large:
 /// the body was held against a side's dips only where the side met the face all but flush. Right or
 /// refused, but not wrong. The volumes are the integrals of the splines.
 #[test]
 fn a_side_that_waves_through_a_face_loses_no_rise_without_a_word() {
-    let (joined, cut) = solidcraft_kernel::rigor::following_designs(|| {
-        let joined = combined(&[
+    let (joined, all_joined, cut) = solidcraft_kernel::rigor::following_designs(|| {
+        let plate_and_box = [
             (
                 "sketch.create",
                 json!({"plane": {"origin": [-25.093478921666794, -12.18145253815144, 11.594475900296132], "x_dir": [0.9445348952283061, -0.2496736284915601, 0.21334692623028606], "y_dir": [0.2555574545637114, 0.9667938701796348, 0.0]}, "name": "S"}),
@@ -274,8 +275,20 @@ fn a_side_that_waves_through_a_face_loses_no_rise_without_a_word() {
             ("sketch.rectangle.two_point", json!({"p0": [-1, -5], "p1": [12.0, 0]})),
             ("sketch.finish", json!({})),
             ("solid.extrude", json!({"sketch": "Q", "distance": 4.0, "operation": "new", "body_name": "Box"})),
-            ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "join"})),
-        ]);
+        ];
+        let join = ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "join"}));
+        let joined = combined(&[&plate_and_box[..], &[join]].concat());
+        let with_a_peg = [
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [-24.887216421165686, -12.235974935557843, 10.617499396449652], "x_dir": [0.9445348952283061, -0.2496736284915601, 0.21334692623028606], "y_dir": [0.2555574545637114, 0.9667938701796348, 0.0]}, "name": "R"}),
+            ),
+            ("sketch.rectangle.two_point", json!({"p0": [0, -7], "p1": [1, -4]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "R", "distance": 4.0, "operation": "new", "body_name": "Peg"})),
+            ("solid.combine", json!({"target": "Plate", "tools": ["Box", "Peg"], "operation": "join"})),
+        ];
+        let all_joined = combined(&[&plate_and_box[..], &with_a_peg].concat());
         let cut = combined(&[
             (
                 "sketch.create",
@@ -297,9 +310,9 @@ fn a_side_that_waves_through_a_face_loses_no_rise_without_a_word() {
             ("solid.extrude", json!({"sketch": "Q", "distance": 10.0, "operation": "new", "body_name": "Box"})),
             ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "cut"})),
         ]);
-        (joined, cut)
+        (joined, all_joined, cut)
     });
-    for (volume, want) in [(joined, 325.7410388840242), (cut, 287.2782756878351)] {
+    for (volume, want) in [(joined, 325.7410388840242), (all_joined, 333.7410388840242), (cut, 287.2782756878351)] {
         assert!(volume.as_ref().map_or(true, |v| (v - want).abs() < 2e-5), "{volume:?} for {want}");
     }
 }

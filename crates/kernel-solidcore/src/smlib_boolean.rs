@@ -124,7 +124,25 @@ mod smlib {
             let (sa, sb, whole) = (a.smlib()?, b.smlib()?, result.map(Body::smlib).transpose()?);
             sa.refuting_point(&sb, kind(op), whole.as_deref(), dips).map_err(|e| failed("operation", e))
         };
-        match at() {
+        wrong_at(at())
+    }
+
+    /// [`refuted`] of `result`, the union of all of `bodies`.
+    fn union_refuted(bodies: &[&Body], result: &Body, dips: &[[f64; 3]]) -> Option<KernelError> {
+        if dips.is_empty() {
+            return None;
+        }
+        let at = || -> Result<Option<[f64; 3]>> {
+            let (all, whole) = (bodies.iter().map(|b| b.smlib()).collect::<Result<Vec<_>>>()?, result.smlib()?);
+            let all: Vec<&solidcraft_smlib::Brep> = all.iter().map(|b| &**b).collect();
+            whole.refuting_point_of_union(&all, dips).map_err(|e| failed("operation", e))
+        };
+        wrong_at(at())
+    }
+
+    /// The refusal of a body found wrong `at` a point, or the stop where the work was stopped.
+    fn wrong_at(at: Result<Option<[f64; 3]>>) -> Option<KernelError> {
+        match at {
             Ok(at) => at.map(|[x, y, z]| {
                 KernelError::Failed(format!(
                     "SMLib boolean: operation: the result is wrong at ({x}, {y}, {z}), where a side of one body dips through a face of the other and runs flush with it nearby: an intersection was missed"
@@ -338,7 +356,12 @@ mod smlib {
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = || {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
-            solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
+            solidcore_ops::session::settling_splits_held(
+                || union_all_as_read(bodies),
+                |r| stands(r.as_ref().map(Some)) && !lost(r),
+                whole,
+                |r, dips| union_refuted(bodies, r.as_ref().ok()?, dips).map(Err),
+            )
         };
         let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
