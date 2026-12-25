@@ -82,6 +82,13 @@ impl OpenSteps {
         let signed = file.signed;
         // The app's open: another build's model is taken as it is, as a window's `doc.open` takes it.
         let has_model = saved.is_some() || signed || !super::reuse_kept(p)?;
+        let checked = OpenChecks {
+            report: if verify { file.report } else { None },
+            chain: chain.clone(),
+            link_warning: super::super::design_link::component_link_open_warning(&doc, path),
+        };
+        let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
+        let linked = super::restore_linked_inputs(&mut doc, Some(path), validation, which);
         let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), has_model, true, &mut doc, validation);
         let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
@@ -96,14 +103,6 @@ impl OpenSteps {
         // Another build's saved model is taken as it is, as a window's `doc.open` takes it.
         let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken();
         let (saved, file_stale, taken) = if taken { (None, None, file.stale) } else { (saved, file.stale, None) };
-        let checked = OpenChecks {
-            report: if verify { file.report } else { None },
-            chain: chain.clone(),
-            link_warning: super::super::design_link::component_link_open_warning(&doc, path),
-        };
-        super::super::component_link::resolve_design_links(&mut doc, Some(path));
-        let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
-        let linked = super::super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, which);
         // A cache another build computed is shown while the design is evaluated, as `doc.open`
         // gives it; for a signed file, whose signature does not cover a cache, the cache it keeps
         // is only shown so.
@@ -156,8 +155,8 @@ impl OpenSteps {
             linked_bodies,
             provisional,
             stale,
-            // Kept again only when this open evaluates the design.
-            kept: kept.filter(|_| !reused),
+            // Settlement can update a model this build kept with old cap names.
+            kept: kept.filter(|_| !kept_stale),
             taken,
             kept_stale,
             names,
@@ -245,7 +244,7 @@ impl OpenSteps {
             None
         } else {
             let saved = self.stale.as_ref().or(self.taken.as_ref()).or(self.names.as_ref());
-            OpenedEvaluation::settle(&mut opened, self.kept.filter(|_| evaluated), saved, &mut self.linked)
+            OpenedEvaluation::settle(&mut opened, self.kept, saved, &mut self.linked)
         };
         // Another build's model that could not be taken after all (another check mode): the
         // design was evaluated here, and is compared with it as an open that rebuilt first is.

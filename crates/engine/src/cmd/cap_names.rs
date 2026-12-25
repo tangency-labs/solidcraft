@@ -8,9 +8,9 @@ use crate::Session;
 
 /// Rename them in `s`, just opened, or after a command for those an open could not settle (of an
 /// extrude that was suppressed, say). It is no unsaved change and no undo step, and it is kept only
-/// where the design comes out the same with the new names.
-pub(crate) fn settle(s: &mut Session) {
-    let Some(doc) = solidcraft_doc::old_cap_names::renamed(&s.doc, &s.model) else { return };
+/// where the design comes out the same with the new names. Returns whether a rename was kept.
+pub(crate) fn settle(s: &mut Session) -> bool {
+    let Some(doc) = solidcraft_doc::old_cap_names::renamed(&s.doc, &s.model) else { return false };
     let clean = !s.document_differs();
     let before = (s.doc.clone(), s.model.clone());
     s.set_doc(doc);
@@ -18,12 +18,13 @@ pub(crate) fn settle(s: &mut Session) {
     if !same(&before.1, &s.model) {
         (s.doc, s.model) = before;
         s.refresh();
-        return;
+        return false;
     }
     if clean {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();
     }
+    true
 }
 
 /// Whether two evaluations of one design fail at the same features and leave the same bodies.

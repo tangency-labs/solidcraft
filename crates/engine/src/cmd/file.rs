@@ -2730,15 +2730,14 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // The model this build kept the last time it had to rebuild this design, when the file keeps
     // none it can take ([`OpenedEvaluation`]).
     let has_model = file.model.is_some() || file.signed || !reuse_kept(p)?;
-    let kept = OpenedEvaluation::find(path, file.content.as_deref(), has_model, windowed, &mut doc, s.validation());
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
         link_warning: super::design_link::component_link_open_warning(&doc, path),
     };
-    super::component_link::resolve_design_links(&mut doc, Some(path));
     let which = super::component_link::LinkedRead::read(p, "doc.open")?;
-    let mut linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
+    let mut linked = restore_linked_inputs(&mut doc, Some(path), s.validation(), which);
+    let kept = OpenedEvaluation::find(path, file.content.as_deref(), has_model, windowed, &mut doc, s.validation());
     let kept_current = kept.as_ref().is_some_and(|k| k.model.is_some() && k.current);
     // The file's cache from another build is used below only when this build kept no model for
     // the design, or did not take it: it is read then (#29815).
@@ -2854,6 +2853,18 @@ pub(super) fn reuse_kept(p: &Value) -> Result<bool> {
     }
 }
 
+/// Restore omitted imports before matching picks against a kept model. Their inputs are
+/// part of the feature fingerprints checked by [`OpenedEvaluation::find`].
+fn restore_linked_inputs(
+    doc: &mut Document,
+    path: Option<&str>,
+    validation: solidcraft_kernel::Validation,
+    which: super::component_link::LinkedRead,
+) -> Vec<String> {
+    super::component_link::resolve_design_links(doc, path);
+    super::component_link::read_left_out_bodies(doc, path, validation, which)
+}
+
 /// The folder in the local import cache ([`import_cache`]) that keeps the models of designs
 /// opened here ([`OpenedEvaluation`]), so they never push the imports out, nor these them.
 const OPENED_DESIGNS: &str = "opened-designs";
@@ -2933,15 +2944,18 @@ impl OpenedEvaluation {
         saved: Option<&solidcraft_doc::SavedModel>,
         warnings: &mut Vec<String>,
     ) -> Option<KeepOpened> {
-        super::cap_names::settle(opened);
-        let keep = kept.and_then(|k| k.prepare(opened));
+        let caps_settled = super::cap_names::settle(opened);
+        let keep = kept.and_then(|k| k.prepare(opened, caps_settled));
         warnings.extend(super::piece_names::settle_pieces(opened, saved));
         keep
     }
 
     /// Keep a model evaluated here, unless cancelled partway through its timeline.
-    fn prepare(self, opened: &Session) -> Option<KeepOpened> {
-        if self.model.is_some() || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
+    fn prepare(self, opened: &Session, caps_settled: bool) -> Option<KeepOpened> {
+        // A model this build kept before settlement still has the old fingerprints.
+        // The stepped open takes the model out of the entry, leaving `current` set.
+        let keep = if self.current { caps_settled } else { self.model.is_none() };
+        if !keep || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
             return None;
         }
         let (saved, pending) = saved_geometry_now(opened, &opened.doc)?;
@@ -4227,9 +4241,12 @@ impl Session {
             .into_iter()
             .chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
             .collect();
+        for warning in restore_linked_inputs(&mut doc, Some(path), validation, super::component_link::LinkedRead::All) {
+            log::warn!("{path}: {warning}");
+        }
         let kept = key.as_deref().and_then(|key| OpenedEvaluation::find(path, Some(key), false, false, &mut doc, validation));
         let model = saved.as_ref().filter(|_| reuse).or_else(|| kept.as_ref()?.model.as_ref());
-        let mut opened = Self::opened_at_validating(doc, model, Some(path), validation);
+        let mut opened = Self::opened_validating(doc, model, validation).located(Some(path));
         // Only its pieces' names are taken from an older build's model (#37253).
         let stale = if opened.doc.pieces_named_before { solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model) } else { None };
         if let Some(keep) = OpenedEvaluation::settle(&mut opened, kept, stale.as_ref(), &mut warnings) {
@@ -4333,8 +4350,7 @@ impl Session {
         validation: solidcraft_kernel::Validation,
         which: super::component_link::LinkedRead,
     ) -> (Self, Vec<String>) {
-        super::component_link::resolve_design_links(&mut doc, path);
-        let warnings = super::component_link::read_left_out_bodies(&mut doc, path, validation, which);
+        let warnings = restore_linked_inputs(&mut doc, path, validation, which);
         (Self::opened_validating(doc, saved, validation).located(path), warnings)
     }
 
@@ -10850,6 +10866,97 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(again.model.recomputed, 0);
         assert_eq!(again.doc.features, first.doc.features);
         assert_eq!(volumes(&again), volumes(&first));
+    }
+
+    fn post_with_old_cap_pick() -> Document {
+        let bytes = include_bytes!("../tests/fixtures/two-sided-caps-0.18.2.sc");
+        let mut doc = solidcraft_io::read_design_with_model(bytes).unwrap().0;
+        doc.features.retain(|f| (9..=11).contains(&f.id));
+        assert!(!doc.feature(11).unwrap().old_cap_names.is_empty());
+        doc
+    }
+
+    #[test]
+    fn an_old_cap_pick_reopens_with_linked_bodies_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("part.sc");
+        let path = dir.path().join("assembly.sc");
+        let mut source = Session::default();
+        source.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        source.execute("file.save", &json!({"path": part})).unwrap();
+        let post = post_with_old_cap_pick();
+        let mut assembly = Session::opened(post.clone(), None);
+        assembly.execute("component.insert_design", &json!({"path": part})).unwrap();
+        assembly.execute("file.save", &json!({"path": path, "linked_bodies": false})).unwrap();
+        // Inserting the link settled the pick. Put the original pick back in the file.
+        let mut doc = solidcraft_io::read_design_with_model(&std::fs::read(&path).unwrap()).unwrap().0;
+        assert!(doc.linked_bodies_left_out);
+        doc.feature_mut(11).unwrap().clone_from(post.feature(11).unwrap());
+        let bytes = solidcraft_io::write_design_container(&doc).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let params = json!({"path": path});
+        let open = || {
+            let mut s = Session::default();
+            s.execute("doc.open", &params).unwrap();
+            s
+        };
+        let first = open();
+        assert!(first.model.recomputed > 0);
+        assert_eq!(first.model.state().bodies.len(), 2);
+        assert!(first.doc.feature(11).unwrap().old_cap_names.is_empty());
+        let validation = first.validation();
+        let steps = super::open_steps::OpenSteps::start(&params, validation).unwrap().unwrap();
+        assert!(steps.done());
+        let mut stepped = Session::default();
+        steps.finish(&mut stepped).unwrap();
+        let headless = Session::opened_container_at(&bytes, path.to_str().unwrap(), validation, true).unwrap().0;
+        for reopened in [open(), stepped, headless] {
+            assert_eq!(reopened.model.recomputed, 0);
+            assert_eq!(reopened.doc.feature(11), first.doc.feature(11));
+            assert_eq!(volumes(&reopened), volumes(&first));
+            assert!(!reopened.is_dirty());
+        }
+    }
+
+    #[test]
+    fn an_old_cap_pick_replaces_a_model_cached_before_settlement() {
+        let dir = tempfile::tempdir().unwrap();
+        let validation = solidcraft_kernel::Validation::default();
+        let before = Session::opened_at(post_with_old_cap_pick(), None, None);
+        let bytes = solidcraft_io::write_design_container(&before.doc).unwrap();
+        let saved = before.model.saved(&before.doc).unwrap();
+        for name in ["command.sc", "stepped.sc", "headless.sc"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let path = path.to_str().unwrap();
+            let (mut doc, _, key) = solidcraft_io::read_design_for_rebuild(&bytes, true).unwrap();
+            let kept = OpenedEvaluation::find(path, key.as_deref(), false, false, &mut doc, validation).unwrap();
+            kept.cache.write(&kept.key, &before.doc, &saved, &json!({})).unwrap();
+            let (_, current, checked) = kept.cache.read_design_with_model(&kept.key).unwrap();
+            assert!(current && checked.is_current(&doc));
+            let params = json!({"path": path});
+            let mut opened = Session::default();
+            match name {
+                "stepped.sc" => {
+                    let steps = super::open_steps::OpenSteps::start(&params, validation).unwrap().unwrap();
+                    assert!(steps.done());
+                    steps.finish(&mut opened).unwrap();
+                }
+                "headless.sc" => opened = Session::opened_container_at(&bytes, path, validation, true).unwrap().0,
+                _ => {
+                    opened.execute("doc.open", &params).unwrap();
+                }
+            }
+            assert!(opened.doc.feature(11).unwrap().old_cap_names.is_empty());
+            assert!(opened.model.recomputed > 0);
+            for _ in 0..2 {
+                let mut again = Session::default();
+                again.execute("doc.open", &params).unwrap();
+                assert_eq!(again.model.recomputed, 0, "{name}");
+                assert_eq!(again.doc.feature(11), opened.doc.feature(11));
+                assert!(!again.is_dirty());
+            }
+        }
     }
 
     /// A window opening a design another day's build saved (another source digest, commit and
