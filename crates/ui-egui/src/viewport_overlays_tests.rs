@@ -259,6 +259,59 @@ fn details_record_scope_preserves_mixed_limits_and_stale_targets_never_move_came
     assert!(crate::viewport_details::description(&h.app, &effect).findings.iter().all(|row| !row.target));
 }
 
+/// Zebra's card (#39291): the pattern is a choice in it, the light shows for the isophotes only,
+/// and each edit keeps the other settings.
+#[test]
+fn zebra_details_switch_the_pattern_and_place_the_light() {
+    use crate::ui_kit::{DetailEvent, DetailValue as V};
+    use solidcraft_engine::SurfaceAnalysis;
+    use solidcraft_engine::geom::Vec3;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    let undo = h.app.session.undo.len();
+    h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
+    h.frames(3);
+    let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+    h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+    h.frames(3);
+    let settings = |h: &Harness| -> Vec<(String, V)> {
+        let effect = h.app.session.status_items().remove(0);
+        crate::viewport_details::description(&h.app, &effect).settings.into_iter().map(|field| (field.id, field.value)).collect()
+    };
+    let ids = |h: &Harness| settings(h).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    let drawn = |field: &str| crate::scenario::rect_of(&format!("details:field:{field}")).is_some();
+    let zebra = |light| Some(SurfaceAnalysis::Zebra { stripes: 14.5, light });
+    assert_eq!(ids(&h), ["pattern", "stripes"]);
+    assert!(drawn("pattern") && drawn("stripes") && !drawn("light"));
+
+    // Choosing an entry of the dropdown sends the choice with its index.
+    let pick = |h: &mut Harness, selected: usize| {
+        let Some((_, V::Choice { options, .. })) = settings(h).into_iter().find(|(id, _)| id == "pattern") else { panic!("a choice") };
+        assert_eq!(options, ["Reflection", "Isophotes"]);
+        crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("pattern".into(), V::Choice { selected, options }));
+        h.frames(3);
+    };
+    pick(&mut h, 1);
+    assert_eq!(h.app.session.analysis, zebra(Some(Vec3::Z)), "the light starts along Z and the stripes stay");
+    assert_eq!(ids(&h), ["pattern", "light", "stripes"]);
+    assert!(drawn("pattern") && drawn("light") && drawn("stripes"));
+
+    let along_x = V::Axis { value: [1.0, 0.0, 0.0], current: "X".into() };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("light".into(), along_x));
+    assert_eq!(h.app.session.analysis, zebra(Some(Vec3::X)));
+    let more = V::Slider { value: 20.0, min: 1.0, max: 200.0 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("stripes".into(), more));
+    assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 20.0, light: Some(Vec3::X) }), "the light stays");
+    let fewer = V::Slider { value: 14.5, min: 1.0, max: 200.0 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("stripes".into(), fewer));
+
+    pick(&mut h, 0);
+    assert_eq!(h.app.session.analysis, zebra(None));
+    assert!(drawn("pattern") && !drawn("light"));
+    assert_eq!(h.app.session.undo.len(), undo, "a view setting makes no undo step");
+}
+
 #[test]
 fn modern_details_cards_open_focus_suspend_and_close_before_effects() {
     for (command, params, field) in [
@@ -329,7 +382,7 @@ fn details_native_value_edits_run_real_commands_without_design_history() {
         h.frames(3);
         let value = match h.app.session.status_items()[0].setting {
             solidcraft_engine::status_items::StatusSetting::Draft { angle_deg, .. } => angle_deg,
-            solidcraft_engine::status_items::StatusSetting::Zebra { stripes } => stripes,
+            solidcraft_engine::status_items::StatusSetting::Zebra { stripes, .. } => stripes,
             solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
             _ => panic!("real edited setting expected"),
         };
@@ -530,7 +583,7 @@ fn details_outside_close_returns_live_owner_focus_and_replacement_reconciles() {
     h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
     h.frames(3);
     assert!(h.app.viewport_status.open_key.is_none());
-    assert!(matches!(h.app.session.analysis,Some(solidcraft_engine::SurfaceAnalysis::Zebra{stripes}) if stripes==14.5));
+    assert!(matches!(h.app.session.analysis,Some(solidcraft_engine::SurfaceAnalysis::Zebra{stripes, ..}) if stripes==14.5));
     assert!(crate::scenario::rect_of("viewport_status:card").is_none());
 }
 
@@ -2141,6 +2194,7 @@ fn live_analysis_status_uses_session_settings_and_declared_clear_without_history
     let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
     for (command, params, expected, key) in [
         ("inspect.zebra", json!({"stripes":14.5}), "14.5 stripes", false),
+        ("inspect.zebra", json!({"stripes":14.5,"pattern":"isophote"}), "Isophotes · 14.5 stripes", false),
         ("inspect.draft", json!({"pull":[0,0,1],"angle":7.5}), "Z · 7.5°", true),
         ("inspect.environment_map", json!({}), "", false),
         ("inspect.accessibility", json!({"direction":[0,0,1]}), "from Z", true),

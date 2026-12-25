@@ -846,6 +846,16 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
     var n = normalize(i.n);
     if (dot(n, v) < 0.0) { n = -n; }
     let lit = 0.55 + 0.45 * max(dot(n, v), 0.0);
+    if (u.ana.x < 1.5 && u.ana.w > 0.5) {
+        // Isophotes: bands of equal angle between the surface and the light along `pull`. They
+        // follow the normal alone, so they stay where they are as the view turns. Each band lies
+        // evenly about its whole number, so `n` and `-n` (a face seen from behind) read the same,
+        // and a face square to the light or along it lies in the middle of a band.
+        let x = dot(n, u.pull.xyz) * u.ana.y * 0.5;
+        // On the edge between two bands a flat face is white, whichever way rounding turns (#2153).
+        let c = select(0.08, 0.95, abs(x - round(x)) < 0.5 * u.ana.z + 1e-4);
+        return out_color(vec4<f32>(vec3<f32>(c), 1.0));
+    }
     if (u.ana.x < 1.5) {
         // Reflections of light bars along `pull` (upright, +Z, standing around the viewer by
         // default): the stripe follows the reflected ray's direction across the bars.

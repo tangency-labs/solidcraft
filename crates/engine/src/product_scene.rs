@@ -153,7 +153,7 @@ mod tests {
         }
         s.selection = vec![Sel::Body { name: first.meshes[0].name.clone() }];
         s.section = vec![crate::SectionPlane { id: 1, origin: Vec3::ZERO, normal: Vec3::X }];
-        s.analysis = Some(crate::SurfaceAnalysis::Zebra { stripes: 10.0 });
+        s.analysis = Some(crate::SurfaceAnalysis::Zebra { stripes: 10.0, light: None });
         let after = extract(&s).unwrap();
         for (a, b) in first.meshes.iter().zip(&after.meshes) {
             assert!(Arc::ptr_eq(&a.mesh, &b.mesh));

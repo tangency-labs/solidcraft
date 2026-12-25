@@ -1,11 +1,12 @@
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
-use super::{AnalysisParams, OverhangParams, OverhangReportParams};
+use super::{AnalysisParams, OverhangParams, OverhangReportParams, ZebraLight, ZebraParams, ZebraPattern};
 use crate::Session;
 use crate::schema::input_schema_for;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors};
 use crate::status_items::StatusSetting;
+use crate::{ParamCheck, SurfaceAnalysis};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
@@ -15,6 +16,76 @@ fn schemas_and_the_key_check_agree() {
 #[test]
 fn strict_keeps_todays_errors() {
     assert_strict_keeps_todays_errors(&[("inspect.analysis", json!({"off": "yes"})), ("inspect.analysis", json!({"off": 1}))]);
+}
+
+/// Zebra's isophotes are a choice within Zebra: without `pattern` the command shades, answers and
+/// describes itself as it always has.
+#[test]
+fn zebra_shows_isophotes_only_when_asked() {
+    use solidcraft_viewport::AnalysisMode;
+    assert_keys(input_schema_for::<ZebraParams>(), &["clear", "light", "pattern", "stripes"]);
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 12, "width": 10, "height": 8})).unwrap();
+    let undo = s.undo.len();
+
+    for params in [json!({}), json!({"pattern": "reflection"}), json!({"pattern": null, "light": null}), json!({"stripes": 12})] {
+        let reply = s.execute("inspect.zebra", &params).unwrap();
+        assert_eq!(reply["analysis"], json!({"type":"zebra","stripes":12.0}), "{params}");
+        assert_eq!(s.analysis_mode(), Some(AnalysisMode::Zebra { stripes: 12.0, direction: cad_values::Vec3::Z, width: 0.5 }), "{params}");
+        assert_eq!(serde_json::to_value(&s.status_items()[0].setting).unwrap(), json!({"type":"zebra","stripes":12.0}), "{params}");
+    }
+
+    let z = cad_values::Vec3::Z;
+    for (light, direction) in [
+        (json!(null), z),
+        (json!({"direction": "Z"}), z),
+        (json!({"direction": [0, 0, 1e300]}), z),
+        (json!({"direction": [0, -3, 4]}), cad_values::Vec3::new(0.0, -0.6, 0.8)),
+    ] {
+        let params = json!({"pattern": "isophote", "light": light, "stripes": 20});
+        let reply = s.execute("inspect.zebra", &params).unwrap();
+        let Some(AnalysisMode::Isophotes { stripes, light }) = s.analysis_mode() else { panic!("{params}: {:?}", s.analysis_mode()) };
+        assert!(stripes == 20.0 && (light - direction).length() < 1e-12, "{params}: {stripes} {light:?}");
+        let at: [f64; 3] = light.into();
+        assert_eq!(reply["analysis"], json!({"type":"zebra","stripes":20.0,"pattern":"isophote","light":{"direction":at}}), "{params}");
+        let setting = StatusSetting::Zebra { stripes: 20.0, pattern: ZebraPattern::Isophote, light: Some(ZebraLight { direction: at }) };
+        assert_eq!(s.status_items()[0].setting, setting, "{params}");
+    }
+    assert_eq!(s.undo.len(), undo, "a view setting makes no undo step");
+
+    // A session's state saved before the isophotes reads as the reflection it was.
+    let old: SurfaceAnalysis = serde_json::from_value(json!({"type": "zebra", "stripes": 9.0})).unwrap();
+    assert_eq!(old, SurfaceAnalysis::Zebra { stripes: 9.0, light: None });
+}
+
+/// What Zebra can't show is refused by name in every checking mode, and the analysis that is on
+/// stays on.
+#[test]
+fn zebra_refuses_a_pattern_or_light_it_does_not_have() {
+    let cases = [
+        (json!({"pattern": "highlight"}), "`pattern`"),
+        (json!({"pattern": 3}), "`pattern`"),
+        (json!({"light": {"direction": "Z"}}), "`light` needs `pattern`"),
+        (json!({"pattern": "reflection", "light": {"direction": "Z"}}), "`light` needs `pattern`"),
+        (json!({"pattern": "isophote", "light": {}}), "`light.direction` is required"),
+        (json!({"pattern": "isophote", "light": [0, 0, 1]}), "`light` must be an object"),
+        (json!({"pattern": "isophote", "light": "Z"}), "`light` must be an object"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, 0, 0]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, 1]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, null, 1]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": "W"}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": "Z", "size": 2}}), "unknown field `size`"),
+    ];
+    for check in ParamCheck::ALL {
+        let mut s = crate::session();
+        s.param_check = check;
+        s.execute("inspect.zebra", &json!({"stripes": 7})).unwrap();
+        for (params, words) in &cases {
+            let error = s.execute("inspect.zebra", params).unwrap_err().to_string();
+            assert!(error.contains(words), "{check:?} {params}: {error}");
+            assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }), "{check:?} {params}");
+        }
+    }
 }
 
 #[test]
