@@ -285,3 +285,141 @@ fn filleted_rectangle_on_a_curved_base() {
         check_boss(&b, &picks, d, want);
     }
 }
+
+/// Each arc rises 0.004 mm more than its half chord. Its two intersections with
+/// the side wall are distinct even though the crown is within tolerance.
+#[test]
+fn nearly_tangent_round_ended_boss_on_cylinder_keeps_direct_meeting() {
+    use solidcore::math::det;
+    use solidcore::offset::offset_executive::reach::{local_extension_reach, EdgeBounds};
+    use solidcore::primitive::api_surface_ops::create_offset_surface;
+    use solidcore::surface::{cone::Cone, surface::SurfaceKind};
+    use solidcore::topology::face::p2::upward_faceuse;
+    use solidcore_ops::session::with_body;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::{PI, TAU};
+
+    solidcore_ops::session::set_thread_fixes(
+        solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
+    )
+    .unwrap();
+    let x = [1.0, 0.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    let seam = 0.6131;
+    let circle = Curve::Arc {
+        center: [-83.625, 0.0, 0.0],
+        axis: x,
+        reference: [0.0, 1.0, 0.0],
+        radius: 55.75,
+        start: seam,
+        end: seam + TAU,
+    };
+    let base = extrude(&[circle], x, 167.25, 0.0, DraftCorner::default(), true).unwrap();
+
+    // Equate the distances of (cx, 0) from (tip, 0) and (a, h).
+    let (a, h, tip) = (7.68, 7.7, 15.383_999_999_999_999);
+    let cx = (tip * tip - a * a - h * h) / (2.0 * (tip - a));
+    let radius = det::sqrt((cx - a) * (cx - a) + h * h);
+    #[allow(clippy::disallowed_methods)] // half-angle of the sketch arc from its chord endpoints
+    let angle = det::atan2(h, a - cx);
+    let arc = |center, start, end| Curve::Arc {
+        center: [center, 0.0, 0.0],
+        axis: z,
+        reference: x,
+        radius,
+        start,
+        end,
+    };
+    let side = |x, y| Curve::Line {
+        start: [x, y, 0.0],
+        end: [-x, y, 0.0],
+    };
+    let profile = [
+        arc(cx, -angle, angle),
+        side(a, h),
+        arc(-cx, PI - angle, PI + angle),
+        side(-a, -h),
+    ];
+    let post = extrude(&profile, z, 40.45, 0.0, DraftCorner::default(), true).unwrap();
+    post.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 22.3, 1.0],
+    ])
+    .unwrap();
+
+    // Read the post and the join as the command does. Recognising the
+    // cylinders on their rational forms changes the rounding at the trim.
+    let read = |body: &Body| {
+        let (b, order) = Body::from_record(&body.to_record().unwrap().0, true).unwrap();
+        with_body("recognise cylinders", &b, |k, brep| {
+            for &id in &order.faces {
+                let surface = brep.face_mut(id)?.surface.as_mut().unwrap();
+                if let SurfaceKind::Cone(c) = surface.kind_with_nurb(k)? {
+                    *surface = Cone::is_nurb_surface_cylinder(k, c.rev().base(), 1.0)?
+                        .unwrap()
+                        .into();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        b
+    };
+    let joined = joined(base, read(&post), BooleanOp::Union);
+    let order = joined.to_record().unwrap().1;
+    let picks = [
+        [tip, 0.0, 61.75],
+        [-tip, 0.0, 61.75],
+        [0.0, h, 61.75],
+        [0.0, -h, 61.75],
+    ];
+    let walls = picks.map(|p| joined.face_at(&order, p, 1e-5).unwrap().unwrap());
+
+    let b = read(&joined);
+    let order = b.own_order();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let before = b.volume(1e-10).unwrap();
+    // The nearer root at y = 7.5 is cx - sqrt((r - 0.2)² - 7.5²).
+    // From (a, h) this moves x by 0.0000523 and z by the difference of
+    // sqrt(55.75² - y²) at the two heights. Check the reach even when
+    // the trim happens to succeed with the farther root in its bound.
+    let reach = with_body("wall reach", &b, |k, brep| {
+        let mut offsets = Vec::new();
+        for wall in walls {
+            let id = order.faces[wall];
+            let surface = brep.face(id)?.surface.as_ref().unwrap();
+            offsets.push((id, create_offset_surface(k, surface, -0.2)?));
+        }
+        let moved: Vec<_> = offsets.iter().map(|(id, s)| (*id, s)).collect();
+        let side = upward_faceuse(brep, order.faces[walls[2]])?.unwrap();
+        Ok(
+            local_extension_reach(k, brep, side, &moved, &[], 1e-3, &mut EdgeBounds::default())?
+                .unwrap()
+                .reach,
+        )
+    })
+    .unwrap();
+    solidcore_ops::offset::offset_faces_with(
+        &b,
+        &order,
+        &walls,
+        -0.2,
+        solidcore_ops::Contract::Closed,
+    )
+    .unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+
+    // As in check_boss, integrate x H(y) dy, with H = 62.75 - sqrt(55.75² - y²).
+    // At distance d the right arc ends at cos(t) = -sqrt(1 - ((h+d)/(r+d))²).
+    // Subtracting the integrals at d = -0.2 and 0 gives -115.565846591 mm³.
+    let change = b.volume(1e-10).unwrap() - before;
+    assert!((change + 115.565_847).abs() < 5e-7, "{change}");
+    assert!(
+        (reach - 0.201_884_715).abs() < b.tolerance().unwrap(),
+        "{reach}"
+    );
+}

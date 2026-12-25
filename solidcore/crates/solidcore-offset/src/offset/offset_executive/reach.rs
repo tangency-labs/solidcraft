@@ -6874,9 +6874,14 @@ fn corner(
                             // The edges' meetings stand, as for a net beside one quadric in
                             // pieces
                             (&[], [a, c, e], None) => {
+                                let section = quadric::Section::surfaces(p, *e);
                                 if let Some(near) = two_parallel(&quadrics, at.tolerance, p) {
                                     horizons.extend(near);
                                     None
+                                } else if let Some(meeting) =
+                                    quadric::meet(k, a, c, section, section, Ivl::from(0.0))?
+                                {
+                                    Some(meeting.distance.hi)
                                 } else if let Some((ruling, other)) =
                                     [(a, c, e), (a, e, c), (c, e, a)].into_iter().find_map(
                                         |(x, y, other)| {
@@ -6889,13 +6894,7 @@ fn corner(
                                         Ok(line_with_quadric(Some(line), other, at.tolerance))
                                     })?)?
                                 } else {
-                                    // no two parallel: where the three meet, proved by the
-                                    // certificate with the third's equation in the plane's
-                                    // place ([`quadric::Section::surfaces`])
-                                    let section = quadric::Section::surfaces(p, *e);
-                                    let meeting =
-                                        quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
-                                    Some(meeting.ok_or_else(refuse)?.distance.hi)
+                                    return Err(refuse());
                                 }
                             }
                             (&[plane], [a, c], _) => {
@@ -6935,25 +6934,30 @@ fn corner(
                                     None
                                 } else if decided.is_some() && !skewed {
                                     return Err(refuse());
-                                } else if let Some((line, other)) =
-                                    [(a, c), (c, a)].into_iter().find_map(|(q, other)| {
-                                        tangent_ruling(p, plane, q, at.tolerance)
-                                            .map(|line| (line, other))
-                                    })
-                                {
-                                    certified(line_with_quadric(Some(line), other, at.tolerance))?
                                 } else {
-                                    // no plane, or a skewed plane's meeting not decided: the
-                                    // certificate, as the pair would go without the plane
+                                    // A plane within tolerance of a cylinder's crown can
+                                    // still cut it on two distinct rulings. Keep the certified
+                                    // crossing near the vertex before enclosing both together.
                                     let section =
                                         quadric::Section::corner(p, plane.point, plane.raw);
                                     let meeting =
                                         quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
-                                    // (solidcraft#18252) none: the corner's own reason,
-                                    // where one is proved
                                     if let Some(meeting) = meeting {
                                         Some(meeting.distance.hi)
+                                    } else if let Some((line, other)) =
+                                        [(a, c), (c, a)].into_iter().find_map(|(q, other)| {
+                                            tangent_ruling(p, plane, q, at.tolerance)
+                                                .map(|line| (line, other))
+                                        })
+                                    {
+                                        certified(line_with_quadric(
+                                            Some(line),
+                                            other,
+                                            at.tolerance,
+                                        ))?
                                     } else {
+                                        // (solidcraft#18252) none: the corner's own reason,
+                                        // where one is proved
                                         let named =
                                             corner_refusal(b, at.vertex, faces, three, is_moved)?;
                                         // (solidcraft#29693) or the moved plane past where
