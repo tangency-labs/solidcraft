@@ -3319,7 +3319,7 @@ fn reconstruct_keeps_a_flat_end_cut_from_one_corner() {
 fn reconstruct_keeps_a_flat_end_cut_from_one_corner_beside_a_round_of_more_rows() {
     let at = |i: u32| (0.5 * f64::from(i) - 0.4).det_sin_cos();
     let rings: Vec<(f64, f64)> = (0..4).map(at).map(|(sin, cos)| (40.0 * sin, 14.0 + 40.0 * cos)).collect();
-    let up_to = |u: f64| 1796.0 * u - u.powi(3) / 3.0 + 14.0 * (u * (1600.0 - u * u).sqrt() + 1600.0 * (u / 40.0).det_asin());
+    let up_to = |u: f64| 1796.0 * u - u * u * u / 3.0 + 14.0 * (u * (1600.0 - u * u).sqrt() + 1600.0 * (u / 40.0).det_asin());
     let exact = PI * (up_to(rings[3].0) - up_to(rings[0].0));
     let zone: Vec<(f64, f64)> = (1..5).map(|i| (0.4 * f64::from(i)).det_sin_cos()).map(|(sin, cos)| (-24.0 * cos, 24.0 * sin)).collect();
     let (a, b, h) = (zone[0].1, zone[3].1, zone[3].0 - zone[0].0);
