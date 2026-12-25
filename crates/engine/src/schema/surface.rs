@@ -103,7 +103,8 @@ fn bodies_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}]));
 }
 
-/// Sew surface bodies into the first one along the edges they share; a solid when they close.
+/// Sew surface bodies into the first one along the edges they share; a solid when they close,
+/// unless `stays_surface`.
 /// Keeps the first body's name unless `body_name` is given. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
@@ -122,12 +123,17 @@ pub struct StitchParams {
     /// Suppress the open-boundary warning when an open sheet is intended. Default: false.
     #[serde(default)]
     pub allow_open: bool,
+    /// A result whose shells close stays a closed surface body (no volume), until a Stitch
+    /// without it makes it a solid. Default: false, a result that closes is a solid.
+    #[serde(default)]
+    pub stays_surface: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
 
 /// Take faces out of a body, each a surface body of its own; the rest stay together under the
-/// body's name. A solid comes apart into surfaces. One undo step.
+/// body's name. A solid comes apart into surfaces. Or, with `edges`, open the body along edges.
+/// One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct UnstitchParams {
@@ -137,8 +143,32 @@ pub struct UnstitchParams {
     /// Points on the faces to take out. Default: every face, each its own surface body.
     #[serde(default)]
     pub faces: Option<FacePoints>,
+    /// Points on edges to open instead of faces to take out.
+    #[serde(default, deserialize_with = "unstitch_edges", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "unstitch_edges_schema")]
+    pub edges: Option<FacePoints>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Unstitch's `edges`: 1 to 10 000 points, with the handler's message for anything else.
+fn unstitch_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Array(points) if !points.is_empty() && points.len() <= MAX_PICKS && points.iter().all(|p| params::vec3(p).is_some()) => {
+            Ok(Some(FacePoints(points)))
+        }
+        _ => Err(D::Error::custom(whole("`edges` must list points on the edges to open"))),
+    }
+}
+
+fn unstitch_edges_schema(generator: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Points on edges to open, each shared by two or more faces: 1 to 10 000. Each becomes an open edge of every face it bounded; the faces stay one body unless the cuts separate them (each set cut off a surface body of its own). Not with `faces`.",
+        "type": "array",
+        "items": point_schema(generator),
+        "minItems": 1,
+        "maxItems": MAX_PICKS
+    })
 }
 
 /// Turn faces of a surface body over, so their normals point the other way. One undo step.
@@ -862,7 +892,7 @@ impl JsonSchema for LoftSections {
         let profiles = generator.subschema_for::<ProfilesParam>();
         let point = point_schema(generator);
         json_schema!({
-            "description": "The sections in order, 2 to 50, all open or all closed. Each is one chain: {\"sketch\", \"curves\"?, \"profiles\"?} (a profile without holes, or curves meeting end to end) or {\"body\", \"edges\"} (points on a chain of a body's edges; the face the chain bounds is the surface that end repeats).",
+            "description": "The sections in order, 2 to 50, all open or all closed. Each is one chain: {\"sketch\", \"curves\"?, \"profiles\"?} (a profile without holes, or curves meeting end to end; a planar sketch's open curves are taken only where `curves` lists them) or {\"body\", \"edges\"} (points on a chain of a body's edges; the face the chain bounds is the surface that end repeats).",
             "type": "array",
             "minItems": 2,
             "maxItems": 50,
@@ -1108,7 +1138,8 @@ pub struct SurfaceLoftParams {
     /// saved before #32055 build them. Default: false, the loft runs through the sections' own
     /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
     /// pieces, or a strip with no area) it is blended, with a warning saying why. Closed sections
-    /// are always lofted exactly, whatever this says (the blend never built them).
+    /// are always lofted exactly, whatever this says (the blend never built them), and so is a loft
+    /// with `connectors`.
     #[serde(default)]
     pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
