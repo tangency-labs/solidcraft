@@ -387,13 +387,18 @@ fn circles_of(part: &[usize], mesh: &Mesh, origin: V3, axis: V3, tol: f64) -> Op
 /// The mesh shows that two uneven bands are one round after all: their three circles are on one ball centred on
 /// their axis, or on the round that goes on smoothly from the face beside them. Three circles are always on some
 /// torus, but on one of those two only when they were made so. For that the corners are held to the finest
-/// tolerance there is, not the one typed: within a coarse one, cones pass for either.
+/// tolerance there is, not the one typed: within a coarse one, cones pass for either. Not when one of the bands is
+/// straight along the axis: that is a pin with a tapered end, whose circles are on one ball at many whole sizes,
+/// while a row of a round is straight only when it lies evenly about the widest place.
 fn made_round(mesh: &Mesh, groups: &[Group], owner: &[i64], [(a, on_a), (b, _)]: &[Band; 2]) -> bool {
     let fine = super::deviation::PREFLIGHT_DEV * mesh.diagonal;
     let Some((origin, axis)) = axis_line(on_a) else { return false };
     let circles = |part: &[usize]| circles_of(part, mesh, origin, axis, fine);
     let (Some(circles_a), Some(circles_b)) = (circles(a), circles(b)) else { return false };
     let [first, middle, last] = bands::in_a_row(circles_a, circles_b);
+    if [first, last].iter().any(|end| (end.1 - middle.1).abs() <= fine) {
+        return false;
+    }
     if bands::off_ball([first, middle, last]).is_some_and(|off| off <= fine) {
         return true;
     }
@@ -2516,6 +2521,18 @@ mod tests {
             let bands = uneven_bands(&groups[1].tris, &mesh, &ball).unwrap();
             assert_eq!(made_round(&mesh, &groups, &owner, &bands), stays, "{lower} lower");
         }
+    }
+
+    /// #38776: a pin of radius 15, 10 mm straight and then 4 mm tapering to radius 13. Its circles are on the ball of
+    /// radius √250 about height 5 (5² + 15² = 9² + 13²), and it is still a cylinder and a cone.
+    #[test]
+    fn a_pin_with_a_tapered_end_is_no_ball() {
+        let ball = Surface::Sphere { center: [0.0, 0.0, 5.0], radius: 250.0_f64.sqrt() };
+        let flat = Surface::Plane { origin: [0.0; 3], normal: [0.0, 0.0, -1.0] };
+        let (mesh, mut groups, mut owner) = beside_a_face([(5.0, 0.0), (15.0, 0.0), (15.0, 10.0), (13.0, 14.0)], flat, ball);
+        assert_eq!(part_uneven_bands(&mesh, &mut groups, &mut owner), 1);
+        let kinds: Vec<Option<Kind>> = groups[1..].iter().map(|g| g.kind).collect();
+        assert_eq!(kinds, [Some(Kind::Cylinder), Some(Kind::Cone)]);
     }
 
     /// A sphere and a torus, 24 round (15° a step), cut short: rows of 15° and 5.4° are uneven, but the longer is

@@ -135,7 +135,11 @@ pub fn off_ball([p, m, q]: [(f64, f64); 3]) -> Option<f64> {
         let h = c.0 - p.0 - centre;
         (h * h + c.1 * c.1).sqrt()
     };
-    let off = (from_centre(m) - from_centre(p)).abs();
+    // the two distances' difference from that of their squares: from the far centre of outer circles
+    // level but for rounding, the distances themselves round to one number
+    let h = m.0 - p.0;
+    let squares = h * (h - 2.0 * centre) + (m.1 - p.1) * (m.1 + p.1);
+    let off = squares.abs() / (from_centre(m) + from_centre(p));
     off.is_finite().then_some(off)
 }
 
@@ -148,11 +152,11 @@ pub fn off_smooth_round([p, m, q]: [(f64, f64); 3], normal: (f64, f64)) -> Optio
     let (up, out) = (q.0 - p.0, q.1 - p.1);
     // the centre is on the normal, as far from the last circle as from the first
     let to_centre = (up * up + out * out) / (2.0 * (normal.0 * up + normal.1 * out));
-    let (h, r) = (
-        m.0 - p.0 - normal.0 * to_centre,
-        m.1 - p.1 - normal.1 * to_centre,
-    );
-    let off = ((h * h + r * r).sqrt() - to_centre.abs()).abs();
+    let (h, r) = (m.0 - p.0, m.1 - p.1);
+    let (from_h, from_r) = (h - normal.0 * to_centre, r - normal.1 * to_centre);
+    // from the squares, as in off_ball: the centre is as far off when the last circle is straight ahead
+    let squares = h * h + r * r - 2.0 * to_centre * (normal.0 * h + normal.1 * r);
+    let off = squares.abs() / ((from_h * from_h + from_r * from_r).sqrt() + to_centre.abs());
     off.is_finite().then_some(off)
 }
 
@@ -286,6 +290,20 @@ mod tests {
         );
         let half = std::f64::consts::FRAC_1_SQRT_2;
         assert!(off_smooth_round(round, (half, half)).is_none());
+    }
+
+    /// A ring raised 2 on a flat face, back on it at radius 25 but for rounding: the ball and the smooth round
+    /// through its outer circles are both that flat face, and the middle circle is 2 off it.
+    #[test]
+    fn a_ring_that_ends_level_is_on_no_round() {
+        for level in [1e-15, -1e-15, 1e-9] {
+            let ring = [(0.0, 10.0), (2.0, 20.0), (level, 25.0)];
+            assert!((off_ball(ring).unwrap() - 2.0).abs() < 1e-6, "{level}");
+            assert!(
+                (off_smooth_round(ring, (1.0, 0.0)).unwrap() - 2.0).abs() < 1e-6,
+                "{level}"
+            );
+        }
     }
 
     /// The side from (3, 4, 2) to (4, 3, 2) is on the circle of height 2 and radius 5 round z, the third
