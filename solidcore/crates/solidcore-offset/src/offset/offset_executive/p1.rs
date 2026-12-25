@@ -287,6 +287,14 @@ pub struct OffsetExecutive {
     exact_blunt_ends: bool,
     /// Whether an edge was ended so.
     blunt_end_made: bool,
+    /// (not upstream, solidcraft#23150) Whether a local operation joins the faces parted at a
+    /// moved corner ([`Self::set_join_parted_corners`]).
+    join_parted_corners: bool,
+    /// (not upstream) Whether it found such faces to join.
+    parted_corner_found: bool,
+    /// (not upstream) Where it split a corner's vertex in two: the face kept passes each such
+    /// point twice, and its copy has to keep the two vertices apart.
+    parted_points: Vec<Vec3>,
     /// (not upstream, #37378) whether a skin of the body moved over another whole
     /// ([`Self::skin_swallowed`]).
     skin_swallowed: bool,
@@ -479,6 +487,9 @@ impl OffsetExecutive {
             rounded_thread_seam_joined: false,
             exact_blunt_ends: false,
             blunt_end_made: false,
+            join_parted_corners: false,
+            parted_corner_found: false,
+            parted_points: Vec::new(),
             skin_swallowed: false,
             drop_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
@@ -1221,6 +1232,31 @@ impl OffsetExecutive {
 
     pub(super) fn note_blunt_end(&mut self) {
         self.blunt_end_made = true;
+    }
+
+    /// (not upstream, solidcraft#23150) Has a local operation join the two faces on one plane
+    /// that meet only at a corner a moved face takes into itself.
+    pub(crate) fn set_join_parted_corners(&mut self) {
+        self.join_parted_corners = true;
+    }
+
+    pub(super) fn join_parted_corners(&self) -> bool {
+        self.join_parted_corners
+    }
+
+    pub(super) fn note_parted_corner(&mut self) {
+        self.parted_corner_found = true;
+    }
+
+    /// (not upstream) Records that the vertex at `point` was split in two.
+    pub(super) fn note_parted_point(&mut self, point: Vec3) {
+        self.parted_points.push(point);
+    }
+
+    /// Whether [`Self::set_join_parted_corners`] found faces to join: the body built is then
+    /// not the one built without it.
+    pub(crate) fn parted_corner_found(&self) -> bool {
+        self.parted_corner_found
     }
 
     /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
@@ -3936,6 +3972,13 @@ impl OffsetExecutive {
         // Only success continues; a failed constructor leaves no face to relate (upstream
         // ignores its status), but a defect is passed on, never read as no face.
         // The surface moves into the face constructor and is dropped on failure.
+        // Not upstream (solidcraft#23150): a face that stays keeps apart the two vertices
+        // its loop has at a corner parted by the join.
+        let apart: &[Vec3] = if keeps_uv_curves {
+            &self.parted_points
+        } else {
+            &[]
+        };
         let mut owners = Vec::new();
         let made = match bp7::make_face_with_curve_owners_at_vertices(
             kernel,
@@ -3949,6 +3992,7 @@ impl OffsetExecutive {
             &this_face,
             &vertex_slots,
             keeps_uv_curves,
+            apart,
             &mut owners,
             &mut offset_env(notifications, offset_key_of),
         ) {
