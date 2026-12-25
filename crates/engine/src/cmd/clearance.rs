@@ -352,7 +352,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             None | Some(Value::Null) => Ok(default),
             Some(_) => match num(p, k) {
                 Some(v) if (0.0..=max).contains(&v) => Ok(v),
-                _ => Err(bad(cmd, format!("`{k}` must be a number from 0 to {max}"))),
+                _ => Err(bad(cmd, crate::schema::clearance::up_to_message(k, max))),
             },
         }
     };
