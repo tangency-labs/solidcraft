@@ -213,7 +213,7 @@ pub enum StatedReason {
     ScopeNotSupported,
     /// The part, or one of its bodies, was not imported.
     PartNotImported,
-    /// The file hides every body of the part it is a value of, or the part has none.
+    /// No body it could be a value of came in for the part, or the file hides them all.
     NoBody,
     /// A solid of the part came in as an open body.
     BodyOpen,

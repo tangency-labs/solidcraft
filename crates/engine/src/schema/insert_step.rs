@@ -492,7 +492,7 @@ pub struct FileChecks {
     pub differs: usize,
     /// Values that were not compared, each with its reason in `rows`.
     pub not_checked: usize,
-    /// Parts and assemblies the file states no value for: nothing about them was checked.
+    /// Parts and assemblies the file states no such value for: nothing about them was checked.
     pub not_stated: usize,
     /// The values: those that differ, then those not checked, then those that match. A list of
     /// more than 200 leaves out those that match, and none is longer than 1000.
@@ -506,7 +506,8 @@ pub struct FileChecks {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct FileCheck {
     /// What it is stated for: `part`, `assembly`, `placement` (one placement of a part), `geometry`
-    /// (some of a part's geometry, such as one solid) or `unknown` (the file does not say).
+    /// (some of a part's geometry, such as one solid) or `unknown` (the file does not say, or it is
+    /// for none of these, such as a drawn annotation).
     #[schemars(with = "String")]
     pub scope: StatedScope,
     /// The product names from the file's root to it, at the first place the file puts it.
@@ -541,8 +542,8 @@ pub struct FileCheck {
     pub status: StatedStatus,
     /// Why it was not checked: `unit_not_read`, `value_not_read`, `no_part` (the file does not say
     /// which part it is for), `kind_not_supported`, `scope_not_supported`, `part_not_imported`,
-    /// `no_body` (the file hides every body of the part, or it has none), `body_open`, `mesh_body`,
-    /// `inner_shells`, `not_measured` or `too_many`.
+    /// `no_body` (no body it could be a value of came in for the part, or the file hides them all),
+    /// `body_open`, `mesh_body`, `inner_shells`, `not_measured` or `too_many`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub reason: Option<StatedReason>,

@@ -139,7 +139,7 @@ pub enum Reason {
     Subject,
     /// The part, or a body of it, was not imported.
     NotImported,
-    /// None of the part's bodies it is a figure of is shown.
+    /// The part has no body it is a figure of, or none that is shown.
     NoBody,
     /// A solid of the part came in as an open surface.
     Open,

@@ -12275,8 +12275,8 @@ fn hidden_bodies_and_reads_of_one_body_are_not_checked() {
     assert_eq!(
         stated_issues(&hidden),
         [
-            "part 'washer': its centre the file states was not checked: the file shows no solid of it",
-            "part 'washer': its volume the file states was not checked: the file shows no solid of it"
+            "part 'washer': its centre the file states was not checked: no visible solid of it came in",
+            "part 'washer': its volume the file states was not checked: no visible solid of it came in"
         ]
     );
     let one = step_import_selection_shared(&off, Some(0)).unwrap();
