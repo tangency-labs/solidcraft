@@ -55,7 +55,8 @@ fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
     }
     h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
     let effect = h.app.session.status_items().remove(0);
-    assert!(matches!(crate::viewport_details::description(&h.app,&effect).settings[0].value,V::Slider{value,..} if value==14.5));
+    let settings = crate::viewport_details::description(&h.app, &effect).settings;
+    assert!(settings.iter().any(|field| field.id == "stripes" && matches!(field.value,V::Slider{value,..} if value==14.5)));
     assert_eq!(
         crate::viewport_details::edit_params(&h.app, &effect, "stripes", &V::Slider { value: 18.75, min: 1.0, max: 200.0 }).unwrap()["stripes"],
         18.75
@@ -280,10 +281,16 @@ fn zebra_details_switch_the_pattern_and_place_the_light() {
         crate::viewport_details::description(&h.app, &effect).settings.into_iter().map(|field| (field.id, field.value)).collect()
     };
     let ids = |h: &Harness| settings(h).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-    let drawn = |field: &str| crate::scenario::rect_of(&format!("details:field:{field}")).is_some();
+    // An axis row gives no rectangle of its own, so the light's row shows in how far the stripes
+    // lie below the pattern.
+    let stripes_below_pattern = || {
+        let top = |field: &str| crate::scenario::rect_of(&format!("details:field:{field}")).map(|rect| rect.top());
+        top("stripes").zip(top("pattern")).map(|(stripes, pattern)| stripes - pattern).expect("both rows are drawn")
+    };
     let zebra = |light| Some(SurfaceAnalysis::Zebra { stripes: 14.5, light });
     assert_eq!(ids(&h), ["pattern", "stripes"]);
-    assert!(drawn("pattern") && drawn("stripes") && !drawn("light"));
+    let without_light = stripes_below_pattern();
+    assert!(without_light > 0.0);
 
     // Choosing an entry of the dropdown sends the choice with its index.
     let pick = |h: &mut Harness, selected: usize| {
@@ -295,7 +302,7 @@ fn zebra_details_switch_the_pattern_and_place_the_light() {
     pick(&mut h, 1);
     assert_eq!(h.app.session.analysis, zebra(Some(Vec3::Z)), "the light starts along Z and the stripes stay");
     assert_eq!(ids(&h), ["pattern", "light", "stripes"]);
-    assert!(drawn("pattern") && drawn("light") && drawn("stripes"));
+    assert!(stripes_below_pattern() > 1.5 * without_light, "the light's row lies between them");
 
     let along_x = V::Axis { value: [1.0, 0.0, 0.0], current: "X".into() };
     crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("light".into(), along_x));
@@ -308,7 +315,7 @@ fn zebra_details_switch_the_pattern_and_place_the_light() {
 
     pick(&mut h, 0);
     assert_eq!(h.app.session.analysis, zebra(None));
-    assert!(drawn("pattern") && !drawn("light"));
+    assert_eq!(stripes_below_pattern(), without_light, "the light's row is gone");
     assert_eq!(h.app.session.undo.len(), undo, "a view setting makes no undo step");
 }
 
