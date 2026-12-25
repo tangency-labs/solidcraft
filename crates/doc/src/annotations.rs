@@ -102,6 +102,13 @@ pub struct AnnotationPlane {
     pub hidden: bool,
 }
 
+impl AnnotationPlane {
+    /// Whether it has a datum, a frame or a dimension ([`Annotations::has_pmi`]).
+    pub fn has_pmi(&self) -> bool {
+        !self.datums.is_empty() || !self.frames.is_empty() || self.sketch.constraints.iter().any(|c| c.kind.is_dimension())
+    }
+}
+
 /// What a frame controls, or what a datum feature is, on the model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -203,7 +210,7 @@ impl Annotations {
     /// Whether there is a datum, a frame or a dimension on the model: what a STEP file's semantic
     /// PMI can hold. An empty annotation plane and a note are not.
     pub fn has_pmi(&self) -> bool {
-        self.planes.iter().any(|p| !p.datums.is_empty() || !p.frames.is_empty() || p.sketch.constraints.iter().any(|c| c.kind.is_dimension()))
+        self.planes.iter().any(AnnotationPlane::has_pmi)
     }
 
     /// The standard component `component`'s annotations read in: the one chosen, else ASME for a
