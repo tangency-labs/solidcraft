@@ -493,8 +493,10 @@ fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
 }
 
 /// The exact distance from `at` to `b`'s nearest edge (within the pick reach of 1% of the body's
-/// size) and that edge's persistent name. Uses exact curve evaluation (`kernel::comb_edge_near`),
-/// falling back to `nearest_edge` + `kernel::edge_distance` only when exact curve queries are
+/// size) and that edge's persistent name. Checks both exact curve picking (`kernel::comb_edge_near`,
+/// which skips periodic seams) and the cached polyline's nearest edge on its exact curve
+/// (`kernel::edge_closest_point`), so curved edges are not beat by chord sag and direct picks on a
+/// periodic seam still find the seam. Falls back to `nearest_edge` when exact curve queries are
 /// unavailable (for example on a non-solidcore body). `None` when `at` is not finite, lies out of
 /// reach, or the edge has no persistent name.
 fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
@@ -506,15 +508,25 @@ fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
     if !b.body.edges_may_reach(at, reach) {
         return None;
     }
-    let (dist, edge) = match kernel::comb_edge_near(&b.body, at) {
-        Ok(Some(hit)) => hit,
-        Ok(None) => return None,
-        Err(_) => {
-            let (edge, poly_d) = b.body.nearest_edge(at, tol).ok().flatten()?;
-            let exact = kernel::edge_distance(&b.body, edge, at).ok().flatten().unwrap_or(poly_d);
-            (exact, edge)
-        }
-    };
+    let comb = kernel::comb_edge_near(&b.body, at);
+    let mut best = comb.as_ref().ok().and_then(|&hit| hit).filter(|(d, _)| d.is_finite());
+    // `comb_edge_near` skips periodic seams; refine the cached polyline's nearest edge onto its
+    // exact curve too so a pick directly on a seam still finds it.
+    let polyline_hit = b
+        .edge_lines()
+        .nearest(at)
+        .filter(|&edge| best.is_none_or(|(_, be)| be != edge))
+        .and_then(|edge| kernel::edge_closest_point(&b.body, edge, at).ok().flatten().map(|q| (q.dist(at), edge)))
+        .filter(|(d, _)| d.is_finite() && best.is_none_or(|(bd, _)| *d < bd));
+    if let Some(hit) = polyline_hit {
+        best = Some(hit);
+    }
+    if best.is_none() && comb.is_err() {
+        let (edge, poly_d) = b.body.nearest_edge(at, tol).ok().flatten()?;
+        let dist = kernel::edge_closest_point(&b.body, edge, at).ok().flatten().map(|q| q.dist(at)).filter(|d| d.is_finite()).unwrap_or(poly_d);
+        best = Some((dist, edge));
+    }
+    let (dist, edge) = best?;
     if !(dist.is_finite() && dist <= reach) {
         return None;
     }
