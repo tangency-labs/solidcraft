@@ -21643,3 +21643,50 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         cut.to_record().unwrap();
     }
 }
+
+/// The three tool half-planes clip three disjoint triangles off the stock.
+/// Summing their areas (line intersections and shoelace) times the stock
+/// height gives the volume below. The narrowest corner stands 1.168e-5
+/// beyond its cutting plane and contributes 3.903439319e-6 cubic mm.
+#[test]
+fn through_cut_keeps_all_three_corners() {
+    all_fixes();
+    let prism = |points: [[f64; 2]; 3], h: f64| {
+        let p = points.map(|[x, y]| [x, y, -h / 2.0]);
+        let edges = [0, 1, 2].map(|i| Curve::Line {
+            start: p[i],
+            end: p[(i + 1) % 3],
+        });
+        extrude(
+            &edges,
+            [0.0, 0.0, 1.0],
+            h,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let stock = prism(
+        [
+            [-0.98817, -0.15339],
+            [-0.89516, -0.44574],
+            [0.41796, -0.90847],
+        ],
+        8.0,
+    );
+    let tool = prism(
+        [
+            [-0.98818, -0.15332],
+            [-0.89525, -0.44556],
+            [0.41716, -0.90883],
+        ],
+        10.0,
+    );
+    let cut = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+    assert_eq!(cut.solid_count().unwrap(), 3);
+    assert_eq!(cut.to_record().unwrap().0.shells.len(), 3);
+    let v = volume(&cut);
+    assert!((v - 0.004244247710336451).abs() < 1e-10, "volume {v}");
+    assert!(cut.is_manifold_solid().unwrap());
+}

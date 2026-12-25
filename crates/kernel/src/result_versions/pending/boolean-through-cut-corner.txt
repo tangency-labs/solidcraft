@@ -1,0 +1,1 @@
+boolean: resolve a straight edge just outside a planar wall before imprinting so a through-cut keeps the narrow solid corner (#40737)
