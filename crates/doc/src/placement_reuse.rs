@@ -195,6 +195,13 @@ fn no_attachments(f: &Feature) -> bool {
     no_face_attachments(f) && no_edge_attachments(f)
 }
 
+/// [`no_attachments`] for a Sweep or Pipe along a body's edges: it keeps the name of each edge in
+/// `edge_names` (#35212), looked up on that body alone, which its caller has found in the feature's
+/// own part and so turns with it: the names tie the feature to nothing outside it.
+fn no_attachments_but_path_names(f: &Feature) -> bool {
+    no_face_attachments(f) && f.edge_refs.is_empty()
+}
+
 /// What a feature did to the bodies, by position in the body lists of the state before it and
 /// the state after it: bodies it changed (before, after), removed (before) and created (after).
 #[derive(Debug, Default)]
@@ -507,6 +514,7 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &Owners, 
             follow_frame: _,
             // Bodies: where they sit, which the caller requires to be local. Features: their
             // tools, which `local_replayed_features` requires to be local (#18476).
+            even_spacing: _,
             from_seed: _,
             skip: _,
             skip_members: _,
@@ -717,7 +725,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                         && path.iter().all(|entry| own_sketch(doc, components, entry.split(*path_sketch).0.0, f.component))
                 }
             };
-            no_attachments(f)
+            no_attachments_but_path_names(f)
                 && target_features.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
@@ -1186,7 +1194,10 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 Some(body) => body_owned_by(doc, components, before, &body.0, f.component),
                 None => own_sketch(doc, components, path_sketch.0, f.component),
             };
-            no_attachments(f) && target_features.is_empty() && path_ok && boolean_body_targets_local(doc, components, before, f, *operation, targets)
+            no_attachments_but_path_names(f)
+                && target_features.is_empty()
+                && path_ok
+                && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }
         // A coil reads its axis, its section's sketch when it has one, and the bodies it cuts or
         // joins. An axis on the coil's sketch (no sketch named) needs that sketch to be its own. A
