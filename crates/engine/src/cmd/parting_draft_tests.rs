@@ -1221,6 +1221,36 @@ fn a_round_whose_tip_hole_is_wider_than_the_drafted_round_is_listed_with_that_re
     assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
 }
 
+/// A rib 8 thick, 44 long and 30 high with a full round r 4 across its top (about the y axis
+/// at z = 30), and a hole r 2.81 along x through the walls and the round below its tip
+/// (tangency-labs/solidcraft#34515's review), parted on its bottom face at 5° with the hole kept
+/// as drawn: the round is let through to follow the drafted walls, and the kernel's draft with
+/// it fails, with either method. It's listed as a round that can't follow
+/// the drafted walls yet, as before full rounds followed, not in the kernel's own words, and
+/// nothing changes.
+#[test]
+fn a_full_round_the_draft_can_t_carry_is_listed_as_one_that_can_t_follow() {
+    use solidcraft_doc::RefusedWhy;
+    for method in ["shrink", "enlarge"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-4, 0, 0], "length": 8, "width": 44, "height": 30, "operation": "new", "body_name": "Rib"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 30], "radius": 4, "height": 44, "axis": [0, 1, 0], "operation": "join", "name": "Round"}));
+        run(&mut s, "solid.cylinder", json!({"base": [-9, 22, 28.838_700_477_890_015], "radius": 2.81, "height": 18, "axis": [1, 0, 0], "operation": "cut"}));
+        let before = measure(&mut s).0;
+        let e = s
+            .execute(
+                "solid.parting_draft",
+                &json!({"plane": "XY", "angle": "5 deg", "method": method, "exclude": [[0, 22, 31.648_700_477_890_014]]}),
+            )
+            .expect_err("refused");
+        let group = group_of(&e, RefusedWhy::TooLittle);
+        assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("Round")), "{method}: {group:?}");
+        let words = e.to_string();
+        assert!(words.contains("can't follow the drafted walls yet") && !words.contains("SMLib"), "{method}: {words}");
+        assert!((measure(&mut s).0 - before).abs() < 1e-9 * before, "{method}");
+    }
+}
+
 /// A plate drawn as one sketch, `outline` (closed line points, with an arc from `arc[0]` to
 /// `arc[1]` about `arc[2]` counter-clockwise after the first lines), extruded 10 from XY.
 fn plate_with_arc(lines_before: Value, arc: [[f64; 2]; 3], lines_after: Value) -> Session {

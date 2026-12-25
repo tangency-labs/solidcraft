@@ -1644,12 +1644,15 @@ pub(crate) fn evaluate(
                 _ => None,
             };
             // Rounds left to the kernel's draft ([`Done::FollowsWall`]) that it couldn't put
-            // back: listed as rounds that can't follow the drafted walls, as before this side let
-            // them through, rather than as a cause of the walls' own (which would point at the
-            // method or the angle), unless, with Enlarge, the kernel names a wall whose outline
-            // crossed (listed below as it was). A stop, a measurement run's refusal and the
-            // kernel's own fault are passed on ([`passed_on`]).
-            let sent_here: BTreeSet<usize> = done.iter().enumerate().filter(|(_, d)| **d == Done::FollowsWall).map(|(k, _)| k).collect();
+            // back, and full rounds the kernel's draft was to carry with the walls
+            // ([`Done::Follows`]) when it couldn't: listed as rounds that can't follow the
+            // drafted walls, as before this side let them through, rather than as a cause of the
+            // walls' own (which would point at the method or the angle) or in the kernel's raw
+            // words, unless, with Enlarge, the kernel names a wall whose outline crossed (listed
+            // below as it was). A stop, a measurement run's refusal and the kernel's own fault
+            // are passed on ([`passed_on`]).
+            let sent_here: BTreeSet<usize> =
+                done.iter().enumerate().filter(|(_, d)| matches!(d, Done::FollowsWall | Done::Follows)).map(|(k, _)| k).collect();
             // (Enlarge's own listing names it; with Shrink the rounds are listed)
             let a_wall_crossed = method == PartingMethod::Enlarge && crossed.flatten().is_some_and(|k| !sent_here.contains(&k));
             if !sent_here.is_empty() && !passed_on(&e) && !a_wall_crossed {
