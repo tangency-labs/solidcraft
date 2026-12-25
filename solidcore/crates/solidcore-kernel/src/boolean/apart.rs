@@ -294,9 +294,11 @@ pub fn group_boxes(
         boxes.push((!own.is_empty() && !held.has_negative_volume()).then_some(held));
         boxed.push(own);
     }
-    let near = |i: usize, j: usize| match (boxes.get(i), boxes.get(j)) {
-        (Some(Some(a)), Some(Some(b))) => !a.are_disjoint(b, 0.0),
-        _ => false,
+    let near = |i: usize, j: usize| {
+        boxes_meet(
+            boxes.get(i).and_then(Option::as_ref),
+            boxes.get(j).and_then(Option::as_ref),
+        )
     };
     for (i, ours) in boxed.iter().enumerate() {
         k.check_cancelled(OP)?;
@@ -314,6 +316,29 @@ pub fn group_boxes(
         }
     }
     Ok((boxes, false))
+}
+
+/// Whether two boxes of [`group_boxes`] come together; not where one is missing.
+#[must_use]
+pub fn boxes_meet(a: Option<&Extent3d>, b: Option<&Extent3d>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if !a.are_disjoint(b, 0.0))
+}
+
+/// How far two volumes of one body, measured in two ways, may differ, relative to the larger.
+const SAME_VOLUME: f64 = 1e-5;
+
+/// Whether two volumes of one body, measured in two ways, are the same.
+#[must_use]
+pub fn same_volume(a: f64, b: f64) -> bool {
+    (a - b).abs() <= SAME_VOLUME * a.abs().max(b.abs())
+}
+
+/// The volume two solids of volumes `a` and `b` have in common where their union holds `union`,
+/// and whether that is all of the smaller. A union that dropped the smaller whole looks the same.
+#[must_use]
+pub fn in_common(a: f64, b: f64, union: f64) -> (f64, bool) {
+    let common = a + b - union;
+    (common, common >= a.min(b) * (1.0 - SAME_VOLUME))
 }
 
 /// Whether two boxes come within `margin` of each other and have more in common than that along

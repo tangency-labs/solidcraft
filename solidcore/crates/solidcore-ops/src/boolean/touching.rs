@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-use solidcore::boolean::apart::group_boxes;
+use solidcore::boolean::apart::{boxes_meet, group_boxes, in_common, same_volume};
 use solidcore::boolean::api_brep as sm;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
@@ -114,11 +114,6 @@ struct Solids {
     face_to_face: bool,
 }
 
-/// Whether two boxes come together; not where one is missing.
-fn near(a: Option<&Extent3d>, b: Option<&Extent3d>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if !a.are_disjoint(b, 0.0))
-}
-
 impl Solids {
     /// Those of `body`, or `None` where they are not bodies of their own, or two touch at faces
     /// and one of the solids is not proved to face out.
@@ -152,7 +147,7 @@ impl Solids {
 
     /// Whether solids `i` and `j` may touch.
     fn touch(&self, i: usize, j: usize) -> bool {
-        near(
+        boxes_meet(
             self.boxes.get(i).and_then(Option::as_ref),
             self.boxes.get(j).and_then(Option::as_ref),
         )
@@ -167,7 +162,7 @@ impl Solids {
             other
                 .boxes
                 .iter()
-                .any(|b| b.as_ref().is_none_or(|b| near(Some(at), Some(b))))
+                .any(|b| b.as_ref().is_none_or(|b| boxes_meet(Some(at), Some(b))))
         })
     }
 
@@ -213,6 +208,9 @@ impl Solids {
     }
 }
 
+/// What the operation leaves, the solids taken a few at a time: `None` inside is nothing.
+pub(super) struct Taken(pub(super) Option<Body>);
+
 /// `a` op `b` where solids of one of them touch, as the module says. `None` where none do, or a
 /// step is refused: the boolean of the two bodies as they are answers.
 ///
@@ -223,7 +221,7 @@ pub(super) fn few_at_a_time(
     b: &Body,
     op: BooleanOp,
     contract: Contract,
-) -> Result<Option<Option<Body>>> {
+) -> Result<Option<Taken>> {
     // every boolean asks this first, so it only counts the regions of material
     let several = |body: &Body| !body.is_poisoned() && read_locked(body, |b| solids_in(b) > 1);
     if !several(a) && !several(b) {
@@ -236,7 +234,7 @@ pub(super) fn few_at_a_time(
     }
 }
 
-fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option<Option<Body>>> {
+fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option<Taken>> {
     let (Some(of_a), Some(of_b)) = (Solids::of(a)?, Solids::of(b)?) else {
         return Ok(None);
     };
@@ -295,7 +293,7 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
         }
     }
     if left.len() < 2 {
-        return Ok(Some(left.pop()));
+        return Ok(Some(Taken(left.pop())));
     }
     let apart = volumes(&left)?.iter().sum::<f64>();
     let done = run("touching_solids", |k| {
@@ -309,23 +307,14 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
         finished(k, r, Expect::SOLID, contract)
     })?;
     let Some(made) = result(done, Ok(None))? else {
-        return Ok(Some(None));
+        return Ok(Some(Taken(None)));
     };
     // (a solid's shell filed as a hollow of its neighbour takes its volume off)
-    Ok(same_volume(made.volume(MEASURED)?, apart).then_some(Some(made)))
+    Ok(same_volume(made.volume(MEASURED)?, apart).then_some(Taken(Some(made))))
 }
 
-/// How finely the volumes of [`same_volume`] are measured, relative to each.
+/// How finely the volumes compared are measured, relative to each.
 const MEASURED: f64 = 1e-7;
-
-/// Whether two volumes of one result, worked out in two ways, are the same.
-#[allow(
-    clippy::float_arithmetic,
-    reason = "a check of measured volumes, no geometry made"
-)]
-fn same_volume(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-5 * a.abs().max(b.abs())
-}
 
 fn volumes(bodies: &[Body]) -> Result<Vec<f64>> {
     bodies.iter().map(|b| b.volume(MEASURED)).collect()
@@ -355,9 +344,8 @@ fn united(ours: Vec<Body>, theirs: Vec<Body>, contract: Contract) -> Result<Opti
             };
             // a union that dropped the smaller of the two whole looks like one that holds it in
             // the larger: what they have in common tells the two apart
-            let common = of_a + of_b - both.volume(MEASURED)?;
-            let smaller = of_a.min(*of_b);
-            if common >= smaller * (1.0 - 1e-5) {
+            let (common, all) = in_common(*of_a, *of_b, both.volume(MEASURED)?);
+            if all {
                 let shared = boolean_as_one(a.copy()?, b.copy()?, BooleanOp::Intersect, contract)?;
                 let shared = volumes(shared.as_slice())?.iter().sum::<f64>();
                 if !same_volume(common, shared) {

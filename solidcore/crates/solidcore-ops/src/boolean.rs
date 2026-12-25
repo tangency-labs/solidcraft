@@ -290,7 +290,7 @@ pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 /// proved solids that is not proved valid and facing out.
 pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
     match touching::few_at_a_time(&a, &b, op, contract)? {
-        Some(done) => Ok(done),
+        Some(touching::Taken(done)) => Ok(done),
         None => boolean_as_one(a, b, op, contract),
     }
 }
@@ -383,7 +383,9 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
             "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
         ));
     }
-    if let Some(done) = touching::few_at_a_time(a, b, BooleanOp::Union, Contract::Closed)? {
+    if let Some(touching::Taken(done)) =
+        touching::few_at_a_time(a, b, BooleanOp::Union, Contract::Closed)?
+    {
         return Ok(done);
     }
     let d = run_on("SmApiBoolean", &inputs, |k| {
@@ -663,7 +665,9 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
             "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
         ));
     }
-    if let Some(done) = touching::few_at_a_time(a, b, BooleanOp::Intersect, Contract::Closed)? {
+    if let Some(touching::Taken(done)) =
+        touching::few_at_a_time(a, b, BooleanOp::Intersect, Contract::Closed)?
+    {
         return Ok(done);
     }
     let d = run_on("SmApiBoolean", &inputs, |k| {

@@ -21584,7 +21584,7 @@ fn side_by_side(solids: &[Body]) -> Body {
 /// `got` is `solids` solids of volume `want` in all, valid, and the same read back from its record.
 #[track_caller]
 fn holds_solids(got: Result<Option<Body>, Error>, solids: usize, want: f64, case: &str) {
-    let got = got.unwrap_or_else(|e| panic!("{case}: {e:?}")).unwrap();
+    let got = got.map_err(|e| format!("{case}: {e:?}")).unwrap().unwrap();
     assert!(
         near(volume(&got), want),
         "{case}: {} for {want}",
