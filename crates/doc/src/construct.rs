@@ -1285,19 +1285,30 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
             if let Some((body, face)) = named(on) {
                 return oriented_axis(line_of_face(body, face)?);
             }
-            if let Some((body, face)) = on.and_then(|_| named(None)) {
+            // While its own body still has part of that face, another body is taken only for a face of that very
+            // name: found by the point alone, it is another placement's, under the place its own was moved from.
+            let owner = bodies(st).find(|b| on == Some(b.name.as_str()) && crate::name_lookup::has_part_of_face(b, name));
+            let elsewhere = on.and_then(|_| named(None)).filter(|(b, _)| owner.is_none() || crate::name_lookup::body_has_exact_face_named(b, name));
+            if let Some((body, face)) = elsewhere {
                 let reach = crate::name_lookup::pick_reach(body);
                 if crate::name_lookup::face_distance(body, face, *at).is_none_or(|distance| distance > reach) {
                     return Err(DocError::reselect(name));
                 }
                 return oriented_axis(line_of_face(body, face)?);
             }
-            let owner = on.and_then(|on| st.body(on)).filter(|b| crate::name_lookup::body_has_face_named(b, name));
-            if owner.is_none() && crate::name_lookup::several_bodies_have_face(st, name) {
+            if let Some(owner) = owner {
+                let located = || {
+                    let hit = crate::name_lookup::locate_axis_face(st, on, name, *at)?;
+                    st.bodies.get(hit.body).filter(|b| std::ptr::eq(*b, owner)).map(|b| (b, hit.face))
+                };
+                let (body, face) =
+                    crate::name_lookup::recovered_axis_face_at(st, on, name, *at).or_else(located).ok_or_else(|| DocError::reselect(name))?;
+                return oriented_axis(line_of_face(body, face)?);
+            }
+            if crate::name_lookup::several_bodies_have_face(st, name) {
                 return Err(DocError::reselect(name));
             }
-            let recovered = |on: Option<&str>| crate::name_lookup::recovered_axis_face_at(st, on, name, *at);
-            if let Some((body, face)) = on.and_then(|on| recovered(Some(on))).or_else(|| recovered(None)) {
+            if let Some((body, face)) = crate::name_lookup::recovered_axis_face_at(st, None, name, *at) {
                 return oriented_axis(line_of_face(body, face)?);
             }
             return model_axis_in(Some(doc), st, g, 0);
