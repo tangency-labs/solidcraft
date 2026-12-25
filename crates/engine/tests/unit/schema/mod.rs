@@ -257,6 +257,13 @@ pub(crate) mod hole_callout {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod identities {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::identities::*;
+    #[path = "identities_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod insert_mesh {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::insert_mesh::*;

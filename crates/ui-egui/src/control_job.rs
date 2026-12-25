@@ -180,6 +180,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "model.mesh",
     "model.edges",
     "model.faces",
+    "model.identities",
     "model.select",
     "plugin.inspect",
     // Compiles the package's component to check it: tens of seconds for a large importer.
