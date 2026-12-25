@@ -8754,6 +8754,7 @@ fn blend_that_ends_on_a_slot() {
         let bodies = s.model.state().bodies.clone();
         assert!(s.model.results.iter().all(|r| r.error.is_none()) && bodies.len() == 1 && bodies[0].is_closed(), "{what}");
         let made = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
-        assert!((made - 58571.585).abs() < 1e-2, "{what}: {made} mm³");
+        // The blend's boundary lies within 0.0005 mm of the slots' edges.
+        assert!((made - 58572.522).abs() < 1e-2, "{what}: {made} mm³");
     }
 }

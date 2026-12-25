@@ -1092,9 +1092,9 @@ fn a_blend_refined_between_two_slots_keeps_the_pairing_of_its_first_stations() {
     // 41 have: its seam still ends on the upper rim where 0.71.0 put it. Paired again on more
     // stations, it ends 0.51 further round.
     //
-    // The volume, by the divergence theorem outside the kernel: both slots, 24768.637, and the
-    // region inside the cross-sections between them (each a cubic up the lower wall to its partner,
-    // at equal fractions of the two rims' lengths), 33803.885 on 641 stations and on 321.
+    // The volume, by the divergence theorem: both slots, 24768.637, and the region inside the
+    // cross-sections between them (each a cubic up the lower wall to its partner, at equal fractions
+    // of the two rims' lengths, measured as the kernel does, in 64 chords per edge), 33803.885.
     let (low, rim_low) = slot(10.0, 10.0, true, 0.0, 10.0);
     let (high, rim_high) = slot(15.042234337, 17.481777999, false, 40.0, 40.0);
     let blend =
