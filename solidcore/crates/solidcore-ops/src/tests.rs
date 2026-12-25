@@ -252,6 +252,24 @@ fn the_largest_gap_of_a_record_is_measured_past_its_tolerance() {
     );
 }
 
+#[test]
+fn a_box_has_no_flat_corners() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let order = b.to_record().unwrap().1;
+    for f in 0..order.faces.len() {
+        assert_eq!(
+            b.face_flat_corners(&order, f).unwrap(),
+            Vec::<[f64; 3]>::new(),
+            "face {f}"
+        );
+    }
+    assert!(matches!(
+        b.face_flat_corners(&order, order.faces.len()),
+        Err(Error::Argument)
+    ));
+}
+
 /// A box's top plane 0.6 mm above its edges, whose tolerance is 1 mm: the agreement check takes it,
 /// and all four edges have points 0.6 mm from the plane, past the half of 1 mm the kernel takes for
 /// one point. At 0.4 mm there is none, nor where the edges measured are only those of more tolerance.
@@ -314,24 +332,6 @@ fn points_past_half_their_edges_tolerance_are_uncovered() {
     assert!(crate::record_check::uncovered(&with_top_up(0.6), 1.5)
         .unwrap()
         .is_empty());
-}
-
-#[test]
-fn a_box_has_no_flat_corners() {
-    all_fixes();
-    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
-    let order = b.to_record().unwrap().1;
-    for f in 0..order.faces.len() {
-        assert_eq!(
-            b.face_flat_corners(&order, f).unwrap(),
-            Vec::<[f64; 3]>::new(),
-            "face {f}"
-        );
-    }
-    assert!(matches!(
-        b.face_flat_corners(&order, order.faces.len()),
-        Err(Error::Argument)
-    ));
 }
 
 /// A box's faces are rectangles: no loop crosses itself, and an index past the record's faces is
