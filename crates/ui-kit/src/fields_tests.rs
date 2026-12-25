@@ -2499,3 +2499,243 @@ fn a_focused_value_field_is_known_and_a_text_cell_is_not() {
     assert_eq!(focused(value_id), Some(value_id));
     assert_eq!(focused(text_id), None);
 }
+
+/// Every text drawn, whatever it is nested in.
+fn painted_texts(output: &egui::FullOutput) -> Vec<String> {
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                texts.push(text.galley.text().to_owned());
+            }
+        });
+    }
+    texts
+}
+
+fn copied_text(output: &egui::FullOutput) -> Option<String> {
+    output.platform_output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None })
+}
+
+/// The kit's text editors of a value, and the ones for words.
+const VALUE_EDITORS: [&str; 8] = ["expression", "draft number", "draft expression", "cell", "wide", "wide open", "placement", "canvas"];
+const WORD_EDITORS: [&str; 5] = ["text", "draft text", "word cell", "wide words", "name"];
+
+fn draw_editor(ui: &mut Ui, kind: &str, id: egui::Id, value: &mut String) -> egui::Response {
+    match kind {
+        "expression" => super::editor(ui, value, "", true).2,
+        "draft number" => super::buffered_field(ui, id, value, false, true),
+        "draft expression" => super::buffered_field(ui, id, value, true, false),
+        "cell" => value_cell_editor(ui, id, value, "", false),
+        "wide" => ui.scope(|ui| wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), false)).inner,
+        // Too narrow for its text: it opens over the cells to its right while it has the keyboard.
+        "wide open" => {
+            let cell = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(24.0, 24.0));
+            let edit = |ui: &mut Ui| wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), false);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cell), edit).inner
+        }
+        "placement" => placement_field(ui, id, value, ""),
+        "canvas" => canvas_value_field(ui, id, value, false, ""),
+        "text" => super::editor(ui, value, "", false).2,
+        "draft text" => super::buffered_field(ui, id, value, false, false),
+        "word cell" => cell_editor(ui, id, value, "", false),
+        "wide words" => ui.scope(|ui| wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), true)).inner,
+        _ => inline_name(ui, egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 22.0)), id, value),
+    }
+}
+
+/// A value field paints a real minus sign on a negative number, at rest and while it is edited; its
+/// text, what it reads as and what it copies keep the `-`. A thread, a range and words are painted
+/// as they are.
+#[test]
+fn value_fields_paint_a_minus_sign_and_keep_the_hyphen_in_their_text() {
+    let cases =
+        [("-5 mm", "−5 mm"), ("-0.001", "−0.001"), ("2*(-w - 3)", "2*(-w - 3)"), ("4 * -2", "4 * −2"), ("1/4-20", "1/4-20"), ("10-20", "10-20")];
+    for kind in VALUE_EDITORS.iter().chain(&WORD_EDITORS) {
+        for (text, minus) in cases {
+            let painted = if VALUE_EDITORS.contains(kind) { minus } else { text };
+            let ctx = crate::test_support::context();
+            ctx.enable_accesskit();
+            let id = egui::Id::unique("value_minus");
+            let mut value = text.to_owned();
+            let (rect, focus) = (Cell::new(egui::Rect::NOTHING), Cell::new(id));
+            let changed = Cell::new(false);
+            let mut draw = |ui: &mut Ui| {
+                let response = draw_editor(ui, kind, id, &mut value);
+                rect.set(response.rect);
+                focus.set(response.id);
+                changed.set(changed.get() | response.changed());
+            };
+            let shows = |output: &egui::FullOutput, when: &str| {
+                let texts = painted_texts(output);
+                assert!(texts.iter().any(|t| t == painted), "{kind} {when}: {text:?} is painted {painted:?}: {texts:?}");
+            };
+            shows(&menu_frame(&ctx, vec![], &mut draw), "at rest");
+            let at = rect.get().left_center() + egui::vec2(12.0, 0.0);
+            menu_frame(&ctx, pointer(at, true), &mut draw);
+            menu_frame(&ctx, pointer(at, false), &mut draw);
+            assert!(ctx.memory(|m| m.has_focus(focus.get())), "{kind}: the click puts the keyboard in the field");
+            let output = menu_frame(&ctx, vec![], &mut draw);
+            shows(&output, "in edit");
+            let tree = output.platform_output.accesskit_update.as_ref().expect("the accessibility tree");
+            let read = tree.nodes.iter().filter_map(|(_, node)| node.value()).collect::<Vec<_>>();
+            if *kind != "name" {
+                assert!(read.contains(&text), "{kind}: the field reads as {text:?}: {read:?}");
+            }
+            select(&ctx, focus.get(), 0, text.chars().count());
+            menu_frame(&ctx, vec![], &mut draw);
+            assert_eq!(copied_text(&menu_frame(&ctx, vec![egui::Event::Copy], &mut draw)).as_deref(), Some(text), "{kind}: what it copies");
+            ctx.memory_mut(|m| m.surrender_focus(focus.get()));
+            menu_frame(&ctx, vec![], &mut draw);
+            shows(&menu_frame(&ctx, vec![], &mut draw), "after it was left");
+            assert_eq!((value.as_str(), changed.get()), (text, false), "{kind}: only looked at");
+        }
+    }
+}
+
+/// Painting a minus sign changes nothing about editing: the same clicks and keys give the same text,
+/// cursor and selection in a value field as in a field that paints its text as it is.
+#[test]
+fn a_painted_minus_keeps_the_cursor_the_selection_and_undo() {
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    let shift = egui::Modifiers { shift: true, ..Default::default() };
+    let press = |key: egui::Key, modifiers: egui::Modifiers| {
+        vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+            egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ]
+    };
+    let none = egui::Modifiers::NONE;
+    use egui::Key;
+    // Both fields in the cell's monospaced font, so a click lands on the same character.
+    let run = |kind: &str| {
+        let ctx = crate::test_support::context();
+        let id = egui::Id::unique("minus_editing");
+        let mut value = "-5 mm + -12.5 mm".to_owned();
+        let rect = Cell::new(egui::Rect::NOTHING);
+        let mut seen: Vec<(String, Option<(usize, usize)>)> = Vec::new();
+        let mut time = 0.0;
+        let mut step = |events: Vec<egui::Event>| {
+            time += 1.0;
+            let input = egui::RawInput { time: Some(time), events, focused: true, ..Default::default() };
+            crate::test_support::raw_frame(&ctx, input, |ui| {
+                ui.set_width(280.0);
+                scope(ui, |ui| rect.set(draw_editor(ui, kind, id, &mut value).rect));
+            });
+            seen.push((value.clone(), selection(&ctx, id)));
+        };
+        step(vec![]);
+        let at = |x: f32| rect.get().left_center() + egui::vec2(x, 0.0);
+        let click = |pos: egui::Pos2| [pointer(pos, true), pointer(pos, false)].concat();
+        for events in [
+            click(at(30.0)),
+            // A double-click takes the word under it, a triple-click the line.
+            [click(at(90.0)), click(at(90.0))].concat(),
+            [click(at(90.0)), click(at(90.0)), click(at(90.0))].concat(),
+            press(Key::Home, none),
+            press(Key::ArrowRight, none),
+            press(Key::Delete, none),
+            vec![egui::Event::Text("7".into())],
+            press(Key::Home, none),
+            press(Key::Delete, none),
+            vec![egui::Event::Text("-".into())],
+            press(Key::ArrowRight, ctrl),
+            press(Key::ArrowRight, ctrl),
+            press(Key::ArrowRight, ctrl),
+            press(Key::ArrowRight, shift),
+            press(Key::ArrowRight, shift),
+            vec![egui::Event::Text("-3".into())],
+            press(Key::End, none),
+            press(Key::ArrowLeft, ctrl),
+            press(Key::Backspace, none),
+            vec![egui::Event::Paste("(-1)".into())],
+            press(Key::Z, ctrl),
+            press(Key::Z, ctrl),
+            press(Key::Z, ctrl),
+            press(Key::Y, ctrl),
+            press(Key::A, ctrl),
+            vec![egui::Event::Text("-0.5".into())],
+            press(Key::Z, ctrl),
+        ] {
+            step(events);
+        }
+        seen
+    };
+    let plain = run("word cell");
+    let texts: Vec<&str> = plain.iter().map(|(text, _)| text.as_str()).collect();
+    assert!(texts.windows(2).filter(|pair| pair[0] != pair[1]).count() >= 8, "the keys edit the text: {texts:?}");
+    for (at, (value, words)) in run("cell").into_iter().zip(plain).enumerate() {
+        assert_eq!(value, words, "after step {at}");
+    }
+}
+
+/// The minus sign is wider than the hyphen in the fields' font, so a box that grows with its text
+/// is measured with the text it paints.
+#[test]
+fn a_canvas_value_field_has_room_for_its_painted_minus_signs() {
+    let ctx = crate::test_support::context();
+    let id = egui::Id::unique("canvas_minus_room");
+    let mut value = "-1 + -2 * (-3) + -4 * (-5) + -6".to_owned();
+    let mut rect = egui::Rect::NOTHING;
+    let mut output = None;
+    for _ in 0..2 {
+        output = Some(menu_frame(&ctx, vec![], |ui| rect = canvas_value_field(ui, id, &mut value, false, "").rect));
+    }
+    let output = output.unwrap();
+    let text = text_shapes(&output).find(|text| text.galley.text().contains('−')).expect("the value is painted with its minus signs");
+    assert_eq!(text.galley.text(), "−1 + −2 * (−3) + −4 * (−5) + −6");
+    assert!(rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2())), "{rect:?}");
+}
+
+/// A number field shows a real minus sign at rest and no sign on a value that rounds to zero. With
+/// the keyboard in it, its text has the `-` that is typed and copied. Selecting and leaving it keeps
+/// the exact value.
+#[test]
+fn number_fields_show_a_minus_sign_at_rest_and_a_hyphen_to_edit() {
+    type Add<'a> = &'a dyn Fn(&mut Ui, &mut f64) -> egui::Response;
+    let cases: [(&str, &str, Add<'_>, [&str; 2]); 4] = [
+        ("length", "dialog:length:Value", &|ui, value| length_field(ui, value, "mm", 2), ["-5.12", "0.00"]),
+        ("scalar", "dialog:scalar:Value", &|ui, value| mixed_slider(ui, value, -10.0..=10.0, None), ["-5.12", "0.00"]),
+        ("angle", "dialog:angle:Value", &|ui, value| angle_field(ui, value), ["-5.123", "-0.001"]),
+        ("number", "dialog:widget:Value", &|ui, value| number_field(ui, value, -10.0..=10.0, 0.5, ""), ["-5.1", "0.0"]),
+    ];
+    for (name, handle, add, texts) in cases {
+        for (exact, text) in [-5.123, -0.001].into_iter().zip(texts) {
+            let ctx = crate::test_support::context();
+            let mut value = exact;
+            let mut changed = false;
+            let mut draw = |ui: &mut Ui| {
+                row(ui, "Value", |ui| changed |= add(ui, &mut value).changed());
+            };
+            let shown = text.replace('-', "−");
+            let has = |output: &egui::FullOutput, wanted: &str| painted_texts(output).iter().any(|text| text.starts_with(wanted));
+            let output = frame_output(&ctx, vec![], &mut draw);
+            assert!(has(&output, &shown), "{name}: {exact} is shown as {shown}: {:?}", painted_texts(&output));
+            assert!(!painted_texts(&output).iter().any(|text| text.contains('-')), "{name}: {:?}", painted_texts(&output));
+            let at = registry::rect_of(handle).unwrap_or_else(|| panic!("{handle}")).right_center() - egui::vec2(12.0, 0.0);
+            frame(&ctx, pointer(at, true), &mut draw);
+            frame(&ctx, pointer(at, false), &mut draw);
+            let output = frame_output(&ctx, vec![], &mut draw);
+            assert!(has(&output, text), "{name}: {text} is edited: {:?}", painted_texts(&output));
+            // Selecting the field selects its text.
+            let output = frame_output(&ctx, vec![egui::Event::Copy], &mut draw);
+            assert_eq!(copied_text(&output).as_deref(), Some(text), "{name}: what it copies");
+            for events in [key(egui::Key::Enter), vec![], vec![]] {
+                frame(&ctx, events, &mut draw);
+            }
+            assert!(has(&frame_output(&ctx, vec![], &mut draw), &shown), "{name}: a minus sign again once it is left");
+            assert_eq!((value, changed), (exact, false), "{name}: only looked at");
+        }
+    }
+}
+
+/// A minus typed into a number field, either character, is read as one.
+#[test]
+fn a_typed_minus_is_read_in_a_number_field() {
+    let add = |ui: &mut Ui, value: &mut f64| length_field(ui, value, "mm", 2);
+    for typed in ["-7.5", "−7.5"] {
+        assert_eq!(edit_number(-5.123, add, "dialog:length:Value", &[typed]), (-7.5, true), "{typed}");
+    }
+}

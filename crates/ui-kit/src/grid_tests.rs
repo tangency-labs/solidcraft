@@ -15,6 +15,8 @@ struct Sheet {
     drawn: usize,
     /// The Name column's room for its controls: wider than the screen makes the grid overflow.
     min_width: f32,
+    /// What the Value column holds.
+    value_kind: CellKind,
 }
 
 impl Sheet {
@@ -26,6 +28,7 @@ impl Sheet {
             value_required: false,
             drawn: 0,
             min_width: 0.0,
+            value_kind: CellKind::Text,
         }
     }
 
@@ -57,7 +60,7 @@ impl GridSource for Sheet {
     fn columns(&self) -> Vec<GridColumn> {
         vec![
             GridColumn::new("name", "Name", 1.0, CellKind::Text).flex().min_content_width(self.min_width),
-            GridColumn::new("value", "Value", 1.0, CellKind::Text).flex(),
+            GridColumn::new("value", "Value", 1.0, self.value_kind.clone()).flex(),
             GridColumn::new("note", "Note", 1.0, CellKind::ReadOnly).flex(),
         ]
     }
@@ -733,4 +736,33 @@ fn embedded_grid_inherits_compact_density_from_its_outer_table() {
     assert_eq!(r0.height(), crate::compact_table_row_height());
     assert_eq!(r1.height(), crate::compact_table_row_height());
     assert_eq!(r0.bottom(), r1.top());
+}
+
+/// A cell that holds a value paints a real minus sign, at rest and while it is edited; what it edits
+/// and copies keeps the `-`. A cell of words paints its text as it is.
+#[test]
+fn a_value_cell_paints_a_minus_sign_and_copies_a_hyphen() {
+    for (kind, minus) in [(CellKind::Number { unit: "mm".into() }, true), (CellKind::Expression, true), (CellKind::Text, false)] {
+        for text in ["-5 mm", "-0.001 mm"] {
+            let painted = if minus { text.replace('-', "−") } else { text.to_owned() };
+            let (ctx, mut sheet) = focused(2);
+            sheet.value_kind = kind.clone();
+            sheet.cells[0][1] = text.into();
+            sheet.cells[0][0] = "-5 name".into();
+            let texts = |full: &egui::FullOutput| crate::test_support::text_shapes(full).map(|t| t.galley.text().to_owned()).collect::<Vec<_>>();
+            click(&ctx, &mut sheet, centre("r0", "value"), Modifiers::NONE);
+            let at_rest = texts(&run(&ctx, &mut sheet, vec![], Modifiers::NONE).1);
+            assert!(at_rest.contains(&painted), "{kind:?} at rest: {at_rest:?}");
+            assert!(at_rest.contains(&"-5 name".to_owned()), "{kind:?}: a name is painted as it is: {at_rest:?}");
+            let (_, full) = run(&ctx, &mut sheet, key_with(Key::C, COMMAND), COMMAND);
+            assert_eq!(copied(&full).as_deref(), Some(text), "{kind:?}: what the cell copies");
+            press(&ctx, &mut sheet, Key::F2, Modifiers::NONE);
+            let in_edit = texts(&run(&ctx, &mut sheet, vec![], Modifiers::NONE).1);
+            assert!(in_edit.contains(&painted), "{kind:?} in edit: {in_edit:?}");
+            assert_eq!(Grid::editing(&ctx, Grid::state_of("g")).map(|edit| edit.2).as_deref(), Some(text), "{kind:?}: the text being edited");
+            let out = press(&ctx, &mut sheet, Key::Enter, Modifiers::NONE);
+            assert!(out.edits.is_empty(), "{kind:?}: looking at a cell writes nothing: {:?}", out.edits);
+            assert_eq!(sheet.cell(0, 1), text);
+        }
+    }
 }
