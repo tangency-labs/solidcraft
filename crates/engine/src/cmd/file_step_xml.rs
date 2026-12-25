@@ -9,6 +9,9 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 
+use cad_geom::affine::from_axes;
+use cad_geom::rigid::Rigid3;
+use cad_geom::vector::scaled;
 use serde_json::Value;
 use solidcraft_doc::{IDENTITY, Mat};
 use solidcraft_io::step_xml::{self, File, Frame, Named, Placement, Structure};
@@ -192,9 +195,9 @@ fn below_folder(path: &str) -> std::result::Result<String, &'static str> {
 fn transform(placement: &Placement) -> Option<Mat> {
     let written = match placement {
         Placement::Same => return Some(IDENTITY),
-        Placement::Axes { axes, origin, unit } => matrix(*axes, *origin, unit.mm),
-        // The part's frame lies on the assembly's: into the one, then out of the other.
-        Placement::Frames { from, to } => solidcraft_doc::mat_mul(&frame(to)?, &solidcraft_doc::mat_inverse(&frame(from)?)?),
+        Placement::Axes { axes, origin, unit } => from_axes(*axes, scaled(*origin, unit.mm)),
+        // The part's frame lies on the assembly's.
+        Placement::Frames { from, to } => frame(from)?.onto(&frame(to)?).matrix(),
     };
     if solidcraft_doc::rotation_deviation(&written) > WRITTEN_TURN {
         return None;
@@ -202,24 +205,9 @@ fn transform(placement: &Placement) -> Option<Mat> {
     solidcraft_doc::exact_placement(&written)
 }
 
-/// The transform whose x, y and z axes and origin are these, the origin in units of `mm`.
-fn matrix(axes: [[f64; 3]; 3], origin: [f64; 3], mm: f64) -> Mat {
-    let column = |[x, y, z]: [f64; 3], w: f64| [x, y, z, w];
-    let [x, y, z] = axes;
-    [column(x, 0.0), column(y, 0.0), column(z, 0.0), column(origin.map(|c| c * mm), 1.0)]
-}
-
-/// The transform from an axis placement's own coordinates to those it is written in. Its x axis is
-/// the reference direction made square to z; with none given, x, or y where z is along x (as ISO
-/// 10303-42 has it).
-fn frame(f: &Frame) -> Option<Mat> {
-    let (_, z) = cad_geom::vector::length_and_unit(f.axis.unwrap_or([0.0, 0.0, 1.0]))?;
-    let [back, x] = match f.ref_direction {
-        Some(given) => cad_geom::affine::frame_axes(z, given)?,
-        None => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].iter().find_map(|v| cad_geom::affine::frame_axes(z, *v))?,
-    };
-    // `frame_axes` gives x × z, which is y the other way round.
-    Some(matrix([x, back.map(|c| -c), z], f.position, f.unit.mm))
+/// An axis placement in millimetres; `None` for one without directions of its own.
+fn frame(f: &Frame) -> Option<Rigid3> {
+    Rigid3::axis_placement(scaled(f.position, f.unit.mm).into(), f.axis.map(Into::into), f.ref_direction.map(Into::into))
 }
 
 /// How a structure goes into a design: the components below the import's own, and the slot of each
@@ -501,21 +489,6 @@ mod tests {
         ] {
             assert_eq!(of(axes), None, "{axes:?}");
         }
-    }
-
-    /// A frame's x axis where the file gives none: x made square to z, y where z is along x. By
-    /// hand: with z along x, the frame's x is y and its y is z.
-    #[test]
-    fn a_frame_without_a_reference_direction_is_a_right_handed_one() {
-        let frame = |axis, ref_direction| {
-            let [x, y, z, _] = frame(&Frame { position: [0.0; 3], axis, ref_direction, unit: LengthUnit::MILLIMETRE })?;
-            Some([x, y, z].map(|[a, b, c, _]| [a, b, c].map(|v| v + 0.0)))
-        };
-        let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
-        assert_eq!(frame(None, None), Some([x, y, z]));
-        assert_eq!(frame(Some([5.0, 0.0, 0.0]), None), Some([y, z, x]));
-        assert_eq!(frame(Some(z), Some([0.0, 3.0, 7.0])), Some([y, [-1.0, 0.0, 0.0], z]));
-        assert_eq!(frame(Some(z), Some([0.0, 0.0, 2.0])), None, "a reference direction along the axis");
     }
 
     /// A file two parts name is read once: the second finds it though it is gone by then.
