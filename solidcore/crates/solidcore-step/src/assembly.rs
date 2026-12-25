@@ -1428,7 +1428,9 @@ impl<'t> Assembly<'t> {
         }
         let paired = {
             let mut uses = self.edge_positions();
-            if matches!(kind, Kind::Solid | Kind::Voids) && self.drop_folded_walls(&mut shells, &uses, &mut notes)? {
+            // Flaps sharing an attachment must be sewn in separate passes. Each
+            // successful pass removes at least two faces and renumbers the rest.
+            while matches!(kind, Kind::Solid | Kind::Voids) && self.drop_folded_walls(&mut shells, &uses, &mut notes)? {
                 uses = self.edge_positions();
             }
             self.pair_slit_edges(&uses)?

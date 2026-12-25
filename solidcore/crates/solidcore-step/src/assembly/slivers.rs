@@ -31,6 +31,7 @@ use crate::vec::Vec3Geom as _;
 use std::collections::{HashMap, HashSet};
 
 use crate::kernel::{self, CurveEval};
+use solidcore::nurbs::math::gamma;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Surface as BSurface;
 
@@ -219,9 +220,10 @@ impl Assembly<'_> {
         if gone.is_empty() {
             return Ok(false);
         }
+        let before = self.faces.len();
         self.join_edges(&merged, &excursions, &pairs);
         self.drop_faces(&gone, shells)?;
-        Ok(true)
+        Ok(self.faces.len() < before)
     }
 
     fn folded_wall(&self, fold: u32, a: EdgePosition, b: EdgePosition, uses: &EdgePositions, sides: &HashMap<usize, (usize, bool)>) -> Option<Flap> {
@@ -248,21 +250,38 @@ impl Assembly<'_> {
         };
         let (p, n, along, x) = wall(a, forward)?;
         let (q, m, other_along, y) = wall(b, other_forward)?;
-        if along == other_along || n != -m || (p - q).dot(n) != 0.0 {
+        // Unit normals come from a cross product and normalisation on each
+        // side. Allow their rounding and that of the point difference and
+        // three-term dot product. Check both planes at the shared corners.
+        let round = gamma(16);
+        let on_plane = |point: Vec3, origin: Vec3, normal: Vec3| {
+            let bound = round * (point.len() + origin.len());
+            bound.is_finite() && (point - origin).dot(normal).abs() <= bound.min(self.tol)
+        };
+        if along == other_along || !((n + m).len() <= round && on_plane(q, p, n)) {
             return None;
         }
-        // Equal endpoints prove equality of whole straight segments. Check the
-        // actual trims too: a file can put a vertex off its line.
+        // Require identical stored corners below. Only the evaluation of
+        // each straight trim against its own vertices gets a rounding budget.
         let segment = |(e, along): (u32, bool)| {
             let edge = self.edges.get(e as usize)?;
-            if !matches!(edge.curve, super::BCurve::Line { .. }) {
-                return None;
-            }
+            let super::BCurve::Line { start, end } = edge.curve else { return None };
             let curve = CurveEval::new(&edge.curve).ok()?;
+            let (start, end) = (Vec3::from(start).len(), Vec3::from(end).len());
             let mut ends = edge.vertices;
             for (v, t) in ends.into_iter().zip(edge.interval) {
-                let point = Vec3::from(self.vertex_point(v)?);
-                if curve.point(t)? != point || (point - p).dot(n) != 0.0 {
+                let vertex = self.vertices.get(v as usize)?;
+                let point = Vec3::from(vertex.point);
+                // map_line projects onto a unit direction, then evaluates
+                // start + t (end - start). Storing end = start + direction
+                // contributes its own rounding |t| times. add_edge has already
+                // covered the actual gap, so never go past that vertex's ball.
+                let bound = round * (start + point.len()) + gamma(1) * t.abs() * end;
+                if !(bound.is_finite()
+                    && curve.point(t)?.dist(point) <= bound.min(vertex.tolerance)
+                    && on_plane(point, p, n)
+                    && on_plane(point, q, m))
+                {
                     return None;
                 }
             }

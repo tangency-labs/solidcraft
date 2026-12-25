@@ -13165,9 +13165,12 @@ fn read_shell(mut w: W, faces: &[u64]) -> (solidcore_ops::body::Body, usize, f64
 /// #40244: the notch wall runs back on itself from y = 10 to 18 and back to 10, with
 /// distinct vertices at the two visits to the same corner. Open the fold by `width`
 /// to make a real triangular rib (base width, height 8) on the lip of the notch.
-fn notched_prism(width: f64) -> Solid {
+fn notch_outline(width: f64) -> [[f64; 2]; 10] {
+    [[0., 0.], [30., 0.], [30., 30.], [0., 30.], [0., 20.], [8., 20.], [8., 10.], [8. - width / 2., 18.], [8. - width, 10.], [0., 10.]]
+}
+
+fn notched_prism<const N: usize>(outline: [[f64; 2]; N]) -> Solid {
     let mut w = W::default();
-    let outline = [[0., 0.], [30., 0.], [30., 30.], [0., 30.], [0., 20.], [8., 20.], [8., 10.], [8. - width / 2., 18.], [8. - width, 10.], [0., 10.]];
     let [bottom, top] = [0., 10.].map(|z| {
         outline.map(|[x, y]| {
             let p = [x, y, z];
@@ -13202,10 +13205,16 @@ fn notched_prism(width: f64) -> Solid {
 
 #[test]
 fn a_folded_notch_wall_leaves_a_solid_that_cuts() {
+    check_notch_cut(notched_prism(notch_outline(0.)));
+    // The complete exchange file supplied in #40244, including its product and units.
+    let ex = p21::parse(include_str!("../tests/fixtures/notchslit.step")).unwrap();
+    check_notch_cut(one_solid(&ex));
+}
+
+fn check_notch_cut(s: Solid) {
     use solidcore_ops::boolean::{BooleanOp, boolean};
     use solidcore_ops::check::CheckLevel;
 
-    let s = notched_prism(0.);
     assert!(!s.sheet);
     assert_eq!(counts(&s.brep), [2, 1, 10, 24, 16]);
     assert!(s.notes.iter().any(|n| n.starts_with("2 faces not imported: one side of a zero-thickness flap (faces #")), "{:?}", s.notes);
@@ -13225,10 +13234,56 @@ fn a_folded_notch_wall_leaves_a_solid_that_cuts() {
     assert!((volume - (8200. - 4. * 4. * 10.)).abs() < 1e-6, "{volume}");
 }
 
+/// Rotate the outline 30° about Z before writing the STEP lines and planes.
+fn rotated_notch(width: f64) -> Solid {
+    let (c, s) = (3_f64.sqrt() / 2., 0.5);
+    notched_prism(notch_outline(width).map(|[x, y]| [c * x - s * y, s * x + c * y]))
+}
+
+#[test]
+fn a_rotated_notch_wall_folds_despite_line_evaluation_rounding() {
+    check_folded_notch(rotated_notch(0.), 2);
+}
+
+#[test]
+fn two_folded_notch_walls_sharing_an_upright_both_disappear() {
+    // Two excursions from (8, 10), first up the notch wall, then into the notch.
+    let rim = [[0., 0.], [30., 0.], [30., 30.], [0., 30.], [0., 20.], [8., 20.], [8., 10.], [8., 18.], [8., 10.], [4., 14.], [8., 10.], [0., 10.]];
+    check_folded_notch(notched_prism(rim), 4);
+}
+
+fn check_folded_notch(s: Solid, removed: usize) {
+    assert!(!s.sheet);
+    assert_eq!(counts(&s.brep), [2, 1, 10, 24, 16], "{:?}", s.notes);
+    let note = format!("{removed} faces not imported: one side of a zero-thickness flap");
+    assert!(s.notes.iter().any(|n| n.starts_with(&note)), "{:?}", s.notes);
+    assert!(s.brep.vertices.iter().all(|v| v.tolerance <= 1e-6));
+    assert!(s.brep.edges.iter().all(|e| e.tolerance <= 1e-6));
+    let (volume, report) = volume_and_check(&s);
+    assert!(report.is_valid(), "{report}");
+    assert!((volume - 8200.).abs() < 1e-6, "{volume}");
+}
+
+#[test]
+fn a_notch_wall_offset_by_less_than_the_file_uncertainty_is_not_rounding() {
+    // Move the outgoing LINE or its PLANE by 0.1 of the stated uncertainty,
+    // leaving the vertices exactly coincident. Neither is a proved fold.
+    let text = include_str!("../tests/fixtures/notchslit.step");
+    for id in [80, 272] {
+        let origin = format!("#{id}=CARTESIAN_POINT('',(8.,10.,0.));");
+        let shifted = text.replace(&origin, &origin.replace("8.", "8.0000001"));
+        let s = one_solid(&p21::parse(&shifted).unwrap());
+        assert_eq!(counts(&s.brep), [2, 1, 12, 30, 20], "#{id}: {:?}", s.notes);
+    }
+}
+
 #[test]
 fn a_notch_wall_with_a_thin_triangular_rib_keeps_both_sides() {
-    let width = 0.01;
-    let s = notched_prism(width);
+    check_notch_rib(notched_prism(notch_outline(0.01)), 0.01);
+    check_notch_rib(rotated_notch(1e-5), 1e-5);
+}
+
+fn check_notch_rib(s: Solid, width: f64) {
     assert_eq!(counts(&s.brep), [2, 1, 12, 30, 20]);
     let (volume, report) = volume_and_check(&s);
     assert!(report.is_valid(), "{report}");
