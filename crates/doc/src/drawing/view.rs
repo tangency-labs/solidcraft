@@ -1128,16 +1128,29 @@ impl Drawing {
         require(chain.len() < MAX_VIEW_DEPTH, || format!("a chain of views is at most {MAX_VIEW_DEPTH} views"))?;
         let pictorial = matches!(chain.first().map(|view| &view.kind), Some(ViewKind::Pictorial { .. }));
         require(!pictorial, || "not supported yet: a view projected from a pictorial view".into())?;
-        let flat = matches!(chain.last().map(|end| &end.kind), Some(ViewKind::Flat { .. }));
-        require(!flat, || "not supported yet: a view made from a flat pattern view".into())?;
         let detail = matches!(chain.first().map(|view| &view.kind), Some(ViewKind::Detail { .. }));
-        require(!detail, || "not supported yet: a view made from a detail view".into())
+        require(!detail, || "not supported yet: a view made from a detail view".into())?;
+        let flat = matches!(chain.last().map(|end| &end.kind), Some(ViewKind::Flat { .. }));
+        require(!flat, || "not supported yet: a view made from a flat pattern view".into())
     }
 
     /// Whether a detail view can be made of view `parent`: one a view can be made from
-    /// ([`Self::can_project_from`]). A detail of a section view keeps its cut ([`Self::resolve_view`]).
+    /// ([`Self::can_project_from`]), or a flat pattern view (#35304): a detail draws a region of its
+    /// parent on the parent's own plane, so it needs no model view to turn. A detail of a section view
+    /// keeps its cut ([`Self::resolve_view`]).
     pub fn can_detail(&self, parent: u64) -> Result<()> {
+        // A flat pattern view ends its chain, so there is always room for one view more.
+        if matches!(self.view(parent).map(|view| &view.kind), Some(ViewKind::Flat { .. })) {
+            return Ok(());
+        }
         self.can_project_from(parent)
+    }
+
+    /// The body whose flat view `id` draws: a flat pattern view's, or that of the one it is a detail of.
+    pub fn flat_body_of(&self, id: u64) -> Option<&str> {
+        let view = self.view(id)?;
+        let drawn = if let ViewKind::Detail { parent, .. } = &view.kind { self.view(*parent)? } else { view };
+        if let ViewKind::Flat { body, .. } = &drawn.kind { Some(body) } else { None }
     }
 
     /// Whether a section view can be made of view `parent`: one a view can be made from
