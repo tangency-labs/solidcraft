@@ -33,8 +33,8 @@ use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::surface::extend::Continuity;
-use crate::topology::brep::side_extend::{faces_of, is_plane};
-use crate::topology::{Brep, EdgeId, FaceId};
+use crate::topology::brep::side_extend::is_plane;
+use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 use super::curved::extend_trim_on_surface;
 use super::{extend_trim, is_straight, loops_of, through_distance, TrimExtension};
@@ -140,7 +140,7 @@ pub fn corner_distances(
     let tol = b.tolerance();
     // every pick an edge of its face's outer loop that no other face shares, whatever is solved
     for &(f, e) in picks {
-        if faces_of(b, e)?.as_slice() != [f] {
+        if edge::faces(b, e, None)?.as_slice() != [f] {
             return Err(SolidError::invalid_input(
                 OP,
                 "a picked edge that is not its face's alone (shared with another face, or another face's)",
@@ -331,7 +331,7 @@ fn corners_of(b: &Brep, picks: &[Option<Pick>], trimmed: &[bool]) -> Result<Vec<
             {
                 continue;
             }
-            let others: Vec<FaceId> = faces_of(b, side)?
+            let others: Vec<FaceId> = edge::faces(b, side, None)?
                 .into_iter()
                 .filter(|&g| g != p.face)
                 .collect();
@@ -670,7 +670,7 @@ mod tests {
     /// The face (of one) the edge through `at` bounds, and the edge.
     fn face_at(k: &Kernel, b: &Brep, at: Point3) -> (FaceId, EdgeId) {
         let e = edge_at(k, b, at);
-        (faces_of(b, e).unwrap()[0], e)
+        (edge::faces(b, e, None).unwrap()[0], e)
     }
 
     fn area(k: &Kernel, out: &mut TrimExtension) -> f64 {

@@ -403,7 +403,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, edges: &[EdgeId], d: f64) -> Result<Option
     }
     let tolerance = (size * 1e-9).max(1e-9);
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
-    for face in faces_of(b, first)? {
+    for face in edge::faces(b, first, None)? {
         if !matches!(support_of(b, face)?, Some(Support::Plane(..))) {
             continue;
         }
@@ -426,7 +426,7 @@ pub fn crosses_a_screw_wall(b: &Brep, edges: &[EdgeId]) -> Result<bool> {
     let Some(&first) = edges.first() else {
         return Ok(false);
     };
-    for face in faces_of(b, first)? {
+    for face in edge::faces(b, first, None)? {
         if !matches!(support_of(b, face)?, Some(Support::Plane(..))) {
             continue;
         }
@@ -453,7 +453,7 @@ pub fn crosses_a_screw_wall(b: &Brep, edges: &[EdgeId]) -> Result<bool> {
 /// The kernel's errors from the topology walks.
 pub fn threaded_rim(b: &Brep, edges: &[EdgeId]) -> Result<Option<Vec<EdgeId>>> {
     for &start in edges {
-        for face in faces_of(b, start)? {
+        for face in edge::faces(b, start, None)? {
             if !matches!(support_of(b, face)?, Some(Support::Plane(..))) {
                 continue;
             }
@@ -480,7 +480,7 @@ pub fn threaded_rim(b: &Brep, edges: &[EdgeId]) -> Result<Option<Vec<EdgeId>>> {
 /// Whether an edge of `rim`, a loop of the planar face `face`, borders a screw-swept wall.
 fn borders_a_screw_wall(b: &Brep, face: FaceId, rim: &[EdgeId]) -> Result<bool> {
     for &e in rim {
-        for wall in faces_of(b, e)? {
+        for wall in edge::faces(b, e, None)? {
             if wall != face && screw_wall(b, wall)?.is_some() {
                 return Ok(true);
             }
@@ -491,7 +491,7 @@ fn borders_a_screw_wall(b: &Brep, face: FaceId, rim: &[EdgeId]) -> Result<bool> 
 
 /// Whether edge `e` lies on a screw-swept wall: a face beside it is one.
 fn on_a_screw_wall(b: &Brep, e: EdgeId) -> Result<bool> {
-    for face in faces_of(b, e)? {
+    for face in edge::faces(b, e, None)? {
         if screw_wall(b, face)?.is_some() {
             return Ok(true);
         }
@@ -566,7 +566,7 @@ fn plan_on(
     // between the face and a screw-swept wall: a groove a thread cut
     let mut screw = false;
     for &e in &others {
-        for face in faces_of(b, e)? {
+        for face in edge::faces(b, e, None)? {
             if face == plane {
                 continue;
             }
@@ -578,23 +578,6 @@ fn plan_on(
         }
     }
     Ok(screw.then_some(cone))
-}
-
-/// The faces of edge `e`'s edge uses.
-fn faces_of(b: &Brep, e: EdgeId) -> Result<Vec<FaceId>> {
-    let mut faces = Vec::new();
-    for u in b.edge(e)?.edgeuses.clone() {
-        let face = match eu1::faceuse(b, u)? {
-            Some(fu) => b.faceuse(fu)?.face,
-            None => None,
-        };
-        if let Some(f) = face {
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
-        }
-    }
-    Ok(faces)
 }
 
 /// Edge `e` as an [`Arc`]: `None` where it is not an arc of a circle between a planar face
@@ -914,7 +897,7 @@ mod tests {
         assert_eq!(arcs.len(), 2, "the top rim's two arcs");
         let mut walls = Vec::new();
         for &e in &arcs {
-            for f in faces_of(&holed, e)? {
+            for f in edge::faces(&holed, e, None)? {
                 if matches!(support_of(&holed, f)?, Some(Support::Cylinder(..))) {
                     walls.push(f);
                 }

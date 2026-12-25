@@ -337,7 +337,7 @@ fn frame(
     let middle = interval.evaluate(0.5);
     // a face of the pair that is no plane first, before its corner is read (a B-spline face
     // counts once it is proved flat, below)
-    for face in edge_faces(target, edge_id)? {
+    for face in edge::faces(target, edge_id, None)? {
         if pair.is_some_and(|p| !p.contains(&face)) {
             continue;
         }
@@ -2825,24 +2825,7 @@ fn bead_faces(
     if pair.is_some() {
         return Ok(pair);
     }
-    Ok(<[FaceId; 2]>::try_from(edge_faces(target, edge_id)?).ok())
-}
-
-/// The faces on `edge_id` of `target`, through its edge uses.
-///
-/// # Errors
-///
-/// Those of the edge uses.
-fn edge_faces(target: &Brep, edge_id: EdgeId) -> Result<Vec<FaceId>> {
-    let mut faces = Vec::new();
-    for eu in edge::edgeuses(target, edge_id, None, None)? {
-        if let Some(f) = crate::topology::edgeuse::p1::face(target, eu)? {
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
-        }
-    }
-    Ok(faces)
+    Ok(<[FaceId; 2]>::try_from(edge::faces(target, edge_id, None)?).ok())
 }
 
 /// The angle (radians, in `(0, pi)`) between the two faces a bead on `edge_id` of `target` lies between (`pair` when given, else the
@@ -3583,7 +3566,7 @@ pub fn inside_corners(k: &Kernel, target: &Brep, edge_id: EdgeId) -> Result<Vec<
         }
     }
     let order = target.face_list();
-    let mut sorted = edge_faces(target, edge_id)?;
+    let mut sorted = edge::faces(target, edge_id, None)?;
     sorted.sort_by_key(|f| order.iter().position(|g| g == f));
     let mut corners = Vec::new();
     for (i, &f) in sorted.iter().enumerate() {

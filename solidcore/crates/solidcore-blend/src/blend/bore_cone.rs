@@ -243,23 +243,6 @@ fn section_of(ball: f64, bore: f64, bottom: f64, foot: [f64; 2]) -> Option<Vec<[
     Some(section)
 }
 
-/// The faces of edge `e`'s edge uses.
-fn faces_of(b: &Brep, e: EdgeId) -> Result<Vec<FaceId>> {
-    let mut faces = Vec::new();
-    for u in b.edge(e)?.edgeuses.clone() {
-        let face = match eu1::faceuse(b, u)? {
-            Some(fu) => b.faceuse(fu)?.face,
-            None => None,
-        };
-        if let Some(f) = face {
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
-        }
-    }
-    Ok(faces)
-}
-
 /// The edges of each loop of face `f`; `None` where a loop holds an edge use with no edge.
 fn loops_of(b: &Brep, f: FaceId) -> Result<Option<Vec<Vec<EdgeId>>>> {
     let mut loops = Vec::new();
@@ -326,7 +309,7 @@ pub fn between_a_bore_and_a_ball(b: &Brep, edges: &[EdgeId]) -> Result<bool> {
     let Some(&first) = edges.first() else {
         return Ok(false);
     };
-    let faces = faces_of(b, first)?;
+    let faces = edge::faces(b, first, None)?;
     let [f0, f1] = faces.as_slice() else {
         return Ok(false);
     };
@@ -377,7 +360,7 @@ pub fn rim_chamfer_estimate_of(b: &Brep, edges: &[EdgeId]) -> Result<Option<f64>
     let mut least: Option<f64> = None;
     for &e in edges {
         let (mut ball, mut bore) = (None, None);
-        for f in faces_of(b, e)? {
+        for f in edge::faces(b, e, None)? {
             match crate::topology::face::p2::surface(b, f)?
                 .and_then(AnalyticSupport::of)
                 .map(|a| a.implicit())
@@ -426,7 +409,7 @@ pub fn plan(
         return Ok(None);
     };
     // the edge's two faces: a cylinder and a sphere
-    let faces = faces_of(b, first_edge)?;
+    let faces = edge::faces(b, first_edge, None)?;
     let [f0, f1] = faces.as_slice() else {
         return Ok(None);
     };
@@ -503,7 +486,7 @@ pub fn plan(
     };
     let mut bounding = Vec::new();
     for e in loops.into_iter().flatten() {
-        let on = faces_of(b, e)?;
+        let on = edge::faces(b, e, None)?;
         let mut all_bore = true;
         for &f in &on {
             all_bore &= on_bore(f)?;
@@ -534,7 +517,7 @@ pub fn plan(
         return Ok(None);
     }
     for &e in &rim {
-        let on = faces_of(b, e)?;
+        let on = edge::faces(b, e, None)?;
         if !(on.len() == 2 && on.contains(&cyl) && on.contains(&sph)) {
             return Ok(None);
         }
