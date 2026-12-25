@@ -1,1 +1,0 @@
-offset: solidcore-blend's support change takes a cylinder and thin foot rounds (blend-support-ball-on-a-cylinder); the offset put-back shares the crate

@@ -2863,6 +2863,7 @@ fn component_rows_inner(
         // one history, so the folder can't sit between them.
         acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
         if !searching {
+            crate::dialogs_assembly::browser_routes(app, rows, d);
             let prev = set_tab_color(rows, None);
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);

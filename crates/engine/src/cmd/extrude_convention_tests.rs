@@ -746,6 +746,32 @@ fn extrude_to_next_follows_the_body_it_ends_on() {
     }
 }
 
+/// Extrude To Next stops on a vase, a spline revolved about its axis. Its wall is the quadratic
+/// with control points (10, 0), (14, 10) and (10, 20): at height `z = 20 t` its radius is
+/// `r = 10 + 8 t (1 - t)`, so the vase holds `20 pi (100 + 80/3 + 32/15)`. A circle of radius 4 at
+/// height 10 runs from x = -20 to the wall at `x = -sqrt(r^2 - y^2)`: `20 - sqrt(r^2 - y^2)`
+/// integrated over the circle is 414.682135.
+#[test]
+fn extrude_to_next_stops_on_a_revolved_spline() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"VaseProfile"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,20],[0,0],[10,0]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points":[[10,0],[14,10],[10,20]],"degree":2}));
+    run(&mut s, "sketch.line", json!({"points":[[10,20],[0,20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"VaseProfile","axis":"y","angle":"360 deg","operation":"new","body_name":"Vase"}));
+    let vase = 20.0 * PI * (100.0 + 80.0 / 3.0 + 32.0 / 15.0);
+    assert!((volume_of(&s, "Vase") - vase).abs() < 1e-6 * vase, "{} vs {vase}", volume_of(&s, "Vase"));
+
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[-20,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"SideSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,10],"radius":4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"SideSketch","to_next":true,"direction":"positive","operation":"new","body_name":"Boss"}));
+    let boss = 414.682_134_6;
+    assert!((volume_of(&s, "Boss") - boss).abs() < 1e-6 * boss, "{} vs {boss}", volume_of(&s, "Boss"));
+}
+
 /// A boss from the top of the body its sketch lies on runs up to the first lid over it: the body
 /// it starts on, one behind the sketch and a lid beyond the first stop nothing. Base 20 x 20 x 10
 /// (4000), the boss 4 x 4 from z = 10 to the near lid's underside at z = 30: 4 x 4 x 20 = 320.

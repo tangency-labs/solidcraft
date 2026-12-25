@@ -461,6 +461,68 @@ fn a_pick_that_heals_alone_adds_no_faces() {
     assert!(s.model.result(id).is_some_and(|r| r.state.grown_faces(id).is_none()));
 }
 
+/// A hex bolt head: a hexagon of circumradius 10 extruded 8, cut to a cone that is as wide as
+/// the hexagon's inner circle (radius 10 · √3 / 2) at the top, which leaves six cone faces at the
+/// corners and a round top touching all six sides. With the six faces' pick points.
+fn chamfered_hex_head() -> (Session, Value) {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 10, "sides": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 8, "operation": "new"}));
+    let cone = json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 22, "top_radius": 8.660254037844387, "height": 8,
+        "operation": "intersect", "targets": ["Body1"]});
+    run(&mut s, "solid.cone", cone);
+    let picks = json!([
+        [8.313844, 4.8, 7.436423],
+        [0, 9.6, 7.436423],
+        [-8.313844, 4.8, 7.436423],
+        [-8.313844, -4.8, 7.436423],
+        [0, -9.6, 7.436423],
+        [8.313844, -4.8, 7.436423]
+    ]);
+    (s, picks)
+}
+
+/// The sharp hexagonal prism: six triangles of side 10 (area √3 / 4 · 10²), 8 high.
+#[allow(clippy::disallowed_methods, reason = "a test's expected value")]
+fn hex_prism_volume() -> f64 {
+    8.0 * 6.0 * (3.0_f64.sqrt() / 4.0) * 100.0
+}
+
+/// #37558: the six cones together hold every edge of the round top, which was refused. They come
+/// off together as one by one: the sharp prism, its two ends and six sides.
+#[test]
+fn a_hex_heads_chamfer_faces_come_off_together() {
+    let (mut s, picks) = chamfered_hex_head();
+    run(&mut s, "face.delete", json!({"body": "Body1", "faces": picks}));
+    assert!((volume(&mut s, "Body1") - hex_prism_volume()).abs() < 1e-3, "{}", volume(&mut s, "Body1"));
+    assert_eq!(faces(&s, "Body1"), 8);
+}
+
+/// The same head on a 40 × 40 × 4 plate (6400 mm³): the prism's six sides and top, and the
+/// plate's six faces.
+#[test]
+fn a_hex_heads_chamfer_faces_come_off_together_on_a_plate() {
+    let (mut s, picks) = chamfered_hex_head();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 4, "center": [0, 0, -2], "body_name": "Plate"}));
+    run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Plate"], "operation": "join"}));
+    run(&mut s, "face.delete", json!({"body": "Body1", "faces": picks}));
+    assert!((volume(&mut s, "Body1") - hex_prism_volume() - 6400.0).abs() < 1e-3, "{}", volume(&mut s, "Body1"));
+    assert_eq!(faces(&s, "Body1"), 13);
+}
+
+/// With the top picked too, nothing is left across the sides to close them: still refused.
+#[test]
+fn a_hex_heads_chamfer_and_top_together_stay_refused() {
+    let (mut s, mut picks) = chamfered_hex_head();
+    picks.as_array_mut().into_iter().for_each(|p| p.push(json!([0, 0, 8])));
+    let n = s.doc.features.len();
+    let e = s.execute("face.delete", &json!({"body": "Body1", "faces": picks})).unwrap_err().to_string();
+    assert!(e.contains("Delete Face"), "{e}");
+    assert_eq!(s.doc.features.len(), n);
+}
+
 /// A 100 x 80 x 10 plate under z = 0 and on it a block 30 deep and 20 high, 60 long at its foot
 /// and `top` long at its top, its two ends sloping alike, with the block's whole foot rounded 5.
 fn block_with_a_rounded_foot(top: f64) -> Session {

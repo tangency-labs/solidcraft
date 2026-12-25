@@ -341,7 +341,7 @@ impl Drawing {
         })
     }
 
-    fn check_controls(&self, view: u64, controls: &Controls) -> Result<()> {
+    pub(super) fn check_controls(&self, view: u64, controls: &Controls) -> Result<()> {
         require(self.view(view).is_some(), || format!("it is on view {}, which the drawing doesn't have", ids::encode(view)))?;
         match controls {
             Controls::Edge { edge, along } | Controls::Axis(AxisPick::Edge { edge, along }) => {
@@ -461,7 +461,7 @@ pub fn choices(standard: Standard, feature: Feature, characteristic: Characteris
     Choices { characteristics, diameter, material, projected, datums, needs_datum }
 }
 
-fn check_at([x, y]: [f64; 2]) -> Result<()> {
+pub(super) fn check_at([x, y]: [f64; 2]) -> Result<()> {
     require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))
 }
 

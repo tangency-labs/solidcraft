@@ -597,10 +597,16 @@ impl Reader {
     }
 
     fn face(&mut self, face: &[u32], base: u32, ccw: bool) {
+        // A concave face (an L, say) is not filled by a fan about its first corner.
+        let split = if face.len() > 3 {
+            let corners: Vec<Vec3> = face.iter().filter_map(|i| self.mesh.positions.get(i.saturating_add(base) as usize).copied()).collect();
+            crate::polygon::beyond_a_fan(&corners)
+        } else {
+            None
+        };
         for i in 1..face.len().saturating_sub(1) {
-            let Some(a) = face.first().copied() else { break };
-            let Some(b) = face.get(i).copied() else { break };
-            let Some(c) = face.get(i + 1).copied() else { break };
+            let [a, b, c] = split.as_ref().and_then(|s| s.get(i - 1)).copied().unwrap_or([0, i, i + 1]);
+            let (Some(a), Some(b), Some(c)) = (face.get(a).copied(), face.get(b).copied(), face.get(c).copied()) else { break };
             let mut t = [a.saturating_add(base), b.saturating_add(base), c.saturating_add(base)];
             if !ccw {
                 t.swap(1, 2);

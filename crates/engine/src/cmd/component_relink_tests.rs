@@ -2299,6 +2299,122 @@ fn relink_of_one_placement_moves_its_joints_to_the_same_faces() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A saved 40 x 40 x 10 plate with the holes `holes` (`solid.hole` parameters) in its top.
+fn drilled_plate(path: &Path, holes: &[Value]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    for hole in holes {
+        run(&mut s, "solid.hole", hole.clone());
+    }
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+/// A rigid joint on the circle centred at `centre` (plate coordinates) of the second placement of
+/// `from`, then only that placement relinked to `to`: the joint's side on it before and after, the
+/// session, and the relink's reply.
+fn relink_under_a_circle_joint(from: &Path, to: &Path, centre: [f64; 3]) -> (solidcraft_doc::joints::JointOrigin, Session, Value) {
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": from}));
+    let first = inserted["occurrence"].as_u64().unwrap();
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [60, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let circle = [centre[0] + 60.0, centre[1], centre[2]];
+    run(
+        &mut s,
+        "joint.create",
+        json!({"name": "Seat", "type": "rigid", "a": {"point": [0, 0, 0], "occurrence": first}, "b": {"circle": circle, "occurrence": second}}),
+    );
+    let was = s.doc.assembly.joints[0].b.clone();
+    let result = run(&mut s, "component.relink", json!({"component": inserted["component"], "occurrence": second, "path": to}));
+    (was, s, result)
+}
+
+/// The names of the round face a circle joint is on and of the face across its rim, each as its
+/// place among the faces of the body that has it (`None`: no face has the name).
+fn circle_faces(s: &Session, o: &solidcraft_doc::joints::JointOrigin) -> Vec<Option<usize>> {
+    let component = s.doc.occurrences.iter().find(|x| x.id == o.occurrence).unwrap().component;
+    let state = s.model.state();
+    let body = state.bodies.iter().find(|b| b.component == component).unwrap();
+    let names = solidcraft_doc::naming::face_names(body);
+    o.snap.face_names().iter().map(|n| names.iter().position(|own| own == *n)).collect()
+}
+
+/// #39269: a joint on the edge of a hole stays on that hole when only its placement is relinked
+/// to a copy of the file: at each rim of a plain and of a countersunk hole, and at each of two
+/// equal holes.
+#[test]
+fn relink_of_one_placement_keeps_a_joint_on_the_edge_of_its_hole() {
+    let dir = folder("placement-hole-edge");
+    let plain = |x: f64| json!({"position": [x, 20, 10], "diameter": 8});
+    // The 90 degree cone from 14 mm to the 8 mm bore is 3 mm deep: the inner rim is at z = 7.
+    let sunk = |x: f64| json!({"position": [x, 20, 10], "diameter": 8, "type": "countersink", "cs_diameter": 14, "cs_angle": 90});
+    let cases: [(&str, Vec<Value>, Vec<[f64; 3]>); 4] = [
+        ("plain", vec![plain(20.0)], vec![[20.0, 20.0, 10.0], [20.0, 20.0, 0.0]]),
+        ("sunk", vec![sunk(20.0)], vec![[20.0, 20.0, 10.0], [20.0, 20.0, 7.0], [20.0, 20.0, 0.0]]),
+        ("two-plain", vec![plain(12.0), plain(28.0)], vec![[12.0, 20.0, 10.0], [28.0, 20.0, 10.0]]),
+        ("two-sunk", vec![sunk(12.0), sunk(28.0)], vec![[12.0, 20.0, 10.0], [28.0, 20.0, 10.0], [12.0, 20.0, 7.0], [28.0, 20.0, 7.0]]),
+    ];
+    let mut wrong = Vec::new();
+    for (case, holes, centres) in cases {
+        let (from, to) = (dir.join(format!("{case}-1.sc")), dir.join(format!("{case}-2.sc")));
+        drilled_plate(&from, &holes);
+        std::fs::copy(&from, &to).unwrap();
+        for centre in centres {
+            let (was, s, result) = relink_under_a_circle_joint(&from, &to, centre);
+            assert_eq!(result["geometry_changed"], false, "{case} {centre:?}");
+            let now = &s.doc.assembly.joints[0].b;
+            if result["joint_errors"] != json!([]) {
+                wrong.push(format!("{case} {centre:?}: {}", result["joint_errors"]));
+                continue;
+            }
+            assert_eq!(result["moved_occurrences"], json!([]), "{case} {centre:?}");
+            // The first placement still shows the old file's bodies, under the old names.
+            let old_side = solidcraft_doc::joints::JointOrigin { occurrence: s.doc.assembly.joints[0].a.occurrence, ..was };
+            let (a, b) = (circle_faces(&s, &old_side), circle_faces(&s, now));
+            if a != b || b.contains(&None) {
+                wrong.push(format!("{case} {centre:?}: on faces {b:?}, was on {a:?}"));
+            }
+            let place = |o: &solidcraft_doc::joints::JointOrigin| {
+                format!("{:?}", solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), o).unwrap())
+            };
+            if place(&old_side) != place(now) {
+                wrong.push(format!("{case} {centre:?}: at {}, was at {}", place(now), place(&old_side)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #39269: a joint on a hole the new file does not have is reported as lost, and is not moved to
+/// another hole, however near: at the top, and at a rim inside the plate, where the wall of the
+/// next hole can be the nearest face.
+#[test]
+fn relink_of_one_placement_loses_a_joint_whose_hole_is_gone() {
+    let dir = folder("placement-hole-gone");
+    let sunk = |x: f64| json!({"position": [x, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 4, "cs_angle": 90});
+    let blind = |x: f64| json!({"position": [x, 20, 10], "diameter": 3, "depth": 5});
+    let from = dir.join("from.sc");
+    drilled_plate(&from, &[sunk(20.0)]);
+    let from_blind = dir.join("from-blind.sc");
+    drilled_plate(&from_blind, &[blind(20.0)]);
+    let cases: [(&str, Vec<Value>); 4] =
+        [("none", vec![]), ("far", vec![sunk(32.0)]), ("near", vec![sunk(24.5)]), ("near-other-side", vec![sunk(15.5)])];
+    let mut wrong = Vec::new();
+    for (case, holes) in cases {
+        let to = dir.join(format!("{case}.sc"));
+        drilled_plate(&to, &holes);
+        for (from, z) in [(&from, 10.0), (&from, 9.5), (&from, 0.0), (&from_blind, 10.0), (&from_blind, 5.0)] {
+            let (_, s, result) = relink_under_a_circle_joint(from, &to, [20.0, 20.0, z]);
+            let lost = result["joint_errors"].as_array().unwrap().iter().any(|e| e["name"] == "Seat");
+            if !lost {
+                wrong.push(format!("{case} z={z}: {:?}", s.doc.assembly.joints[0].b.snap));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A saved design of boxes, one per name, side by side.
 fn named_parts(path: &Path, names: &[&str]) {
     let mut s = Session::default();

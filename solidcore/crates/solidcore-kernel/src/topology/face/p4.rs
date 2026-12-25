@@ -136,7 +136,7 @@ use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType};
-use crate::geom::tol::{self, SmallTopoType};
+use crate::geom::tol::{self, skin_reach_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
 use crate::heal::face_props::{FaceProps, HealerOpType, LoopObject, PropStage, Tri};
 use crate::intersect::curve_class::p1::{CrvDirOnFaceType, CurveClassification, CurveInterval};
@@ -169,7 +169,7 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{self as eu3, BinormalOptions};
 use crate::topology::face::p1::SeamProblem;
 use crate::topology::face::p2::{
-    review_start_and_stop_on_seam_crv_classifies, UvLineHandle, UvLineObjects,
+    face_side_regions, review_start_and_stop_on_seam_crv_classifies, UvLineHandle, UvLineObjects,
 };
 use crate::topology::loopuse::{self, AttributeFilter};
 use crate::topology::vertex;
@@ -451,6 +451,36 @@ pub fn edges(
         append_loopuse_edges(b, lu, attribute, &mut out, &mut seen_overflow)
     })?;
     Ok(out)
+}
+
+/// Not upstream (tangency-labs/solidcraft#39048): those of `points`, each with its 3D zone
+/// tolerance, that lie at a vertex of a face of `b` between two different void regions, within a
+/// skin ([`skin_reach_3d`]) of the larger tolerance. Every face of a solid has material on one side,
+/// so such a face bounds a piece whose region is marked as void. A body with no such face costs one
+/// pass over its faces.
+///
+/// # Errors
+///
+/// Those of [`face_side_regions`] and [`vertices`]; [`SolidError::NotFound`] for a dangling id.
+pub fn at_faces_between_voids(b: &Brep, points: &[(Point3, f64)]) -> Result<Vec<(Point3, f64)>> {
+    let mut corners = Vec::new();
+    for f in b.faces().ids() {
+        let [Some(x), Some(y)] = face_side_regions(b, f)? else {
+            continue;
+        };
+        if x != y && b.region(x)?.is_void() == 1 && b.region(y)?.is_void() == 1 {
+            for v in vertices(b, f, None, false, None)? {
+                let v = b.vertex(v)?;
+                corners.push((v.point, v.tolerance));
+            }
+        }
+    }
+    let at_corner = |&(p, tol): &(Point3, f64)| {
+        corners
+            .iter()
+            .any(|&(q, zone)| p.distance(q) <= skin_reach_3d(tol.max(zone)))
+    };
+    Ok(points.iter().copied().filter(at_corner).collect())
 }
 
 /// `GetVertices`: the vertices of each selected loop use ([`loopuse::vertices`]: the

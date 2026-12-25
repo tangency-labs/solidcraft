@@ -143,6 +143,8 @@ pub struct ManifoldState {
     /// With the intersection loop open, the last sector read off a common edge that the face
     /// set's clear edges overruled ([`clear_edges_disagree`]).
     overruled: Option<SectorConflict>,
+    /// What the clear edges said against the sectors read off the common edge being classified.
+    against: Against,
 }
 
 impl Default for ManifoldState {
@@ -162,6 +164,42 @@ impl Default for ManifoldState {
             diagnose_empty: false,
             empty_crossing: None,
             overruled: None,
+            against: Against::default(),
+        }
+    }
+}
+
+/// Not upstream (solidcraft#39583): at one common edge, the classes read by stepping off it that
+/// the face sets' clear edges refute ([`clear_edges_disagree`]). Two walls that part by a hair
+/// from that edge on are misread together, one operand's as much as the other's, so a proof
+/// ([`Refuted::proof`]) for one operand's set holds for a refuted set of the other's.
+#[derive(Debug, Default)]
+struct Against {
+    /// The operands a set of which was proved misread: whether it is the other operand.
+    proved: Vec<bool>,
+    /// The sets refuted without a proof so far, as they were classified: whether they are the
+    /// other operand's, whether they were kept, and their faces.
+    unproved: Vec<(bool, bool, Vec<FaceId>)>,
+}
+
+impl Against {
+    /// Turns over the sets of the operand `in_other` names that were refuted without a proof,
+    /// now that the other operand's set has one.
+    fn settle(&mut self, in_other: bool, faces: &mut Faces) {
+        for (of_other, kept, set) in core::mem::take(&mut self.unproved) {
+            if of_other != in_other {
+                self.unproved.push((of_other, kept, set));
+                continue;
+            }
+            let (keep, delete) = if in_other {
+                (&mut faces.other_keep, &mut faces.other_delete)
+            } else {
+                (&mut faces.keep, &mut faces.delete)
+            };
+            let (from, to) = if kept { (keep, delete) } else { (delete, keep) };
+            let moved: HashSet<FaceId> = set.iter().copied().collect();
+            from.retain(|f| !moved.contains(f));
+            to.extend(set);
         }
     }
 }
@@ -2322,7 +2360,7 @@ fn classify_edge_faces(
                 // Not upstream (solidcraft#37439): a sector read by stepping off the edge gives
                 // way to the set's sectors that its other common edges decide clear
                 // (`clear_edges_disagree`).
-                if let Some(clear) = clear_edges_disagree(
+                if let Some(refuted) = clear_edges_disagree(
                     kernels,
                     primary,
                     other,
@@ -2334,9 +2372,18 @@ fn classify_edge_faces(
                     (edge_id, other_edge),
                     keep,
                 )? {
-                    keep = !keep;
-                    if !state.intersection_loop_closed {
-                        state.overruled = Some(clear);
+                    if let Some(clear) = refuted.proof {
+                        keep = !keep;
+                        state.against.proved.push(reverse);
+                        state.against.settle(!reverse, faces);
+                        if !state.intersection_loop_closed {
+                            state.overruled = Some(clear);
+                        }
+                    } else if state.against.proved.contains(&!reverse) {
+                        keep = !keep;
+                    } else {
+                        let set = (reverse, keep, collected.clone());
+                        state.against.unproved.push(set);
                     }
                 }
                 match (reverse, keep) {
@@ -2450,8 +2497,10 @@ fn open_loop_failure(
 /// front of the box over the half of the foot where it leans forward, though all of the set but
 /// that sliver is in the box. The set has one class, since no common edge parts it, so any edge
 /// that decides it clear decides it better. The class is refuted when the sector at `at` was
-/// not clear itself, no clear sector of the set gives `keep`, and one gives the other class
-/// with a point of the face that proves it ([`witness`]): that sector is returned. Clear sectors on both sides show a set
+/// not clear itself, no clear sector of the set gives `keep`, and one gives the other class. The
+/// proof is a point of the face there that lies on that other side ([`witness`]), and its sector
+/// is returned with it; a set thinner than the point's step off the edge has none, and is turned
+/// over only with the other operand's ([`Against`]). Clear sectors on both sides show a set
 /// that the common edges do not part, which [`open_loop_evidence`] judges.
 ///
 /// The set is read only where the sector at `at` is not clear. Union, difference and
@@ -2472,7 +2521,7 @@ fn clear_edges_disagree(
     edgeuse: crate::topology::EdgeuseId,
     at: (EdgeId, EdgeId),
     keep: bool,
-) -> Result<Option<SectorConflict>> {
+) -> Result<Option<Refuted>> {
     if !matches!(
         operation,
         BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
@@ -2511,18 +2560,23 @@ fn clear_edges_disagree(
             }
         }
     }
+    if refuting.is_empty() {
+        return Ok(None);
+    }
     for (face, edgeuse, pair) in refuting {
         if witness(
             kernels, primary, other, in_other, face, edgeuse, pair, operation, keep,
         )? {
-            return Ok(Some(SectorConflict {
-                face,
-                edge: if in_other { pair.1 } else { pair.0 },
-                in_other,
+            return Ok(Some(Refuted {
+                proof: Some(SectorConflict {
+                    face,
+                    edge: if in_other { pair.1 } else { pair.0 },
+                    in_other,
+                }),
             }));
         }
     }
-    Ok(None)
+    Ok(Some(Refuted { proof: None }))
 }
 
 /// Not upstream (#20838): whether `faces`, a flood set, holds exactly one of the face
@@ -2579,6 +2633,12 @@ fn open_loop_evidence(
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// A class the clear edges of a face set refute ([`clear_edges_disagree`]).
+struct Refuted {
+    /// The sector that gives the other class with a point of the face that proves it.
+    proof: Option<SectorConflict>,
 }
 
 /// A face classified at one common edge whose radial sector at another common edge gives the
@@ -4572,6 +4632,7 @@ fn editing_stages(
         faces.other_delete.clear();
         faces.tangent_patches.clear();
         state.overruled = None;
+        state.against = Against::default();
         mark_common(
             kernels,
             primary,
@@ -4611,6 +4672,7 @@ fn editing_stages(
             .zip(state.other_edges.iter().copied())
             .collect();
         for (e, oe) in edge_pairs {
+            state.against = Against::default();
             if !classify_edge_faces(
                 kernels,
                 primary,

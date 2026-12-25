@@ -4423,7 +4423,7 @@ fn lost_body_overrides(
     lost
 }
 
-/// Remove dead hidden-body entries (across all placements) for linked bodies removed by a relink.
+/// Remove dead hidden, locked and see-through entries (across all placements) for linked bodies removed by a relink.
 fn prune_removed_hidden_bodies(
     s: &mut Session,
     feature: u64,
@@ -4431,7 +4431,7 @@ fn prune_removed_hidden_bodies(
     other_bodies: &std::collections::HashSet<String>,
     previous_world_names: &std::collections::HashMap<String, Vec<String>>,
 ) {
-    if removed.is_empty() || s.visibility.hidden_bodies.is_empty() {
+    if removed.is_empty() {
         return;
     }
     let still_used: std::collections::HashSet<&str> = s
@@ -4456,12 +4456,9 @@ fn prune_removed_hidden_bodies(
             }
         }
     }
+    // Hidden, locked and see-through settings go together, as after a delete.
     if !dead.is_empty() {
-        let before = s.visibility.hidden_bodies.len();
-        s.visibility.hidden_bodies.retain(|name| !dead.contains(name.as_str()));
-        if s.visibility.hidden_bodies.len() != before {
-            s.refresh_display();
-        }
+        s.forget_deleted_bodies(dead.into_iter().map(str::to_string).collect());
     }
 }
 
@@ -9702,6 +9699,76 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Plate"}));
         run(&mut part, "file.save", json!({"path": path}));
+    }
+
+    /// Relink Source: a linked body the new design lacks takes its hidden, locked and see-through
+    /// settings with it, as Delete does, so a body that comes in later under its name starts
+    /// shown; the settings of a body that stays are kept.
+    #[test]
+    fn relink_forgets_how_a_vanished_linked_body_was_shown() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-relink-vanished-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.sc"), dir.join("b.sc"));
+        let save = |path: &std::path::Path, bodies: &[(&str, f64, f64)]| {
+            let mut p = Session::default();
+            for (name, height, x) in bodies {
+                run(&mut p, "solid.box", json!({"length": 10, "width": 20, "height": height, "x": x, "body_name": name}));
+            }
+            run(&mut p, "file.save", json!({"path": path}));
+        };
+        save(&a, &[("Plate", 5.0, 0.0), ("Helper", 4.0, 30.0), ("Tall", 9.0, 60.0)]);
+        save(&b, &[("Plate", 8.0, 0.0)]);
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": a}))["component"].as_u64().unwrap();
+        run(&mut s, "browser.visibility", json!({"items": ["Helper"], "visible": false}));
+        run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": ["Tall"]}));
+        s.visibility.locked_bodies.extend(["Plate".to_string(), "Helper".to_string(), "Tall".to_string()]);
+        run(&mut s, "component.relink", json!({"component": comp, "path": b}));
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility.hidden_bodies);
+        assert_eq!(s.visibility.locked_bodies, ["Plate"]);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility.opacity.bodies());
+        // Undo of the relink gives the settings back.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.hidden_bodies, ["Helper"]);
+        assert_eq!(s.visibility.locked_bodies.len(), 3);
+        assert_eq!(s.visibility.opacity.bodies().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Relink Source as the window runs it: on a copy of the session, taken in with
+    /// `accept_computed`. A vanished body's hidden, locked and see-through settings go on that
+    /// path too, so a later body of its name starts plain, and Undo gives them back.
+    #[test]
+    fn relink_on_a_copy_forgets_how_a_vanished_linked_body_was_shown() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-relink-vanished-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.sc"), dir.join("b.sc"));
+        let save = |path: &std::path::Path, bodies: &[(&str, f64, f64)]| {
+            let mut p = Session::default();
+            for (name, height, x) in bodies {
+                run(&mut p, "solid.box", json!({"length": 10, "width": 20, "height": height, "x": x, "body_name": name}));
+            }
+            run(&mut p, "file.save", json!({"path": path}));
+        };
+        save(&a, &[("Plate", 5.0, 0.0), ("Helper", 4.0, 30.0), ("Tall", 9.0, 60.0)]);
+        save(&b, &[("Plate", 8.0, 0.0)]);
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": a}))["component"].as_u64().unwrap();
+        run(&mut s, "browser.visibility", json!({"items": ["Helper"], "visible": false}));
+        run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": ["Tall"]}));
+        s.visibility.locked_bodies.extend(["Plate".to_string(), "Helper".to_string(), "Tall".to_string()]);
+        let mut copy = s.scratch();
+        run(&mut copy, "component.relink", json!({"component": comp, "path": b}));
+        s.accept_computed(copy).unwrap();
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility.hidden_bodies);
+        assert_eq!(s.visibility.locked_bodies, ["Plate"]);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility.opacity.bodies());
+        // Undo of the relink gives the settings back.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility.hidden_bodies, ["Helper"]);
+        assert_eq!(s.visibility.locked_bodies.len(), 3);
+        assert_eq!(s.visibility.opacity.bodies().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Update Links: a linked body the design no longer has takes its hidden, locked and

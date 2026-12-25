@@ -630,6 +630,37 @@ pub(crate) fn blend_stem(name: &str) -> Option<String> {
     if name.get(at..)?.starts_with(":blend(") { Some(format!("{prefix}:blend({sides})")) } else { Some(format!("{prefix}:blend:{sides}")) }
 }
 
+/// A shell's inner wall's name split at the face the wall offsets: the text up to that face
+/// (`F4:inner(`) and the face (`F1:side#[F1:top]` for `F4:inner(F1:side#[F1:top])`). `None` for a
+/// name of another kind, in the older form, or with a suffix after the wall's own `)` (a piece or
+/// a copy of the wall).
+pub(crate) fn inner_offset(name: &str) -> Option<(&str, &str)> {
+    const MARK: &str = ":inner(";
+    let at = name.find(MARK)?;
+    // The role right before the mark is the shell that made the wall (`F4`).
+    let feature = name.get(..at)?;
+    if !feature.strip_prefix('F').is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let open = at + MARK.len();
+    let rest = name.get(open..)?;
+    let close = matching_close(rest)?;
+    if close + 1 != rest.len() {
+        return None;
+    }
+    Some((name.get(..open)?, rest.get(..close)?))
+}
+
+/// The inner wall over the whole face that a shell's inner wall over a piece of it offsets
+/// (`F4:inner(F1:side)` for `F4:inner(F1:side#[F1:top])`: an earlier feature split `F1:side`, and the
+/// shell offset one of its pieces). `None` for a wall over a whole face, and for a name
+/// [`inner_offset`] does not read.
+pub(crate) fn inner_stem(name: &str) -> Option<String> {
+    let (wall, offsets) = inner_offset(name)?;
+    let whole = strip_piece(offsets);
+    (whole.len() != offsets.len()).then(|| format!("{wall}{whole})"))
+}
+
 /// The edge a blend face's name holds, and where its mark is: inside its parentheses in today's
 /// form (`F5:blend(A|B)`), or after the mark of the older form (`F5:blend:A|B`). The outermost
 /// mark is the one that names the face.

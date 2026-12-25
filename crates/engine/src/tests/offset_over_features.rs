@@ -337,6 +337,39 @@ fn volume_of(s: &mut Session, name: &str) -> f64 {
     body["volume_mm3"].as_f64().unwrap()
 }
 
+/// #37515: a boss of radius 1.2915 on a disc of radius 1.9644, its top edge rounded by 0.31453 and its
+/// foot by 0.65187, and the ledge round it raised by 0.88. The boss is then 0.4347 high, less than the
+/// foot's round. The move may be refused; it must not lose the ledge: 25.977 mm³ was left, closed
+/// and with no message.
+///
+/// The raised disc alone, 2.2837 high, is pi 1.9644² 2.2837 = 27.685.
+#[test]
+fn raising_a_ledge_past_its_foot_round_never_loses_the_ledge() {
+    let mut s = Session::default();
+    for (command, params) in [
+        (
+            "solid.cylinder",
+            json!({"radius": 1.9644, "height": 1.4037, "base": [0, 0, -2.2837], "axis": [0, 0, 1], "operation": "new", "body_name": "B"}),
+        ),
+        (
+            "solid.cylinder",
+            json!({"radius": 1.2915, "height": 1.3147, "base": [0, 0, -0.88], "axis": [0, 0, 1], "operation": "new", "body_name": "P0"}),
+        ),
+        ("solid.combine", json!({"target": "B", "tools": ["P0"], "operation": "join"})),
+        ("solid.fillet", json!({"edges": [[-1.228_289_490_795_191, 0.399_095_448_235_244_73, 0.4347]], "radius": 0.314_53})),
+        ("solid.fillet", json!({"edges": [[-1.228_289_490_795_191, 0.399_095_448_235_244_73, -0.88]], "radius": 0.651_87})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let before = volume(&mut s);
+    let moved = s.execute("solid.offset_face", &json!({"faces": [[0, -1.874_177_276_877_761_1, -0.88]], "distance": 0.88}));
+    let after = volume(&mut s);
+    match moved {
+        Ok(_) => assert!(after > 27.685, "{after}"),
+        Err(e) => assert!(rel(after, before) < 1e-9, "refused ({e}), yet {before} became {after}"),
+    }
+}
+
 /// `offset-lost-pin-and-hole-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`):
 /// "Pinned" and "Drilled" of [`walled`] with a pin 6 tall and a hole 4 deep, each wall moved out
 /// by 1, saved with no error as [`bare`], the pin gone and the hole filled. Opened, both are

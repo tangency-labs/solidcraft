@@ -307,7 +307,8 @@ struct FilledBehind<B> {
 /// that face, so the two differ in the blend: the next face, which is that other one, ends short
 /// of the blend's contact line, where the blend rolls on over what the face turns into, and what
 /// is kept over the face's outline stops there (solidcraft#38511). Not what `before` filled over
-/// the `open` bores of the next face, each a solid straight over its mouth: the blend is open
+/// the `open` bores of the next face, each a solid straight over its mouth and a little wider than
+/// it, since what is missing there ends on the bore's own wall (solidcraft#39492): the blend is open
 /// there. `true` too where a step fails: a blend that can't be compared isn't known to be whole.
 fn lacks_blend_of<O: CarryOnOps>(
     ops: &O,
@@ -493,10 +494,10 @@ pub fn carry_on<O: CarryOnOps>(
             return Err(None);
         }
         if let Some(before) = filled.borrow().as_ref() {
-            let open = if raised.open.is_empty() {
+            let open = if raised.open_wider.is_empty() {
                 Vec::new()
             } else {
-                ops.extrude(&plane, &raised.open, room.below, room.room)
+                ops.extrude(&plane, &raised.open_wider, room.below, room.room)
                     .map_err(failed("comparing the blends of the two faces"))?
             };
             if lacks_blend_of(ops, before, &joined, &open) {

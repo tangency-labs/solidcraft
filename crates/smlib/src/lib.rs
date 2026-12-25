@@ -153,8 +153,9 @@ pub enum Error {
     /// trim running past the surface's continuation or across its outline), and the longest
     /// distance that works, when the kernel names one. A shorter extension may build.
     ExtendTooFar { largest: Option<f64>, why: solidcore_ops::extend::ExtendRefusal },
-    /// A drafted extrusion could not close the corner (or wall) at `at` on its profile, for `why`.
-    Corner { why: sweeps::CornerRefusal, at: [f64; 3] },
+    /// A drafted extrusion could not close the corner (or wall) at `at` on its profile, for `why`;
+    /// for a wall that closes before the far end, where it does, when that is known.
+    Corner { why: sweeps::CornerRefusal, at: [f64; 3], closing: Option<sweeps::WallClosing> },
     /// solidcore found its own state inconsistent part way through a call (a hole it rebuilt did
     /// not close).
     Exception,
@@ -195,7 +196,7 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
-pub use solidcore_ops::offset::ThickWall;
+pub use solidcore_ops::offset::{ShellRules, ThickWall};
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
@@ -357,7 +358,7 @@ impl std::fmt::Display for Error {
                     None => Ok(()),
                 }
             }
-            Error::Corner { why, at } => {
+            Error::Corner { why, at, closing } => {
                 let at = format!("({:.4}, {:.4}, {:.4})", at[0], at[1], at[2]);
                 match why {
                     sweeps::CornerRefusal::Apart => write!(f, "the draft's continued curves do not meet at the corner at {at}"),
@@ -365,7 +366,8 @@ impl std::fmt::Display for Error {
                     sweeps::CornerRefusal::NotExact => {
                         write!(f, "the draft cannot continue the walls exactly: the curve from {at} is neither a line nor an arc")
                     }
-                }
+                }?;
+                closing.iter().try_for_each(|c| write!(f, "{c}"))
             }
             Error::BlendsNotFollowed { exact: true, why } => write!(f, "SMLib cannot build this exactly in the input's geometry: {why}"),
             Error::BlendsNotFollowed { exact: false, why } => write!(f, "SMLib cannot do this yet: {why}"),

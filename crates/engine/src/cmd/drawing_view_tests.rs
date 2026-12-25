@@ -5258,6 +5258,46 @@ fn a_round_hole_is_one_circle_on_a_flat_view() {
     assert_eq!(solid.iter().copied().filter(circle).count(), 1, "{solid:?}");
 }
 
+/// What is cut to a depth is on the flat view (#36780). Engraved text and a counterbore in the top face
+/// are visible lines, and a pocket in the bottom face, behind the sheet, is a hidden line. Each loop is
+/// drawn once, along its exact shape: the counterbore is a circle around its hole's.
+#[test]
+fn engraved_text_and_pockets_draw_on_a_flat_view() {
+    let mut s = sheet_plate();
+    with_the_model(&mut s, |s| {
+        let mut cut = |on: Value, tool: &str, shape: Value, depth: f64| {
+            run(s, "sketch.create", json!({"plane": {"face": on}, "name": format!("Tool {depth}")}));
+            run(s, tool, shape);
+            run(s, "sketch.finish", json!({}));
+            let sketch = json!({"sketch": format!("Tool {depth}"), "distance": depth, "direction": "negative", "operation": "cut"});
+            run(s, "solid.extrude", sketch);
+        };
+        cut(json!([80, 10, 2]), "sketch.text", json!({"text": "AB", "at": [10, 10], "height": 8}), 0.25);
+        // A sketch on the bottom face is seen from below, its y turned over.
+        cut(json!([80, 10, 0]), "sketch.circle.center", json!({"center": [80, -30], "radius": 4}), 0.5);
+        run(s, "solid.hole", json!({"position": [50, 30, 2], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 1}));
+    });
+    let flat = flat_pattern(&mut s);
+    let sides: Vec<&Value> = flat["pockets"].as_array().unwrap().iter().map(|p| &p["side"]).collect();
+    assert_eq!((sides.len(), sides.iter().filter(|side| **side == "bottom").count()), (4, 1), "{sides:?}");
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!(status.name(), "drawn", "{status:?}");
+    let radius = |path: &[cad_values::Seg2]| match path {
+        [cad_values::Seg2::Arc { radius, .. }, cad_values::Seg2::Arc { .. }] => Some(*radius),
+        _ => None,
+    };
+    let of = |dashes: Option<Vec<f64>>| strokes.iter().filter(|(_, d)| *d == dashes).map(|(path, _)| path.as_slice()).collect::<Vec<_>>();
+    // The outline, the hole, its counterbore, the A and its one eye, the B and its two.
+    let visible = of(None);
+    assert_eq!(visible.len(), 8, "{visible:?}");
+    let mut circles: Vec<f64> = visible.iter().filter_map(|path| radius(path)).collect();
+    circles.sort_by(f64::total_cmp);
+    assert!(matches!(circles[..], [hole, rim] if (hole - 2.5).abs() < 1e-9 && (rim - 4.5).abs() < 1e-9), "{circles:?}");
+    let hidden = of(LineKind::Hidden.dashes_mm(LineGroup::DEFAULT).map(|d| d.to_vec()));
+    assert!(matches!(hidden[..], [path] if radius(path).is_some_and(|r| (r - 4.0).abs() < 1e-9)), "{hidden:?}");
+}
+
 /// A flat pattern view draws one body's flat, so it is never exploded or posed, it doesn't follow the
 /// browser's eyes (#22107), and it doesn't draw a configuration of its own yet. Edit refuses each and
 /// changes nothing. In a drawing saved so by hand, the edit rule refuses it too, and the sheet draws no
@@ -7610,6 +7650,57 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     let why = edit_refused(&mut s, detail, json!({"rotation": 30}));
     assert!(why.contains("not supported yet: a turned detail view"), "{why}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A direction, an up or an origin of a view, or a detail view's region, with a number past what a
+/// design file holds (1e9 either way) was taken, and the drawing then saved but did not open
+/// again: "damaged drawing: the number 10000000000 is out of range". Each is refused, naming the
+/// field and the number, and the drawing is as it was; the limit itself is taken and reopens.
+#[test]
+fn a_view_number_beyond_what_a_design_file_holds_is_refused() {
+    let (mut s, [front, _, top]) = three_views();
+    let reopens = |s: &Session| solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let looking = |direction: Value, up: Value, origin: Value| json!({"direction": direction, "up": up, "origin": origin});
+    let ok = (json!([0, 0, 1]), json!([0, 1, 0]), json!([0, 0, 0]));
+    let base = |view: Value| json!({"sheet": "Sheet 1", "view": view, "scale": "1:1", "position_mm": [150, 150]});
+    let bad_views = [
+        ("direction[0]", "1e10", looking(json!([1e10, 0, 1]), ok.1.clone(), ok.2.clone())),
+        ("direction[2]", "-1e300", looking(json!([0, 0, -1e300]), ok.1.clone(), ok.2.clone())),
+        ("up[1]", "1e10", looking(ok.0.clone(), json!([0, 1e10, 0]), ok.2.clone())),
+        ("origin[0]", "-1e10", looking(ok.0.clone(), ok.1.clone(), json!([-1e10, 0, 0]))),
+    ];
+    for (field, number, view) in bad_views {
+        let why = s.execute("drawing.view.base", &base(view.clone())).unwrap_err().to_string();
+        assert!(why.contains(&format!("`{field}` is {number}")) && why.contains("1e9"), "{field}: {why}");
+        let why = s.execute(EDIT, &json!({"view": ids::encode(front), "set": {"view": view}})).unwrap_err().to_string();
+        assert!(why.contains(&format!("`{field}` is {number}")), "{field}: {why}");
+        assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "{field}: the refused call changed the drawing");
+    }
+    let detail = |boundary: Value| json!({"parent": ids::encode(top), "boundary": boundary, "place": {"at": [60.0, 60.0]}});
+    let regions = [
+        ("radius", "1e10", json!({"circle": {"centre": [0.0, 0.0], "radius": 1e10}})),
+        ("radius", "1e300", json!({"circle": {"centre": [0.0, 0.0], "radius": 1e300}})),
+    ];
+    for (field, number, region) in regions {
+        let why = s.execute("drawing.view.detail", &detail(region.clone())).unwrap_err().to_string();
+        assert!(why.contains(&format!("`{field}` is {number}")) && why.contains("1e9"), "{field}: {why}");
+    }
+    // Drawn on the sheet, a region reaches the parent's plane through its scale (1:2 here), which
+    // doubles each number: 8e8 mm of paper is 1.6e9 mm of model.
+    let on_paper =
+        json!({"parent": ids::encode(top), "boundary_mm": {"rectangle": {"min": [0.0, 0.0], "max": [8e8, 10.0]}}, "place": {"at": [60.0, 60.0]}});
+    let why = s.execute("drawing.view.detail", &on_paper).unwrap_err().to_string();
+    assert!(why.contains("`max[0]` is 1.5") && why.contains("e9, past") && why.contains("1e9 either way"), "{why}");
+    let made = run(&mut s, "drawing.view.detail", detail(json!({"circle": {"centre": [0.0, 0.0], "radius": 10.0}})));
+    let region = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let why = edit_refused(&mut s, region, json!({"boundary": {"circle": {"centre": [0.0, 0.0], "radius": 1e10}}}));
+    assert!(why.contains("`radius` is 1e10"), "{why}");
+    assert!(reopens(&s), "the drawing as it was opens again");
+    // The limit itself is a number a file holds.
+    run(&mut s, "drawing.view.base", base(looking(json!([0, 0, 1e9]), ok.1.clone(), ok.2.clone())));
+    run(&mut s, EDIT, json!({"view": ids::encode(region), "set": {"boundary": {"circle": {"centre": [0.0, 0.0], "radius": 1e9}}}}));
+    assert!(reopens(&s), "a view at the limit opens again");
 }
 
 /// #33774: a detail view with no scale is twice its parent's, as an exact pair: 4:3 of a 2:3 view
