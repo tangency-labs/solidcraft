@@ -2,8 +2,8 @@
 //! open, its cut faces alone, or the whole model with the outlines of the cut over it
 //! ([`SectionShow`]). Here is how each is drawn and picked, and the dialog's Show choice.
 
+use cad_values::Vec3;
 use solidcraft_engine::doc::SavedSection;
-use solidcraft_engine::geom::Vec3;
 use solidcraft_engine::{SectionPlane, SectionShow};
 
 use super::{GpuScene, SolveApp};
