@@ -150,6 +150,7 @@ drawing.auto_center_mark.include  a drawing: tested in crates/engine/tests/unit/
 drawing.auto_center_mark.inspect  a drawing: tested in crates/engine/tests/unit/drawing_dimension_tests.rs
 drawing.auto_center_mark.set      a drawing: tested in crates/engine/tests/unit/drawing_dimension_tests.rs
 drawing.balloon.add               a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.balloon.auto              a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.balloon.delete            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.balloon.edit              a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.balloon.inspect           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs

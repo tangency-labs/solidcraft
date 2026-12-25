@@ -1262,7 +1262,12 @@ fn a_view_the_sheet_refuses_names_the_line() {
         picks: Default::default(),
         bodies: vec![shown],
         covered_edges: Vec::new(),
-        items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
+        items: [2, 5]
+            .into_iter()
+            .map(|edge| {
+                Some(Owner { shown: 0, source: Source::Edge { edge, tangent: false }, visibility: Visibility::Visible, interval: Some([0.0, 1.0]) })
+            })
+            .collect(),
     };
     let drawn = Drawn {
         hatches: Vec::new(),
@@ -2280,6 +2285,74 @@ fn overlays_share_their_copies() {
     }
     sessions.of(&d.resolve_view(posed).unwrap()).unwrap();
     assert_eq!(sessions.copies(), 1);
+}
+
+/// Part `Part`'s 10 mm cube placed twice, the second 5 mm along X and 30 mm behind the first, and a
+/// drawing of them whose front view (1:2, centred on their extents: x 7.5, z 5) draws hidden lines.
+/// From the front the first cube hides the second's left edge, and the left half of its top and
+/// bottom edges. The session, the sheet, the front view and the two occurrences.
+fn cube_behind_a_cube() -> (Session, u64, u64, [u64; 2]) {
+    let mut s = Session::default();
+    let created = run(&mut s, "component.create", json!({"name": "Part"}));
+    let first = created["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube", "operation": "new"}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [5, 30, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "visible_hidden"}}));
+    (s, sheet, front, [first, second])
+}
+
+/// A view's edges are those its sheet draws with a visible stroke, by part and edge, each with only
+/// its visible strokes: the first cube's four front edges whole (5 mm on paper), and of the second
+/// cube, its right edge whole and the right halves of its top and bottom edges (x 1.25 to 3.75 on
+/// paper). Its hidden left edge is not one, though the sheet dashes it.
+#[test]
+fn a_views_edges_are_the_visible_strokes_its_sheet_draws() {
+    let (mut s, sheet, front, [first, second]) = cube_behind_a_cube();
+    let dashed = settled(&mut s, sheet)
+        .scene
+        .groups
+        .iter()
+        .find(|g| g.object == front)
+        .unwrap()
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Stroke { pattern: Some(_), .. }));
+    assert!(dashed, "the sheet draws the hidden lines");
+    let edges = view_edges(&mut s, front, "test").unwrap().edges;
+    let length = |e: &ViewEdge| e.visible.iter().flatten().map(|seg| seg.start().dist(seg.end())).sum::<f64>();
+    let of = |occurrence: u64| edges.iter().filter(move |e| e.body.path == [occurrence]);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert_eq!(of(first).count(), 4, "{edges:?}");
+    assert!(of(first).all(|e| e.visible.len() == 1 && near(length(e), 5.0)), "{edges:?}");
+    let mut lengths: Vec<f64> = of(second).map(length).collect();
+    lengths.sort_by(f64::total_cmp);
+    assert!(lengths.len() == 3 && near(lengths[0], 2.5) && near(lengths[1], 2.5) && near(lengths[2], 5.0), "{edges:?}");
+    let bottom = of(second).flat_map(|e| e.visible.iter().flatten()).find(|seg| near(seg.start().y, -2.5) && near(seg.end().y, -2.5));
+    let bottom = bottom.unwrap_or_else(|| panic!("{edges:?}"));
+    let mut xs = [bottom.start().x, bottom.end().x];
+    xs.sort_by(f64::total_cmp);
+    assert!(near(xs[0], 1.25) && near(xs[1], 3.75), "{bottom:?}");
+}
+
+/// A view's edges are refused for a view the drawing doesn't have, and for one a deferred drawing
+/// holds out of date: its lines are of the model before the change.
+#[test]
+fn a_views_edges_are_refused_unknown_or_held() {
+    let (mut s, sheet, front, _) = cube_behind_a_cube();
+    assert!(view_edges(&mut s, 12345, "test").unwrap_err().to_string().contains("no view"));
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    settled(&mut s, sheet);
+    assert!(view_edges(&mut s, front, "test").is_ok());
+    run(&mut s, "drawing.close", json!({}));
+    let cube = s.doc.features[0].id;
+    run(&mut s, "timeline.edit", json!({"feature": cube.to_string(), "set": {"height": 20}}));
+    run(&mut s, "drawing.open", drawing);
+    let held = view_edges(&mut s, front, "test").unwrap_err().to_string();
+    assert!(held.contains("older model"), "{held}");
 }
 
 /// A detail view of an overlaid view draws the overlay too, cut to its window like its own lines: a
@@ -4619,6 +4692,11 @@ fn a_point_finds_the_nearest_stroke_within_the_band() {
     assert_eq!(near(f64::NAN, 0.0, 1.0), None);
 }
 
+/// What drew a stroke of edge `edge` of a view's first body.
+fn edge_owner(edge: usize) -> Owner {
+    Owner { shown: 0, source: Source::Edge { edge, tangent: false }, visibility: Visibility::Visible, interval: None }
+}
+
 /// The left of two equally close lines is painted last. A decoration on the pointer has no
 /// model owner. Changing the pick band, or moving to a curved or multi-piece stroke, reuses
 /// the same index and must give exactly the result of the original scan.
@@ -4633,7 +4711,7 @@ fn indexed_line_picks_match_a_scan_and_skip_distant_strokes() {
         Seg2::Line { a: Vec2::new(-5.0, 30.0), b: Vec2::new(0.0, 35.0) },
         Seg2::Line { a: Vec2::new(0.0, 35.0), b: Vec2::new(5.0, 30.0) },
     ]));
-    let mut sources = vec![Some((0, Source::Edge { edge: 0, tangent: false })); items.len()];
+    let mut sources = vec![Some(edge_owner(0)); items.len()];
     sources[1024] = None;
     let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
     assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((512, 1.0)));
@@ -4663,8 +4741,8 @@ fn indexed_line_picks_filter_each_run_and_include_the_last_partial_run() {
     items[0] = stroke(0.0);
     items[1] = stroke(1.0);
     items[32_768] = stroke(-1.0);
-    sources[1] = Some((0, Source::Edge { edge: 0, tangent: false }));
-    sources[32_768] = Some((0, Source::Edge { edge: 1, tangent: false }));
+    sources[1] = Some(edge_owner(0));
+    sources[32_768] = Some(edge_owner(1));
     let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
     assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((32_768, 1.0)));
     assert_eq!(owners.nearest(&items, Vec2::ZERO, 0.1), None);

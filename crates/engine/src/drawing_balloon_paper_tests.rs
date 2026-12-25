@@ -80,6 +80,46 @@ fn a_balloon_is_a_circle_round_its_number_with_a_leader_to_its_arrow() {
     assert!((run.origin.x + run.reach() * 0.5 - 60.0).abs() < 1e-9, "centred across: {:?}", run.origin);
 }
 
+#[test]
+fn balloon_layout_changes_the_first_tip_to_clear_the_second_leader() {
+    let place = |x, y, u, v| Placement::from_paper(&drawn(&balloon([u, v]), Some("1"), Some(Vec2::new(x, y)))).unwrap();
+    // The two diagonals meet at (20, 20). Moving the first tip to (0, 10)
+    // leaves it vertical and the nearest point of the second leader at least 5 mm away.
+    let diagonal = place(40.0, 0.0, 0.0, 40.0);
+    let vertical = place(0.0, 10.0, 0.0, 40.0);
+    let other = place(0.0, 0.0, 40.0, 40.0);
+    let rows = [vec![diagonal, vertical], vec![other]];
+    assert_eq!(choose_placements(&rows, &[], 100), Ok(vec![1, 0]));
+    assert_eq!(choose_placements(&rows[..1], &[other], 100), Ok(vec![1]));
+    assert_eq!(choose_placements(&[vec![diagonal], vec![other]], &[], 100), Err(NoLayout::NoRoom));
+    assert_eq!(choose_placements(&rows, &[], 2), Err(NoLayout::SearchLimit));
+    assert_eq!(choose_placements(&[], &[], 0), Ok(vec![]));
+    assert_eq!(choose_placements(&[vec![vertical], vec![]], &[], 100), Err(NoLayout::NoRoom));
+    let through_circle = place(-10.0, 40.0, 30.0, 40.0);
+    assert_eq!(choose_placements(&[vec![through_circle]], &[vertical], 100), Err(NoLayout::NoRoom));
+}
+
+/// The first row's first place blocks the last row's only one. The twelve rows between have three
+/// places each that nothing blocks, so a search in the rows' own order goes through all 3^12 =
+/// 531441 of their combinations before it changes the first row, far past the limit given here.
+/// Taking the row with the fewest places left finds the layout at once.
+#[test]
+fn balloon_layout_is_found_when_an_early_choice_blocks_a_late_row() {
+    let place = |x, y, u, v| Placement::from_paper(&drawn(&balloon([u, v]), Some("1"), Some(Vec2::new(x, y)))).unwrap();
+    let diagonal = place(40.0, 0.0, 0.0, 40.0);
+    let vertical = place(0.0, 10.0, 0.0, 40.0);
+    let other = place(0.0, 0.0, 40.0, 40.0);
+    let mut rows = vec![vec![diagonal, vertical]];
+    rows.extend((1..=12).map(|k| vec![place(100.0 * f64::from(k), 0.0, 100.0 * f64::from(k), 40.0); 3]));
+    rows.push(vec![other]);
+    assert_eq!(in_order(&rows, &[], 100_000), Err(NoLayout::SearchLimit));
+    let chosen = choose_placements(&rows, &[], 100_000).unwrap();
+    assert_eq!((chosen.len(), chosen.first(), chosen.last()), (14, Some(&1), Some(&0)));
+    // With the first row's other place gone there is no layout, and the search says that and not that it ran out.
+    rows[0].pop();
+    assert_eq!(choose_placements(&rows, &[], 100_000), Err(NoLayout::NoRoom));
+}
+
 /// A number too wide for the least circle gets a larger one, a gap clear of its corners.
 #[test]
 fn a_wide_number_gets_a_wider_circle() {
@@ -132,4 +172,18 @@ fn hostile_places_and_arrows_never_panic() {
             }
         }
     }
+}
+
+/// A 5 mm radius leaves just 2 mm of leader at the old 7 mm offset. A 3 mm
+/// arrowhead cannot fit. Rotating that leader along the outline is also invalid.
+#[test]
+fn an_outline_balloon_leaves_room_for_its_head_and_never_runs_along_the_edge() {
+    let a = Vec2::new(-100.0, 0.0);
+    let b = Vec2::new(100.0, 0.0);
+    let edge = cad_values::Seg2::Line { a, b };
+    let place = |x, y| Placement::new(Vec2::ZERO, Vec2::new(x, y), 5.0, &edge, Vec2::ZERO);
+    assert!(place(0.0, -7.0).is_none());
+    assert!(place(-110.0, 0.0).is_none());
+    let chosen = place(0.0, -10.0).unwrap();
+    assert_eq!(chosen.rim, Vec2::new(0.0, -5.0));
 }
