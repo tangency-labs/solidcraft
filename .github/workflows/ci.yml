@@ -1006,7 +1006,7 @@ jobs:
         run: echo "::notice title=Clippy base::$BASE"
       - name: Mark what changed since the build directory's tree
         id: target
-        run: python3 -I scripts/ci/warm_target.py prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
+        run: python3 -I scripts/ci/warm_target.py prepare --target target --incremental-limit 60 ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -1019,7 +1019,11 @@ jobs:
         # affected packages, scripts/ci/affected.py) is linted again, and `-p` for a few packages
         # resolved other features than main's build, so it compiled their dependencies again. On a
         # cold disk (no warm build to start from) a pull request lints only its packages, as before.
+        # Incremental here and in the stub build: a change in one big crate is then checked in a third of
+        # the time. Both only check, so nothing that runs is compiled this way. Set on the steps, because
+        # rust-cache sets it to 0 for the job, and clippy-queue, which writes main's disk, needs the same.
         env:
+          CARGO_INCREMENTAL: "1"
           FULL: ${{ needs.changes.outputs.full }}
           PACKAGES: ${{ needs.changes.outputs.packages }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
@@ -1041,6 +1045,8 @@ jobs:
       # every test: `cargo xtask kernel-stub` runs in the batch that lands it (every batch that reaches
       # code runs this job), on main and in the nightly.
       - name: Stub kernel build
+        env:
+          CARGO_INCREMENTAL: "1"
         run: |
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then cargo xtask kernel-stub; fi
           cargo check -p solidcraft-kernel -p solidcraft-exchange -p solidcraft-cli -p solidcraft -p solidcraft-engine \
