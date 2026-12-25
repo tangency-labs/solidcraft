@@ -513,6 +513,67 @@ fn axis_through_an_edge_beside_another_bodys_edge_takes_the_nearer() {
     }
 }
 
+/// A disc of radius 60 with a 5 x 6 bar standing 0.05 off its rim, picked exactly on the rim beside
+/// the bar. The rim drawn in chords passes farther from the pick than the bar's edge does, but the
+/// pick is the rim's, whichever body was made first: its center is the disc's.
+#[test]
+fn a_pick_on_a_large_discs_rim_is_the_rims_beside_a_small_bar() {
+    let gap = 0.05;
+    for bar_first in [false, true] {
+        for i in 0..8 {
+            let a = f64::from(i) * 0.78 + 0.08;
+            let (r, t) = ([a.det_cos(), a.det_sin()], [-a.det_sin(), a.det_cos()]);
+            let at = |out: f64, along: f64| [r[0] * out + t[0] * along, r[1] * out + t[1] * along];
+            let corners = [at(60.0 + gap, -3.0), at(60.0 + gap, 3.0), at(65.0 + gap, 3.0), at(65.0 + gap, -3.0)];
+            let mut s = crate::session();
+            let bar = |s: &mut Session| {
+                run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+                run(s, "sketch.line", json!({"points": corners, "closed": true}));
+                run(s, "sketch.finish", json!({}));
+                run(s, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new", "body_name": "Bar"}));
+            };
+            if bar_first {
+                bar(&mut s);
+            }
+            run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": 120, "height": 10, "body_name": "Disc"}));
+            if !bar_first {
+                bar(&mut s);
+            }
+            let rim = at(60.0, 0.0);
+            run(&mut s, "construct.point.center", json!({"of": {"edge": [rim[0], rim[1], 10]}, "name": "P"}));
+            let p = point(&s, "P");
+            assert!(p.dist(Vec3::new(0.0, 0.0, 10.0)) < 1e-6, "bar first {bar_first}, {i}: {p:?}");
+        }
+    }
+}
+
+/// A pin that fills a plate's hole shares the hole's circle: the pick stays the plate's, the body
+/// made first, as it is without the pin.
+#[test]
+fn a_pick_on_a_circle_two_bodies_share_is_the_first_bodys() {
+    use solidcraft_doc::construct::{GeoRef, PointDef};
+    let named = |pin: bool, at: [f64; 3]| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 200, "width": 120, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [60, 60, 0], "diameter": 40, "height": 10, "operation": "cut", "targets": ["Plate"]}));
+        if pin {
+            run(&mut s, "solid.cylinder", json!({"base": [60, 60, 0], "diameter": 40, "height": 10, "body_name": "Pin"}));
+        }
+        let id = run(&mut s, "construct.point.center", json!({"of": {"edge": at}}))["feature"].as_u64().unwrap();
+        let solidcraft_doc::FeatureKind::ConstructionPoint { def: PointDef::Center { of: GeoRef::Edge { name, .. } }, .. } =
+            &s.doc.feature(id).unwrap().kind
+        else {
+            panic!("not the center of an edge");
+        };
+        name.clone().unwrap()
+    };
+    for i in 0..6 {
+        let a = f64::from(i) * 1.04 + 0.2;
+        let at = [60.0 + 20.0 * a.det_cos(), 60.0 + 20.0 * a.det_sin(), 10.0];
+        assert_eq!(named(true, at), named(false, at), "{at:?}");
+    }
+}
+
 /// Every axis reports the command that made it and the parameter each of its saved references
 /// belongs under (`picked_axis_refs`), which is what Edit Feature fills the command's form from.
 #[test]

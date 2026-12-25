@@ -2439,13 +2439,15 @@ impl GeoRef {
                 }
             }
             GeoRef::Edge { at, name: name @ None } => {
-                // The nearest body, as [`edge_pick`] finds the edge: another body's edge may lie
-                // within reach too. Of edges that coincide, the first body's.
+                // The nearest body: another body's edge may lie within reach too. Of edges that
+                // coincide, the first body's. `nearest_edge` measures to chords as far off a round
+                // edge as the body's size allows, so the bodies are compared by the exact distance.
                 let mut nearest: Option<(f64, &ModelBody)> = None;
                 for b in bodies(st) {
                     let tol = (b.body.size() * 1e-3).max(1e-3);
-                    let Some((_, d)) = b.body.nearest_edge(*at, tol).ok().flatten() else { continue };
-                    if d <= tol * 10.0 && nearest.is_none_or(|(best, _)| d < best - 1e-6) {
+                    let Some((edge, near)) = b.body.nearest_edge(*at, tol).ok().flatten().filter(|(_, d)| *d <= tol * 10.0) else { continue };
+                    let d = kernel::edge_distance(&b.body, edge, *at).ok().flatten().unwrap_or(near);
+                    if nearest.is_none_or(|(best, _)| d < best - 1e-6) {
                         nearest = Some((d, b));
                     }
                 }
