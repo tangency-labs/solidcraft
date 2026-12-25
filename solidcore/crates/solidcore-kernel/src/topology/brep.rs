@@ -45,6 +45,7 @@ pub mod primitive_outward;
 pub mod seam_turn;
 pub mod sheet;
 pub mod side_extend;
+pub mod touching_cavities;
 pub mod trim_extend;
 pub mod validation;
 pub mod vertex_fans;
