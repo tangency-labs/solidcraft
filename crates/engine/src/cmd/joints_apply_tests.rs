@@ -253,8 +253,8 @@ fn only_a_solution_that_moves_something_copies_the_design() {
     }
 }
 
-/// `joint.rigid_group` solves once for each joint it makes as built, and none of those solves
-/// moves a part: none copies the design now, where each did before.
+/// `joint.rigid_group` solves once for the group it makes as built, and that solve moves no part:
+/// it copies the design in none of its solves.
 #[test]
 fn a_rigid_group_copies_the_design_in_none_of_its_solves() {
     let mut s = Session::default();
@@ -267,6 +267,9 @@ fn a_rigid_group_copies_the_design_in_none_of_its_solves() {
     super::solve_counts::take_copies();
     let r = run(&mut s, "joint.rigid_group", json!({"occurrences": parts}));
     assert_eq!(r["joints"].as_array().map(Vec::len), Some(5), "{r}");
-    assert!(super::solve_counts::take().0 >= 5, "a solve for each joint");
+    assert_eq!(super::solve_counts::take(), (1, 0), "one placement solve for the group");
     assert_eq!(super::solve_counts::take_copies(), 0);
 }
+
+#[path = "joints_rigid_group_tests.rs"]
+mod rigid_group;

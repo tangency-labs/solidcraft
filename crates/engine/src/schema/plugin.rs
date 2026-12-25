@@ -535,6 +535,14 @@ pub struct ApproveParams {
     pub path: String,
     pub approval: String,
     pub approve: InstallApproval,
+    /// When editing existing approvals, refuse if the stored record has changed.
+    #[serde(default)]
+    pub expected: Option<ApprovalBaseline>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalBaseline {
+    pub grants: Option<crate::plugin::Grants>,
 }
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ApproveResult {

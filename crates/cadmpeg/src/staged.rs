@@ -111,7 +111,7 @@ pub fn step_records(name: &str, bytes: &[u8], system: &str, max_bytes: u64) -> R
     let (codec, decoded) = decode(name, &ext, bytes, &["step"], max_bytes)?;
     let (ir, report, _) = decoded.into_parts();
     let (records, warnings, _) =
-        records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false).map_err(|e| e.to_string())?;
+        records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false, None).map_err(|e| e.to_string())?;
     Ok((records, warnings))
 }
 

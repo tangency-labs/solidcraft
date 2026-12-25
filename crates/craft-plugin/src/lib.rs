@@ -463,17 +463,18 @@ pub trait PluginHost {
     fn request_import_folder(&mut self) -> Result<bool> {
         Ok(false)
     }
-    fn granted_input_folders(&self) -> Vec<FileGrant> {
-        Vec::new()
+    /// Whether `relative`, a path inside `folder` (the folder of the file being imported), passes
+    /// through a name the host keeps out of a plugin's reach. Names starting with a dot by default. Asked
+    /// only once no part of `relative` is a link, so a host may resolve the path.
+    fn hidden_beside_import(&self, folder: &Path, relative: &Path) -> bool {
+        let _ = folder;
+        relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
     }
     /// Files chosen by an entry dialog for this invocation only. No grants by default.
     fn granted_run_files(&self) -> Vec<FileGrant> {
         Vec::new()
     }
-    /// One file each, chosen in a panel `file` control with `grant: read` for the entry its change
-    /// runs, already authorised by the app for this call. Names are control ids; each `folder` is
-    /// the file's path. No grants by default.
-    fn granted_input_files(&self) -> Vec<FileGrant> {
+    fn granted_input_folders(&self) -> Vec<FileGrant> {
         Vec::new()
     }
     /// Apply the caller's scope to a file beneath an input folder. Separate from the legacy
@@ -776,6 +777,14 @@ pub enum ExportOutput {
 #[serde(from = "EntryDeclaration")]
 pub struct Entry {
     pub name: String,
+    /// Plain text shown in the install review; absent uses the entry id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 80))]
+    pub title: Option<String>,
+    /// Plain text summary shown in the install review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 240))]
+    pub description: Option<String>,
     pub kind: EntryKind,
     /// The file extensions an import or export slot claims: lowercase, without the dot. Empty for
     /// a command.
@@ -849,12 +858,18 @@ impl Entry {
 #[serde(untagged)]
 enum EntryDeclaration {
     Legacy(String),
-    Declared(DeclaredEntry),
+    Declared(Box<DeclaredEntry>),
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DeclaredEntry {
     name: String,
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 80))]
+    title: Option<String>,
+    #[serde(default)]
+    #[schemars(length(max = 240))]
+    description: Option<String>,
     #[serde(default)]
     kind: EntryKind,
     #[serde(default)]
@@ -894,6 +909,8 @@ impl From<EntryDeclaration> for Entry {
         match value {
             EntryDeclaration::Legacy(name) => Self {
                 name,
+                title: None,
+                description: None,
                 kind: EntryKind::Command,
                 extensions: Vec::new(),
                 label: String::new(),
@@ -911,6 +928,8 @@ impl From<EntryDeclaration> for Entry {
             },
             EntryDeclaration::Declared(value) => Self {
                 name: value.name,
+                title: value.title.map(|text| text.trim().to_string()),
+                description: value.description.map(|text| text.trim().to_string()),
                 kind: value.kind,
                 extensions: value.extensions,
                 label: value.label.trim().to_string(),
@@ -1150,6 +1169,12 @@ impl RuntimeManifest {
             }
             if !names.insert(&entry.name) {
                 return Err(invalid("runtime.entries", format!("entry {shown} is declared more than once")));
+            }
+            if entry.title.as_ref().is_some_and(|text| !plain(text, 80) || !text.chars().any(visible)) {
+                return Err(invalid(format!("runtime.entries.{}.title", entry.name), "requires 1..80 printable characters"));
+            }
+            if entry.description.as_ref().is_some_and(|text| text.chars().count() > 240 || text.chars().any(char::is_control)) {
+                return Err(invalid(format!("runtime.entries.{}.description", entry.name), "requires at most 240 printable characters"));
             }
             validate_kind(self, entry)?;
             let field = format!("runtime.entries.{}.input_schema", entry.name);
@@ -1435,6 +1460,26 @@ impl LossReport {
 /// Top-level fields whose host dialog chooses one file for this invocation.
 /// The value is `{ "status": "selected", "path": "…" }` or `{ "status": "cancelled" }`.
 pub fn file_dialog_fields(schema: &Value) -> Result<BTreeMap<String, bool>> {
+    // Keep discovery and placement validation in step across schema drafts.
+    const SCHEMA_MAPS: &[&str] = &["$defs", "definitions", "dependencies", "dependentSchemas", "patternProperties", "properties"];
+    const SCHEMAS: &[&str] = &[
+        "additionalItems",
+        "additionalProperties",
+        "allOf",
+        "anyOf",
+        "contains",
+        "contentSchema",
+        "else",
+        "if",
+        "items",
+        "not",
+        "oneOf",
+        "prefixItems",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    ];
     let mut pending = vec![schema];
     let mut annotated = false;
     while let Some(node) = pending.pop() {
@@ -1443,7 +1488,16 @@ pub fn file_dialog_fields(schema: &Value) -> Result<BTreeMap<String, bool>> {
             break;
         }
         match node {
-            Value::Object(object) => pending.extend(object.values()),
+            Value::Object(object) => {
+                for &key in SCHEMA_MAPS {
+                    if let Some(children) = object.get(key).and_then(Value::as_object) {
+                        pending.extend(children.values());
+                    }
+                }
+                for &key in SCHEMAS {
+                    pending.extend(object.get(key));
+                }
+            }
             Value::Array(array) => pending.extend(array),
             _ => {}
         }
@@ -1461,34 +1515,36 @@ pub fn file_dialog_fields(schema: &Value) -> Result<BTreeMap<String, bool>> {
         {
             return Err(invalid("input_schema", "x-solidcraft-file-dialog must be open or save on a top-level object property"));
         }
-        if let Some(object) = node.as_object() {
-            if node.get("x-solidcraft-file-dialog").is_some()
-                && object.keys().any(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "type" | "title" | "description" | "x-solidcraft-file-dialog" | "x-solidcraft-visible-when" | "x-solidcraft-enabled-when"
-                    )
-                })
-            {
-                return Err(invalid(
-                    "input_schema",
-                    "file dialog fields use the host's selected or cancelled answer without additional constraints or defaults",
-                ));
-            }
-            for (key, value) in object {
-                if depth == 0 && key == "properties" {
-                    if let Some(properties) = value.as_object() {
-                        for value in properties.values() {
-                            visit(value, true, depth + 1, steps)?;
-                        }
-                    }
-                } else {
-                    visit(value, false, depth + 1, steps)?;
+        if let Some(object) = node.as_object()
+            && node.get("x-solidcraft-file-dialog").is_some()
+            && object.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "type" | "title" | "description" | "x-solidcraft-file-dialog" | "x-solidcraft-visible-when" | "x-solidcraft-enabled-when"
+                )
+            })
+        {
+            return Err(invalid(
+                "input_schema",
+                "file dialog fields use the host's selected or cancelled answer without additional constraints or defaults",
+            ));
+        }
+        for &key in SCHEMA_MAPS {
+            if let Some(properties) = node.get(key).and_then(Value::as_object) {
+                for property in properties.values() {
+                    visit(property, depth == 0 && key == "properties", depth + 1, steps)?;
                 }
             }
-        } else if let Some(values) = node.as_array() {
-            for value in values {
-                visit(value, false, depth + 1, steps)?;
+        }
+        for &key in SCHEMAS {
+            if let Some(child) = node.get(key) {
+                if let Some(children) = child.as_array() {
+                    for child in children {
+                        visit(child, false, depth + 1, steps)?;
+                    }
+                } else {
+                    visit(child, false, depth + 1, steps)?;
+                }
             }
         }
         Ok(())
@@ -1635,6 +1691,18 @@ fn valid_command_name(id: &str) -> bool {
 fn plain(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
 }
+/// A character that draws something: not white space and not an invisible format character (zero
+/// widths, joiners, direction marks, the soft hyphen, the byte-order mark), so a title made only of
+/// those still counts as empty and the review falls back to the entry's id.
+fn visible(c: char) -> bool {
+    !c.is_whitespace()
+        && !matches!(
+            c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}'
+        )
+}
 
 /// A plugin that keeps data in designs asks for `storage@0.1` and says its data's format number;
 /// only a command plugin does: an importer makes a new design and an exporter only reads it.
@@ -1682,6 +1750,12 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
     parse_manifest_with_layouts(text, folder, app, host_version, |file| Err(invalid(format!("layout {file}"), "a package file reader is required")))
 }
 
+/// A package's JSON file without the UTF-8 byte order mark an editor may have put in front.
+/// Parse the result; approval hashes are still taken over the file as it is.
+pub fn without_byte_order_mark(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 /// Parse a package manifest, resolving panel layout files before validation. The reader must
 /// refuse links and paths outside the package and bound its read to `ui::MAX_LAYOUT_FILE_BYTES`.
 pub fn parse_manifest_with_layouts(
@@ -1694,6 +1768,7 @@ pub fn parse_manifest_with_layouts(
     if text.len() > MAX_MANIFEST_BYTES {
         return Err(HostError::LimitExceeded { limit: "manifest size exceeds 128 KiB".into() });
     }
+    let text = without_byte_order_mark(text);
     // A plugin from before capabilities names its API in `runtime.api`: say so plainly.
     // Read with each schema's declared property order stored beside it: expansion below works on
     // a sorted JSON value, and a schema's order would be alphabetical by then.

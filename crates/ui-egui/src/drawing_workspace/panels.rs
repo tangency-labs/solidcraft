@@ -297,12 +297,13 @@ pub(super) struct ViewEdit {
     style: VisualStyle,
     /// Whether it draws tangent edges, as the Tangent edges tick shows it (#26524).
     tangent: TangentEdges,
+    hatch_thin_faces: Option<bool>,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
-    /// The view's scale, visual style, tangent edges, assembly state and base orientation the
-    /// fields above were read from. When an Apply, an undo or another command changes them, the
+    /// The scale, style, tangent edges, assembly state, base orientation, name and thin-face
+    /// hatching the fields were read from. When an Apply, an undo or another command changes them, the
     /// fields are read again, so OK never writes back a value the view no longer has.
-    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String),
+    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String, Option<bool>),
     /// What the person named the view, as the Name field shows it; empty: the name the app gives it.
     name: String,
     /// The components and bodies the view's source places, each ticked when the view draws it
@@ -450,7 +451,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 hide_bodies: settings.hide_bodies.value,
                 shows: settings.shows.value,
             };
-            let display = (settings.visual_style.value, settings.tangent_edges.value);
+            let display = (settings.visual_style.value, settings.tangent_edges.value, drawing.hatch_thin_faces(view.id));
             let number = drawing.views.iter().filter(|other| other.sheet == view.sheet).position(|other| other.id == view.id).unwrap_or_default() + 1;
             let names = (view.name.clone(), super::browser::given_view_name(app, drawing, view, number));
             let scale = ViewScale {
@@ -462,7 +463,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name))) = resolved else {
+    let Some((view, scale, (style, tangent, hatch_thin_faces), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name))) =
+        resolved
+    else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -475,7 +478,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut callout = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
-    let read = (scale, style, tangent, exploded, base_direction, name.clone());
+    let read = (scale, style, tangent, exploded, base_direction, name.clone(), hatch_thin_faces);
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -489,6 +492,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             scale: scale.text(),
             style,
             tangent,
+            hatch_thin_faces,
             exploded,
             read,
             bodies: None,
@@ -536,6 +540,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             let mut shown = edit.tangent == TangentEdges::Show;
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.tangent"), &mut shown);
             edit.tangent = if shown { TangentEdges::Show } else { TangentEdges::Hide };
+        }
+        if let Some(hatch) = &mut edit.hatch_thin_faces {
+            ui_kit::checkbox(ui, tr!("ui.drawing_panel.hatch_thin_faces"), hatch);
         }
         // Only a design with exploded views (or a view that saves one) has a choice to make. A flat
         // pattern view draws one body, not the assembly.
@@ -655,6 +662,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     }
     if edit.tangent != tangent {
         settings.insert("tangent_edges".into(), json!(edit.tangent));
+    }
+    if edit.hatch_thin_faces != hatch_thin_faces {
+        settings.insert("hatch_thin_faces".into(), json!(edit.hatch_thin_faces));
     }
     if edit.exploded != exploded {
         let value = match edit.exploded {
@@ -1353,11 +1363,22 @@ pub(super) struct SheetNotice {
 }
 
 fn change_sheet(app: &mut SolveApp, sheet: u64, key: &str, value: Value) {
-    let mut params = json!({"sheet": ids::encode(sheet)});
+    let mut params = json!({});
     params[key] = value;
+    set_sheet(app, sheet, params);
+}
+
+pub(super) fn set_sheet(app: &mut SolveApp, sheet: u64, mut params: Value) -> bool {
+    params["sheet"] = json!(ids::encode(sheet));
     match app.run("drawing.sheet.set", params) {
-        Ok(reply) => note_outside(app, sheet, &reply),
-        Err(error) => app.set_status(error, true),
+        Ok(reply) => {
+            note_outside(app, sheet, &reply);
+            true
+        }
+        Err(error) => {
+            app.set_status(error, true);
+            false
+        }
     }
 }
 
@@ -1429,10 +1450,22 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     super::inset(ui, |ui| {
         ui.spacing_mut().item_spacing.y = t.space_2;
+        let owner = (app.session.uid, drawing.id, sheet.id);
+        if let Some(mut editor) = app.drawing_workspace.margins.take()
+            && editor.owner == owner
+            && let Some(border) = &sheet.border
+        {
+            sheet_notice(app, ui, &drawing, sheet);
+            // A view picked in the notice opens its own editor, which closes this panel and the margins with it.
+            if app.drawing_workspace.settings_open && !editor.show(app, ui, border) {
+                app.drawing_workspace.margins = Some(editor);
+            }
+            return;
+        }
         super::sheet_settings_actions(app, ui);
         ui_kit::settings_form(ui, t.form_label_width + t.space_24, |ui| {
             sheet_notice(app, ui, &drawing, sheet);
-            sheet_fields(app, ui, sheet);
+            sheet_fields(app, ui, sheet, owner);
             length_format_fields(app, ui, &drawing);
             tangent_edges_field(app, ui, &drawing);
             title_block_design_field(app, ui, &drawing, sheet);
@@ -1576,7 +1609,7 @@ fn sheet_scale_field(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     }
 }
 
-fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
+fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u64, u64, u64)) {
     let context = ui.ctx().clone();
     let name_id = ui.make_persistent_id(("sheet_settings_name", app.session.uid, sheet.id));
     let mut name = context.data(|data| data.get_temp::<String>(name_id)).unwrap_or_else(|| sheet.name.clone());
@@ -1661,6 +1694,14 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     sheet_scale_field(app, ui, sheet);
     next_sheet_section(ui, "ui.drawing_panel.border_title");
     paper_border(ui, Some(sheet.sheet), sheet.border.as_ref());
+    if let Some(border) = &sheet.border {
+        let edit = ui_kit::button(ui, tr!("ui.drawing_settings.edit_margins"), Button::Normal);
+        crate::scenario::publish_target("drawing:margins:edit", edit.rect);
+        crate::scenario::publish_rect("drawing:margins:viewport", ui.clip_rect());
+        if edit.clicked() {
+            app.drawing_workspace.margins = Some(super::margins::Editor::new(owner, border));
+        }
+    }
     let built_in = tr!("ui.drawing_panel.built_in");
     let none = tr!("ui.drawing_panel.none");
     let compact = tr!("ui.drawing_panel.compact");

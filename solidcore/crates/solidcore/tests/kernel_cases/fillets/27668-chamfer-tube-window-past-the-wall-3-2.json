@@ -1,0 +1,254 @@
+{
+ "area": "fillets",
+ "bodies": {},
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 180.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "end": 6.283185307179586,
+       "radius": 45.5,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.0
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 180.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "end": 6.283185307179586,
+       "radius": 42.5,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.0
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b1",
+    "b2"
+   ],
+   "op": "boolean",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b4"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 150.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        -40.0,
+        -15.0,
+        15.0
+       ],
+       "start": [
+        -50.0,
+        -15.0,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -40.0,
+        15.0,
+        15.0
+       ],
+       "start": [
+        -40.0,
+        -15.0,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -50.0,
+        15.0,
+        15.0
+       ],
+       "start": [
+        -40.0,
+        15.0,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -50.0,
+        -15.0,
+        15.0
+       ],
+       "start": [
+        -50.0,
+        15.0,
+        15.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b3",
+    "b4"
+   ],
+   "op": "boolean",
+   "outputs": [
+    "b5"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "error": "too large: it builds at a Distance of 2.989999999999988",
+   "inputs": [
+    "b5"
+   ],
+   "op": "blend_dropping",
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         -42.9563732174866,
+         -15.0,
+         165.0
+        ],
+        [
+         -42.9563732174866,
+         15.0,
+         165.0
+        ]
+       ],
+       "index": 3
+      }
+     ],
+     "points": [
+      [
+       -45.5,
+       0.0,
+       165.0
+      ]
+     ],
+     "tolerance": 0.01
+    },
+    "kind": "chamfer",
+    "sizes": [
+     3.2
+    ],
+    "turn": "auto"
+   },
+   "refused_as": "too large: it builds at a Distance of 2.98999"
+  }
+ ],
+ "case": "27668-chamfer-tube-window-past-the-wall-3-2",
+ "expected": {
+  "method": "The rail of an equal chamfer d of the edge (radius 45.5, z = 165) on the ceiling is the circle of radius 45.5 - d, which stays on the ceiling (radii 42.5 to 45.5) for d <= 3, the wall's thickness. Open bound less the fit margin, 1000 x the edge's tolerance 1e-5: 2.99. The kernel names 2.989999999999988: the bound 3 less 0.01, so the edge keeps the tolerance 1e-5 through the extrusions and the subtraction, less 1.2e-14 of floating-point noise. The refusal is checked to five decimals, 2.98999, which 2.9, 2.95 and 2.99 do not contain.",
+  "outcome": "refused",
+  "refusal": "too large",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#27668"
+  ]
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "result": [],
+ "sources": [
+  "tangency-labs/solidcraft#27668"
+ ],
+ "ungraded": [],
+ "what": "a tube (outer radius 45.5, bore 42.5, 180 tall) with a window cut by a box (x -50..-40, |y| < 15, z 15..165) that stops 0.22 short of the bore: the box's inner corners (-40, +-15) lie in the wall at radius sqrt(1825) = 42.7200, so the window's ceiling (z = 165) ends at a sliver of the box's end plane, 0.64 wide, across each inner corner; an equal chamfer 3.2 of the window's outer top edge, more than the wall's thickness: its rail leaves the ceiling across the bore, out of the body, past the ends of the chamfered edge, and an end across that face is not built. Refused naming the wall's thickness less the fit margin, 2.99, which builds. It failed with \"Unable to Process Rollover\", naming no size.",
+ "why_not": []
+}

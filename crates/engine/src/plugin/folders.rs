@@ -8,14 +8,14 @@ pub struct DialogFolders {
     pub approval: String,
     pub entry: String,
     pub folders: Vec<FileGrant>,
-    /// Files chosen in a panel `file` control with `grant: read`: the name is the control's id,
-    /// the `folder` the file's path.
+    /// Files chosen in the entry's dialog for this run: the name is the input field's, the
+    /// `folder` the file's path.
     pub files: Vec<FileGrant>,
 }
 
 /// What a chosen path must name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Chosen {
+enum Chosen {
     Folder,
     File,
 }
@@ -26,7 +26,7 @@ pub fn check_directory_path(path: &Path) -> craft_plugin::Result<()> {
 }
 
 /// [`check_directory_path`] for a chosen folder or file.
-pub fn check_chosen_path(path: &Path, kind: Chosen) -> craft_plugin::Result<()> {
+fn check_chosen_path(path: &Path, kind: Chosen) -> craft_plugin::Result<()> {
     let text = path.to_string_lossy();
     if !path.is_absolute() || text.len() > 4096 || text.chars().any(char::is_control) {
         let (field, what) = if kind == Chosen::File { ("file", "file") } else { ("folder", "directory") };
@@ -48,7 +48,7 @@ pub fn directory(path: &Path) -> craft_plugin::Result<PathBuf> {
 
 /// Resolve links in a selected folder, or in a selected file, which must then be a regular file:
 /// the runtime opens its folder and reaches only that file in it.
-pub fn chosen(path: &Path, kind: Chosen) -> craft_plugin::Result<PathBuf> {
+fn chosen(path: &Path, kind: Chosen) -> craft_plugin::Result<PathBuf> {
     check_chosen_path(path, kind)?;
     let field = if kind == Chosen::File { "file" } else { "folder" };
     let text = path.to_string_lossy();
@@ -65,20 +65,6 @@ pub fn chosen(path: &Path, kind: Chosen) -> craft_plugin::Result<PathBuf> {
     Ok(resolved)
 }
 
-/// The folders this exact package was approved to read at install.
-fn approved(session: &Session, package: &Package, runtime: &craft_plugin::RuntimeManifest) -> Vec<FileGrant> {
-    session
-        .plugin_state
-        .grants
-        .get(&package.manifest.id)
-        .filter(|g| g.package_hash.as_deref() == Some(package.approval.as_str()))
-        .into_iter()
-        .flat_map(|g| &g.folders)
-        .filter(|g| g.read && runtime.permissions.files.iter().any(|r| r.name == g.name && r.read))
-        .filter_map(|g| directory(&g.folder).ok().map(|folder| FileGrant { folder, ..g.clone() }))
-        .collect()
-}
-
 fn consent_for<'a>(consent: Option<&'a DialogFolders>, package: &Package, entry: &str) -> Option<&'a DialogFolders> {
     consent.filter(|c| c.plugin == package.manifest.id && c.approval == package.approval && c.entry == entry)
 }
@@ -91,13 +77,22 @@ pub(super) fn for_entry(
     consent: Option<&DialogFolders>,
 ) -> Result<Vec<FileGrant>> {
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let declared = runtime.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(runtime, entry)?;
     let fields = craft_plugin::directory_read_fields(&declared.input_schema)?;
     if fields.is_empty() {
         return Ok(Vec::new());
     }
     let consent = consent_for(consent, package, entry);
-    let approved = approved(session, package, runtime);
+    let approved: Vec<_> = session
+        .plugin_state
+        .grants
+        .get(&package.manifest.id)
+        .filter(|g| g.package_hash.as_deref() == Some(package.approval.as_str()))
+        .into_iter()
+        .flat_map(|g| &g.folders)
+        .filter(|g| g.read && runtime.permissions.files.iter().any(|r| r.name == g.name && r.read))
+        .filter_map(|g| directory(&g.folder).ok().map(|folder| FileGrant { folder, ..g.clone() }))
+        .collect();
     let mut folders = Vec::new();
     for name in fields {
         let Some(path) = params.get(&name).and_then(Value::as_str).filter(|p| !p.is_empty()) else { continue };
@@ -109,38 +104,6 @@ pub(super) fn for_entry(
         folders.push(FileGrant { name, folder, read: true, write: false });
     }
     Ok(folders)
-}
-
-/// The one file a panel `file` control with `grant: read` chose, for the entry its change runs.
-/// The control is looked up in the approved manifest's panel, never taken from the event. The
-/// file needs the user's choice in the app for this run, or an approved folder that holds it.
-pub(super) fn for_panel_event(
-    session: &Session,
-    package: &Package,
-    entry: &str,
-    event: Option<&ui::UiEvent>,
-    consent: Option<&DialogFolders>,
-) -> Result<Vec<FileGrant>> {
-    let Some(event) = event.filter(|event| event.event == ui::EventKind::Change) else { return Ok(Vec::new()) };
-    let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let Some(node) = runtime.ui.as_ref().and_then(|ui| ui.control_node(&event.panel, &event.path)) else { return Ok(Vec::new()) };
-    let prop = |name: &str| node.get(name).and_then(Value::as_str);
-    if prop("control") != Some("file") || prop("grant") != Some("read") || prop("on_change") != Some(entry) {
-        return Ok(Vec::new());
-    }
-    let Some(ui::UiValue::Text(path)) = event.value.as_ref().filter(|value| !matches!(value, ui::UiValue::Text(path) if path.is_empty())) else {
-        return Ok(Vec::new());
-    };
-    let file = chosen(Path::new(path), Chosen::File)?;
-    let name = event.path.clone();
-    let consented =
-        consent_for(consent, package, entry).is_some_and(|c| c.files.iter().any(|g| g.name == name && g.read && !g.write && g.folder == file));
-    if !consented {
-        grant_covers_or(&approved(session, package, runtime), &file, false, || {
-            messages::say("plugin_error.folder_option_read_approval", &[("option", &name)])
-        })?;
-    }
-    Ok(vec![FileGrant { name, folder: file, read: true, write: false }])
 }
 
 /// A save target may not exist yet; its existing parent is resolved before consent is compared.
@@ -157,6 +120,8 @@ pub fn run_file(path: &Path, write: bool) -> craft_plugin::Result<PathBuf> {
     Ok(target)
 }
 
+/// The files an entry's dialog fields name for this run. Each needs the user's choice in the app for
+/// this run, the caller's own file scope, or an approved folder that holds it.
 pub(super) fn for_run_files(
     session: &Session,
     package: &Package,
@@ -165,7 +130,7 @@ pub(super) fn for_run_files(
     consent: Option<&DialogFolders>,
 ) -> Result<Vec<FileGrant>> {
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let declared = runtime.entries.iter().find(|declared| declared.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(runtime, entry)?;
     let consent = consent_for(consent, package, entry);
     let mut files = Vec::new();
     for (name, write) in craft_plugin::file_dialog_fields(&declared.input_schema)? {

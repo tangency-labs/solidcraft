@@ -22,7 +22,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("body, tolerance?: finite positive chord tolerance in mm (default 0.05); evaluated component-local mesh, corners at the same point shared, at most 8192 vertices and 16384 triangles; no files or model changes"),
     CommandSpec::new("plugin.approve", "Change Plugin Approvals", checked!("plugin.approve", approve)).icon("settings").noundo().doc_only()
         .contract(&TypedContract::<crate::schema::plugin::ApproveParams>::new()).output(output_schema_for::<crate::schema::plugin::ApproveResult>)
-        .params("path: installed package folder, approval: reviewed package hash, approve: replacement approvals using the install approval shape; requested names and access only; never opens a dialog or executes code"),
+        .params("path: installed package folder, approval: reviewed package hash, approve: replacement approvals using the install approval shape, expected?: {grants: prior stored record or null}; requested names and access only; never opens a dialog or executes code"),
     CommandSpec::new("plugin.check", "Check Plugin", checked!("plugin.check", check)).icon("inspect").noundo().read_only().doc_only()
         .contract(&TypedContract::<CheckParams>::new()).output(output_schema_for::<crate::schema::plugin::CheckResult>)
         .params("path: plugin package folder or .zip; checks it as Install and a call would (manifest, size limits, permissions, the component's WIT world and version) and lists each problem with how to fix it; runs no plugin code and installs nothing"),
@@ -289,12 +289,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if let Some(guard) = &p.form_guard {
-        let entry = package
-            .manifest
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.entries.iter().find(|e| e.name == p.entry))
-            .ok_or_else(|| bad("plugin.run", "unknown entry"))?;
+        let entry = match package.manifest.runtime.as_ref() {
+            // A bad entry name is a bad parameter here, as it was before the entry's name was told.
+            Some(rt) => plugin::declared_entry(rt, &p.entry).map_err(|e| bad("plugin.run", e.to_string()))?,
+            None => return Err(bad("plugin.run", "the plugin has no runtime, so no entries to run")),
+        };
         let revision = s.design_revision();
         let errors = plugin::form_errors(s, &entry.input_schema, &p.params);
         let changed = guard.document_id != s.document_id || guard.revision != revision;
@@ -461,7 +460,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    let p: ImportParams = serde_json::from_value(p.clone()).map_err(|e| bad("file.import", e.to_string()))?;
+    let p: ImportParams = crate::schema::read("file.import", p)?;
     let path = p.path.0;
     let importer = plugin::importer_for(s, &path, p.format.as_deref())?
         .ok_or_else(|| bad("file.import", "no installed, enabled importer plugin reads this file"))?;
@@ -531,6 +530,9 @@ fn approve(s: &mut Session, p: &Value) -> Result<Value> {
     grants.package_hash = Some(package.approval.clone());
     grants.folders.sort_by(|a, b| a.name.cmp(&b.name));
     s.plugin_state.refresh_stored();
+    if p.expected.as_ref().is_some_and(|expected| expected.grants.as_ref() != s.plugin_state.grants.get(&package.manifest.id)) {
+        return Err(bad(cmd, "stored approvals changed; review them again"));
+    }
     if !s.plugin_state.grants.contains_key(&package.manifest.id) && s.plugin_state.grants.len() >= 256 {
         return Err(bad(cmd, "at most 256 stored plugin grants"));
     }
