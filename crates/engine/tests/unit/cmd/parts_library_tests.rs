@@ -115,7 +115,7 @@ fn iso_thin_nuts_and_unhardened_parallel_pins_follow_their_tables() {
 
 #[test]
 fn unhardened_parallel_pin_canonicalizes_size_aliases_on_insert_and_resize() {
-    for raw_size in ["2.0", "Ø2", " 2 ", " Ø2"] {
+    for raw_size in ["2.0", "Ø2", " 2 ", " Ø2", "⌀2", " ⌀2"] {
         let mut s = crate::session();
         let inserted = run(&mut s, "parts.insert", json!({"family": "parallel_pin_unhardened", "size": raw_size, "length": 10}));
         assert_eq!(inserted["name"], "Dowel Pin 2x10", "raw_size={raw_size}: {inserted}");

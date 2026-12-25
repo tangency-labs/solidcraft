@@ -44,18 +44,19 @@ pub struct SplitBodyParams {
     pub tool_plane: Option<bool>,
     /// With `tool`: what of the tool body cuts. `extended` (the default): the face's surface
     /// extended. `faces`: the `tool` face and the faces at `tool_faces`, exactly as they are, not
-    /// extended. `body`: every face of the tool's surface body, exactly as it is; it also splits
+    /// extended. `body`: the whole tool body, exactly as it is: every face of a surface body, or a
+    /// solid's boundary, which leaves the part inside the solid and the rest; it also splits
     /// a surface body, into the regions the tool bodies cut it into.
     #[serde(default)]
     pub tool_sheet: Option<ToolSheet>,
     /// With `tool_sheet` `faces`: a point on each other face of the tool body that cuts.
     #[serde(default)]
     pub tool_faces: Option<Vec<Point3>>,
-    /// With `tool_sheet` `body`: more surface bodies, by name, that cut with the tool's body,
+    /// With `tool_sheet` `body`: more bodies, by name, that cut with the tool's body,
     /// each whole and exactly as it is. Each cuts the pieces it crosses through and must cut one.
     #[serde(default)]
     pub tool_bodies: Option<Vec<String>>,
-    /// With `tool_sheet` `body`: upstream features (by id or name) whose live surface bodies cut
+    /// With `tool_sheet` `body`: upstream features (by id or name) whose live bodies cut
     /// alongside `tool` / `tool_bodies`, each whole and exactly as it is.
     #[serde(default)]
     pub tool_body_features: Option<FeatureRefList>,
@@ -136,7 +137,9 @@ pub struct SplitFaceParams {
     pub wires: Option<StringList>,
     /// With `sketch`: a non-zero direction `[x, y, z]` to sweep the curves along. Default: a
     /// planar curve along the sketch's normal, a 3D curve along the mean normal of the faces at
-    /// it. A direction lying along the face all the way along a 3D curve is refused.
+    /// it, a closed one that lies on the faces cutting them along itself only. A direction given
+    /// sweeps it through all of `faces`: a loop on the front of a cylinder cuts the back too. A
+    /// direction lying along the face all the way along a 3D curve is refused.
     #[serde(default)]
     pub direction: Option<Direction3>,
     /// The plane to split along. Read when neither `tool` nor `sketch` is given; then it is
@@ -155,7 +158,7 @@ pub enum ToolSheet {
     Extended,
     /// The picked faces, exactly as they are.
     Faces,
-    /// Every face of the tool's surface body, exactly as it is.
+    /// The whole tool body, a surface body or a solid, exactly as it is.
     Body,
 }
 
