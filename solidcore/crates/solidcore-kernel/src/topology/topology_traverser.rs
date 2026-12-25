@@ -2045,6 +2045,8 @@ fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> 
     // dithers take the next draws, in the order of `faceuses`
     let mut rng = k.seeded_rng();
     let (single, doubled) = ray_targets(b, faceuses)?;
+    let mut votes: Vec<(FaceId, Vec3, Vec3, RayCount, Vec<(FaceId, f64, f64)>)> = Vec::new();
+    let mut first = None;
     for &source in faceuses {
         let source = b.faceuse(source)?;
         let (f, orientation) = (link(source.face, NO_FACE)?, source.orientation);
@@ -2067,10 +2069,37 @@ fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> 
                     count = RayCount::Abandoned;
                 }
             }
-            if let Some(inner) = rays.ray(count) {
-                return Ok(inner);
+            let mut near = Vec::new();
+            for &t in &single {
+                let tol = b.face(t)?.tolerance;
+                let held = caches.entry(t).or_default();
+                if let Ok(parameters) = line_parameters(k, b, t, held, origin, direction) {
+                    near.extend(
+                        parameters
+                            .iter()
+                            .filter(|p| p.0.abs() < 1e-2)
+                            .map(|p| (t, p.0, tol)),
+                    );
+                }
+            }
+            votes.push((f, origin, direction, count, near));
+            if first.is_none() {
+                first = rays.ray(count);
             }
         }
+    }
+    let said: Vec<bool> = votes.iter().filter_map(|v| v.3.decides()).collect();
+    if said.contains(&true) && said.contains(&false) {
+        eprintln!(
+            "NEG RAYS disagree, answer {first:?}, {} face uses",
+            faceuses.len()
+        );
+        for v in &votes {
+            eprintln!("NEG   ray {v:?}");
+        }
+    }
+    if let Some(inner) = first {
+        return Ok(inner);
     }
     rays.after_samples()
 }
