@@ -1,7 +1,7 @@
 //! Exact face attachments. Explicit linked updates may recover a face on the same surface at
 //! its stored pick; ordinary evaluation never uses a proximity fallback.
 use crate::config::ConfigFaceTarget;
-use crate::{DocError, Document, EmbossFace, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
+use crate::{DocError, Document, EmbossFace, Feature, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
