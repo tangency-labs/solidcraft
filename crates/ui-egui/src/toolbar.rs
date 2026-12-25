@@ -1523,8 +1523,6 @@ const NOT_USED_SHOWN: usize = 4;
 /// kind on the status line, and under which record names in Messages. `joins` as in
 /// [`say_pmi_read`].
 fn say_not_used(app: &mut SolveApp, reply: &Value, joins: bool) {
-    use crate::i18n::LocaleNames as _;
-
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let listed = reply.get("not_used").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let mut kinds = Vec::new();
