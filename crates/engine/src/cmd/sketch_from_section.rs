@@ -17,7 +17,7 @@ const FROM_SECTION: TypedContract<contract::SketchFromSectionParams> = TypedCont
 
 /// How many references one Intersect takes (`sketch_project::run_links`).
 const REFS: usize = 1000;
-/// How closely a plane's normal meets an axis to be an origin plane moved along it.
+/// How far a unit normal may be from an axis to be an origin plane moved along it.
 const SQUARE: f64 = 1e-12;
 
 pub static COMMANDS: &[CommandSpec] =
@@ -148,9 +148,9 @@ fn open_sketch(s: &mut Session, cut: &Plane, name: Option<String>) -> Result<u64
     let own = Plane { origin: solidcraft_doc::apply_point(&inverse, cut.origin), x: turned(cut.x), y: turned(cut.y) };
     let square = ["XY", "XZ", "YZ"].into_iter().find_map(|name| {
         let plane = Plane::named(name)?;
-        let along = plane.normal().dot(own.normal());
-        ((along.abs() - 1.0).abs() < SQUARE && plane.normal().cross(own.normal()).len() < SQUARE)
-            .then(|| (name, plane.height(own.origin), along < 0.0))
+        let faces = |normal: Vec3| normal.dist(own.normal()) < SQUARE;
+        let flip = faces(-plane.normal());
+        (flip || faces(plane.normal())).then(|| (name, plane.height(own.origin), flip))
     });
     let mut params = match square {
         Some((plane, height, flip)) => {
