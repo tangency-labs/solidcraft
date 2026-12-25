@@ -11475,6 +11475,32 @@ mod tests {
         }
     }
 
+    /// #39268: a hole is gone and another one, of another size and elsewhere, is the only new face of
+    /// the file. The hole's number may go to it, but never without a word: the reply names the round
+    /// on the rim of the one that is gone.
+    #[test]
+    fn a_round_on_a_hole_that_is_gone_is_named_when_another_hole_is_the_only_new_linked_step_face() {
+        let drilled = |x: f64, y: f64, diameter: f64| {
+            move |p: &mut Session| {
+                run(p, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Part"}));
+                run(p, "solid.hole", json!({"position": [x, y, 20], "diameter": diameter}));
+            }
+        };
+        let (dir, step) = step_dir("other-hole");
+        let text = |step: &Path| std::fs::read_to_string(step).unwrap();
+        for order in [[0, 1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1, 0]] {
+            write_step(&step, &drilled(15.0, 12.0, 10.0));
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": step}));
+            run(&mut s, "solid.fillet", json!({"edges": [[20, 12, 20]], "radius": 1, "name": "OnTheRim"}));
+            write_step(&step, &drilled(45.0, 28.0, 6.0));
+            std::fs::write(&step, faces_in_order(&text(&step), &order)).unwrap();
+            let update = run(&mut s, "component.update_links", json!({}));
+            assert!(update["warnings"].to_string().contains("OnTheRim"), "{order:?}: {update}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #39268: a hole that moved and a new slot take no edge from the faces they are in: a shell and
     /// a round there stay and nothing is said.
     #[test]
