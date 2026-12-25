@@ -1394,14 +1394,15 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
 /// A surface loft whose section slides along one of its own straight pieces (#32998): the strip
 /// between that piece's two copies is a line and is left out, where the loft failed with "status
 /// 1001". An L moved 10 along its first leg leaves the 10 by 10 square between the second legs:
-/// drawn on planes without a rail, and drawn in space along a straight rail at either end and
-/// along both. On planes along a rail: an L turned about its first leg, here 5 long, its other leg
-/// going from the end (10, 10, 0) to (10, 8, 6), a triangle of ½ · 10 · 6. A closed section too: the square from x = 0
-/// to 10 lofted to one standing on the same line from x = 5 to 15. Its walls face out of the
-/// squares, as they do with the second one 0.01 off the line: the middle of the side on the line,
-/// which has no wall, is a point of the wall at x = 0 to 5, and does not turn it. Connectors at the
-/// corners of the L in space pair the same strips. Two lines on one line leave nothing, and the
-/// loft says so.
+/// drawn on planes without a rail, and drawn in space along a straight rail at either end and along
+/// both. On planes along a rail: an L turned about its first leg, here 5 long, its other leg going
+/// from the end (10, 10, 0) to (10, 8, 6), a triangle of ½ · 10 · 6. A closed section too: the
+/// square from x = 0 to 10 lofted to one standing on the same line from x = 5 to 15. Its walls face
+/// out of the squares, as they do with the second one 0.01 off the line: the middle of the side on
+/// the line, which has no wall, is a point of the wall at x = 0 to 5, and does not turn it. Two
+/// such squares drawn in space on one side leave two triangles of 50 and the 10 by 10√2 wall
+/// between their far sides. Connectors at the corners of the L in space pair the same strips. Two
+/// lines on one line leave nothing, and the loft says so.
 #[test]
 fn a_surface_loft_leaves_out_a_strip_with_no_area() {
     use crate::{PointPath, PointPiece, SpaceLoftPoint, SpaceLoftSection, loft_sheet_space_connected, loft_sheet_space_with_rails};
@@ -1437,6 +1438,15 @@ fn a_surface_loft_leaves_out_a_strip_with_no_area() {
     let corner = |d: f64| SpaceLoftPoint { at: corners(d)[1], piece: 0, fraction: 0.5 };
     let paired = loft_sheet_space_connected(&[space(0.0), space(10.0)], &[vec![], vec![]], &[vec![corner(0.0), corner(10.0)]], true, false).unwrap();
     square_strip(&paired, "a connector");
+
+    let around = |up: Vec3| {
+        let far = Vec3::new(10.0, 0.0, 0.0);
+        SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![Vec3::ZERO, far, far + up, up, Vec3::ZERO])] })
+    };
+    let hinged = loft_sheet_space_with_rails(&[around(Vec3::Y * 10.0), around(Vec3::Z * 10.0)], &[], RailFit::Scale).unwrap();
+    assert_eq!(hinged.face_count(), 3);
+    let want = 100.0 + 100.0 * 2f64.sqrt();
+    assert!(close(measure(&hinged).unwrap().area, want, 1e-9), "{}", measure(&hinged).unwrap().area);
 
     let standing = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
     let ring = |x: f64, y: f64| Loop2::polygon(&[p(x, y), p(x + 10.0, y), p(x + 10.0, 10.0), p(x, 10.0)]).segs;
