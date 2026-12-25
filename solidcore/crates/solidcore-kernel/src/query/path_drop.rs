@@ -41,6 +41,12 @@ const PART: f64 = 1.0 / 16.0;
 /// Where the feet are still apart when the curve has moved no more than this, in tolerances, they
 /// jump: the curve goes through a place with more than one foot (an axis, a ball's middle).
 const JUMP: f64 = 0.01;
+/// How much finer than the tolerance a curve is dropped beside a jump. The drop holds the curve to
+/// its feet's normals, and `d` from the axis one that is `e` off it turns its foot by `e / d`:
+/// [`NEAR`] tolerances away a whole tolerance is a tenth of a radian round the wall.
+const FINER: f64 = 1.0 / 64.0;
+/// How often the stretch between the last two places at the ends of such a curve is halved for more.
+const CLOSER: u32 = 10;
 /// The parts each piece is looked at in between, to see that it keeps to the surface.
 const LOOKS: u32 = 32;
 /// The most feet looked at in one such run.
@@ -94,7 +100,7 @@ pub fn drop_path(
             .number_control_points()
             .map_or(MOST[0], |n| u32::try_from(n).unwrap_or(MOST[0]));
         let spans = points.saturating_mul(4).max(32).min(most);
-        all.add(onto.drop(k, b, c, c.natural_interval(), spans, 0)?);
+        all.add(onto.drop(k, b, c, c.natural_interval(), Look::over(spans))?);
         if all.on && all.off {
             return Ok(DroppedPath::RunsOff);
         }
@@ -139,6 +145,37 @@ struct Foot {
     of: Vec<usize>,
 }
 
+/// How closely a curve, or a part of one, is looked at.
+#[derive(Clone, Copy)]
+struct Look {
+    /// The even steps it is held against its feet in.
+    spans: u32,
+    /// How often the curve was halved for this part.
+    halved: u32,
+    /// Whether it is one of [`Onto::between_jumps`] or a part of one: dropped finer ([`FINER`]) and
+    /// held against more feet at its ends ([`places`]).
+    beside: bool,
+}
+
+impl Look {
+    fn over(spans: u32) -> Self {
+        Self {
+            spans,
+            halved: 0,
+            beside: false,
+        }
+    }
+
+    /// The look at a half.
+    fn halved(self) -> Self {
+        Self {
+            spans: self.spans.div_ceil(2).max(8),
+            halved: self.halved + 1,
+            ..self
+        }
+    }
+}
+
 /// The face dropped onto.
 struct Onto {
     face: FaceId,
@@ -148,23 +185,48 @@ struct Onto {
 }
 
 impl Onto {
-    /// `c` over `interval`, dropped and held against its feet at `spans + 1` places.
+    /// `c` over `interval`, dropped and held against its feet as `look` says.
     fn drop(
         &self,
         k: &Kernel,
         b: &mut Brep,
         c: &Curve,
         interval: Extent1d,
-        spans: u32,
-        halved: u32,
+        look: Look,
     ) -> Result<Dropped> {
+        let Look {
+            spans,
+            halved,
+            beside,
+        } = look;
+        let fit = self.tolerance * if beside { FINER } else { 1.0 };
+        let pieces = match self.pieces(k, b, c, &interval, fit) {
+            Ok(pieces) => pieces,
+            Err(e) if e.is_cancelled() || halved > 0 => return Err(e),
+            // (the drop can fail over a jump of the feet, and not on either side of it)
+            Err(e) => {
+                return match self.between_jumps(k, b, c, &interval, spans)? {
+                    Some(parts) => self.parts(
+                        k,
+                        b,
+                        c,
+                        parts,
+                        Look {
+                            beside: true,
+                            ..look
+                        },
+                    ),
+                    None => Err(e),
+                }
+            }
+        };
         let mut out = Dropped {
-            pieces: self.pieces(k, b, c, &interval)?,
+            pieces,
             ..Dropped::default()
         };
         let mut last: Option<Foot> = None;
-        for i in 0..=spans {
-            let t = interval.evaluate(f64::from(i) / f64::from(spans));
+        for at in places(spans, beside) {
+            let t = interval.evaluate(at);
             let Some(foot) = self.foot(k, b, c, t, &out.pieces)? else {
                 out.off = true;
                 last = None;
@@ -199,23 +261,44 @@ impl Onto {
         if halved >= HALVINGS {
             return Ok(out);
         }
+        // (once, over all of the curve: its halves have no jump that it has not)
+        if halved == 0 {
+            if let Some(parts) = self.between_jumps(k, b, c, &interval, spans)? {
+                return self.parts(
+                    k,
+                    b,
+                    c,
+                    parts,
+                    Look {
+                        beside: true,
+                        ..look
+                    },
+                );
+            }
+        }
         let middle = interval.mid();
-        let mut parts = vec![
+        let parts = vec![
             Extent1d::from_min_max(interval.min(), middle),
             Extent1d::from_min_max(middle, interval.max()),
         ];
-        // (once, over all of the curve: its halves have no jump that it has not)
-        let mut jumps = false;
-        if halved == 0 {
-            if let Some(between) = self.between_jumps(k, b, c, &interval, spans)? {
-                (parts, jumps) = (between, true);
-            }
-        }
+        self.parts(k, b, c, parts, look)
+    }
+
+    /// [`Self::drop`] over each of `parts` of an interval that `look` was for.
+    fn parts(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        c: &Curve,
+        parts: Vec<Extent1d>,
+        look: Look,
+    ) -> Result<Dropped> {
         let mut halves = Dropped::default();
-        for half in parts {
-            let made = self.drop(k, b, c, half, spans.div_ceil(2).max(8), halved + 1)?;
+        for part in parts {
+            let made = self.drop(k, b, c, part, look.halved())?;
             // (the feet stand still on one side of a jump: a point there, that no curve gives)
-            halves.lost |= jumps && made.on && !self.any_moves(k, &made.pieces)?;
+            halves.lost |=
+                look.beside && look.halved == 0 && made.on && !self.any_moves(k, &made.pieces)?;
             halves.add(made);
             if halves.lost {
                 break;
@@ -271,32 +354,25 @@ impl Onto {
         }))
     }
 
-    /// The kernel's drop of `c` over `interval`, lifted back to 3D.
-    fn pieces(&self, k: &Kernel, b: &Brep, c: &Curve, interval: &Extent1d) -> Result<Vec<Curve>> {
+    /// The kernel's drop of `c` over `interval` within `fit`, lifted back to 3D.
+    fn pieces(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        c: &Curve,
+        interval: &Extent1d,
+        fit: f64,
+    ) -> Result<Vec<Curve>> {
         let domain = b.face(self.face)?.uv_domain;
-        let dropped = self.surface.drop_and_trim_curve::<NoObject>(
-            k,
-            &domain,
-            c,
-            interval,
-            self.tolerance,
-            true,
-            false,
-            None,
-        )?;
+        let dropped = self
+            .surface
+            .drop_and_trim_curve::<NoObject>(k, &domain, c, interval, fit, true, false, None)?;
         dropped
             .uv_curves
             .iter()
             .map(|uv| {
                 self.surface
-                    .lift_curve(
-                        k,
-                        &domain,
-                        uv,
-                        &uv.natural_interval(),
-                        self.tolerance,
-                        false,
-                    )
+                    .lift_curve(k, &domain, uv, &uv.natural_interval(), fit, false)
                     .map(|l| l.curve)
             })
             .collect()
@@ -577,6 +653,23 @@ impl Onto {
         // a jump of the feet, or two pieces that meet
         Ok(Joined::Yes)
     }
+}
+
+/// The places a curve is looked at, as fractions of its interval: `spans + 1` evenly, and `beside` a
+/// jump ever closer ones at both ends.
+fn places(spans: u32, beside: bool) -> Vec<f64> {
+    let step = 1.0 / f64::from(spans);
+    let mut out = vec![0.0];
+    let closer = || (1..=CLOSER).map(|i| step / f64::from(1_u32 << i));
+    if beside {
+        out.extend(closer().rev());
+    }
+    out.extend((1..spans).map(|i| f64::from(i) * step));
+    if beside {
+        out.extend(closer().map(|d| 1.0 - d));
+    }
+    out.push(1.0);
+    out
 }
 
 /// What lies between two feet ([`Onto::joined`]).

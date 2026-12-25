@@ -13,7 +13,7 @@
 
 use solidcore::math::det;
 use solidcore_ops::sweep::{drop_curves, drop_path, Curve, DroppedPath};
-use solidcore_ops::{make_box, make_cylinder, Body, Error, Order};
+use solidcore_ops::{make_box, make_cylinder, make_torus, Body, Error, Order};
 use solidcore_record::brep::Curve as RecordCurve;
 
 /// The record face of `body` whose area's centroid is at `z` (a box's top), or its one face
@@ -386,19 +386,32 @@ fn at(c: &Curve, t: f64) -> [f64; 3] {
 
 /// The length of the curves on their intervals, by chords; each point is asserted to be on the
 /// upright wall of radius `r` round the z axis, within the ten tolerances (of 5e-5) the drop takes a
-/// point as on a curve for, and is given to `look`.
+/// point as on a curve for, and is given to `look`. A curve right on the seam comes once from either
+/// side of it, and counts once.
 fn length_on_wall(made: &[(Curve, [f64; 2])], r: f64, mut look: impl FnMut([f64; 3])) -> f64 {
     let mut sum = 0.0;
+    let mut ends: Vec<[[f64; 3]; 2]> = Vec::new();
     for (c, [a, b]) in made {
+        let these = [at(c, *a), at(c, *b)];
+        if ends
+            .iter()
+            .any(|e| (0..2).all(|i| (0..3).all(|x| (e[i][x] - these[i][x]).abs() < 1e-9)))
+        {
+            continue;
+        }
+        ends.push(these);
         let mut last: Option<[f64; 3]> = None;
         for i in 0..=2000 {
             let q = at(c, a + (b - a) * f64::from(i) / 2000.0);
             assert!(
-                (det::hypot(q[0], q[1]) - r).abs() < 5e-4,
+                ((q[0] * q[0] + q[1] * q[1]).sqrt() - r).abs() < 5e-4,
                 "off the wall: {q:?}"
             );
             if let Some(l) = last {
-                sum += det::hypot(det::hypot(q[0] - l[0], q[1] - l[1]), q[2] - l[2]);
+                sum += (0..3)
+                    .map(|x| (q[x] - l[x]) * (q[x] - l[x]))
+                    .sum::<f64>()
+                    .sqrt();
             }
             last = Some(q);
             look(q);
@@ -417,7 +430,7 @@ fn a_line_through_a_cylinders_axis_drops_onto_both_sides_of_its_wall() {
     let can = make_cylinder([0.0; 3], 10.0, 50.0).unwrap();
     let (_, order) = can.to_record().unwrap();
     let wall = face(&can, &order, None);
-    let (c, s) = (det::cos(0.7), det::sin(0.7));
+    let (c, s) = (0.8, 0.6);
     for (from, to, x) in [
         (20.0, -15.0, [1.0, 0.0]),
         (20.0, -20.0, [1.0, 0.0]),
@@ -490,5 +503,69 @@ fn a_line_square_to_a_cylinder_through_its_axis_is_refused() {
         };
         let made = drop_path(&can, &order, wall, &[line], 5e-5);
         assert!(!matches!(made, Ok(DroppedPath::Whole(_))), "{y}: {made:?}");
+    }
+}
+
+/// The point of the torus round the z axis nearest `p`: `minor` from the nearest point of the
+/// circle its tube runs along.
+fn foot_on_torus(p: [f64; 3], major: f64, minor: f64) -> [f64; 3] {
+    let out = major / (p[0] * p[0] + p[1] * p[1]).sqrt();
+    let c = [p[0] * out, p[1] * out, 0.0];
+    let d: [f64; 3] = std::array::from_fn(|x| p[x] - c[x]);
+    let far = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    std::array::from_fn(|x| c[x] + d[x] * minor / far)
+}
+
+/// A line that crosses the middle of a torus's tube at a slant has its feet on both sides of the
+/// tube, and the curves are as long as the way of the feet (measured here point by point) on the
+/// one side and on the other. Right beside the crossing the drop's curves ran on round the tube by
+/// up to 2 mm and back, each point of them within the tolerance of the line's normals.
+#[test]
+fn a_line_through_the_middle_of_a_toruss_tube_drops_no_further_than_its_feet() {
+    for (major, minor) in [(30.0, 10.0), (56.5, 25.0)] {
+        let ring = make_torus([0.0; 3], major, minor).unwrap();
+        let (_, order) = ring.to_record().unwrap();
+        let wall = face(&ring, &order, None);
+        for d in [[0.48, 0.6, 0.64], [0.8, 0.6, 0.0], [0.6, 0.0, 0.8]] {
+            let on = |s: f64| [major + s * d[0], s * d[1], s * d[2]];
+            let (start, end) = (1.3 * minor, -0.7 * minor);
+            let line = Curve::Line {
+                start: on(start),
+                end: on(end),
+            };
+            let DroppedPath::Whole(made) = drop_path(&ring, &order, wall, &[line], 5e-5).unwrap()
+            else {
+                panic!("{major} {d:?} is refused")
+            };
+            let apart = |a: [f64; 3], b: [f64; 3]| {
+                (0..3)
+                    .map(|x| (a[x] - b[x]) * (a[x] - b[x]))
+                    .sum::<f64>()
+                    .sqrt()
+            };
+            let mut want = 0.0;
+            for side in [start, end] {
+                for i in 1..=4000 {
+                    let foot = |i: i32| {
+                        foot_on_torus(on(side * f64::from(i).max(1e-3) / 4000.0), major, minor)
+                    };
+                    want += apart(foot(i), foot(i - 1));
+                }
+            }
+            let mut length = 0.0;
+            for (c, [a, b]) in &made {
+                let place = |i: i32| at(c, a + (b - a) * f64::from(i) / 4000.0);
+                for i in 1..=4000 {
+                    let q = place(i);
+                    let off = apart(q, foot_on_torus(q, major, minor));
+                    assert!(off < 5e-4, "off the tube: {q:?}");
+                    length += apart(q, place(i - 1));
+                }
+            }
+            assert!(
+                (length - want).abs() < 2e-2,
+                "{major} {d:?}: {length} against {want}"
+            );
+        }
     }
 }
