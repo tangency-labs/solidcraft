@@ -4610,8 +4610,14 @@ pub enum PanelMade {
     /// A contour flange's panel along its sketch curve `curve`.
     Contour { feature: u64, curve: String },
     /// A panel a bend makes (a flange, a hem, a path flange's first) on the rim `on` of another
-    /// panel; none where what made that rim is not known.
-    Bend { feature: u64, on: Option<SheetPart> },
+    /// panel; none where what made that rim is not known, or where the rim is on an edge of the
+    /// body the sheet was converted from: `edge` is that rim then (#38345).
+    Bend {
+        feature: u64,
+        on: Option<SheetPart>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge: Option<SheetPart>,
+    },
     /// A path flange's panel along its path's sketch line `curve`, past its first.
     Chain { feature: u64, curve: String },
     /// A piece of panel `from` a fold parted off, the `place`th (from 1) the fold parted off it in
