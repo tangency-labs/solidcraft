@@ -1537,6 +1537,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stitch,
             remove_original,
             tolerance,
+            bridge_root_fillets,
         } => {
             use crate::midsurface as mid;
             let max = val(vals, max_thickness, Kind::Length)?;
@@ -1581,22 +1582,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 mid_tolerance,
                 ..defaults
             };
-            let analysis = mid::analyze(&mb.body, &opts)?;
-            let chosen = mid::pairs_at(&mb.body, &analysis, &points)?;
             let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
-            let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, *stitch)?;
-            let notes = mid::report_chosen(&analysis, &chosen, &sheets);
-            mid::something_built(&sheets, &notes)?;
+            let mid::Built { bodies, notes, numbers } = mid::build_at(&mb.body, &opts, &points, &build, *stitch, *bridge_root_fillets)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();
-            for (k, made) in bodies?.into_iter().enumerate() {
+            for (k, made) in bodies.into_iter().enumerate() {
                 let name = new_name(st, f, k);
                 let made = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
                     Some(offset) => kernel::transform_matrix(&made, offset)?,
                     None => made,
                 };
-                let made = Traced::step(made, &[&mb.traced()]);
+                let made = match &numbers {
+                    Some(n) => crate::lineage::numbered_rebuilt_as(made, f.id, &n.iter().map(|k| format!("face:{k}")).collect::<Vec<_>>()),
+                    None => Traced::step(made, &[&mb.traced()]),
+                };
                 st.bodies.push(ModelBody::traced_new(name, made, f.id));
             }
             if *remove_original {

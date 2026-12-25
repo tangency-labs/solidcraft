@@ -106,6 +106,13 @@ pub struct MidsurfaceParams {
     /// tolerance can tell. Flat, drafted and round walls' sheets are exact and do not read it.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// Carry walls joined by a root fillet to the sharp corner behind it, where their sheets meet
+    /// (sheets that cannot be joined there end at the fillet, and the `warning` says so). False: each
+    /// wall's sheet ends at its fillet. Default: true. A redefine that leaves it out keeps what the
+    /// feature has: a midsurface saved before this has false. Changing it there can move the steps made
+    /// from its sheets to other sheets.
+    #[serde(default)]
+    pub bridge_root_fillets: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -246,6 +253,9 @@ pub struct MidsurfaceLeftover {
     /// The face's index in the body.
     pub face: usize,
     /// `rim` (the thin end of a paired wall, of any surface kind: accounted for),
+    /// `root_fillet` (a concave cylindrical root fillet between flat or drafted walls whose sharp
+    /// root corner was reconstructed for joining: accounted for in `completeness.bridged` when both
+    /// walls are built and their sheets meet at the sharp joint),
     /// `not_plane_or_cylinder` (a face neither a plane nor a cylinder that no face looks back at
     /// across material within reach),
     /// `out_of_range` (a face looks back, `gap` mm away, past `max_thickness`), `too_thin` (a face
@@ -271,7 +281,7 @@ pub struct MidsurfaceLeftover {
     /// For `too_steep`: the angle between the two faces, degrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<f64>,
-    /// For `rim`: the pairs (indices into `pairs`) whose walls hold it.
+    /// For `rim` and `root_fillet`: the pairs (indices into `pairs`) whose walls hold or bridge it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pairs: Vec<usize>,
 }
@@ -384,6 +394,10 @@ pub struct MidsurfaceUncovered {
     pub why: String,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Where each face goes when the confident pairs are built.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MidsurfaceCompleteness {
@@ -393,6 +407,9 @@ pub struct MidsurfaceCompleteness {
     pub paired: usize,
     /// Faces that are the thin ends of those walls.
     pub rims: usize,
+    /// Concave root fillet faces whose built walls meet at a sharp joint (omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bridged: usize,
     /// Every other face, with its reason: nothing is left out silently.
     pub uncovered: Vec<MidsurfaceUncovered>,
 }
