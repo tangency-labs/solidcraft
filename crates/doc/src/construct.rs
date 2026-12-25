@@ -1348,6 +1348,32 @@ pub fn measured_vertex(st: &ModelState, at: Vec3, edges: Option<&[String]>) -> R
         .ok_or_else(|| bad(format!("no vertex at {at}")))
 }
 
+/// The vertex of `b` that a measurement picks at `at`, kept by the edges that meet in it as
+/// [`measured_vertex`] finds it again: those that end there to the body's own tolerance.
+/// [`GeoRef::name_picks_on`] takes every edge that ends near the pick, on a thin part those of the
+/// next corners too, and those have no vertex in common. Kept by its point alone where `at` is on no
+/// vertex, or where fewer than two edges with a name end there or more than [`MAX_VERTEX_EDGES`].
+pub fn measured_vertex_pick(b: &ModelBody, at: Vec3) -> GeoRef {
+    let reach = crate::name_lookup::pick_reach(b);
+    let count = if b.body.is_mesh() { 0 } else { b.body.topology().vertex_count() };
+    let corner = (0..count).filter_map(|v| b.body.vertex_point(v)).filter(|p| p.dist(at) <= reach).min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)));
+    let meet = corner.map(|corner| edges_ending_at(b, corner, crate::name_lookup::on_tolerance(b)));
+    GeoRef::Vertex { at, edges: meet.filter(|names| (2..=MAX_VERTEX_EDGES).contains(&names.len())) }
+}
+
+/// The names of the edges of `b` that have an end within `tol` of `at`, sorted, each once.
+fn edges_ending_at(b: &ModelBody, at: Vec3, tol: f64) -> Vec<String> {
+    let topology = b.body.topology();
+    let ends_here =
+        |e: usize| topology.edge_vertices(e).into_iter().flatten().filter_map(|v| b.body.vertex_point(v as usize)).any(|q| q.dist(at) <= tol);
+    let edge_names = crate::naming::edge_name_index(b);
+    let mut meet: Vec<String> =
+        (0..topology.edge_count()).zip(&edge_names.names).filter(|(e, n)| !n.is_empty() && ends_here(*e)).map(|(_, n)| n.clone()).collect();
+    meet.sort();
+    meet.dedup();
+    meet
+}
+
 /// [`model_axis_in`] for a plane turned about `g`: a sketch line runs the way it is drawn, or the
 /// other way, as `along_line` says ([`PlaneRef::AtAngle`]).
 pub(crate) fn turning_axis_in(doc: &Document, st: &ModelState, g: &GeoRef, component: u64, along_line: Option<bool>) -> Result<(Vec3, Vec3)> {
@@ -2545,22 +2571,10 @@ impl GeoRef {
             }
             GeoRef::Vertex { at, edges: edges @ None } => {
                 for b in bodies(st) {
-                    let tol = (b.body.size() * 1e-3).max(1e-3);
-                    let topology = b.body.topology();
-                    let ends_here = |e: usize| {
-                        topology.edge_vertices(e).into_iter().flatten().filter_map(|v| b.body.vertex_point(v as usize)).any(|q| q.dist(*at) <= tol)
-                    };
-                    let edge_names = crate::naming::edge_name_index(b);
-                    let mut meet: Vec<String> = (0..topology.edge_count())
-                        .zip(&edge_names.names)
-                        .filter(|(e, n)| !n.is_empty() && ends_here(*e))
-                        .map(|(_, n)| n.clone())
-                        .collect();
+                    let meet = edges_ending_at(b, *at, (b.body.size() * 1e-3).max(1e-3));
                     if meet.is_empty() {
                         continue;
                     }
-                    meet.sort();
-                    meet.dedup();
                     if (2..=MAX_VERTEX_EDGES).contains(&meet.len()) {
                         *edges = Some(meet);
                     }

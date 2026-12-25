@@ -10,8 +10,8 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use egui::Stroke;
 use serde_json::{Value, json};
-use solidcraft_engine::doc::construct::GeoRef;
-use solidcraft_engine::doc::{Document, ModelState, naming};
+use solidcraft_engine::doc::construct::{self, GeoRef};
+use solidcraft_engine::doc::{Document, naming};
 use solidcraft_engine::geom::Vec3Geom as _;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_ui_intent::form::{GeometryPick, PickOutcome};
@@ -80,13 +80,7 @@ impl Pick {
         let geometry = match sel {
             Sel::Edge { index, point, .. } => GeoRef::Edge { at: own(*point)?, name: name(&naming::edge_names(definition), *index) },
             Sel::Face { index, point, .. } => GeoRef::Face { at: own(*point)?, name: name(&naming::face_names(definition), *index), body: None },
-            Sel::Vertex { point, .. } => {
-                let mut vertex = GeoRef::Vertex { at: own(*point)?, edges: None };
-                let mut alone = ModelState::default();
-                alone.bodies.push(definition.clone());
-                vertex.name_picks_on(&alone, None);
-                vertex
-            }
+            Sel::Vertex { point, .. } => construct::measured_vertex_pick(definition, own(*point)?),
             _ => return None,
         };
         Some(Pick::Body { geometry, source, named_in: s.doc.clone(), path, body })
@@ -523,6 +517,26 @@ mod tests {
         assert!(!shows_centre(&h));
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         assert!(matches!(super::mark(&h.app, &proj), Some(Mark::Point(_))));
+    }
+
+    /// #10998: a corner of a thin bar is that corner, however near the next three are: 0.3225 g about
+    /// it, m (0.5² + 0.5²) / 3 about X. It stays the bar's end corner when the bar gets longer.
+    #[test]
+    fn a_corner_of_a_thin_part_is_kept_by_its_own_edges() {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "long", "expression": "1000 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length": "long", "width": 0.5, "height": 0.5, "body_name": "Bar"})).unwrap();
+        open(&mut h, 0);
+        pick(&mut h, Sel::Vertex { body: "Bar".into(), point: cad_values::Vec3::new(1000.0, 0.5, 0.0) });
+        for (long, mass) in [(1000.0, 0.3225), (1200.0, 0.387)] {
+            if long > 1000.0 {
+                h.app.run("parameters.change", json!({"name": "long", "expression": format!("{long} mm")})).unwrap();
+                h.frames(3);
+            }
+            assert!(h.app.menu.props_about.refused.is_none(), "{long}: {:?}", h.app.menu.props_about.refused);
+            near(&about(&h)["point"][0], long);
+            near(&about(&h)["inertia_g_mm2"][0][0], mass * 0.5 / 3.0);
+        }
     }
 
     /// #10998: an edge picked on the second of two placements stays that placement's edge as
