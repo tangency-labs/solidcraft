@@ -270,6 +270,36 @@ mod tests {
         assert_eq!(object.cage.edges().unwrap().len(), 12);
     }
 
+    /// The reader splits an L-shaped face otherwise than a fan; the cage keeps it as one face of
+    /// its six corners, whichever corner the file starts it at.
+    #[test]
+    fn an_obj_face_with_a_notch_stays_one_face() {
+        let ell = [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)];
+        for start in 0..6 {
+            let mut text = String::from("o Plate\n");
+            for z in [0, 1] {
+                for (x, y) in ell {
+                    text += &format!("v {x} {y} {z}\n");
+                }
+            }
+            let at = |k: usize| (start + k) % 6;
+            let mut expected: Vec<Vec<usize>> = vec![(0..6).rev().map(at).collect(), (0..6).map(|k| at(k) + 6).collect()];
+            expected.extend((0..6).map(|k| vec![k, (k + 1) % 6, (k + 1) % 6 + 6, k + 6]));
+            for face in &expected {
+                text += &format!("f {}\n", face.iter().map(|c| (c + 1).to_string()).collect::<Vec<_>>().join(" "));
+            }
+            let import = read(text.as_bytes(), "plate.obj", 1.0, &[]).unwrap();
+            assert!(import.rejected.is_empty(), "corner {start}: {:?}", import.rejected);
+            let cage = &import.objects[0].cage;
+            // The corners by place: welding may number them anew.
+            let places = |points: &[Vec3], faces: &[Vec<usize>]| -> Vec<Vec<[f64; 3]>> {
+                faces.iter().map(|f| f.iter().map(|&v| [points[v].x, points[v].y, points[v].z]).collect()).collect()
+            };
+            let corners: Vec<Vec3> = [0.0, 1.0].iter().flat_map(|&z| ell.map(|(x, y)| Vec3::new(f64::from(x), f64::from(y), z))).collect();
+            assert_eq!(places(&cage.points, &cage.faces), places(&corners, &expected), "corner {start}");
+        }
+    }
+
     #[test]
     fn an_obj_keeps_triangles_and_faces_of_more_corners_beside_quads() {
         // A square pyramid (a quad base, four triangles), and an open sheet of a triangle and a

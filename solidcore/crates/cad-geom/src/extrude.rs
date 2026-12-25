@@ -1,5 +1,6 @@
 //! The extents of an extrusion along its direction.
 
+use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
 use crate::vec_geom::Vec2Geom;
 use cad_values::{Plane, Vec2, Vec3};
@@ -55,9 +56,33 @@ pub fn symmetric_offset_intervals(gap: f64, half: f64) -> [(f64, f64); 2] {
     [(gap, gap + half), (-gap - half, -gap)]
 }
 
+/// How far a wall leaning `draft` radians from straight, either way, has moved across the
+/// extrusion after `depth` along it.
+#[must_use]
+pub fn draft_offset(depth: f64, draft: f64) -> f64 {
+    depth * draft.abs().det_tan()
+}
+
+/// The lean in radians from straight of a wall that moves `offset` across the extrusion over
+/// `height` along it, whichever way that runs: [`draft_offset`] the other way round.
+#[must_use]
+pub fn draft_over(offset: f64, height: f64) -> f64 {
+    (offset / height.abs()).det_atan()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wall leaning 45 degrees moves as far across as along; the lean is found again from
+    /// where the wall ends, whichever way it leans and runs.
+    #[test]
+    fn a_leaning_wall_moves_by_the_tangent_of_its_draft() {
+        assert!((draft_offset(5.0, -std::f64::consts::FRAC_PI_4) - 5.0).abs() < 1e-12);
+        for draft in [0.01, 0.3, 1.2] {
+            assert!((draft_over(draft_offset(7.0, draft), -7.0) - draft).abs() < 1e-12);
+        }
+    }
 
     #[test]
     fn wall_draft_changes_the_pull_without_moving_the_neutral_point() {
