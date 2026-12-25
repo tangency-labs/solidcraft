@@ -5,21 +5,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_doc::ids::ObjectId;
 
-use super::drawing_view::{ConfigurationParam, DrawnJointResult, PoseParam};
+use super::drawing_view::DrawnJointResult;
 use super::tolerance_stack::DrawingDimensionReference;
+use super::tolerance_study_saved::StudyRowNamed;
 
 /// One dimension of a part, with its limits.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyVariableInput {
+    /// A permanent id: 1 to 64 letters, digits, `_` or `-`, unique in the study. Default: one made from
+    /// the name when the study is saved.
+    #[serde(default)]
+    pub id: Option<String>,
     /// Unique name, by which equations and the reply refer to this variable (at most 200 characters).
     pub name: String,
-    /// Nominal size in mm. Give exactly one of `nominal`, `parameter` and `drawing_dimension`.
+    /// Nominal size in mm. Give exactly one of `nominal`, `expression` and `drawing_dimension`.
     #[serde(default)]
     pub nominal: Option<f64>,
-    /// Name of a design length parameter that is the nominal size, read each time.
+    /// The nominal size as a length with its unit, a design parameter or a formula: `30 mm`, `span`,
+    /// `span / 2 + 1 mm`. Parameters are read each time.
     #[serde(default)]
-    pub parameter: Option<String>,
+    pub expression: Option<String>,
     /// A drawing dimension whose current measurement is the nominal size, never its overridden text.
     #[serde(default)]
     pub drawing_dimension: Option<DrawingDimensionReference>,
@@ -39,7 +45,7 @@ pub struct StudyVariableInput {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyTermInput {
-    /// The name of one of the study's variables.
+    /// The name or id of one of the study's variables.
     pub variable: String,
     /// The factor the variable is taken with. Default: 1. Use -1 for a dimension that closes the
     /// gap. Must be finite and non-zero.
@@ -74,6 +80,9 @@ pub struct StudyRequirement {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyClosingInput {
+    /// A permanent id, as a variable's. Default: one made from the name when the study is saved.
+    #[serde(default)]
+    pub id: Option<String>,
     /// Unique name of this closing dimension (at most 200 characters).
     pub name: String,
     /// How it is made up of the variables.
@@ -98,25 +107,9 @@ pub struct ToleranceStudyParams {
     /// 1 to 64 dimensions to evaluate.
     #[serde(default)]
     pub closing_dimensions: Option<Vec<StudyClosingInput>>,
-    /// Up to 32 other states of the design to check the variables in. Not with `study`, which has its own.
+    /// A case of the saved `study`, by id or name. Default: the study itself, with the design as it is.
     #[serde(default)]
-    pub cases: Option<Vec<StudyCaseInput>>,
-}
-
-/// A state of the design to check a study in, besides the design as it is. Give `configuration`,
-/// `pose` or both. The design itself never changes.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StudyCaseInput {
-    /// Unique name of this case (at most 200 characters).
-    pub name: String,
-    /// A row of the design's configuration table. Default: the design's values as they are.
-    #[serde(default)]
-    pub configuration: Option<ConfigurationParam>,
-    /// The position of the joints, as `drawing.view.edit` takes one. Default: as the design places
-    /// its parts.
-    #[serde(default)]
-    pub pose: Option<PoseParam>,
+    pub case: Option<String>,
 }
 
 /// A saved study as parameters name it.
@@ -212,52 +205,43 @@ pub struct StudyClosingReport {
     pub contributions: Vec<StudyContribution>,
 }
 
-/// The value a linked variable had in this evaluation.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct StudyLinkedValue {
+/// A variable with the values it was evaluated with.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct StudyInputUsed {
+    /// Its id. Absent when the request held the study and gave none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// The variable's name.
     pub variable: String,
     /// Its nominal size in mm, as its source gives it now.
     pub nominal: f64,
-    /// The design parameter it was read from.
+    /// Upper deviation in mm, with its sign.
+    pub plus: f64,
+    /// Lower deviation in mm, with its sign.
+    pub minus: f64,
+    /// The expression it was read from.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub parameter: Option<String>,
+    pub expression: Option<String>,
     /// The drawing dimension it was read from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drawing_dimension: Option<DrawingDimensionReference>,
 }
 
-/// The row of the configuration table a case is in.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct StudyCaseConfiguration {
+/// A row of the design's configuration table.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct StudyConfiguration {
     /// The row's id.
     pub id: u64,
     /// The row's name.
     pub name: String,
 }
 
-/// A study checked in one of its cases.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct StudyCaseReport {
-    /// The case's name.
-    pub name: String,
-    /// Its configuration. Absent when the case keeps the design's values.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub configuration: Option<StudyCaseConfiguration>,
-    /// The joints its pose sets, at the values they take once driven, in degrees and mm. A value past
-    /// a joint's limit is checked at the limit. Absent when the case keeps the design's placement.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub joints: Option<Vec<DrawnJointResult>>,
-    /// The features that fail in its configuration and not in the design, each as `name: error`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub errors: Vec<String>,
-    /// Whether every requirement is met in this case.
-    pub satisfied: bool,
-    /// The values read from parameters and drawing dimensions in this case.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub linked_values: Vec<StudyLinkedValue>,
-    /// The closing dimensions in this case.
-    pub closing_dimensions: Vec<StudyClosingReport>,
+/// How a study was evaluated.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyMethod {
+    /// Every variable free between its limits.
+    WorstCase,
 }
 
 /// `tolerance.study.evaluate`'s reply.
@@ -270,17 +254,33 @@ pub struct ToleranceStudyReply {
     /// The saved study's name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The values read from parameters and drawing dimensions, in the variables' order. Absent
-    /// when every variable is a number.
+    /// The case. Absent for the study itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub case: Option<StudyRowNamed>,
+    /// The joints the case's pose sets, at the values they took, in degrees and mm. A value past a
+    /// joint's limit is read at the limit. Absent when the parts are where the design places them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joints: Option<Vec<DrawnJointResult>>,
+    /// The features that fail in the case's configuration and not in the design, each as `name: error`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub linked_values: Vec<StudyLinkedValue>,
-    /// Whether every requirement is met, in every case too. True when there is none.
+    pub errors: Vec<String>,
+    /// The configuration of the design it was read in. Absent when the design matches no row of its
+    /// configuration table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<StudyConfiguration>,
+    /// How it was evaluated.
+    pub method: StudyMethod,
+    /// The version of the calculation: another one may give other numbers for the same inputs.
+    pub calculation_version: u32,
+    /// SHA-256 of the calculation's version and method, the sizes, limits, equations and requirements
+    /// it used, with their ids. Equal: a repeated evaluation would give the same result.
+    pub input_checksum: String,
+    /// The variables with the values used, in their order.
+    pub inputs: Vec<StudyInputUsed>,
+    /// Whether every requirement of the request is met. True when there is none.
     pub satisfied: bool,
-    /// The closing dimensions in the request's order, with the design as it is.
+    /// The closing dimensions in the request's order.
     pub closing_dimensions: Vec<StudyClosingReport>,
-    /// The same study in each of its cases, in their order. Absent when it has none.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub cases: Vec<StudyCaseReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

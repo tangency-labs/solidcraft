@@ -11125,7 +11125,6 @@ impl Document {
         for p in self.text_params.iter().filter(|p| p.built) {
             used.extend(crate::text_params::references(&p.text));
         }
-        used.extend(self.tolerance_studies.iter().flat_map(|t| &t.variables).filter_map(|v| v.nominal.parameter()).map(str::to_owned));
         used
     }
 

@@ -958,7 +958,7 @@ pub enum ParameterUser {
     /// A part number built from an expression (its `part_number_expression`): a component's, or
     /// the design's own (component 0).
     PartNumber { component: u64, name: String },
-    /// A row of a saved tolerance study whose nominal value it is.
+    /// A variable of a saved tolerance study whose nominal size reads it.
     ToleranceStudy {
         #[schemars(with = "u64")]
         study: solidcraft_doc::ids::ObjectId,

@@ -550,7 +550,8 @@ impl Document {
     pub fn free_d_names(&self) -> impl Iterator<Item = String> + use<> {
         // Their numbers, so trying d1, d2 … writes no names: a design with thousands of named
         // inputs wrote that many for every new one.
-        let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
+        let studies: Vec<String> = self.tolerance_study_parameters().collect();
+        let taken = numbers_after("d", self.taken_names().chain(self.driven_names()).chain(studies.iter().map(String::as_str)));
         (1..=u64::MAX).filter(move |n| !taken.contains(n)).map(|n| format!("d{n}"))
     }
 
@@ -574,7 +575,8 @@ impl Document {
         if missing {
             // Text parameters too, as `next_d_name` counts them: an input never takes a text parameter's name,
             // nor a named driven dimension's, as `free_d_names` and the file reader leave those out too.
-            let taken = numbers_after("d", self.taken_names().chain(self.driven_names()));
+            let studies: Vec<String> = self.tolerance_study_parameters().collect();
+            let taken = numbers_after("d", self.taken_names().chain(self.driven_names()).chain(studies.iter().map(String::as_str)));
             let mut next = 1u64;
             if let Some(f) = self.features.get_mut(idx) {
                 if f.param_names.len() < n {
@@ -612,6 +614,9 @@ impl Document {
             .chain(self.user_parameter_groups.roots())
         {
             *taken.entry(name.to_string()).or_default() += 1;
+        }
+        for name in self.tolerance_study_parameters() {
+            *taken.entry(name).or_default() += 1;
         }
         for f in &self.features {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
@@ -2023,7 +2028,7 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
-    /// A row of a saved tolerance study whose nominal value it is.
+    /// A variable of a saved tolerance study whose nominal size reads it.
     ToleranceStudy { study: crate::ids::ObjectId, name: String, variable: String },
 }
 
@@ -2562,8 +2567,8 @@ impl Document {
             });
         }
         for t in &self.tolerance_studies {
-            for v in t.variables.iter().filter(|v| v.nominal.parameter() == Some(name)) {
-                out.push(ParamUser::ToleranceStudy { study: t.id, name: t.name.clone(), variable: v.name.clone() });
+            for (variable, _) in t.sources().filter(|(_, source)| source.parameters().iter().any(|p| p == name)) {
+                out.push(ParamUser::ToleranceStudy { study: t.id, name: t.name.clone(), variable });
             }
         }
         out
@@ -2957,12 +2962,16 @@ impl Document {
                 return Err(err);
             }
         }
-        for v in next.tolerance_studies.iter_mut().flat_map(|t| &mut t.variables) {
-            if let crate::tolerance_study::NominalSource::Parameter(key) = &mut v.nominal
-                && let Some(to) = lookup(key)
-            {
-                *key = to.to_owned();
-                n += 1;
+        for t in &mut next.tolerance_studies {
+            let place = format!("tolerance study `{}`", t.name);
+            for source in t.sources_mut() {
+                let crate::tolerance_study::NominalSource::Expression(e) = source else { continue };
+                let r = numeric(e);
+                check_rewritten_len(old, new, e, &r, &place)?;
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
             }
         }
         next.param_comments =
