@@ -2568,6 +2568,15 @@ fn open_loop_evidence(
     operation: BooleanOperation,
     faces: &Faces,
 ) -> Result<Option<SectorConflict>> {
+    // (solidcraft#38874: the evidence is only against these; a piecewise merge, one boolean per
+    // face, copied both whole operands here for nothing)
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    ) {
+        return Ok(None);
+    }
+    kernels.primary.work_counters.add_open_loop_snapshot();
     let (Ok(saved_primary), Ok(saved_other)) = (primary.snapshot(), other.snapshot()) else {
         return Ok(None);
     };
@@ -2606,7 +2615,8 @@ struct SectorConflict {
 /// not proved, §4.2, §8), and the refusal rests on a point ([`witness`]): a point of the face
 /// stepped off the edge, clear of every tolerance band, that the other operand puts on the
 /// other side. A sector not found, one through coincident faces, one into a region whose side
-/// is undecided, or one without a witness is no evidence. Union, difference and intersection.
+/// is undecided, or one without a witness is no evidence. Union, difference and intersection
+/// (the caller asks for no other operation).
 ///
 /// # Errors
 ///
@@ -2619,12 +2629,6 @@ fn sector_conflict(
     operation: BooleanOperation,
     faces: &Faces,
 ) -> Result<Option<SectorConflict>> {
-    if !matches!(
-        operation,
-        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-    ) {
-        return Ok(None);
-    }
     // each face's recorded class, kept or deleted; a face in both lists or neither has none
     let classes = |keep: &[FaceId], delete: &[FaceId]| -> BTreeMap<FaceId, Option<bool>> {
         let mut map = BTreeMap::new();
@@ -4996,15 +5000,13 @@ fn manifold_boolean_transformed(
         other,
         &mut environment,
         |(kernels, intersector, attributes, _), primary, other| {
-            let prev_primary = kernels
-                .primary
-                .caches
-                .origin_shift_scale
-                .replace(shift_scale);
-            let prev_other = kernels
-                .other
-                .as_deref()
-                .map(|k| k.caches.origin_shift_scale.replace(shift_scale));
+            // (on top of a shift the caller made for many booleans: `Kernel::with_origin_shift`)
+            let shifted = |k: &Kernel| {
+                let scale = &k.caches.origin_shift_scale;
+                scale.replace(scale.get() + shift_scale)
+            };
+            let prev_primary = shifted(kernels.primary);
+            let prev_other = kernels.other.as_deref().map(shifted);
             let out = manifold_boolean_translated(
                 kernels,
                 primary,
@@ -5051,7 +5053,8 @@ fn manifold_boolean_transformed(
 
 /// Maps the crossing point of a [`BooleanFailure::OperandSelfIntersects`] error from the
 /// temporary shifted frame back to model space when `inverse` is present.
-fn untransform_self_intersection_point(
+#[must_use]
+pub fn untransform_self_intersection_point(
     err: SolidError,
     inverse: Option<&Axis2Placement>,
 ) -> SolidError {

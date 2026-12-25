@@ -17,27 +17,36 @@
 //! surface identity ([`KernelManifoldIntersector::surface_identity`]) instead of
 //! surface pointers. The temporary returns to the executive on every exit, as
 //! `m_pOffsetBrep` stays alive upstream. The merged B-rep's attribute lists move to the
-//! result identities, under which the callers go on (the temporary's are cleared). No
-//! recursion.
+//! result identities, under which the callers go on (the temporary's are cleared). Far from
+//! the origin the temporary moves near it once for the whole merge, and it and the merged B-rep
+//! move back, where each of the merge's booleans moved both of its operands there and back
+//! (`offset_frame`). No recursion.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::boolean::merge::p4::KernelManifoldIntersector;
+use crate::boolean::merge::p1::temporary_shift_of_box;
+use crate::boolean::merge::p4::{untransform_self_intersection_point, KernelManifoldIntersector};
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{AttributeStore, ObjectKey};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::gamma;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object::ObjectRef;
 use crate::geom::tol::Relation;
+use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::{Point3, PI};
+use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::edge::closest_point;
 use crate::sweep::topology_sweep::access::SweepAccess;
 use crate::sweep::topology_sweep::store::{SweepIdentities, SweepStore};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2 as bp2;
+use crate::topology::brep::p3 as bp3;
+use crate::topology::brep::p5 as bp5;
+use crate::topology::edgeuse::p3::TemporaryMove;
 use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, FaceId, RegionId, VertexId};
 
 use super::p2::OffsetNotifications;
@@ -194,43 +203,70 @@ fn merge_offset_after(
         Err(error) if error.is_cancelled() => return (Err(error), Some(offset)),
         Ok(()) | Err(_) => {}
     }
-    let mut next_handle = 0;
-    let mut store = SweepStore::new(
-        &identities,
-        &mut *notifications.records,
-        &mut *notifications.attributes,
-        &mut next_handle,
-    );
-    let context = match store.register_kernel(kernel) {
-        Ok(context) => context,
+    let frame = match offset_frame(kernel, &offset) {
+        Ok(frame) => frame,
         Err(error) => return (Err(error), Some(offset)),
     };
-    let offset_id = match store.adopt_brep(context, offset) {
-        Ok(id) => id,
-        // only exhausted store handles remain here (the key was checked above); the
-        // refused body is dropped with the store
-        Err(error) => return (Err(error), None),
-    };
-    let result = (|| {
-        // SmBrep *pMergedOffset = new SmBrep(); SetTolerance(original tolerance);
-        // m_bEditingEnabled = TRUE
-        let merged = store.create_brep(context)?;
-        store.with_brep_mut(merged, |k, b, _, _| {
-            bp2::set_tolerance(k, b, tolerance, true, true)?;
-            b.set_editing_enabled(true);
-            Ok(())
-        })?;
-        let merge_tol = store.brep(merged)?.tolerance();
-        let angle_tol = 20.0 * PI / 180.0;
-        let result =
-            store.with_merge(merged, merged, offset_id, merge_tol, angle_tol, |s, id| {
-                s.piecewise_merge_skipping(id, Some(&skip), &first, true, true)
+    let scale = frame.map_or(0.0, Vec3::max_dimension);
+    let (result, offset) = kernel.with_origin_shift(scale, |kernel| {
+        let mut next_handle = 0;
+        let mut store = SweepStore::new(
+            &identities,
+            &mut *notifications.records,
+            &mut *notifications.attributes,
+            &mut next_handle,
+        );
+        let context = match store.register_kernel(kernel) {
+            Ok(context) => context,
+            Err(error) => return (Err(error), Some(offset)),
+        };
+        let offset_id = match store.adopt_brep(context, offset) {
+            Ok(id) => id,
+            // only exhausted store handles remain here (the key was checked above); the
+            // refused body is dropped with the store
+            Err(error) => return (Err(error), None),
+        };
+        let mut offset_move = TemporaryMove::default();
+        let away = match frame {
+            Some(shift) => translate_body(&mut store, offset_id, shift, Some(&mut offset_move)),
+            None => Ok(()),
+        };
+        // (a move away that failed is not undone, as the boolean's own)
+        let back = frame.filter(|_| away.is_ok()).map(|shift| -shift);
+        let result = away.and_then(|()| {
+            // SmBrep *pMergedOffset = new SmBrep(); SetTolerance(original tolerance);
+            // m_bEditingEnabled = TRUE
+            let merged = store.create_brep(context)?;
+            store.with_brep_mut(merged, |k, b, _, _| {
+                bp2::set_tolerance(k, b, tolerance, true, true)?;
+                b.set_editing_enabled(true);
+                Ok(())
             })?;
-        Ok((result, store.take_brep(result)?))
-    })();
-    // m_pOffsetBrep still exists here; the caller cleans it up
-    let offset = store.take_brep(offset_id).ok();
-    drop(store);
+            let merge_tol = store.brep(merged)?.tolerance();
+            let angle_tol = 20.0 * PI / 180.0;
+            let result =
+                store.with_merge(merged, merged, offset_id, merge_tol, angle_tol, |s, id| {
+                    s.piecewise_merge_skipping(id, Some(&skip), &first, true, true)
+                })?;
+            if let Some(shift) = back {
+                translate_body(&mut store, result, shift, None)?;
+            }
+            Ok((result, store.take_brep(result)?))
+        });
+        // whatever came of the merge, the temporary goes back to where its caller had it
+        let returned = match back {
+            Some(shift) => translate_body(&mut store, offset_id, shift, Some(&mut offset_move)),
+            None => Ok(()),
+        };
+        // m_pOffsetBrep still exists here; the caller cleans it up
+        let offset = store.take_brep(offset_id).ok();
+        drop(store);
+        (returned.and(result), offset)
+    });
+    let result = result.map_err(|error| {
+        let back = frame.map(|shift| translation(-shift));
+        untransform_self_intersection_point(error, back.as_ref())
+    });
     let result = result.and_then(|(id, merged)| {
         rename_merged_attributes(
             notifications.attributes,
@@ -242,6 +278,57 @@ fn merge_offset_after(
         Ok(merged)
     });
     (result, offset)
+}
+
+/// (Not upstream, solidcraft#38874.) The translation the whole merge of `offset` runs under: the
+/// one the boolean's temporary shift ([`temporary_shift_of_box`]) picks for its box, or `None`
+/// near the origin.
+///
+/// The merge runs two booleans for each face, one against the whole of `offset` and one into
+/// the body merged so far. Far from the origin each of them moved both operands to the origin
+/// and back, so the vertices moved grew with the square of the number of faces. Every operand
+/// lies inside `offset`'s box (within the tolerances), so once `offset` has moved, the center of
+/// a boolean's operands is at most about half the box's diagonal from the origin, and no
+/// boolean of an offset well under twice the threshold across moves anything
+/// (`construction::arrangement::arrangement_frame` is the same rule for the arrangement).
+///
+/// # Errors
+///
+/// Those of the box query.
+fn offset_frame(kernel: &Kernel, offset: &Brep) -> Result<Option<Vec3>> {
+    let bbox = calculate_bounding_box(kernel, offset, BoundingBoxOptions::default())?;
+    Ok(temporary_shift_of_box(&bbox))
+}
+
+/// The placement that translates by `shift`.
+fn translation(shift: Vec3) -> Axis2Placement {
+    let mut placement = Axis2Placement::IDENTITY;
+    placement.translate(shift);
+    placement
+}
+
+/// Translates `body` of `store` by `shift`, notified under the store's identities, as the
+/// boolean's temporary shift moves an operand: every object has its record, and tolerances stay.
+/// With `kept`, one of the two moves of a temporary move ([`bp5::transform_temporarily`]), which
+/// brings back what nothing changed in between bit for bit.
+///
+/// # Errors
+///
+/// Those of the transform.
+fn translate_body(
+    store: &mut SweepStore<'_>,
+    body: BrepId,
+    shift: Vec3,
+    kept: Option<&mut TemporaryMove>,
+) -> Result<()> {
+    let placement = translation(shift);
+    store.with_brep_mut(body, |k, b, _, env| {
+        bp3::seed_records(env.records, b, env.key_of);
+        match kept {
+            Some(kept) => bp5::transform_temporarily(k, b, &placement, None, true, Some(env), kept),
+            None => bp5::transform_with_notifications(k, b, &placement, None, true, Some(env)),
+        }
+    })
 }
 
 /// (not upstream, solidcraft#32440) Whether the merge left two edges of `result` in one place:

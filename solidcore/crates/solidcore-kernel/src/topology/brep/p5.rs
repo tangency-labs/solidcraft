@@ -4489,6 +4489,8 @@ fn transform_in(
         _ => None,
     };
     let vertices = brep_vertices(b)?;
+    k.work_counters
+        .add_moved_vertices(u64::try_from(vertices.len()).unwrap_or(u64::MAX));
     for &vertex in &vertices {
         let mut point = b.vertex(vertex)?.point;
         crate::error::ignore_status(notify_vertex_pre_edit(
