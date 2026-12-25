@@ -320,7 +320,7 @@ impl ChainLine {
             0.0
         };
         let sign = if backwards { -1.0 } else { 1.0 };
-        even(count).iter().map(|f| self.at(start + sign * total * f)).collect()
+        (0..count).map(|i| self.at(start + sign * total * i as f64 / (count.max(2) - 1) as f64)).collect()
     }
 
     /// The stations of an open chain at `fractions` of its length, run from its start or, with

@@ -697,6 +697,23 @@ fn a_closed_rim_in_line_with_the_first_starts_on_its_own_vertex() {
     }
 }
 
+/// Station `i` of a closed chain lies at `total * i / (count - 1)`, rounded in that order. At
+/// `total * (i / (count - 1))` it is a rounding error off, enough for Stitch to refuse a rim.
+#[test]
+fn a_closed_chains_stations_are_rounded_in_one_order() {
+    let (low, high) = coaxial_cylinders(5.0, 1.0);
+    for (body, pick) in [(&low, Vec3::new(4.0, 0.0, 10.0)), (&high, Vec3::new(18.0, 0.0, 15.0))] {
+        let line = ChainLine::of(body, &chain(body, &[pick]).unwrap()).unwrap();
+        let total = line.length();
+        for (start, backwards, sign) in [(0.0, false, 1.0), (0.3 * total, false, 1.0), (0.3 * total, true, -1.0)] {
+            let stations: Vec<Vec3> = line.stations(41, start, backwards).unwrap().iter().map(|s| s.p).collect();
+            let at = |along: &dyn Fn(f64) -> f64| (0..41).map(|i| line.at(start + sign * along(f64::from(i))).unwrap().p).collect::<Vec<_>>();
+            assert_eq!(stations, at(&|i| total * i / 40.0), "from {start}, backwards {backwards}");
+            assert_ne!(stations, at(&|i| total * (i / 40.0)), "from {start}, backwards {backwards}: the two orders agree here");
+        }
+    }
+}
+
 /// #38505: a G0 blend between coaxial round rims is the cone between them, at every distance
 /// (5 was refused; 2, 10 and 20 were not), and whatever the angle between the rims' vertices.
 ///
