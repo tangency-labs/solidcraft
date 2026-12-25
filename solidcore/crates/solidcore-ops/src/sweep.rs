@@ -293,7 +293,8 @@ pub enum DraftCorner {
 /// Which sweep a [`sweep_placed`] took.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SweepRoute {
-    /// The linear sweep along a path proved straight: exact.
+    /// The linear sweep along a path that is one line, its lines along one line to the zone
+    /// tolerance joined first: exact for that line.
     Line,
     /// The rotational sweep along arcs proved about one axis: exact.
     Arc,
@@ -1315,6 +1316,14 @@ fn round_closed_segments(
     }
 }
 
+/// [`Error::Argument`] for an up direction that is not finite.
+fn frame_ok(frame: SweepFrame) -> Result<()> {
+    match frame {
+        SweepFrame::Upright(u) if !u.iter().all(|x| x.is_finite()) => Err(Error::Argument),
+        _ => Ok(()),
+    }
+}
+
 /// A path's exact sweep, when it has one ([`exact_open_sweep`]).
 enum ExactOpen {
     /// The swept B-rep with the proof its result test made, the motions that placed the
@@ -1324,38 +1333,37 @@ enum ExactOpen {
     Not(Option<PathDoubt>),
 }
 
-/// The path read as one line: lines proved end to end along one line ([`path::path_as_line`]),
-/// or lines proved to meet that lie on one line to `ZONE_TOL_3D`, as the curve sweep joins them
-/// ([`join_collinear_path_lines`]): then the line from the path's start to its end, so the
-/// sweep ends where the path does with one wall a curve.
-fn one_line(k: &Kernel, path: &[KCurve]) -> solidcore::Result<PathShape<LinePath>> {
-    let lines: Vec<&KCurve> = path.iter().collect();
-    let shape = path::path_as_line(k, &lines, &PATH)?;
-    if shape != PathShape::Not {
-        return Ok(shape);
-    }
+/// A path of lines proved to meet that run one way along one line to `ZONE_TOL_3D`, as the line
+/// from its start to its end: the curve sweep's rule for a path's collinear lines
+/// ([`join_collinear_path_lines`], [`one_bspline`]). `None` for any other path.
+fn joined_line(k: &Kernel, path: &[KCurve]) -> solidcore::Result<Option<KCurve>> {
     let mut parts = Vec::new();
     for c in path {
         let CurveKind::Line(l) = c.kind() else {
-            return Ok(PathShape::Not);
+            return Ok(None);
         };
         parts.push(l.base_with_nurb()?.into_owned());
     }
     for (a, b) in path.iter().zip(path.iter().skip(1)) {
         if !arc::curves_meet(k, a, b, PATH.gap)?.is_yes() {
-            return Ok(PathShape::Not);
+            return Ok(None);
         }
     }
     let joined = join_collinear_path_lines(&parts, ZONE_TOL_3D)?;
     let (Some(first), Some(last), [_]) = (path.first(), path.last(), joined.as_slice()) else {
-        return Ok(PathShape::Not);
+        return Ok(None);
     };
     let (start, end) = (first.ends(k)?.start, last.ends(k)?.end);
-    // (a run that comes back to its start is no line)
-    let Ok(whole) = directed::segment_apart(start, end, PATH.length) else {
-        return Ok(PathShape::Not);
-    };
-    path::path_as_line(k, &[&KCurve::from(whole)], &PATH)
+    directed::segment_apart(start, end, PATH.length).map(|l| Some(KCurve::from(l)))
+}
+
+/// Whether a path is one line ([`path::path_as_line`]), its collinear lines joined first
+/// ([`joined_line`]): so the sweep along them ends where the path does, with one wall a curve.
+fn one_line(k: &Kernel, path: &[KCurve]) -> solidcore::Result<PathShape<LinePath>> {
+    match joined_line(k, path)? {
+        Some(line) => path::path_as_line(k, &[&line], &PATH),
+        None => path::path_as_line(k, &path.iter().collect::<Vec<_>>(), &PATH),
+    }
 }
 
 /// The exact sweep of a profile along an open path: the linear sweep along a path that is one
@@ -1434,8 +1442,8 @@ fn exact_open_sweep(
 /// [`sweep_round_closed_path`] is round a closed one.
 ///
 /// # Errors
-/// [`Error::Argument`] for a curve list refused; the kernel's status; [`Error::Empty`];
-/// [`Error::NotSolid`] for walls that are no solid with `cap`;
+/// [`Error::Argument`] for a curve list refused or an up direction not finite; the kernel's
+/// status; [`Error::Empty`]; [`Error::NotSolid`] for walls that are no solid with `cap`;
 /// [`Error::SectionPastCorner`] with `cap` for a section, square to a path of lines and arcs
 /// where it starts, reaching past the centre of one of the arcs; [`Error::Refused`] for a sweep that
 /// runs into itself at its ends ([`RUNS_INTO_ITSELF`]).
@@ -1446,6 +1454,7 @@ pub fn sweep_along_open_path(
     cap: bool,
     contract: Contract,
 ) -> Result<Option<(Body, [Affine; 3])>> {
+    frame_ok(frame)?;
     let swept = run("sweep_along_open_path", |k| {
         let (made, along) = (parsed!(parse(k, profile)), parsed!(parse(k, path)));
         exact_open_sweep(k, &made, &along, frame, cap, contract)
@@ -1497,11 +1506,7 @@ pub fn sweep_placed(
     frame: SweepFrame,
     cap: bool,
 ) -> Result<(Body, [Affine; 3], SweepRoute)> {
-    if let SweepFrame::Upright(u) = frame {
-        if !u.iter().all(|x| x.is_finite()) {
-            return Err(Error::Argument);
-        }
-    }
+    frame_ok(frame)?;
     // Round a closed loop of lines and arcs, turning with it, the walls are built exactly piece
     // by piece, planes along lines and cylinders, cones or tori round arcs, where the curve sweep
     // fits B-spline walls (tangency-labs/solidcraft#11224). Where the exact sweep refuses, the

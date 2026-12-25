@@ -2181,13 +2181,25 @@ fn a_path_of_nearly_collinear_lines_is_one_line_to_its_end() {
         assert!(off.iter().all(|x| x.abs() < 1e-12), "{frame:?}: {end:?}");
         let v = b.volume(1e-8).unwrap();
         assert!(rel(v, 20.0 * PI) < 1e-9, "{frame:?}: {v}");
+        // the body itself ends there: the end cap's seam vertex is the rod's, (0, 1, 0), carried
+        let (record, _) = b.to_record().unwrap();
+        let carried = |p: &[f64; 3]| {
+            let off = [p[0] - 20.0, p[1] - 1.0 - 1e-5, p[2]];
+            off.iter().all(|x| x.abs() < 1e-9)
+        };
+        assert!(
+            record.vertices.iter().any(|v| carried(&v.point)),
+            "{frame:?}: {:?}",
+            record.vertices
+        );
     }
 }
 
 /// [`sweep_along_open_path`] is `sweep_placed`'s own exact sweep along a line, an arc, and a line
 /// into an arc: the same bytes and placements. It gives none for a path `sweep_placed` sweeps
 /// another way: a corner, a spline, a closed loop, an arc or a line into an arc the section only
-/// moves along, and a path left undecided (`sweep_placed` refuses that one).
+/// moves along, lines that run back along themselves, and a path left undecided (`sweep_placed`
+/// refuses that one). An up direction that is not finite is refused.
 #[test]
 fn the_exact_open_sweep_is_the_one_sweep_placed_takes() {
     rig_fixes();
@@ -2233,8 +2245,15 @@ fn the_exact_open_sweep_is_the_one_sweep_placed_takes() {
         line([0.0; 3], [5.0, 0.0, 0.0]),
         line([5.0, 1e-9, 0.0], [10.0, 1e-9, 0.0]),
     ];
+    // back along itself
+    let back = vec![
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+    ];
     for (path, frame) in [
         (&corner, SweepFrame::Follow),
+        (&back, SweepFrame::Follow),
+        (&back, SweepFrame::Translate),
         (&spline, SweepFrame::Follow),
         (&rounded_rectangle(20.0, 10.0, 2.0), SweepFrame::Follow),
         (&quarter, SweepFrame::Translate),
@@ -2243,6 +2262,11 @@ fn the_exact_open_sweep_is_the_one_sweep_placed_takes() {
     ] {
         assert!(open(path, frame).is_none(), "{frame:?} {path:?}");
     }
+    let nan = SweepFrame::Upright([0.0, f64::NAN, 1.0]);
+    assert_eq!(
+        sweep_along_open_path(&rod(), &straight, nan, true, Contract::Proved).err(),
+        Some(Error::Argument)
+    );
 }
 
 /// A section reaching past the centre of an open path's arc makes no solid, but an open one is

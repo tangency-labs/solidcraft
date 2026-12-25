@@ -535,13 +535,17 @@ fn sweep_placed_reports_the_motions() {
 /// 1e-5 off the first line. Every section square to x is the disc, so V = π · 20.
 #[test]
 fn a_sweep_along_two_nearly_collinear_lines_ends_where_its_path_does() {
-    let (placed, faces, size) = timed("nearly collinear", || {
+    let (placed, ends, faces, size) = timed("nearly collinear", || {
         let disc = [circle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0)];
         let path = [line([0.0; 3], [10.0, 0.0, 0.0]), line([10.0, 0.0, 0.0], [20.0, 1e-5, 0.0])];
         let (b, placed) = sweep_placed(&disc, &path, SweepFrame::Follow, true).unwrap();
-        (placed, counts(&b).unwrap()[0], volume(&b, 1e-8).unwrap())
+        let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap();
+        let ends: Vec<[f64; 3]> = rec.vertices.iter().map(|v| v.point).collect();
+        (placed, ends, counts(&b).unwrap()[0], volume(&b, 1e-8).unwrap())
     });
     assert!(near(placed[2].t, [20.0, 1e-5, 0.0]), "{placed:?}");
+    // the body itself: the end cap's seam vertex is the disc's, (0, 1, 0), carried
+    assert!(ends.iter().any(|p| near(*p, [20.0, 1.0 + 1e-5, 0.0])), "{ends:?}");
     assert_eq!(faces, 3);
     assert!(rel(size, 20.0 * PI) < 1e-9, "{size}");
 }
