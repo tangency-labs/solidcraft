@@ -3603,6 +3603,41 @@ fn a_cylinder_lying_across_the_axis_is_turned() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// The same cylinder with its axis a rounding beside the turn's, as a tool placed by a computed
+/// angle is: it sweeps what it sweeps on the axis.
+#[test]
+fn a_cylinder_lying_a_rounding_beside_the_axis_is_turned() {
+    let mut wrong = Vec::new();
+    for (turned, expected) in [
+        (30.0, 590.995_923_6),
+        (90.0, 1_313.562_233_9),
+        (200.0, 2_638.267_136_2),
+    ] {
+        for beside in [1e-10, -1e-10, 1e-9, 5e-9] {
+            let tool = make_cylinder([0.0; 3], 3.0, 8.0).unwrap();
+            tool.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], FRAC_PI_2).unwrap())
+                .unwrap();
+            tool.transform(&affine::translation([10.0, beside, 0.0]).unwrap())
+                .unwrap();
+            for up in [1.0, -1.0] {
+                let motion = Motion::Turn {
+                    point: [0.0; 3],
+                    axis: [0.0, 0.0, up],
+                    angle: degrees(turned),
+                };
+                let made = swept_volume(&tool, &motion)
+                    .map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+                println!("{turned} {beside} {up}: {made:?}, expected {expected}");
+                // the far end moves out by no more than `beside`, over a wall of about 400 mm²
+                if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 1e-5) {
+                    wrong.push((turned, beside, up));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// A box 10 x 6 x 4 with an edge on the z axis, turned about it by `t`. Every radius up to the
 /// far corner's, `r^2 = 10^2 + 6^2`, is covered over one arc, `t` longer than the box's own: the
 /// volume is the box's and `t r^2 / 2` over the height.

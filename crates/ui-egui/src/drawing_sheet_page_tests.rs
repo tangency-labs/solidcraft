@@ -1681,6 +1681,36 @@ fn the_selected_object_shows_its_options_and_a_dimensions_apply() {
     assert!(crate::drawing_workspace::placing_note(&h.app));
 }
 
+#[test]
+fn edit_view_applies_thin_section_hatching_in_one_undo_step() {
+    let (mut h, front) = plate_sheet();
+    let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
+    let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap();
+    let view = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let saved = |h: &Harness| h.app.session.drawing("test").unwrap().hatch_thin_faces(view);
+    crate::drawing_workspace::edit_object(&mut h.app, "view", solidcraft_engine::doc::ids::decode(&front).unwrap());
+    h.frames(4);
+    assert!(h.widget("Hatch thin faces").is_none());
+    crate::drawing_workspace::edit_object(&mut h.app, "view", view);
+    h.frames(4);
+    let tick = h.widget("Hatch thin faces").unwrap();
+    h.step(&json!({"click": tick})).unwrap();
+    h.frames(2);
+    assert_eq!(saved(&h), Some(false));
+    let apply = h.widget("Apply").unwrap();
+    h.step(&json!({"click": apply})).unwrap();
+    settle(&mut h);
+    assert_eq!(saved(&h), Some(true));
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(saved(&h), Some(false));
+    // The open editor must reread after undo, so another Apply doesn't re-enable it.
+    let apply = h.widget("Apply").unwrap();
+    h.step(&json!({"click": apply})).unwrap();
+    settle(&mut h);
+    assert_eq!(saved(&h), Some(false));
+}
+
 /// The Edit View card reads a scale typed as one number or a fraction (#29971): `3` applies as 3:1
 /// and `1/4` as 1:4. Text it can't read says how to write a scale, where Apply was only greyed out.
 #[test]
