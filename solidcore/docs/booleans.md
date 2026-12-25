@@ -1243,9 +1243,25 @@ What the port does today:
   of its own short arc. The face takes the class of the point off its own middle. The same torus
   inside a cylinder of radius 37999.99998 was refused: the proof passed over its two half bands,
   the radial sector read them as coincident with the cylinder's wall, and the seam was imprinted
-  on the wall. Not yet: a cone's or a cylinder's band split by a circle; a seam within the
+  on the wall. Not yet: a cone's or a cylinder's band split by a circle; and a seam within the
   intersection tolerance of the wall (the same torus 1.2e-5 past touching), which is taken as
-  lying on the wall before the bands are read; and the cut of a torus 2e-5 deep out of a ball.
+  lying on the wall before the bands are read.
+  A sphere and a torus on one axis that overlap past touching by δ
+  (`coaxial_band_witness`) leave the same two bands: in the half plane of the axis they are two
+  circles, which between their crossings lie at most δ apart, on their line of centres. A torus
+  has a seam of its own round its outer equator, so its band can be two faces; a face is taken
+  where its edges are two whole circles about the axis between the crossings, and seams, and a
+  point of the arc between those circles classifies into it (a torus's two circles bound the
+  rest of it too). It takes the class of the point a hundred intersection tolerances off the
+  other surface on its own side. The faces past the bands are read by the radial sector, whose
+  held steps triple: the step that leaves a band before the surfaces part is halved back towards
+  the last one on every face where one of the two faces is a torus and the other goes round its
+  axis (`Overstep`, `query/edge.rs`), and only faces that part nowhere before a face ends are
+  read as one surface. Where two faces are still taken for one, each one's edges are dropped onto the other's surface, and an edge farther from it than ten
+  tolerances is skipped. The torus's seam circle is on the sphere at its two ends and up to 160
+  mm away between them (radii 300 and 80), and its drop spent the work limit where the circle
+  runs along the sphere's normal; a whole curve proved out of that reach is no longer dropped
+  (`beyond_reach`, `intersect/surface_drop_curve.rs`).
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the

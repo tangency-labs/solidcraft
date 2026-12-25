@@ -8520,6 +8520,84 @@ fn a_cut_by_a_floor_leaning_a_hair_against_a_cylinder_s_axis_builds() {
     }
 }
 
+/// #38422: a plate 3 thick whose lower edge is a degree-4 spline that leaves (0, 0) along y = 0 and
+/// dips below it, cut by a box that reaches up to y = 0. The wall and the box face stay within the
+/// tolerance of each other near x = 0 and part further along. The cut may be refused; it must not
+/// answer with the whole plate.
+///
+/// The control points are 2.25 apart in x, so x = 9t, and y = a 4t³(1 - t) + b t⁴ with
+/// a = 0.01288497645967777 and b = -0.18038967043548876, which is zero at t₀ = 4a / (4a - b) = 2/9
+/// (x = 2). Each degree-4 Bernstein polynomial integrates to 1/5, so the plate's area is
+/// 36 - 9(a + b)/5 = 36.301508449, and the part of it below y = 0 is
+/// 9 ∫ -y dt from t₀ to 1 = 9 ((4a - b)(1 - t₀⁵)/5 - a (1 - t₀⁴)) = 0.301565009. Times 3, the plate
+/// is 108.904525 mm³ and the cut leaves 108.904525 - 0.904695 = 107.999830 mm³. Up to x = 2 the wall
+/// rises off the box by no more than y(1/6) = 0.00006 mm, near enough for the kernel to take it as
+/// lying in the box's face, as 0.70.0 does: that leaves 9 x 4 x 3 = 108 mm³, which is right too.
+#[test]
+fn a_spline_edge_dipping_into_a_box_is_cut_or_refused() {
+    let mut s = crate::session();
+    let points = [[0.0, 0.0], [2.25, 0.0], [4.5, 0.0], [6.75, 0.012_884_976_459_677_77], [9.0, -0.180_389_670_435_488_76]];
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "SP"})),
+        ("sketch.spline.control_knots", json!({"points": points, "degree": 4, "knots": [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]})),
+        ("sketch.line", json!({"points": [points[0], [0, 4], [9, 4], points[4]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SP", "distance": 3, "operation": "new", "body_name": "P"})),
+        ("solid.box", json!({"corner": [-1, -3, -1], "length": 11, "width": 3, "height": 5, "operation": "new", "body_name": "Z"})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let (whole, left) = (108.904_525, 107.999_830);
+    assert!((volume(&s, "P") - whole).abs() < 1e-4, "{}", volume(&s, "P"));
+    let r = s.execute("solid.combine", &json!({"target": "P", "tools": ["Z"], "operation": "cut"}));
+    let got = volume(&s, "P");
+    match r {
+        Ok(_) => assert!((left - 1e-4..108.0 + 1e-4).contains(&got), "{got}, expected {left}"),
+        Err(e) => assert!((got - whole).abs() < 1e-4, "refused ({e}), yet the plate is {got}"),
+    }
+}
+
+/// #38422: a ball of radius 300 sunk 0.00001 mm into a plate joins it, as in 0.71.0. The two cross
+/// in one small circle, 0.0775 mm in radius, and stay within the tolerance of each other in it. The
+/// join holds both volumes, 4/3 pi 300³ = 113097335.529 and 1200 x 1200 x 300 = 432000000, less a
+/// cap of under 1e-7 mm³.
+#[test]
+fn a_ball_sunk_a_hair_into_a_plate_joins_it() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.sphere", json!({"center": [0, 0, 0], "radius": 300, "operation": "new", "body_name": "P"})),
+        ("solid.box", json!({"corner": [-600, -600, 299.99999], "length": 1200, "width": 1200, "height": 300, "operation": "new", "body_name": "Z"})),
+        ("solid.combine", json!({"target": "P", "tools": ["Z"], "operation": "join"})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let (got, expected) = (volume(&s, "P"), 545_097_335.529);
+    assert!((got - expected).abs() < 1e-6 * expected, "{got}, expected {expected}");
+}
+
+/// #38422: a ball sunk 0.0000046 mm into the top of a torus's tube, off its axis, joins it, and one
+/// sunk 0.0000024 mm is cut out of it, as in 0.71.0. The two cross in one small loop there. The
+/// volumes are 2 pi^2 R r^2 of the torus and 4/3 pi s^3 of the ball; what they share is under
+/// 1e-7 mm³.
+#[test]
+fn a_ball_sunk_a_hair_into_the_top_of_a_torus_joins_and_cuts_it() {
+    for (operation, major, minor, radius, up, expected) in [
+        ("join", 580.668, 75.079, 70.175, 145.253_995_424_199_27, 66_056_791.826_444),
+        ("cut", 139.805, 42.996, 60.488, 103.483_997_611_181_98, 5_101_625.248_067),
+    ] {
+        let mut s = crate::session();
+        for (command, params) in [
+            ("solid.torus", json!({"center": [0, 0, 0], "major": major, "minor": minor, "operation": "new", "body_name": "P"})),
+            ("solid.sphere", json!({"center": [major, 0, up], "radius": radius, "operation": "new", "body_name": "Z"})),
+            ("solid.combine", json!({"target": "P", "tools": ["Z"], "operation": operation})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{operation}, {command}: {e}"));
+        }
+        let got = volume(&s, "P");
+        assert!((got - expected).abs() < 1e-6 * expected, "{operation}: {got}, expected {expected}");
+    }
+}
+
 /// #37283: two balls of radius 6 at the origin, A turned about Z, Y and Z again, each with the
 /// quarter a tall box takes beyond its corner on the Z axis cut away, then joined. A box turned
 /// `q` degrees takes the longitudes `q..q + 90`, so the join lacks only the longitudes both

@@ -73,6 +73,8 @@
 //!   upstream's plain `Relate` and its repair. An unambiguous endpoint pairing must fit
 //!   the stored intersection tolerances; existing vertex mates survive coalescing, and
 //!   deleted children leave both the search and the later classification bookkeeping.
+//! - SolidCraft (#31837): `MergeCoincidentSurfaces` tells the drop of an edge how far is too
+//!   far, so that an edge it would skip for its distance is not dropped first.
 //! - **Recursion.** None: `MergeCoincidentSurfaces` calls `MergeCurveOnSurfaces`,
 //!   which calls `MergeCurveClasses`; none calls back.
 
@@ -2121,16 +2123,26 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => continue,
                 };
-                let dropped = ignore_soft(target.drop_and_trim_curve_in::<O, O>(
+                // Not upstream (#31837): an edge farther than this from the surface is skipped
+                // below, but only once its whole curve has been dropped, and that drop need not
+                // end: the seam circle of a 300/80 torus leaves a sphere of radius 379.999988
+                // it crosses twice, 160 mm at the farthest, turns back where it runs along the
+                // sphere's normal, and spent the drop's work limit there, which fails the
+                // boolean. So the drop is told what is too far, and does not start on a whole
+                // curve proved to be. The check is not made here on points of the edge: an edge
+                // that lies on the surface up to a corner and leaves it there is far at some
+                // points too, and its near piece is dropped by itself and must be imprinted.
+                // Twice the distance the test below takes: a drop's distance is measured along
+                // the normal at a foot up to the drop's tolerance off the point.
+                let too_far = tol * 10.0;
+                let dropped = ignore_soft(target.drop_and_trim_curve_within::<O>(
                     k,
                     cache.as_mut(),
                     &target_uv_domain,
                     &copy,
                     &copy.natural_interval(),
                     tol / 4.0,
-                    true,
-                    true,
-                    None,
+                    2.0 * too_far,
                 ))?;
                 let Some(dropped) = dropped else {
                     continue;
@@ -2140,7 +2152,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 if dropped.uv_curves.is_empty() {
                     continue;
                 }
-                if dropped.max_drop_to_surf > tol * 10.0 {
+                if dropped.max_drop_to_surf > too_far {
                     continue;
                 }
 
