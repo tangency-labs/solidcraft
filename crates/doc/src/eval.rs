@@ -40869,9 +40869,7 @@ fn eval_sketch(
     let (plane, face_warning) = match (anchor, plane) {
         (Some(_), plane) => translated(doc.resolve_attached_plane_noted(vals, plane, f.component, st, &support)?)?,
         // A flat face of a sheet by an older sheet name for it.
-        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => {
-            translated(legacy_sheet_plane(doc, vals, &support, plane, f.component)?)?
-        }
+        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => translated(legacy_sheet_plane(doc, vals, &support, plane, f.component)?)?,
         (None, PlaneRef::Face { plane: picked, at, name, anchor: None, .. }) => translated(face_plane(&support, picked, *at, name.as_deref())?)?,
         (None, other) => {
             let other = construction_planes_in_frame(doc, st, f.component, other)?;
