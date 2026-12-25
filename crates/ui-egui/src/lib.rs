@@ -783,6 +783,9 @@ impl Default for UiState {
     }
 }
 
+/// Ask the host for one logic pass when a worker finishes a control request.
+pub type WorkerWake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Host services injected by the app so this crate stays portable.
 #[derive(Default)]
 pub struct Services {
@@ -894,6 +897,8 @@ pub struct Services {
     pub usage_http: Option<tickets::Http>,
     /// Linux: the window system this run uses, `wayland` or `x11` (Preferences shows it, #3083).
     pub window_system: Option<&'static str>,
+    /// A host whose compositor can withhold frames even after a repaint request.
+    pub worker_wake: Option<WorkerWake>,
     /// HTTPS GET to workshop.solidcraft.io with the signature headers, for Workshop links
     /// (`workshop`); None: links are not opened (browser, tests).
     pub workshop_get: Option<workshop::HttpGet>,

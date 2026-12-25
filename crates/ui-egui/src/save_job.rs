@@ -336,7 +336,6 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
     if let Some(level) = check {
         copy.param_check = level;
     }
-    let (tx, rx) = std::sync::mpsc::channel();
     // An agent's save that names no `also_export` follows the design's: written after it.
     let mut run = params.clone();
     crate::also_export::not_in_the_save(&mut run);
@@ -344,14 +343,15 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
     let watching = progress.clone();
     let language = solidcraft_ui_text::language();
     let files = solidcraft_engine::io::vfs::ThreadContext::current();
-    let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+    let rx = crate::control_job::spawn_worker("save", app.services.worker_wake.as_ref(), move |tx| {
         #[cfg(feature = "usage-stats")]
         let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
         let _language = solidcraft_ui_text::scope(language);
         let result = files.run(|| solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &run)));
         let _ = tx.send((copy, result));
-    });
-    job.ok().map(|_| (rx, progress))
+    })
+    .ok()?;
+    Some((rx, progress))
 }
 
 /// Take up an agent's save and answer it (#29137). On the design still on screen it is taken up

@@ -1433,6 +1433,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         graphics_path: graphics_path().map(|p| p.to_string_lossy().to_string()),
         browser_safari: false,
         window_system: window_system_now(),
+        worker_wake: None,
         // Linux: the desktop's dark or light setting, which the window is not told on every
         // desktop (#7944). Windows and macOS: the window's own theme.
         #[cfg(target_os = "linux")]
@@ -2554,6 +2555,12 @@ pub fn run() -> eframe::Result {
         #[cfg(target_os = "linux")]
         desktop_chooser::start(&cc.egui_ctx);
         let mut app = SolveApp::new(Session::default(), services(cc, native_window.as_deref(), &dialog_folder));
+        // On an inactive Wayland workspace a repaint can wait indefinitely. Give a completed
+        // request the same logic-only pass as an incoming one (#33305).
+        if app.services.window_system == Some("wayland") {
+            let worker_wake = wake.clone();
+            app.services.worker_wake = Some(std::sync::Arc::new(move || worker_wake.run_logic_now()));
+        }
         app.apply_off_thread = Some(solidcraft_ui_egui::dialogs::APPLY_AT_ONCE);
         // Windows with OpenGL when the child surface host could not attach: fall back to the system title bar (#22530, #2063).
         #[cfg(target_os = "windows")]

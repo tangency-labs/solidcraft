@@ -1374,6 +1374,192 @@ fn a_reading_on_a_copy_keeps_the_requests_param_check() {
     assert_eq!(h.app.session.param_check, solidcraft_engine::schema::ParamCheck::Off, "the app's own level again");
 }
 
+/// A compositor can withhold every frame after a request arrives (#33305). Only the worker's
+/// notification gives the window another logic pass.
+#[cfg(not(target_arch = "wasm32"))]
+mod worker_completion {
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use crate::{ControlRequest, SolveApp};
+
+    fn window() -> (Box<SolveApp>, egui::Context) {
+        let ctx = crate::fonts::test_context();
+        crate::install_logic_input_guard(&ctx);
+        let mut app = Box::new(SolveApp::new(solidcraft_engine_app::session(), Default::default()));
+        app.home.open = false;
+        app.ui.agent_cursor.show = false;
+        app.preferences.agent_off_thread = true;
+        app.apply_off_thread = Some(Duration::ZERO);
+        (app, ctx)
+    }
+
+    fn logic(app: &mut SolveApp, ctx: &egui::Context) {
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+    }
+
+    fn start_worker_pass(app: &mut SolveApp, ctx: &egui::Context) -> Receiver<()> {
+        let (send, wake) = mpsc::channel();
+        app.services.worker_wake = Some(std::sync::Arc::new(move || {
+            let _ = send.send(());
+        }));
+        logic(app, ctx);
+        // Only the worker now owns the callback. Its release proves there can be no second wake.
+        app.services.worker_wake = None;
+        wake
+    }
+
+    fn dispatch(app: &mut SolveApp, ctx: &egui::Context, req: ControlRequest) -> Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        app.control_rx = Some(rx);
+        tx.send(req).unwrap();
+        start_worker_pass(app, ctx)
+    }
+
+    fn wait_for_wake(wake: Receiver<()>, reply: &Receiver<Value>) {
+        let limit = Duration::from_secs(30);
+        wake.recv_timeout(limit).expect("worker did not wake the window");
+        assert_eq!(wake.recv_timeout(limit), Err(RecvTimeoutError::Disconnected));
+        assert_eq!(reply.try_recv(), Err(TryRecvError::Empty), "only window logic may answer");
+    }
+
+    fn finish(app: &mut SolveApp, ctx: &egui::Context, wake: Receiver<()>, reply: &Receiver<Value>) -> Value {
+        wait_for_wake(wake, reply);
+        logic(app, ctx);
+        let answer = reply.try_recv().expect("one logic pass must deliver the reply");
+        assert_eq!(reply.try_recv(), Err(TryRecvError::Disconnected));
+        answer
+    }
+
+    #[test]
+    fn interference_on_the_shown_and_background_design() {
+        let (mut app, ctx) = window();
+        for x in [0, 5] {
+            app.run("solid.box", json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"operation":"new"})).unwrap();
+        }
+        app.session.settle_feature_checks(true);
+        let design = app.session.document_id.clone();
+        for background in [false, true] {
+            let mut params = json!({"command":"inspect.interference","params":{}});
+            if background {
+                crate::documents::new_tab(&mut app);
+                params["document"] = json!(design);
+            }
+            let shown = app.session.uid;
+            let (req, reply) = ControlRequest::new("engine.execute", params);
+            let wake = dispatch(&mut app, &ctx, req);
+            if !background {
+                assert_eq!(app.control_answering.len(), 1);
+            }
+            let answer = finish(&mut app, &ctx, wake, &reply);
+            assert_eq!(answer["result"]["count"], 1, "{answer}");
+            assert_eq!(app.session.uid, shown);
+            assert!(app.control_answering.is_empty());
+        }
+    }
+
+    #[test]
+    fn save_and_failed_save() {
+        let (mut app, ctx) = window();
+        app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        app.session.settle_feature_checks(true);
+        let dir = std::env::temp_dir().join(format!("solidcraft-worker-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part.sc");
+        for target in [dir.join("missing/part.sc"), path.clone()] {
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"command":"file.save","params":{"path":target}}));
+            let wake = dispatch(&mut app, &ctx, req);
+            assert!(app.saving.is_some() && app.session.path.is_none());
+            let answer = finish(&mut app, &ctx, wake, &reply);
+            assert_eq!(answer["ok"], target == path, "{answer}");
+            assert_eq!(app.session.is_dirty(), target != path);
+            assert!(app.saving.is_none());
+        }
+        assert!(path.is_file());
+        assert_eq!(app.session.path.as_deref(), path.to_str());
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_batch_wakes_for_both_the_evaluation_and_the_final_save() {
+        let (mut app, ctx) = window();
+        let path = std::env::temp_dir().join(format!("solidcraft-worker-batch-{}.sc", std::process::id()));
+        let (req, reply) = ControlRequest::new(
+            "engine.batch",
+            json!({"commands":[
+                {"command":"solid.box","params":{"length":10,"width":10,"height":10}},
+                {"command":"file.save","params":{"path":path}}
+            ]}),
+        );
+        let evaluation = dispatch(&mut app, &ctx, req);
+        assert!(app.control_job.is_some() && app.saving.is_none());
+        wait_for_wake(evaluation, &reply);
+        let save = start_worker_pass(&mut app, &ctx);
+        assert!(app.control_job.is_none() && app.saving.is_some());
+        let answer = finish(&mut app, &ctx, save, &reply);
+        assert_eq!(answer["result"]["completed"], 2, "{answer}");
+        assert_eq!(app.session.path.as_deref(), path.to_str());
+        drop(app);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn saved_part(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("solidcraft-worker-{name}-{}.sc", std::process::id()));
+        let mut source = solidcraft_engine_app::session();
+        source.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+        source.execute("file.save_as", &json!({"path":path})).unwrap();
+        path
+    }
+
+    #[test]
+    fn open_in_new_tab_and_failed_open() {
+        let (mut app, ctx) = window();
+        let path = saved_part("open");
+        let original = app.session.uid;
+        for target in [path.with_extension("missing.sc"), path.clone()] {
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"command":"doc.open","params":{"path":target,"new_tab":true}}));
+            let wake = dispatch(&mut app, &ctx, req);
+            assert!(app.file_load.busy());
+            assert_eq!(app.session.uid, original);
+            let answer = finish(&mut app, &ctx, wake, &reply);
+            assert_eq!(answer["ok"], target == path, "{answer}");
+            assert!(app.file_load.idle());
+            assert_eq!(app.session.uid == original, target != path);
+        }
+        assert_eq!(app.docs.count(), 2);
+        assert_eq!(app.session.path.as_deref(), path.to_str());
+        drop(app);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cancelled_open_wakes_once_without_adopting_a_late_result() {
+        let (mut app, ctx) = window();
+        let original = app.session.uid;
+        let (started, running) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        app.file_load.worker_gate = Some((started, gate));
+        let path = saved_part("cancel");
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command":"doc.open","params":{"path":path,"new_tab":true}}));
+        let ticket = req.ticket.clone();
+        let wake = dispatch(&mut app, &ctx, req);
+        running.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(wake.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(ticket.cancel(), solidcraft_control::Cancel::Stopped { writes_file: false });
+        release.send(()).unwrap();
+        let answer = finish(&mut app, &ctx, wake, &reply);
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert!(answer["error"].as_str().is_some_and(|e| e.contains("cancelled")), "{answer}");
+        assert!(app.file_load.idle());
+        assert_eq!(app.session.uid, original);
+        assert_eq!(app.docs.count(), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 /// A clearance or interference check of every pair of bodies reads a copy off the window thread
 /// too: on an assembly of 150 bodies it computed for minutes with the window not responding. The
 /// answers are the ones running it here gives.
