@@ -903,7 +903,8 @@ pub(crate) fn rows(
             // A second angle wins over Symmetric, as it does in the build.
             let before = if *two_sides { 1 } else { usize::from(*symmetric) * 2 };
             let mut dir = before;
-            render(host, [Field::segments("symmetric", "Direction", &mut dir, &crate::dialogs::SIDE_MODES, &[])]);
+            // A list, as Surface Extrude's: three names side by side are cut off at this width.
+            render(host, [Field::choice("symmetric", "Direction", &mut dir, &crate::dialogs::SIDE_MODES)]);
             if dir != before {
                 (*two_sides, *symmetric) = (dir == 1, dir == 2);
             }

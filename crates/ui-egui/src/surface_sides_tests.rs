@@ -420,7 +420,7 @@ fn surface_revolve_two_sides_adds_a_second_angle() {
     let mut h = fan(json!({"angle":"60 deg"}));
     open(&mut h);
     assert!(!shown(&mut h, "Angle 2"));
-    pick(&mut h, "Direction", "Two Sides");
+    choose(&mut h, "Direction", "Two Sides");
     assert!(shown(&mut h, "Angle 2"));
     type_in(&mut h, "Angle 2", "30 deg");
     ok(&mut h);
@@ -428,7 +428,7 @@ fn surface_revolve_two_sides_adds_a_second_angle() {
     for (side, symmetric) in [("Symmetric", true), ("One Side", false)] {
         let mut h = fan(json!({"angle":"60 deg","angle2":"30 deg"}));
         open(&mut h);
-        pick(&mut h, "Direction", side);
+        choose(&mut h, "Direction", side);
         assert!(!shown(&mut h, "Angle 2"), "{side}");
         ok(&mut h);
         assert_eq!(turn(&h), (None, symmetric), "{side}");
