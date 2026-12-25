@@ -8,7 +8,9 @@
 //! [`HeldSections`] is the loft for sections like that: each control point goes from section to
 //! section on a cubic of its own (a cubic Hermite), whose slope at a section comes from that
 //! section and its two neighbours alone. Between two equal sections every control point moves
-//! alike, so the shape is kept, and the loft has one tangent through every section. The cubics
+//! alike, so the shape is kept, and the loft has one tangent through every section. The first and
+//! the last section have a neighbour on one side only: the loft ends there straight, as a natural
+//! cubic does, so a bend that ends the loft goes on turning up to its last section. The cubics
 //! stay near the straight way from section to section, where the one curve can overshoot: with a
 //! short tip shifted far aside, the stations would lag behind a rail and be squeezed narrow to
 //! reach it. Where no two neighbours are equal, or all are, there is nothing to hold
@@ -147,6 +149,23 @@ impl HeldSections {
             };
             Some(part(before, s.checked_sub(1))? + part(after, Some(s))?)
         };
+        // the first and the last section have a neighbour on one side only: their span ends
+        // straight, as a natural cubic does, so a bend that ends the loft goes on turning
+        let last = self.sections.len().saturating_sub(1);
+        let slope = |s: usize| {
+            let inner = match s {
+                0 => 1,
+                _ if s == last => s.checked_sub(1)?,
+                _ => return slope(s),
+            };
+            let (straight, inner) = (slope(s)?, slope(inner)?);
+            // (a span that only shifts stays straight to the last digit)
+            Some(if straight == inner {
+                straight
+            } else {
+                straight * 1.5 - inner * 0.5
+            })
+        };
         let (p, q, ahead) = (place(i)?, place(i + 1)?, way(i)?);
         let (from, to) = (slope(i)?, slope(i + 1)?);
         let at = if from == ahead && to == ahead {
@@ -275,8 +294,8 @@ mod tests {
     /// Two equal squares 63 apart, then one of 0.7 their size, 19 further on and 11 aside. The
     /// first span only shifts. In the second, `t` of the way across, the path starts with the
     /// first span's slope, none in x and y and 84 a unit along z (63 over the 0.75 before), 21 over
-    /// this 0.25, and ends with its own straight one: the cubic is `2 t² - t³` of the change in x
-    /// and y, and `63 + 21 t - 4 t² + 2 t³` in z.
+    /// this 0.25, and ends straight, with no bend at its end: the cubic is `(3 t² - t³) / 2` of the
+    /// change in x and y, and `63 + 21 t - 3 t² + t³` in z.
     #[test]
     fn equal_sections_stay_equal_before_a_taper() {
         let at = |z: f64| square(1.0, [0.0, 0.0, z]);
@@ -288,7 +307,7 @@ mod tests {
         for step in 0..=8 {
             let t = f64::from(step) / 8.0;
             assert!(off(&held.at(0.75 * t).unwrap(), &at(63.0 * t)) < 1e-12);
-            let s = t * t * (2.0 - t);
+            let s = t * t * (3.0 - t) / 2.0;
             let taper = square(1.0 - 0.3 * s, [11.0 * s, 0.0, 63.0 + 21.0 * t - 2.0 * s]);
             assert!(
                 off(&held.at(0.75 + 0.25 * t).unwrap(), &taper) < 1e-11,

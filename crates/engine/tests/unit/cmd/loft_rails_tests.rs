@@ -891,6 +891,47 @@ fn a_pipe_lofted_round_a_bend_along_one_rail_keeps_its_size() {
     assert!((pipe - true_volume).abs() < 0.02 * true_volume, "{pipe} against {true_volume}");
 }
 
+/// #26060: a pipe of radius 5.229148 that runs 11.146052 straight on and then round a quarter bend
+/// of radius 22.092426 up to its end, lofted along one rail on the outside: a circle at each end of
+/// the run, half way round the bend, and at its end. Pappus: the volume is the circle's area times
+/// the way of its centre, 11.146052 + 22.092426 pi / 2, 3938.6 mm3. The two circles of the run are
+/// one shape shifted, and the last one has a neighbour on one side only: where the loft arrived
+/// there along the straight line from the circle before, the pipe bulged to 4342.
+#[test]
+fn a_pipe_that_ends_in_its_bend_keeps_its_size() {
+    let mut s = crate::session();
+    let (r, run_on, bend) = (5.229148, 11.146052, 22.092426);
+    let half = 0.5_f64.sqrt();
+    // the bend's centre is at (-bend, run_on), and the pipe turns from +y to -x
+    let round = |radius: f64, x: f64, y: f64| [radius * x - bend, run_on + radius * y];
+    for (name, x, y, start) in [("S0", 1.0, 0.0, true), ("S1", 1.0, 0.0, false), ("S2", half, half, false), ("S3", 0.0, 1.0, false)] {
+        let at = if start { [0.0, 0.0] } else { round(bend, x, y) };
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [at[0], at[1], 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"name": "Outside", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.line", json!({"points": [[r, 0], [r, run_on]]}));
+    // each half of the bend by three points: its angles are 0, 22.5, 45, 67.5 and 90 degrees
+    let (long, short) = ((0.5 + half / 2.0).sqrt(), (0.5 - half / 2.0).sqrt());
+    let on = |x: f64, y: f64| round(bend + r, x, y);
+    run(&mut s, "sketch.arc.three_point", json!({"start": [r, run_on], "through": on(long, short), "end": on(half, half), "id": "first"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": on(half, half), "through": on(short, long), "end": on(0.0, 1.0), "id": "second"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.loft",
+        json!({
+            "sections": [{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}, {"sketch": "S3"}],
+            "rails": [{"sketch": "Outside", "curves": ["l1", "first", "second"]}],
+            "operation": "new", "body_name": "Pipe"
+        }),
+    );
+    let true_volume = PI * r * r * (run_on + bend * PI / 2.0);
+    let pipe = measure(&s, "Pipe").volume;
+    assert!((pipe - true_volume).abs() < 0.07 * true_volume, "{pipe} against {true_volume}");
+}
+
 /// `loft-rails-taper-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a surface loft
 /// ("Loft", body "Skin") through three sections drawn in a 3D sketch, each two lines through three
 /// points, and along three straight rails through those points. The sections are the first one,
