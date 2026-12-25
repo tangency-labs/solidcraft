@@ -408,7 +408,7 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let results = study::evaluate(&study).map_err(refused)?;
     let variables = Variables::of(&definition, &study);
     let reply = ToleranceStudyReply {
-        name: definition.name,
+        name: definition.name.clone(),
         satisfied: results.iter().all(|r| r.violations.is_empty()),
         measures: definition
             .measures
