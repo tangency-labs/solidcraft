@@ -4166,7 +4166,7 @@ mod tests {
         // The mark is saved only where the body has that fit, and an older file has none. The
         // evaluation after Finish gets the same body and the same tag as one that makes it.
         let settled = |definition: &Definition| {
-            let saved = definition.clone().settle_star_points(0.05);
+            let saved = definition.clone().settle_star_points(0.05).unwrap();
             let _ = crate::kernel::result_versions::take_used();
             let kept = format!("{:?}", convert_settled(&saved, 0.05).unwrap().0.record());
             let kept_used = crate::kernel::result_versions::take_used();
@@ -4178,6 +4178,12 @@ mod tests {
         assert!(settled(&finished));
         assert!(!settled(&sphere), "the sphere's patches are fitted on their own");
         assert!(!settled(&made("torus", [2; 3], true)), "a torus has no star point");
+        // A fit that fails leaves the Form to its evaluation, without the mark; a cancel stops Finish.
+        assert!(convert(&finished, 2.0).is_err());
+        assert!(!finished.clone().settle_star_points(2.0).unwrap().smooth_star_points);
+        let progress = std::sync::Arc::new(crate::progress::Progress::default());
+        progress.cancel();
+        assert!(crate::progress::watch(progress, || finished.clone().settle_star_points(0.05)).is_err());
         // A marked Form whose cage changes to one that fit does not reach still makes a body.
         let changed = Definition { cage: sphere.cage.clone(), ..finished.clone() };
         assert!(!convert(&changed, 0.05).unwrap().1.shared_star_planes);

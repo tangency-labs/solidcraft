@@ -1,6 +1,7 @@
 //! The fit Finish gives a Form: whether it can have one tangent plane at each smooth star point,
 //! settled before the Form is saved (#23996), so the saved mark says what the body has.
 use super::{ConversionReport, Definition, Result};
+use crate::DocError;
 use crate::kernel::{self, Body, result_versions};
 use std::cell::Cell;
 use std::sync::{Mutex, PoisonError};
@@ -41,21 +42,26 @@ impl Definition {
     /// fits the Form once: call it at the rigor the design is evaluated at
     /// ([`kernel::rigor::for_design`]), as a body made at another is not used again.
     ///
-    /// It refuses nothing. A Form that cannot be fitted here has no mark, and its evaluation, which
-    /// may try once more with the proofs, builds it or says why not.
-    #[must_use]
-    pub fn settle_star_points(mut self, tolerance: f64) -> Self {
+    /// It refuses no Form. One that cannot be fitted here has no mark, and its evaluation, which may
+    /// try once more with the proofs, builds it or says why not.
+    ///
+    /// # Errors
+    /// The work was cancelled ([`crate::progress`]).
+    pub fn settle_star_points(mut self, tolerance: f64) -> Result<Self> {
         self.smooth_star_points &= self.has_its_own_cage_fit() && !matches!(self.cage.star_fit_counts(), Ok(None));
         if !self.smooth_star_points {
-            return self;
+            return Ok(self);
         }
         let before = result_versions::take_used();
         let made = kernel::guard("Finish Form", || Ok(fitted(&self, tolerance)));
         let used = result_versions::take_used();
         result_versions::mark_used(before);
+        if crate::progress::cancelled() {
+            return Err(DocError::Invalid("finishing the Form was cancelled".into()));
+        }
         let Ok(Ok(made)) = made else {
             self.smooth_star_points = false;
-            return self;
+            return Ok(self);
         };
         self.smooth_star_points = made.1.shared_star_planes;
         let settled =
@@ -66,7 +72,7 @@ impl Definition {
         // Dropped after the lock.
         drop(kept);
         drop(dropped);
-        self
+        Ok(self)
     }
 }
 

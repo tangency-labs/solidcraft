@@ -1005,7 +1005,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         .or_else(|| form.finish_options.tolerance.as_ref().map(|text| text.clone().into()))
         .unwrap_or_else(|| previous.as_ref().map_or_else(|| crate::forms_prototype::DEFAULT_FINISH_TOLERANCE.into(), |p| p.0.clone()));
     let kind = crate::doc::FeatureKind::Form {
-        definition: Box::new(super::sheet::at_design_rigor(s, || definition.settle_star_points(tolerance))),
+        definition: Box::new(super::sheet::at_design_rigor(s, || definition.settle_star_points(tolerance))?),
         tolerance: fit_tolerance.clone(),
         operation,
         targets: if p.get("targets").is_none() {
@@ -1050,7 +1050,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     };
     let mut made = Vec::new();
     for part in parts.values() {
-        let definition = super::sheet::at_design_rigor(s, || part.definition.as_ref().clone().settle_star_points(tolerance));
+        let definition = super::sheet::at_design_rigor(s, || part.definition.as_ref().clone().settle_star_points(tolerance))?;
         let kind = crate::doc::FeatureKind::Form {
             definition: Box::new(definition),
             tolerance: fit_tolerance.clone(),
