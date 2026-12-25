@@ -3953,6 +3953,78 @@ fn rebuild_surface_reopens_with_its_saved_values() {
     }
 }
 
+/// A saved face whose name is gone never becomes the face that lies at its point now: Edit Feature
+/// lists it as missing, OK asks for a new pick and changes nothing, and a face picked instead
+/// (with the missing one removed) is what OK then sends.
+#[test]
+fn rebuild_surface_lists_a_saved_face_that_is_gone_and_asks_for_a_new_pick() {
+    use solidcraft_engine::doc::FeatureKind;
+    let mut h = crate::scenario::Harness::new();
+    let (mut app, crest) = wavy_sheet();
+    let made = app
+        .session
+        .execute(
+            "surface.rebuild",
+            &json!({"body": "Sheet", "faces": [[crest.x, crest.y, crest.z]], "degree": {"u": 3, "v": 2}, "spans": {"u": 8, "v": 3}, "tolerance": "0.5 mm"}),
+        )
+        .unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    // As after an upstream edit that put another face where the picked one was.
+    let feature = app.session.doc_mut().feature_mut(id).unwrap();
+    assert_eq!(feature.face_names.len(), 1, "the feature names its face: {:?}", feature.face_names);
+    feature.face_names[0] = "F99:gone".into();
+    let saved = feature.kind.clone();
+    *h.app = app;
+
+    h.app.edit_feature(id);
+    h.frames(4);
+    let d = h.app.dialog.as_ref().expect("the window opens");
+    assert_eq!((d.inputs[0].items.len(), d.missing_edges.as_slice()), (0, [crest].as_slice()), "not the face at that point now");
+    assert_eq!(d.listed, Some(0), "the list opens to show it");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().expect("the window stays open");
+    assert_eq!(d.error.as_deref(), Some(crate::dialogs::MISSING_EDGES));
+    assert_eq!(h.app.session.doc.feature(id).unwrap().kind, saved, "nothing changed");
+
+    let d = h.app.dialog.as_mut().unwrap();
+    let again = Vec3::new(crest.x, crest.y, 10.0);
+    d.inputs[0].items.push(Sel::Face { body: "Sheet".into(), index: 0, point: again });
+    d.remove_missing_edge(0);
+    assert_eq!(d.error, None);
+    let d = h.app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    let after = h.app.session.doc.feature(id).unwrap();
+    let FeatureKind::SurfaceRebuild { faces, .. } = &after.kind else { panic!("a Rebuild Surface") };
+    assert_eq!(faces.len(), 1);
+    assert!(faces[0].0.dist(again) < 1e-9, "{faces:?}");
+    assert_ne!(after.face_names, ["F99:gone"], "the new pick has its own name");
+}
+
+/// A named face that moved less than the drawing tolerance off its saved point, onto which another
+/// face of the body moved: the window sends a point on the named face, not the saved one, which
+/// the engine would read as the other face.
+#[test]
+fn a_saved_point_that_picks_another_face_now_is_not_sent_for_the_named_face() {
+    use solidcraft_engine::doc::{appearance::one_face_at, naming};
+    let mut app = SolveApp::default();
+    app.session.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 0.005, "body_name": "Leaf"})).unwrap();
+    let st = app.session.model.state();
+    let leaf = st.body("Leaf").unwrap();
+    let (top, bottom) = (Vec3::new(4.0, 5.0, 0.005), Vec3::new(4.0, 5.0, 0.0));
+    assert!(top.dist(bottom) < leaf.display_tol(), "both faces lie within the drawing tolerance");
+    let index = one_face_at(leaf, top).unwrap();
+    assert_ne!(one_face_at(leaf, bottom), Ok(index));
+    let name = naming::face_names(leaf)[index].clone();
+    let picked = |saved: Vec3| match crate::dialogs::named_face_pick(&app.session, "Leaf", &name, saved) {
+        Some(Sel::Face { index, point, .. }) => (index, point),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(picked(top), (index, top), "a saved point on its own face stays");
+    let (found, point) = picked(bottom);
+    assert_eq!((found, one_face_at(leaf, point)), (index, Ok(index)), "{point:?}");
+}
+
 /// The distance a Rebuild Surface window shows is for the values it shows: a changed value takes
 /// it away at once, before the preview has even seen the change, and the new preview brings the
 /// new one. The preview's own report stays meanwhile, as other windows read it.

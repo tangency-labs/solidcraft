@@ -1291,11 +1291,22 @@ fn body_and_faces(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
 }
 
 /// A face saved in a Rebuild Surface feature, on its own body: the face its saved name finds, at
-/// the saved point while that still lies on it, so OK on an unchanged window sends what was
-/// saved. A face saved without a name, or whose name is gone, is found by its point.
+/// the saved point while that still picks it, so OK on an unchanged window sends what was saved.
+/// Only a face saved without a name is found by its point: where a named face is gone, the face
+/// at its point is another one ([`lost_rebuild_faces`]).
 fn rebuild_face(s: &solidcraft_engine::Session, body: &str, name: Option<&String>, saved: Vec3) -> Option<Sel> {
-    let named = name.filter(|n| !n.is_empty()).and_then(|n| crate::dialogs::named_face_pick(s, body, n, saved));
-    named.or_else(|| crate::dialogs::face_sel_on(s, Some(body), saved))
+    match name.filter(|n| !n.is_empty()) {
+        Some(name) => crate::dialogs::named_face_pick(s, body, name, saved),
+        None => crate::dialogs::face_sel_on(s, Some(body), saved),
+    }
+}
+
+/// The saved faces of an edited Rebuild Surface that no longer exist, at the points they were
+/// picked at. Empty for another feature.
+pub(crate) fn lost_rebuild_faces(s: &solidcraft_engine::Session, kind: &FeatureKind, face_names: &[String]) -> Vec<Vec3> {
+    let FeatureKind::SurfaceRebuild { body, faces, .. } = kind else { return Vec::new() };
+    let lost = |i: usize, saved: Vec3| rebuild_face(s, body.as_ref(), face_names.get(i), saved).is_none();
+    faces.iter().enumerate().filter(|(i, p)| lost(*i, p.0)).map(|(_, p)| p.0).collect()
 }
 
 /// What a Rebuild Surface window says of its preview, or `None` for another window and while the
@@ -2549,8 +2560,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::SurfaceRebuild { body, faces, .. } => {
-            // Every saved face must come back: a partial set would redefine the feature.
-            let faces = faces.iter().enumerate().map(|(i, p)| rebuild_face(s, body.as_ref(), face_names.get(i), p.0)).collect::<Option<Vec<_>>>()?;
+            // A face that is gone is listed as missing ([`lost_rebuild_faces`]), and OK asks first.
+            let faces = faces.iter().enumerate().filter_map(|(i, p)| rebuild_face(s, body.as_ref(), face_names.get(i), p.0)).collect();
             (Surf::simple_restore(kind)?, vec![faces])
         }
         FeatureKind::SurfaceFair { body, faces, .. } | FeatureKind::SurfaceMatch { body, faces, .. } => {

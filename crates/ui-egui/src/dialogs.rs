@@ -1069,7 +1069,8 @@ pub struct Dialog {
     sheet_corners: bool,
     /// The saved edges of an edited Fillet or Chamfer that no longer exist, at the points they were
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
-    /// first, in red, each removable, and OK asks to drop them before it applies.
+    /// first, in red, each removable, and OK asks to drop them before it applies. The saved faces of
+    /// an edited Rebuild Surface that no longer exist are listed the same way ([`lists_missing`]).
     pub(crate) missing_edges: Vec<Vec3>,
     /// Whether `inputs[0]` currently includes the tangent chains of `picked_edges`.
     pub(crate) chain_applied: bool,
@@ -3999,6 +4000,8 @@ impl Dialog {
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
         if is_fillet && !add {
             self.picked_edges.clear();
+        }
+        if self.active == 0 && !add && lists_missing(&self.kind) {
             self.missing_edges.clear();
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
@@ -6402,7 +6405,7 @@ fn pick_text(
         input_hint()
     };
     // An edited Fillet's or Chamfer's saved edges that no longer exist can be cleared too.
-    let missing = i == 0 && matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty();
+    let missing = i == 0 && holds_missing_edges(d);
     PickText { filled, prompt: prompt.to_owned(), help, clearable: !inp.items.is_empty() || stored_reference.is_some() || missing }
 }
 
@@ -6615,7 +6618,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let text = pick_text(d, s, names, i, inp, shell_count, unresolved_axis);
         let enabled = crate::dialogs_assembly::alignment_input_available(d, i);
         // An edited Fillet's or Chamfer's saved edges that no longer exist: the first rows, in red.
-        let missing: &[Vec3] = if i == 0 && matches!(d.kind, Kind::Fillet { .. }) { &d.missing_edges } else { &[] };
+        let missing: &[Vec3] = if i == 0 && lists_missing(&d.kind) { &d.missing_edges } else { &[] };
         let expanded = inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i)));
         let show_list = inp.multi
             && d.listed == Some(i)
@@ -6631,7 +6634,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         };
         let label_at = |index: usize| {
             if let Some(point) = missing.get(index).filter(|_| index < gone) {
-                return missing_edge_label(s, *point);
+                return missing_label(s, &d.kind, *point);
             }
             let index = index.saturating_sub(gone);
             let label = |item: &Sel| selection_row_parts(s, names, d, inp, item).0;
@@ -7082,9 +7085,29 @@ fn command_disabled(app: &SolveApp, d: &Dialog, error: &str) -> bool {
 /// and applies.
 pub(crate) const MISSING_EDGES: &str = "some saved edges no longer exist";
 
-/// Whether OK has to ask first: the Fillet or Chamfer lists missing saved edges.
+/// Whether the window lists saved picks that no longer exist apart ([`Dialog::missing_edges`]):
+/// a Fillet's or Chamfer's edges, a Rebuild Surface's faces.
+fn lists_missing(kind: &Kind) -> bool {
+    lists_missing_faces(kind) || matches!(kind, Kind::Fillet { .. })
+}
+
+/// Whether those picks are faces.
+fn lists_missing_faces(kind: &Kind) -> bool {
+    matches!(kind, Kind::Surface(crate::dialogs_surface::Surf::Rebuild { .. }))
+}
+
+/// Whether OK has to ask first: the window lists missing saved edges or faces.
 fn holds_missing_edges(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty()
+    lists_missing(&d.kind) && !d.missing_edges.is_empty()
+}
+
+/// A missing saved pick's row: [`missing_edge_label`], or the same for a face.
+fn missing_label(s: &Session, kind: &Kind, p: Vec3) -> String {
+    if !lists_missing_faces(kind) {
+        return missing_edge_label(s, p);
+    }
+    let at = [p.x, p.y, p.z].map(|v| crate::length_input::shown(&s.doc, v)).join(", ");
+    tr!("ui.rebuild_missing_face", point = &at)
 }
 
 /// A missing saved edge's row in the Edges list: where it was picked, in the design's length unit.
@@ -7184,13 +7207,17 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             // Saved edges an upstream edit removed: what to do, and the one click that does it
             // (#26245). Guidance, not a failure of the design: nothing to report.
             let count = d.missing_edges.len().to_string();
-            let message = tr!("ui.fillet_missing_edges", count = &count);
+            let (message, drop_label) = if lists_missing_faces(&d.kind) {
+                (tr!("ui.rebuild_missing_faces", count = &count), tr!("ui.rebuild_drop_missing_faces"))
+            } else {
+                (tr!("ui.fillet_missing_edges", count = &count), tr!("ui.fillet_drop_missing_edges"))
+            };
             let mut drop = false;
             let rect = render_region(
                 ui,
                 [
                     Field::hint("missing_edges", &message).target("dialog:missing_edges"),
-                    Field::action("drop_missing_edges", tr!("ui.fillet_drop_missing_edges"), true, &mut drop).target("dialog:drop_missing_edges"),
+                    Field::action("drop_missing_edges", drop_label, true, &mut drop).target("dialog:drop_missing_edges"),
                 ],
             );
             if drop {
@@ -14494,14 +14521,13 @@ pub(crate) fn named_refill_on_body(s: &Session, body: &str, name: &str, point: V
     named_refill_in(s, Some(body), name, point, false, true)
 }
 
-/// The face `name` on `body` for a window that sends its pick back: at the `saved` point while that
-/// still lies on the face, else at a point that picks the face where it is now. A click lands on
-/// the drawn facets, so a point as near the face as those are drawn lies on it.
+/// The face `name` on `body` for a window that sends its pick back: at the `saved` point while the
+/// engine still reads that as this face, else at a point that picks the face where it is now.
 pub(crate) fn named_face_pick(s: &Session, body: &str, name: &str, saved: Vec3) -> Option<Sel> {
     let st = s.model.state();
     let source = st.body(body)?;
     let (index, now) = solidcraft_engine::doc::naming::face_pick_on_body(&st, body, name, saved)?;
-    let point = if now.dist(saved) <= source.display_tol() { saved } else { now };
+    let point = if solidcraft_engine::doc::appearance::one_face_at(source, saved) == Ok(index) { saved } else { now };
     world_sel(s, &st, source, index, point, false)
 }
 
@@ -17413,6 +17439,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names))?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
+            // A saved face that is gone is listed apart, as a Fillet's edges are: OK never sends
+            // another face for it unasked.
+            d.missing_edges = crate::dialogs_surface::lost_rebuild_faces(s, other, &f.face_names);
+            if !d.missing_edges.is_empty() {
+                d.listed = Some(0);
+            }
             d
         }
     };

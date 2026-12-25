@@ -199,7 +199,11 @@ pub(crate) fn shown_at_most(doc: &Document, mm: f64) -> String {
     // `shown` writes six decimals; a step finer than those would be rounded away again. The
     // factor keeps a value that is already round (0.1) from going one step up by float noise.
     let step = 10f64.det_powf(value.det_log10().floor() - 2.0).max(1e-6);
-    shown(doc, (value / step * (1.0 - 1e-12)).ceil() * step * scale)
+    let rounded = (value / step * (1.0 - 1e-12)).ceil() * step;
+    // What the text says, not the sum behind it, must be no less than the bound.
+    let said = format!("{rounded:.6}").parse::<f64>().unwrap_or(rounded);
+    let rounded = if said < value { rounded + step } else { rounded };
+    shown(doc, rounded * scale)
 }
 
 /// A computed length written into an editable field that is saved as it stands, in the design's
@@ -532,6 +536,12 @@ mod tests {
             assert_eq!(shown_at_most(&mm, value), expected, "{value}");
         }
         assert_eq!(shown_at_most(&mm, 0.0), "0 mm");
+        // A hair over a round length (less than the float noise allowed for) still goes up a step.
+        for value in [0.10000000000005, 0.1, 0.053247, 0.9999999999999, 1.0000000000001, 12.340000000000002, 250.0] {
+            let text = shown_at_most(&mm, value);
+            let said: f64 = text.trim_end_matches(" mm").parse().unwrap();
+            assert!(said >= value && said <= value * 1.02, "{value}: {text}");
+        }
         // 0.6743 mm is 0.026547 in.
         assert_eq!(shown_at_most(&inches, 0.6743), "0.0266 in");
     }
