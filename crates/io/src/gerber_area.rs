@@ -421,8 +421,9 @@ impl Area {
     pub fn erase(&mut self, clear: &Island) {
         let kept: Vec<Island> = clear.holes.iter().flat_map(|h| self.within(h)).collect();
         self.cut(&clear.outer);
+        // (`add` joins them where a broken file's holes overlap)
         for island in kept {
-            self.push(island);
+            self.add(island);
         }
     }
 
@@ -1868,6 +1869,21 @@ mod scan_tests {
         let islands = region(&segs);
         assert_eq!(islands.len(), 1);
         assert_eq!(islands[0].holes.len(), 1);
+    }
+
+    #[test]
+    fn copper_under_two_overlapping_holes_comes_back_once() {
+        let mut area = Area::default();
+        area.add(island(rect_at(v(5.0, 5.0), 10.0, 10.0, 0.0)));
+        // Two holes of 4 by 4 that share 2 by 3.5.
+        let mut clear = island(rect_at(v(5.0, 5.0), 8.0, 8.0, 0.0));
+        clear.holes = [v(4.0, 5.0), v(6.0, 5.5)].into_iter().filter_map(|c| rect_at(c, 4.0, 4.0, 0.0)).collect();
+        area.erase(&clear);
+        let islands = area.islands();
+        assert_eq!(islands.len(), 2);
+        assert_eq!(islands[0].holes.len(), 1);
+        assert!((islands[0].holes[0].area().abs() - 64.0).abs() < 1e-9);
+        assert!((islands[1].outer.area().abs() - 25.0).abs() < 1e-9 && islands[1].holes.is_empty());
     }
 
     // ---- the work the scans do ----
