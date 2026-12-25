@@ -354,7 +354,16 @@ pub(super) fn rebuilt_of_saved_body<'a>(doc: &'a Document, f: &'a Feature) -> Op
         return None;
     }
     let names = || bodies.iter().map(|b| b.0.as_str());
-    let only = || names().next().filter(|_| called && bodies.len() == 1 && between == 0);
+    // Not where a Remove feature further up takes that body: `f` is then another body's, whose base
+    // feature is gone.
+    let others = || {
+        let above = doc.features.iter().take(next.saturating_sub(1)).rev();
+        above
+            .map_while(|g| if let FeatureKind::Remove { bodies, .. } = &g.kind { Some(bodies) } else { None })
+            .flatten()
+            .any(|b| b.0 == *body || b.0 == *file)
+    };
+    let only = || names().next().filter(|_| called && bodies.len() == 1 && between == 0 && !others());
     names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(only)
 }
 

@@ -78,8 +78,17 @@ fn find_kept(doc: &Document, suppressed: bool) -> Vec<KeptBody> {
             }
             let FeatureKind::Remove { bodies, .. } = &g.kind else { return None };
             let names = || bodies.iter().map(|b| b.0.as_str());
-            // The rebuilt body may have been renamed since, with the history rolled back to it.
-            let only = || names().next().filter(|_| called && bodies.len() == 1 && between == 0);
+            // The rebuilt body may have been renamed since, with the history rolled back to it. Not
+            // where a Remove feature further up takes this body: this one is another body's, whose
+            // base feature is gone.
+            let others = || {
+                let above = doc.features.iter().take(at).rev();
+                above
+                    .map_while(|r| if let FeatureKind::Remove { bodies, .. } = &r.kind { Some(bodies) } else { None })
+                    .flatten()
+                    .any(|b| b.0 == *body || b.0 == *file)
+            };
+            let only = || names().next().filter(|_| called && bodies.len() == 1 && between == 0 && !others());
             let name = names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(only)?;
             Some((g.id, name.to_string(), g.name.strip_prefix("Remove ").is_some_and(|rest| rest.starts_with(file.as_str()))))
         };
@@ -398,11 +407,14 @@ impl Session {
             return None;
         }
         super::edit::sort_group_features(&mut next);
-        solidcraft_doc::non_contiguous_timeline_group(&next.features, &next.timeline_groups).is_none().then_some((next, holds))
+        // A folder moved with the base feature may hold what uses a feature it would then come before.
+        let whole = solidcraft_doc::non_contiguous_timeline_group(&next.features, &next.timeline_groups).is_none();
+        (whole && super::edit::ahead_of_what_they_use(doc, &next).is_empty()).then_some((next, holds))
     }
 
     /// Whether `after`, `before` with its features in another order, builds the same bodies with no
-    /// more failures. Asked with the features `shown` not suppressed: what they build counts too.
+    /// more failures or warnings (a sketch that lost a link only warns). Asked with the features
+    /// `shown` not suppressed: what they build counts too.
     fn builds_the_same(&self, before: &Document, after: &Document, shown: &[u64]) -> bool {
         let built = |doc: &Document| {
             let mut doc = doc.clone();
@@ -414,9 +426,13 @@ impl Session {
             model
         };
         let (was, now) = (built(before), built(after));
-        let failed = |id: u64| was.result(id).is_some_and(|r| r.error.is_some());
+        let as_before = |now: &solidcraft_doc::FeatureResult| {
+            let was = was.result(now.id);
+            (now.error.is_none() || was.is_some_and(|r| r.error.is_some()))
+                && (now.warning.is_none() || was.is_some_and(|r| r.warning == now.warning))
+        };
         let (bodies, state) = (was.state(), now.state());
-        now.results.iter().all(|r| r.error.is_none() || failed(r.id))
+        now.results.iter().all(as_before)
             && bodies.bodies.len() == state.bodies.len()
             && bodies.bodies.iter().all(|body| difference(body, state.body(&body.name)).is_none())
     }

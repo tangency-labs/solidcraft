@@ -1581,11 +1581,48 @@ fn a_folder_with_two_copies_of_an_older_version_leaves_both_out() {
             assert_eq!(shown(&s), both, "{said}");
             let kept = s.kept_as_saved();
             assert!(kept.len() == 2 && kept.iter().all(|k| k.remove.is_some() && k.rebuilt == k.body), "{kept:?}");
+            // With the base feature between the Remove features and the other one deleted, the Remove
+            // feature left beside that one is not taken for its own.
+            s.execute("timeline.delete", &json!({"feature": kept[0].base})).unwrap();
+            let left = s.kept_as_saved();
+            assert!(left.len() == 1 && left[0].base == kept[1].base && left[0].remove.is_none(), "{left:?}");
+            assert_eq!(shown(&s), [kept[1].body.clone()]);
+            s.execute("edit.undo", &json!({})).unwrap();
             s.execute("timeline.use_rebuilt", &json!({})).unwrap();
             assert_eq!(shown(&s), both, "switched: {said}");
             let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
             assert!(names.len() == 2 && s.kept_as_saved().is_empty(), "the sketch and the extrude: {names:?}");
         }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The copy's folder does not move ahead of a feature that something in it uses: a pattern beside the
+/// copy stays after the box it repeats, which is in the folder around the two.
+#[test]
+fn a_folder_with_a_copy_stays_after_what_its_features_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = std::cell::RefCell::new((0, 0));
+    let bodies = std::cell::RefCell::new(Vec::new());
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 40.0, |s| {
+        let copy = "Block Saved Model";
+        let other = json!({"body_name": "Other", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"});
+        s.execute("solid.box", &other).unwrap();
+        let other = s.doc.features.last().unwrap().id;
+        s.execute("timeline.reorder", &json!({"feature": other, "before": copy})).unwrap();
+        s.execute("solid.pattern.rectangular", &json!({"features": [other], "dir1": [0, 1, 0], "count1": 2, "spacing1": 40})).unwrap();
+        let row = s.doc.features.last().unwrap().id;
+        let inner = s.execute("timeline.group", &json!({"name": "Inner", "features": [copy, row]})).unwrap();
+        s.execute("timeline.group", &json!({"name": "Outer", "features": [other], "groups": [inner["group"]]})).unwrap();
+        *ids.borrow_mut() = (other, row);
+        *bodies.borrow_mut() = shown(s);
+    });
+    let (other, row) = *ids.borrow();
+    for (s, said) in opened_both_ways(&path) {
+        assert_eq!(shown(&s), *bodies.borrow(), "{said}");
+        assert!(s.doc.feature_index(other) < s.doc.feature_index(row), "{said}");
+        let kept = s.kept_as_saved();
+        assert!(kept.len() == 1 && kept[0].remove.is_some(), "{kept:?}: {said}");
     }
     crate::wait_for_kept_designs();
 }
