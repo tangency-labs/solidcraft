@@ -3585,6 +3585,32 @@ fn a_block_cut_a_hair_deep_by_a_cylinder_is_hollowed_as_a_whole_block() {
     }
 }
 
+/// Issue #21194: a cylinder of radius 5 along the top of a block, sunk into it by a hair less
+/// than twice the tolerance of 0.00001, joins it. The join was refused ("the merge put a face in
+/// the wrong sector"): at the bodies' own tolerance the strip under the cylinder is neither told
+/// from the top nor taken for it all along. By hand, the two hold their volumes less the groove, the
+/// circular segment `d` deep over the block's 40. The top is parted in two (7 faces) and loses
+/// the middle of its two short edges to the groove's arcs (12 + 2 + 2 edges and the two lines, 8 + 4
+/// vertices); the cylinder adds its wall and two caps, their rims and its seam, and the seam's ends.
+#[test]
+fn a_cylinder_sunk_just_under_twice_the_tolerance_into_a_block_joins_it() {
+    let radius: f64 = 5.0;
+    for d in [1.99e-5, 1.999e-5] {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let bar = cylinder(Vec3::new(-5.0, 15.0, 10.0 + radius - d), Vec3::X, radius, 50.0).unwrap();
+        let segment = 2.0 / 3.0 * d * 2.0 * (d * (2.0 * radius - d)).sqrt();
+        let want = 12_000.0 + PI * radius * radius * 50.0 - 40.0 * segment;
+        for joined in [boolean(&block, &bar, BoolOp::Union).map(Option::unwrap), union_all(&[&block, &bar])] {
+            let joined = joined.unwrap_or_else(|e| panic!("{d}: {e}"));
+            crate::validation::check_kept(&joined).unwrap_or_else(|e| panic!("{d}: {e}"));
+            let m = measure(&joined).unwrap();
+            assert!((m.volume - want).abs() < 1e-6, "{d}: {} not {want}", m.volume);
+            assert_eq!((m.shells, m.faces, m.edges, m.vertices), (1, 10, 21, 14), "{d}");
+            assert_eq!(joined.tolerance(), block.tolerance(), "{d}: the finer tolerance is the join's alone");
+        }
+    }
+}
+
 /// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
 /// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
 /// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is

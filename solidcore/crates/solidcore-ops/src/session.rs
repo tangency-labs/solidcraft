@@ -481,6 +481,24 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
     first
 }
 
+/// Runs `f`, a second try at a boolean that was refused, with the booleans of this thread's calls
+/// at a finer tolerance where a cylinder lies along a flat face, sunk into it by a hair
+/// ([`Kernel::set_sunk_cylinders_apart`], tangency-labs/solidcraft#21194). Such a boolean usually
+/// builds without, and leaves the face whole. That result stays the one it gives, because a later
+/// shell is refused, or comes apart, at a groove so shallow. For the answer of the two that
+/// stands, see [`settling_by`]; whether a second try can differ at all,
+/// [`has_sunk_cylinder`](crate::boolean::has_sunk_cylinder).
+pub fn telling_sunk_cylinders<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUNK_APART.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SUNK_APART.with(|s| s.replace(true)));
+    f()
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
@@ -848,6 +866,7 @@ where
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
         let at_vertex = k.trims_meet_at_vertex();
+        let sunk_apart = k.sunk_cylinders_apart();
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
@@ -897,6 +916,7 @@ where
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
                     wk.set_trims_meet_at_vertex(at_vertex);
+                    wk.set_sunk_cylinders_apart(sunk_apart);
                     wk.set_contact_readings(contacts);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
@@ -984,6 +1004,9 @@ thread_local! {
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// Whether the booleans of this thread's calls tell a cylinder from the flat face it is sunk
+    /// a hair into ([`telling_sunk_cylinders`]).
+    static SUNK_APART: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
@@ -1445,6 +1468,7 @@ fn run_work(
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
+    k.set_sunk_cylinders_apart(SUNK_APART.with(Cell::get));
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.

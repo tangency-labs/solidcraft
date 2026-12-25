@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, HashSet};
 use solidcore::blend::feature_executive::{EndCap, FeatureExecutive, RebuildBrepType};
 use solidcore::blend::fillet_removal::ring::bands_left_without_area;
 use solidcore::boolean::api_brep::boolean_with_curves;
-use solidcore::boolean::operand_tolerances::{matched_tolerances, CoarserTolerance};
+use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::curve::curve::Curve as KCurve;
 use solidcore::curve::from_parameters::RecordParameters;
 use solidcore::geom::a_object::BooleanOperation;
@@ -406,10 +406,8 @@ fn sheet_regions(
             }
             brep_copy(k, &b)?
         };
-        let came = matched_tolerances(k, &mut a, &mut t)?;
-        let coarser = CoarserTolerance::of([&a, &t]).back_to(came);
-        let mut intersection = boolean_with_curves(k, a, t, BooleanOperation::Imprint)?;
-        coarser.give_back(k, &mut intersection.outcome.result)?;
+        matched_tolerances(k, &mut a, &mut t)?;
+        let intersection = boolean_with_curves(k, a, t, BooleanOperation::Imprint)?;
         let cut = match finish(k, intersection.outcome.result, Expect::FACES)? {
             Ok(cut) => cut,
             Err(error) => return Ok(Err(error)),

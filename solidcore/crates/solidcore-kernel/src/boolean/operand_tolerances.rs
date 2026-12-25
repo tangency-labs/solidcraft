@@ -470,6 +470,17 @@ fn rests_past(k: &Kernel, a: &Brep, b: &Brep, finer: f64) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether a cylinder of one of `a` and `b` lies along a flat face of the other and crosses it by
+/// more than the coincidence tolerance and no more than the sum of their zones
+/// ([`distinct_sunk_cylinders`]): the pairs [`Kernel::set_sunk_cylinders_apart`] is for.
+///
+/// # Errors
+/// Those of the face walks and boxes; a cancellation.
+pub fn has_sunk_cylinder(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
+    Ok(distinct_sunk_cylinders(k, a, b)?.is_finite()
+        || distinct_sunk_cylinders(k, b, a)?.is_finite())
+}
+
 /// Works at a zone that keeps a cylinder sunk a hair into a flat face apart from it
 /// ([`distinct_sunk_cylinders`]), unless two flat faces, or two cylindrical ones, are in contact
 /// only at the zones the operands came with ([`rests_past`]). The finer of those two zones, for the
@@ -671,7 +682,8 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// whose tolerance holds a whole edge of the other body ([`squeezed_into_balls`]).
 ///
 /// The zone the result can go back to ([`CoarserTolerance::back_to`]), where the operands work at
-/// a finer one only to tell a cylinder from the flat face it is sunk a hair into.
+/// a finer one only to tell a cylinder from the flat face it is sunk a hair into. That is done
+/// only where the kernel is asked for it ([`Kernel::set_sunk_cylinders_apart`]).
 ///
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
@@ -680,7 +692,11 @@ pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<
     resolve_distinct_corner_feet(k, a, b)?;
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
-    let came = resolve_sunk_cylinders(k, a, b)?;
+    let came = if k.sunk_cylinders_apart() {
+        resolve_sunk_cylinders(k, a, b)?
+    } else {
+        None
+    };
     squeezed_into_balls(k, b, a)?;
     squeezed_into_balls(k, a, b)?;
     Ok(came)
@@ -1281,13 +1297,20 @@ mod tests {
         }
     }
 
-    /// Both operands work at an eighth of the depth, so their sum is a quarter of it.
+    /// The operands keep their zones until the kernel is asked to tell the two apart. Then both
+    /// work at an eighth of the depth, so their sum is a quarter of it.
     #[test]
     fn a_sunk_cylinder_sets_the_zone_of_both_operands() {
         let mut k = Kernel::default();
         let d = 1.5e-5;
         let (mut block, mut cylinder) = block_and_sunk_cylinder(&mut k, Point3::ZERO, d);
         let own = block.tolerance();
+        assert!(has_sunk_cylinder(&k, &block, &cylinder).unwrap());
+        assert!(has_sunk_cylinder(&k, &cylinder, &block).unwrap());
+        let came = matched_tolerances(&mut k, &mut block, &mut cylinder).unwrap();
+        assert_eq!(came, None);
+        assert_eq!((block.tolerance(), cylinder.tolerance()), (own, own));
+        k.set_sunk_cylinders_apart(true);
         let came = matched_tolerances(&mut k, &mut block, &mut cylinder).unwrap();
         assert_eq!(came, Some(own));
         for zone in [block.tolerance(), cylinder.tolerance()] {

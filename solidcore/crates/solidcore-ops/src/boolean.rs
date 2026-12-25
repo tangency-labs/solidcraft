@@ -20,7 +20,8 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, sized_tolerances, CoarserTolerance,
+    has_sunk_cylinder as kernel_has_sunk_cylinder, matched_tolerances, sized_tolerances,
+    CoarserTolerance,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -261,6 +262,21 @@ pub fn refuting_point(
         }
     }
     Ok(None)
+}
+
+/// Whether a cylinder of one of `a` and `b` lies along a flat face of the other, sunk into it by a
+/// hair that a boolean of the two reads as no depth at all
+/// ([`has_sunk_cylinder`](kernel_has_sunk_cylinder)). Where that boolean is refused, it may build
+/// with the two told apart ([`telling_sunk_cylinders`](crate::session::telling_sunk_cylinders)).
+///
+/// # Errors
+/// The kernel's error; [`Error::Cancelled`].
+pub fn has_sunk_cylinder(a: &Body, b: &Body) -> Result<bool> {
+    run_on("has_sunk_cylinder", &[("a", a), ("b", b)], |k| {
+        // (a copy: the two are never locked at once, and may be one body)
+        let a = read_locked(a, |a| brep_copy(k, a))?;
+        read_locked(b, |b| kernel_has_sunk_cylinder(k, &a, b))
+    })
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
@@ -1539,11 +1555,9 @@ fn imprinted(body: Body, tool: Body, contract: Contract) -> Result<(Body, [usize
             Contract::Proved => Expect::under(k, &mut a, proof, contract)?,
         };
         sized_tolerances(k, &mut a, &mut t)?;
-        let came = matched_tolerances(k, &mut a, &mut t)?;
-        let coarser = CoarserTolerance::of([&a, &t]).back_to(came);
+        matched_tolerances(k, &mut a, &mut t)?;
         let options = MergeOptions::new(false, true, false, false, true);
-        let mut r = sm::boolean_with_options(k, a, t, BooleanOperation::Imprint, options)?.result;
-        coarser.give_back(k, &mut r)?;
+        let r = sm::boolean_with_options(k, a, t, BooleanOperation::Imprint, options)?.result;
         finished(k, r, expect, contract)
     })?;
     match d {

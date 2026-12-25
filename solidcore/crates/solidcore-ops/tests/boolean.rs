@@ -16,6 +16,7 @@ use solidcore_ops::boolean::{
     boolean, imprint, imprint_edges, union_all, union_all_with, union_copies,
 };
 use solidcore_ops::prism::extrude_planar_regions;
+use solidcore_ops::session::telling_sunk_cylinders;
 use solidcore_ops::sweep::{extrude, join_arcs, revolve, zone_tolerance, Curve, DraftCorner, Join};
 use solidcore_ops::{
     blend, make_box, make_cone, make_sphere, session, Blend, Body, BooleanOp, CheckLevel, Contract,
@@ -1483,15 +1484,12 @@ fn a_cylinder_sunk_a_hair_into_a_flat_face_joins_it() {
 
 /// #30012: a boss (a circle swept with its seam at 0.6131 rad, as SolidCraft builds a
 /// cylinder) joined onto a block's top face, its axis `r - h` from the block's edge at x = 0,
-/// so that it overhangs the edge by `h`. Past the 1e-5 within which two places are one
-/// (`booleans.md` §5) the union keeps the
+/// so that it overhangs the edge by `h`. Past the tolerance sum (2e-5) the union keeps the
 /// sliver of the boss's bottom face beyond the edge, bounded by the boss's arc and the block's
 /// edge, `h` apart at the arc's apex. The check's coincident-edge test sampled that gap beside
 /// the apex and read it within the tolerance: `h` = 2.0000000000131e-5 (the issue's 4.99998)
 /// up to 1e-13 past 2e-5 was refused ("Face has Coincident Edges"). Each is now one valid
-/// solid with the sliver, as 1e-12 past was, and as 1.5e-5 is, where the union dropped the
-/// sliver (solidcraft#21194): the boss's wall crosses the plane x = 0 by 1.5e-5, two places. So
-/// the block's 6 faces, the boss's wall and top, and the sliver make 9. The volume
+/// solid with the sliver, as 1e-12 past was; at 1.5e-5 the union drops the sliver. The volume
 /// is the block's and the boss's, the boss lying wholly above the top face; the same at a
 /// hundredth of the size.
 #[test]
@@ -1501,7 +1499,7 @@ fn a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid() {
         let (r, hb) = (5.0 * scale, 10.0 * scale);
         let want = 60.0 * 40.0 * 25.0 * (scale * scale * scale) + PI * r * r * hb;
         for (h, faces) in [
-            (1.5e-5, 9),
+            (1.5e-5, 8),
             (2e-5, 9),
             (2e-5 + 1e-14, 9),
             (2e-5 + 1e-13, 9),
@@ -6833,16 +6831,6 @@ fn half_pipe_and_ring(h: f64) -> (Body, Body) {
 /// A longer ring once read one of those touches as a 5e-4 crossing curve, which split the
 /// pipe's edge there and kept that corner of the pipe whole (+575.19 mm³ and one face less per
 /// corner: 9 faces at h = 36.75, 8 at 250).
-///
-/// The half discs' walls, 1.0000125 about (±24, -0.005), bulge 1.25e-5 past the ring's sides
-/// y = ±25, past the 1e-5 within which two places are one, so the ring takes that bulge off
-/// (solidcraft#21194) and leaves a flat strip on each side: 32 long, between the corner
-/// cylinders, and 0.01 high, from z = 0 to -0.01. By hand: the outer and inner walls, the two
-/// ends, the half discs, the four corner cylinders and the two strips are 12 faces. Each
-/// corner cylinder has the vertices where it meets y = 25 at z = 0 and -0.01, the half disc's
-/// edge at y = 23, and the two on the pipe's end: 20 vertices. It has 5 edges between them, and
-/// the walls meet along 4 lines at z = 0, the strips' lower 2, and 4 arcs on the ends: 30 edges.
-/// The strips' area holds within the edge tolerance over the angle the walls cross at, 0.005.
 #[test]
 fn a_symmetric_cut_through_a_half_pipe_is_the_same_for_every_length_past_it() {
     all_fixes();
@@ -6852,32 +6840,7 @@ fn a_symmetric_cut_through_a_half_pipe_is_the_same_for_every_length_past_it() {
         let report = cut.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "h {h}: {}", report.text);
         assert_eq!(cut.solid_count().unwrap(), 1, "h {h}");
-        assert_eq!(cut.counts().unwrap(), [12, 30, 20], "h {h}");
-        let (record, order) = cut.to_record().unwrap();
-        let strips: f64 = (0..record.faces.len())
-            .filter(|&f| {
-                let on_side = |p: &[f64; 3]| (p[1].abs() - 25.0).abs() < 1e-9;
-                match &record.faces[f].surface {
-                    Surface::Plane {
-                        origin,
-                        u_axis,
-                        v_axis,
-                    } => on_side(origin) && u_axis[1] == 0.0 && v_axis[1] == 0.0,
-                    Surface::PlaneThrough {
-                        origin,
-                        u_point,
-                        v_point,
-                    } => [origin, u_point, v_point].into_iter().all(on_side),
-                    _ => false,
-                }
-            })
-            .map(|f| cut.face_area(&order, f, 1e-10).unwrap())
-            .sum();
-        let slack = 2.0 * 32.0 * 2.0 * 1e-5 / 0.005;
-        assert!(
-            (strips - 2.0 * 32.0 * 0.01).abs() <= slack,
-            "h {h}: {strips}"
-        );
+        assert_eq!(cut.counts().unwrap(), [10, 28, 20], "h {h}");
         assert!(
             near(volume(&cut), 10_015.883_451_427),
             "h {h}: {}",
@@ -9439,6 +9402,10 @@ fn a_ball_dipped_twice_the_tolerance_into_a_swept_block_face_joins_it() {
 /// checked within 40 · 2 · 1e-5 / sin θ = 0.28 (0.38 at d = 1.1e-5) of the closed form, where a
 /// lost groove leaves the whole strip, 80 h = 1.15 to 1.19 (0.84 at d = 1.1e-5).
 ///
+/// Up to t the two are told apart only on request (`telling_sunk_cylinders`), a second try at a
+/// refused boolean. The finer tolerance that takes is the boolean's alone: the result has the
+/// operands' own.
+///
 /// The counts, by hand: the lines split the top face in two and take the middle out of the
 /// box's two end edges there, with an arc across each gap. So the box's 6 faces, 12 edges and 8
 /// vertices become 7, 12 + 2 · 2 + 2 = 18 and 12, and the difference adds the floor. The union
@@ -9457,23 +9424,18 @@ fn a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it() {
         let floor = 40.0 * 2.0 * r * det::asin(h / r);
         let slack = 40.0 * 2.0 * 1e-5 / (h / r);
         for seam in [0.0, 0.01, 0.6131, PI / 2.0, PI] {
-            let (sin, cos) = det::sin_cos(seam);
             for op in [BooleanOp::Union, BooleanOp::Subtract] {
                 let case = format!("d {d}, seam {seam}, {op:?}");
                 let block = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
-                // Its seam (the local x axis) at `seam` from straight down, its axis along x.
-                let cylinder = solidcore_ops::make_cylinder([0.0; 3], r, 50.0).unwrap();
-                cylinder
-                    .transform(&[
-                        [0.0, sin, -cos, 0.0],
-                        [0.0, cos, sin, 0.0],
-                        [1.0, 0.0, 0.0, 0.0],
-                        [-5.0, 15.0, 15.0 - d, 1.0],
-                    ])
-                    .unwrap();
-                let got = boolean(block, cylinder, op)
-                    .unwrap_or_else(|e| panic!("{case}: {e:?}"))
-                    .unwrap();
+                let own = block.to_record().unwrap().0.tolerance;
+                let cylinder = cylinder_sunk(d, seam);
+                let got = if d < 2e-5 {
+                    telling_sunk_cylinders(|| boolean(block, cylinder, op))
+                } else {
+                    boolean(block, cylinder, op)
+                }
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+                .unwrap();
                 assert_eq!(got.solid_count().unwrap(), 1, "{case}");
                 assert!(got.is_manifold_solid().unwrap(), "{case}");
                 assert!(got.check(CheckLevel::All).unwrap().is_valid(), "{case}");
@@ -9499,6 +9461,7 @@ fn a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it() {
                     (_, true) => (7 + 2, 18 + 3, 12 + 2),
                 };
                 assert_eq!(counts, want, "{case}: faces, edges, vertices");
+                assert_eq!(record.tolerance, own, "{case}");
                 let area_on = |on: &dyn Fn(&Surface) -> bool| -> f64 {
                     (0..record.faces.len())
                         .filter(|&f| on(&record.faces[f].surface))
@@ -9554,115 +9517,12 @@ fn cylinder_sunk(d: f64, seam: f64) -> Body {
     cylinder
 }
 
-/// What the box and the cylinder sunk d past the 1e-5 within which two places are one have in
-/// common is the groove itself (solidcraft#21194): the circular segment of depth d over the
-/// box's 40, bounded by the strip of the top face, the strip of the wall and the box's two
-/// ends. It has 4 faces, 6 edges and 4 vertices, and a seam on the lowest line splits the
-/// wall's strip and both arcs. It was read as no common part at all. The pose turned about two
-/// axes and moved stores the plane's normal and the cylinder's axis rounded, so they are
-/// parallel only to rounding. The segment's faces are the operands' own, exact to the rounding
-/// of coordinates up to 100, 1e-14 over 40 × 0.03, against a volume of 6e-6 or more.
-#[test]
-#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn a_cylinder_sunk_just_past_the_tolerance_has_its_groove_in_common_with_the_box() {
-    all_fixes();
-    let r: f64 = 5.0;
-    let (s1, c1) = det::sin_cos(0.7);
-    let (s2, c2) = det::sin_cos(0.4);
-    let turned = [
-        [c1, s1 * c2, s1 * s2, 0.0],
-        [-s1, c1 * c2, c1 * s2, 0.0],
-        [0.0, -s2, c2, 0.0],
-        [31.0, -17.0, 12.0, 1.0],
-    ];
-    for d in [1.1e-5, 1.5e-5, 1.99e-5, 2.05e-5] {
-        let h = (2.0 * r * d - d * d).sqrt();
-        let groove = (r * r * 2.0 * det::asin((d / (2.0 * r)).sqrt()) - (r - d) * h) * 40.0;
-        for seam in [0.0, 0.6131] {
-            for pose in [None, Some(&turned)] {
-                let case = format!("d {d}, seam {seam}, turned {}", pose.is_some());
-                let block = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
-                let cylinder = cylinder_sunk(d, seam);
-                if let Some(pose) = pose {
-                    block.transform(pose).unwrap();
-                    cylinder.transform(pose).unwrap();
-                }
-                let common = boolean(block, cylinder, BooleanOp::Intersect)
-                    .unwrap_or_else(|e| panic!("{case}: {e:?}"))
-                    .unwrap_or_else(|| panic!("{case}: nothing in common"));
-                assert!(common.is_manifold_solid().unwrap(), "{case}");
-                assert!(common.check(CheckLevel::All).unwrap().is_valid(), "{case}");
-                let (record, _) = common.to_record().unwrap();
-                let counts = (
-                    common.solid_count().unwrap(),
-                    record.faces.len(),
-                    record.edges.len(),
-                    record.vertices.len(),
-                );
-                let want = if seam == 0.0 {
-                    (1, 5, 9, 6)
-                } else {
-                    (1, 4, 6, 4)
-                };
-                assert_eq!(counts, want, "{case}: solids, faces, edges, vertices");
-                let got = volume(&common);
-                assert!(
-                    (got - groove).abs() <= 1e-6 * groove,
-                    "{case}: {got} vs {groove}"
-                );
-            }
-        }
-    }
-}
-
-/// A pin through a block, along its side and 1.5e-5 past it, joined and cut (solidcraft#21194).
-/// The finer tolerance that tells the pin's wall from the side is the boolean's alone: the
-/// results have the operands' own, and the join hollowed from below, 0.4 thick, is the join
-/// hollowed. Held to the finer one, the shell was refused.
-///
-/// By hand, the join is the block and the pin's two ends, 1 long each, less nothing over 1e-5.
-/// The cavity is the block's inset, 39.2 × 29.2 and open below, 9.6 high, and the pin's, of
-/// radius 4.6, from 0.6 below the block to 0.6 above it, of which the block's cavity takes the
-/// part between: 0.6 below and 1.0 above are left.
-#[test]
-fn a_pin_a_hair_past_a_blocks_side_leaves_the_result_its_tolerance() {
-    all_fixes();
-    let own = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
-    let own = own.to_record().unwrap().0.tolerance;
-    for d in [1.1e-5, 1.5e-5, 1.9e-5] {
-        let made = |op: BooleanOp| {
-            let block = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
-            let pin = solidcore_ops::make_cylinder([20.0, 5.0 - d, -1.0], 5.0, 12.0).unwrap();
-            boolean(block, pin, op).unwrap().unwrap()
-        };
-        let cut = made(BooleanOp::Subtract);
-        assert!(cut.check(CheckLevel::All).unwrap().is_valid(), "{d}");
-        assert_eq!(cut.to_record().unwrap().0.tolerance, own, "{d}");
-        let joined = made(BooleanOp::Union);
-        assert!(joined.check(CheckLevel::All).unwrap().is_valid(), "{d}");
-        let (record, order) = joined.to_record().unwrap();
-        assert_eq!(record.tolerance, own, "{d}");
-        assert!(near(volume(&joined), 12_000.0 + 50.0 * PI), "{d}");
-        let below = joined
-            .face_at(&order, [3.0, 20.0, 0.0], 1e-6)
-            .unwrap()
-            .unwrap();
-        solidcore_ops::offset::shell(&joined, &order, &[below], -0.4).unwrap();
-        assert!(joined.check(CheckLevel::All).unwrap().is_valid(), "{d}");
-        assert_eq!(joined.solid_count().unwrap(), 1, "{d}");
-        let cavity = 39.2 * 29.2 * 9.6 + PI * 4.6 * 4.6 * (0.6 + 1.0);
-        let want = 12_000.0 + 50.0 * PI - cavity;
-        let got = volume(&joined);
-        assert!((got - want).abs() < 1e-3, "{d}: {got} vs {want}");
-    }
-}
-
 /// One tool with a cylinder sunk 1.5e-5 into a block's top and, bridged to it above, a 6 × 5
 /// foot 3e-6 over the same top. The foot is in contact at the bodies' own tolerance and would
 /// not be at the one that tells the cylinder from the top, so the union keeps the first
-/// (solidcraft#21194): the foot's end and the top under it are gone, 30 each, and no slit is
-/// left between them. By hand, over the block and the tool apart, that is 60 less, and less
-/// the groove's strip of the top, its floor and its two ends. The areas hold within the
+/// (solidcraft#21194), also where a second try asks for the other: the foot's end and the top
+/// under it are gone, 30 each, and no slit is left between them. By hand, over the block and the
+/// tool apart, that is 60 less, and less the groove's strip of the top, its floor and its two ends. The areas hold within the
 /// tolerance over the small angle the cylinder crosses the top at, as in
 /// [`a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it`].
 ///
@@ -9685,7 +9545,7 @@ fn a_foot_resting_beside_a_cylinder_sunk_a_hair_stays_joined() {
     let tool = union(union(cylinder_sunk(d, 0.6131), bridge), foot);
     let apart = 2.0 * (40.0 * 30.0 + 40.0 * 10.0 + 30.0 * 10.0) + area(&tool);
     let block = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
-    let joined = union(block, tool);
+    let joined = telling_sunk_cylinders(|| union(block, tool));
     assert_eq!(joined.solid_count().unwrap(), 1);
     assert!(joined.is_manifold_solid().unwrap());
     assert!(joined.check(CheckLevel::All).unwrap().is_valid());
