@@ -9,12 +9,14 @@
 //! one ray answers for the whole band.
 //!
 //! A step from one point to the next is taken as clear of a face only where that is certain:
-//! their box and the face's are apart, or the face lies on a plane, a cylinder or a sphere whose
+//! their box and the face's are apart, for a face whose box holds all of it
+//! ([`face_box_holds_surface`]: a spline may bulge out of the box of its edges), or it lies on a plane, a cylinder or a sphere whose
 //! distance from the straight way between them is known in closed form (the whole surface, so
 //! the face's trims do not matter). Anywhere else the point is asked with a ray, as before.
 
 use super::CachedFace;
 use crate::geom::extent3d::Extent3d;
+use crate::intersect::topology_solver::p2::face_box_holds_surface;
 use crate::math::{Point3, Vec3};
 use crate::surface::surface::{Surface, SurfaceKind};
 
@@ -80,11 +82,15 @@ impl MaterialRun {
     }
 }
 
-/// Whether the face's box and `b` are more than `tol` apart. A face without a box never is.
+/// Whether all of the face and `b` are certainly more than `tol` apart, by the face's box. A
+/// face without one never is, nor one that may leave its box: that of a spline is by its edges.
+/// Pinned by `a_spline_is_not_apart_from_what_only_its_box_misses`.
 fn apart(face: &CachedFace, b: &Extent3d, tol: f64) -> bool {
-    face.bbox
-        .as_ref()
-        .is_some_and(|own| own.are_disjoint(b, tol))
+    face_box_holds_surface(&face.surface)
+        && face
+            .bbox
+            .as_ref()
+            .is_some_and(|own| own.are_disjoint(b, tol))
 }
 
 /// Whether the straight way from `a` to `b` stays more than `tol` off all of `surface`: on one
@@ -147,6 +153,10 @@ mod tests {
     use super::*;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::kernel::Kernel;
+    use crate::nurbs::b_spline_curve::KnotType;
+    use crate::nurbs::b_spline_surface::{
+        BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+    };
     use crate::primitive::api_primitives::{create_box, create_cylinder};
 
     const TOL: f64 = 1.0e-5;
@@ -207,6 +217,47 @@ mod tests {
             p(3.0, 2.0, 20.0 - 0.5 * TOL)
         ));
         assert!(!passes(lid, p(f64::NAN, 2.0, 19.0), p(3.0, 2.0, 19.0)));
+    }
+
+    /// A spline's box is that of its edges, and a bulge between them leaves it: here the edges lie
+    /// at z = 0 and the middle rises to 1. Half way up nothing is known of it, for all that the box
+    /// is 0.5 away, and the run asks with a ray there. A plane's box holds the plane's face.
+    #[test]
+    fn a_spline_is_not_apart_from_what_only_its_box_misses() {
+        let mut k = Kernel::default();
+        let mut block = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut faces = faces_of(&k, &mut block);
+        let way = Extent3d::from_points(p(4.0, 5.0, 0.5), p(6.0, 5.0, 0.5));
+        let face = faces
+            .iter_mut()
+            .find(|f| f.bbox.as_ref().is_some_and(|b| b.max.z < 0.1))
+            .unwrap();
+        assert!(apart(face, &way, TOL), "the block's bottom");
+        let points: Vec<Point3> = (0..9)
+            .map(|i| {
+                let (x, y) = (f64::from(i / 3) * 5.0, f64::from(i % 3) * 5.0);
+                p(x, y, if i == 4 { 4.0 } else { 0.0 })
+            })
+            .collect();
+        let bulge = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 2,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[3, 3],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap();
+        face.surface = Surface::from(bulge);
+        assert!(!apart(face, &way, TOL), "the bulge reaches z = 1");
+        let mut run = MaterialRun::default();
+        run.found(p(4.0, 5.0, 0.5));
+        assert!(!run.reaches(&faces, p(6.0, 5.0, 0.5), TOL));
     }
 
     /// The run holds from step to step inside a block and stops where a step would leave it; the
