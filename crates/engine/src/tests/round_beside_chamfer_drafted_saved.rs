@@ -43,9 +43,14 @@ fn a_round_beside_a_chamfer_on_a_drafted_plate_saved_by_0_69_0_rebuilds_the_same
 /// 0.25 degrees, corners of 4.79 - 1.0585, and the chamfer's offset cuts 0.929 + (sqrt(2) - 1) 1.0585 off its
 /// top rim both ways: 12_133.5 mm³, within 0.5 % for the cut's and the small round's own offsets.
 ///
-/// The plate's volume is 0.71.0's own.
+/// The plate's volume is 0.71.0's own. "Certify geometry" is off for the shell, as by default in the app: with it
+/// on, 0.71.0 refuses this shell too.
 #[test]
 fn a_round_beside_a_chamfer_on_a_drafted_plate_saved_by_0_71_0_rebuilds_the_same() {
+    solidcraft_kernel::rigor::following_designs(rebuilds_and_shells);
+}
+
+fn rebuilds_and_shells() {
     let plate = 15_318.160_208_778;
     let mut s = rebuilds_the_same("round-beside-chamfer-drafted-0.71.0.sc", plate);
     run(&mut s, "solid.shell", json!({"faces": [[0.0, 0.0, 9.181]], "thickness": 1.0585}));
