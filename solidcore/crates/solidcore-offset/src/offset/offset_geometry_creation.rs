@@ -7387,10 +7387,10 @@ impl OffsetGeometryCreation {
                 // Note that the adjacent surface intersection overrides tangent intersections
                 // Test the solutions to see if they are not nearly tangent.
                 face_solutions.push((solutions.len(), solutions.len()));
+                if along_at_vertex {
+                    continue;
+                }
                 for sol in sols2.as_slice() {
-                    if along_at_vertex && sol.solution_type == SolutionType::RangeOfValues {
-                        continue;
-                    }
                     // Not upstream (WR-495): a curve that lies on the surface all the way
                     // (the exact circle on a neighbour's offset plane, its one coincident
                     // range the whole curve) is not cut by it anywhere: the range's ends are
@@ -7466,9 +7466,7 @@ impl OffsetGeometryCreation {
                 }
                 if let Some(&(lo, hi)) = face_solutions.last() {
                     if lo == hi {
-                        if !along_at_vertex {
-                            uncut.push((ext_surface, ext_domain, collapsed_span));
-                        }
+                        uncut.push((ext_surface, ext_domain, collapsed_span));
                     } else {
                         crossing_surfaces.push((lo..hi, (ext_surface, ext_domain)));
                     }
