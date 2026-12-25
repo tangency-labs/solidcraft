@@ -1281,13 +1281,21 @@ fn an_offset_that_does_not_cross_ends_at_the_faces_edge_at_any_tolerance() {
         for (tolerance, measure) in [1e-4, 1e-2].into_iter().flat_map(|t| MEASURES.map(|m| (t, m))) {
             let from = OffsetFrom::Curves(&source);
             let o = offset_on_face_measured(&body, face_at(&body, toward), from, 80.0 * k, toward, tolerance, false, measure).unwrap();
-            assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Picked][..]), "{k} {tolerance}: {o:?}");
-            assert!(o.clipped, "{k} {tolerance}: {o:?}");
+            assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Picked][..]), "{k} {tolerance} {measure:?}: {o:?}");
+            assert!(o.clipped, "{k} {tolerance} {measure:?}: {o:?}");
             let past = 300.0 * k * 1e-6 + 1e-7;
             // along the line the reading past the edge is 1 / 0.6 of that across it
             let want = at(190.0, 2.0 + 26.0 * 4.0 / 3.0);
-            assert!(same_ends(ends(&o.curves[0]), at(164.0, 2.0), want, 1.01 * past / 0.6), "{k} {tolerance}: {:?} {want:?}", ends(&o.curves[0]));
-            assert!(o.stopped_at.iter().all(|p| p.dist(want) < 1.01 * past / 0.6) && !o.stopped_at.is_empty(), "{k} {tolerance}: {:?}", o.stopped_at);
+            assert!(
+                same_ends(ends(&o.curves[0]), at(164.0, 2.0), want, 1.01 * past / 0.6),
+                "{k} {tolerance} {measure:?}: {:?} {want:?}",
+                ends(&o.curves[0])
+            );
+            assert!(
+                o.stopped_at.iter().all(|p| p.dist(want) < 1.01 * past / 0.6) && !o.stopped_at.is_empty(),
+                "{k} {tolerance} {measure:?}: {:?}",
+                o.stopped_at
+            );
         }
     }
 }

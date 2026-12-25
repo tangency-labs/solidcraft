@@ -464,3 +464,68 @@ fn a_polish_step_past_the_side_is_no_point_off_the_face() {
         }
     }
 }
+
+/// The lines x = 17 + `past` on the plane 20 x 10, offset 3 to the side x grows on: the line x =
+/// 20 + `past`, beside the plane's side x = 20. At the tolerance 0.01 the settling is 0.001, but a
+/// line 5e-4 past the side is off the plane all the same, by either measure; one 5e-5 past it is
+/// within what the geodesics read as on it. Where another plane goes on from the side, the line is
+/// on the faces, given to the settling.
+#[test]
+fn a_point_within_the_settling_past_the_side_is_off_the_face() {
+    let mut k = Kernel::default();
+    let b = create_plane(&mut k, Point3::ZERO, 20.0, 10.0).unwrap();
+    let plane = face_at(&k, &b, Vec3::new(10.0, 5.0, 0.0));
+    let c = create_plane(&mut k, Point3::new(20.0, 0.0, 0.0), 20.0, 10.0).unwrap();
+    let next = face_at(&k, &c, Vec3::new(30.0, 5.0, 0.0));
+    let line = |x: f64| through(5, |t| Vec3::new(x, 2.0 + 6.0 * t, 0.0));
+    let up = |side: Side| {
+        geodesic_end(&k, &plane.0, &plane.1, &line(10.0), 0.5, 1.0, side, 1e-6)
+            .unwrap()
+            .0
+    };
+    let side = if up(Side::Left).x > 10.5 {
+        Side::Left
+    } else {
+        Side::Right
+    };
+    let anywhere = |_: usize, _: Point3| true;
+    let tol = 1e-2;
+    for measure in [Measure::Surface, Measure::Straight] {
+        for (past, on) in [(5e-5, true), (5e-4, false)] {
+            let curve = line(17.0 + past);
+            let r =
+                geodesic_end_measured(&k, &plane.0, &plane.1, &curve, 0.5, 3.0, side, tol, measure);
+            if on {
+                let (q, _) = r.unwrap();
+                assert!(
+                    q.distance(Vec3::new(20.0, 5.0, 0.0)) <= 1e-4,
+                    "{measure:?} {q:?}"
+                );
+            } else {
+                assert!(
+                    r.as_ref().is_err_and(GeodesicError::is_leaving),
+                    "{measure:?} {r:?}"
+                );
+            }
+            let o = geodesic_offset_across(
+                &k,
+                &curve,
+                &curve.natural_interval(),
+                &[(&plane.0, plane.1), (&next.0, next.1)],
+                &[vec![1], vec![0]],
+                &anywhere,
+                3.0,
+                side,
+                tol,
+                8,
+                measure,
+            )
+            .unwrap();
+            assert!(
+                o.ends.iter().all(|e| (e.point.x - 20.0).abs() <= 1e-3),
+                "{measure:?} {past}: {:?}",
+                o.ends
+            );
+        }
+    }
+}

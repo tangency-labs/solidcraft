@@ -31,8 +31,9 @@
 //!   with one tangent plane, so a guess or a step past the side is no end and Newton comes back from
 //!   it where the point lies short of it. Where a face joined there (the caller's adjacency) holds
 //!   the point nearer, within its trims, it goes on on that one. The station leaves the faces where
-//!   the point it settles on lies past the side by more than the settling. A singular matrix (the
-//!   tube grazing the face) is no point there. On a plane, a cylinder from a ruling
+//!   the point it settles on lies past the side by more than the settling, or than the geodesics
+//!   read as on it (`EFF_ZERO_DEG` in the parameter) where no face goes on there. A singular matrix
+//!   (the tube grazing the face) is no point there. On a plane, a cylinder from a ruling
 //!   or a circle and a sphere from a great circle the geodesic lies in the plane square to the
 //!   curve, so the guess already holds both equations and the polish moves nothing.
 //!
@@ -59,6 +60,10 @@ const OP: &str = "curve::straight_offset";
 const MAX_SEARCH: usize = 64;
 /// The most Newton steps of the polish.
 const MAX_POLISH: usize = 32;
+
+/// The part of the settling a polish step past a side comes down to before its point is said to be
+/// off the faces: the point is that near then, not only within the settling.
+const STILL: f64 = 1e-3;
 
 /// How an offset's distance is measured.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,6 +165,15 @@ struct Place {
     side: Point3,
     /// How far `point` is from it.
     out: f64,
+    /// Whether the geodesics read `uv` as in the box ([`Extent2d::contains_periodic_point`]).
+    inside: bool,
+}
+
+impl Place {
+    /// Whether it lies past the box: by more than `settle`, or than the geodesics read as in it.
+    fn past(&self, settle: f64) -> bool {
+        self.out > settle || !self.inside
+    }
 }
 
 /// The faces a station's point may lie on: each a surface and its parameter box, which faces
@@ -261,6 +275,9 @@ impl Faces<'_> {
             sv: d.sv + d.suv * du,
             side: d.s,
             out: past.length(),
+            inside: domain
+                .contains_periodic_point(Point2::new(u, v), pu, pv, 0.0)
+                .0,
         })
     }
 
@@ -309,6 +326,20 @@ impl Faces<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// Whether the faces go on from face `i` at the side `past` lies past: a face joined to it holds
+    /// the side's point within `near`, within its trims.
+    fn go_on(&self, i: usize, past: &Place, near: f64) -> Result<bool> {
+        for &g in self.joined.get(i).into_iter().flatten() {
+            if self
+                .nearest(g, past.side)?
+                .is_some_and(|(_, q, gap)| gap <= near && (self.on_face)(g, q))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -439,6 +470,10 @@ fn chord_root(
 /// geodesic does. Were it to move on wherever a joined face holds the point too, an offset would
 /// run on past an edge its geodesics do not cross, for as far as the next face, tangent there,
 /// lies within the settling of this one.
+///
+/// A point past a side the faces do not go on from is off them where the geodesics read it so
+/// (`EFF_ZERO_DEG` in the parameter), not only past the settling: with a large tolerance an offset
+/// would else run on by a tenth of it, its last station put back on the side and the fit bent there.
 fn polish(
     faces: &Faces<'_>,
     p: Point3,
@@ -470,7 +505,7 @@ fn polish(
     for _ in 0..MAX_POLISH {
         // where it finds nothing past the side, the faces have no point either
         let none = || {
-            if at.out > settle {
+            if at.past(settle) {
                 leaves()
             } else {
                 no_reach()
@@ -501,7 +536,8 @@ fn polish(
             return Err(none());
         }
         let next = faces.at(face, Point2::new(at.uv.x + du, at.uv.y + dv))?;
-        let settled = len * cut <= settle;
+        let step = len * cut;
+        let settled = step <= settle;
         if next.out > settle {
             if let Some((g, w)) = faces.onto(face, &next, near, settle)? {
                 (face, at) = (g, faces.at(g, w)?);
@@ -510,13 +546,15 @@ fn polish(
             if settled {
                 return Err(leaves());
             }
-        } else if settled {
+        } else if settled && (next.inside || faces.go_on(face, &next, near)?) {
             // past the side by no more than the settling is the side's own point
             return Ok((next.side, face));
+        } else if step <= settle * STILL {
+            return Err(leaves());
         }
         at = next;
     }
-    Err(if at.out > settle {
+    Err(if at.past(settle) {
         leaves()
     } else {
         unsettled(MAX_POLISH)
