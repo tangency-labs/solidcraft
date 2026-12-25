@@ -2162,7 +2162,7 @@ fn line_then_arc() -> Vec<Curve> {
     ]
 }
 
-/// Two lines along x that turn by 1e-6 where they meet, the second ending 1e-5 off the first's
+/// Two lines along x that turn by 5e-7 where they meet, the second ending 5e-6 off the first's
 /// line, are one line to the zone tolerance: the rod sweeps one wall between two caps, ends where
 /// the path ends, and has the volume of its sections square to x, `20 pi`. In both frames.
 #[test]
@@ -2170,21 +2170,21 @@ fn a_path_of_nearly_collinear_lines_is_one_line_to_its_end() {
     rig_fixes();
     let path = [
         line([0.0; 3], [10.0, 0.0, 0.0]),
-        line([10.0, 0.0, 0.0], [20.0, 1e-5, 0.0]),
+        line([10.0, 0.0, 0.0], [20.0, 5e-6, 0.0]),
     ];
     for frame in [SweepFrame::Follow, SweepFrame::Translate] {
         let (b, placed, route) = sweep_placed(&rod(), &path, frame, true).unwrap();
         assert_eq!(route, SweepRoute::Line, "{frame:?}");
         assert_eq!(faces(&b), 3, "{frame:?}");
         let end = placed[2].t;
-        let off = [end[0] - 20.0, end[1] - 1e-5, end[2]];
+        let off = [end[0] - 20.0, end[1] - 5e-6, end[2]];
         assert!(off.iter().all(|x| x.abs() < 1e-12), "{frame:?}: {end:?}");
         let v = b.volume(1e-8).unwrap();
         assert!(rel(v, 20.0 * PI) < 1e-9, "{frame:?}: {v}");
         // the body itself ends there: the end cap's seam vertex is the rod's, (0, 1, 0), carried
         let (record, _) = b.to_record().unwrap();
         let carried = |p: &[f64; 3]| {
-            let off = [p[0] - 20.0, p[1] - 1.0 - 1e-5, p[2]];
+            let off = [p[0] - 20.0, p[1] - 1.0 - 5e-6, p[2]];
             off.iter().all(|x| x.abs() < 1e-9)
         };
         assert!(

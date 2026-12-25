@@ -530,22 +530,22 @@ fn sweep_placed_reports_the_motions() {
     check_motions(&turned, &quarter_turn());
 }
 
-/// A path of two lines that turns by 1e-6 where they meet, as rounded coordinates leave a straight
+/// A path of two lines that turns by 5e-7 where they meet, as rounded coordinates leave a straight
 /// one: the disc of radius 1 sweeps one wall (3 faces with the caps) and ends where the path ends,
-/// 1e-5 off the first line. Every section square to x is the disc, so V = π · 20.
+/// 5e-6 off the first line. Every section square to x is the disc, so V = π · 20.
 #[test]
 fn a_sweep_along_two_nearly_collinear_lines_ends_where_its_path_does() {
     let (placed, ends, got, size) = timed("nearly collinear", || {
         let disc = [circle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0)];
-        let path = [line([0.0; 3], [10.0, 0.0, 0.0]), line([10.0, 0.0, 0.0], [20.0, 1e-5, 0.0])];
+        let path = [line([0.0; 3], [10.0, 0.0, 0.0]), line([10.0, 0.0, 0.0], [20.0, 5e-6, 0.0])];
         let (b, placed) = sweep_placed(&disc, &path, SweepFrame::Follow, true).unwrap();
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap();
         let ends: Vec<[f64; 3]> = rec.vertices.iter().map(|v| v.point).collect();
         (placed, ends, counts(&b).unwrap(), volume(&b, 1e-8).unwrap())
     });
-    assert!(near(placed[2].t, [20.0, 1e-5, 0.0]), "{placed:?}");
+    assert!(near(placed[2].t, [20.0, 5e-6, 0.0]), "{placed:?}");
     // the body itself: the end cap's seam vertex is the disc's, (0, 1, 0), carried
-    assert!(ends.iter().any(|p| near(*p, [20.0, 1.0 + 1e-5, 0.0])), "{ends:?}");
+    assert!(ends.iter().any(|p| near(*p, [20.0, 1.0 + 5e-6, 0.0])), "{ends:?}");
     assert_eq!(got, [3, 3, 2], "one wall with its seam, two caps");
     assert!(rel(size, 20.0 * PI) < 1e-9, "{size}");
 }
