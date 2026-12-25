@@ -2545,6 +2545,97 @@ pub(super) const ORBIT_CURSOR: Figure = Figure {
     ],
 };
 
+pub(super) const ORBIT_MODEL_CENTRE: Figure = Figure {
+    size: [120.0, 64.0],
+    ops: &[
+        Op::Rect { r: [0.0, 0.0, 120.0, 64.0], radius: 0.0, fill: Some(P { ink: Ink::Ground, a: 1.0 }), line: None },
+        Op::Poly {
+            pts: &[
+                [28.0, 30.0],
+                [28.615, 28.244],
+                [30.436, 26.556],
+                [33.393, 25.0],
+                [37.373, 23.636],
+                [42.222, 22.517],
+                [47.754, 21.685],
+                [53.757, 21.173],
+                [60.0, 21.0],
+                [66.243, 21.173],
+                [72.246, 21.685],
+                [77.778, 22.517],
+                [82.627, 23.636],
+                [86.607, 25.0],
+                [89.564, 26.556],
+                [91.385, 28.244],
+                [92.0, 30.0],
+            ],
+            closed: false,
+            fill: None,
+            grad: None,
+            line: Some(L { ink: Ink::Accent, a: 0.6, w: 1.2, dash: [3.0, 3.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[[46.144, 22.0], [60.0, 30.0], [60.0, 46.0], [46.144, 38.0]],
+            closed: true,
+            fill: Some(P { ink: Ink::Left, a: 1.0 }),
+            grad: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 0.9, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[[73.856, 22.0], [60.0, 30.0], [60.0, 46.0], [73.856, 38.0]],
+            closed: true,
+            fill: Some(P { ink: Ink::Right, a: 1.0 }),
+            grad: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 0.9, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[[60.0, 14.0], [73.856, 22.0], [60.0, 30.0], [46.144, 22.0]],
+            closed: true,
+            fill: Some(P { ink: Ink::Top, a: 1.0 }),
+            grad: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 0.9, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[
+                [28.0, 30.0],
+                [28.615, 31.756],
+                [30.436, 33.444],
+                [33.393, 35.0],
+                [37.373, 36.364],
+                [42.222, 37.483],
+                [47.754, 38.315],
+                [53.757, 38.827],
+                [60.0, 39.0],
+                [66.243, 38.827],
+                [72.246, 38.315],
+                [77.778, 37.483],
+                [82.627, 36.364],
+                [86.607, 35.0],
+                [89.564, 33.444],
+                [91.385, 31.756],
+                [92.0, 30.0],
+            ],
+            closed: false,
+            fill: None,
+            grad: None,
+            line: Some(L { ink: Ink::Accent, a: 1.0, w: 2.0, dash: [0.0, 0.0], round: true }),
+        },
+        Op::Poly {
+            pts: &[[92.0, 24.5], [88.6, 30.8], [95.4, 30.8]],
+            closed: true,
+            fill: Some(P { ink: Ink::Accent, a: 1.0 }),
+            grad: None,
+            line: None,
+        },
+        Op::Circle {
+            c: [60.0, 30.0, 3.8],
+            fill: Some(P { ink: Ink::Ground, a: 1.0 }),
+            line: Some(L { ink: Ink::Reference, a: 1.0, w: 1.5, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Circle { c: [60.0, 30.0, 1.4], fill: Some(P { ink: Ink::Reference, a: 1.0 }), line: None },
+    ],
+};
+
 pub(super) const ORBIT_ORIGIN: Figure = Figure {
     size: [120.0, 64.0],
     ops: &[
@@ -4302,6 +4393,11 @@ pub fn paint_orbit_cursor(p: &Painter, rect: Rect) {
     paint(p, rect, &ORBIT_CURSOR, None, None);
 }
 
+/// The `orbit-model-centre` figure of `docs/design/preferences/figures`.
+pub fn paint_orbit_model_centre(p: &Painter, rect: Rect) {
+    paint(p, rect, &ORBIT_MODEL_CENTRE, None, None);
+}
+
 /// The `orbit-origin` figure of `docs/design/preferences/figures`.
 pub fn paint_orbit_origin(p: &Painter, rect: Rect) {
     paint(p, rect, &ORBIT_ORIGIN, None, None);
@@ -4451,6 +4547,7 @@ pub const FIGURES: &[(&str, [f32; 2], fn(&Painter, Rect))] = &[
     ("navigator-axes", NAVIGATOR_AXES.size, paint_navigator_axes),
     ("orbit-centre", ORBIT_CENTRE.size, paint_orbit_centre),
     ("orbit-cursor", ORBIT_CURSOR.size, paint_orbit_cursor),
+    ("orbit-model-centre", ORBIT_MODEL_CENTRE.size, paint_orbit_model_centre),
     ("orbit-origin", ORBIT_ORIGIN.size, paint_orbit_origin),
     ("quick-measure", QUICK_MEASURE.size, paint_quick_measure),
     ("select-bodies", SELECT_BODIES.size, paint_select_bodies),
