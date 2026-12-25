@@ -1375,6 +1375,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         kept_faces: _,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
+        // Informational metadata: no feature's geometry depends on it.
+        body_metadata: _,
         // Display only: no feature's geometry depends on it.
         edgeless_bodies: _,
         triangle_edge_bodies: _,
@@ -1524,6 +1526,8 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         link_threads,
         require_sheet_faces,
         profile_frame,
+        // Informational metadata: no feature's geometry depends on it.
+        metadata: _,
         kind,
     } = a;
     *id == b.id

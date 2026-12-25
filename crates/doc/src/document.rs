@@ -7611,6 +7611,9 @@ pub struct Feature {
     /// of the first of them (`frame_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
+    /// Typed object metadata attached to this feature, sketch, or construction datum (#23211).
+    #[serde(default, skip_serializing_if = "crate::MetadataMap::is_empty")]
+    pub metadata: crate::MetadataMap,
     #[serde(flatten)]
     pub kind: FeatureKind,
 }
@@ -8440,6 +8443,9 @@ pub struct Document {
     /// What a body looks like to a simulator, by body name; a body not listed is `Auto`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub collision_shapes: std::collections::BTreeMap<String, CollisionShape>,
+    /// Typed object metadata per body, by body name (#23211).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub body_metadata: std::collections::BTreeMap<String, crate::MetadataMap>,
     /// Bodies drawn without their edge lines (by body name), whatever the visual style: an
     /// overlay such as a thin label on a plate. Every other body draws them as the style says.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -9173,6 +9179,7 @@ impl Document {
             materials: Default::default(),
             file_materials: Default::default(),
             collision_shapes: Default::default(),
+            body_metadata: Default::default(),
             edgeless_bodies: Default::default(),
             triangle_edge_bodies: Default::default(),
             massless_bodies: Default::default(),
@@ -9284,6 +9291,7 @@ impl Document {
         remap_body_map(&mut self.materials, pairs);
         remap_body_map(&mut self.file_materials, pairs);
         remap_body_map(&mut self.collision_shapes, pairs);
+        remap_body_map(&mut self.body_metadata, pairs);
         remap_body_set(&mut self.edgeless_bodies, pairs);
         remap_body_set(&mut self.triangle_edge_bodies, pairs);
         remap_body_set(&mut self.massless_bodies, pairs);
@@ -9671,6 +9679,7 @@ impl Document {
             print_faces,
             plugin_screens,
             collision_shapes,
+            body_metadata,
             edgeless_bodies,
             triangle_edge_bodies,
             massless_bodies,
@@ -9765,6 +9774,7 @@ impl Document {
             && *print_faces == other.print_faces
             && *plugin_screens == other.plugin_screens
             && *collision_shapes == other.collision_shapes
+            && *body_metadata == other.body_metadata
             && *edgeless_bodies == other.edgeless_bodies
             && *triangle_edge_bodies == other.triangle_edge_bodies
             && *massless_bodies == other.massless_bodies
@@ -9808,21 +9818,24 @@ impl Document {
     /// compared and copied here, and nowhere else.
     fn with_part_properties_of(&self, other: &Document) -> Option<Document> {
         let same = self.metadata == other.metadata
+            && self.body_metadata == other.body_metadata
             && self
                 .components
                 .iter()
                 .zip(&other.components)
                 .all(|(c, o)| c.metadata == o.metadata && c.properties == o.properties && c.name_split == o.name_split)
-            && self.occurrences.iter().zip(&other.occurrences).all(|(c, o)| c.bom_type == o.bom_type)
+            && self.occurrences.iter().zip(&other.occurrences).all(|(c, o)| c.bom_type == o.bom_type && c.metadata == o.metadata)
+            && self.features.iter().zip(&other.features).all(|(a, b)| a.metadata == b.metadata)
             && self.assembly.item_numbers == other.assembly.item_numbers;
         if same {
             return None;
         }
         let mut out = self.clone();
         out.metadata.clone_from(&other.metadata);
+        out.body_metadata.clone_from(&other.body_metadata);
         out.assembly.item_numbers.clone_from(&other.assembly.item_numbers);
         out.drawings.clone_from(&other.drawings);
-        // Paired by position: if the components or placements themselves differ, so do the designs.
+        // Paired by position: if the components, placements or features themselves differ, so do the designs.
         for (c, o) in out.components.iter_mut().zip(&other.components) {
             c.metadata.clone_from(&o.metadata);
             c.properties.clone_from(&o.properties);
@@ -9830,8 +9843,42 @@ impl Document {
         }
         for (c, o) in out.occurrences.iter_mut().zip(&other.occurrences) {
             c.bom_type = o.bom_type;
+            c.metadata.clone_from(&o.metadata);
+        }
+        for (a, b) in out.features.iter_mut().zip(&other.features) {
+            a.metadata.clone_from(&b.metadata);
         }
         Some(out)
+    }
+
+    /// Unified read view of metadata on any supported object target (#23211).
+    ///
+    /// Legacy `document.metadata` and `component.metadata` are converted on read via
+    /// [`crate::Metadata::to_metadata_map`], preserving namespaced JSON entries.
+    /// Returns `None` if the target component, occurrence, or feature does not exist.
+    /// For [`crate::MetadataTarget::Body`], returns an empty map when the body has no metadata yet.
+    pub fn object_metadata(&self, target: &crate::MetadataTarget) -> Option<crate::MetadataMap> {
+        match target {
+            crate::MetadataTarget::Design => Some(self.metadata.to_metadata_map()),
+            crate::MetadataTarget::Component(id) => {
+                if *id == 0 {
+                    Some(self.metadata.to_metadata_map())
+                } else {
+                    self.components.iter().find(|c| c.id == *id).map(|c| c.metadata.to_metadata_map())
+                }
+            }
+            crate::MetadataTarget::Occurrence(id) => self.occurrences.iter().find(|o| o.id == *id).map(|o| o.metadata.clone()),
+            crate::MetadataTarget::Body(name) => Some(self.body_metadata.get(name).cloned().unwrap_or_default()),
+            crate::MetadataTarget::Feature(id) => self.feature(*id).map(|f| f.metadata.clone()),
+        }
+    }
+
+    /// Effective metadata for an occurrence: its component's metadata overridden by any entries
+    /// set directly on the occurrence. Returns `None` if the occurrence does not exist.
+    pub fn effective_occurrence_metadata(&self, occurrence_id: u64) -> Option<crate::MetadataMap> {
+        let occ = self.occurrences.iter().find(|o| o.id == occurrence_id)?;
+        let base = self.object_metadata(&crate::MetadataTarget::Component(occ.component)).unwrap_or_default();
+        Some(occ.metadata.merged_over(&base))
     }
 
     /// Only appearances (body, face and component looks) changed: evaluation never reads them, so
@@ -10816,6 +10863,7 @@ impl Document {
             requested_kept_names: Vec::new(),
             split_names: Vec::new(),
             profile_frame: None,
+            metadata: Default::default(),
             kind,
         };
         self.place_feature(f);

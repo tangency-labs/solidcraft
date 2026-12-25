@@ -647,7 +647,7 @@ script_fields! {
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, plane_extents, view_frame, plugin_data, render,
-        bend_notes, plugin_screens, file_materials,
+        bend_notes, plugin_screens, file_materials, body_metadata,
     ],
     other: [
         // File, load, naming and allocation state.
@@ -677,7 +677,7 @@ script_fields! {
 script_fields! {
     solidcraft_doc::Occurrence,
     handled: [id, component, parent, name, transform, grounded],
-    reported: [bom_type],
+    reported: [bom_type, metadata],
     other: [base_transform, expressed_moves],
 }
 script_fields! {
@@ -737,6 +737,8 @@ fn timeline_steps(
         (doc.bend_notes.is_empty(), "bend notes (sheet.bend_notes.add)"),
         (doc.plugin_screens.is_empty(), "live-canvas plugin screens (plugin.screen)"),
         (doc.file_materials.is_empty(), "materials the imported files gave their bodies"),
+        (doc.body_metadata.is_empty(), "body metadata"),
+        (doc.occurrences.iter().all(|o| o.metadata.is_empty()), "occurrence metadata"),
     ] {
         if !empty {
             omitted.push(what.to_string());

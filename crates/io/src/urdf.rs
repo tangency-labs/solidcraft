@@ -3164,6 +3164,7 @@ mod tests {
                 grounded: false,
                 bom_type: None,
                 expressed_moves: Vec::new(),
+                metadata: solidcraft_doc::MetadataMap::default(),
             });
         }
         let corners = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(40.0, 20.0, 10.0), Vec3::new(0.0, 20.0, 10.0)];
@@ -3193,6 +3194,7 @@ mod tests {
                 grounded: false,
                 bom_type: None,
                 expressed_moves: Vec::new(),
+                metadata: solidcraft_doc::MetadataMap::default(),
             });
         }
         let pkg = urdf(&doc, &ModelState::default(), "robot", &UrdfOptions::default()).unwrap();

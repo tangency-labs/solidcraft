@@ -173,6 +173,7 @@ fn occurrence(id: u64, component: u64, parent: u64, grounded: bool) -> Occurrenc
         grounded,
         bom_type: None,
         expressed_moves: Vec::new(),
+        metadata: solidcraft_doc::MetadataMap::default(),
     }
 }
 
