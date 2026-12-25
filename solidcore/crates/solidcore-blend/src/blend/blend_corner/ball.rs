@@ -59,7 +59,7 @@ use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverType, FilletSurf
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, CornerInput, CornerStep, FilletSetUp, SolverFailure};
-use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::krawczyk::{contraction, k_operator};
 use crate::intersect::surface_intersector::p1::SrfIndex;
 use crate::kernel::Kernel;
@@ -69,6 +69,7 @@ use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceDat
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
 use crate::surface::ball_patch::BallPatch;
 use crate::surface::procedural_blend::corner::CornerDefinition;
 use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
@@ -1343,14 +1344,24 @@ fn fan_centre(dirs: &[Vec3; 3]) -> Option<Vec3> {
 ///
 /// # Errors
 ///
-/// Those of the far side's unit vectors and of the net's check; an unported or cancelled call.
+/// Those of the far side's unit vectors, of the net's construction (but
+/// [`BlendFailure::BallTriangleNotOnePatch`], the answer `false`) and of its check.
 fn is_sound_patch(dirs: &[Vec3; 3]) -> Result<bool> {
     if !far_side(dirs, 0)?.is_some_and(|far| far.is_one_arc()) {
         return Ok(false);
     }
-    // (a triangle whose net has a weight that is not positive is no patch either)
-    let Some((net, _, _)) = ignored(ball_triangle_patch(Point3::ZERO, 1.0, dirs, 0, false))? else {
-        return Ok(false);
+    // (a triangle whose net has a weight no surface takes is no patch either)
+    let (net, _, _) = match ball_triangle_patch(Point3::ZERO, 1.0, dirs, 0, false) {
+        Ok(patch) => patch,
+        Err(e)
+            if matches!(
+                e.blend_failure(),
+                Some(BlendFailure::BallTriangleNotOnePatch { .. })
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
     };
     let (_, row, points) = net.control_points()?;
     let points: Vec<Point3> = points.iter().map(|p| p.to_euclid()).collect();
@@ -1469,7 +1480,8 @@ pub(crate) fn ball_triangle_patch(
         let i = if reverse_s { 4 - ii } else { ii };
         for j in 0..=2 {
             let wij = h4.at(i, j);
-            if wij <= EFF_ZERO {
+            // (the range a surface's weights must keep to, or its construction refuses the net)
+            if !(WEIGHT_MIN..=WEIGHT_MAX).contains(&wij) {
                 return Err(not_one_patch());
             }
             let off = (e1 * (2.0 * ut.at(i, j)) + e2 * (2.0 * vt.at(i, j)) + e3 * h3.at(i, j))
