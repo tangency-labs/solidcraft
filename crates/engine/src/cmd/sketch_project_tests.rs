@@ -4395,7 +4395,7 @@ fn project_to_surface_from_a_sketch_touching_a_sphere_keeps_the_whole_line() {
         let unit = 1.09f64.sqrt() / r;
         let (d, a, b) = (0.11 / unit, -0.36 / unit, 0.73 / unit);
         let rho = (r * r - d * d).sqrt();
-        let length = rho * ((b / rho).asin() - (a / rho).asin());
+        let length = rho * ((b / rho).det_asin() - (a / rho).det_asin());
         for (hollow, plane, side) in [
             (false, "XY", r),
             (false, "XY", -r),
@@ -4432,7 +4432,7 @@ fn project_to_surface_from_a_sketch_touching_a_sphere_keeps_the_whole_line() {
 /// at y = √5, its level one as an arc 6 asin(2/3) long.
 #[test]
 fn project_to_surface_lands_the_edges_of_a_rail_touching_a_thin_pin() {
-    for (edge, length) in [([2.0, 3.0, 15.0], 20.0), ([0.5, 3.0, 5.0], 6.0 * (2.0f64 / 3.0).asin())] {
+    for (edge, length) in [([2.0, 3.0, 15.0], 20.0), ([0.5, 3.0, 5.0], 6.0 * (2.0f64 / 3.0).det_asin())] {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius":3, "height":50, "body_name":"Pin"}));
         run(&mut s, "solid.box", json!({"corner":[-2,3,5], "length":4, "width":2, "height":20, "operation":"new", "body_name":"Rail"}));
