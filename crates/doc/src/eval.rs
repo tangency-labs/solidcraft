@@ -26695,6 +26695,42 @@ pub fn edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &Featur
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
+/// The point a Pattern on Path along a body's edges starts nearest, and whether the end that
+/// gives is a guess. That is the first saved point while it lies on its edge. Once it does not, it
+/// is where the edge's name moves it (the point the window shows), which says which end of a chain
+/// is meant when the first pick is on an end edge. It cannot for a single edge, whose moved point
+/// is its middle, so there the saved point stands.
+fn pattern_path_start(
+    doc: &Document,
+    st: &ModelState,
+    comp: u64,
+    body: &crate::BodyName,
+    edges: &[crate::Position],
+    names: &[String],
+) -> (Vec3, bool) {
+    let points: Vec<Vec3> = crate::plain(edges);
+    let Some(saved) = points.first().copied() else { return (Vec3::new(f64::NAN, f64::NAN, f64::NAN), false) };
+    let Ok(b) = edge_path_body(doc, st, comp, body) else { return (saved, false) };
+    let named = path_points_by_name(&b, &points, names);
+    let Some(moved) = named.first().copied().filter(|p| *p != saved) else { return (saved, false) };
+    if points.len() == 1 {
+        return (saved, true);
+    }
+    let Ok(chain) = kernel::chain(&b.body, &named) else { return (saved, true) };
+    let first = kernel::chain(&b.body, &[moved]).ok().and_then(|c| c.first().map(|(edge, _)| *edge));
+    let at_an_end = [chain.first(), chain.last()].iter().any(|end| end.map(|(edge, _)| *edge) == first);
+    (moved, !at_an_end || kernel::chain_closes(&b.body, &chain))
+}
+
+/// The note on a Pattern on Path whose start is a guess ([`pattern_path_start`]).
+fn warn_guessed_path_start(doc: &Document, st: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    let FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_body: Some(body), path_edges, .. }, .. } = &f.kind else { return };
+    if pattern_path_start(doc, st, f.component, body, path_edges, &f.edge_names).1 {
+        let note = "The path's first pick is no longer on its edge, so which end the copies start from is a guess: pick the path again.";
+        append_warning(warning, note.into());
+    }
+}
+
 /// The points of a path on a body's edges, each moved onto the edge its stored name finds on `b`
 /// now (#35212): an edge that an earlier feature moved, further than a pick reaches, is still the
 /// edge the path follows. A point whose name is missing or finds no edge stays where it is, as the
@@ -29618,7 +29654,7 @@ fn source_pattern_transforms(
             // polylines. Copies turn about the normal of the plane the path lies in.
             let (mut segs, normal) = match path_body {
                 Some(body) => {
-                    let start = path_edges.first().map(|p| p.0).unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN));
+                    let (start, _) = pattern_path_start(doc, st, component, body, path_edges, path_names);
                     let segs = kernel::PathSeg::flattened(&edge_path_segments(doc, st, component, body, path_edges, path_names, start, None)?);
                     let normal = kernel::path_plane_normal(&segs, 1e-6);
                     if *orient && normal.is_none() {
@@ -39455,6 +39491,7 @@ fn eval_feature_kind(
             if body_name_template.is_some() && (is_comp_pattern || *join) {
                 return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
             }
+            warn_guessed_path_start(doc, st, f, warning);
             // Component placements are reconciled on the document after evaluation (#12116).
             if is_comp_pattern {
                 if *join {
