@@ -65,7 +65,7 @@ pub fn touching_cavities_apart(k: &mut Kernel, b: &Brep) -> Result<Option<Brep>>
             return Ok(None);
         }
     }
-    let mut extracted = Vec::with_capacity(hollows.len());
+    let mut extracted = Vec::new();
     for part in hollows {
         let region = copy.add_region_record(Region::new())?;
         copy.region_mut(region)?.set_is_void(1);
