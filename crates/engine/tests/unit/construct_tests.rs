@@ -1173,7 +1173,10 @@ fn principal_axes_across_a_cylinder_are_told_to_be_free() {
     for (name, number) in [("Axis 2", 2), ("Axis 3", 3)] {
         let (error, warning) = step_notes(&s, name);
         assert_eq!(error, None);
-        assert!(warning.as_ref().is_some_and(|w| w.contains(&format!("does not fix the direction of principal axis {number}"))), "{name}: {warning:?}");
+        assert!(
+            warning.as_ref().is_some_and(|w| w.contains(&format!("does not fix the direction of principal axis {number}"))),
+            "{name}: {warning:?}"
+        );
     }
     as_properties(&mut s, json!(["Rod"]), ["Axis 1", "Axis 2", "Axis 3"]);
 }

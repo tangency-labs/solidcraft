@@ -7206,6 +7206,56 @@ fn a_point_at_the_center_of_mass_takes_the_selected_bodies_and_reopens_with_them
     assert_eq!(h.app.session.doc.features.last().unwrap().id, id, "the same step");
 }
 
+/// #36623: Axis Along Principal Axis makes the axis its Axis row names, or all three in one undo
+/// step. Each reopens as the axis it is.
+#[test]
+fn a_principal_axis_is_chosen_in_its_window_and_reopens_as_that_axis() {
+    use crate::dialogs::Kind;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+    let block = Sel::Body { name: "Block".into() };
+    let axes = |h: &crate::scenario::Harness| -> Vec<Vec3> {
+        solidcraft_engine::view::construction_axes(&h.app.session).into_iter().map(|a| a.3 * (1.0 / a.3.len())).collect()
+    };
+    let pick = |h: &mut crate::scenario::Harness, axis: usize| {
+        h.app.session.selection = vec![block.clone()];
+        h.app.start("construct.axis.principal");
+        h.frames(2);
+        assert!(h.widget("Principal axis 1").is_some(), "its Axis row");
+        match &mut h.app.dialog.as_mut().expect("the axis's form").kind {
+            Kind::Construct { which, .. } => {
+                assert_eq!(*which, Some(1), "axis 1 until another is chosen");
+                *which = Some(axis);
+            }
+            other => panic!("{other:?}"),
+        }
+        h.frames(2);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    };
+    pick(&mut h, 3);
+    assert_eq!(axes(&h), [Vec3::Z]);
+    let undo = h.app.session.undo.len();
+    pick(&mut h, 0);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "three axes, one undo step");
+    assert_eq!(axes(&h), [Vec3::Z, Vec3::X, Vec3::Y, Vec3::Z]);
+
+    let before = h.app.session.doc.to_json();
+    let made: Vec<u64> = h.app.session.doc.features.iter().rev().take(3).map(|f| f.id).collect();
+    for (id, axis) in made.into_iter().rev().zip(1..) {
+        h.app.edit_feature(id);
+        h.frames(2);
+        let d = h.app.dialog.as_ref().expect("the axis's form opens again");
+        assert!(matches!(&d.kind, Kind::Construct { command: "construct.axis.principal", which: Some(n), .. } if *n == axis), "{axis}: {:?}", d.kind);
+        assert_eq!(d.items(), std::slice::from_ref(&block));
+        assert!(h.widget("All three axes").is_none(), "a step is one axis");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.to_json(), before, "OK unchanged changes nothing");
+    }
+}
+
 /// A point taken out of a reopened Point at Average of Points leaves the average.
 #[test]
 fn point_average_edit_drops_a_removed_point() {

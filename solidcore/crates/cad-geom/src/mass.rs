@@ -57,10 +57,17 @@ pub fn faceted_area_properties(
 /// densities far below 1e-300 do not underflow the weights to zero. `None` where they weigh
 /// nothing together (no body, no volume) or the result is not finite.
 pub fn weighted_center(bodies: &[(f64, f64, Vec3)]) -> Option<Vec3> {
-    let top = bodies.iter().map(|&(_, density, _)| density).fold(0.0f64, f64::max);
+    let top = bodies
+        .iter()
+        .map(|&(_, density, _)| density)
+        .fold(0.0f64, f64::max);
     let (mut mass, mut moment) = (0.0, Vec3::ZERO);
     for &(volume, density, center) in bodies {
-        let weight = if top > 0.0 { volume * (density / top) } else { volume };
+        let weight = if top > 0.0 {
+            volume * (density / top)
+        } else {
+            volume
+        };
         mass += weight;
         moment += center * weight;
     }
@@ -85,21 +92,33 @@ pub fn shifted_inertia(inertia: &[[f64; 3]; 3], mass: f64, d: Vec3) -> [[f64; 3]
 /// [`weighted_center`] weighs them, each given as its volume, its density, its own centre of mass
 /// and its inertia about that centre at unit density: that centre and the tensor, which is for
 /// densities over the largest one. `None` where they weigh nothing or a result is not finite.
-pub fn weighted_inertia(bodies: &[(f64, f64, Vec3, [[f64; 3]; 3])]) -> Option<(Vec3, [[f64; 3]; 3])> {
-    let weighed: Vec<_> = bodies.iter().map(|&(volume, density, center, _)| (volume, density, center)).collect();
+pub fn weighted_inertia(
+    bodies: &[(f64, f64, Vec3, [[f64; 3]; 3])],
+) -> Option<(Vec3, [[f64; 3]; 3])> {
+    let weighed: Vec<_> = bodies
+        .iter()
+        .map(|&(volume, density, center, _)| (volume, density, center))
+        .collect();
     let center = weighted_center(&weighed)?;
     let top = bodies.iter().map(|b| b.1).fold(0.0f64, f64::max);
     let mut sum = [[0.0f64; 3]; 3];
     for (volume, density, own, inertia) in bodies {
         let share = if top > 0.0 { density / top } else { 1.0 };
-        let about = shifted_inertia(&inertia.map(|row| row.map(|x| x * share)), volume * share, *own - center);
+        let about = shifted_inertia(
+            &inertia.map(|row| row.map(|x| x * share)),
+            volume * share,
+            *own - center,
+        );
         for (row, add) in sum.iter_mut().zip(about) {
             for (cell, x) in row.iter_mut().zip(add) {
                 *cell += x;
             }
         }
     }
-    sum.iter().flatten().all(|x| x.is_finite()).then_some((center, sum))
+    sum.iter()
+        .flatten()
+        .all(|x| x.is_finite())
+        .then_some((center, sum))
 }
 
 /// Volume and centroidal inertia of a uniformly filled triangle mesh at unit density.
@@ -225,7 +244,9 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{closed_mesh_mass_properties, closed_surface_volume, weighted_center, weighted_inertia};
+    use super::{
+        closed_mesh_mass_properties, closed_surface_volume, weighted_center, weighted_inertia,
+    };
     use cad_values::Vec3;
 
     /// Two 20 mm cubes 80 mm apart: midway at one density, (10·1 + 90·2)/3 = 63.333 with the far
@@ -234,14 +255,21 @@ mod tests {
     #[test]
     fn the_centre_of_two_cubes_follows_their_densities() {
         let at = |near: f64, far: f64| {
-            weighted_center(&[(8000.0, near, Vec3::new(10.0, 10.0, 10.0)), (8000.0, far, Vec3::new(90.0, 10.0, 10.0))]).unwrap()
+            weighted_center(&[
+                (8000.0, near, Vec3::new(10.0, 10.0, 10.0)),
+                (8000.0, far, Vec3::new(90.0, 10.0, 10.0)),
+            ])
+            .unwrap()
         };
         assert!(at(7.85, 7.85).dist(Vec3::new(50.0, 10.0, 10.0)) < 1e-12);
         assert!(at(2.7, 5.4).dist(Vec3::new(190.0 / 3.0, 10.0, 10.0)) < 1e-12);
         assert!(at(1e-307, 2e-307).dist(Vec3::new(190.0 / 3.0, 10.0, 10.0)) < 1e-9);
         assert_eq!(weighted_center(&[]), None);
         assert_eq!(weighted_center(&[(0.0, 7.85, Vec3::X)]), None);
-        assert_eq!(weighted_center(&[(f64::MAX, 7.85, Vec3::new(90.0, 0.0, 0.0))]), None);
+        assert_eq!(
+            weighted_center(&[(f64::MAX, 7.85, Vec3::new(90.0, 0.0, 0.0))]),
+            None
+        );
     }
 
     /// A 40 × 20 × 10 mm block weighed as two 20 mm halves has the block's own tensor,
@@ -252,12 +280,20 @@ mod tests {
     fn the_inertia_of_two_halves_is_that_of_the_whole() {
         let own = |a: f64, b: f64, c: f64| {
             let v = a * b * c / 12.0;
-            [[v * (b * b + c * c), 0.0, 0.0], [0.0, v * (a * a + c * c), 0.0], [0.0, 0.0, v * (a * a + b * b)]]
+            [
+                [v * (b * b + c * c), 0.0, 0.0],
+                [0.0, v * (a * a + c * c), 0.0],
+                [0.0, 0.0, v * (a * a + b * b)],
+            ]
         };
         let half = own(20.0, 20.0, 10.0);
         let at = |x: f64| Vec3::new(x, 0.0, 0.0);
         for density in [7.85, 1e-307] {
-            let (center, sum) = weighted_inertia(&[(4000.0, density, at(10.0), half), (4000.0, density, at(30.0), half)]).unwrap();
+            let (center, sum) = weighted_inertia(&[
+                (4000.0, density, at(10.0), half),
+                (4000.0, density, at(30.0), half),
+            ])
+            .unwrap();
             assert!(center.dist(at(20.0)) < 1e-12);
             let whole = own(40.0, 20.0, 10.0);
             for (row, want) in sum.iter().zip(whole) {
@@ -266,13 +302,18 @@ mod tests {
                 }
             }
         }
-        let (center, sum) = weighted_inertia(&[(4000.0, 2.0, at(10.0), half), (4000.0, 4.0, at(30.0), half)]).unwrap();
+        let (center, sum) =
+            weighted_inertia(&[(4000.0, 2.0, at(10.0), half), (4000.0, 4.0, at(30.0), half)])
+                .unwrap();
         assert!(center.dist(at(70.0 / 3.0)) < 1e-12);
         assert!((sum[0][0] - 1.5 * half[0][0]).abs() < 1e-6, "{sum:?}");
         let far = 2000.0 * (40.0f64 / 3.0).powi(2) + 4000.0 * (20.0f64 / 3.0).powi(2);
         assert!((sum[1][1] - 1.5 * half[1][1] - far).abs() < 1e-6, "{sum:?}");
         assert_eq!(weighted_inertia(&[]), None);
-        assert_eq!(weighted_inertia(&[(1.0, 1.0, Vec3::ZERO, [[f64::NAN; 3]; 3])]), None);
+        assert_eq!(
+            weighted_inertia(&[(1.0, 1.0, Vec3::ZERO, [[f64::NAN; 3]; 3])]),
+            None
+        );
     }
 
     /// The unit cube from (1, 2, 3), as twelve outward triangles.
