@@ -2783,6 +2783,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
     }
     .located_with(Some(path), checked.chain.clone());
+    // Bodies of links whose saved record is refused, read from the linked designs instead.
+    let as_saved = opened.doc.clone();
+    linked.extend(super::component_link::read_refused_bodies_again(&mut opened, which));
+    let read_again = !std::sync::Arc::ptr_eq(&as_saved, &opened.doc);
+    drop(as_saved);
     // A kept model this open did not take (one kept under another check mode) is no reason to
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
@@ -2795,10 +2800,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
-    let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
+    // Nor is one of bodies the file does not hold.
+    let keep = kept.filter(|_| !rebuild && !read_again).and_then(|kept| kept.prepare(&opened));
     // The pieces a join of an older design split a body into, named as that design has them. One
     // taken as saved is looked at when its rebuild ends.
-    let mut opened = opened;
     if !rebuild && opened.doc.has_names_to_settle() {
         read_stale(&mut file.stale, &mut unread);
         linked.extend(super::piece_names::settle(&mut opened, file.stale.as_ref()));
