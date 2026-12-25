@@ -4724,6 +4724,45 @@ mod tests {
             );
         }
     }
+    /// Two open boxes with 80 degrees between them weld to a full solid, neither turned inside out.
+    /// 41402.495 mm³ is the volume released versions give this elbow (the review of #40591).
+    #[test]
+    fn weld_of_two_open_boxes_at_a_sharp_angle_keeps_its_volume() {
+        let (sin, cos) = cad_geom::det::sin_cos(40.0_f64.to_radians());
+        let mut s = Session::default();
+        let mut open_box = |side: f64| {
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,30,60],"segments":[1,1,1],"levels":1})).unwrap();
+            let end = {
+                let cage = &s.forms_prototype.as_ref().unwrap().cage;
+                cage.faces.iter().position(|f| f.iter().all(|&v| cage.points[v].z < 0.0)).unwrap()
+            };
+            s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[end]})).unwrap();
+            // The open end's middle at (side, 0, 0), the box running away along (side sin, 0, cos).
+            let (ids, positions): (Vec<usize>, Vec<[f64; 3]>) = s
+                .forms_prototype
+                .as_ref()
+                .unwrap()
+                .cage
+                .points
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, [side + cos * p.x + side * sin * (p.z + 30.0), p.y, cos * (p.z + 30.0) - side * sin * p.x]))
+                .unzip();
+            s.execute("form.prototype.set_vertices", &json!({"vertices": ids, "positions": positions})).unwrap();
+            let edge = opening(&s.forms_prototype.as_ref().unwrap().cage);
+            (edge, (side < 0.0).then(|| s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].clone()))
+        };
+        let (second_edge, feature) = open_box(-1.0);
+        let (first_edge, _) = open_box(1.0);
+        s.execute("form.prototype.weld", &json!({"other":{"kind":"feature","feature":feature},"first_edge":first_edge,"second_edge":second_edge}))
+            .unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        assert_eq!(s.model.state().bodies.len(), 1);
+        let body = &s.model.state().bodies[0].body;
+        assert!(!body.is_surface() && body.validity().is_empty(), "{:?}", body.validity());
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - 41402.495).abs() < 0.01, "{volume}");
+    }
     #[test]
     fn weld_refuses_to_merge_distinct_body_pattern_inputs() {
         let mut s = Session::default();
