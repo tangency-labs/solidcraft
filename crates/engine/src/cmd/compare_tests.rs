@@ -168,7 +168,7 @@ fn a_map_colours_a_tilted_sheet_evenly() {
     };
     let widest = mesh.triangles.iter().map(widest).fold(0.0, f64::max);
     assert!(widest < 2.0, "no triangle spans more than a twentieth of the colours: {widest}");
-    let mode = s.analysis_mode(&Default::default());
+    let mode = s.analysis_mode();
     assert_eq!(mode, Some(solidcraft_viewport::AnalysisMode::Distance { low: -0.4, high: 0.4 }));
 }
 
