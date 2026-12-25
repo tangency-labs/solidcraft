@@ -361,7 +361,8 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// taken only where it has all of the blend that the one before it has in front of its other face,
 /// but for what stands over the open bores of that face ([`lacks_blend_of`]). And where a face's
 /// blend would have rolled on over a round the other face runs into ([`CarriedFace::past_turn`])
-/// and is refused for a hole or pin it would remove ([`CarryOnOps::loses_a_feature`]), the other
+/// and is refused for a hole or pin it would remove ([`CarryOnOps::loses_a_feature`]) that is not
+/// on the carried face itself ([`CarriedFace::rolls_on_over`]), the other
 /// face isn't tried: its blend would be cut off at that round's edge, a flat ledge between the two
 /// (solidcraft#38739). `Ok(None)` where no face builds and none failed at a later step.
 ///
@@ -402,7 +403,11 @@ pub fn carry_on<O: CarryOnOps>(
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
         let rounded = blend(&carried).map_err(|refused| {
-            rolls_on.set(rolls_on.get() || c.past_turn && ops.loses_a_feature(&refused));
+            rolls_on.set(
+                rolls_on.get()
+                    || ops.loses_a_feature(&refused)
+                        && c.rolls_on_over(&super::band_features_lost()),
+            );
             None
         })?;
         let rolled_onto_other = ops

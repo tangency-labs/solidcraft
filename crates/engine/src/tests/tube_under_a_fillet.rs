@@ -429,6 +429,27 @@ fn a_low_step_s_rounds_over_a_hole_in_its_wall_are_refused() {
     }
 }
 
+/// A hole in the floor before the step is no hole in the way of the round rolled on over the top one:
+/// both rounds build beside it, the hole's column cut from them. The volume is the section times its
+/// length less that column, integrated apart from the kernel.
+#[test]
+fn a_low_step_s_rounds_beside_a_hole_in_the_floor_build() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 10], [7.935, 10], [7.935, 17.273], [30, 17.273], [30, 0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "operation": "new", "body_name": "P"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 1.331, "height": 60, "base": [23.422, 5.457, 5.336], "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}),
+    );
+    for edge in [[2.0, 7.935, 17.273], [2.0, 7.935, 10.0]] {
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 3.999}));
+    }
+    assert!((volume(&mut s) - 13782.816584).abs() < 1e-5, "{}", volume(&mut s));
+}
+
 /// The same on its side: a tread 5.36 wide before a wall, its front edge rounded by 4.55, and a blind
 /// hole in the tread that comes out partly in that round. The round at the wall's foot closed it.
 /// It is refused; with the hole cut last the part builds.

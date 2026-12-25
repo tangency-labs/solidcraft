@@ -728,20 +728,22 @@ type FailedStep = (&'static str, String, Option<KernelError>);
 /// Whether the round of the edge at `pick` was refused with `e` for a hole or a pin it would lose
 /// ([`crate::failure::round_loses_a_feature`]) and rolls on over a round that one of the edge's
 /// faces runs into ([`solidcore_ops::CarriedFace::past_turn`]). SMLib then built the whole round but
-/// for that hole, and one with a face carried on loses the hole too or is cut off where the flat
+/// for that hole, which is not on the face to carry on ([`solidcore_ops::CarriedFace::rolls_on_over`]),
+/// and one with a face carried on loses the hole too or is cut off where the flat
 /// face ends (solidcraft#38739), so `e` stands. The record of `e`'s code stays as it was.
 fn closes_a_hole_rolled_onto(e: &KernelError, body: &Body, pick: Vec3, reach: f64) -> bool {
     let code = crate::failure::code_for(e);
     if !code.as_ref().is_some_and(crate::failure::round_loses_a_feature) {
         return false;
     }
+    let lost = solidcore_ops::band_features_lost();
     let rolls_on = || {
         let (picked, _) = crate::blend_smlib::picked_edges(body, &[pick]).ok()?;
         let [edge] = picked.as_slice() else { return None };
         let form = body.ops_body()?;
         let (ops, order) = &*form;
         let found = solidcore_ops::carried_faces_ordered(ops, order, *edge, reach).ok()?;
-        Some(found.iter().any(|c| c.past_turn))
+        Some(found.iter().any(|c| c.rolls_on_over(&lost)))
     };
     let rolls_on = rolls_on().unwrap_or(false);
     crate::failure::remember(e.clone(), code);

@@ -49,6 +49,19 @@ pub enum BandFeatureKind {
     Boss,
 }
 
+thread_local! {
+    /// What [`band_features_lost`] gives.
+    static LOST: std::cell::RefCell<Vec<[f64; 3]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where the holes and bosses stand (the middle of each one's rim) that the last round of this
+/// thread refused with [`Error::BandFeatureLost`] would have removed: all of them, where the
+/// error names one.
+#[must_use]
+pub fn band_features_lost() -> Vec<[f64; 3]> {
+    LOST.with(|l| l.borrow().clone())
+}
+
 /// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
 /// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
 /// when no island reaches into a band, for the caller to blend as before.
@@ -209,11 +222,20 @@ pub(super) fn round_over(
         }
         Ok(lost)
     };
-    let refused = |kind, at: Point3| Error::BandFeatureLost {
-        kind,
-        at: [at.x, at.y, at.z],
-    };
     let gone = lost(&plain)?;
+    let refused = |kind, at: Point3| {
+        LOST.with(|l| {
+            l.replace(
+                gone.iter()
+                    .map(|&(_, at, _)| [at.x, at.y, at.z])
+                    .collect::<Vec<_>>(),
+            )
+        });
+        Error::BandFeatureLost {
+            kind,
+            at: [at.x, at.y, at.z],
+        }
+    };
     if let Some(&(kind, at, _)) = gone.iter().find(|&&(_, _, first)| first) {
         return Err(refused(kind, at));
     }

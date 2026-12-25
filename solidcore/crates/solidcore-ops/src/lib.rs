@@ -182,6 +182,7 @@ pub mod wall_scan;
 #[cfg(test)]
 mod wall_scan_tests;
 
+pub use blend::band_features_lost;
 pub use blend::band_room;
 pub use blend::blend;
 pub use blend::blend_ordered;

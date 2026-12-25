@@ -127,6 +127,7 @@ mod apex_cone;
 mod attempt_features;
 mod ball_filled;
 mod band_features;
+pub use band_features::band_features_lost;
 mod bore_cone;
 mod carry_on;
 mod consume;
@@ -9481,6 +9482,25 @@ impl CarriedFace {
             room,
         )
         .map_err(|_| Error::Argument)
+    }
+
+    /// Whether a round of the edge that would have rolled on over the face that turns back
+    /// ([`Self::past_turn`]) was refused for a hole or pin that is not on the carried face, `lost`
+    /// where those it would have removed stand ([`band_features_lost`]): one there stands in no
+    /// way of a round with the other face carried on instead.
+    #[must_use]
+    pub fn rolls_on_over(&self, lost: &[[f64; 3]]) -> bool {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        let p = |[x, y, z]: [f64; 3]| Point3::new(x, y, z);
+        let lost: Vec<Point3> = lost.iter().copied().map(p).collect();
+        self.past_turn
+            && solidcore::blend::carried_face::any_off_plane(
+                &lost,
+                p(self.origin),
+                v(self.along),
+                v(self.across),
+                self.reach,
+            )
     }
 
     /// The space behind the other face, as far as `room` from the edge's line, where that face

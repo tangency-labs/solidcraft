@@ -173,6 +173,22 @@ pub fn slab_outline(
     Ok(Some(band(length, [start, end], -low, high)))
 }
 
+/// Whether any of `points` lies off the plane through `origin` along `along` and `across`, by more
+/// than a billionth of `reach` (at least 1e-6): a hole's or pin's place, told from one on the
+/// carried face.
+#[must_use]
+pub fn any_off_plane(
+    points: &[Point3],
+    origin: Point3,
+    along: Vec3,
+    across: Vec3,
+    reach: f64,
+) -> bool {
+    let normal = along.cross(across);
+    let tol = (reach * 1e-9).max(1e-6);
+    points.iter().any(|&p| (p - origin).dot(normal).abs() > tol)
+}
+
 /// The outline of the region past the edge's line on the other face's side of it, for a
 /// slab of outline `outline` ([`slab_outline`]) on an edge of length `length` whose ends run
 /// `ends` along the edge for each unit across it: between the slab's two ends, from the
