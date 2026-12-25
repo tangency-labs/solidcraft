@@ -116,7 +116,7 @@ use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletGeomId, FilletSolverId, FilletVertexType,
 };
 use crate::blend::fillet_intersector::FilletIntersector;
-use crate::blend::fillet_law::RoundSection;
+use crate::blend::fillet_law::{RoundSection, RunOn};
 use crate::blend::fillet_solver::p1::{
     seam_periods, wrap_closed_directions, FilletSolver, FilletSolverOps, FilletSphereSolveEnfo,
     OffsetSurfaceSlot, SeamDomain,
@@ -1644,10 +1644,83 @@ const TURN_SPANS: usize = 64;
 const TURN_TOL: f64 = 1.0e-9;
 
 /// How much of the way to a radius of 0 a falling law runs on past a curved edge's end
-/// ([`VariableRadiusFs::cap_run_on`]).
+/// before the trace stops that extension.
 const LAW_RUN_ON_SHARE: f64 = 0.9;
 
 impl VariableRadiusFs {
+    /// Pure read-only evaluation of `self.law` at `tsect`'s edge parameter (`user_doubles[0]`),
+    /// without mutating the solver's offset surfaces. Applies only to edge-based variable
+    /// fillets (`from_edgeuse`); corner solvers constructed `from_surfaces` (no edgeuses)
+    /// return `Ok(None)` so corner transitions keep their full extension.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or evaluation errors from `self.law`.
+    pub fn law_radius_at(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        if self
+            .curve_based
+            .solver
+            .edgeuses
+            .first()
+            .copied()
+            .flatten()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(&t) = tsect.user_doubles.first() else {
+            return Ok(None);
+        };
+        let [radius, _, _] = self
+            .law
+            .evaluate(t, &self.law_interval, self.law_orientation)?;
+        Ok(Some(radius))
+    }
+
+    /// Minimum positive radius allowed on a curved-support extension at `tsect`: when `tsect`
+    /// lies past an end of `law_interval` where the law falls outward, holds that end to a
+    /// tenth of its end radius (`(1 - LAW_RUN_ON_SHARE) * r_end`) without shrinking the
+    /// opposite end's run-on. Applies only to edge-based variable fillets (`from_edgeuse`).
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or unported errors from `self.law`.
+    pub fn extension_radius_floor(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        if self
+            .curve_based
+            .solver
+            .edgeuses
+            .first()
+            .copied()
+            .flatten()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(&t) = tsect.user_doubles.first() else {
+            return Ok(None);
+        };
+        let ivl = self.law_interval;
+        let (t_end, outward) = if t < ivl.min() {
+            (ivl.min(), -1.0)
+        } else if t > ivl.max() {
+            (ivl.max(), 1.0)
+        } else {
+            return Ok(None);
+        };
+        let [r_end, slope, _] = match self.law.evaluate(t_end, &ivl, self.law_orientation) {
+            Ok(values) => values,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let tol = self.curve_based.solver.approx_tol_3d;
+        if slope * outward < 0.0 && r_end > tol {
+            Ok(Some(((1.0 - LAW_RUN_ON_SHARE) * r_end).max(tol)))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Not upstream: caps how far the trace's base surface domains run on past their own
     /// (the solver's extension factor, upstream's 0.5 of each domain's size) where a variable
     /// round would run on past what it can use.
@@ -1745,8 +1818,8 @@ impl VariableRadiusFs {
                 }
             }
             // a turning edge's law: from each end where it falls outward, as far as a tenth
-            // of the end's radius
-            if turn > TURN_TOL {
+            // of the end's radius ([`RunOn::PerEnd`] stops each end in the trace instead)
+            if turn > TURN_TOL && self.law.run_on == RunOn::Held {
                 for (t, outward) in [(ivl.min(), -1.0), (ivl.max(), 1.0)] {
                     let [r, slope, _] = match self.law.evaluate(t, &ivl, self.law_orientation) {
                         Ok(values) => values,
@@ -2807,6 +2880,18 @@ impl FilletSolverOps for VariableRadiusFs {
         VariableRadiusFs::offset_radii_can_change(self)
     }
 
+    fn has_variable_radius_law(&self) -> bool {
+        self.law.run_on == RunOn::PerEnd
+    }
+
+    fn law_radius_at(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        VariableRadiusFs::law_radius_at(self, tsect)
+    }
+
+    fn extension_radius_floor(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        VariableRadiusFs::extension_radius_floor(self, tsect)
+    }
+
     /// `SmVariableRadiusFS::LoadJacobian` ([`VariableRadiusFs::load_jacobian`], which
     /// leaves the in/out offsets as they are).
     fn load_jacobian(
@@ -3013,6 +3098,11 @@ impl FilletSolverOps for ConstantDistanceFs {
         let Some(column) = num_parameters.checked_sub(1) else {
             return Ok(None);
         };
+        // a held distance and angle's first offset is a weighted radius: `station_rates` has its
+        // whole motion, this column's too
+        if self.solver.station_rates.is_some() {
+            return Ok(None);
+        }
         let [o0, _] = self.solver.orientations;
         Ok(Some((column, o0)))
     }
@@ -3620,6 +3710,11 @@ pub struct CircleBall {
     ///
     /// [`FilletSolver::chamfer`]: crate::blend::fillet_solver::p1::FilletSolver::chamfer
     pub chamfer: Option<crate::surface::procedural_blend::chamfer::ChamferDefinition>,
+    /// Whether that chamfer keeps its edge's own offset beside a curved face
+    /// ([`FilletSolver::chamfer_keeps_own_offset`]).
+    ///
+    /// [`FilletSolver::chamfer_keeps_own_offset`]: crate::blend::fillet_solver::p1::FilletSolver::chamfer_keeps_own_offset
+    pub keeps_own_offset: bool,
     /// `GetThisAngTolRad()`.
     pub ang_tol_rad: f64,
     /// A variable-radius solver's round (`static_cast<SmVariableRadiusFS *>`, 0d43b4c;
@@ -3770,7 +3865,8 @@ impl CircularCrossSectionFsg {
     /// WR-698): a ball of one radius between faces that are NURBS surfaces is the round by
     /// its definition, the order-1 section's `Build` with the rails and uv curves
     /// replaced ([`GnSectionFsg::build_given_ball`]), unless the rails or the centre line
-    /// turn at a knot (`sm_FilletCurveCorners`: the pieces are built as before), a face is
+    /// turn at a knot (`sm_FilletCurveCorners`: the pieces are built as before) or the radius
+    /// law has a corner there however slight ([`round_corners`](super::touch_circle::round_corners), not the fork's), a face is
     /// not an offset of a NURBS surface (or is a blend by its definition, unless the ball is
     /// of one radius and the face a round of one radius between NURBS faces: c5b6bb7,
     /// WR-714), the circle is
@@ -3811,9 +3907,7 @@ impl CircularCrossSectionFsg {
             rolled_on, ArcSection, GnLawRound, GnSectionFsg,
         };
         use crate::blend::fillet_section::shared_profile::SharedProfile;
-        use crate::blend::fillet_standard_solver::touch_circle::{
-            corner_angle, fillet_curve_corners,
-        };
+        use crate::blend::fillet_standard_solver::touch_circle::round_corners;
         use crate::surface::surface::SurfaceKind;
         // (not upstream: the definition is the rolling ball's; a round square to its edge
         // is the skin of its stations' circles)
@@ -3821,8 +3915,7 @@ impl CircularCrossSectionFsg {
             return Ok(None);
         }
         let [rail1, rail2] = rails;
-        let corners =
-            fillet_curve_corners(center_line, rail1, rail2, corner_angle(ball.ang_tol_rad))?;
+        let corners = round_corners(center_line, rail1, rail2, points, ball)?;
         if !corners.is_empty() {
             return Ok(None);
         }
@@ -3868,6 +3961,7 @@ impl CircularCrossSectionFsg {
         let mut radius = 0.0;
         let mut law_curves: Option<(BSplineCurve, BSplineCurve, Vec<TsectPnt>, Option<Extent1d>)> =
             None;
+        let mut constant_law_radius: Option<f64> = None;
         match (solver_type, ball.radii, ball.law.as_ref()) {
             (FilletSolverType::ConstRadius, Some([r0, r1]), _) => {
                 let above_tol = r0 > approx_tol_3d;
@@ -3976,6 +4070,19 @@ impl CircularCrossSectionFsg {
                     if !whole {
                         return Ok(None);
                     }
+                    // Record when the law is identically one positive radius so that if
+                    // normal-plane certification along the edge curve fails to certify
+                    // (e.g. near an evolute of a tightly curved continuation edge), we can
+                    // retry with the rolling-ball centre-line parameterization while
+                    // keeping the law-parameterized definition everywhere it certifies.
+                    let c = law.canonical()?;
+                    constant_law_radius = c.control_points.first().map(|p| p.x).filter(|&r0| {
+                        r0.is_finite()
+                            && r0 > approx_tol_3d
+                            && c.control_points.iter().all(|p| p.x == r0)
+                            && (c.weights.is_empty()
+                                || c.weights.iter().all(|&w| w.is_finite() && w > 0.0))
+                    });
                     law_curves = Some((leader, law, points.to_vec(), None));
                 } else {
                     let positive = |a: &TsectPnt, b: &TsectPnt| stays(t_of(a), t_of(b));
@@ -4133,8 +4240,11 @@ impl CircularCrossSectionFsg {
                 Ok(None) | Err(_) => {}
             }
         }
-        let uv = [uv_a, uv_b];
         let mut gn = GnSectionFsg::circle(arcs);
+        let shortly = ball.law.as_ref().filter(|b| b.law.proves_shortly());
+        if let Some(b) = shortly {
+            gn = gn.proving_shortly(b.law.proof_pieces_left());
+        }
         let law_round = law_curves
             .as_ref()
             .map(|(leader, law, kept, range)| GnLawRound {
@@ -4143,16 +4253,42 @@ impl CircularCrossSectionFsg {
                 points: kept,
                 range: *range,
             });
-        gn.build_given_ball(
+        let first = gn.build_given_ball(
             k,
             center_line,
-            [rail1, rail2],
+            [&mut *rail1, &mut *rail2],
             approx_tol_3d,
             bases,
-            uv,
+            [&mut *uv_a, &mut *uv_b],
             radius,
             law_round.as_ref(),
-        )
+        );
+        if let Some(b) = shortly {
+            b.law.count_proof_pieces(gn.pieces);
+        }
+        match first {
+            Err(ref e) if matches!(e.blend_failure(), Some(BlendFailure::NotCertified { .. })) => {
+                if let (Some(r0), Some(b)) = (constant_law_radius, ball.law.as_ref()) {
+                    let left = b.law.proof_pieces_left();
+                    let mut gn_const = GnSectionFsg::circle(arcs).proving_shortly(left);
+                    let second = gn_const.build_given_ball(
+                        k,
+                        center_line,
+                        [rail1, rail2],
+                        approx_tol_3d,
+                        bases,
+                        [uv_a, uv_b],
+                        r0,
+                        None,
+                    );
+                    b.law.count_proof_pieces(gn_const.pieces);
+                    second
+                } else {
+                    first
+                }
+            }
+            other => other,
+        }
     }
 }
 
@@ -4189,9 +4325,11 @@ impl super::p1::LinearCrossSectionFsg {
     ) -> Result<Option<Surface>> {
         use crate::blend::fillet_section::section::{rolled_on, GnSectionFsg};
         use crate::blend::fillet_standard_solver::touch_circle::{
-            corner_angle, fillet_curve_corners,
+            corner_angle, fillet_curve_corners, rails_fold,
         };
-        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+        use crate::surface::procedural_blend::chamfer::{
+            ChamferDefinition, ChamferSize, StationSize,
+        };
         use crate::surface::surface::SurfaceKind;
         let [rail1, rail2] = rails;
         // a centre line or a rail of no length: the stations along it are one, built as
@@ -4214,7 +4352,23 @@ impl super::p1::LinearCrossSectionFsg {
         else {
             return Ok(None);
         };
-        let rolled = [rolled_on(o1), rolled_on(o2)];
+        // a round's face, for a chamfer held at every station only: its net, where that lies
+        // within the tolerance of the round (the certificate encloses no chord on a round by its
+        // definition). There is no other way to build that chamfer (`NetNotCertified`), and one of
+        // one offset beside a round is built as before
+        let held = ball.chamfer.and_then(ChamferDefinition::station_size);
+        // a distance and an angle held at every station have no record: that chamfer's face is
+        // its net wherever it lies
+        let on_angle = matches!(held, Some(StationSize::Angle(_)));
+        let mut on_net = on_angle;
+        let held = held.is_some();
+        let rolled = [rolled_on(o1), rolled_on(o2)].map(|face| match face.kind() {
+            SurfaceKind::ProceduralBlend(round) if held && round.def.bound <= approx_tol_3d => {
+                on_net = true;
+                std::borrow::Cow::Owned(Surface::from(round.net.clone()))
+            }
+            _ => face,
+        });
         let bases = [rolled[0].as_ref(), rolled[1].as_ref()];
         let mut planes = true;
         for b in bases {
@@ -4241,17 +4395,22 @@ impl super::p1::LinearCrossSectionFsg {
         let m = center_line.evaluate_point(s0)?;
         // each face's unit normal at its foot, turned towards the centre
         let mut inward = [Vec3::ZERO; 2];
-        for (((n, face), rail), w) in inward
+        let across = [rail2.evaluate_point(s0)?, rail1.evaluate_point(s0)?];
+        for ((((n, face), rail), w), across) in inward
             .iter_mut()
             .zip(bases)
             .zip([&*rail1, &*rail2])
             .zip([&*uv[0], &*uv[1]])
+            .zip(across)
         {
             let p = w.evaluate_point(s0)?;
             let normal = face
                 .evaluate_normal(k, Point2::new(p.x, p.y), Side::Left, Side::Left)?
                 .unitize()?;
-            let off = m - rail.evaluate_point(s0)?;
+            // a held angle's centre may lie on or behind the distance's face (`HeldAngle`); the
+            // other foot is always on the face's inward side
+            let to = if on_angle { across } else { m };
+            let off = to - rail.evaluate_point(s0)?;
             *n = if off.dot(normal) >= 0.0 {
                 normal
             } else {
@@ -4286,10 +4445,11 @@ impl super::p1::LinearCrossSectionFsg {
                 let Some(c) = ball.chamfer else {
                     return Ok(None);
                 };
-                let sizes = if planes {
-                    ChamferDefinition::new(c.size, wedge)?
-                } else {
-                    c.at_every_station()?
+                let sizes = match c.station_size() {
+                    Some(StationSize::Angle(_)) if planes => c.at_wedge(wedge)?,
+                    _ if planes => ChamferDefinition::new(c.size, wedge)?,
+                    Some(_) => c,
+                    None => c.at_every_station()?,
                 };
                 (sizes.offsets()?, sizes)
             }
@@ -4309,8 +4469,42 @@ impl super::p1::LinearCrossSectionFsg {
                 chamfer,
             );
         }
+        if ball.keeps_own_offset {
+            if let Some(made) = chord_on_flat_faces(
+                k,
+                approx_tol_3d,
+                center_line,
+                [rail1, rail2],
+                bases,
+                [&*uv[0], &*uv[1]],
+                inward,
+                offsets,
+                chamfer,
+            )? {
+                [*rail1, *rail2] = made.rails;
+                for (w, on_face) in uv.into_iter().zip(made.uv) {
+                    *w = on_face;
+                }
+                return Ok(Some(made.surface));
+            }
+        }
+        // too large for a held angle: a foot turns back on the round. The certificate cannot prove
+        // that strip, and takes seconds to find so at each size tried
+        if on_angle {
+            let normal_at = |face: &Surface, w: &BSplineCurve, t: f64| -> Result<Vec3> {
+                let p = w.evaluate_point(t)?;
+                face.evaluate_normal(k, Point2::new(p.x, p.y), Side::Left, Side::Left)
+            };
+            let [b1, b2] = bases;
+            let [w1, w2] = [&*uv[0], &*uv[1]];
+            // a held section lies in the plane of the two faces' normals at its feet
+            let across = |t| Ok(normal_at(b1, w1, t)?.cross(normal_at(b2, w2, t)?));
+            if rails_fold([&*rail1, &*rail2], approx_tol_3d, across)? {
+                return Ok(None);
+            }
+        }
         let mut gn = GnSectionFsg::chord();
-        gn.build_chord(
+        let built = gn.build_chord(
             k,
             center_line,
             [rail1, rail2],
@@ -4319,8 +4513,230 @@ impl super::p1::LinearCrossSectionFsg {
             uv,
             offsets,
             chamfer,
-        )
+        )?;
+        // on a round's net the chamfer is its own certified net alone: its definition would end
+        // where the round's net does, and a later shell or fillet could not extend it past there
+        Ok(built.map(|made| match made.kind() {
+            SurfaceKind::ProceduralBlend(chord) if on_net => Surface::from(chord.net.clone()),
+            _ => made,
+        }))
     }
+}
+
+/// A chamfer built on the planes of flat faces ([`chord_on_flat_faces`]).
+struct FlatChord {
+    surface: Surface,
+    rails: [BSplineCurve; 2],
+    uv: [BSplineCurve; 2],
+}
+
+/// Not upstream (#36730): the chamfer beside a B-spline face that is flat under its rail, on that
+/// flat's plane ([`flat_under`]): the plane [`chord_between_planes`] builds, with the rail's uv
+/// curve on the face itself. `None` where a face is neither a plane nor flat there, or where the
+/// rail does not run on the face as a line in its parameters: the chamfer is then built as between
+/// curved faces.
+///
+/// # Errors
+///
+/// Those of [`chord_between_planes`] and the evaluations.
+#[allow(clippy::too_many_arguments)]
+fn chord_on_flat_faces(
+    k: &Kernel,
+    tol: f64,
+    center_line: &BSplineCurve,
+    rails: [&BSplineCurve; 2],
+    faces: [&Surface; 2],
+    uv: [&BSplineCurve; 2],
+    inward: [Vec3; 2],
+    offsets: [f64; 2],
+    chamfer: crate::surface::procedural_blend::chamfer::ChamferDefinition,
+) -> Result<Option<FlatChord>> {
+    use crate::surface::surface::SurfaceKind;
+    // each face's plane, and whether it is a spline's flat
+    let plane_of = |face: &Surface, w: &BSplineCurve| -> Result<Option<(Surface, bool)>> {
+        Ok(match face.kind() {
+            SurfaceKind::Plane(plane) => Some((Surface::from(plane.clone()), false)),
+            SurfaceKind::BSpline(_) => flat_under(face, w)?.map(|plane| (plane, true)),
+            _ => None,
+        })
+    };
+    let [face1, face2] = faces;
+    let [w1, w2] = uv;
+    let (Some((plane1, flat1)), Some((plane2, flat2))) =
+        (plane_of(face1, w1)?, plane_of(face2, w2)?)
+    else {
+        return Ok(None);
+    };
+    let mut rails = rails.map(Clone::clone);
+    let mut made_uv = uv.map(Clone::clone);
+    let [rail1, rail2] = &mut rails;
+    let [made1, made2] = &mut made_uv;
+    let Some(surface) = chord_between_planes(
+        k,
+        tol,
+        center_line,
+        [rail1, rail2],
+        [&plane1, &plane2],
+        [made1, made2],
+        inward,
+        offsets,
+        chamfer,
+    )?
+    else {
+        return Ok(None);
+    };
+    // on a spline the rail keeps the face's own parameters: the line between its ends there
+    let ivl = center_line.natural_interval();
+    let ends = [ivl.min(), ivl.max()];
+    for ((((made, w), rail), face), flat) in made_uv
+        .iter_mut()
+        .zip(uv)
+        .zip(&rails)
+        .zip(faces)
+        .zip([flat1, flat2])
+    {
+        if !flat {
+            continue;
+        }
+        let [a, b] = ends;
+        let dim = made.dim;
+        set_line(
+            made,
+            dim,
+            [w.evaluate_point(a)?, w.evaluate_point(b)?],
+            ends,
+        )?;
+        for i in 0..=FLAT_SAMPLES {
+            let t = ivl.evaluate(f64::from(i) / f64::from(FLAT_SAMPLES));
+            let p = made.evaluate_point(t)?;
+            let on_face = face.evaluate_point(k, Point2::new(p.x, p.y))?;
+            let apart = on_face.distance(rail.evaluate_point(t)?);
+            if apart.is_nan() || apart > FLAT_RAIL_SHARE * tol {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(FlatChord {
+        surface,
+        rails,
+        uv: made_uv,
+    }))
+}
+
+/// The parts of a flat face's rail between the points [`chord_on_flat_faces`] compares with its
+/// line: both are straight, and a uneven parametrisation is furthest off near the middle.
+const FLAT_SAMPLES: u32 = 8;
+/// The share of the tolerance a rail's uv line may lie off its line in space.
+const FLAT_RAIL_SHARE: f64 = 0.01;
+
+/// The plane a B-spline `face` lies in all along the uv curve `w`: that of the control points of
+/// the knot spans between its ends, where those lie in one plane to the rounding of their
+/// coordinates. `None` for a face of another kind, and one that is not flat there.
+///
+/// # Errors
+///
+/// Those of the evaluations and the control points' reads.
+fn flat_under(face: &Surface, w: &BSplineCurve) -> Result<Option<Surface>> {
+    use crate::geom::extent2d::Extent2d;
+    use crate::geom::vector2d::Vec2;
+    use crate::nurbs::math::NOW;
+    use crate::surface::plane::Plane;
+    use crate::surface::surface::SurfaceKind;
+    let SurfaceKind::BSpline(spline) = face.kind() else {
+        return Ok(None);
+    };
+    let Some(net) = spline.gw_nurb() else {
+        return Ok(None);
+    };
+    let ivl = w.natural_interval();
+    let (a, b) = (w.evaluate_point(ivl.min())?, w.evaluate_point(ivl.max())?);
+    // the control points of the spans `[a, b]` runs through
+    let points_of = |knots: &[f64], degree: usize, a: f64, b: f64| -> Option<(usize, usize)> {
+        let (low, high) = (a.min(b), a.max(b));
+        let spans = || {
+            knots.windows(2).enumerate().filter_map(|(i, s)| match s {
+                [s0, s1] if s0 < s1 => Some((i, *s0, *s1)),
+                _ => None,
+            })
+        };
+        let first = spans().rfind(|&(_, s0, _)| s0 <= low)?.0;
+        let last = spans().find(|&(_, _, s1)| high <= s1)?.0;
+        Some((first.min(last).checked_sub(degree)?, first.max(last)))
+    };
+    let (p, q) = net.degrees();
+    let (Some((i0, i1)), Some((j0, j1))) = (
+        points_of(net.u_knots(), p, a.x, b.x),
+        points_of(net.v_knots(), q, a.y, b.y),
+    ) else {
+        return Ok(None);
+    };
+    let mut points = Vec::new();
+    for i in i0..=i1 {
+        for j in j0..=j1 {
+            let c = net.cpt(i, j)?;
+            let weight = if c.w == NOW { 1.0 } else { c.w };
+            points.push(Point3::new(c.x / weight, c.y / weight, c.z / weight));
+        }
+    }
+    let Some(&origin) = points.first() else {
+        return Ok(None);
+    };
+    let farthest = |off: &dyn Fn(Point3) -> Vec3| {
+        points.iter().map(|&c| off(c)).fold(Vec3::ZERO, |far, c| {
+            if c.length() > far.length() {
+                c
+            } else {
+                far
+            }
+        })
+    };
+    let along = farthest(&|c| c - origin);
+    let Ok(x) = along.unitize() else {
+        return Ok(None);
+    };
+    let across = farthest(&|c| (c - origin) - x * (c - origin).dot(x));
+    let Ok(y) = across.unitize() else {
+        return Ok(None);
+    };
+    let normal = x.cross(y);
+    let size = points.iter().fold(0.0_f64, |s, c| {
+        s.max(c.x.abs()).max(c.y.abs()).max(c.z.abs())
+    });
+    let rounding = 256.0 * f64::EPSILON * size;
+    if !points
+        .iter()
+        .all(|&c| (c - origin).dot(normal).abs() <= rounding)
+    {
+        return Ok(None);
+    }
+    let reach = along.length();
+    Ok(Some(Surface::from(Plane::new(
+        origin,
+        x,
+        y,
+        Vec2::new(1.0, 1.0),
+        &Extent2d::from_bounds(-reach, -reach, reach, reach),
+    ))))
+}
+
+/// `c` as the straight line between `points` over the parameters `ivl`.
+///
+/// # Errors
+///
+/// Those of the canonical data.
+fn set_line(c: &mut BSplineCurve, dim: u64, points: [Point3; 2], ivl: [f64; 2]) -> Result<()> {
+    use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+    c.set_canonical(&CanonicalData {
+        dim,
+        degree: 1,
+        control_points: &points,
+        form: BSplineCurveForm::Unspecified,
+        knot_multiplicities: &[2, 2],
+        knots: &ivl,
+        knot_type: KnotType::Unspecified,
+        weights: None,
+        trim: None,
+    })
 }
 
 /// A chamfer between planes by its definition (#2486), the chord's exact class: the line
@@ -4352,7 +4768,6 @@ fn chord_between_planes(
     use crate::blend::fillet_exact::ClassInputs;
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;
-    use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
     use crate::surface::plane::Plane;
     use crate::surface::procedural_blend::exact::ExactRound;
     use crate::surface::surface::SurfaceKind;
@@ -4411,23 +4826,8 @@ fn chord_between_planes(
         &Extent2d::from_bounds(s0, 0.0, s1, 1.0),
     );
     // the feet's lines and their uv lines on the faces
-    // the degree-1 line from a to b over [s0, s1]
-    let set_line = |c: &mut BSplineCurve, dim: u64, a: Point3, b: Point3| -> Result<()> {
-        let (pts, knots) = ([a, b], [s0, s1]);
-        c.set_canonical(&CanonicalData {
-            dim,
-            degree: 1,
-            control_points: &pts,
-            form: BSplineCurveForm::Unspecified,
-            knot_multiplicities: &[2, 2],
-            knots: &knots,
-            knot_type: KnotType::Unspecified,
-            weights: None,
-            trim: None,
-        })
-    };
     let mut leader = center_line.clone();
-    set_line(&mut leader, 3, l0, l1)?;
+    set_line(&mut leader, 3, [l0, l1], [s0, s1])?;
     leader.set_out_of_bounds_enabled(true);
     let mut feet_uv = [Point2::new(0.0, 0.0); 2];
     for (((rail, w), (f, pl)), fuv) in rails
@@ -4439,26 +4839,28 @@ fn chord_between_planes(
         let w0 = pl.project_point_to_uv_domain(f[0]);
         let w1 = pl.project_point_to_uv_domain(f[1]);
         *fuv = w0;
-        set_line(rail, 3, f[0], f[1])?;
+        set_line(rail, 3, [f[0], f[1]], [s0, s1])?;
         let dim = w.dim;
         set_line(
             w,
             dim,
-            Point3::new(w0.x, w0.y, 0.0),
-            Point3::new(w1.x, w1.y, 0.0),
+            [Point3::new(w0.x, w0.y, 0.0), Point3::new(w1.x, w1.y, 0.0)],
+            [s0, s1],
         )?;
     }
     // what the class is read with: the faces at the feet, the centre's signed offsets
     // along their own normals
     let mut signed = [0.0; 2];
-    for (((o, b), w), (f, r)) in signed
+    for (((o, b), w), (n, r)) in signed
         .iter_mut()
         .zip(bases)
         .zip(feet_uv)
-        .zip(feet.iter().zip(offsets))
+        .zip(inward.into_iter().zip(offsets))
     {
         let normal = b.evaluate_normal(k, w, Side::Left, Side::Left)?.unitize()?;
-        *o = (l0 - f[0]).dot(normal).signum() * r;
+        // by the inward direction, not by the centre's side: the offset of the face an angle
+        // is measured from is 0 or negative where the wall leans as far as the angle
+        *o = n.dot(normal).signum() * r;
     }
     let inputs = ClassInputs {
         uv: feet_uv,
@@ -4962,6 +5364,48 @@ mod tests {
         )
     }
 
+    /// #36730: a bar's top drawn as one spline, flat up to y = 0.7925 and bent up from there. Under
+    /// a line on the flat it is the plane z = 8; under one on the bend, or across the joint, it is
+    /// none. Its control points moved by more than their rounding are no plane either.
+    #[test]
+    fn a_spline_face_is_a_plane_only_under_a_line_on_its_flat_part() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::surface::surface::SurfaceKind;
+        let top = |lift: f64| {
+            let rows = [
+                (-8.0, 8.0),
+                (-3.686, 8.0 + lift),
+                (0.7925, 8.0),
+                (5.271, 8.0),
+                (8.0, 11.0),
+            ];
+            let net = rows
+                .iter()
+                .map(|&(y, z)| [-20.0, 20.0].map(|x| CPoint::new(x, y, z, NOW)).to_vec())
+                .collect();
+            let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+            let net = Nurb::new(net, 2, 1, u, vec![0.0, 0.0, 40.0, 40.0]).unwrap();
+            Surface::from(BSplineSurface::from_nurb(net, false))
+        };
+        let line = |u0: f64, u1: f64| {
+            let (a, b) = (Point3::new(u0, 0.0, 0.0), Point3::new(u1, 18.0, 0.0));
+            BSplineCurve::create_line_segment(2, a, b).unwrap()
+        };
+        let flat = flat_under(&top(0.0), &line(0.05, 0.05)).unwrap().unwrap();
+        let SurfaceKind::Plane(plane) = flat.kind() else {
+            panic!("a plane");
+        };
+        assert_eq!(plane.position().origin().z, 8.0);
+        assert!(plane.position().z_axis().cross(Vec3::Z).length() < 1e-15);
+        assert!(flat_under(&top(0.0), &line(0.05, 1.0)).unwrap().is_some());
+        for (u0, u1) in [(1.5, 1.5), (0.05, 1.5)] {
+            assert!(flat_under(&top(0.0), &line(u0, u1)).unwrap().is_none());
+        }
+        assert!(flat_under(&top(1e-9), &line(0.05, 0.05)).unwrap().is_none());
+    }
+
     #[test]
     fn a_mixed_support_round_keeps_the_ordinary_skin_when_refinement_cannot_certify_it() {
         use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
@@ -4976,6 +5420,7 @@ mod tests {
             radii: Some([radius; 2]),
             chord: None,
             chamfer: None,
+            keeps_own_offset: false,
             ang_tol_rad: 1e-3,
             law: None,
         };
@@ -5520,7 +5965,7 @@ mod tests {
     /// first guess is the edge point at the fan's middle, also off the seam.
     #[test]
     fn an_edge_support_s_foot_guess_is_on_the_edge_at_the_fan_s_middle() {
-        use crate::blend::edge_support::edge_support;
+        use crate::blend::edge_support::{edge_support, FanReach};
         use crate::curve::ellipse::Ellipse;
         use crate::geom::axis2_placement::Axis2Placement;
 
@@ -5530,9 +5975,18 @@ mod tests {
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(&k, &curve, ivl, [Vec3::Z, Vec3::X], 0.0, 10.0, 1e-9)
-            .unwrap()
-            .unwrap();
+        let e = edge_support(
+            &k,
+            &curve,
+            ivl,
+            [Vec3::Z, Vec3::X],
+            0.0,
+            10.0,
+            1e-9,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
         let base = &e.surface;
         let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
         let mid_v = 0.5 * (domain.min().y + domain.max().y);
