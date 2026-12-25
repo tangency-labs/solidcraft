@@ -295,11 +295,7 @@ impl Context {
             }
             let of = match sel {
                 Some(
-                    Sel::Face { body, .. }
-                    | Sel::Edge { body, .. }
-                    | Sel::Vertex { body, .. }
-                    | Sel::Body { name: body }
-                    | Sel::CutFace { body, .. },
+                    Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } | Sel::Body { name: body } | Sel::CutFace { body, .. },
                 ) => Some(body.as_str()),
                 _ => None,
             };

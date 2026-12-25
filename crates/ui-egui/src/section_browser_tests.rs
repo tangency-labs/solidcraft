@@ -1385,3 +1385,108 @@ fn the_dialogs_delete_takes_a_saved_sections_cut_off_the_model() {
     assert_eq!(h.app.session.section.len(), 1, "one plane, the dialog's");
     assert!(!h.app.session.doc.saved_sections.iter().any(|x| x.name == "Cut A"), "the deleted section is not saved back");
 }
+
+/// A 60 x 40 x 25 block with a radius 8 hole along Z at (30, 20), cut through the hole's axis at
+/// Y = 20: two cut faces of 22 x 25 mm.
+fn block_cut_through_its_hole() -> Harness {
+    let mut h = harness();
+    h.app.preferences.quick_measure = true;
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [30, 20, 0], "radius": 8, "height": 25, "operation": "cut", "targets": ["Block"]})).unwrap();
+    // The far side is kept, so the view from the front looks at the cut.
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 20, "flip": true})).unwrap();
+    h.app.cam = solidcraft_engine::view::home_camera(&h.app.session).unwrap();
+    h.frames(3);
+    h
+}
+
+/// Run frames until `done`: a cut face is found on a thread of its own.
+fn wait(h: &mut Harness, what: &str, done: impl Fn(&Harness) -> bool) {
+    for _ in 0..400 {
+        if done(h) {
+            return;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("{what}: {:?}", h.app.session.selection);
+}
+
+fn cut_faces(h: &Harness) -> Vec<cad_values::Vec3> {
+    let point = |s: &solidcraft_engine::Sel| match s {
+        solidcraft_engine::Sel::CutFace { body, plane: 1, point } if body == "Block" => Some(*point),
+        _ => None,
+    };
+    h.app.session.selection.iter().filter_map(point).collect()
+}
+
+/// A click on a cut face picks it, lit and measured as a planar face is; Ctrl+click adds the other
+/// and takes one out again wherever on it the click is; and it goes when the section moves (#6620).
+#[test]
+fn a_cut_face_is_clicked_measured_and_let_go() {
+    let mut h = block_cut_through_its_hole();
+    h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
+    let [point] = cut_faces(&h)[..] else { panic!("one cut face: {:?}", h.app.session.selection) };
+    assert!((point.y - 20.0).abs() < 1e-6, "on the plane: {point:?}");
+    wait(&mut h, "its size shows", |h| !h.app.quick_measure.lines(&h.app).is_empty());
+    let rows = h.app.quick_measure.lines(&h.app);
+    let size = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
+    assert_eq!(rows, vec![("Area".to_string(), size(550.0, 2)), ("Perimeter".to_string(), size(94.0, 1))]);
+    let sel = h.app.session.selection[0].clone();
+    wait(&mut h, "it lights up", |h| crate::cut_face::lit(&h.app, &sel) != 0);
+
+    h.step(&json!({"click": {"world": [55, 20, 5]}, "ctrl": true})).unwrap();
+    assert_eq!(cut_faces(&h).len(), 2);
+    let both = h.app.session.selection.clone();
+    wait(&mut h, "both are found", |h| both.iter().all(|s| crate::cut_face::lit(&h.app, s) != 0));
+    h.step(&json!({"click": {"world": [10, 20, 18]}, "ctrl": true})).unwrap();
+    assert!(matches!(cut_faces(&h)[..], [p] if p.x > 40.0), "the other place on the first one takes it out: {:?}", h.app.session.selection);
+
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 22, "flip": true, "replace": 1})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.selection.is_empty(), "the section moved: {:?}", h.app.session.selection);
+    // Without a section the same click picks the body's own faces, as ever.
+    h.app.run("inspect.section", json!({"clear": true})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"world": [5, 0, 5]}})).unwrap();
+    assert!(matches!(h.app.session.selection[..], [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
+}
+
+/// Measure takes a cut face; a tool that needs a face of the body refuses it and says why, whether
+/// the cut face is clicked in its window or was selected before (#6620).
+#[test]
+fn a_cut_face_is_measured_but_is_no_face_of_the_body() {
+    let mut h = block_cut_through_its_hole();
+    h.app.start("inspect.measure");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
+    h.step(&json!({"click": {"world": [55, 20, 5]}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().expect("Measure");
+    assert!(
+        matches!(d.inputs[0].items[..], [solidcraft_engine::Sel::CutFace { .. }, solidcraft_engine::Sel::CutFace { .. }]),
+        "{:?}",
+        d.inputs[0].items
+    );
+    let crate::dialogs::Kind::Measure { result: Some(result), .. } = &d.kind else { panic!("a measurement: {:?}", d.kind) };
+    let apart = result["distance_mm"].as_f64().unwrap_or(f64::NAN);
+    assert!((apart - 16.0).abs() < 1e-6, "the hole is 16 mm wide: {result}");
+    crate::dialogs::cancel(&mut h.app);
+    h.app.session.selection.clear();
+    h.frames(2);
+
+    let refused = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.pick_refused);
+    h.app.start("solid.shell");
+    h.frames(2);
+    assert_eq!(refused(&h), None);
+    h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
+    assert_eq!(refused(&h), Some("cut_face.no_model_face"));
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs.iter().all(|i| i.items.is_empty())), "nothing is picked");
+    crate::dialogs::cancel(&mut h.app);
+    h.frames(2);
+
+    h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
+    assert_eq!(cut_faces(&h).len(), 1);
+    h.app.start("solid.shell");
+    assert_eq!(refused(&h), Some("cut_face.no_model_face"));
+}

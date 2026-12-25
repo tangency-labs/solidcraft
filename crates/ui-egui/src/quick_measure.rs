@@ -88,6 +88,7 @@ fn measurable(sel: &Sel) -> bool {
         sel,
         Sel::Edge { .. }
             | Sel::Face { .. }
+            | Sel::CutFace { .. }
             | Sel::Vertex { .. }
             | Sel::SketchCurve { .. }
             | Sel::SketchPoint { .. }
@@ -130,7 +131,10 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// Measure `selection` on a copy of the session, off the window thread.
 fn start(app: &SolveApp, selection: &[Sel]) -> Option<std::sync::mpsc::Receiver<Option<Value>>> {
-    let session = app.session.scratch();
+    let mut session = app.session.scratch();
+    // A cut face is measured where the section on show cuts.
+    session.section = app.session.section.clone();
+    session.section_slices = app.session.section_slices.clone();
     let selection = selection.to_vec();
     let (tx, rx) = std::sync::mpsc::channel();
     let measure = move || {
@@ -171,7 +175,7 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
         let r = session.measure_items(selection);
         return r.get("error").is_none().then_some(r);
     }
-    let areas = selection.iter().all(|s| matches!(s, Sel::Face { .. } | Sel::Profile { .. }));
+    let areas = selection.iter().all(|s| matches!(s, Sel::Face { .. } | Sel::CutFace { .. } | Sel::Profile { .. }));
     if !(lengths || areas) || selection.len() > MAX_SUMMED {
         return None;
     }

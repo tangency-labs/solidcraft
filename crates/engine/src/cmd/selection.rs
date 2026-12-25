@@ -300,9 +300,7 @@ fn anchor_of(s: &Session, sel: &Sel) -> Option<Vec3> {
         | Sel::Edge { point, .. }
         | Sel::Vertex { point, .. }
         | Sel::PointCloudPoint { point, .. }
-        | Sel::CutFace { point, .. } => {
-            point.is_finite().then_some(*point)
-        }
+        | Sel::CutFace { point, .. } => point.is_finite().then_some(*point),
         // A body: the middle of its box.
         Sel::Body { name } => {
             let st = s.world_state().ok()?;

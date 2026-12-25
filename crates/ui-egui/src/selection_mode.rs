@@ -104,6 +104,8 @@ pub(crate) fn allowed(app: &SolveApp, h: &Hit) -> bool {
         Hit::Edge { .. } => mode == PickMode::Faces && !off("edges"),
         // "Faces" in the filter is about faces themselves: a whole-object mode picks through them.
         Hit::Face { .. } => mode.whole() || (mode == PickMode::Faces && !off("faces")),
+        // A cut face stands for no body, part or feature: only the faces mode picks it.
+        Hit::CutFace { .. } => mode == PickMode::Faces && !off("faces"),
         // Sketch geometry is a sketch's curves, points and profiles only.
         Hit::Plane { .. } | Hit::Axis { .. } | Hit::ConstructionPoint { .. } => mode != PickMode::Sketch,
         Hit::PointCloudPoint { .. } => mode == PickMode::Faces && !off("vertices"),

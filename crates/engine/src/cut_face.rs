@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_doc::{ModelBody, ModelState};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::{self as kernel, Body, api::record::{Loop2, Region2}};
+use solidcraft_kernel::{
+    self as kernel, Body,
+    api::record::{Loop2, Region2},
+};
 
 use crate::{SectionPlane, SectionState, Sel, Session, section_cuts};
 
