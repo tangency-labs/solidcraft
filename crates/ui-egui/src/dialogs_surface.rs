@@ -2295,7 +2295,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
 /// Trim's Direction as `curves.direction` takes it: the axis or edge picked, else the saved
 /// direction (`direction`: as saved, as shown) while its box still shows it.
 fn trim_direction(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>, direction: Option<(Vec3, Vec3)>) -> Result<Value, String> {
-    let missing = || app.tr("ui.split_face_direction_pick").to_string();
+    let missing = || tr!(app, "ui.split_face_direction_pick").to_string();
     let Some(pick) = inputs.iter().find(|i| i.label == TRIM_DIRECTION).and_then(|i| i.items.first()) else {
         return direction.filter(|_| extra.contains_key(TRIM_SAVED_DIRECTION)).map(|(saved, _)| pt(saved)).ok_or_else(missing);
     };
