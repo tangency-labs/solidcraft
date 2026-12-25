@@ -15,7 +15,7 @@ use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::weld::drawn_convention;
 use solidcraft_doc::weld_tolerance::Family;
 use solidcraft_doc::{Document, ids};
-use solidcraft_geom::drawing_view::Projection;
+use solidcraft_geom::cell::Projection;
 use solidcraft_geom::gdt::Standard;
 
 use super::CommandSpec;

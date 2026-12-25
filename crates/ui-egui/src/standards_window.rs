@@ -195,10 +195,8 @@ mod tests {
         h.app.home.open = false;
         h.app.run("document.units", json!({"units": "in"})).unwrap();
         h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
-        let bounds = h.app.session.model.state().body("Box").unwrap().mesh().bbox().unwrap();
-        let bottom = [(bounds.min.x + bounds.max.x) / 2.0, (bounds.min.y + bounds.max.y) / 2.0, bounds.min.z];
         let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
-        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": bottom}, "at": [0, -10]})).unwrap();
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
         h.app.run("drawing.create", json!({"name": "Bracket"})).unwrap();
         h.app.run("drawing.close", json!({})).unwrap();
         h.settle();

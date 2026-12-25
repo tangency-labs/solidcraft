@@ -36,9 +36,7 @@ fn box_with_a_datum(units: &str) -> Session {
     run(&mut s, "document.units", json!({"units": units}));
     run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].clone();
-    let bottom = s.model.state().body("Box").unwrap().mesh().bbox().unwrap();
-    let middle = [(bottom.min.x + bottom.max.x) / 2.0, (bottom.min.y + bottom.max.y) / 2.0, bottom.min.z];
-    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": middle}, "at": [0, -10]}));
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]}));
     s
 }
 
