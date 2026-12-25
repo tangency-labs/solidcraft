@@ -155,7 +155,7 @@ commands that have one (`describe_command` in the MCP server shows them); the de
 checks nothing. A misspelt optional key, such as `operaton` for `solid.box`'s `operation`, is
 otherwise ignored, and the step builds without it. `warn` runs the step and prints
 ``script.json: step 1: unknown key `operaton`; did you mean `operation`?`` on stderr; `strict`
-stops the run at that step, and nothing is written.
+stops the run at that step. No `--out` or `--save` file is written.
 
 ## Results, timings and profiles
 
@@ -177,12 +177,22 @@ its wall time in the kernel's booleans, in tessellation and in everything else, 
 profiler's table on stderr: where the time went, the kernel's calls to the commands
 (`docs/perf.md`, "Where the time goes"); `--profile-out trace.json` also writes the spans as a
 Chrome trace. `--profile` works on a design or STEP file too. With
-`--results` as well, the results go in the same object as `results`; `--results` alone still
-prints a plain array.
+`--results` as well, the results go in the same object as `results`. On a successful run,
+`--results` alone prints a plain array.
 
 ```sh
 cargo run --release -p solidcraft-cli -- run examples/bracket.json --profile
 ```
+
+If a command fails, `run --results` writes an object instead, on stdout or in the file
+given by `--json-out`. Its `results` array holds only the commands that finished before
+the failure. Read `error.step` for the step number (starting at 1), `error.command` for
+the command and `error.error` for the message. Even with `--allow-errors`, the script
+stops there, exits with status 1 and writes no `--out` or `--save` file.
+
+A successful cut can split a body into several pieces. If you expect one piece, check
+`created_bodies` on the `solid.combine` cut result before exporting just the named
+target. The cut can list new bodies there even when `warning` is null.
 
 ## A design as a script
 
