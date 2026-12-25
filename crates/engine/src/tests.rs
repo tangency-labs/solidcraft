@@ -6020,6 +6020,11 @@ fn a_cut_face_ends_at_the_sections_other_planes() {
         assert!(s.execute("select.set", &wrong).is_err(), "{wrong}");
         assert_eq!(json!(s.selection), json!([on_y]), "{wrong}");
     }
+    // Two places on one cut face are one item, in a command and added by another.
+    let again = json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [8, 20, 15]});
+    run(&mut s, "select.set", json!({"items": [on_y, again]}));
+    run(&mut s, "select.set", json!({"items": [again], "add": true}));
+    assert_eq!(json!(s.selection), json!([on_y]));
 
     run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20, "slice": 10}));
     let width = 30.0 - 39f64.sqrt();
@@ -6081,12 +6086,35 @@ fn a_picked_cut_face_goes_with_its_section() {
     pick(&mut s);
     assert!(s.execute("inspect.section", &json!({"hide": 1, "save": "Cut"})).is_err());
     assert_eq!((s.section.len(), s.selection.len()), (1, 1));
+    // A command computed on a copy, which has no section, leaves it picked as well.
+    let mut copy = s.scratch();
+    run(&mut copy, "parameters.add", json!({"name": "gap", "expression": "4 mm"}));
+    assert!(copy.section.is_empty() && copy.selection == s.selection, "{:?}", copy.selection);
     run(&mut s, "inspect.section", json!({"plane": "XY", "at": 12, "add": true}));
     assert_eq!(s.selection.len(), 1, "a plane that leaves the picked place keeps it");
     let e = s.execute("named_selection.save", &json!({"name": "Cut"})).unwrap_err().to_string();
     assert!(e.contains("not saved with the design"), "{e}");
     run(&mut s, "body.rename", json!({"body": "Block", "name": "Plate"}));
     assert!(matches!(&s.selection[..], [Sel::CutFace { body, .. }] if body == "Plate"), "{:?}", s.selection);
+}
+
+/// A cut face described for the chat stands for the cut of that plane alone (#6620): it is gone
+/// once another plane, through the same point, has the plane's place, and while it is hidden.
+#[test]
+fn a_described_cut_face_stands_for_its_own_plane() {
+    use crate::selection_context::{NameCache, describe, is_gone};
+    let mut s = holed_block();
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    let sel: Sel = serde_json::from_value(json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [55, 20, 5]})).unwrap();
+    let entry = describe(&mut s, std::slice::from_ref(&sel)).items[0].clone();
+    let gone = |s: &Session| is_gone(s, &entry, &mut NameCache::new());
+    assert!(!gone(&s) && s.cut_face(&sel).is_ok() && !gone(&s));
+    run(&mut s, "inspect.section", json!({"hide": 1}));
+    assert!(gone(&s), "hidden");
+    run(&mut s, "inspect.section", json!({"show": 1}));
+    assert!(!gone(&s), "shown again");
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 55, "replace": 1}));
+    assert!(gone(&s) && s.cut_face(&sel).is_ok(), "another plane's cut is at the point");
 }
 
 /// A mesh body has no exact faces: `inspect.section.measure` names it as unmeasured rather than

@@ -3663,6 +3663,8 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     let world: std::cell::OnceCell<Arc<solidcraft_doc::ModelState>> = std::cell::OnceCell::new();
     let names: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
     let origins: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
+    let add = bool_(p, "add").unwrap_or(false);
+    let mut cuts = Vec::new();
     for it in items {
         let one = selection_item(s, it)?;
         match &one {
@@ -3696,7 +3698,14 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if one.cut().is_some() {
-            s.cut_face(&one).map_err(|e| bad("select.set", format!("no cut face there: {e}")))?;
+            let face = s.cut_face(&one).map_err(|e| bad("select.set", format!("no cut face there: {e}")))?;
+            // Another point of a cut face that is listed is the same one.
+            if matches!(one, Sel::CutFace { .. }) {
+                if cuts.iter().any(|x| Arc::ptr_eq(x, &face)) || add && s.selection.iter().any(|x| s.same_cut_face(x, &one)) {
+                    continue;
+                }
+                cuts.push(face);
+            }
         }
         if let Sel::Drawing { drawing, object } = &one
             && !s.selectable_in_drawing(*drawing, *object)
@@ -3706,7 +3715,7 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sel.push(one);
     }
-    if bool_(p, "add").unwrap_or(false) {
+    if add {
         if s.all_bodies_selected() {
             // Adding shown bodies to a whole-body selection changes nothing: the scope stays,
             // without listing its bodies. Anything else is added to the bodies it covers.

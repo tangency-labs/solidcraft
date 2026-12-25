@@ -129,11 +129,6 @@ fn known(s: &Session, sel: &Sel) -> Option<(Arc<CutFace>, Arc<Mesh>)> {
     Some((face, mesh))
 }
 
-/// Whether `sel` is picked of a cut and known not to be there any more.
-pub(crate) fn missing(s: &Session, sel: &Sel) -> bool {
-    sel.cut().is_some() && matches!(s.cut_face_ready(sel), Some(Err(_)))
-}
-
 /// Whether the face of `sel` is still to be found, or to be meshed: a measurement can find a face
 /// without drawing it. An error is an answer too: there is no such face.
 fn unknown(s: &Session, sel: &Sel) -> bool {
@@ -186,7 +181,10 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(30));
                 return;
             }
-            Ok(()) => app.cut_faces.job = None,
+            Ok(()) => {
+                app.cut_faces.job = None;
+                settle(app);
+            }
             Err(TryRecvError::Disconnected) => {
                 app.cut_faces.gave_up = Some(sought.clone());
                 app.cut_faces.job = None;
@@ -198,13 +196,13 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     }
     drop_gone(app);
     offer_borders(app);
-    let chips = &app.agent_chat.gone.cuts;
-    app.session.keep_cut_faces(picked(app).count() + app.cut_faces.found.len() + chips.len());
+    let chips = || crate::agent_chat::chip_cuts(app);
+    app.session.keep_cut_faces(picked(app).count() + app.cut_faces.found.len() + chips().count());
     let sought = |sel: &Sel| {
         let (body, plane, _) = sel.cut()?;
         Some(Sought { uid: app.session.uid, revision: app.session.revision, body: body.to_string(), plane })
     };
-    let next = hovered(app).iter().chain(picked(app)).chain(chips).find_map(|sel| {
+    let next = hovered(app).iter().chain(picked(app)).chain(chips()).find_map(|sel| {
         let what = sought(sel).filter(|w| app.cut_faces.gave_up.as_ref() != Some(w))?;
         unknown(&app.session, sel).then_some(())?;
         Some((what, app.session.cut_face_work(sel).ok()?))
@@ -250,6 +248,31 @@ fn offer_borders(app: &mut SolveApp) {
 /// be cut on the window thread.
 pub(crate) fn awaited(app: &SolveApp, items: &[Sel]) -> bool {
     app.cut_faces.gave_up.is_none() && items.iter().any(|x| app.session.cut_face_ready(x).is_none())
+}
+
+/// A second click on a cut face takes it out again, also when it came before the face was found and
+/// so before both were known to be on one: such picks go now, in pairs.
+fn settle(app: &mut SolveApp) {
+    let settled = |items: &[Sel]| {
+        let mut kept: Vec<Sel> = Vec::new();
+        for x in items {
+            match kept.iter().position(|y| matches!(x, Sel::CutFace { .. }) && app.session.same_cut_face(x, y)) {
+                Some(first) => drop(kept.remove(first)),
+                None => kept.push(x.clone()),
+            }
+        }
+        (kept.len() < items.len()).then_some(kept)
+    };
+    let selection = settled(&app.session.selection);
+    let inputs: Vec<_> = app.dialog.iter().flat_map(|d| &d.inputs).map(|i| settled(&i.items)).collect();
+    if let Some(kept) = selection {
+        app.session.selection = kept;
+    }
+    for (input, kept) in app.dialog.iter_mut().flat_map(|d| &mut d.inputs).zip(inputs) {
+        if let Some(kept) = kept {
+            input.items = kept;
+        }
+    }
 }
 
 /// Let go of what the open window has picked of a cut whose plane moved or went, as the session
