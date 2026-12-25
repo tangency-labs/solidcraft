@@ -16,12 +16,13 @@ use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
 use super::features::add_feature;
+use crate::forms_prototype::NetPick;
 use crate::kernel::nets::{FieldLocks, PointMove, WeightedMove};
 use crate::params::bad;
 use crate::schema::control_net::Uv;
 use crate::schema::edit_face::{
-    BODY, EditFaceInFormParams, EditFaceParams, EditFaceResult, EditMove, FACE, LOCKS, MOVES, MoveBy, MoveInFormParams, MovedPoints, edit_face_pick,
-    field_locks, point_moves,
+    BODY, EditFaceInFormParams, EditFaceParams, EditFaceResult, EditMove, FACE, LOCKS, MAX_MOVED_POINTS, MOVES, MoveBy, MoveInFormParams,
+    MovedPoints, edit_face_pick, field_locks, point_moves,
 };
 use crate::schema::net_edits::RebuildFace;
 use crate::schema::{TypedContract, output_schema_for};
@@ -39,9 +40,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EditFaceResult>)
         .params(concat!(
             "face: [x,y,z] a point on the face | {\"name\": face name from model.faces}; body?: name (narrows the pick to its \
-         faces); moves: [{at: [i, j] the point's u and v index in the face's net (inspect.control_net), by: [x,y,z] its \
+         faces); moves: [{at: [i, j] the point's u and v index in the face's net (inspect.control_net) | row: i every point of a u index | \
+         column: j every point of a v index | region: [[i, j], [i, j]] every point between two corners, by: [x,y,z] its \
          displacement in the body's frame, each a number in mm or a length expression (kept, so the edit follows the \
-         design's parameters)}] (1…4096); locks?: {u_min?, u_max?, v_min?, v_max?: free (default) | g0 \
+         design's parameters)}] (1…4096, a point in two of them takes both); locks?: {u_min?, u_max?, v_min?, v_max?: free (default) | g0 \
          (the side's edge stays) | g1 (and the tangent across it) | g2 (and the curvature)}, u_min being net row 0",
             feature_common_doc!(),
             ". Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
@@ -99,26 +101,56 @@ pub(super) fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
     let moves = point_moves(p.get("moves")).ok_or_else(|| bad(cmd, MOVES))?;
     let locks = field_locks(p.get("locks")).ok_or_else(|| bad(cmd, LOCKS))?;
     let (picked, _) = picked_face(s, cmd, body, &face)?;
+    let moves = moved_points(cmd, &picked.2, picked.3, moves)?;
     let (fixed, driven) = split_moves(s, cmd, moves)?;
     edit_picked(s, p, picked, &fixed, driven, locks)
 }
 
+/// `moves` of face `fi` of `mb`, each with the points its row, column or region has on the net.
+fn moved_points(cmd: &str, mb: &solidcraft_doc::ModelBody, fi: usize, moves: Vec<EditMove>) -> Result<Vec<(Vec<[usize; 2]>, MoveBy)>> {
+    let single = |pick: NetPick| match pick {
+        NetPick::Point(at) => Some(at),
+        _ => None,
+    };
+    // Single points need no net here: the edit reads it and checks them.
+    if let Some(points) = moves.iter().map(|m| single(m.pick)).collect::<Option<Vec<_>>>() {
+        return Ok(points.into_iter().zip(moves).map(|(at, m)| (vec![at], m.by)).collect());
+    }
+    let net = crate::kernel::nets::edit_net(&mb.body, fi, usize::MAX).map_err(|why| bad(cmd, format!("{why} ({})", why.code())))?;
+    let [rows, cols] = net.count;
+    let mut total = 0usize;
+    moves
+        .into_iter()
+        .map(|EditMove { pick, by }| {
+            let points = pick.points(net.count, &net.ties).ok_or_else(|| {
+                bad(cmd, format!("`moves` names a row, column or region outside the face's net, which has {rows} rows and {cols} columns"))
+            })?;
+            total = total.saturating_add(points.len());
+            if total > MAX_MOVED_POINTS {
+                return Err(bad(cmd, format!("`moves` names more than {MAX_MOVED_POINTS} points in all")));
+            }
+            Ok((points.into_iter().collect(), by))
+        })
+        .collect()
+}
+
 /// The moves given as numbers, and those given as expressions, points that move by the same
 /// expressions together.
-fn split_moves(s: &Session, cmd: &str, moves: Vec<EditMove>) -> Result<(Vec<PointMove>, Vec<DrivenMove>)> {
+fn split_moves(s: &Session, cmd: &str, moves: Vec<(Vec<[usize; 2]>, MoveBy)>) -> Result<(Vec<PointMove>, Vec<DrivenMove>)> {
     let mut fixed = Vec::new();
     let mut driven: Vec<DrivenMove> = Vec::new();
     let mut places: std::collections::HashMap<[String; 3], usize> = std::collections::HashMap::new();
-    for EditMove { at, by } in moves {
+    for (points, by) in moves {
         match by {
-            MoveBy::Fixed(by) => fixed.push(PointMove { at, by }),
+            MoveBy::Fixed(by) => fixed.extend(points.into_iter().map(|at| PointMove { at, by })),
             driven_by @ MoveBy::Driven(_) => {
                 let by = driven_by.exprs(&s.doc);
-                let point = driven_point(at, 1.0).ok_or_else(|| bad(cmd, "a moved point is outside the net"))?;
+                let points: Option<Vec<DrivenPoint>> = points.into_iter().map(|at| driven_point(at, 1.0)).collect();
+                let points = points.ok_or_else(|| bad(cmd, "a moved point is outside the net"))?;
                 let place = *places.entry(by.each_ref().map(|e| e.to_string())).or_insert(driven.len());
                 match driven.get_mut(place) {
-                    Some(group) => group.points.push(point),
-                    None => driven.push(DrivenMove { by, points: vec![point] }),
+                    Some(group) => group.points.extend(points),
+                    None => driven.push(DrivenMove { by, points }),
                 }
             }
         }
@@ -426,8 +458,8 @@ pub(super) fn picked_face(
             RebuildFace::Point(at) => {
                 let picked = crate::frames::picked_world(*at, 0);
                 let seen = picked.unwrap_or(*at);
-                let b = super::net_edits::face_near(world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name)), seen)
-                    .ok_or_else(|| bad(cmd, format!("no face of a shown body at [{}, {}, {}]", seen.x, seen.y, seen.z)))?;
+                let visible = || world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name));
+                let b = super::net_edits::face_near(visible(), seen).ok_or_else(|| super::net_edits::no_face_near(cmd, visible(), seen))?;
                 let own = match picked {
                     Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
                     None => *at,
@@ -443,6 +475,9 @@ pub(super) fn picked_face(
         }
     };
     let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
+    if mb.body.is_mesh() {
+        return Err(super::net_edits::mesh_has_no_faces(cmd, &shown));
+    }
     let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, at, &held)))?;
     Ok(((model_name, at, mb, fi), shown))
