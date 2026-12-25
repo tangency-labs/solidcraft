@@ -13363,16 +13363,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             if let Some(problem) = crate::dialogs_hole::head_problem(opts) {
                                 return Err(problem);
                             }
-                            let new_hole = d.editing.is_none();
                             let (d, h) = crate::dialogs_hole::head_counterbore_texts(opts).unwrap_or_default();
                             params["head"] = json!(standard);
                             // A counterbore the head sized with a gap of its own (#36051: an edited
                             // hole's record, a preset's) goes as that gap, so it stays the head's.
-                            // Sizes naming a parameter go as typed, so they follow it; for a new
-                            // hole (a preset's) a gap parameter goes as the gap.
+                            // A gap given as a parameter goes as that, so the recess follows it.
                             let head_sized = cb_diameter.trim() != d && crate::dialogs_hole::head_sized_record(opts, cb_diameter);
                             let gap = head_sized.then(|| crate::dialogs_hole::head_gap_of(&app.session.doc, opts, 1, cb_diameter)).flatten();
-                            let formula = (head_sized && new_hole).then(|| crate::dialogs_hole::head_gap_formula(opts, 1, cb_diameter)).flatten();
+                            let formula = head_sized.then(|| crate::dialogs_hole::head_gap_formula(&app.session.doc, opts, 1, cb_diameter)).flatten();
                             if let Some(inner) = formula {
                                 params["head_gap"] = json!(inner);
                                 if !crate::dialogs_hole::head_gap_depth(opts, cb_depth, &inner) {
@@ -13418,13 +13416,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             if let Some(problem) = crate::dialogs_hole::head_problem_for(opts, 2) {
                                 return Err(problem);
                             }
-                            let new_hole = d.editing.is_none();
                             let (d, a) = crate::dialogs_hole::head_texts(opts, 2).unwrap_or_default();
                             params["head"] = json!(standard);
                             // As a counterbore's head with a gap of its own (above).
                             let head_sized = cs_diameter.trim() != d && crate::dialogs_hole::head_sized_record(opts, cs_diameter);
                             let gap = head_sized.then(|| crate::dialogs_hole::head_gap_of(&app.session.doc, opts, 2, cs_diameter)).flatten();
-                            let formula = (head_sized && new_hole).then(|| crate::dialogs_hole::head_gap_formula(opts, 2, cs_diameter)).flatten();
+                            let formula = head_sized.then(|| crate::dialogs_hole::head_gap_formula(&app.session.doc, opts, 2, cs_diameter)).flatten();
                             if let Some(inner) = formula {
                                 params["head_gap"] = json!(inner);
                             } else if let Some(g) = gap {
@@ -18887,7 +18884,8 @@ mod refused_ok_tests {
 
     /// #36051: a counterbore sized to the M3 head with a `head_gap` given as a parameter (`gap`, 0.3
     /// mm: 6.1 x 3.3 mm) still follows it after Edit Hole and OK with nothing changed: `gap` at
-    /// 0.5 mm makes it 6.5 x 3.5 mm, as before.
+    /// 0.5 mm makes it 6.5 x 3.5 mm, as before. So it does with `gap` at -0.1 mm, which `head_gap`
+    /// takes none of: 5.3 x 2.9 mm after OK.
     #[test]
     fn edit_hole_ok_keeps_a_head_gap_parameter() {
         let mut h = Harness::new();
@@ -18895,18 +18893,29 @@ mod refused_ok_tests {
         h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10})).unwrap();
         h.app.run("solid.hole", json!({"position": [10, 10, 10], "clearance": "M3", "head": "ISO 4762", "head_gap": "gap", "name": "Gap"})).unwrap();
         let feature = h.app.session.doc.find_feature("Gap").unwrap().id;
-        h.app.edit_feature(feature);
-        h.frames(2);
-        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-        steps(&mut h, &[json!({"click": {"handle": "dialog:cancel"}})]);
-        for (cmd, p) in commands {
-            h.app.run(&cmd, p).unwrap();
-        }
+        let ok = |h: &mut Harness| {
+            h.app.edit_feature(feature);
+            h.frames(2);
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            steps(h, &[json!({"click": {"handle": "dialog:cancel"}})]);
+            for (cmd, p) in commands {
+                h.app.run(&cmd, p).unwrap();
+            }
+        };
+        let counterbore = |h: &mut Harness| {
+            let r = h.app.run("inspect.holes", json!({})).unwrap();
+            let um = |v: &Value| v.as_f64().map(|x| (x * 1e3).round() / 1e3);
+            let cb = &r["holes"][0]["counterbore"];
+            (um(&cb["diameter"]), um(&cb["depth"]))
+        };
+        ok(&mut h);
         h.app.run("parameters.change", json!({"name": "gap", "expression": "0.5 mm"})).unwrap();
-        let r = h.app.run("inspect.holes", json!({})).unwrap();
-        let cb = &r["holes"][0]["counterbore"];
-        let um = |v: &Value| v.as_f64().map(|x| (x * 1e3).round() / 1e3);
-        assert_eq!((um(&cb["diameter"]), um(&cb["depth"])), (Some(6.5), Some(3.5)), "{r}");
+        assert_eq!(counterbore(&mut h), (Some(6.5), Some(3.5)));
+        h.app.run("parameters.change", json!({"name": "gap", "expression": "-0.1 mm"})).unwrap();
+        ok(&mut h);
+        assert_eq!(counterbore(&mut h), (Some(5.3), Some(2.9)), "a gap the command takes none of");
+        h.app.run("parameters.change", json!({"name": "gap", "expression": "0.3 mm"})).unwrap();
+        assert_eq!(counterbore(&mut h), (Some(6.1), Some(3.3)), "still follows");
     }
 
     /// #36051: a hole that follows its bolt parameter (M4 now, made at M3) changed to Simple in Edit

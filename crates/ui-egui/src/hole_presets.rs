@@ -842,15 +842,18 @@ mod tests {
     }
 
     /// #36051: a preset of a counterbore sized to the M3 head with a `head_gap` parameter (`gap`,
-    /// 0.3 mm, allowance 0.2 mm: 6.3 mm) recalled for a new hole sends the gap as the parameter: the
-    /// new counterbore is 6.3 mm too, and both follow `gap` (0.5 mm: 6.7 mm).
+    /// 0.3 mm, allowance 0.2 mm: 6.3 mm) recalled for a new hole and in a plain hole's Edit Hole
+    /// sends the gap as the parameter: their counterbores are 6.3 mm too, and all follow `gap`
+    /// (0.5 mm: 6.7 mm).
     #[test]
-    fn hole_presets_recall_a_head_gap_parameter_for_a_new_hole() {
+    fn hole_presets_recall_a_head_gap_parameter() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("parameters.add", serde_json::json!({"name": "gap", "expression": "0.3 mm"})).unwrap();
         h.app.run("solid.box", serde_json::json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 10})).unwrap();
         let made = serde_json::json!({"position": [10, 10, 10], "clearance": "M3", "head": "ISO 4762", "head_gap": "gap", "allowance": "0.2 mm", "name": "Gap"});
         h.app.run("solid.hole", made).unwrap();
+        let plain = serde_json::json!({"position": [25, 10, 10], "clearance": "M3", "allowance": "0.2 mm", "name": "Plain"});
+        h.app.run("solid.hole", plain).unwrap();
         let feature = h.app.session.doc.find_feature("Gap").unwrap().id;
         h.app.edit_feature(feature);
         h.frames(2);
@@ -862,7 +865,13 @@ mod tests {
         let commands = crate::dialogs::apply_commands(&h.app, &fresh).unwrap();
         let sent = commands[0].1.get("params").unwrap_or(&commands[0].1).clone();
         assert!(sent["head_gap"] == "gap" && sent.get("cb_diameter").is_none(), "{sent}");
-        for (cmd, p) in commands {
+        let plain = h.app.session.doc.find_feature("Plain").unwrap().id;
+        h.app.edit_feature(plain);
+        h.frames(2);
+        preset.recall(h.app.dialog.as_mut().unwrap()).unwrap();
+        let edited = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        h.step(&serde_json::json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        for (cmd, p) in commands.into_iter().chain(edited) {
             h.app.run(&cmd, p).unwrap();
         }
         let recesses = |h: &mut crate::scenario::Harness| {
@@ -874,9 +883,9 @@ mod tests {
                 .map(|h| (h["counterbore"]["diameter"].as_f64().unwrap_or(0.0) * 1e3).round() / 1e3)
                 .collect::<Vec<f64>>()
         };
-        assert_eq!(recesses(&mut h), [6.3, 6.3]);
+        assert_eq!(recesses(&mut h), [6.3, 6.3, 6.3]);
         h.app.run("parameters.change", serde_json::json!({"name": "gap", "expression": "0.5 mm"})).unwrap();
-        assert_eq!(recesses(&mut h), [6.7, 6.7], "both follow `gap`");
+        assert_eq!(recesses(&mut h), [6.7, 6.7, 6.7], "all follow `gap`");
     }
 
     /// #36051: a preset of a countersink sized to ISO 10642's head (M6, allowance 0.2 mm) keeps the

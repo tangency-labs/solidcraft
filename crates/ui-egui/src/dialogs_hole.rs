@@ -99,12 +99,14 @@ fn head_dk(opts: &HoleOpts, kind: usize) -> Option<f64> {
 }
 
 /// The gap expression of a recess diameter `text` the command wrote for a `head_gap` given as a
-/// parameter (#36051): `{dk} mm + 2 * ({gap})` with this head's `dk`, else none.
-pub(crate) fn head_gap_formula(opts: &HoleOpts, kind: usize, text: &str) -> Option<String> {
-    let (dk, rest) = text.trim().split_once(" mm + 2 * (")?;
+/// parameter (#36051): `{dk} mm + 2 * ({gap})` with this head's `dk`, else none. None too while the
+/// gap comes to a size the command takes none of (0 to `dk`): the recess then goes as typed.
+pub(crate) fn head_gap_formula(doc: &solidcraft_engine::doc::Document, opts: &HoleOpts, kind: usize, text: &str) -> Option<String> {
+    let (written, rest) = text.trim().split_once(" mm + 2 * (")?;
     let inner = rest.strip_suffix(')')?.trim();
-    let near = |a: f64| head_dk(opts, kind).is_some_and(|dk| (a - dk).abs() <= 1e-6);
-    (dk.trim().parse::<f64>().is_ok_and(near) && !inner.is_empty()).then(|| inner.to_string())
+    let dk = head_dk(opts, kind).filter(|dk| written.trim().parse::<f64>().is_ok_and(|a| (a - dk).abs() <= 1e-6))?;
+    let gap = length_as_cut(doc, inner)?;
+    (0.0..=dk).contains(&gap).then(|| inner.to_string())
 }
 
 /// Whether counterbore depth `text` is the one the command wrote with the gap expression `gap`:
@@ -330,7 +332,14 @@ pub(crate) fn allowance_mm(doc: &solidcraft_engine::doc::Document, opts: &HoleOp
     if text.is_empty() || (opts.tapped && opts.modeled) {
         return 0.0;
     }
-    crate::length_input::eval(doc, text, ValueKind::Length).ok().filter(|a| a.is_finite()).unwrap_or(0.0)
+    length_as_cut(doc, text).unwrap_or(0.0)
+}
+
+/// A length typed in the window, in mm, as the hole made from it reads it: a bare number in the
+/// design's unit, on its own or beside a parameter (`gap + 0.01`, #36051).
+fn length_as_cut(doc: &solidcraft_engine::doc::Document, text: &str) -> Option<f64> {
+    let text = crate::length_input::expression(doc, text, ValueKind::Length);
+    solidcraft_engine::doc::Document::eval_as_features(&doc.evaluation_values(), &text, ValueKind::Length).ok().filter(|v| v.is_finite())
 }
 
 /// The counterbore's or countersink's diameter of Hole Type `kind` as it is cut, `top` as typed:
@@ -788,13 +797,32 @@ mod tests {
     }
 
     /// #36051: a bare allowance is in the design's unit, as the command reads it: 0.01 in an inch
-    /// design is 0.254 mm on the bore (3.4 mm for M3) in the picture and the footprint.
+    /// design is 0.254 mm on the bore (3.4 mm for M3) in the picture and the footprint, and
+    /// `gap + 0.01` with `gap` 0.1 mm is 0.354 mm.
     #[test]
     fn the_preview_reads_a_bare_allowance_in_the_designs_unit() {
         let mut doc = solidcraft_engine::doc::Document::new("preview");
         doc.units = "in".into();
-        let opts = HoleOpts { clearance: true, clearance_size: "M3".into(), allowance: "0.01".into(), ..HoleOpts::default() };
-        assert_eq!((allowance_mm(&doc, &opts) * 1e6).round() / 1e6, 0.254);
+        doc.set_param("gap", "0.1 mm", Some("mm"), None).unwrap();
+        for (allowance, mm) in [("0.01", 0.254), ("gap + 0.01", 0.354), ("0.01 mm", 0.01)] {
+            let opts = HoleOpts { clearance: true, clearance_size: "M3".into(), allowance: allowance.into(), ..HoleOpts::default() };
+            assert_eq!((allowance_mm(&doc, &opts) * 1e6).round() / 1e6, mm, "{allowance}");
+        }
+    }
+
+    /// #36051: a gap given as a parameter goes as `head_gap` only while it comes to a size the
+    /// command takes, read in the design's unit as the command reads it: in an inch design
+    /// `gap - 0.02` is 0.01 in with `gap` 0.03 in, and -0.01 in with 0.01 in.
+    #[test]
+    fn a_gap_formula_goes_as_the_gap_only_in_the_commands_range() {
+        let socket = SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 4762")).unwrap();
+        let opts = HoleOpts { clearance: true, clearance_size: "M3".into(), head: socket, ..HoleOpts::default() };
+        for (gap, sent) in [("0.03 in", Some("gap - 0.02")), ("0.01 in", None), ("1 in", None)] {
+            let mut doc = solidcraft_engine::doc::Document::new("inch");
+            doc.units = "in".into();
+            doc.set_param("gap", gap, Some("mm"), None).unwrap();
+            assert_eq!(head_gap_formula(&doc, &opts, 1, "5.5 mm + 2 * (gap - 0.02)").as_deref(), sent, "{gap}");
+        }
     }
 
     /// #36051: Edit Hole draws the recess from the hole's record while bolt, head and recess are as
