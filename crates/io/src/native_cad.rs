@@ -682,7 +682,9 @@ impl NativeHistory {
         }
         let design = guarded("cadmpeg design", || design::rebuild(history, &file_name(file)));
         history.stored = Default::default();
-        let design = design?;
+        let mut design = design?;
+        // The file's drawings do not come in, whether its history is rebuilt or not.
+        design.warnings.extend(history.drawings_note.clone());
         let rebuilt = design::evaluate(&design.doc)?;
         let file_solids = crate::step_import_feature(bytes, file).map_err(|e| e.to_string())?;
         let skip = match &file_solids.kind {

@@ -1,0 +1,1 @@
+boolean: a surface intersection curve beside a tangent end of a face is read against its own samples again, not against that end (takes out #35339), and a face copied from one body into the other is no longer checked for the wrong side beside an open intersection loop (takes out #37951)
