@@ -57,34 +57,6 @@ fn an_unknown_field_is_refused_in_every_mode() {
     }
 }
 
-/// A chain's own fields, with a violated limit and one it cannot prove, keep to the schema as well.
-#[test]
-fn a_chain_replies_with_its_schema() {
-    let schema = output_schema_for::<ToleranceStudyReply>();
-    let schema = schema.as_value();
-    let (mut variables, mut steps) = (vec![json!({"name": "Arm", "nominal": 10, "tolerance": 0.1})], Vec::new());
-    for i in 0..24 {
-        variables.push(json!({"name": format!("Turn {i}"), "nominal": 0, "tolerance": 60, "unit": "deg"}));
-        steps.push(json!({"turn": {"about": "z", "by": {"variable": format!("Turn {i}")}}}));
-        steps.push(json!({"move": {"x": {"variable": "Arm"}, "y": 0}}));
-    }
-    let mut request = json!({
-        "variables": variables,
-        "closing_dimensions": [
-            {"name": "Reach", "equation": {"kind": "chain", "plane": "xy", "steps": steps, "read": "distance"}, "requirement": {"max": 100}},
-            {"name": "x", "equation": {"kind": "chain", "steps": steps, "read": {"along": [1, 0, 0]}}, "requirement": {"min": -242.3}},
-            {"name": "None", "equation": {"kind": "chain", "steps": [{"move": {"x": 0}}], "read": "distance"}}
-        ]
-    });
-    let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &request).unwrap();
-    assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
-    let [reach, x, none] = r["closing_dimensions"].as_array().unwrap().as_slice() else { panic!("{r}") };
-    assert!(reach["violations"][0].is_object() && x["undecided"][0].is_object() && x["found"].is_object(), "{r}");
-    assert!(none.get("linear_estimate").is_none(), "{none}");
-    request["closing_dimensions"][0]["equation"]["steps"][0]["turn"]["abuot"] = json!("z");
-    assert!(session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &request).is_err());
-}
-
 /// A chain's own fields, with a violated limit, one it cannot prove and a distance of 0, keep to the
 /// schemas as well.
 #[test]

@@ -378,6 +378,9 @@ fn a_refused_chain_names_the_step() {
     let said = ask(&json!(vec![json!({"move": {"x": "1 mm"}}); 257]));
     assert!(said.starts_with("measure `end`: `steps` accepts at most 256 steps"), "{said}");
 
+    let said = ask(&json!(vec![json!({"move": {"x": "1e308 mm"}}); 3]));
+    assert_eq!(said, "measure `end`: the values overflowed finite double precision");
+
     let mut p = chain(variables.clone(), json!(null), &json!([{"move": {"x": "1 mm"}}]), &[("end", json!("distance"), json!(null))]);
     p["definition"]["measures"][0]["equation"]["constant"] = json!("1 mm");
     assert!(refusal(&p).starts_with("measure `end`: `constant` belongs to `linear`"));

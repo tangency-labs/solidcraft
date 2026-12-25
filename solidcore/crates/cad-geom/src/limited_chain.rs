@@ -324,18 +324,18 @@ pub fn evaluate(
     if !rounding.is_finite() || !nominal.is_finite() {
         return Err(ChainError::NotFinite);
     }
-    let effects = if measure == Measure::Distance && nominal <= rounding {
-        None
-    } else {
-        let effects = chain.effects(measure, &nominal_at)?.by_input;
+    let effects = match chain.effects(measure, &nominal_at) {
+        _ if measure == Measure::Distance && nominal <= rounding => None,
+        Err(ChainError::NoDirection) => None,
         // The fixed amounts come last and are nobody's input.
-        Some(
-            effects
+        effects => Some(
+            effects?
+                .by_input
                 .iter()
                 .take(given.len())
                 .map(|e| e.mid())
                 .collect::<Vec<f64>>(),
-        )
+        ),
     };
     let idle = idle(chain, measure, inputs.len());
     let ranges: Vec<Ivl> = taken
@@ -676,6 +676,10 @@ mod tests {
         assert!(e.highest.proved >= 0.2 && e.highest.proved < 0.2 + 1e-9);
         assert_eq!(ask(Measure::Along(UnitVec3::X), 0.3).unwrap().nominal, 0.0);
         assert!(ask(Measure::Along(UnitVec3::X), 1.7e308).is_err());
+        // A chain that goes nowhere has no size to round either.
+        let still = evaluate(&[], Measure::Distance, &[], 0).unwrap();
+        assert_eq!((still.effects, still.rounding), (None, 0.0));
+        assert!(still.nominal < 1e-100 && still.highest.proved < 1e-100);
         let many = vec![mm(1.0, 0.0); MAX_LIMITED_INPUTS + 1];
         let refused = evaluate(&[], Measure::Distance, &many, 0).map(|e| e.nominal);
         assert_eq!(refused, Err(ChainError::TooManyInputs));
