@@ -12,8 +12,11 @@
 //! `tests/action_matrix/baseline.json` is a ratchet: an action that passed there and fails now
 //! fails the test (a regression). Newly passing actions are reported; record them with
 //! `cargo xtask action-matrix --bless` (or `ACTION_MATRIX_BLESS=1` on [`action_matrix_all`]).
-//! Every CI run checks a fixed sample ([`action_matrix_sample`], under a minute); the full matrix
-//! is the ignored [`action_matrix_shard`], which the nightly "Action matrix" jobs run one shard
+//! What the ratchet can't judge (an action without an entry, an entry whose action no longer runs) is
+//! counted by design in the log and in the CI job's summary ([`unjudged`]); a baseline that can't be
+//! read fails the test.
+//! The merge queue, `main` and the nightly run check a fixed sample ([`action_matrix_sample`], a few
+//! minutes); pull requests leave it out. The full matrix is the ignored [`action_matrix_shard`], which the nightly "Action matrix" jobs run one shard
 //! each (`ACTION_MATRIX_SHARD=k/n`), cut by what each design costs (`tests/action_matrix/costs.json`).
 //! [`action_matrix_determinism`] runs a sample twice and lists any action whose outcome changed.
 //! See docs/action-matrix.md.
@@ -38,7 +41,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::kernel::{FaceSurface, face_surface};
 use solidcraft_engine::doc::{FaceAttachmentStatus, ModelBody, naming};
 
-/// One in this many actions runs on pull requests (by a stable hash of its key).
+/// One in this many actions runs in the sample (by a stable hash of its key).
 const PR_SAMPLE: u64 = 40;
 /// One in this many actions runs twice in the nightly determinism check, on the designs whose
 /// whole matrix takes at most [`DETERMINISM_MAX_SECS`] on a runner (most of the corpus).
@@ -734,7 +737,7 @@ fn action_matrix_worker() {
         if only.as_ref().is_some_and(|o| !o.iter().any(|x| x == a.action)) {
             continue;
         }
-        if slice.is_some_and(|(j, n)| stable_hash(&format!("{} {}", a.entity, a.action)) % n as u64 != j as u64) {
+        if slice.is_some_and(|part| !in_slice(&a.entity, a.action, part)) {
             continue;
         }
         let k = key(&design, &family(&a.entity), a.action);
@@ -797,6 +800,11 @@ fn action_matrix_worker() {
         }
     }
     emit(json!({"done": true, "actions": list.len()}));
+}
+
+/// Whether slice `j` of `n` of a heavy design takes this action.
+fn in_slice(entity: &str, action: &str, (j, n): (usize, usize)) -> bool {
+    stable_hash(&format!("{entity} {action}")) % n as u64 == j as u64
 }
 
 /// `"k/n"` (1-based `k`) as `(k - 1, n)`.
@@ -1050,13 +1058,15 @@ fn action_names(design: &str) -> Vec<(String, String)> {
 // ---------------------------------------------------------------------------------------------
 // The baseline
 
-/// The baseline: design → entity → the actions tried on it, a failing one marked `!`.
-fn read_baseline() -> BTreeMap<String, bool> {
-    let Some(v) = std::fs::read(baseline_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return BTreeMap::new() };
+/// The baseline: design → entity → the actions tried on it, a failing one marked `!`. A file that
+/// is missing or broken (a leftover conflict marker) is an error: an empty list can't fail anything.
+fn parse_baseline(path: &Path) -> Result<BTreeMap<String, bool>, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let mut out = BTreeMap::new();
-    for (design, entities) in v["designs"].as_object().into_iter().flatten() {
-        for (entity, actions) in entities.as_object().into_iter().flatten() {
-            for a in actions.as_str().unwrap_or("").split_whitespace() {
+    for (design, entities) in v["designs"].as_object().ok_or("no `designs` object")? {
+        for (entity, actions) in entities.as_object().ok_or_else(|| format!("{design}: not an object"))? {
+            for a in actions.as_str().ok_or_else(|| format!("{design}: {entity}: not a string"))?.split_whitespace() {
                 let (ok, action) = match a.strip_prefix('!') {
                     Some(action) => (false, action),
                     None => (true, a),
@@ -1065,21 +1075,26 @@ fn read_baseline() -> BTreeMap<String, bool> {
             }
         }
     }
-    out
+    if out.is_empty() { Err("it has no entries".into()) } else { Ok(out) }
 }
 
-fn write_baseline(results: &[Value]) {
-    // Designs this run didn't try (ACTION_MATRIX_FILTER) keep their lines.
-    let old: Value = std::fs::read(baseline_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+fn read_baseline() -> BTreeMap<String, bool> {
+    let path = baseline_path();
+    parse_baseline(&path).unwrap_or_else(|e| panic!("{} can't be read, so no action can be judged: {e}", path.display()))
+}
+
+fn write_baseline(base: &BTreeMap<String, bool>, results: &[Value]) {
+    // Designs this run didn't try (ACTION_MATRIX_FILTER) keep their lines, unless they left the corpus.
+    let old: Value = serde_json::from_slice(&std::fs::read(baseline_path()).unwrap()).unwrap();
+    let left: BTreeSet<String> = left_corpus(base).into_iter().map(|u| u.design).collect();
     let ran: BTreeSet<&str> = results.iter().filter_map(|o| o["design"].as_str()).collect();
     let mut m: BTreeMap<&str, BTreeMap<&str, Vec<String>>> = BTreeMap::new();
-    for (design, entities) in old["designs"].as_object().into_iter().flatten().filter(|(d, _)| !ran.contains(d.as_str())) {
+    for (design, entities) in old["designs"].as_object().into_iter().flatten().filter(|(d, _)| !ran.contains(d.as_str()) && !left.contains(*d)) {
         for (entity, actions) in entities.as_object().into_iter().flatten() {
             m.entry(design).or_default().entry(entity).or_default().extend(actions.as_str().unwrap_or("").split_whitespace().map(str::to_string));
         }
     }
     // A timeout of an action that passed keeps it passing (see [`ratchet`]).
-    let base = read_baseline();
     for o in results {
         let (design, entity, action) = (o["design"].as_str().unwrap_or(""), o["entity"].as_str().unwrap_or(""), o["action"].as_str().unwrap_or(""));
         let kept = o["kind"] == "timeout" && base.get(&key(design, entity, action)) == Some(&true);
@@ -1105,13 +1120,118 @@ fn write_baseline(results: &[Value]) {
     std::fs::write(baseline_path(), s).unwrap();
 }
 
-/// Compare with the baseline: fail on regressions, report new passes.
-fn ratchet(results: &[Value], full: bool) {
-    let base = read_baseline();
+/// The designs that have entries in the baseline but are no longer in the corpus (removed or
+/// renamed), as units, so that [`unjudged`] reports all their entries.
+fn left_corpus(base: &BTreeMap<String, bool>) -> Vec<Unit> {
+    let corpus: BTreeSet<String> = designs().into_iter().map(|(n, _)| n).collect();
+    let listed: BTreeSet<&str> = base.keys().filter_map(|k| k.split(" :: ").next()).collect();
+    listed.into_iter().filter(|d| !corpus.contains(*d)).map(|d| Unit { design: d.to_string(), slice: None, cost: 0.0 }).collect()
+}
+
+/// What one design's part of a run left unjudged.
+#[derive(Debug, Default, PartialEq)]
+struct Unjudged {
+    /// The design has no entry at all.
+    new: bool,
+    /// Actions that ran without an entry, and passed.
+    passed: usize,
+    /// Actions that ran without an entry, and failed.
+    failed: Vec<String>,
+    /// Actions that pass in the baseline and ran past [`ACTION_TIMEOUT`] now.
+    slow: Vec<String>,
+    /// Entries whose action didn't run, although the run took their part of the design.
+    gone: Vec<String>,
+}
+
+/// What the baseline can't judge in this run, by design. `tried` is the work that ran whole, for
+/// finding the entries that no longer appear (empty for a sample, which leaves most out).
+fn unjudged(base: &BTreeMap<String, bool>, results: &[Value], tried: &[Unit]) -> BTreeMap<String, Unjudged> {
+    let mut out: BTreeMap<String, Unjudged> = BTreeMap::new();
+    let mut ran: BTreeMap<String, bool> = BTreeMap::new();
+    for o in results {
+        let design = o["design"].as_str().unwrap_or("");
+        let k = key(design, o["entity"].as_str().unwrap_or(""), o["action"].as_str().unwrap_or(""));
+        let ok = o["ok"].as_bool() == Some(true);
+        match base.get(&k) {
+            None if ok => out.entry(design.to_string()).or_default().passed += 1,
+            None => out.entry(design.to_string()).or_default().failed.push(k.clone()),
+            Some(true) if o["kind"] == "timeout" => out.entry(design.to_string()).or_default().slow.push(k.clone()),
+            Some(_) => {}
+        }
+        ran.insert(k, ok);
+    }
+    let mut parts: BTreeMap<&str, Vec<Option<(usize, usize)>>> = BTreeMap::new();
+    for u in tried {
+        parts.entry(&u.design).or_default().push(u.slice);
+    }
+    for k in base.keys().filter(|k| !ran.contains_key(*k)) {
+        let mut names = k.splitn(3, " :: ");
+        let (design, entity, action) = (names.next().unwrap_or(""), names.next().unwrap_or(""), names.next().unwrap_or(""));
+        // An edit round (`<action>+edit`) runs in its action's slice, and only after a pass.
+        let first = action.split_once('+').map_or(action, |(a, _)| a);
+        let here = parts.get(design).is_some_and(|slices| {
+            slices.iter().any(|slice| match *slice {
+                None => true,
+                Some((j, _)) if entity == "design" => j == 0,
+                Some(part) => in_slice(entity, first, part),
+            })
+        });
+        if here && (first == action || ran.get(&key(design, entity, first)) != Some(&false)) {
+            out.entry(design.to_string()).or_default().gone.push(k.clone());
+        }
+    }
+    for (design, u) in &mut out {
+        let prefix = format!("{design} :: ");
+        u.new = !base.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix));
+    }
+    out
+}
+
+/// [`unjudged`] as Markdown, for the log and the CI job's summary.
+fn unjudged_report(what: &str, ran: usize, by_design: &BTreeMap<String, Unjudged>) -> String {
+    let count = |f: fn(&Unjudged) -> usize| by_design.values().map(f).sum::<usize>();
+    let not_judged = count(|u| u.passed + u.failed.len() + u.slow.len());
+    let mut s = format!("### Action matrix, {what}: {not_judged} of {ran} actions not judged, {} entries didn't run\n", count(|u| u.gone.len()));
+    if by_design.is_empty() {
+        return s;
+    }
+    s += "\nThese can't fail the test. docs/action-matrix.md says how to record them in tests/action_matrix/baseline.json.\n\n";
+    s += "| Design | Not in the baseline, passed | Not in the baseline, failed | Past the time limit | In the baseline, didn't run |\n";
+    s += "|---|---:|---:|---:|---:|\n";
+    for (design, u) in by_design {
+        let new = if u.new { " (no entries)" } else { "" };
+        s += &format!("| {design}{new} | {} | {} | {} | {} |\n", u.passed, u.failed.len(), u.slow.len(), u.gone.len());
+    }
+    s
+}
+
+/// Print what this run left unjudged, and add it to the CI job's summary (`GITHUB_STEP_SUMMARY`), so
+/// a passing run shows it too.
+fn report_unjudged(what: &str, ran: usize, by_design: &BTreeMap<String, Unjudged>) {
+    let report = unjudged_report(what, ran, by_design);
+    eprintln!("{report}");
+    let first = |title: &str, f: fn(&Unjudged) -> &Vec<String>| {
+        let all: Vec<&str> = by_design.values().flat_map(|u| f(u).iter().map(String::as_str)).collect();
+        if !all.is_empty() {
+            eprintln!("{title} ({}, the first 50):\n{}", all.len(), all.iter().take(50).copied().collect::<Vec<_>>().join("\n"));
+        }
+    };
+    first("not in the baseline and failing", |u| &u.failed);
+    first("in the baseline, but didn't run", |u| &u.gone);
+    if let Some(p) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let written = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| writeln!(f, "{report}"));
+        if let Err(e) = written {
+            eprintln!("the job summary was not written: {e}");
+        }
+    }
+}
+
+/// Compare with the baseline: fail on regressions, report new passes and what can't be judged
+/// (`what` names the run, `tried` as in [`unjudged`]).
+fn ratchet(base: &BTreeMap<String, bool>, results: &[Value], what: &str, tried: &[Unit], full: bool) {
     // Passes per family of pieces (design, entity without piece numbers, action): in the
     // baseline, over the same names this run tried, and in this run.
     let mut fam: BTreeMap<String, (usize, usize, Vec<String>, Vec<String>)> = BTreeMap::new();
-    let mut fresh = 0usize;
     // An action that passed in the baseline and now runs past ACTION_TIMEOUT is listed but not
     // judged: on a busy runner the slowest actions (40-80 s on oracle 41's tube) land either side
     // of the limit from one night to the next. An error or a crash is judged as usual.
@@ -1125,18 +1245,16 @@ fn ratchet(results: &[Value], full: bool) {
             continue;
         }
         let f = fam.entry(key(design, &family(entity), action)).or_default();
-        match base.get(&k) {
-            Some(was) => {
-                f.0 += usize::from(*was);
-                f.1 += usize::from(ok);
-                if !ok {
-                    f.2.push(format!("{k}: {}: {}", o["kind"].as_str().unwrap_or(""), o["message"].as_str().unwrap_or("")));
-                }
-                if !was && ok {
-                    f.3.push(k);
-                }
+        // An action without an entry is counted by [`unjudged`].
+        if let Some(was) = base.get(&k) {
+            f.0 += usize::from(*was);
+            f.1 += usize::from(ok);
+            if !ok {
+                f.2.push(format!("{k}: {}: {}", o["kind"].as_str().unwrap_or(""), o["message"].as_str().unwrap_or("")));
             }
-            None => fresh += 1,
+            if !was && ok {
+                f.3.push(k);
+            }
         }
     }
     let mut regressions = Vec::new();
@@ -1156,7 +1274,7 @@ fn ratchet(results: &[Value], full: bool) {
         eprintln!("results written to {}", p.display());
     }
     if full && std::env::var_os("ACTION_MATRIX_BLESS").is_some() {
-        write_baseline(results);
+        write_baseline(base, results);
         eprintln!("baseline written: {}", baseline_path().display());
         return;
     }
@@ -1168,9 +1286,12 @@ fn ratchet(results: &[Value], full: bool) {
             slow.join("\n")
         );
     }
-    if !fixed.is_empty() || fresh > 0 {
+    // A local run of a few kinds of action (ACTION_MATRIX_ACTIONS) leaves the others out on purpose.
+    let tried: &[Unit] = if std::env::var_os("ACTION_MATRIX_ACTIONS").is_some() { &[] } else { tried };
+    report_unjudged(what, results.len(), &unjudged(base, results, tried));
+    if !fixed.is_empty() {
         eprintln!(
-            "{} actions pass now that failed in the baseline, and {fresh} are not in it: record them with `cargo xtask action-matrix --bless`:\n{}",
+            "{} actions pass now that failed in the baseline: record them with `cargo xtask action-matrix --bless`:\n{}",
             fixed.len(),
             fixed.iter().take(50).cloned().collect::<Vec<_>>().join("\n")
         );
@@ -1183,12 +1304,13 @@ fn ratchet(results: &[Value], full: bool) {
     );
 }
 
-/// Pull requests: a fixed sample of the matrix (one action in [`PR_SAMPLE`]) against the ratchet.
+/// The merge queue, `main` and the nightly run: a fixed sample of the matrix (one action in [`PR_SAMPLE`]) against the ratchet.
 #[test]
 fn action_matrix_sample() {
+    let base = read_baseline();
     let results = run_matrix(PR_SAMPLE);
     assert!(results.len() > 300, "only {} actions ran", results.len());
-    ratchet(&results, false);
+    ratchet(&base, &results, "sample", &[], false);
 }
 
 /// One shard of the whole matrix against the ratchet: `ACTION_MATRIX_SHARD=k/n` (the nightly
@@ -1208,8 +1330,15 @@ fn action_matrix_shard() {
     if std::env::var_os("ACTION_MATRIX_SHARD_LIST").is_some() {
         return;
     }
+    // Read first, so a broken baseline fails now and not after the shard's work.
+    let base = read_baseline();
     let results = run_units(1, &shards[k]);
-    ratchet(&results, false);
+    let mut tried = shards[k].clone();
+    if k == 0 {
+        // No shard runs these; the first one reports them.
+        tried.extend(left_corpus(&base));
+    }
+    ratchet(&base, &results, &format!("shard {}/{n}", k + 1), &tried, false);
 }
 
 /// Determinism: a sample of the matrix (one family in [`DETERMINISM_SAMPLE`], the heaviest
@@ -1281,9 +1410,12 @@ fn action_matrix_determinism() {
 #[test]
 #[ignore = "cargo xtask action-matrix runs it (CI runs it as the action_matrix_shard jobs)"]
 fn action_matrix_all() {
+    let base = read_baseline();
+    let mut tried: Vec<Unit> = design_names().into_iter().map(|design| Unit { design, slice: None, cost: 0.0 }).collect();
+    tried.extend(left_corpus(&base));
     let Some(dir) = std::env::var_os("ACTION_MATRIX_MERGE").map(PathBuf::from) else {
         let results = run_matrix(1);
-        ratchet(&results, true);
+        ratchet(&base, &results, "whole", &tried, true);
         return;
     };
     let mut results: Vec<Value> = Vec::new();
@@ -1306,7 +1438,72 @@ fn action_matrix_all() {
     if std::env::var_os("ACTION_MATRIX_BLESS").is_some() && !timings.is_empty() {
         write_costs(&timings);
     }
-    ratchet(&results, true);
+    ratchet(&base, &results, "whole", &tried, true);
+}
+
+#[test]
+fn a_missing_or_broken_baseline_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("action-matrix-baseline-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("baseline.json");
+    assert!(parse_baseline(&file).is_err(), "a missing file");
+    let good = "{\"designs\": {\"d\": {\"Body/top\": \"face.hole !face.shell\"}}}";
+    let conflict = format!("<<<<<<< HEAD\n{good}");
+    for bad in ["", conflict.as_str(), "{}", "{\"designs\": {}}", "{\"designs\": {\"d\": []}}", "{\"designs\": {\"d\": {\"Body/top\": 1}}}"] {
+        std::fs::write(&file, bad).unwrap();
+        assert!(parse_baseline(&file).is_err(), "{bad:?}");
+    }
+    std::fs::write(&file, good).unwrap();
+    let base = parse_baseline(&file).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(base, BTreeMap::from([(key("d", "Body/top", "face.hole"), true), (key("d", "Body/top", "face.shell"), false)]));
+}
+
+#[test]
+fn a_run_says_which_actions_the_baseline_cannot_judge() {
+    let base: BTreeMap<String, bool> = [
+        ("old", "design", "load", true),
+        ("old", "Body/a", "face.hole", true),
+        ("old", "Body/a", "face.shell", true),
+        ("old", "Body/a", "face.shell+edit", true),
+        ("old", "Body/renamed", "face.hole", true),
+        ("old", "Body/renamed", "face.hole+edit", true),
+        ("elsewhere", "Body/a", "face.hole", true),
+    ]
+    .into_iter()
+    .map(|(d, e, a, ok)| (key(d, e, a), ok))
+    .collect();
+    let ran = |design: &str, entity: &str, action: &str, kind: Option<&str>| match kind {
+        None => json!({"design": design, "entity": entity, "action": action, "ok": true}),
+        Some(kind) => json!({"design": design, "entity": entity, "action": action, "ok": false, "kind": kind}),
+    };
+    let results = [
+        ran("old", "design", "load", None),
+        ran("old", "Body/a", "face.hole", Some("timeout")),
+        // A failure with an entry is judged, and its edit round has nothing to run on.
+        ran("old", "Body/a", "face.shell", Some("error")),
+        ran("old", "Body/now", "face.hole", Some("error")),
+        ran("new", "design", "load", None),
+    ];
+    let whole = [Unit { design: "old".into(), slice: None, cost: 0.0 }, Unit { design: "new".into(), slice: None, cost: 0.0 }];
+    let got = unjudged(&base, &results, &whole);
+    let old = Unjudged {
+        new: false,
+        passed: 0,
+        failed: vec![key("old", "Body/now", "face.hole")],
+        slow: vec![key("old", "Body/a", "face.hole")],
+        gone: vec![key("old", "Body/renamed", "face.hole"), key("old", "Body/renamed", "face.hole+edit")],
+    };
+    let new = Unjudged { new: true, passed: 1, ..Unjudged::default() };
+    assert_eq!(got, BTreeMap::from([("old".to_string(), old), ("new".to_string(), new)]));
+    let report = unjudged_report("whole", results.len(), &got);
+    assert!(report.starts_with("### Action matrix, whole: 3 of 5 actions not judged, 2 entries didn't run\n"), "{report}");
+    assert!(report.contains("| new (no entries) | 1 | 0 | 0 | 0 |\n| old | 0 | 1 | 1 | 2 |\n"), "{report}");
+    // A sample leaves actions out on purpose, and of two slices one alone misses the renamed face's.
+    assert!(unjudged(&base, &results, &[]).values().all(|u| u.gone.is_empty()));
+    let missed: Vec<usize> =
+        (0..2).map(|j| unjudged(&base, &results, &[Unit { design: "old".into(), slice: Some((j, 2)), cost: 0.0 }])["old"].gone.len()).collect();
+    assert!(missed == [0, 2] || missed == [2, 0], "{missed:?}");
 }
 
 /// tests/action_matrix/costs.json from the shards' timings: per design, its whole time (a sliced

@@ -8,7 +8,7 @@ The test is [`apps/solidcraft-cli/tests/action_matrix.rs`](../apps/solidcraft-cl
 
 ## Running it
 
-- **Every CI run** (pull requests too) checks a fixed sample, one action in 40 by a stable hash of
+- **The merge queue, `main` and the nightly run** (not pull requests) check a fixed sample, one action in 40 by a stable hash of
   its name, on every design except the slowest to build (the `SLOW` list, and any design that
   takes more than 8 s to load in costs.json; `action_matrix_sample`, a few minutes). A design not
   in costs.json yet counts by its bodies (two minutes and a 5 s load for each eight), so one of
@@ -42,6 +42,28 @@ The test is [`apps/solidcraft-cli/tests/action_matrix.rs`](../apps/solidcraft-cl
   `ACTION_MATRIX_DESIGN=oracle/69-sm-tray ACTION_MATRIX_OUT=out.jsonl ACTION_MATRIX_ACTIONS=face.hole
   cargo test --profile ci -p solidcraft-cli --test action_matrix action_matrix_worker -- --exact --ignored`
   (from `apps/solidcraft-cli`).
+
+## What isn't judged
+
+Only an action with an entry in the baseline can fail the test. Each run says what it left unjudged,
+by design, in its log and in the summary of its CI job (on the run's page, also when it passes):
+
+- **Not in the baseline**: a new design, or an action whose face, edge or vertex has a new name.
+  One that fails may be an old action that broke under a new name, so those are listed in the log.
+- **Past the time limit**: an action that passes in the baseline and timed out.
+- **In the baseline, didn't run**: the entry's design ran in full, but the action no longer appears
+  (its entity has another name, or the design no longer loads or left the corpus). The sample can't tell.
+
+A baseline that is missing, empty or can't be read (a leftover conflict marker) fails the test.
+
+A new design needs its entries: `ACTION_MATRIX_FILTER=regressions/my_case cargo xtask action-matrix --bless`
+records the designs whose name contains that and leaves every other design's lines as they are.
+
+On 2026-12-25 the actions without an entry were added from the outcomes of the three nightly runs of
+22 to 24 December, and no existing entry was changed. Left out, and so still reported: actions that
+hung or came out differently from night to night, and failing ones in designs that already had entries.
+
+## How it runs
 
 Each design runs in its own process, so an action that hangs (90 s without a result) or aborts is
 recorded as `timeout` or `crash` and the rest of the design still runs. An action that passes in the baseline and

@@ -201,8 +201,9 @@ fixed sample (`a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_
 The **action matrix** (`apps/solidcraft-cli/tests/action_matrix.rs`) tries every ordinary action
 (sketch, offset plane, press pull, hole, draft, shell, fillet, chamfer, construction geometry, move,
 mirror, pattern) on every face, edge, vertex and body of a corpus of designs and compares with a
-checked-in baseline: an action that passed there and fails now fails the test. Every run checks a
-fixed sample; the nightly "Action matrix" job runs it all. After a fix, record what passes now with
+checked-in baseline: an action that passed there and fails now fails the test. The merge
+queue, `main` and the nightly run check a fixed sample; the nightly "Action matrix" jobs run it all,
+and each job's summary says how many actions had no entry to be judged by. After a fix, record what passes now with
 `cargo xtask action-matrix --bless`. The results and the causes of the failures are in
 [the action matrix page](https://github.com/bherbruck/solidcraft/blob/main/docs/action-matrix.md).
 

@@ -350,7 +350,7 @@ Check that validation after merging. They are listed in
 **The action matrix** tries every ordinary action on every face, edge, vertex and body of a
 corpus of designs against a checked-in ratchet ([docs/action-matrix.md](docs/action-matrix.md)).
 A pull request that makes an action pass should record it with `cargo xtask action-matrix --bless`;
-one that makes a passing action fail fails the sample every CI run checks.
+one that makes a passing action fail fails the sample the merge queue checks.
 
 **The reference tests** live in [`tests/oracle/`](tests/oracle/), each a `recipe.json`
 in our own format with an `expected.json` beside it. SolidCraft rebuilds the recipe and compares
