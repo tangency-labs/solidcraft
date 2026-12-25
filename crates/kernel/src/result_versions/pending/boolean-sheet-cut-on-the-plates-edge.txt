@@ -1,0 +1,1 @@
+boolean: a cut in sheet metal that ends on the line of the plate's own edge takes the bend and flange it reaches, and nothing of the plate (#39922)

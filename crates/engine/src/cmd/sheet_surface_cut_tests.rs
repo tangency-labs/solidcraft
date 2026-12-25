@@ -3172,8 +3172,11 @@ fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
 /// from the flange's own start at x = 20 to `to`, which ends on the line of that edge: its end wall
 /// is one face with the plate's edge beside the flange. It takes the flange and its bend as far as
 /// it reaches and nothing of the plate, so what stays of the flange is its share by length.
+/// `sheet-cut-on-the-plates-edge-0.70.0.sc` is the cut to x = 50 saved by the 0.70.0 release, which
+/// lost the plate: it opens as saved, says that it came out differently, and Undo shows it right.
 #[test]
 fn a_cut_that_ends_on_the_line_of_the_plates_edge_takes_the_bend() {
+    let mut rebuilt = Vec::new();
     for (to, left) in [(50.0, 0.5), (85.0, 0.0)] {
         let mut s = session();
         rule(&mut s, "Test", 2.0, 0.44, 2.0, 0.5);
@@ -3194,5 +3197,16 @@ fn a_cut_that_ends_on_the_line_of_the_plates_edge_takes_the_bend() {
         run(&mut s, "solid.extrude", json!({"sketch": "Notch", "operation": "cut", "distance": 300, "direction": "symmetric", "name": "Cut"}));
         let (got, want) = (exact_volume(&s), plate + left * flange);
         assert!((got - want).abs() < 1e-6 * want, "to {to}: {got}, not {want}");
+        rebuilt.push(got);
     }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-on-the-plates-edge-0.70.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 1242.74334;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - rebuilt[0]).abs() < 1e-3, "rebuilt: {} against {}", exact_volume(&old), rebuilt[0]);
 }
