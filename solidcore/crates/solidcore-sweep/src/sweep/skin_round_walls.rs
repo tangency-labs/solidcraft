@@ -17,11 +17,15 @@
 //! A wall that turns a whole turn or more about the axis, has no clear side, is not proved
 //! within the bound or clear of its seam, or whose replacement fails is left as it was (the
 //! replacement is rolled back): a skin that builds never fails here.
+//!
+//! A loft's ruled wall between two arcs is decided from the arcs themselves, without a cylinder
+//! given: [`ruled`].
 
 use std::cmp::Ordering;
 use std::f64::consts::{PI, TAU};
 
 mod bound;
+pub mod ruled;
 
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
@@ -220,6 +224,7 @@ fn certified(
         origin: wall.origin,
         axis: wall.axis,
         radius: wall.radius,
+        slope: 0.0,
     };
     let mut budget = bound::PIECE_BUDGET;
     for piece in &pieces {

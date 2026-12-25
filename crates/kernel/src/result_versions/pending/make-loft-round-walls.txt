@@ -1,0 +1,1 @@
+make: a loft's ruled wall between two arcs or circles that is exactly a cylinder or a cone is made one, its edges kept, where it was a spline wall that could sag inside its own edges (#14421)

@@ -198,3 +198,85 @@ fn a_loft_of_lines_and_an_arc_has_planar_walls_on_the_lines() {
         assert!(history.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Profile { segment })), "{segment}");
     }
 }
+
+/// #14421: a loft between two circles on one axis has a cone or cylinder wall, on a tilted plane
+/// too, and it leaves as one: read back from STEP it is the same. A ring's two walls are decided
+/// each on its own: the outer pair 10 and 5 is a cone, the hole's 3 and 3 a cylinder.
+/// V = 10 pi / 3 (100 + 25 + 50), less pi 9 10 for the hole.
+#[test]
+fn a_loft_between_circles_on_one_axis_has_round_walls() {
+    let tilted = Plane { origin: Vec3::new(3.0, -2.0, 7.0), x: Vec3::new(0.6, 0.0, 0.8), y: Vec3::Y };
+    let disc = |r: f64| Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] };
+    let ring = |r: f64| Region2 { holes: vec![Loop2::circle(Vec2::ZERO, 3.0)], ..disc(r) };
+    let cone = 10.0 * PI / 3.0 * 175.0;
+    for plane in [Plane::XY, tilted] {
+        for (sections, want, cones, cylinders) in [
+            ([disc(10.0), disc(5.0)], cone, 1, 0),
+            ([disc(5.0), disc(10.0)], cone, 1, 0),
+            ([disc(10.0), disc(10.0)], 1000.0 * PI, 0, 1),
+            ([ring(10.0), ring(5.0)], cone - 90.0 * PI, 1, 1),
+        ] {
+            let [low, high] = sections;
+            let body = loft_regions(&[(plane, low), (plane.offset(10.0), high)]).unwrap();
+            let read = step_import(&step_export(&[&body], "SolidCraft").unwrap()).unwrap();
+            for body in [&body, &read.bodies[0].body] {
+                check(body, want, 1e-7);
+                assert_eq!(
+                    (faces_of(body, "cone"), faces_of(body, "cylinder"), faces_of(body, "plane"), faces_of(body, "other")),
+                    (cones, cylinders, 2, 0)
+                );
+            }
+        }
+    }
+}
+
+/// #14421: a strip 2 thick with two legs and a bend about (6, 6), 6 outside and 4 inside.
+fn bent_strip(leg: f64) -> Loop2 {
+    let line = |a: (f64, f64), b: (f64, f64)| solidcore_record::Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+    let arc = |radius, start, sweep| solidcore_record::Seg2::Arc { center: Vec2::new(6.0, 6.0), radius, start, sweep };
+    Loop2 {
+        segs: vec![
+            line((leg, 0.0), (leg, 2.0)),
+            line((leg, 2.0), (6.0, 2.0)),
+            arc(4.0, -PI / 2.0, -PI / 2.0),
+            line((2.0, 6.0), (2.0, 20.0)),
+            line((2.0, 20.0), (0.0, 20.0)),
+            line((0.0, 20.0), (0.0, 6.0)),
+            arc(6.0, PI, PI / 2.0),
+            line((6.0, 0.0), (leg, 0.0)),
+        ],
+    }
+}
+
+/// #14421: the bent strip, 30 high, its leg along x 14 long below and `leg - 6` above. Both bends
+/// are the same arc moved up, so each is a cylinder whether the leg grows or not, and the other
+/// walls are flat. The section is 14 2 + 14 2 + pi (36 - 16) / 4 = 56 + 5 pi below and
+/// (leg - 20) 2 more above, linear between: V = 30 (56 + 5 pi + (leg - 20)). With the leg grown,
+/// the walls joined each arc's points at other angles than their own and sagged 0.28 mm3 inside.
+/// Each wall still comes from its segments.
+#[test]
+fn a_bend_keeps_its_cylinders_where_only_a_straight_leg_grows() {
+    for leg in [20.0, 30.0] {
+        let sections = [
+            (Plane::XY, Region2 { outer: bent_strip(20.0), holes: vec![] }),
+            (Plane::XY.offset(30.0), Region2 { outer: bent_strip(leg), holes: vec![] }),
+        ];
+        let body = loft_regions(&sections).unwrap();
+        check(&body, 30.0 * (56.0 + 5.0 * PI + leg - 20.0), 1e-7);
+        assert_eq!((faces_of(&body, "cylinder"), faces_of(&body, "plane"), body.face_count()), (2, 8, 10), "leg {leg}");
+        let history = body.history().unwrap();
+        for segment in 0..16 {
+            assert!(history.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Profile { segment })), "{segment}");
+        }
+    }
+}
+
+/// #14421: circles that are no cone's keep the free-form wall. 10 and 5, the second centred 2
+/// along x: each section between is a circle of radius 10 - 5 t, so the volume is the cone's.
+#[test]
+fn a_loft_between_eccentric_circles_keeps_its_free_form_wall() {
+    let disc = |x: f64, r: f64| Region2 { outer: Loop2::circle(Vec2::new(x, 0.0), r), holes: vec![] };
+    let body = loft_regions(&[(Plane::XY, disc(0.0, 10.0)), (Plane::XY.offset(10.0), disc(2.0, 5.0))]).unwrap();
+    check(&body, 10.0 * PI / 3.0 * 175.0, 1e-6);
+    assert_eq!((faces_of(&body, "plane"), faces_of(&body, "other")), (2, 1));
+}

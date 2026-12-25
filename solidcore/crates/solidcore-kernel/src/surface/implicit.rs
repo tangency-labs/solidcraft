@@ -3793,6 +3793,53 @@ impl AnalyticSupport {
         }
     }
 
+    /// `s` as it is, or, a cylinder or cone whose form does not prove its label ([`Self::build`]),
+    /// the same cylinder or cone on the same form with its frame turned about its axis to where
+    /// its sweep starts, where the form proves that one.
+    ///
+    /// A label is proved on a form that starts on its frame's quarter grid (`on_axis_from`). One
+    /// continued back round its axis past its start ([`Cone::continued`]) keeps its frame, so its
+    /// form starts at any angle of it: the label is refused and the face is written as a spline
+    /// ([`crate::surface::face_surface::record_face`]). Turned, it is the label a sweep from the
+    /// new start makes. The form is kept, and with it every parameter on the surface.
+    ///
+    /// # Errors
+    ///
+    /// Those of making the form; from the proofs only an unported path, a cancellation and a spent
+    /// work limit, as the record's writer returns them.
+    pub fn framed_at_its_start(k: &Kernel, s: Surface) -> Result<Surface> {
+        let (Some(own), SurfaceKind::Cone(c)) = (Self::of(&s), s.kind()) else {
+            return Ok(s);
+        };
+        let position = c.rev.position;
+        let start = c.rev.anal_uv_domain.u_min();
+        let form = crate::blend::fillet_section::station::as_b_spline(k, &s)?;
+        let Some(form) = form.map(std::borrow::Cow::into_owned) else {
+            return Ok(s);
+        };
+        // the surface the form proves a label on, as the record's writer asks
+        let proved = |label: &Self| match label.build(k, form.copy()) {
+            Ok(surface) => Ok(Some(surface)),
+            Err(
+                e @ (SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }),
+            ) => Err(e),
+            Err(_) => Ok(None),
+        };
+        if proved(&own)?.is_some() {
+            return Ok(s);
+        }
+        let (sin, cos) = det::sin_cos(start * PI / 180.0);
+        let x = position.x_axis() * cos + position.y_axis() * sin;
+        let y = position.z_axis().cross(x);
+        let mut turned = own;
+        if let Self::Cylinder { placement, .. } | Self::Cone { placement, .. } = &mut turned {
+            *placement = Axis2Placement::new(position.origin(), x, y);
+        }
+        Ok(proved(&turned)?.unwrap_or(s))
+    }
+
     /// Whether [`Self::build`] and [`Self::place_on`] read this support's parametrisation off its
     /// form about its own axis where the recognised one does not prove it: a cylinder, a cone or
     /// a sphere.
@@ -3891,6 +3938,48 @@ impl AnalyticSupport {
         ) {
             (Some(label), Some(fitted)) if label < fitted => Ok(Some(own)),
             _ => Ok(None),
+        }
+    }
+
+    /// This cone, a label's own numbers, on the face's NURBS `form`, for a reader that keeps the
+    /// cone `found` it worked back out of the form (its axis the line between the centres of the
+    /// form's two end circles) and needs the label where that axis is tilted.
+    ///
+    /// A fitted centre is off by some units in the last place of the radius, so the line between
+    /// two of them is off by that over the height. Where a cone is low for its radius, a tenth of
+    /// it, the end circles lie out of the planes square to that line by more than their points'
+    /// rounding, though the form still lies on the cone ([`lies_on`], whose bound is wider). A
+    /// parallel of such a cone is no exact circle about its axis, and an extension of it was
+    /// refused as not exact ([`crate::surface::extend`]), and a shell with it (#38008).
+    ///
+    /// `None` where the end circles are square to `found`'s axis
+    /// (`surface::extend::end_circles_are_square`; the reader keeps `found`, to the last bit),
+    /// where they are not square to the label's either, where the form does not prove the label
+    /// ([`Self::build`]), and where this label or `found` is no cone.
+    ///
+    /// # Errors
+    ///
+    /// Those of the form's knots. From the proof of the label only an unported path or a
+    /// cancellation, as for [`Self::build_unless_found_stands`].
+    pub fn build_where_found_is_tilted(
+        &self,
+        k: &Kernel,
+        form: &BSplineSurface,
+        found: &Surface,
+    ) -> Result<Option<Surface>> {
+        use crate::surface::extend::end_circles_are_square;
+        let (Self::Cone { placement: own, .. }, Some(Self::Cone { placement, .. })) =
+            (self, Self::of(found))
+        else {
+            return Ok(None);
+        };
+        if end_circles_are_square(form, &placement)? || !end_circles_are_square(form, own)? {
+            return Ok(None);
+        }
+        match self.build(k, form.copy()) {
+            Ok(own) => Ok(Some(own)),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
         }
     }
 

@@ -1,17 +1,22 @@
-//! The certificate of [`super::walls_as_cylinders`]: closed-form enclosures of how far a
-//! rational B-spline wall and its edges stray from a cylinder, of their height along its
-//! axis, and of their side of the half-plane its seam lies in. Nothing is sampled.
+//! The certificate of [`super::walls_as_cylinders`] and [`super::ruled`]: closed-form enclosures
+//! of how far a rational B-spline wall and its edges stray from a cylinder or a cone, of their
+//! height along its axis, and of their side of the half-plane its seam lies in. Nothing is
+//! sampled.
 //!
 //! - **Pieces.** The wall's net (its homogeneous control points `(X, W)` as the kernel keeps
 //!   them) is cut into its Bézier patches by knot insertion [1, A5.6], and each edge's curve
 //!   into its Bézier pieces, in rounded interval arithmetic ([`Ivl`]): every coefficient holds
 //!   the exact one.
-//! - **Stray.** With `L = X - W o` (`o` a point on the axis, `a` its direction), the polynomial
-//!   `d = |a|^2 |L|^2 - (a . L)^2 - R^2 |a|^2 W^2` is `W^2 |a|^2 (r^2 - R^2)`, `r` the point's
+//! - **Stray.** With `L = X - W o` (`o` a point on the axis, `a` its direction), the radius at
+//!   a point's height is `R + s (a . L) / W` (`s` the cone's slope, 0 on a cylinder), so
+//!   `P = R W + s (a . L)` is `W` times it, and the polynomial
+//!   `d = |a|^2 |L|^2 - (a . L)^2 - |a|^2 P^2` is `W^2 |a|^2 (r^2 - (P / W)^2)`, `r` the point's
 //!   distance from the axis. Its Bernstein coefficients on a patch are sums of products of
 //!   the net's, in closed form [2], and enclose it there (the convex hull property [3, §5]),
-//!   so `|r - R| = |d| / (W^2 |a|^2 (r + R)) <= max |d| / (min W)^2 |a|^2 R`, `min W` the
-//!   least coefficient of `W` (above 0, or nothing is proved). A polynomial small on a patch
+//!   so `|r - P / W| = |d| / (W^2 |a|^2 (r + P / W)) <= max |d| / (min W |a|^2 min P)`, `min W`
+//!   and `min P` the least coefficients of `W` and `P` (both above 0, or nothing is proved:
+//!   a piece that reaches a cone's apex never is). The point's distance from the cone is no
+//!   more than that radial one. A polynomial small on a patch
 //!   has coefficients small to within a factor of its degree's, so a wall that lies within
 //!   the bound is proved on few patches; a patch whose coefficients do not prove it is halved
 //!   (de Casteljau), and its coefficients close on its values.
@@ -290,12 +295,14 @@ pub fn curve_pieces(cn: &NurbsCurve) -> Option<Vec<[Grid; 4]>> {
     )
 }
 
-/// A cylinder: a point on its axis, the axis' direction and the radius.
+/// A cylinder or a cone: a point on its axis, the axis' direction, the radius at that point and
+/// how much the radius grows per unit of height along the axis (0: a cylinder).
 #[derive(Clone, Copy, Debug)]
 pub struct Cylinder {
     pub origin: Point3,
     pub axis: Vec3,
     pub radius: f64,
+    pub slope: f64,
 }
 
 fn iv(v: Vec3) -> [Ivl; 3] {
@@ -311,7 +318,7 @@ fn along_u(g: &Grid, depth: u32) -> bool {
     g.dv == 0 || (g.du > 0 && depth % 2 == 0)
 }
 
-/// Whether every point of the piece `h` lies within `most` of the cylinder (see the
+/// Whether every point of the piece `h` lies within `most` of the cylinder or cone (see the
 /// module), halving it within `budget`.
 pub fn within(h: &[Grid; 4], c: &Cylinder, most: f64, budget: &mut usize) -> bool {
     let [x, y, z, w] = h;
@@ -327,34 +334,37 @@ pub fn within(h: &[Grid; 4], c: &Cylinder, most: f64, budget: &mut usize) -> boo
         .map(|v| v * a[0])
         .zip(&l[1].map(|v| v * a[1]), |p, q| p + q)
         .zip(&l[2].map(|v| v * a[2]), |p, q| p + q);
-    let r2a2 = Ivl::from(c.radius) * Ivl::from(c.radius) * a2;
+    // the radius at each point's height, times its weight
+    let radius = w
+        .map(|w| w * Ivl::from(c.radius))
+        .zip(&along.map(|h| h * Ivl::from(c.slope)), |p, q| p + q);
     let squares = product(&l[0], &l[0])
         .zip(&product(&l[1], &l[1]), |p, q| p + q)
         .zip(&product(&l[2], &l[2]), |p, q| p + q);
     let d = squares
         .map(|v| v * a2)
         .zip(&product(&along, &along), |p, q| p - q)
-        .zip(&product(w, w).map(|v| v * r2a2), |p, q| p - q);
-    let mut work = vec![(d, w.clone(), 0_u32)];
-    while let Some((d, w, depth)) = work.pop() {
-        let wmin = w.c.iter().map(|v| v.lo).fold(f64::INFINITY, f64::min);
+        .zip(&product(&radius, &radius).map(|v| v * a2), |p, q| p - q);
+    let least = |g: &Grid| g.c.iter().map(|v| v.lo).fold(f64::INFINITY, f64::min);
+    let above_zero = |v: f64| v.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater);
+    let mut work = vec![(d, w.clone(), radius, 0_u32)];
+    while let Some((d, w, radius, depth)) = work.pop() {
+        let (wmin, rmin) = (least(&w), least(&radius));
         let dmax = d.c.iter().map(|v| v.mag()).fold(0.0_f64, f64::max);
-        let room = Ivl::from(most) * Ivl::from(wmin) * Ivl::from(wmin) * a2 * Ivl::from(c.radius);
-        if wmin > 0.0 && dmax.is_finite() && dmax <= room.lo {
+        let room = Ivl::from(most) * Ivl::from(wmin) * a2 * Ivl::from(rmin);
+        if wmin > 0.0 && rmin > 0.0 && dmax.is_finite() && dmax <= room.lo {
             continue;
         }
-        if depth >= MAX_DEPTH
-            || *budget == 0
-            || wmin.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
-        {
+        if depth >= MAX_DEPTH || *budget == 0 || !above_zero(wmin) || !above_zero(rmin) {
             return false;
         }
         *budget -= 1;
         let u = along_u(&d, depth);
         let (d0, d1) = d.halves(u);
         let (w0, w1) = w.halves(u);
-        work.push((d0, w0, depth + 1));
-        work.push((d1, w1, depth + 1));
+        let (r0, r1) = radius.halves(u);
+        work.push((d0, w0, r0, depth + 1));
+        work.push((d1, w1, r1, depth + 1));
     }
     true
 }
@@ -458,7 +468,30 @@ mod tests {
             origin: Point3::new(0.0, 0.0, 0.0),
             axis: Vec3::new(0.0, 0.0, 1.0),
             radius: r,
+            slope: 0.0,
         }
+    }
+
+    /// A quarter of the cone of radius 10 at z = 0 and 5 at z = 10 lies on it, and not on the
+    /// cone 0.001 wider at the top (its radius there 5.001); a cone whose apex the piece
+    /// reaches proves nothing.
+    #[test]
+    fn a_cone_wall_is_proved_on_its_cone_only() {
+        let n = quarter_wall(10.0, 10.0, &[0.0, 0.0, 1.0, 1.0], &[0.0, -5.0]);
+        let on = |slope: f64| {
+            let cone = Cylinder {
+                slope,
+                ..about_z(10.0)
+            };
+            let mut budget = PIECE_BUDGET;
+            surface_patches(&n)
+                .expect("patches")
+                .iter()
+                .all(|p| within(p, &cone, 1e-7, &mut budget))
+        };
+        assert!(on(-0.5));
+        assert!(!on(-0.499_9));
+        assert!(!on(-1.0));
     }
 
     /// Bézier extraction keeps the surface: a B-spline of two v spans gives two patches

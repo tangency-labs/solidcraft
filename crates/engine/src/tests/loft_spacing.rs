@@ -1,4 +1,5 @@
-//! Lofted round tubes through sections that are not evenly spaced.
+//! Lofted round tubes through sections that are not evenly spaced, and the round walls of a loft
+//! between two sections.
 //!
 //! A loft's surface used to pass through its sections at uniform parameters, so a section close to
 //! its neighbour (a bore that runs 5 mm past the end of a tube whose other sections are 12 mm
@@ -192,6 +193,279 @@ fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() 
     }
 }
 
+/// The faces of the design's one body: cylinders, cones, planes and others.
+fn face_kinds(s: &mut Session) -> [u64; 4] {
+    let m = run(s, "inspect.measure", json!({}));
+    ["cylinder", "cone", "plane", "other"].map(|kind| m["bodies"][0]["face_types"][kind].as_u64().unwrap_or(0))
+}
+
+/// #14421: a loft from a circle of radius 10 at z = 0 to one 10 above it has a true round wall
+/// where it is one. To radius 5: one cone and two planes, 10 π / 3 (100 + 50 + 25). To radius 10:
+/// one cylinder and two planes, 1000 π. To radius 5 centred 2 along x the wall is no cone and
+/// stays free-form; every section is still a circle, of radius 10 - 5 t, so the volume is the
+/// cone's.
+#[test]
+fn a_loft_between_two_circles_has_a_cone_or_cylinder_wall_where_it_is_one() {
+    let frustum = 10.0 * PI / 3.0 * 175.0;
+    for (x, r, kinds, want) in [(0, 5, [0, 1, 2, 0], frustum), (0, 10, [1, 0, 2, 0], 1000.0 * PI), (2, 5, [0, 0, 2, 1], frustum)] {
+        let mut s = Session::default();
+        for (name, z, x, r) in [("Low", 0, 0, 10), ("High", 10, x, r)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": r}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "operation": "new"}));
+        assert_eq!(face_kinds(&mut s), kinds, "radius {r}, {x} off the axis");
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-6, "radius {r}, {x} off the axis: {got} vs {want}");
+    }
+}
+
+/// A loft between circles about z: radius `r0` at z = 0, `r1` at `h`.
+fn round_loft(r0: f64, r1: f64, h: f64) -> Session {
+    let mut s = Session::default();
+    for (name, z, r) in [("Low", 0.0, r0), ("High", h, r1)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "operation": "new", "body_name": "L"}));
+    s
+}
+
+/// #38008: a badge across the line a lofted cylinder's circles start at (+X) is raised as on an
+/// extruded one, to the same volume: a circle of radius 5.68 wrapped on a wall of radius 28.4 and
+/// raised by 1.145. The wrap keeps the badge's area on the wall, so it has
+/// π 5.68² (29.545² - 28.4²) / (2 · 28.4) = 118.4 mm³. Across that line, on either wall, the badge
+/// comes out 1.8 mm³ short of that.
+#[test]
+fn an_emboss_crosses_the_start_line_of_a_lofted_cylinder() {
+    let (r, h, badge, depth) = (28.4, 39.6, 5.68, 1.145);
+    let mut extruded = Session::default();
+    run(&mut extruded, "sketch.create", json!({"plane": "XY", "name": "Low"}));
+    run(&mut extruded, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    run(&mut extruded, "sketch.finish", json!({}));
+    run(&mut extruded, "solid.extrude", json!({"sketch": "Low", "distance": h, "operation": "new"}));
+    let [got, want] = [round_loft(r, r, h), extruded].map(|mut s| {
+        run(&mut s, "construct.plane.tangent", json!({"face": {"face": [r, 0, h / 2.0]}, "name": "Tp"}));
+        run(&mut s, "sketch.create", json!({"plane": "Tp", "name": "Q"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": badge}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.emboss", json!({"sketch": "Q", "face": [r, 0, h / 2.0], "depth": depth}));
+        volume(&mut s)
+    });
+    assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+    let raised = PI * badge * badge * ((r + depth) * (r + depth) - r * r) / (2.0 * r);
+    assert!((got - PI * r * r * h - raised).abs() < 2.0, "{got}: the badge is raised by {raised}");
+}
+
+/// #38008: Edit Face with Convert to freeform takes a lofted cylinder and cone. The control point
+/// between the start of the upper circle and its quarter, at 45 degrees, moves m = 0.2 √2 towards
+/// the axis. It bends that quarter at the height t of the way up by t φ(u) m, with
+/// φ = 2 w u (1 - u) / ((1 - u)² + 2 w u (1 - u) + u²) and w = cos 45°, so the section there loses
+/// t m r(t) I, where I = ∫ φ cos(θ - 45°) dθ = 0.403613953 over the quarter. Added up over the
+/// height, with r from r0 to r1, that is h m I (r0 / 2 + (r1 - r0) / 3).
+#[test]
+fn a_lofted_round_wall_is_edited_as_a_freeform_face() {
+    for (r0, r1, h) in [(28.4, 28.4, 39.6), (17.53, 25.69, 34.07), (12.3, 7.9, 21.7)] {
+        let mut s = round_loft(r0, r1, h);
+        let whole = volume(&mut s);
+        let half = 0.5 * (r0 + r1);
+        let at = json!([-half, 0, h / 2.0]);
+        let net = run(&mut s, "model.control_net", json!({"body": "L", "face": at, "edit": true}));
+        let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(net["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {net}"));
+        let corner = [r1, r1, h];
+        let near = |p: &[f64; 3]| p.iter().zip(corner).all(|(a, b)| (a - b).abs() < 1e-6);
+        let (i, j) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(i, row)| row.iter().position(near).map(|j| (i, j)))
+            .unwrap_or_else(|| panic!("no control point at {corner:?}: {net}"));
+        run(&mut s, "surface.edit_face", json!({"body": "L", "face": at, "freeform": true, "moves": [{"at": [i, j], "by": [-0.2, -0.2, 0]}]}));
+        let lost = h * 0.2 * 2.0_f64.sqrt() * 0.403_613_953 * (r0 / 2.0 + (r1 - r0) / 3.0);
+        let got = whole - volume(&mut s);
+        assert!((got - lost).abs() < 1e-3, "radius {r0} to {r1}: {got} taken off, not {lost}");
+    }
+}
+
+/// #14421: `loft-bent-strip-0.69.0.sc`, saved by the 0.69.0 release, lofts a strip 2 thick, bent
+/// about (6, 6) (radii 6 and 4) with legs to x = 20 and y = 20, to the same strip 30 above with
+/// its leg to x = 30. The two bends are the same arcs moved straight up, but 0.69.0 made them
+/// spline walls that sagged inside their own edges: 2450.960 mm³. By hand the section is
+/// 14 · 2 + 14 · 2 + π (36 - 16) / 4 = 56 + 5 π below and 20 more above, growing evenly, so
+/// V = 30 (56 + 5 π) + 300 = 2451.239. Opened, the design is shown as saved, the rebuild says
+/// the strip came out differently and keeps it, and Undo shows it with its two cylinders.
+#[test]
+fn a_bent_strip_loft_saved_by_0_69_0_is_rebuilt_with_cylinders() {
+    let (saved, want) = (2450.960081916697, 30.0 * (56.0 + 5.0 * PI) + 300.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-bent-strip-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(face_kinds(&mut opened), [0, 0, 8, 2], "shown as 0.69.0 saved it at first");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Strip came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(face_kinds(&mut opened), [2, 0, 8, 0], "rebuilt with its bends round");
+    assert!((volume(&mut opened) - want).abs() < 1e-4, "rebuilt: {} vs {want}", volume(&mut opened));
+}
+
+/// The volume left by hollowing, with a wall of 0.1 on every side, a quarter of a cone about z from
+/// radius `r` at z = 0 to `r + slope h` at `h`. The whole is `π h / 12 (r² + r t + t²)`, `t` the
+/// upper radius. The hollow runs from z = 0.1 to `h - 0.1`; at z it is the quarter disc of radius
+/// `ρ = r + slope z - 0.1 √(1 + slope²)` (the wall is 0.1 thick square to the cone's side) less a
+/// strip of 0.1 along each straight side: `ρ² (π / 4 - asin(0.1 / ρ)) - 0.1 √(ρ² - 0.01) + 0.01`.
+/// Simpson's rule over 400 steps adds that up.
+fn hollowed_quarter_cone(r: f64, slope: f64, h: f64) -> f64 {
+    let (w, t) = (0.1, r + slope * h);
+    let area = |z: f64| {
+        let p = r + slope * z - w * (1.0 + slope * slope).sqrt();
+        p * p * (PI / 4.0 - (w / p).det_asin()) - w * (p * p - w * w).sqrt() + w * w
+    };
+    let step = (h - 2.0 * w) / 400.0;
+    let hollow: f64 = (0..=400)
+        .map(|i| {
+            let share = if i == 0 || i == 400 {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            share * area(w + f64::from(i) * step)
+        })
+        .sum();
+    PI * h / 12.0 * (r * r + r * t + t * t) - hollow * step / 3.0
+}
+
+/// #38008: a quarter disc lofted to a wider one, or the same part revolved, is hollowed with a wall
+/// of 0.1 however low it is. From radius 20 to 21, 1 high (72.924612 mm³ left), and from 50 to 50.6,
+/// 2 high (430.323565 mm³), the cone's axis was read back tilted by the rounding of its circles'
+/// centres, and hollowing it could be refused. From 20 to 28, 8 high (171.532969 mm³), it never was.
+#[test]
+fn a_low_quarter_cone_is_hollowed_lofted_or_revolved() {
+    for (r, slope, h) in [(20.0, 1.0, 1.0), (50.0, 0.3, 2.0), (20.0, 1.0, 8.0)] {
+        let top = r + slope * h;
+        let want = hollowed_quarter_cone(r, slope, h);
+        for lofted in [true, false] {
+            let at = format!("radius {r} to {top}, {h} high, lofted {lofted}");
+            let mut s = Session::default();
+            if lofted {
+                for (name, z, r) in [("Low", 0.0, r), ("High", h, top)] {
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+                    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, 0], "end": [0, r]}));
+                    run(&mut s, "sketch.line", json!({"points": [[0, r], [0, 0], [r, 0]]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                }
+                run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "operation": "new", "body_name": "W"}));
+            } else {
+                // the sketch's y runs along -Z
+                run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Half"}));
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [r, 0], [top, -h], [0, -h]], "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.revolve", json!({"sketch": "Half", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "W"}));
+            }
+            assert_eq!(face_kinds(&mut s), [0, 1, 4, 0], "{at}");
+            run(&mut s, "solid.shell", json!({"body": "W", "faces": [], "thickness": 0.1, "direction": "inside"}));
+            assert_eq!(face_kinds(&mut s), [0, 2, 8, 0], "{at}: hollowed");
+            let got = volume(&mut s);
+            assert!(rel(got, want) < 1e-9, "{at}: {got} vs {want}");
+        }
+    }
+}
+
+/// #38008: `revolve-low-cone-hollow-refused-0.69.0.sc`, saved by the 0.69.0 release, is a quarter
+/// turn (Turn) of a profile from radius 50 at z = 0 to 50.6 at z = 2, hollowed with a wall of 0.1
+/// (Hollow). 0.69.0 refused the hollowing and saved the part solid,
+/// `π 2 / 12 (50² + 50 50.6 + 50.6²) = 3974.303202` mm³. Opened, the design is shown as saved, the
+/// rebuild says the part came out differently and keeps it, and Undo shows it hollow.
+#[test]
+fn a_low_cone_whose_hollowing_0_69_0_refused_is_hollowed_when_opened() {
+    let saved = PI / 6.0 * (2500.0 + 2530.0 + 2560.36);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-low-cone-hollow-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let refused = |s: &Session| s.model.results.iter().any(|r| r.name == "Hollow" && r.error.is_some());
+    assert!(refused(&opened), "0.69.0 refused it");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "shown as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("W came out differently"), "{said}");
+    assert!(!refused(&opened), "it is hollowed now");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let want = hollowed_quarter_cone(50.0, 0.3, 2.0);
+    assert!(rel(volume(&mut opened), want) < 1e-9, "rebuilt: {} vs {want}", volume(&mut opened));
+}
+
+/// #38008: `loft-round-wall-cyl-0.70.0.sc` and `loft-round-wall-cone-free-0.70.0.sc`, saved by the
+/// 0.70.0 release, are lofts between two circles about z, the upper one `H` up: radius 20 and 20 with
+/// H = 30, and 17.53 and 25.69 with H = 34.07. Edit Face moved the control point at the upper
+/// circle's corner at 45 degrees by (-0.2, -0.1, 0), on the cone with Convert to freeform. The wall
+/// was a spline of 2 x 9 points then and is a cylinder or cone of 9 x 2 now. The edit stays on it: the
+/// designs open as saved, and with H 5 more they have the volume 0.70.0 gave them, whose wall was
+/// the same surface; so they have with H as it was.
+#[test]
+fn an_edit_of_a_lofted_round_wall_saved_by_0_70_0_follows_the_loft() {
+    for (file, h, saved, taller) in [("cyl", 30.0, 37673.42600837174, 43952.33034310037), ("cone-free", 34.07, 50544.469477657796, 57962.20788060142)]
+    {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-round-wall-{file}-0.70.0.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!(rel(volume(&mut s), saved) < 1e-9, "{file}, as saved: {} against {saved}", volume(&mut s));
+        s.settle_recheck(true);
+        for (h, want) in [(h + 5.0, taller), (h, saved)] {
+            run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+            let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+            assert!(refused.is_empty(), "{file}, H {h}: {refused:?}");
+            assert!(rel(volume(&mut s), want) < 1e-7, "{file}, H {h}: {} against {want}", volume(&mut s));
+        }
+    }
+}
+
+/// #38008: the two designs of [`an_edit_of_a_lofted_round_wall_saved_by_0_70_0_follows_the_loft`]
+/// with the same move given by a parameter, `Dent`, along X. A move by numbers and one by
+/// expressions stand at the same point of the 2 x 9 net the wall had, so the wall follows `Dent` and
+/// `H` to the volumes 0.70.0 gave the move by numbers, at -0.2 and -0.5.
+#[test]
+fn a_move_from_an_expression_on_a_lofted_round_wall_follows_its_parameter() {
+    for (file, h, shallow, deep) in [
+        ("cyl", 30.0, [37673.42600837174, 43952.33034310037], [37647.74017366597, 43922.363535943645]),
+        ("cone-free", 34.07, [50544.469477657796, 57962.20788060142], [50510.96710525423, 57923.78881133793]),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-round-wall-{file}-0.70.0.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        run(&mut s, "parameters.add", json!({"name": "Dent", "expression": "-0.2 mm"}));
+        let mut turned = 0;
+        for f in &mut s.doc_mut().features {
+            let solidcraft_doc::FeatureKind::EditFace { field, driven, .. } = &mut f.kind else { continue };
+            let row = field.count.v;
+            assert_eq!([field.count.u, row], [2, 9], "{file}");
+            let i = field.vectors.iter().position(|v| *v != [0.0; 3]).unwrap();
+            assert_eq!(std::mem::take(&mut field.vectors[i]), [-0.2, -0.1, 0.0], "{file}");
+            let i = u32::try_from(i).unwrap();
+            driven.push(solidcraft_doc::DrivenMove {
+                by: ["Dent".into(), "-0.1 mm".into(), "0 mm".into()],
+                points: vec![solidcraft_doc::DrivenPoint { at: [i / row, i % row], weight: 1.0 }],
+            });
+            assert!(field.vectors.iter().all(|v| *v == [0.0; 3]), "{file}: one point was moved");
+            turned += 1;
+        }
+        assert_eq!(turned, 1, "{file}");
+        for (dent, wants) in [(-0.5, deep), (-0.2, shallow)] {
+            run(&mut s, "parameters.change", json!({"name": "Dent", "expression": format!("{dent} mm")}));
+            for (h, want) in [(h + 5.0, wants[1]), (h, wants[0])] {
+                run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+                let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+                assert!(refused.is_empty(), "{file}, H {h}, Dent {dent}: {refused:?}");
+                assert!(rel(volume(&mut s), want) < 1e-7, "{file}, H {h}, Dent {dent}: {} against {want}", volume(&mut s));
+            }
+        }
+    }
+}
+
 /// `loft-circles-leave-angle-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a 40 x 40 x 5 block
 /// from z = 10, and a loft from a circle of radius 5 (z = 0) to one of radius R (z = 10) joined
 /// to it, leaving the first at 60 degrees. R was changed from 6 to 10 mm, where 0.69.0 refused
@@ -214,4 +488,25 @@ fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
+}
+
+/// #38008: `loft-round-walls-fair-0.70.0.sc`, saved by the 0.70.0 release, holds two lofts between
+/// circles about their own axis, `H` = 30 mm up: `Tube` of radius 20 and 20, and `Cone` of 17 and
+/// 26. Each has a Fair on its wall, the tube's with the edges not kept. The walls were splines of
+/// two rows then, which Fair left as they were, and are a cylinder and a cone now: Fair still
+/// leaves them, at `H` as saved and 5 more. The volume is `pi H (400 + (17² + 17·26 + 26²) / 3)`.
+#[test]
+fn a_fair_on_a_lofted_round_wall_saved_by_0_70_0_still_leaves_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-round-walls-fair-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let want = |h: f64| PI * h * (400.0 + 1407.0 / 3.0);
+    assert!(rel(volume(&mut s), want(30.0)) < 1e-9, "as saved: {}", volume(&mut s));
+    s.settle_recheck(true);
+    for h in [35.0, 30.0] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+        let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(refused.is_empty(), "H {h}: {refused:?}");
+        assert!(rel(volume(&mut s), want(h)) < 1e-9, "H {h}: {}", volume(&mut s));
+    }
 }

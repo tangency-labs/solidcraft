@@ -1,0 +1,1 @@
+blend: a cone low for its radius read back keeps the axis it was written with where the line between its end circles' fitted centres is tilted off the circles' planes by more than their rounding (#38008)

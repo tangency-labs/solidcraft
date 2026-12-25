@@ -1,0 +1,1 @@
+offset: a cylinder or cone face extended round its axis past the start of its arc stays a cylinder or cone, on the same points, where it was written as a spline (#14421)
