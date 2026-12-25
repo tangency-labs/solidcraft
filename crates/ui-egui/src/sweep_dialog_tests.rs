@@ -251,7 +251,10 @@ fn editing_a_path_pattern_along_a_moved_edge_keeps_that_edge() {
         ("parameters.add", json!({"name": "dy", "expression": "0 mm"})),
         ("solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, "dy", 0], "body_name": "Block"})),
         ("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [100, 0, 0], "body_name": "Peg"})),
-        ("solid.pattern.path", json!({"bodies": ["Peg"], "path_body": "Block", "path_edges": [[20, 0, 0]], "count": 2, "spacing": 10, "name": "Row"})),
+        (
+            "solid.pattern.path",
+            json!({"bodies": ["Peg"], "path_body": "Block", "path_edges": [[20, 0, 0]], "count": 2, "spacing": 10, "name": "Row"}),
+        ),
         ("parameters.change", json!({"name": "dy", "expression": "-20 mm"})),
     ] {
         h.app.run(command, params).unwrap();
