@@ -497,6 +497,7 @@ impl Document {
             })
             .collect();
         next.change_params_atomic(&changes).map_err(|e| DocError::Invalid(format!("configuration `{row}`: {e}")))?;
+        next.apply_suppression_expressions();
         for (c, v) in self.configs.columns.iter().zip(&r.cells) {
             if v.len() > 4096 {
                 return Err(DocError::Invalid("configuration value too long".into()));

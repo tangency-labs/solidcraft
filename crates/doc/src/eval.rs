@@ -6494,6 +6494,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         id,
         name,
         suppressed,
+        suppress_expr: _,
         body_names,
         requested_body_names: _,
         param_names,

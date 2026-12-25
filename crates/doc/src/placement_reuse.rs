@@ -1493,6 +1493,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         id,
         name,
         suppressed,
+        suppress_expr: _,
         body_names,
         requested_body_names: _, // Naming provenance never changes evaluated geometry.
         param_names,

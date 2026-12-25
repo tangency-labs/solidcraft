@@ -173,6 +173,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::FingerJoint { .. }
         | Kind::EditParam { .. }
         | Kind::Rename { .. }
+        | Kind::SuppressExpression { .. }
         | Kind::RenameGroup { .. }
         | Kind::ConfirmDelete { .. }
         | Kind::Assembly { .. }

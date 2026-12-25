@@ -722,14 +722,18 @@ fn gap_in_design_unit(why: &str, units: &str) -> String {
     format!("off by {}{rest}", solidcraft_doc::display_units::format_length(mm, units, 4))
 }
 
-/// The configuration rules that switch a feature's suppression and read a parameter this edit
-/// changed (`Document::apply_suppression_rules`), applied before the design is rebuilt, so that
-/// one rebuild has them: `[{feature, name, suppressed}]` for each feature they switched.
+/// The feature suppression expressions (`Document::apply_suppression_expressions`) and
+/// configuration rules (`Document::apply_suppression_rules`) that switch a feature's suppression,
+/// applied before the design is rebuilt, so that one rebuild has them:
+/// `[{feature, name, suppressed}]` for each feature they switched.
 fn switch_by_rules(s: &mut Session, before: &std::collections::BTreeMap<String, expr::Value>) -> Vec<SwitchedFeature> {
-    if s.doc.configs.rules.is_empty() {
-        return Vec::new();
+    let mut switched = s.doc_mut().apply_suppression_expressions();
+    if !s.doc.configs.rules.is_empty() {
+        for (id, suppressed) in s.doc_mut().apply_suppression_rules(before) {
+            switched.retain(|(existing, _)| *existing != id);
+            switched.push((id, suppressed));
+        }
     }
-    let switched = s.doc_mut().apply_suppression_rules(before);
     switched
         .into_iter()
         .map(|(id, suppressed)| {
@@ -1082,6 +1086,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let solved = s.solved_sketches();
     let issues_before = s.joint_issues().clone();
     let names = s.doc_mut().import_params(&text)?;
+    s.doc_mut().apply_suppression_expressions();
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
     reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })

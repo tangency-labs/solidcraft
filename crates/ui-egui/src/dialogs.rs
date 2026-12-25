@@ -707,6 +707,10 @@ crate::dialog_descriptor::dialog_descriptors! {
                 feature: u64,
                 name: String,
             },
+            SuppressExpression {
+                feature: u64,
+                expr: String,
+            },
             RenameGroup {
                 group: solidcraft_engine::doc::ids::ObjectId,
                 name: String,
@@ -2529,6 +2533,10 @@ impl Dialog {
 
     pub fn rename(feature: u64, name: &str) -> Dialog {
         Dialog::new(Kind::Rename { feature, name: name.to_string() }, vec![])
+    }
+
+    pub fn suppress_expression(feature: u64, expr: &str) -> Dialog {
+        Dialog::new(Kind::SuppressExpression { feature, expr: expr.to_string() }, vec![])
     }
 
     pub fn rename_group(group: solidcraft_engine::doc::ids::ObjectId, name: &str) -> Dialog {
@@ -5408,6 +5416,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::FingerJoint { .. } => "cmd.solid.finger_joint",
         Kind::EditParam { .. } => "EDIT DIMENSION",
         Kind::Rename { .. } => "RENAME",
+        Kind::SuppressExpression { .. } => "timeline.suppress_expr_title",
         Kind::RenameGroup { .. } => "RENAME GROUP",
         Kind::ConfirmDelete { .. } => "DELETE FEATURE",
         Kind::Assembly(k) => k.title(),
@@ -13554,6 +13563,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::EditParam { name, expr } => ("parameters.change", json!({"name": name, "expression": expr})),
         Kind::Rename { feature, name } => ("timeline.rename", json!({"feature": feature, "name": name})),
+        Kind::SuppressExpression { feature, expr } => {
+            let trimmed = expr.trim();
+            if trimmed.is_empty() {
+                ("timeline.suppress", json!({"feature": feature, "expression": null}))
+            } else {
+                ("timeline.suppress", json!({"feature": feature, "expression": trimmed}))
+            }
+        }
         Kind::RenameGroup { group, name } => ("timeline.rename_group", json!({"group": group, "name": name})),
         Kind::ConfirmDelete { features, groups, .. } => ("timeline.delete", crate::timeline::delete_params(features, groups)),
         Kind::SketchIntersect { projection_link, construction, .. } => {
