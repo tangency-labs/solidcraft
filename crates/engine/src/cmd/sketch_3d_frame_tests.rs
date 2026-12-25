@@ -2691,12 +2691,139 @@ fn a_paste_into_another_design_drops_what_is_held_to_this_designs_model() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "timeline.copy", json!({"features": ["Path"]}));
     let mut t = Session { foreign_copy: s.foreign_copy.clone(), ..Default::default() };
-    let pasted = run(&mut t, "timeline.paste", json!({"from_design": true}))["pasted"][0]["id"].as_u64().unwrap();
+    let reply = run(&mut t, "timeline.paste", json!({"from_design": true}));
+    let pasted = reply["pasted"][0]["id"].as_u64().unwrap();
     let kinds: Vec<_> = t.doc.sketch(pasted).unwrap().wire_constraints.iter().map(|c| c.kind.clone()).collect();
     assert_eq!(kinds.len(), 1, "{kinds:?}");
+    let gone = &s.doc.sketch(s.doc.features[1].id).unwrap().wire_constraints[0].id;
+    let notices = reply["notices"].as_array().unwrap();
+    assert!(notices.len() == 1 && notices[0].as_str().unwrap().ends_with(&format!(": {gone}")), "{reply}");
     assert!(kinds[0].model_plane().is_none());
     assert!(matches!(&kinds[0], solidcraft_sketch::WireConstraintKind::OnPlane { p, plane }
         if p.wire == r && p.index == 0 && plane.origin_plane() == Some(solidcraft_sketch::OriginPlane::Xy)));
+}
+
+/// A box `h` high and the 3D sketch `Path` of two points: `q` on the box's top face, `r` on the
+/// construction plane `Shelf`, 5 up. The sketch is finished; its id and the points come back.
+fn path_on_a_face_and_a_shelf(s: &mut Session) -> (u64, String, String) {
+    run(s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(s, "solid.box", json!({"length": 40, "width": 20, "height": "h", "name": "Block"}));
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}));
+    let sketch = sketch_3d_on_xy(s);
+    let q = run(s, "sketch.point3d", json!({"point": [3, 4, 9]}))["point"].as_str().unwrap().to_string();
+    let r = run(s, "sketch.point3d", json!({"point": [6, 4, 9]}))["point"].as_str().unwrap().to_string();
+    run(s, "sketch.constraint.on_plane", json!({"point": q, "plane": {"face": [20, 10, 10]}}));
+    run(s, "sketch.constraint.on_plane", json!({"point": r, "plane": "Shelf"}));
+    run(s, "sketch.finish", json!({}));
+    (sketch, q, r)
+}
+
+fn paste_of(s: &mut Session, features: Value, params: Value) -> Value {
+    run(s, "timeline.copy", json!({"features": features}));
+    let reply = run(s, "timeline.paste", params);
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    reply
+}
+
+fn pasted_id(reply: &Value, from: &str) -> u64 {
+    reply["pasted"].as_array().unwrap().iter().find(|p| p["from"] == from).unwrap()["id"].as_u64().unwrap()
+}
+
+/// #40172: the copy is held to the same face and plane as its original and follows them.
+#[test]
+fn a_paste_in_the_same_design_stays_held_to_its_face_and_plane() {
+    let mut s = Session::default();
+    let (sketch, q, r) = path_on_a_face_and_a_shelf(&mut s);
+    let reply = paste_of(&mut s, json!(["Path"]), json!({}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Path");
+    let dof = |s: &mut Session, id: u64| run(s, "sketch.inspect", json!({"sketch": id}))["dof"].clone();
+    assert_eq!(dof(&mut s, copy), dof(&mut s, sketch));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Shelf", "set": {"plane.distance": "8"}}));
+    let reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for s in [&s, &reopened] {
+        near(solved_fit(s, copy, &q, 0), Vec3::new(3.0, 4.0, 25.0));
+        near(solved_fit(s, copy, &r, 0), Vec3::new(6.0, 4.0, 8.0));
+    }
+}
+
+/// Moved off its face, the copy is as far from it as it was pasted, as from an origin plane;
+/// moved along it, it stays on it.
+#[test]
+fn a_moved_paste_keeps_its_distance_from_the_face() {
+    let mut s = Session::default();
+    let (_, q, r) = path_on_a_face_and_a_shelf(&mut s);
+    let off = pasted_id(&paste_of(&mut s, json!(["Path"]), json!({"translate": [1, 0, 7]})), "Path");
+    let along = pasted_id(&paste_of(&mut s, json!(["Path"]), json!({"translate": [1, 2, 0]})), "Path");
+    near(solved_fit(&s, off, &q, 0), Vec3::new(4.0, 4.0, 17.0));
+    let kinds = |id: u64| s.doc.sketch(id).unwrap().wire_constraints.iter().map(|c| c.kind.clone()).collect::<Vec<_>>();
+    assert!(kinds(off).iter().all(|k| matches!(k, solidcraft_sketch::WireConstraintKind::PlaneDistance { .. })), "{:?}", kinds(off));
+    assert!(kinds(along).iter().all(|k| matches!(k, solidcraft_sketch::WireConstraintKind::OnPlane { .. })), "{:?}", kinds(along));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "20 mm"}));
+    near(solved_fit(&s, off, &q, 0), Vec3::new(4.0, 4.0, 27.0));
+    near(solved_fit(&s, off, &r, 0), Vec3::new(7.0, 4.0, 12.0));
+    near(solved_fit(&s, along, &q, 0), Vec3::new(4.0, 6.0, 20.0));
+}
+
+/// Pasted together with its body and plane, the copy is held to theirs.
+#[test]
+fn a_paste_with_its_body_and_plane_is_held_to_the_copies() {
+    let mut s = Session::default();
+    let (_, q, r) = path_on_a_face_and_a_shelf(&mut s);
+    let reply = paste_of(&mut s, json!(["Block", "Shelf", "Path"]), json!({"translate": [100, 0, 30]}));
+    let (copy, shelf) = (pasted_id(&reply, "Path"), pasted_id(&reply, "Shelf"));
+    near(solved_fit(&s, copy, &q, 0), Vec3::new(103.0, 4.0, 40.0));
+    near(solved_fit(&s, copy, &r, 0), Vec3::new(106.0, 4.0, 35.0));
+    let planes: Vec<_> = s.doc.sketch(copy).unwrap().wire_constraints.iter().filter_map(|c| c.kind.model_plane()).map(|p| p.source.clone()).collect();
+    assert!(planes.contains(&solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf }), "{planes:?}");
+    assert!(planes.iter().all(|p| p.bodies() != ["Body1"]), "{planes:?}");
+}
+
+/// A face or plane that is gone when the copy is pasted: the paste names the constraint it leaves out.
+#[test]
+fn a_paste_names_the_constraints_whose_plane_is_gone() {
+    let mut s = Session::default();
+    let (sketch, q, _) = path_on_a_face_and_a_shelf(&mut s);
+    let shelf = s.doc.sketch(sketch).unwrap().wire_constraints[1].id.clone();
+    run(&mut s, "timeline.copy", json!({"features": ["Path"]}));
+    run(&mut s, "timeline.delete", json!({"feature": "Path"}));
+    run(&mut s, "timeline.delete", json!({"feature": "Shelf"}));
+    let reply = run(&mut s, "timeline.paste", json!({}));
+    let copy = pasted_id(&reply, "Path");
+    near(solved_fit(&s, copy, &q, 0), Vec3::new(3.0, 4.0, 10.0));
+    assert_eq!(s.doc.sketch(copy).unwrap().wire_constraints.len(), 1);
+    let notices = reply["notices"].as_array().unwrap();
+    assert!(notices.len() == 1 && notices[0].as_str().unwrap().ends_with(&format!(": {shelf}")), "{reply}");
+}
+
+/// Out of a component placed elsewhere, the copy in the root stays on the face where it is in the
+/// world; a face of a further placement is found as well.
+#[test]
+fn a_paste_into_the_root_stays_on_a_placed_parts_face() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let (_, q, _) = path_on_a_face_and_a_shelf(&mut s);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [50, 0, 30], "capture": true}));
+    let reply = paste_of(&mut s, json!(["Path"]), json!({"component": 0}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Path");
+    near(solved_fit(&s, copy, &q, 0), Vec3::new(53.0, 4.0, 40.0));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "20 mm"}));
+    near(solved_fit(&s, copy, &q, 0), Vec3::new(53.0, 4.0, 50.0));
+
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 100]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Second"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let p = run(&mut s, "sketch.point3d", json!({"point": [60, 10, 155]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.on_plane", json!({"point": p, "plane": {"face": [60, 10, 150], "body": "Body1 (Part:2)"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = paste_of(&mut s, json!(["Second"]), json!({}));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Second");
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "15 mm"}));
+    near(solved_fit(&s, copy, &p, 0), Vec3::new(60.0, 10.0, 145.0));
 }
 
 #[test]
