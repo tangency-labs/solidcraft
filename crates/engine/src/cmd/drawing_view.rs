@@ -319,6 +319,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "align?: {bend: number, to: horizontal|vertical} or longest_edge: resolve the current numbered bend or longest exact straight outer edge once, choosing the nearest half-turn-equivalent pose; saves ordinary rotation only, and cannot accompany turn; ",
             "turn?: 0 (default), 90, 180 or 270 degrees counter-clockwise → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?}. The flat pattern as sheet.flat_pattern reports it: its outlines and cut-outs as visible lines, bends up as chain lines (long dash, dot) and bends down as double-chain lines (long dash, two dots), narrow. Refused as sheet.flat_pattern refuses the body. One undo step; ",
             "no model is evaluated.",
+            " Its perforations' holes are drawn as visible circles too, cut into the solid or not. They join the sheet after everything else on it, 3 records each, view by view from the top of the sheet down: a view whose holes don't all fit in what is left of the sheet's 100000 records leaves out all of its own, and drawing.check and the view's reason in drawing.scene and drawing.export then say how many, as do this reply's warnings when no sheet could take them.",
         )),
     CommandSpec::new(DETAIL, "Detail View", crate::checked!("drawing.view.detail", detail))
         .icon("new")
@@ -2681,7 +2682,13 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     let placed = crate::drawing_view::flat_on_sheet(s.drawing(FLAT)?, id, &Ok(flat), FLAT)?;
-    created_at(s, FLAT, id, request.scale.is_none(), placed)
+    let mut made = created_at(s, FLAT, id, request.scale.is_none(), placed)?;
+    // Too many holes for any sheet: said now, as the view is only drawn later.
+    let holes = shown.perforation_circles().len();
+    if !crate::drawing_view::holes_fit(0, holes) {
+        made["warnings"] = json!([crate::drawing_view::holes_left_out(holes)]);
+    }
+    Ok(made)
 }
 
 /// Where view `id`, staged in `staged`, goes `beside` its parent, for `cmd`: its centre, moved from

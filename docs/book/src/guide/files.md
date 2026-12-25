@@ -22,7 +22,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | Creo `.prt` part, `.asm` assembly (also versioned, `part.prt.3`) | solids cadmpeg can read, through cadmpeg; an assembly's parts and subassemblies from the files beside it, each where the assembly places it (desktop and CLI; the browser reads parts only) | |
 | 3MF, STL, OBJ | mesh bodies | yes |
 | glTF 2.0 (`.glb`, `.gltf` with its `.bin` files) | mesh bodies in the node tree's components, materials as appearances | `.glb`: placed bodies with their colours, metallic and roughness, in metres with Y up |
-| OpenUSD (`.usd`, `.usda`, `.usdc`, `.usdz`), through cadmpeg | mesh bodies in the prim tree's components, materials as appearances; with `geometry: "exact"`, its B-reps as B-rep bodies | each body's mesh, named, with its exact B-rep where cadmpeg's model holds it; looks with metallic, roughness and opacity; the component tree; in metres with Z up |
+| OpenUSD (`.usd`, `.usda`, `.usdc`, `.usdz`), through cadmpeg | mesh bodies in the prim tree's components, materials as appearances; with `geometry: "exact"`, its B-reps as B-rep bodies | each body's mesh, named, with its exact B-rep where cadmpeg's model holds it; looks with metallic, roughness and opacity; the component tree; in metres with Z up, or meshes only with Y up for viewers (`purpose: distribution`) |
 | 3MF with face tags | as 3MF | each triangle tagged with its B-rep face, exact coordinates |
 | URDF | | the assembly as a robot: links with meshes, mass and inertia, joints from the assembly's joints |
 | DXF, SVG | into a sketch | sketches and flat patterns as DXF |
@@ -40,7 +40,7 @@ wrongly; leave such a body out with `bodies`. A refused export leaves a file alr
 **File → Export OpenUSD…** (`file.export` with a `.usd`, `.usda`, `.usdc` or `.usdz` path) writes an
 OpenUSD stage for NVIDIA Omniverse and Isaac Sim, Blender, Apple's tools and other USD viewers. The
 extension picks the encoding: `.usda` is text, `.usdc` and `.usd` are binary, and `.usdz` is a package of
-one binary file. The design is written straight into cadmpeg's model, which cadmpeg writes as USD. With
+one text file with its images. The design is written straight into cadmpeg's model, which cadmpeg writes as USD. With
 no bodies chosen, each component placement is an `Xform` prim named after the occurrence, holding its
 component's bodies; a component placed more than once is written once, under the abstract `Prototypes`
 prim, and referenced at each placement. Chosen bodies are written where the design shows them, under one
@@ -50,6 +50,15 @@ or finest, as for STL). A mesh body has its mesh alone, and so has a body whose 
 cannot hold exactly yet, with a warning naming it. Looks become `UsdPreviewSurface` materials named after them, with their colour,
 opacity (a transparent look stays transparent), metallic, roughness and index of refraction; a face with a
 look of its own gets that material. The stage is in metres with Z up and says so in its metadata.
+With `purpose: distribution`, the file is for a viewer or a game engine rather than a CAD program: each
+body is its mesh alone, the pictures shown on the model go into a `.usdz` package, and the stage has Y up,
+the whole design turned to stand in it under one prim. A body with no colour gets a grey material, the
+app's own default body colour, as a viewer may show a body without one in a look of its own. Use it for a
+`.usdz` to send to an iPhone or iPad, whose AR Quick Look shows the part at true size. On the command line
+it is `solidcraft-cli run --in part.sc --out part.usdz --purpose distribution`. File → Export OpenUSD writes the file for CAD. An export that
+writes physics keeps Z up whatever its purpose. An export that asks for `physics` but cannot write it
+(it names `bodies`, or the design has no components placed rigidly) writes no physics, says so in a warning
+and follows its purpose.
 With `physics: true`, an export of the whole design also writes OpenUSD physics for a simulator: its
 rigid, revolute, slider, cylindrical, planar and ball joints (revolute and slider joints keep their limits;
 the others are written without them, with a warning), each grounded placement fixed to the world, each
