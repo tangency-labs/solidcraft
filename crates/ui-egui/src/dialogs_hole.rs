@@ -185,7 +185,12 @@ pub(crate) fn head_row(host: &mut impl ToolBody, opts: &mut HoleOpts, kind: usiz
 /// as an editable default (as the tap drill is for a tapped hole). A new size or fit goes back
 /// to its own diameter. Returns whether Enter was accepted in the diameter field.
 pub(crate) fn clearance_rows(host: &mut impl ToolBody, opts: &mut HoleOpts) -> bool {
-    let sizes = solidcraft_engine::cmd::clearance_sizes();
+    let mut sizes = solidcraft_engine::cmd::clearance_sizes();
+    // A bolt parameter that comes to a size the table lacks (`M7`, #36051) shows that size, last,
+    // until another is picked: OK refuses it, and the hole is never drilled at M1.6 unseen.
+    if opts.clearance_follows.is_some() && !sizes.iter().any(|s| s.eq_ignore_ascii_case(opts.clearance_size.trim())) {
+        sizes.push(opts.clearance_size.trim().to_string());
+    }
     let labels: Vec<&str> = sizes.iter().map(String::as_str).collect();
     let before = (opts.clearance_size.clone(), opts.clearance_fit);
     let mut selected = sizes.iter().position(|s| s.eq_ignore_ascii_case(opts.clearance_size.trim())).unwrap_or(0);
@@ -264,10 +269,40 @@ pub(crate) fn dims(kind: usize, opts: &HoleOpts, to_object: bool) -> Vec<Dim> {
     v
 }
 
-/// Tapped bores use the thread service's drill for the size, of any series: the size a text
-/// parameter or expression comes to now. A custom size's draft or a Custom series' row with an
-/// error must not illustrate its stale, last valid designation.
+/// The print allowance the options drill the hole with (#36051), in mm: 0 for none, for one that
+/// does not evaluate, and on a modelled thread, which takes none.
+pub(crate) fn allowance_mm(opts: &HoleOpts, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) -> f64 {
+    let text = opts.allowance.trim();
+    if text.is_empty() || (opts.tapped && opts.modeled) {
+        return 0.0;
+    }
+    eval(text, ValueKind::Length).filter(|a| a.is_finite()).unwrap_or(0.0)
+}
+
+/// The counterbore's or countersink's diameter of Hole Type `kind` as it is cut, `top` as typed:
+/// one the screw head filled in grows by the allowance with the hole (#36051), one typed does not.
+pub(crate) fn recess_diameter(opts: &HoleOpts, kind: usize, top: &str, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) -> Option<f64> {
+    let d = eval(top, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0)?;
+    let head_sized = opts.clearance && head_texts(opts, kind).is_some_and(|(head, _)| head == top.trim());
+    Some(if head_sized { d + allowance_mm(opts, eval) } else { d })
+}
+
+/// The bore's diameter as the options drill it, with their print allowance (#36051). Tapped bores
+/// use the thread service's drill for the size, of any series: the size a text parameter or
+/// expression comes to now. A custom size's draft or a Custom series' row with an error must not
+/// illustrate its stale, last valid designation.
 pub(crate) fn bore_diameter(
+    doc: &solidcraft_engine::doc::Document,
+    diameter: &str,
+    opts: &HoleOpts,
+    eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
+) -> Option<f64> {
+    let nominal = nominal_bore_diameter(doc, diameter, opts, eval)?;
+    Some(nominal + allowance_mm(opts, eval)).filter(|d| *d > 0.0)
+}
+
+/// [`bore_diameter`] without the allowance.
+fn nominal_bore_diameter(
     doc: &solidcraft_engine::doc::Document,
     diameter: &str,
     opts: &HoleOpts,
@@ -338,7 +373,7 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
     let angle = |e: &str, lo: f64, hi: f64, or: f64| eval(e, ValueKind::Angle).filter(|v| v.is_finite()).map_or(or, |v| (v / 2.0).clamp(lo, hi));
     let top = if kind == 2 { cs_diameter.as_str() } else { cb_diameter.as_str() };
     let bore = bore_diameter(doc, diameter, opts, eval);
-    let ratio = match (bore, len(top)) {
+    let ratio = match (bore, recess_diameter(opts, kind, top, eval)) {
         (Some(d), Some(t)) if kind != 0 => (d / t).clamp(0.3, 0.8) as f32,
         _ if kind != 0 => 0.55,
         _ => 1.0,
@@ -668,6 +703,25 @@ mod tests {
         assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &typed), Some(4.6), "a typed diameter wins");
         opts.clearance = false;
         assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(9.0));
+    }
+
+    /// #36051: the preview draws the hole as it is drilled, with its allowance: the M3 clearance
+    /// bore 3.4 + 0.2 mm, and a counterbore the screw head filled in (ISO 4762 M3, 6.5 mm) 0.2 mm
+    /// wider too, a counterbore typed by hand not. A modelled thread takes no allowance.
+    #[test]
+    fn the_preview_draws_the_hole_with_its_allowance() {
+        let socket = SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 4762")).unwrap();
+        let mut opts = HoleOpts { clearance: true, clearance_size: "M3".into(), allowance: "0.2 mm".into(), head: socket, ..HoleOpts::default() };
+        let eval = |e: &str, _: ValueKind| e.trim().trim_end_matches(" mm").parse::<f64>().ok();
+        let doc = solidcraft_engine::doc::Document::new("preview");
+        let mm = |v: Option<f64>| v.map(|v| (v * 1e6).round() / 1e6);
+        assert_eq!(mm(bore_diameter(&doc, "9 mm", &opts, &eval)), Some(3.6));
+        assert_eq!(mm(recess_diameter(&opts, 1, "7 mm", &eval)), Some(7.0), "typed");
+        assert_eq!(mm(recess_diameter(&opts, 1, "6.5 mm", &eval)), Some(6.7), "sized to the head");
+        opts.clearance = false;
+        opts.tapped = true;
+        opts.modeled = true;
+        assert_eq!(allowance_mm(&opts, &eval), 0.0, "a modelled thread");
     }
 
     #[test]

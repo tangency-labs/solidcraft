@@ -64,7 +64,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          shoulder_screw | hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | set_screw_cone | set_screw_dog | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
          dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer, iso_4035, iso_2338 | \
          wood_screw | tee_nut); size? (\"M6\", \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
-         \"1/2\" for inch washers, \"4\" for a 4 mm wood screw; left out with at or picks: the size the first picked hole was made for — the screw the hole is tapped for, else the largest that fits it, \"parts.hole_size\" asks the same); \
+         \"1/2\" for inch washers, \"4\" for a 4 mm wood screw; left out with at or picks: the size the first picked hole was made for — the screw the hole is tapped for, or the bolt a clearance hole's feature was made for while the hole is ISO 273's for it, whatever allowance widened it, else the largest that fits it, \"parts.hole_size\" asks the same); \
          length? (mm, inch parts too; screws, bolts, set screws, pins, wood screws; a tee nut's overall height, one of its size's; default a standard length near 2.5 d, a tee nut's lowest height); \
          at?: [x,y,z] on a hole's rim or wall (the part seats on the hole's face with a rigid joint, head on the picked face and \
          shank into the hole, whichever way the face points; a countersunk screw picked anywhere on a countersink, its rim or its cone, \
@@ -101,7 +101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<PartsHoleSize>)
         .params(
             "family: as parts.library lists it; picks: [{type: face|edge, body, index, point}] on a hole's bore wall or rim (the first is answered) \
-             → diameter (mm), size? (the size parts.insert makes for that hole: the screw the hole is tapped for, else the largest that fits it), \
+             → diameter (mm), size? (the size parts.insert makes for that hole: the screw the hole is tapped for, or the bolt a clearance hole's feature was made for while the hole is ISO 273's for it, else the largest that fits it), \
              thread? (the thread the hole's own feature taps it with)",
         ),
     CommandSpec::new("parts.resize", "Change Part Size", crate::checked!("parts.resize", resize_atomic)).begins_edit()
@@ -2596,10 +2596,11 @@ const HOLE_MM: f64 = 0.03;
 /// 8.376), so it is held tighter than a drill.
 const BORE_MM: f64 = 0.005;
 
-/// The size a hole `hole` mm across was made for, out of a family's own sizes: the screw the hole
-/// is tapped for — the thread the hole's own feature names, else the thread the thread service
-/// makes its drill of, from the standards' drill tables (ISO 2306 drills M8 at 6.8, not at `d -
-/// pitch`, 6.75) — else the largest size that goes through it as a clearance hole. A family with no
+/// The size a hole `hole` mm across was made for, out of a family's own sizes: the screw the hole's
+/// own feature names (`thread`: the thread it taps, or the bolt a clearance hole was made for,
+/// whatever allowance widened it, #36051), else the thread the thread service makes its drill of,
+/// from the standards' drill tables (ISO 2306 drills M8 at 6.8, not at `d - pitch`, 6.75) — else
+/// the largest size that goes through it as a clearance hole. A family with no
 /// thread goes into its hole instead, so a Ø4 hole takes the Ø4 dowel, and so does a tee nut's
 /// barrel: its hole is the barrel's, not its thread's. `None` for a family with no diameter to go
 /// in a hole with (a washer, a bearing), and for a hole no size fits.
@@ -2611,7 +2612,7 @@ fn size_in_hole(family: &str, hole: f64, thread: Option<&thread_forms::ScrewThre
     let of_diameter = |major: f64| rows.iter().find(|row| diameter(row).is_some_and(|d| (d - major).abs() <= 1e-6)).and_then(name);
     // The thread the hole's own feature names is what it is tapped with, whatever drill it came
     // out at (a reamed or class-tuned bore is off the standard drill).
-    if let Some(thread) = thread
+    if let Some(thread) = thread.filter(|_| threaded(family) && !barrel)
         && let Some(size) = of_diameter(thread.major_diameter)
     {
         return Some(size);
@@ -2643,24 +2644,54 @@ fn size_in_hole(family: &str, hole: f64, thread: Option<&thread_forms::ScrewThre
         .and_then(name)
 }
 
-/// The thread the hole feature that made the picked wall taps it with, when one did: the size the
-/// wall was made for, whatever drill it came out at. Read from the wall's face name, which names
-/// the feature that made it, the way `inspect.holes` reads a hole's thread.
-fn picked_thread(s: &Session, body: &str, pick: &BorePick) -> Option<thread_forms::ScrewThread> {
+/// The screw the hole feature that made the picked wall was made for, when one did, and whether it
+/// taps the hole: the thread it taps (the size the wall was made for, whatever drill it came out
+/// at), or a clearance hole's bolt (#36051) while the hole is ISO 273's for it, whatever allowance
+/// widened it. Read from the wall's face
+/// name, which names the feature that made it, the way `inspect.holes` reads a hole's thread.
+fn picked_screw(s: &Session, body: &str, pick: &BorePick) -> Option<(thread_forms::ScrewThread, bool)> {
     let world = s.world_state().ok()?;
+    let (_, face) = picked_wall(world.body(body)?, pick, true)?;
+    face_screw(s, body, face)
+}
+
+/// [`picked_screw`] of face `face` of placed body `body`.
+fn face_screw(s: &Session, body: &str, face: usize) -> Option<(thread_forms::ScrewThread, bool)> {
     let st = s.model.state();
     let placed = s.placed_document();
     let placements = placed.body_frames_with_source(&st);
     let (_, source, _, _, _) = placements.iter().find(|(name, ..)| name == body)?;
     let source_body = st.body(source)?;
-    let (_, face) = picked_wall(world.body(body)?, pick, true)?;
     let name = solidcraft_doc::naming::face_names(source_body).get(face).filter(|n| !n.is_empty()).cloned()?;
     let name = solidcraft_doc::persistent_name::FaceName::parse(&name).ok()?;
     let feature = s.doc.feature(name.made_by().or_else(|| name.feature())?.0)?;
-    let solidcraft_doc::FeatureKind::Hole { thread: Some(taps), .. } = &feature.kind else {
-        return None;
-    };
-    solidcraft_doc::read_thread(&s.doc.eval_thread_designation(taps, &s.doc.param_values().0)).ok()
+    let vals = s.doc.param_values().0;
+    match &feature.kind {
+        solidcraft_doc::FeatureKind::Hole { thread: Some(taps), .. } => {
+            solidcraft_doc::read_thread(&s.doc.eval_thread_designation(taps, &vals)).ok().map(|t| (t, true))
+        }
+        // Only while the hole is the table's for its bolt and fit: one drilled at a diameter of its
+        // own is sized by that diameter, as any plain hole is.
+        solidcraft_doc::FeatureKind::Hole { thread: None, clearance: Some(_), .. } => {
+            solidcraft_doc::read_thread(&s.doc.hole_table_bolt(feature, &vals)?).ok().map(|t| (t, false))
+        }
+        _ => None,
+    }
+}
+
+/// The screw ([`face_screw`]) of the hole wall at `at`, found as `hole_wall_in` finds it: the
+/// face of a placed body that the wall's point lies on, with the wall's radius.
+fn screw_at(s: &Session, wall: &HoleWall) -> Option<(thread_forms::ScrewThread, bool)> {
+    let world = s.world_state().ok()?;
+    world.bodies.iter().filter(|b| !b.body.is_mesh()).find_map(|b| {
+        let tol = b.display_tol().max(1e-3);
+        let faces = b.body.faces_within(wall.at, tol).ok()?;
+        faces.into_iter().find_map(|(face, _)| {
+            let c = solidcraft_kernel::cylinder_between_rims(&b.body, face)?;
+            ((c.radius - wall.radius).abs() <= tol).then_some(())?;
+            face_screw(s, &b.name, face)
+        })
+    })
 }
 
 /// The size the first picked hole was made for, for a `parts.insert` given no `size`: what the
@@ -2672,16 +2703,17 @@ fn first_hole_size(s: &Session, family: &str, p: &Value, cmd: &str) -> Result<St
         let world = s.world_state()?;
         let body = world.body(&pick.body).ok_or_else(|| bad(cmd, format!("no body `{}`", pick.body)))?;
         let (wall, _) = picked_wall(body, &pick, true).ok_or_else(|| bad(cmd, "pick 1 must be on a hole's wall or rim: give `size`"))?;
-        (2.0 * wall.radius, picked_thread(s, &pick.body, &pick))
+        (2.0 * wall.radius, picked_screw(s, &pick.body, &pick))
     } else if p.get("at").is_some_and(|v| !v.is_null()) {
         let at = hole_picks(p, cmd)?.first().copied().ok_or_else(none)?;
         let scene = hole_scene(s);
         let (wall, _) = hole_wall_in(scene.as_ref(), at)?.ok_or_else(|| bad(cmd, "the point at `at` is on no hole: give `size`"))?;
-        (2.0 * wall.radius, None)
+        (2.0 * wall.radius, screw_at(s, &wall))
     } else {
         return Err(none());
     };
-    size_in_hole(family, hole, thread.as_ref()).ok_or_else(|| bad(cmd, format!("no {family} size fits a {hole:.2} mm hole: give `size`")))
+    size_in_hole(family, hole, thread.as_ref().map(|t| &t.0))
+        .ok_or_else(|| bad(cmd, format!("no {family} size fits a {hole:.2} mm hole: give `size`")))
 }
 
 /// `parts.hole_size`: the size the hole a pick names was made for, in one family — the rule
@@ -2698,11 +2730,12 @@ fn hole_size(s: &mut Session, p: &Value) -> Result<Value> {
     let body = world.body(&pick.body).ok_or_else(|| bad(cmd, format!("no body `{}`", pick.body)))?;
     let (wall, _) = picked_wall(body, pick, true).ok_or_else(|| bad(cmd, "the pick must be on a hole's wall or rim"))?;
     let hole = 2.0 * wall.radius;
-    let thread = picked_thread(s, &pick.body, pick);
+    let screw = picked_screw(s, &pick.body, pick);
     let answer = PartsHoleSize {
         diameter: (hole.is_finite() && hole > 0.0).then_some(hole),
-        size: size_in_hole(&family, hole, thread.as_ref()),
-        thread: thread.map(|t| t.designation),
+        size: size_in_hole(&family, hole, screw.as_ref().map(|t| &t.0)),
+        // The thread a hole is tapped with; a clearance hole's bolt is none.
+        thread: screw.filter(|t| t.1).map(|t| t.0.designation),
         param_warnings: Vec::new(),
     };
     reply(cmd, answer)
@@ -5189,6 +5222,98 @@ mod tests {
         assert!((answer["diameter"].as_f64().unwrap_or(0.0) - 6.9).abs() < 1e-6, "{answer}");
         let r = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "picks": [pick]}));
         assert_eq!(r["size"], "M8", "{r}");
+    }
+
+    /// #36051: a clearance hole widened by a print allowance takes the screw it was made for, the
+    /// bolt its own feature names: ISO 273's normal M6 hole (6.6 mm) plus 0.2 mm is 6.8 mm, ISO
+    /// 2306's tap drill for M8, yet it is an M6 hole, picked on its wall (`picks`, `parts.hole_size`
+    /// as the dialog asks it) or at a point (`at`). Its bolt given as a text parameter is the size
+    /// that comes to; the answer names no thread, the hole being tapped for none.
+    #[test]
+    fn a_clearance_hole_with_an_allowance_takes_its_own_bolt() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "screw", "expression": "M6", "unit": "text"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 12, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [15, 20, 12], "clearance": "M6", "allowance": "0.2 mm"}));
+        run(&mut s, "solid.hole", json!({"position": [40, 20, 12], "clearance": "screw", "allowance": "0.2 mm"}));
+        // The wall of the hole at `x`: its face and a point on it, 3.4 mm out from the axis.
+        let wall = |s: &Session, x: f64| -> (usize, [f64; 3]) {
+            let st = s.model.state();
+            let b = &st.body("Plate").expect("the plate").body;
+            let face = (0..b.face_count())
+                .find(|&face| {
+                    matches!(solidcraft_kernel::cylinder_between_rims(b, face),
+                        Some(c) if c.internal && (c.radius - 3.4).abs() < 1e-6 && (c.axis_point.x - x).abs() < 1e-6)
+                })
+                .unwrap_or_else(|| panic!("a 6.8 mm bore at {x} mm"));
+            (face, [x + 3.4, 20.0, 6.0])
+        };
+        for x in [15.0, 40.0] {
+            let (face, point) = wall(&s, x);
+            let pick = json!({"type": "face", "body": "Plate", "index": face, "point": point});
+            let answer = run(&mut s, "parts.hole_size", json!({"family": "socket_head_cap_screw", "picks": [pick.clone()]}));
+            assert_eq!(answer["size"], "M6", "{x}: {answer}");
+            assert!(answer.get("thread").is_none_or(Value::is_null), "{x}: {answer}");
+            assert!((answer["diameter"].as_f64().unwrap_or(0.0) - 6.8).abs() < 1e-6, "{x}: {answer}");
+            let picked = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "picks": [pick]}));
+            assert_eq!(picked["size"], "M6", "{x}: {picked}");
+            run(&mut s, "edit.undo", json!({}));
+            let at = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "at": point}));
+            assert_eq!(at["size"], "M6", "{x}: {at}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
+    /// #36051: a clearance hole drilled at a diameter of its own is sized by that diameter, as a
+    /// plain hole is, not by the bolt its record names: an M3 record at 10.5 mm, and an M6 hole
+    /// given 4 mm afterwards, take the screw a plain 10.5 or 4 mm hole takes.
+    #[test]
+    fn a_clearance_hole_at_its_own_diameter_takes_the_screw_its_diameter_fits() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 12, "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [15, 20, 12], "clearance": "M3", "diameter": "10.5 mm"}));
+        run(&mut s, "solid.hole", json!({"position": [35, 20, 12], "diameter": "10.5 mm"}));
+        run(&mut s, "solid.hole", json!({"position": [60, 20, 12], "clearance": "M6", "name": "Narrowed"}));
+        run(&mut s, "timeline.edit", json!({"feature": "Narrowed", "set": {"diameter": "4 mm"}}));
+        run(&mut s, "solid.hole", json!({"position": [85, 20, 12], "diameter": "4 mm"}));
+        let mut size_at = |x: f64, r: f64| {
+            let r = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "at": [x + r, 20.0, 6.0]}));
+            run(&mut s, "edit.undo", json!({}));
+            r["size"].clone()
+        };
+        let (own, plain) = (size_at(15.0, 5.25), size_at(35.0, 5.25));
+        assert!(own != "M3" && own == plain, "{own} beside {plain}");
+        let (narrowed, plain) = (size_at(60.0, 2.0), size_at(85.0, 2.0));
+        assert!(narrowed != "M6" && narrowed == plain, "{narrowed} beside {plain}");
+    }
+
+    /// A part with no thread of its own goes into the hole, whatever screw the hole's feature was
+    /// made for: a wood screw in an M4 clearance hole (ISO 273 normal 4.5 mm) and a dowel pin in
+    /// an M10 one (loose 12 mm) and in a hole tapped M8 (6.8 mm drill) take what a plain hole of
+    /// that size takes, not 4, 10 or 8.
+    #[test]
+    fn a_part_without_a_thread_goes_into_the_hole_not_by_its_screw() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 140, "width": 40, "height": 12, "body_name": "Plate"}));
+        let holes = [
+            (10.0, json!({"clearance": "M4"}), 4.5),
+            (30.0, json!({"clearance": "M10", "fit": "loose"}), 12.0),
+            (50.0, json!({"thread": "M8"}), 6.8),
+        ];
+        for (x, mut hole, d) in holes {
+            hole["position"] = json!([x, 20, 12]);
+            run(&mut s, "solid.hole", hole);
+            run(&mut s, "solid.hole", json!({"position": [x + 60.0, 20, 12], "diameter": format!("{d} mm")}));
+        }
+        let mut size_at = |family: &str, x: f64, r: f64| {
+            let r = run(&mut s, "parts.insert", json!({"family": family, "at": [x + r, 20.0, 6.0]}));
+            run(&mut s, "edit.undo", json!({}));
+            r["size"].clone()
+        };
+        for (family, x, d, screw) in [("wood_screw", 10.0, 4.5, "4"), ("dowel_pin", 30.0, 12.0, "10"), ("dowel_pin", 50.0, 6.8, "8")] {
+            let (made_for, plain) = (size_at(family, x, d / 2.0), size_at(family, x + 60.0, d / 2.0));
+            assert!(made_for != screw && made_for == plain, "{family} at {x}: {made_for} beside {plain}");
+        }
     }
 
     /// A part with no `size` and no hole to take one from is refused, and says what to give.

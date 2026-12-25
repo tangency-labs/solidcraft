@@ -259,7 +259,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "feature: id|name, set: {fields to change, merged into the feature's definition as timeline.inspect returns it, \
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
-         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
+         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a hole's `clearance: null` (or a `thread` given) drops its bolt record: a hole that followed a bolt parameter keeps the size it has now, and a recess its screw head sized is cut at its field's size, without the allowance, as taking the head off in Edit Hole does; a size given (`diameter`, `hole.cb_diameter`, `far.cb_diameter`) is the hole's own, even at the text it had; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
          failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
     CommandSpec::new("solid.convert_blend", "Convert Fillet / Chamfer", crate::checked!("solid.convert_blend", convert_blend))
@@ -2516,6 +2516,44 @@ fn refuse_hole_clearance_edit(set: &Value, kind: &FeatureKind, cmd: &str) -> Res
     Ok(())
 }
 
+/// A hole's sizes given by `timeline.edit` (#36051), as `solid.hole` reads them: a size given is
+/// the hole's own, even at the text it had, so a diameter or a recess diameter given no longer
+/// follows the bolt or grows with the allowance ([`solidcraft_doc::HoleClearance`]). A hole that
+/// stops following its bolt parameter (`clearance: null`, a `thread` given) keeps the size it has
+/// now, without its allowance; refused while the parameter comes to no size ISO 273 has, unless a
+/// thread gives the drill. A blank allowance is none. An allowance is refused on a modelled thread,
+/// as `solid.hole` refuses it.
+fn hole_edit_sizes(s: &Session, set: &Value, f: &Feature, nf: &mut Feature, cmd: &str) -> Result<()> {
+    if !matches!(f.kind, FeatureKind::Hole { .. }) {
+        return Ok(());
+    }
+    let given = |seat: &str| set.get(seat).is_some_and(|h| h.get("cb_diameter").is_some() || h.get("cs_diameter").is_some());
+    let (follows, drill_from_thread) =
+        (solidcraft_doc::hole_bolt_follows(f), matches!(nf.kind, FeatureKind::Hole { thread: Some(_), auto_thread_diameter: true, .. }));
+    let FeatureKind::Hole { clearance, diameter, allowance, thread, modeled, .. } = &mut nf.kind else { return Ok(()) };
+    if let Some(bolt) = clearance.as_mut() {
+        if set.get("diameter").is_some() {
+            bolt.table_diameter = None;
+        }
+        if given("hole") {
+            bolt.head_diameter = None;
+        }
+        if given("far") {
+            bolt.far_head_diameter = None;
+        }
+    }
+    if follows && set.get("diameter").is_none() && !drill_from_thread && (clearance.is_none() || thread.is_some()) {
+        *diameter = s.doc.hole_nominal(f).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    if set.get("allowance").and_then(Value::as_str).is_some_and(|t| t.trim().is_empty()) {
+        *allowance = None;
+    }
+    if allowance.is_some() && thread.is_some() && *modeled {
+        return Err(bad(cmd, solidcraft_doc::HOLE_ALLOWANCE_MODELLED));
+    }
+    Ok(())
+}
+
 /// A chamfer's second size is a `distance2` or an `angle`, as `solid.chamfer` takes it. The edit
 /// is read as it will stand: what it gives, or else what the chamfer has. Both would build the
 /// distance and drop the angle without a word, so it is refused; `null` takes the other away.
@@ -2764,6 +2802,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_source(&f.kind, &nf.kind, cmd)?;
+    hole_edit_sizes(s, set, &f, &mut nf, cmd)?;
     if repick_align {
         super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks)?;
     }
@@ -6532,6 +6571,32 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
+    }
+    // A recess, near and far each, that comes back at the text it had under the same bolt and head
+    // keeps whether the head sized it (#36051): the Hole window sends a recess sized to the head
+    // with another `head_gap` as its numbers, and leaves out one typed to the head's own size, and
+    // neither turns into the other by an OK. A recess given another size, or a new bolt or head,
+    // is as the command recorded it; so is one of a hole that had no allowance and no record of
+    // it, an older design's, which takes its first allowance by the window.
+    let keep = |far: bool| {
+        let (FeatureKind::Hole { clearance: Some(was), allowance, .. }, FeatureKind::Hole { clearance: Some(bolt), .. }) = (&old.kind, &new.kind)
+        else {
+            return None;
+        };
+        let record = if far { &was.far_head_diameter } else { &was.head_diameter };
+        let same = (&was.size, &was.head) == (&bolt.size, &bolt.head)
+            && solidcraft_doc::hole_recess_text(&old, far) == solidcraft_doc::hole_recess_text(&new, far)
+            && (record.is_some() || allowance.is_some());
+        same.then(|| record.clone())
+    };
+    let (near, far) = (keep(false), keep(true));
+    if let FeatureKind::Hole { clearance: Some(bolt), .. } = &mut new.kind {
+        if let Some(record) = near {
+            bolt.head_diameter = record;
+        }
+        if let Some(record) = far {
+            bolt.far_head_diameter = record;
+        }
     }
     // A tapped hole's half-turn flank faces stay through a redefine, and so does an older one's drill
     // before its wall is set to the thread's size.

@@ -227,6 +227,14 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
             changed = true;
         }
     }
+    // A clearance hole's record of the texts its length fields were given (#36051), rewritten as
+    // they are.
+    for e in kind.hole_record_texts_mut() {
+        if let Some(new) = rewritten(e) {
+            *e = new;
+            changed = true;
+        }
+    }
     let FeatureKind::Sketch { sketch, .. } = kind else { return changed };
     let points = sketch.points.iter_mut().filter_map(|p| p.exprs.as_deref_mut()).flat_map(|e| [&mut e.x, &mut e.y]);
     let texts = sketch.links.iter_mut().filter_map(|l| match &mut l.source {

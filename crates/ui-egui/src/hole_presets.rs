@@ -98,6 +98,10 @@ struct Preset {
     /// Older presets have none: a simple or tapped hole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clearance: Option<Clearance>,
+    /// The print allowance on the diameter, as the command's `allowance` (#36051). Older presets,
+    /// and a preset without one, have none and save the same bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allowance: Option<String>,
 }
 
 fn valid_text(text: &str, max: usize) -> bool {
@@ -118,7 +122,10 @@ impl Preset {
         }
         let expressions =
             [&self.diameter, &self.depth, &self.cb_diameter, &self.cb_depth, &self.cs_diameter, &self.cs_angle, &self.tip_angle, &self.thread];
-        if expressions.into_iter().any(|text| !valid_text(text, MAX_EXPRESSION)) {
+        if expressions.into_iter().any(|text| !valid_text(text, MAX_EXPRESSION))
+            || self.allowance.as_ref().is_some_and(|text| text.trim().is_empty() || !valid_text(text, MAX_EXPRESSION))
+            || (self.allowance.is_some() && self.tapped && self.thread_options.modeled)
+        {
             return Err("hole_presets.invalid_parameters");
         }
         let mut required = if self.tapped || self.clearance.is_some() { Vec::new() } else { vec![&self.diameter] };
@@ -261,6 +268,11 @@ impl Preset {
             } else {
                 None
             },
+            // None on a modelled thread, which takes none (the dialog sends none there either).
+            allowance: Some(opts.allowance.trim())
+                .filter(|text| !text.is_empty() && !(opts.tapped && opts.modeled))
+                .map(|text| portable_length(text, true))
+                .transpose()?,
         };
         preset.validate()?;
         Ok(preset)
@@ -310,6 +322,8 @@ impl Preset {
                 .as_deref()
                 .is_some_and(|text| !doc.eval(text, expr::Kind::Length).is_ok_and(|v| crate::dialogs_thread::drill_accepted(&self.thread, v)))
             || (self.tapped && !self.thread_options.full_length && self.thread_options.depth.as_deref().is_none_or(|text| !length(text)))
+            // An allowance may be negative: any finite length.
+            || self.allowance.as_deref().is_some_and(|text| !doc.eval(text, expr::Kind::Length).is_ok_and(f64::is_finite))
         {
             return Err("hole_presets.invalid_parameters");
         }
@@ -348,6 +362,10 @@ impl Preset {
         // A custom thread's rows are filled from its designation again.
         opts.custom_rows = None;
         opts.clearance = self.clearance.is_some();
+        // The preset's bolt is the size it names: a bolt the dialog's hole followed as a text
+        // parameter is not sent for it (#36051).
+        opts.clearance_follows = None;
+        opts.allowance = self.allowance.clone().unwrap_or_default();
         opts.head = 0;
         opts.head_filled = None;
         opts.clearance_drafts.clear();
@@ -714,6 +732,53 @@ mod tests {
         older["clearance"] = serde_json::json!({"size": "M7", "fit": "normal"});
         let bad: Preset = serde_json::from_value(older).unwrap();
         assert_eq!(bad.recall(&mut Dialog::for_command(&harness.app, "solid.hole").unwrap()), Err("hole_presets.invalid_parameters"));
+    }
+
+    /// #36051: a preset keeps the print allowance as typed and recalls it; one without saves no
+    /// field, as a preset saved before it, and recalled it empties the row. Recalled, the preset's
+    /// bolt is what OK sends, not a text parameter the dialog's hole followed before.
+    #[test]
+    fn hole_presets_keep_the_allowance_and_their_own_bolt() {
+        let harness = crate::scenario::Harness::new();
+        let doc = Document::default();
+        let mut dialog = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
+        opts.allowance = "-0.1 mm".into();
+        let saved = serde_json::to_value(Preset::capture(&dialog, "Printed", &doc).unwrap()).unwrap();
+        assert_eq!(saved["allowance"], "-0.1 mm", "{saved}");
+        let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
+        opts.allowance.clear();
+        let none = serde_json::to_value(Preset::capture(&dialog, "Plain", &doc).unwrap()).unwrap();
+        assert!(none.get("allowance").is_none(), "{none}");
+        let mut older = none.clone();
+        older.as_object_mut().unwrap().remove("allowance");
+        let older: Preset = serde_json::from_value(older).unwrap();
+        assert_eq!(serde_json::to_value(&older).unwrap(), none, "a preset saved before reads and saves the same");
+        // Recalled onto a dialog with another allowance and a bolt it followed as a parameter.
+        let mut open = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { opts, .. } = &mut open.kind else { panic!("expected Hole") };
+        opts.allowance = "0.3 mm".into();
+        opts.clearance_follows = Some(("screw".into(), "M4".into()));
+        let printed: Preset = serde_json::from_value(saved).unwrap();
+        printed.recall(&mut open).unwrap();
+        let Kind::Hole { opts, .. } = &open.kind else { panic!("expected Hole") };
+        assert_eq!((opts.allowance.as_str(), opts.clearance_follows.is_none()), ("-0.1 mm", true));
+        let Kind::Hole { opts, .. } = &mut open.kind else { panic!("expected Hole") };
+        opts.clearance_follows = Some(("screw".into(), "M4".into()));
+        older.recall(&mut open).unwrap();
+        let Kind::Hole { opts, .. } = &open.kind else { panic!("expected Hole") };
+        assert_eq!((opts.allowance.as_str(), opts.clearance_follows.is_none()), ("", true));
+        // A clearance preset of M4 recalled where the hole followed `screw` (M4 now) sends M4.
+        let mut bolt = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { opts, .. } = &mut bolt.kind else { panic!("expected Hole") };
+        opts.clearance = true;
+        opts.clearance_size = "M4".into();
+        let m4 = Preset::capture(&bolt, "M4", &doc).unwrap();
+        let Kind::Hole { opts, .. } = &mut open.kind else { panic!("expected Hole") };
+        opts.clearance_follows = Some(("screw".into(), "M4".into()));
+        m4.recall(&mut open).unwrap();
+        let Kind::Hole { opts, .. } = &open.kind else { panic!("expected Hole") };
+        assert_eq!((opts.clearance, opts.clearance_size.as_str(), opts.clearance_follows.as_ref()), (true, "M4", None));
     }
 
     /// A clearance counterbore sized to a cap screw's head keeps the head (the command's

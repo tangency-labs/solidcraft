@@ -540,6 +540,33 @@ fn a_cylinders_and_its_holes_sizes_come_in() {
     assert_eq!(skipped_for(&reply, "unmeasurable"), ["Height"], "{reply}");
 }
 
+/// #36051: a hole's diameter comes in as it is drilled. The shaft's bore 20 across with a print
+/// allowance of 0.2 mm is drilled 20.2 across, and its top view reads 20.2; a bore that follows a
+/// bolt given as a text parameter (M8, ISO 273 normal fit: 9 mm) reads 9 there, whatever diameter
+/// it was saved with.
+#[test]
+fn a_holes_diameter_comes_in_as_it_is_drilled() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 100, "operation": "new_body", "name": "Shaft"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 100], "diameter": 20, "allowance": "0.2 mm", "name": "Bore"}));
+    let top = view(&mut s, json!("top"), [120.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    let read = added(&mut s, &reply);
+    let names: Vec<&str> = read.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["Radius", "Diameter"], "{reply}");
+    assert!(read.iter().zip([20.0, 20.2]).all(|((_, r), e)| near(*r, e)), "{read:?} {reply}");
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "screw", "expression": "M6", "unit": "text"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 100, "operation": "new_body", "name": "Shaft"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 100], "clearance": "screw", "name": "Bore"}));
+    run(&mut s, "parameters.change", json!({"name": "screw", "expression": "M8"}));
+    let top = view(&mut s, json!("top"), [120.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    let read = added(&mut s, &reply);
+    assert!(read.iter().any(|(n, r)| n == "Diameter" && near(*r, 9.0)), "{read:?} {reply}");
+}
+
 /// #29581: a sketch's distance from a point to a line, and between two circles. A plate from (0, 0)
 /// through (100, 0) and (80, 40) to (0, 40) with holes 10 across at (20, 20), 16 across at (50, 20)
 /// and 8 across at (70, 20), extruded 10. The top-left corner is 160 / sqrt(5) = 71.5541753 from the

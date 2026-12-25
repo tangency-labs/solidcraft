@@ -1,0 +1,13 @@
+{
+  "en": { "ui.hole_allowance": "Allowance" },
+  "ar": { "ui.hole_allowance": "سماحية" },
+  "he": { "ui.hole_allowance": "תוספת" },
+  "ja": { "ui.hole_allowance": "補正量" },
+  "zh": { "ui.hole_allowance": "补偿量" },
+  "de": { "ui.hole_allowance": "Zugabe" },
+  "ko": { "ui.hole_allowance": "보정량" },
+  "es": { "ui.hole_allowance": "Sobremedida" },
+  "fr": { "ui.hole_allowance": "Surcote" },
+  "it": { "ui.hole_allowance": "Maggiorazione" },
+  "vi": { "ui.hole_allowance": "Lượng bù" }
+}

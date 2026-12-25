@@ -36,8 +36,8 @@ use solidcraft_kernel::{Body, FaceSurface, Members, PointClass, affine};
 use super::CommandSpec;
 use crate::params::{bad, num, str_};
 use crate::schema::holes::{
-    Counterbore, Countersink, DEFAULT_ANGLE_TOLERANCE_DEG, Hole, HoleGroup, HoleStage, HoleThread, Holes, HolesParams, MAX_ANGLE_TOLERANCE_DEG,
-    SourceFeature, Unchecked,
+    Counterbore, Countersink, DEFAULT_ANGLE_TOLERANCE_DEG, Hole, HoleBolt, HoleGroup, HoleStage, HoleThread, Holes, HolesParams,
+    MAX_ANGLE_TOLERANCE_DEG, SourceFeature, Unchecked,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -73,7 +73,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.holes", "Inspe
     .params(
         "body?: name (default every solid body); within?: {min:[x,y,z], max:[x,y,z]} (world mm, as inspect.measure: only the holes whose entry point lies in the box, its boundary included; groups and quantity count those only; outside_within says how many were left out); angle_tolerance_deg?: degrees (default 0.001: a hole whose axis leans more than this from its face's normal is off_normal) \
          → holes: [{body, center (the entry point), axis (unit, into the material), diameter, depth (from the entry, counterbore and countersink included, a drill point's cone not), through, \
-         thread?: {designation, hand, class?, modeled} (from a tapped hole or a modeled thread), counterbore?: {diameter, depth}, countersink?: {diameter, angle_deg}, \
+         thread?: {designation, hand, class?, modeled} (from a tapped hole or a modeled thread), clearance?: {size, fit} (the bolt a clearance hole was made for), allowance? (mm, the print allowance its diameter has), counterbore?: {diameter, depth}, countersink?: {diameter, angle_deg}, \
          stages?: [{kind: cylinder|cone, from, to (depths from the entry), diameter (at from), end_diameter? and angle_deg? (a cone's)}] (the whole profile, only when diameter, counterbore and countersink don't describe all of it), \
          source_feature?: {id, name} (the feature the hole's wall traces to), normal_deviation_deg? (axis against the inward normal of the planar face it starts on), off_normal}]; \
          groups: [{diameter, depth, through, thread?, counterbore?, countersink?, stages?, quantity, holes: [indices into holes]}] (identical specifications and profiles, for a hole table); \
@@ -774,7 +774,9 @@ fn one_hole(
             .collect(),
     );
     let stages = if profile.described(dmin, counterbore.as_ref(), countersink.as_ref()) { Vec::new() } else { profile.stages() };
-    let (source_feature, thread) = match wall.and_then(|face| source_of(doc, b, face, sources)) {
+    let source = wall.and_then(|face| source_of(doc, b, face, sources));
+    let (clearance, allowance) = source.as_ref().map_or((None, None), |(_, _, standard)| standard.clone());
+    let (source_feature, thread) = match source.map(|(f, t, _)| (f, t)) {
         // A copy a body mirror made keeps the hole's face names, so it traces to the Hole
         // feature, but its thread turns the other way: the hand is the evaluated thread's, the
         // one of the feature's own size on the hole's axis (not a thread on a wider step of it).
@@ -796,6 +798,8 @@ fn one_hole(
         depth: round(hi - lo),
         through,
         thread,
+        clearance,
+        allowance,
         counterbore,
         countersink,
         stages,
@@ -973,9 +977,13 @@ struct Sources {
     values: Option<BTreeMap<String, solidcraft_doc::expr::Value>>,
 }
 
-/// The feature the narrowest bore's wall traces to by its face name, and its thread when that is
-/// a hole feature that taps it.
-fn source_of(doc: &Document, b: &ModelBody, face: usize, sources: &mut Sources) -> Option<(SourceFeature, Option<HoleThread>)> {
+/// What a hole feature keeps of the standard it was made to (#36051): the bolt a clearance hole was
+/// made for, and the print allowance it is drilled with (mm).
+type Standard = (Option<HoleBolt>, Option<f64>);
+
+/// The feature the narrowest bore's wall traces to by its face name, its thread when that is a
+/// hole feature that taps it, and the standard a hole feature keeps ([`Standard`]).
+fn source_of(doc: &Document, b: &ModelBody, face: usize, sources: &mut Sources) -> Option<(SourceFeature, Option<HoleThread>, Standard)> {
     let names = sources.names.get_or_insert_with(|| solidcraft_doc::naming::face_names(b));
     let name = FaceName::parse(names.get(face)?).ok()?;
     let id = name.made_by().or_else(|| name.feature())?.0;
@@ -997,7 +1005,18 @@ fn source_of(doc: &Document, b: &ModelBody, face: usize, sources: &mut Sources) 
         }
         _ => None,
     };
-    Some((SourceFeature { id, name: feature.name.clone() }, thread))
+    let standard = match &feature.kind {
+        FeatureKind::Hole { clearance, allowance, .. } => {
+            let values = sources.values.get_or_insert_with(|| doc.param_values().0);
+            // A tapped hole is the thread's, and one drilled at a diameter of its own is its own:
+            // their record of a bolt is none of their standard.
+            let bolt = clearance.as_ref().zip(doc.hole_table_bolt(feature, values)).map(|(c, size)| HoleBolt { size, fit: c.fit.clone() });
+            let allowance = allowance.as_ref().and_then(|_| doc.hole_drilled_with(feature, values)).map(|h| round(h.diameter - h.nominal));
+            (bolt, allowance)
+        }
+        _ => (None, None),
+    };
+    Some((SourceFeature { id, name: feature.name.clone() }, thread, standard))
 }
 
 /// Fallback thread lookup from the evaluated world state's internal thread records (linked bodies,
