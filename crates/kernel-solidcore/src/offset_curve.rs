@@ -779,7 +779,7 @@ fn offset(
             ..OnFace::alone(t, size)
         })
         .collect();
-    let near = on_face_reading(alone, tolerance, size);
+    let near = on_face_reading(alone, measure, tolerance, size);
     let region = Region { body, joined: joined.as_ref().filter(|_| !alone), faces: if alone { vec![face] } else { faces }, on: &ons, near, measure };
     let reading = region.reading();
     let reach = TOUCH * reading;
@@ -988,7 +988,7 @@ fn offset_sources(region: &Region<'_>, sources: Vec<Source>, distance: f64, tole
             let run = made.of;
             let made = region.settled(&s, made, distance, tolerance)?;
             // on a smooth region the offset is fitted within `tolerance` of the surface: a point that
-            // near a face (capped, `on_face_reading`) is on it; on a face alone, main's reading
+            // near a face (capped, `on_face_reading`) is on it; along a face alone, main's reading
             let inside = |span: [f64; 2]| {
                 let places = region.faces_at(s.face, &made, span);
                 move |p: Vec3| region.holds_at(&places, p)
@@ -1594,19 +1594,21 @@ impl<'a> OnFace<'a> {
 }
 
 /// How far off a face's surface a point may lie and still be read as on it, past the face's own
-/// `accept` (a millionth of the body's size): nothing more on a face `alone`, which is main's
-/// reading exactly, so a face with no smooth neighbour gives main's offset. On a smooth region,
-/// the offset's `tolerance`, since each leg of a geodesic across the faces (and an offset
-/// curve's own wire read back as a source) is fitted within it; capped at a thousandth of the
-/// body's `size`, the face's step for reading sides, so a large tolerance (1 mm, say) does not
-/// read a curve that misses the face by that much as on it.
-fn on_face_reading(alone: bool, tolerance: f64, size: f64) -> f64 {
-    if alone { 0.0 } else { tolerance.min(size * 1e-3) }
+/// `accept` (a millionth of the body's size). For an offset along a face `alone`, nothing more,
+/// which is main's reading exactly, so a face with no smooth neighbour gives main's offset. On a
+/// smooth region, and for an offset measured in a straight line on any face, the offset's
+/// `tolerance`: the fit lies off the face by up to that between its stations, and a leg of a
+/// geodesic across the faces, or an offset curve's own wire read back as a source, is fitted within
+/// it. Capped at a thousandth of the body's `size`, the face's step for reading sides, so a large
+/// tolerance (1 mm, say) does not read a curve that misses the face by that much as on it.
+fn on_face_reading(alone: bool, measure: OffsetMeasure, tolerance: f64, size: f64) -> f64 {
+    if alone && measure == OffsetMeasure::Surface { 0.0 } else { tolerance.min(size * 1e-3) }
 }
 
 /// Refused unless the curve lies on one of the region's faces at every sample
-/// ([`Region::holds_any`]: on a smooth region off its surface by up to the capped tolerance too,
-/// as a fitted curve, an offset curve's own, lies within its tolerance of it).
+/// ([`Region::holds_any`]: on a smooth region, or measured in a straight line, off its surface by up
+/// to the capped tolerance too, as a fitted curve, an offset curve's own, lies within its tolerance
+/// of it).
 fn check_on_faces(region: &Region<'_>, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<()> {
     let c = ExactCurve::read(curve).map_err(|e| KernelError::Invalid(format!("offset curve: {e}")))?;
     if !(a.is_finite() && b.is_finite() && b > a) {
@@ -1699,8 +1701,9 @@ mod region_tests {
     /// offset's tolerance of its face, so a smooth region holds a point 1e-3 off the plane at the
     /// tolerance 1e-2 (the default's order), past the face's own 1e-6-of-its-size reading (about
     /// 2.2e-5 here); at the tolerance 1e-4 it does not. At the tolerance 1 the reading is capped at
-    /// a thousandth of the size, 0.0224: the point 1e-3 off is held and one 1 mm off is not. A face
-    /// alone reads as main did, the face's own 2.2e-5 at any tolerance.
+    /// a thousandth of the size, 0.0224: the point 1e-3 off is held and one 1 mm off is not. For an
+    /// offset along it a face alone reads as main did, the face's own 2.2e-5 at any tolerance; for one
+    /// in a straight line it reads as a smooth region does.
     #[test]
     fn a_region_holds_a_point_off_its_face_within_the_offsets_capped_tolerance() {
         let body = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }]], 0.0, 10.0).unwrap();
@@ -1708,30 +1711,33 @@ mod region_tests {
         assert!((size - 500f64.sqrt()).abs() < 1e-9, "{size}");
         let trims = FaceTrims::new(&body, 0).unwrap();
         let ons = [OnFace::alone(&trims, size)];
-        let region = |alone: bool, tolerance: f64| Region {
+        let (surface, straight) = (OffsetMeasure::Surface, OffsetMeasure::Straight);
+        let region = |alone: bool, measure: OffsetMeasure, tolerance: f64| Region {
             body: &body,
             faces: vec![0],
             on: &ons,
             joined: None,
-            near: on_face_reading(alone, tolerance, size),
-            measure: OffsetMeasure::Surface,
+            near: on_face_reading(alone, measure, tolerance, size),
+            measure,
         };
         let off = Vec3::new(10.0, 1e-3, 5.0);
         let miss = Vec3::new(10.0, 1.0, 5.0);
         assert!(!ons[0].inside(off));
-        assert!(region(false, 1e-2).holds(0, off));
-        assert!(!region(false, 1e-4).holds(0, off));
-        assert!((on_face_reading(false, 1.0, size) - size * 1e-3).abs() < 1e-15);
-        assert!(region(false, 1.0).holds(0, off));
-        assert!(!region(false, 1.0).holds(0, miss));
-        assert!(!region(false, 1.0).holds_any(miss));
-        // a face alone: main's reading at any tolerance
+        for (alone, measure) in [(false, surface), (false, straight), (true, straight)] {
+            assert!(region(alone, measure, 1e-2).holds(0, off));
+            assert!(!region(alone, measure, 1e-4).holds(0, off));
+            assert!((on_face_reading(alone, measure, 1.0, size) - size * 1e-3).abs() < 1e-15);
+            assert!(region(alone, measure, 1.0).holds(0, off));
+            assert!(!region(alone, measure, 1.0).holds(0, miss));
+            assert!(!region(alone, measure, 1.0).holds_any(miss));
+        }
+        // along a face alone: main's reading at any tolerance
         for tolerance in [1e-4, 1e-2, 1.0] {
-            assert_eq!(on_face_reading(true, tolerance, size), 0.0);
-            assert!(!region(true, tolerance).holds(0, off));
-            assert!(region(true, tolerance).holds(0, Vec3::new(10.0, 0.0, 5.0)));
+            assert_eq!(on_face_reading(true, surface, tolerance, size), 0.0);
+            assert!(!region(true, surface, tolerance).holds(0, off));
+            assert!(region(true, surface, tolerance).holds(0, Vec3::new(10.0, 0.0, 5.0)));
         }
         // outside the trims at any tolerance
-        assert!(!region(false, 1e-2).holds(0, Vec3::new(25.0, 0.0, 5.0)));
+        assert!(!region(false, surface, 1e-2).holds(0, Vec3::new(25.0, 0.0, 5.0)));
     }
 }
