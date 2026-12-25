@@ -675,6 +675,10 @@ fn export_replies_match_the_output_schema() {
         });
         assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
         assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
+        // #40822: a STEP export says how many bodies the file has hidden.
+        let reply_with_hidden = json!({"path": at("h.step"), "bytes": 2048, "format": "Step", "hidden": 1});
+        assert!(conforms(schema, schema, &reply_with_hidden), "{reply_with_hidden} doesn't match {schema}");
+        assert!(schema.to_string().contains("\"hidden\""), "the export reply declares hidden: {schema}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
