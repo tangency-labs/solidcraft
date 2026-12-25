@@ -593,8 +593,13 @@ fn newer(e: &serde_json::Error) -> bool {
     message.contains("unknown field") || message.contains("unknown variant")
 }
 
+/// A library file without the byte order mark an editor may have put in front of its JSON.
+fn without_byte_order_mark(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Reason> {
-    serde_json::from_slice(bytes).map_err(|e| if newer(&e) { Reason::NewerFormat } else { Reason::Invalid(e.to_string()) })
+    serde_json::from_slice(without_byte_order_mark(bytes)).map_err(|e| if newer(&e) { Reason::NewerFormat } else { Reason::Invalid(e.to_string()) })
 }
 
 fn read_header(bytes: &[u8]) -> Result<Header, Reason> {
@@ -775,7 +780,8 @@ fn named_id(bytes: &[u8], library_id: &str) -> Option<String> {
     struct Named {
         id: String,
     }
-    serde_json::from_slice::<Named>(bytes).ok().map(|n| if n.id.contains('/') { n.id } else { format!("{library_id}/{}", n.id) })
+    let named = serde_json::from_slice::<Named>(without_byte_order_mark(bytes)).ok()?;
+    Some(if named.id.contains('/') { named.id } else { format!("{library_id}/{}", named.id) })
 }
 
 /// Two files with one entry id: neither is used, and each names the others by kind folder and file name
