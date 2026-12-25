@@ -604,7 +604,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.params = Some(d);
         return;
     }
-    let side = crate::frame::Side::Right;
+    let side = crate::shell::dialog_side(app);
     let (_, docked) = crate::shell::floating_editor_anchor(app, ctx);
     let moved = crate::frame::dock_offset(ctx, "PARAMETERS");
     let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
@@ -633,7 +633,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let default_width = (t.form_card_width * 3.0).max(d.redesign.header_width + t.space_12 * 2.0 + t.space_16);
     let width = chosen_width.map_or(default_width, |w| w.max(crate::frame::DIALOG_MIN_W));
     let panel = panel.body_height(chosen_height);
-    let panel = panel.width(width.min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W)));
+    let panel = panel.width(width.min(crate::shell::dialog_max_width(side, docked.x, drag_bounds)));
     let all = redesign::listed(app, &mut d);
     let mut outcome = (false, ui_kit::Action::None);
     let live = app.preferences.parameters_apply_live;
@@ -641,7 +641,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let held_status = if live { None } else { held_status(held(&d, &all).len()) };
     let mut resize = crate::card_resize::Resize::None;
     d.previewing = false;
-    panel.window(ctx).show(ctx, |ui| {
+    let card = panel.window(ctx).show(ctx, |ui| {
         outcome = panel.feature_with_left(
             ui,
             ui_kit::FeatureOptions {
@@ -681,6 +681,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         );
         resize = SIZE.edges(ui, side, panel.last_body_scrollbar(ui.ctx()));
     });
+    if let Some(card) = card {
+        let rect = card.response.rect;
+        if let Some(by) = crate::frame::dock_dragging_by(ctx, "PARAMETERS") {
+            crate::shell::show_dialog_dock_preview(app, ctx, viewport, drag_bounds, rect.translate(by), false, false);
+        }
+        if let Some(by) = crate::frame::dock_dropped(ctx, "PARAMETERS") {
+            crate::shell::try_dialog_edge_drop(app, ctx, viewport, drag_bounds, "PARAMETERS", rect.translate(by), false);
+        }
+    }
     if live_choice != live {
         app.preferences.parameters_apply_live = live_choice;
         if live_choice {

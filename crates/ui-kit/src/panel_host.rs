@@ -447,6 +447,30 @@ pub fn panel_host_preview(ui: &egui::Ui, bounds: egui::Rect, valid: bool, reason
     }
 }
 
+/// Live landing preview painted while dragging a command dialog into a dock snap zone (beside the
+/// Browser, back to the view's right edge, or beside the navigation bar).
+pub fn dialog_dock_preview(ctx: &egui::Context, bounds: egui::Rect, clip: egui::Rect, snap_edge: Option<crate::frame::Side>) {
+    let bounds = bounds.intersect(clip);
+    if !bounds.is_finite() || !bounds.is_positive() {
+        return;
+    }
+    let t = Tokens::get();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("sc_dialog_dock_preview"))).with_clip_rect(clip);
+    painter.rect_filled(bounds, t.radius_md, t.form_primary.gamma_multiply(0.14));
+    painter.rect_stroke(bounds, t.radius_md, t.control_border_stroke(t.form_primary), egui::StrokeKind::Inside);
+    if let Some(edge) = snap_edge {
+        let seam_w = t.space_3.max(3.0).min(bounds.width());
+        let inset = f32::from(t.radius_md).min(bounds.height() / 3.0);
+        let top = bounds.top() + inset;
+        let bottom = (bounds.bottom() - inset).max(top);
+        let seam = match edge {
+            crate::frame::Side::Left => egui::Rect::from_min_max(egui::pos2(bounds.left(), top), egui::pos2(bounds.left() + seam_w, bottom)),
+            crate::frame::Side::Right => egui::Rect::from_min_max(egui::pos2(bounds.right() - seam_w, top), egui::pos2(bounds.right(), bottom)),
+        };
+        painter.rect_filled(seam, seam_w / 2.0, t.form_primary);
+    }
+}
+
 /// Paint identity on the existing preview layer without allocating a widget or
 /// registering an input/occlusion footprint. Titles are already in display order;
 /// never automatically wrap or reorder them. Oversized text clips to the badge.

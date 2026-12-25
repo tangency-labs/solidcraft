@@ -362,15 +362,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.parts_gallery = gallery;
         return;
     }
-    let placement = crate::shell::editor_space(app, vp);
-    let side = crate::frame::Side::Right;
-    let top = crate::shell::panel_top(app, placement, placement.bottom(), side);
+    let side = crate::shell::dialog_side(app);
+    let placement = crate::shell::dialog_placement(app, vp, side);
+    let top = crate::shell::dialog_top(app, placement, placement.bottom(), side);
     let moved = crate::frame::dock_offset(ctx, DRAG_KEY);
     let docked = egui::pos2(side.anchor_x(placement), top);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     // Two form cards wide, three Medium cards across.
-    let width = (t.form_card_width * 2.0).min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W));
+    let width = (t.form_card_width * 2.0).min(crate::shell::dialog_max_width(side, docked.x, drag_bounds));
     // The body is bounded, so the card keeps its size while the search narrows the list; the rows
     // it keeps and the card's own insets come off the cards' room.
     let body = (vp.height() * BODY_SHARE).max(t.control_height * 4.0);
@@ -387,7 +387,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     .body_height(Some(body));
     let mut chosen = None;
     let mut closed = false;
-    panel.window(ctx).show(ctx, |ui| {
+    let card = panel.window(ctx).show(ctx, |ui| {
         let heading = ui_kit::FeatureOptions { icon, title, drag_key: DRAG_KEY, moved, docked, apply_label: None };
         let (shut, action) = panel.feature(ui, heading, false, true, |ui| {
             grid(ui, &mut gallery, &words, &systems, accent, body - 2.0 * t.space_12, &mut chosen);
@@ -395,6 +395,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         });
         closed = shut || matches!(action, ui_kit::Action::Cancel);
     });
+    if let Some(card) = card {
+        let rect = card.response.rect;
+        if let Some(by) = crate::frame::dock_dragging_by(ctx, DRAG_KEY) {
+            crate::shell::show_dialog_dock_preview(app, ctx, vp, drag_bounds, rect.translate(by), false, false);
+        }
+        if let Some(by) = crate::frame::dock_dropped(ctx, DRAG_KEY) {
+            crate::shell::try_dialog_edge_drop(app, ctx, vp, drag_bounds, DRAG_KEY, rect.translate(by), false);
+        }
+    }
     // A card picked closes the gallery: the dialog that opens on it is the only card left.
     if closed || chosen.is_some() {
         gallery.open = false;
