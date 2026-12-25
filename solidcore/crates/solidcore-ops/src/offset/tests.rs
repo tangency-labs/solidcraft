@@ -5920,7 +5920,7 @@ fn a_tapped_holes_crest_grows_beside_its_flanks_in_few_reach_pieces() {
         offset_faces_with(&b, &o, &faces, 0.1, Contract::Closed)
     });
     let (expected, within) = match moved {
-        Ok(()) => (18_708.717, 1e-5),
+        Ok(_) => (18_708.717, 1e-5),
         Err(Error::OffsetRefused {
             why:
                 crate::OffsetRefusal::Unsound {
