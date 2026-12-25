@@ -7026,6 +7026,31 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ConstructionResult { changed: n.0, construction: n.1, sketch: info, param_warnings: Vec::new() })
 }
 
+/// The points a delete of `curves` leaves although no other curve uses them, as they are there on
+/// their own account (#36000): held by a Fix constraint, or projected by a link none of the curves
+/// belongs to. The points `named` in the delete go all the same. A point's `fixed` flag and its
+/// expressions say nothing here: offsets and equation curves set the flag on their own points, and
+/// a shape drawn at expressions has them on its own ends.
+fn points_to_keep(sk: &Sketch, curves: &[usize], named: &[usize]) -> Vec<usize> {
+    let going: std::collections::BTreeSet<&str> = curves.iter().filter_map(|c| sk.curves.get(*c)?.link.as_deref()).collect();
+    let named: std::collections::BTreeSet<usize> = named.iter().copied().collect();
+    let fixed: std::collections::BTreeSet<usize> = sk
+        .constraints
+        .iter()
+        .filter_map(|c| match c.kind {
+            ConstraintKind::Fix { p } => Some(p),
+            _ => None,
+        })
+        .collect();
+    sk.points
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !named.contains(i))
+        .filter(|(i, p)| fixed.contains(i) || p.link.as_deref().is_some_and(|l| !going.contains(l)))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.delete";
     let ids = string_list(cmd, p, "entities")?;
@@ -7186,7 +7211,8 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|l| !matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }))
             .map(|l| (l.id.clone(), size(sk, &l.id)))
             .collect();
-        sk.remove_curves(&curves);
+        let keep = points_to_keep(sk, &curves, &points);
+        sk.remove_curves_keeping(&curves, &keep);
         let pidx: Vec<usize> = pids.iter().filter_map(|id| sk.point_index(id)).collect();
         sk.remove_points(&pidx);
         // The link's names stay one for one with the curves it keeps, in their order: a later

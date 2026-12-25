@@ -164,6 +164,91 @@ fn deleting_a_dimension_frees_its_parameter() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Delete keeps the points a shape was drawn on
+
+/// The ids of the sketch's points, the origin among them.
+fn point_ids(s: &Session) -> Vec<String> {
+    sketch(s).points.iter().map(|p| p.id.clone()).collect()
+}
+
+fn made_point(s: &mut Session, at: Value) -> String {
+    run(s, "sketch.point", json!({"point": at}))["point"].as_str().expect("a point id").to_string()
+}
+
+fn made_curve(s: &mut Session, cmd: &str, params: Value) -> String {
+    run(s, cmd, params)["curves"][0].as_str().expect("a curve id").to_string()
+}
+
+#[test]
+fn deleting_a_shape_keeps_the_fixed_points_it_was_drawn_on() {
+    let mut s = new_sketch();
+    let a = made_point(&mut s, json!([10, 10]));
+    let b = made_point(&mut s, json!([40, 30]));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [a, b], "fixed": true}));
+    let want = vec!["origin".to_string(), a.clone(), b.clone()];
+    let line = made_curve(&mut s, "sketch.line", json!({"points": [a, b]}));
+    run(&mut s, "sketch.delete", json!({"entities": [line]}));
+    assert_eq!(point_ids(&s), want);
+    let circle = made_curve(&mut s, "sketch.circle.center", json!({"center": a, "radius": 5}));
+    run(&mut s, "sketch.delete", json!({"entities": [circle]}));
+    assert_eq!(point_ids(&s), want);
+    assert_eq!(sketch(&s).constraints.len(), 2, "the two points are still fixed");
+    // One undo brings the circle back, on the same point.
+    run(&mut s, "edit.undo", json!({}));
+    let sk = sketch(&s);
+    assert!(sk.curve_index(&circle).is_some());
+    assert_eq!(point_ids(&s), want);
+}
+
+/// A shape drawn at expressions has them on its own ends, which go with it.
+#[test]
+fn deleting_a_shape_drawn_at_expressions_takes_its_points() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    let line = made_curve(&mut s, "sketch.line", json!({"points": [["w", "w"], [40, 30]]}));
+    assert!(sketch(&s).points.iter().any(|p| p.exprs.is_some()), "an end is placed by the parameter");
+    run(&mut s, "sketch.delete", json!({"entities": [line]}));
+    assert_eq!(point_ids(&s), ["origin"]);
+}
+
+#[test]
+fn deleting_a_freely_drawn_shape_takes_its_own_points() {
+    let mut s = new_sketch();
+    let line = made_curve(&mut s, "sketch.line", json!({"points": [[0, 5], [20, 5]]}));
+    let circle = made_curve(&mut s, "sketch.circle.center", json!({"center": [30, 30], "radius": 5}));
+    run(&mut s, "sketch.delete", json!({"entities": [line, circle]}));
+    assert_eq!(point_ids(&s), ["origin"]);
+}
+
+/// The points an offset or an equation places are the curve's own, though the solver holds them.
+#[test]
+fn deleting_an_offset_or_an_equation_curve_takes_its_points() {
+    let mut s = new_sketch();
+    made_curve(&mut s, "sketch.line", json!({"points": [[0, 5], [20, 5]]}));
+    let own = point_ids(&s);
+    let copy = made_curve(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3}));
+    run(&mut s, "sketch.delete", json!({"entities": [copy]}));
+    assert_eq!(point_ids(&s), own);
+    let curve = made_curve(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "t * t", "start": -2, "end": 2}));
+    run(&mut s, "sketch.delete", json!({"entities": [curve]}));
+    assert_eq!(point_ids(&s), own);
+}
+
+#[test]
+fn deleting_a_shape_together_with_its_fixed_point_takes_both() {
+    let mut s = new_sketch();
+    let a = made_point(&mut s, json!([10, 10]));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [a], "fixed": true}));
+    let line = made_curve(&mut s, "sketch.line", json!({"points": [a, [40, 30]]}));
+    run(&mut s, "sketch.delete", json!({"entities": [line, a]}));
+    assert_eq!(point_ids(&s), ["origin"]);
+    assert!(sketch(&s).constraints.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    let sk = sketch(&s);
+    assert!(sk.curve_index(&line).is_some() && sk.point_index(&a).is_some());
+}
+
+// ---------------------------------------------------------------------------------------------
 // Fix / Unfix
 
 fn pt(s: &Session, id: &str) -> cad_values::Vec2 {
