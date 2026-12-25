@@ -2371,10 +2371,10 @@ mod tests {
     }
 
     /// Two triple knots 2e-9 apart leave four control points within 1e-7 of each other, a piece too
-    /// short to be a curve. The section is the isocurve without it: the same points as before away
-    /// from the two breaks. One triple knot, a true corner of the profile, and two that turn a corner
-    /// together keep the isocurve as it is. Two double knots are no full breaks, so the general
-    /// intersector traces that section.
+    /// short to be a curve. The section is the isocurve before it and the isocurve after it, each
+    /// at its own points and parameters, 1e-7 apart. One triple knot, a true corner of the profile,
+    /// and two that turn a corner together keep the isocurve as it is. Two double knots are no full
+    /// breaks, so the general intersector traces that section.
     #[test]
     fn a_profile_with_two_breaks_a_hair_apart_loses_the_piece_between_them() {
         use crate::nurbs::math::CPoint;
@@ -2409,7 +2409,7 @@ mod tests {
                 &spline.natural_uv_domain(),
                 &plane,
                 &plane.natural_uv_domain(),
-                1e-6,
+                2.5e-7,
             )
             .unwrap()
         };
@@ -2459,13 +2459,30 @@ mod tests {
             c.has_internal_pole(&k, 1e-7).unwrap()
         };
         let cut = section(&hair, &knots).unwrap();
-        assert_eq!(cut.curves_3d.len(), 1);
-        assert!(!holds_a_piece(&cut));
-        assert!(cut.deviations[0] < 1.5e-7, "{}", cut.deviations[0]);
-        // each half is a cubic Bezier piece, here at its middle
-        for (t, x, y) in [(0.25, -1.5, 0.375), (0.75, 1.5, -0.375)] {
-            let at = cut.curves_3d[0].evaluate_point(&k, t).unwrap();
-            assert!(at.distance(Vec3::new(x, y, 0.0)) < 2e-7, "{t}: {at:?}");
+        assert_eq!(cut.curves_3d.len(), 2);
+        assert!(cut.deviations.iter().all(|&gap| gap < 1e-12));
+        assert!(cut.surface1_uv_curves.iter().all(Option::is_some));
+        assert!(cut.surface2_uv_curves.iter().all(Option::is_some));
+        // the surface keeps two knots a little further apart than they are given here
+        let parts = [0, 1].map(|part: usize| cut.curves_3d[part].natural_interval());
+        assert!(parts[1].min() - parts[0].max() < 2e-8);
+        // each part is one cubic Bezier piece, here at its ends and its middle: the left one's is
+        // (-3 - 3 * 2 - 3 * 1 + 0) / 8 = -1.5 and 3 * 1 / 8 = 0.375, the right one's the same turned
+        // about the origin, but for the 1e-7 its first point is off it
+        for (part, share, x, y) in [
+            (0, 0.0, -3.0, 0.0),
+            (0, 0.5, -1.5, 0.375),
+            (0, 1.0, 0.0, 0.0),
+            (1, 0.0, 1e-7, 0.0),
+            (1, 0.5, 1.5 + 1e-7 / 8.0, -0.375),
+            (1, 1.0, 3.0, 0.0),
+        ] {
+            let at = parts[part].evaluate(share);
+            let at = cut.curves_3d[part].evaluate_point(&k, at).unwrap();
+            assert!(
+                at.distance(Vec3::new(x, y, 0.0)) < 1e-12,
+                "{part} {share}: {at:?}"
+            );
         }
         let mut turned = hair;
         turned[7] = (1e-7, 1.0);
