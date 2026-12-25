@@ -464,6 +464,7 @@ fn surface_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value
         symmetry: None,
         frozen: Default::default(),
         result: None,
+        smooth_star_points: false,
     };
     if let Some(current) = &s.forms_prototype
         && let (Some(old), Some(next)) = (&current.profile, &definition.profile)
@@ -1006,8 +1007,27 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         .map(|v| format!("{v} mm").into())
         .or_else(|| form.finish_options.tolerance.as_ref().map(|text| text.clone().into()))
         .unwrap_or_else(|| previous.as_ref().map_or_else(|| crate::forms_prototype::DEFAULT_FINISH_TOLERANCE.into(), |p| p.0.clone()));
+    // Finished again as it was saved, a Form keeps its fit: there is nothing to settle or rebuild.
+    let mut unchanged = None;
+    if let Some(crate::doc::FeatureKind::Form { definition: saved, tolerance, .. }) =
+        form.editing_feature.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+        && *tolerance == fit_tolerance
+    {
+        use crate::forms_prototype::SinceOpened;
+        match form.since_opened(saved) {
+            SinceOpened::Same => unchanged = Some(saved.clone()),
+            // Its source is brought up to date; nobody asked for another fit.
+            SinceOpened::Updated => definition.smooth_star_points = saved.smooth_star_points,
+            SinceOpened::Edited if definition.is_unchanged_from(saved) => unchanged = Some(saved.clone()),
+            SinceOpened::Edited => {}
+        }
+    }
+    let definition = match unchanged {
+        Some(saved) => saved,
+        None => Box::new(super::sheet::at_design_rigor(s, || definition.settle_star_points(tolerance))?),
+    };
     let kind = crate::doc::FeatureKind::Form {
-        definition: Box::new(definition),
+        definition,
         tolerance: fit_tolerance.clone(),
         operation,
         targets: if p.get("targets").is_none() {
@@ -1016,6 +1036,18 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
             args.targets.into_iter().map(Into::into).collect()
         },
     };
+    // Nothing about the Form changed: Finish closes Form mode and leaves the design, its bodies and
+    // its undo steps alone. One that shows an error goes on, to say it again.
+    if let Some(id) = editing_feature
+        && parts.is_empty()
+        && consumed.is_empty()
+        && matches!(ownership, super::extrude_component::Change::Stay(None))
+        && s.doc.feature(id).is_some_and(|f| f.kind == kind)
+        && s.model.result(id).is_some_and(|r| r.error.is_none())
+    {
+        s.forms_prototype = None;
+        return Ok(json!({"feature":id}));
+    }
     let recaptured = editing_feature
         .and_then(|id| s.doc.feature(id))
         .filter(|feature| form_attachment_changed(&feature.kind, &kind))
@@ -1052,8 +1084,10 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     };
     let mut made = Vec::new();
     for part in parts.values() {
+        let definition =
+            super::sheet::at_design_rigor(s, || part.definition.as_ref().clone().with_smooth_star_points().settle_star_points(tolerance))?;
         let kind = crate::doc::FeatureKind::Form {
-            definition: Box::new(part.definition.as_ref().clone()),
+            definition: Box::new(definition),
             tolerance: fit_tolerance.clone(),
             operation: crate::doc::Operation::NewBody,
             targets: Vec::new(),
@@ -1466,6 +1500,7 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
         return Err(EngineError::Other("retained support repair requires a saved Match or Surface".into()));
     }
     let levels = definition.cage.preview_level(3).map_err(|e| EngineError::Other(e.to_string()))?;
+    let source = definition.as_ref().clone();
     let mut definition = definition.as_ref().clone();
     let mut pipe_segments = Vec::new();
     if let Some(pipe) = &definition.pipe {
@@ -1504,6 +1539,7 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
         }
         Err(error) => return Err(error),
     };
+    let current = definition == source;
     let authoring_component = feature.component;
     let authoring_path = if s.active_component == authoring_component { s.active_occurrence_path.clone() } else { None };
     let frame = if s.active_component == authoring_component { s.active_component_frame() } else { s.doc.component_transform(authoring_component) };
@@ -1522,6 +1558,9 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
     form.pipe_segments = pipe_segments;
     form.authoring_component = authoring_component;
     form.authoring_path = authoring_path;
+    if form.repair.is_none() {
+        form.note_opened(source, current);
+    }
     let reply = if let Some(error) = repair_error { json!({"feature":args.feature,"error":error,"form":form.inspect()}) } else { form.inspect() };
     s.forms_prototype = Some(Box::new(form));
     Ok(reply)
@@ -2425,8 +2464,9 @@ mod tests {
         assert_eq!(s.doc.features[1].name, "Imported second");
         for f in &s.doc.features {
             assert!(s.model.result(f.id).unwrap().error.is_none());
-            let crate::doc::FeatureKind::Form { tolerance, .. } = &f.kind else { panic!("imported Form") };
+            let crate::doc::FeatureKind::Form { tolerance, definition, .. } = &f.kind else { panic!("imported Form") };
             assert_eq!(tolerance.as_str(), "0.05 mm", "every imported part uses the staged Finish tolerance");
+            assert!(definition.smooth_star_points, "{}: every imported part is smooth at its star points", f.name);
         }
         let encoded = serde_json::to_vec(s.doc.as_ref()).unwrap();
         let saved: crate::doc::Document = serde_json::from_slice(&encoded).unwrap();
@@ -2447,6 +2487,44 @@ mod tests {
         std::fs::remove_file(&destination).unwrap();
         let _ = std::fs::remove_file(folder.join("export.blend.bak"));
         std::fs::remove_dir(folder).unwrap();
+    }
+    /// A Pipe whose path changed since it was saved is brought up to date when it is opened. Finished
+    /// without an edit, that is saved: one step, one fit, with the mark only where that fit holds.
+    #[test]
+    fn finishing_an_unedited_pipe_whose_path_changed_fits_it_once_and_settles_its_mark() {
+        use solidcraft_kernel::api::Vec3;
+        for (tolerance, holds) in [(0.05, true), (0.002, false)] {
+            for marked in [true, false] {
+                let mut s = Session::default();
+                let solid = json!({"corner":[0,0,0],"length":20,"width":20,"height":20,"body_name":"Support","operation":"new"});
+                let base = s.execute("solid.box", &solid).unwrap()["feature"].as_u64().unwrap();
+                let mesh = s.model.state().body("Support").unwrap().mesh();
+                let corner = |p: Option<&Vec3>| p.is_some_and(|p| p.dist(Vec3::ZERO) < 1e-8);
+                let edges: Vec<_> = (0..mesh.edges.len()).filter(|&i| corner(mesh.edges[i].first()) || corner(mesh.edges[i].last())).collect();
+                s.execute("form.pipe", &json!({"body":"Support","edges":edges,"diameter":2})).unwrap();
+                let id = s.execute("form.prototype.commit", &json!({"tolerance":tolerance})).unwrap()["feature"].as_u64().unwrap();
+                let mark = |s: &Session| {
+                    let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(id).unwrap().kind else { panic!("Form") };
+                    definition.smooth_star_points
+                };
+                assert_eq!(mark(&s), holds, "{tolerance}: finished for the first time");
+                // As saved when the fit still held, and as an older version saved it.
+                let crate::doc::FeatureKind::Form { definition, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind else { panic!("Form") };
+                definition.smooth_star_points = marked;
+                let crate::doc::FeatureKind::Box { width, .. } = &mut s.doc_mut().feature_mut(base).unwrap().kind else { panic!("Box") };
+                *width = "25 mm".into();
+                s.refresh();
+                assert!(s.model.result(id).unwrap().error.is_none());
+                s.execute("form.edit", &json!({"feature":id})).unwrap();
+                let (steps, before) = (s.undo.len(), crate::doc::forms::fits_on_this_thread());
+                s.execute("form.prototype.commit", &json!({})).unwrap();
+                let fits = crate::doc::forms::fits_on_this_thread() - before;
+                assert!(s.model.result(id).unwrap().error.is_none());
+                assert_eq!(s.undo.len(), steps + 1, "{tolerance}, marked {marked}");
+                assert_eq!(mark(&s), marked && holds, "{tolerance}, marked {marked}");
+                assert_eq!(fits, 1, "{tolerance}, marked {marked}");
+            }
+        }
     }
     #[test]
     fn pipe_sources_and_rigid_offsets_use_the_author_component_frame_once() {
@@ -2496,6 +2574,23 @@ mod tests {
         let max_y = positions.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
         assert!((max_x - 101.0).abs() < 1e-5 && (max_y - 42.0).abs() < 1e-5, "{max_x}, {max_y}");
         assert!(form.pipe.as_ref().unwrap().follow_path);
+        // Finished without an edit, after its path changed since it was saved and then while it is
+        // open. (the component is turned 90 degrees: the design's y is its x)
+        let end = |s: &Session| s.model.state().bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap().max.x;
+        let before = end(&s);
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert!((end(&s) - before).abs() < 1e-6, "{} after {before}", end(&s));
+        s.execute("form.edit", &json!({"feature":feature})).unwrap();
+        let crate::doc::FeatureKind::Box { width, .. } = &mut s.doc_mut().feature_mut(base).unwrap().kind else { panic!("expected Box") };
+        *width = "30 mm".into();
+        s.refresh();
+        // The smooth pipe ends short of its cage by a share of its last segment, which grew too: the
+        // body moves by less than the path's 5 mm. It is the design's own before Finish.
+        let followed = end(&s);
+        assert!(followed - before > 4.0 && followed - before < 5.0, "{followed} after {before}");
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert!(s.forms_prototype.is_none() && s.model.result(feature).unwrap().error.is_none());
+        assert!((end(&s) - followed).abs() < 1e-6, "{} after {followed}", end(&s));
     }
     #[test]
     fn pipe_path_preview_saved_recompute_sculpt_freeze_and_regeneration_are_undoable() {
@@ -2603,6 +2698,19 @@ mod tests {
         let form = s.forms_prototype.as_ref().unwrap();
         assert!(form.control_positions()[4].dist(Vec3::new(83.0, 22.0, 4.0)) < 1e-6);
         assert!(form.profile.as_ref().unwrap().boundary().iter().all(|&i| (form.control_positions()[i].z - 3.0).abs() < 1e-6));
+        // Finished without an edit, the source changed since the Form was saved and then while the
+        // Form is open: the body follows the source.
+        let top = |s: &Session| s.model.state().body("Support").unwrap().body.exact_bounds().unwrap().max.z;
+        let before = top(&s);
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert!((top(&s) - before).abs() < 1e-6, "{} after {before}", top(&s));
+        s.execute("form.edit", &json!({"feature":feature})).unwrap();
+        let crate::doc::FeatureKind::Box { height, .. } = &mut s.doc_mut().feature_mut(base).unwrap().kind else { panic!("expected Box") };
+        *height = "4 mm".into();
+        s.refresh();
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert!(s.forms_prototype.is_none() && s.model.result(feature).unwrap().error.is_none());
+        assert!((top(&s) - before - 1.0).abs() < 1e-6, "{} after {before}", top(&s));
     }
     fn retained_support_fixture(surface: bool) -> (Session, u64, usize) {
         let mut s = Session::default();
@@ -4248,6 +4356,7 @@ mod tests {
             symmetry: None,
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         }
     }
     #[test]
@@ -4449,6 +4558,7 @@ mod tests {
                 matching: None,
                 frozen: Default::default(),
                 result: None,
+                smooth_star_points: false,
             };
             s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 2, None).unwrap()));
             s.execute("form.prototype.commit", &json!({"name": if lower {"Lower"} else {"Upper"}, "tolerance": 0.05})).unwrap()["feature"]
@@ -5038,6 +5148,7 @@ mod tests {
             matching: None,
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         };
         let mut s = Session {
             forms_prototype: Some(Box::new(crate::forms_prototype::Form::from_definition(definition.clone(), 1, None).unwrap())),
@@ -5092,6 +5203,7 @@ mod tests {
             matching: None,
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         };
         let mut s = Session::new(crate::doc::Document::new("Bridge"));
         s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 1, None).unwrap()));
@@ -6263,6 +6375,7 @@ mod tests {
             symmetry: None,
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         };
         let mut s = Session {
             forms_prototype: Some(Box::new(crate::forms_prototype::Form::from_definition(before.clone(), 1, None).unwrap())),
@@ -7533,6 +7646,7 @@ mod tests {
             placement: Default::default(),
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         };
         s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 0, None).unwrap()));
         s.execute("form.prototype.match", &json!({"body":"RoundSupport","face":top,"edge":[ring[0],ring[1]],"order":order})).unwrap();
@@ -9258,6 +9372,142 @@ mod tests {
         let wall = measured["bodies"].as_array().unwrap().iter().find(|b| b["closed"] == true).cloned().unwrap_or_default();
         // Five patches, their offsets and the four strips round the rim.
         assert_eq!(wall["kernel"], json!({"faces": 14, "edges": 28, "vertices": 16, "shells": 1}), "{measured}");
+    }
+
+    /// #23996: whether the smooth star point fit holds is settled at the design's rigor, so the
+    /// evaluation takes the body made then: Finish fits a Form once, with "Certify geometry" off,
+    /// as a new design has it, and on, and whether the fit holds (the boxes) or not (the sphere).
+    #[test]
+    fn finish_fits_a_form_once_at_the_rigor_of_its_design() {
+        solidcraft_kernel::rigor::following_designs(|| {
+            for certify in [false, true] {
+                for (primitive, segments, smooth) in [("box", [1, 1, 1], true), ("box", [2, 1, 1], true), ("sphere", [4, 4, 2], false)] {
+                    let mut s = Session::default();
+                    s.doc_mut().certify_geometry = certify;
+                    let form = json!({"primitive":primitive,"dimensions":[41,42,43],"segments":segments,"levels":1});
+                    s.execute("form.prototype.create", &form).unwrap();
+                    let before = crate::doc::forms::fits_on_this_thread();
+                    s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+                    let fits = crate::doc::forms::fits_on_this_thread() - before;
+                    assert_eq!(fits, 1, "{primitive} {segments:?}, certify {certify}");
+                    let Some(crate::doc::FeatureKind::Form { definition, .. }) = s.doc.features.first().map(|f| &f.kind) else { panic!("Form") };
+                    assert_eq!(definition.smooth_star_points, smooth, "{primitive} {segments:?}, certify {certify}");
+                    let id = s.doc.features[0].id;
+                    s.execute("form.edit", &json!({"feature":id})).unwrap();
+                    let p = s.forms_prototype.as_ref().unwrap().cage.points[0] * 1.02;
+                    s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x, p.y, p.z]]})).unwrap();
+                    let before = crate::doc::forms::fits_on_this_thread();
+                    s.execute("form.prototype.commit", &json!({})).unwrap();
+                    let fits = crate::doc::forms::fits_on_this_thread() - before;
+                    assert_eq!(fits, 1, "{primitive} {segments:?} finished again, certify {certify}");
+                    // Finished again as it is, a Form is as it was saved, with the new fit or the old
+                    // one (a Form from before that fit has no mark), and nothing is fitted.
+                    for marked in [true, false] {
+                        if !marked {
+                            let crate::doc::FeatureKind::Form { definition, .. } = &mut s.doc_mut().features[0].kind else { panic!("Form") };
+                            definition.smooth_star_points = false;
+                            s.refresh();
+                        }
+                        let (saved, steps) = (s.doc.clone(), s.undo.len());
+                        s.execute("form.edit", &json!({"feature":id})).unwrap();
+                        let before = crate::doc::forms::fits_on_this_thread();
+                        s.execute("form.prototype.commit", &json!({})).unwrap();
+                        assert_eq!(crate::doc::forms::fits_on_this_thread(), before, "{primitive} {segments:?} unchanged, certify {certify}");
+                        assert!(s.forms_prototype.is_none() && *s.doc == *saved, "{primitive} {segments:?}: the design is as it was");
+                        assert_eq!(s.undo.len(), steps, "{primitive} {segments:?}: nothing to undo");
+                    }
+                }
+            }
+        });
+    }
+    /// Finish settles a Form in the design's axes and saves it in its component's: also in one that
+    /// is moved, or moved and turned, each Finish fits it once and gives the body a rebuild gives.
+    #[test]
+    fn finish_fits_a_form_once_in_a_moved_component() {
+        solidcraft_kernel::rigor::following_designs(|| {
+            for (angle, axis) in [(0, [0, 0, 1]), (37, [1, 2, 3])] {
+                let mut s = Session::default();
+                let part = s.execute("component.create", &json!({"name":"Moved","grounded":false})).unwrap();
+                let place = json!({"occurrence":part["occurrence"],"translate":[80.3,20.7,5.1],"angle":angle,"axis":axis,"capture":true});
+                s.execute("occurrence.move", &place).unwrap();
+                s.execute("component.activate", &json!({"component":part["component"]})).unwrap();
+                let finish = |s: &mut Session, params: Value, case: &str| {
+                    let before = crate::doc::forms::fits_on_this_thread();
+                    let id = s.execute("form.prototype.commit", &params).unwrap()["feature"].as_u64().unwrap();
+                    assert_eq!(crate::doc::forms::fits_on_this_thread() - before, 1, "{case}, turned by {angle}");
+                    let record =
+                        |s: &Session| format!("{:?}", s.model.state().bodies.iter().find(|b| b.feature == id).unwrap().body.try_record().unwrap());
+                    let finished = record(s);
+                    for suppressed in [true, false] {
+                        s.execute("timeline.suppress", &json!({"feature":id,"suppressed":suppressed})).unwrap();
+                    }
+                    assert_eq!(finished, record(s), "{case}, turned by {angle}: rebuilt");
+                    id
+                };
+                let form = json!({"primitive":"box","dimensions":[41,42,43],"segments":[1,1,1],"levels":1});
+                s.execute("form.prototype.create", &form).unwrap();
+                let id = finish(&mut s, json!({"tolerance":0.05}), "first");
+                for active in [part["component"].clone(), json!("root")] {
+                    s.execute("component.activate", &json!({"component":active})).unwrap();
+                    s.execute("form.edit", &json!({"feature":id})).unwrap();
+                    let p = s.forms_prototype.as_ref().unwrap().cage.points[0] * 1.02;
+                    s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x, p.y, p.z]]})).unwrap();
+                    finish(&mut s, json!({}), &format!("a point moved, active {active}"));
+                    s.execute("form.edit", &json!({"feature":id})).unwrap();
+                    let tolerance = if active == json!("root") { 0.03 } else { 0.04 };
+                    finish(&mut s, json!({"tolerance":tolerance}), &format!("another tolerance, active {active}"));
+                }
+            }
+        });
+    }
+
+    /// The same in a component that was moved and turned, where a Form's placement is carried into
+    /// the design's axes and back: opened with that component active and from the top of the
+    /// design, with the mark of the new fit and without it.
+    #[test]
+    fn finishing_an_unchanged_form_in_a_turned_component_changes_nothing() {
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            let part = s.execute("component.create", &json!({"name":"Turned","grounded":false})).unwrap();
+            s.execute(
+                "occurrence.move",
+                &json!({"occurrence":part["occurrence"],"translate":[80.3,20.7,5.1],"angle":37,"axis":[1,2,3],"capture":true}),
+            )
+            .unwrap();
+            let component = part["component"].clone();
+            s.execute("component.activate", &json!({"component":component})).unwrap();
+            let form = json!({"primitive":"box","dimensions":[41,42,43],"segments":[1,1,1],"levels":1});
+            s.execute("form.prototype.create", &form).unwrap();
+            let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+            let marked = |s: &Session| match &s.doc.feature(id).unwrap().kind {
+                crate::doc::FeatureKind::Form { definition, .. } => definition.smooth_star_points,
+                _ => panic!("Form"),
+            };
+            assert!(marked(&s));
+            for mark in [true, false] {
+                let crate::doc::FeatureKind::Form { definition, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind else { panic!("Form") };
+                definition.smooth_star_points = mark;
+                s.refresh();
+                for active in [component.clone(), json!("root")] {
+                    s.execute("component.activate", &json!({"component":active})).unwrap();
+                    // As it was opened, and after an edit that was undone.
+                    for edited in [false, true] {
+                        let (saved, steps) = (s.doc.clone(), s.undo.len());
+                        s.execute("form.edit", &json!({"feature":id})).unwrap();
+                        if edited {
+                            s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[1,2,3]]})).unwrap();
+                            s.execute("form.prototype.undo", &json!({})).unwrap();
+                        }
+                        let before = crate::doc::forms::fits_on_this_thread();
+                        s.execute("form.prototype.commit", &json!({})).unwrap();
+                        let case = format!("marked {mark}, active {active}, edited {edited}");
+                        assert_eq!(crate::doc::forms::fits_on_this_thread(), before, "{case}: nothing is fitted");
+                        assert!(s.forms_prototype.is_none() && *s.doc == *saved && marked(&s) == mark, "{case}: the design is as it was");
+                        assert_eq!(s.undo.len(), steps, "{case}: nothing to undo");
+                    }
+                }
+            }
+        });
     }
 
     /// A Form is an ordinary feature: made solid, joined with a box and filleted, then its cage

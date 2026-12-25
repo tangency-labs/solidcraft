@@ -479,6 +479,7 @@ fn bridge_on_a_refined_form_carries_a_far_frozen_point_through_materializing() {
         matching: None,
         frozen: [far].into(),
         result: None,
+        smooth_star_points: false,
     };
     let before = definition.cage.points[far];
     let mut s = Session {

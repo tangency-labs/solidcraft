@@ -121,6 +121,8 @@ pub struct Form {
     pub(crate) authoring_component: u64,
     pub(crate) authoring_path: Option<Vec<u64>>,
     pub placement: crate::doc::forms::Placement,
+    /// What this Form was opened from. Not in a recovery draft.
+    opened: Option<Arc<Opened>>,
     local_vertices: Arc<[Vec3]>,
     pub(crate) tool_original: Option<std::sync::Arc<Form>>,
     pub cage: Cage,
@@ -174,6 +176,28 @@ impl ResponseCache {
     fn matches(&self, requested: &[usize], levels: usize, space: ResponseSpace) -> bool {
         self.vertices.get(..self.requested) == Some(requested) && self.levels == levels && self.space == space
     }
+}
+
+/// A saved Form as it was opened for editing.
+#[derive(Debug)]
+struct Opened {
+    /// The saved definition, and the open Form's right after.
+    saved: crate::doc::forms::Definition,
+    open: crate::doc::forms::Definition,
+    /// Opening it changed nothing: a Match, Surface or Pipe whose source changed since, or that an
+    /// older version saved with less about its source, is brought up to date.
+    current: bool,
+}
+
+/// How an open Form compares with the saved one ([`Form::since_opened`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SinceOpened {
+    /// It is the saved Form.
+    Same,
+    /// Nobody edited it, but opening it brought it up to date with its source.
+    Updated,
+    /// Edited, or not known.
+    Edited,
 }
 
 /// Actual constrained source and its exact CAD extents in local authoring axes.
@@ -396,6 +420,7 @@ impl Form {
                 matching: None,
                 frozen: Default::default(),
                 result: None,
+                smooth_star_points: true,
             },
             levels,
             None,
@@ -404,8 +429,20 @@ impl Form {
     pub fn from_definition(definition: crate::doc::forms::Definition, levels: usize, editing_feature: Option<u64>) -> Result<Self> {
         crate::doc::forms::validate_frozen(&definition)?;
         crate::doc::forms::validate_frozen_controls(&definition)?;
-        let crate::doc::forms::Definition { imported, pipe, profile, matching, placement, cage, parameters, symmetry, hierarchy, frozen, result } =
-            definition;
+        let crate::doc::forms::Definition {
+            imported,
+            pipe,
+            profile,
+            matching,
+            placement,
+            cage,
+            parameters,
+            symmetry,
+            hierarchy,
+            frozen,
+            result,
+            smooth_star_points: _,
+        } = definition;
         if symmetry.is_some() && hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {
             return Err(error("trim walls require symmetry off"));
         }
@@ -456,6 +493,7 @@ impl Form {
             authoring_component: 0,
             authoring_path: None,
             placement,
+            opened: None,
             local_vertices,
             tool_original: None,
             cage,
@@ -549,7 +587,9 @@ impl Form {
             hierarchy: self.hierarchy.clone(),
             frozen: self.frozen.clone(),
             result: self.result,
+            smooth_star_points: false,
         }
+        .with_smooth_star_points()
     }
     pub fn apply_matching(&mut self, definition: crate::doc::forms::Definition, report: solidcraft_feature_forms::matching::Report) -> Result<()> {
         self.install_matching(definition, report, true)
@@ -1459,6 +1499,24 @@ impl Form {
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(())
+    }
+    /// Note that this Form was just opened from `saved`, `current` where that changed nothing.
+    pub(crate) fn note_opened(&mut self, saved: crate::doc::forms::Definition, current: bool) {
+        self.opened = Some(Arc::new(Opened { saved, open: self.definition(), current }));
+    }
+    /// How this Form compares with `saved`, the one now in the design. Each is compared where it
+    /// is: carried into a turned component's frame and back, a placement is rounded differently.
+    pub(crate) fn since_opened(&self, saved: &crate::doc::forms::Definition) -> SinceOpened {
+        match self.opened.as_deref() {
+            Some(o) if o.saved == *saved && o.open == self.definition() => {
+                if o.current {
+                    SinceOpened::Same
+                } else {
+                    SinceOpened::Updated
+                }
+            }
+            _ => SinceOpened::Edited,
+        }
     }
     pub(crate) fn same_authoring_source(&self, other: &Self) -> bool {
         self.repair == other.repair

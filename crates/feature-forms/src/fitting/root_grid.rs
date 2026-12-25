@@ -47,6 +47,7 @@ impl Cage {
         let mut last = f64::INFINITY;
         let exact = super::regular::patches(self)?;
         let rings = if stars == StarFit::SharedTangentPlane { self.star_rings()? } else { Vec::new() };
+        let tried = if stars == StarFit::SharedWhereItFits { self.star_rings()? } else { Vec::new() };
         let start = if rings.is_empty() { minimum_level } else { minimum_level.max(STAR_LEVEL) };
         let mut over_budget = None;
         for level in (start..=6).chain((minimum_level..start).rev()) {
@@ -55,7 +56,24 @@ impl Cage {
                 break;
             }
             let fitted = self.patch_grids(level).and_then(|grids| {
-                fit(&grids, &self.patch_grids(level + 1)?, level, Limit::SameParameters(tolerance), &mut last, Some(&exact), &rings)
+                let fine = self.patch_grids(level + 1)?;
+                let limit = Limit::SameParameters(tolerance);
+                let Some(own) = fit(&grids, &fine, level, limit, &mut last, Some(&exact), &rings)? else { return Ok(None) };
+                // The planes are tried only where the roots fitted on their own reach the tolerance,
+                // so a cage they never reach it for costs nothing more. A fit with planes that
+                // cannot be made is no refusal.
+                let mut worst = f64::INFINITY;
+                let mut shared_at = tried.clone();
+                while !shared_at.is_empty()
+                    && let Ok(Some(shared)) = fit(&grids, &fine, level, limit, &mut worst, Some(&exact), &shared_at)
+                {
+                    let smoother = smoother_with_a_plane(&shared_at, &shared, &own)?;
+                    if smoother.len() == shared_at.len() {
+                        return Ok(Some(shared));
+                    }
+                    shared_at = smoother;
+                }
+                Ok(Some(own))
             });
             match fitted {
                 Ok(Some(fit)) => return Ok(fit),
@@ -88,6 +106,61 @@ impl Cage {
             .map(|fit| Fit { root_basis: None, ..fit })
             .ok_or_else(|| bad(&format!("root surface sampled deviation {last:.6} mm exceeds {tolerance:.6} mm")))
     }
+}
+
+/// The `rings` whose seams kink no more in `shared`, fitted with their tangent planes, than in `own`,
+/// each root fitted on its own. Where many edges meet, as at a sphere's pole, the plane holds only
+/// at the point itself: just beside it the patches turn away from each other, further than they do
+/// without it.
+fn smoother_with_a_plane(rings: &[StarRing], shared: &Fit, own: &Fit) -> Result<Vec<StarRing>> {
+    let parameters = shared.root_basis.as_ref().ok_or_else(|| bad("missing root basis"))?.parameters()?;
+    let first = parameters.get(1).copied().ok_or_else(|| bad("root interpolation requires stations"))?;
+    let kink = |ring: &StarRing, fit: &Fit| {
+        let patches = ring.iter().map(|&(root, _)| fit.patches.get(root).ok_or_else(|| bad("invalid root patch")));
+        Ok::<_, super::super::SubdivisionError>(ring_kink(ring, &patches.collect::<Result<Vec<_>>>()?, first))
+    };
+    let mut kept = Vec::with_capacity(rings.len());
+    for ring in rings {
+        let with = kink(ring, shared)?;
+        if with.is_finite() && with <= kink(ring, own)? + KINK_NOISE {
+            kept.push(ring.clone());
+        }
+    }
+    Ok(kept)
+}
+
+/// A difference between two kinks that is no difference, degrees.
+const KINK_NOISE: f64 = 1e-4;
+
+/// The widest angle between neighbours of `patches`, those of `ring` in its order, along the half
+/// of each seam at the star point, in degrees: closely up to the `first` station, where the widest
+/// one is. Infinite where a patch has no normal.
+fn ring_kink(ring: &[StarRingCorner], patches: &[&NurbsSurface], first: f64) -> f64 {
+    use solidcraft_kernel::{angle_between_deg, form_services::form_curves::selection_normal};
+    let normal = |patch: &NurbsSurface, uv: [f64; 2]| patch.derivs(uv).and_then(|(_, du, dv)| selection_normal(du, dv));
+    let along: Vec<_> = (0..=16).map(|k| first * f64::from(k) / 16.0).chain((1..=8).map(|k| first + (0.5 - first) * f64::from(k) / 8.0)).collect();
+    let mut widest = 0.0_f64;
+    let next = ring.iter().zip(patches).cycle().skip(1);
+    for ((&(_, corner), patch), (&(_, next_corner), next_patch)) in ring.iter().zip(patches).zip(next) {
+        for &t in &along {
+            // The edge to this root's previous corner is the one to the following root's next corner.
+            let a = match corner {
+                0 => [0.0, t],
+                1 => [1.0 - t, 0.0],
+                2 => [1.0, 1.0 - t],
+                _ => [t, 1.0],
+            };
+            let b = match next_corner {
+                0 => [t, 0.0],
+                1 => [1.0, t],
+                2 => [1.0 - t, 1.0],
+                _ => [0.0, 1.0 - t],
+            };
+            let (Some(a), Some(b)) = (normal(patch, a), normal(next_patch, b)) else { return f64::INFINITY };
+            widest = widest.max(angle_between_deg(a.into(), b.into()));
+        }
+    }
+    widest
 }
 
 pub(crate) fn fit(
@@ -164,6 +237,7 @@ pub(crate) fn fit(
                 patches,
                 sampled_deviation: worst,
                 subdivision_level: level,
+                shared_star_planes: !rings.is_empty(),
             }));
         }
         let previous = indices.len();
