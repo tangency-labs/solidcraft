@@ -38,6 +38,10 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
+    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
+        self.sha256
+    }
+
     fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         let modified_ns = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
         meta.is_file().then_some(Self { len: meta.len(), modified_ns, sha256: None })

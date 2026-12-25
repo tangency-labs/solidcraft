@@ -2709,9 +2709,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let kept_current = kept.as_ref().is_some_and(|k| k.model.is_some() && k.current);
     // The file's cache from another build is used below only when this build kept no model for
     // the design, or did not take it: it is read then (#29815).
-    if !kept_current {
-        read_stale(&mut file.stale, &mut unread);
-    }
+    let read_ok = kept_current || read_stale(&mut file.stale, &mut unread);
     // Leap before you look: in a window, the model another build computed for this design (its
     // file's cache, else one an earlier build kept here) is the design's model at once, and this
     // build rebuilds it beside the window when the window is idle ([`stale_model_taken`]).
@@ -2762,7 +2760,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
-    let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
+    let keep = kept.filter(|_| !rebuild && read_ok).and_then(|kept| kept.prepare(&opened));
     // The pieces a join of an older design split a body into, named as that design has them. One
     // taken as saved is looked at when its rebuild ends.
     let mut opened = opened;
@@ -2896,9 +2894,10 @@ impl KeepOpened {
     /// Keep it once the design is open in `s`, on a thread of its own once its imports' checks
     /// end: the open does not wait for it. Only when the open left the design as it was read: one
     /// that changed it (a rebuild that differs from the file's stale model keeps the saved
-    /// bodies in new features, an unsaved change) is opened as before the next time.
+    /// bodies in new features) is opened as before the next time. A read-only open stays clean
+    /// even then, but keeping the saved bodies still leaves an undo step.
     pub(super) fn write(self, s: &Session) {
-        if s.is_dirty() {
+        if !s.undo.is_empty() || s.is_dirty() {
             return;
         }
         let pending = self.pending;
@@ -3090,13 +3089,14 @@ fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<
 }
 
 /// Read another build's model cache the open left unread into `stale`, as reading the file at
-/// once would have given it (#29815).
-fn read_stale(stale: &mut Option<solidcraft_doc::SavedModel>, unread: &mut Option<solidcraft_io::UnreadStale>) {
-    if let Some(unread) = unread.take() {
-        #[cfg(test)]
-        STALE_READS.with(|n| n.set(n.get() + 1));
-        *stale = unread.read();
-    }
+/// once would have given it (#29815). A failed read returns false: do not keep an uncompared
+/// rebuild for the next open, which may be able to read the saved body.
+fn read_stale(stale: &mut Option<solidcraft_doc::SavedModel>, unread: &mut Option<solidcraft_io::UnreadStale>) -> bool {
+    let Some(unread) = unread.take() else { return true };
+    #[cfg(test)]
+    STALE_READS.with(|n| n.set(n.get() + 1));
+    *stale = unread.read();
+    stale.is_some()
 }
 
 #[cfg(test)]

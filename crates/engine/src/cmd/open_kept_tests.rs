@@ -411,6 +411,88 @@ fn windowed() -> Session {
     Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() }
 }
 
+/// The 0.69.0 plates in #31524 include a cut that rebuilds unchanged, one whose outline
+/// changes and one that fails. A read-only open stays clean even when it kept the saved body.
+#[test]
+fn a_read_only_open_does_not_leave_the_rebuilt_plate_in_place_of_the_saved_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["twins", "short-ends", "fit-crossing"] {
+        let path = dir.path().join(format!("{name}.sc"));
+        let bytes = std::fs::read(format!("{}/src/tests/fixtures/spline-{name}-0.69.0.sc", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let (_, saved) = solidcraft_io::read_design_with_stale_model(&bytes).unwrap();
+        assert!(!saved.is_unchecked() && saved.built_features().contains(&3));
+        let plate = saved.final_state().unwrap();
+        let expected = solidcraft_kernel::measure(&plate.body("Body1").unwrap().body).unwrap().volume;
+        std::fs::write(&path, bytes).unwrap();
+        let mut first = Session::default();
+        let reply = first.execute("doc.open", &json!({"path": path, "read_only": true})).unwrap();
+        assert!(first.read_only && !first.is_dirty());
+        assert!((volume(&first, "Body1") - expected).abs() < 1e-8 && first.rebuilt_differently(&saved).is_empty(), "{name}");
+        crate::wait_for_kept_designs();
+
+        let mut again = windowed();
+        again.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!((volume(&again, "Body1") - expected).abs() < 1e-8, "{name}");
+        if name == "twins" {
+            assert!(!again.rechecking() && again.model.recomputed == 0, "reuse the matching model");
+        }
+        let said = again.settle_recheck(true).join(" ");
+        assert!((volume(&again, "Body1") - expected).abs() < 1e-8 && again.rebuilt_differently(&saved).is_empty(), "{name}");
+        if !first.undo.is_empty() {
+            assert!(warnings(&reply).contains("Body1 came out differently") && said.contains("Body1 came out differently"), "{name}: {said}");
+        }
+    }
+}
+
+/// A copy of the same document without a usable model can leave a local rebuild without the cut.
+/// Restoring the original file at that path must restore the cut too (#31524).
+#[test]
+fn a_rebuild_without_the_saved_spline_cut_does_not_override_the_file_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = include_bytes!("../tests/fixtures/spline-split-islands-0.69.0.sc");
+    let (_, saved) = solidcraft_io::read_design_with_stale_model(bytes).unwrap();
+    for keep_manifest in [false, true] {
+        let path = dir.path().join(format!("plate-{keep_manifest}.sc"));
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut plain = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap();
+            if keep_manifest && name == "cache/bodies.bin" {
+                // The manifest is readable, but the body data is truncated.
+                plain.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            } else if keep_manifest || !name.starts_with("cache/") {
+                plain.raw_copy_file(entry).unwrap();
+            }
+        }
+        plain.finish().unwrap();
+        let mut first = Session::default();
+        first.execute("doc.open", &json!({"path": path})).unwrap();
+        crate::wait_for_kept_designs();
+        // A failed read must be tried again. With no model at all, reuse the local copy.
+        let mut stepped = Session::default();
+        let steps = crate::OpenSteps::start(&json!({"path": path}), Default::default()).unwrap().unwrap();
+        steps.finish(&mut stepped).unwrap();
+        assert_eq!(stepped.model.recomputed > 0, keep_manifest);
+        crate::wait_for_kept_designs();
+        let mut again = Session::default();
+        again.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(again.model.recomputed > 0, keep_manifest);
+
+        std::fs::write(&path, bytes).unwrap();
+        let mut opened = Session::default();
+        let steps = crate::OpenSteps::start(&json!({"path": path}), Default::default()).unwrap().unwrap();
+        steps.finish(&mut opened).unwrap();
+        assert!(opened.rechecking());
+        assert!(opened.rebuilt_differently(&saved).is_empty());
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(opened.rebuilt_differently(&saved).is_empty(), "{said}");
+        if first.model.result(3).unwrap().error.is_some() {
+            assert!(said.contains("Extrude1 can't be rebuilt") && said.contains("Body1 came out differently"), "{said}");
+        }
+    }
+}
+
 /// An edit made in the window before the rebuild beside it ended stays in the model (#37013): the
 /// body it changed is shown edited, which is said once, with how to see it as it was saved. A hole
 /// added alone changes no feature behind the saved body: that body is kept with the hole in it, and

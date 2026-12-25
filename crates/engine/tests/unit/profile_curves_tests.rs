@@ -456,11 +456,15 @@ fn spline_spans_saved_by_0_69_0_keep_the_region_at_the_selected_point() {
     }
 }
 
-// The release CLI saved these five cuts on a 600 x 600 x 10 plate (#31524).
+// The 0.69.0 release CLI saved these cuts on a 600 x 600 x 10 plate (#31524).
+fn spline_plate_path(name: &str) -> String {
+    format!("{}/src/tests/fixtures/spline-{name}-0.69.0.sc", env!("CARGO_MANIFEST_DIR"))
+}
+
 // Rebuild from the document, without the body that came with it.
 fn saved_spline_plate(name: &str) -> Session {
     let _installed = crate::session();
-    let path = format!("{}/src/tests/fixtures/spline-{name}-0.69.0.sc", env!("CARGO_MANIFEST_DIR"));
+    let path = spline_plate_path(name);
     let bytes = std::fs::read(&path).unwrap();
     Session::opened_container_at(&bytes, &path, solidcraft_kernel::Validation::default(), false).unwrap().0
 }
@@ -517,6 +521,46 @@ fn check_plate_side(s: &Session, cut: [f64; 2], kept: [f64; 2]) {
     assert_eq!(at(cut, -1.), PointClass::Outside);
     assert_eq!(at(kept, -1.), PointClass::Inside);
     assert_eq!(at(cut, -3.), PointClass::Inside);
+}
+
+/// Open the ten plates from #31524 as a window does. The cut in the file is the reference:
+/// on short-ends the original click lies on the other side of the spline.
+#[test]
+fn opening_a_spline_plate_keeps_the_saved_cut_after_the_background_rebuild() {
+    for (name, cut, kept) in [
+        ("twins", LEFT_SPLINE_PICK, RIGHT_SPLINE_PICK),                   // 1564
+        ("circle-spans", [1.25, 0.50], [1.25, 0.43]),                     // 1968
+        ("fit-crossing", [1.45, 0.36], [1.45, 0.1]),                      // 2032
+        ("three-sides", [0.87, -0.296], [0.87, -0.31]),                   // 2362
+        ("thin-strip", [0.63, 0.116], [0.63, 0.1]),                       // 2558
+        ("whole-lens", [11.1, -0.314], [11.1, 0.2]),                      // 2999
+        ("split-islands", [1., 0.], [1., -0.117]),                        // 3221
+        ("fit-loop", [1., 0.], [1., 0.5]),                                // 4153
+        ("triangle-island", [1., 0.], [1., 1.]),                          // 4214
+        ("short-ends", [0.194783584, 0.125], [0.194783584, 0.123760522]), // 4665
+    ] {
+        let path = spline_plate_path(name);
+        let mut s = crate::session();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        // Use the file's model even if a previous test left a local copy.
+        run(&mut s, "doc.open", json!({"path": path, "reuse_import": false}));
+        assert!(s.recheck_waiting(), "{name}");
+        let saved = exact_volumes(&s);
+        assert_eq!(saved.len(), 1, "{name}");
+        check_plate_side(&s, cut, kept);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!s.rechecking(), "{name}");
+        let opened = exact_volumes(&s);
+        assert_eq!(opened.len(), 1, "{name}");
+        assert!((opened[0] - saved[0]).abs() < 1e-8, "{name}: {opened:?} vs {saved:?}");
+        check_plate_side(&s, cut, kept);
+        if s.model.result(3).unwrap().error.is_some() {
+            assert!(
+                said.contains("Extrude1 can't be rebuilt") && said.contains("Body1 came out differently") && said.contains("Undo"),
+                "{name}: {said}"
+            );
+        }
+    }
 }
 
 #[test]

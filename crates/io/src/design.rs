@@ -1928,7 +1928,14 @@ pub fn read_design_file_to_open(
     show: bool,
 ) -> Result<(DesignFile, Option<UnreadStale>)> {
     let mut unread = None;
-    let file = read_design_file_for(path, notify, verify, show, Some(&mut unread))?;
+    let mut file = read_design_file_for(path, notify, verify, show, Some(&mut unread))?;
+    if unread.is_some() || file.stale.is_some() {
+        // The document digest excludes the saved model. A local rebuild of the same document
+        // without that model (or with unreadable bodies) can lack a saved cut. Reuse it only
+        // for the exact file we compared it with, using the digest already read on open.
+        let file_digest = file.disk.and_then(|stamp| stamp.digest());
+        file.content = file.content.zip(file_digest).map(|pair| digest(json!(pair).to_string().as_bytes()));
+    }
     Ok((file, unread))
 }
 
