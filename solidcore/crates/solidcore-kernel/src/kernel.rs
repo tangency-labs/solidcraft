@@ -184,11 +184,12 @@ pub struct ContactReadings {
 }
 
 /// The lens two crossing cylinders cut out of each other's walls where they overlap by a hair
-/// (`boolean::wall_strips`, not upstream, tangency-labs/solidcraft#34616): whether an operation's
-/// booleans keep it as a face of its own, and whether they kept one. So near the tolerance its rim
-/// can bend too sharply for the body to pass its check (tangency-labs/solidcraft#39510); an
-/// operation whose result is refused with a lens is done again without. A clone notes into the
-/// same record.
+/// (not upstream, tangency-labs/solidcraft#34616): whether an operation's booleans look for it, by
+/// the proof that a face is one (`boolean::wall_strips`) and by shorter steps off an edge where two
+/// surfaces part slowly (`query::edge`), and whether either came into it. So near the tolerance the
+/// lens's rim can bend too sharply for the body to pass its check
+/// (tangency-labs/solidcraft#39510); an operation refused where one of the two did is done again
+/// without both. A clone notes into the same record.
 #[derive(Clone, Debug, Default)]
 pub struct CylinderLenses {
     left_out: bool,
@@ -196,7 +197,7 @@ pub struct CylinderLenses {
 }
 
 impl CylinderLenses {
-    /// No such lens is proved: the booleans read those walls as they did before there was a proof.
+    /// Neither is done: the booleans read those walls as they did before #34616.
     #[must_use]
     pub fn left_out() -> Self {
         Self {
@@ -211,12 +212,12 @@ impl CylinderLenses {
         self.left_out
     }
 
-    /// Notes that a face was proved to be such a lens.
+    /// Notes that a face was proved to be such a lens, or a step was shortened for one.
     pub fn note(&self) {
         self.kept.store(true, Ordering::Relaxed);
     }
 
-    /// Whether a face was proved to be such a lens.
+    /// Whether a face was proved to be such a lens, or a step was shortened for one.
     #[must_use]
     pub fn any(&self) -> bool {
         self.kept.load(Ordering::Relaxed)

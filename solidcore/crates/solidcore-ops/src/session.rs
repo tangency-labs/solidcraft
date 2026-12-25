@@ -398,13 +398,13 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
 }
 
 /// `attempt`, an operation whose booleans may fail because two crossing cylinders overlap by a hair
-/// and the lens they cut out of each other's walls is kept as a face ([`CylinderLenses`],
-/// tangency-labs/solidcraft#39510): its rim can bend too sharply for the result's check. Where such
-/// a lens was kept and the answer does not stand (`stands`), the operation is done once more
-/// without. That answer is returned where it stands, and the first otherwise, with its failure's
-/// words and code for [`take_failure_detail`] and [`take_failure_code`].
+/// and the lens they cut out of each other's walls is looked for ([`CylinderLenses`],
+/// tangency-labs/solidcraft#39510): its rim can bend too sharply for the result's check. Where that
+/// came into it and the answer does not stand (`stands`), the operation is done once more without.
+/// That answer is returned where it stands, and the first otherwise, with its failure's words and
+/// code for [`take_failure_detail`] and [`take_failure_code`].
 ///
-/// `stands` is asked only where a lens was kept. It is to be `true` for stopped work, which is then
+/// `stands` is asked only where that came into it. It is to be `true` for stopped work, which is then
 /// passed on and not tried again.
 pub fn settling_lenses<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let own = CONTACTS.with(|c| c.borrow().clone());
@@ -416,7 +416,7 @@ pub fn settling_lenses<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) ->
     if !lenses.any() {
         return first;
     }
-    // (an attempt this one is part of kept one too)
+    // (an attempt this one is part of looked for one too)
     own.lenses().note();
     if stands(&first) {
         return first;
