@@ -815,7 +815,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             let selected = sel_bodies(app);
             if selected.len() > 1 && selected.contains(name) {
                 let all_hidden = selected.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
-                let all_edgeless = selected.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
+                let all_edgeless = all_edgeless(app, &selected);
                 let all_locked = selected.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
                 for item in &mut v {
                     match item.id.as_str() {
@@ -1254,7 +1254,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if let Some(f) = feature.filter(|_| !rule.many) {
         items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
-        items.extend(crate::timeline::kept_items(&app.session.doc, id));
+        items.extend(crate::timeline::kept_items(&app.session, id));
     }
     // With the history in the browser its rows put features in timeline folders, as the
     // History's feature menu does (#7221).
@@ -1763,13 +1763,14 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
         let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
         let vis = &app.session.visibility;
-        // Swap Shown and Hidden can leave only Origin items or joints hidden; Show All shows them.
+        // Swap Shown and Hidden can leave only Origin items, joints or cable routes hidden; Show All shows them.
         let anything_hidden = can_unisolate
             || !vis.hidden_sketches.is_empty()
             || !vis.hidden_sketch_copies.is_empty()
             || !vis.hidden_folders.is_empty()
             || !vis.hidden_origin.is_empty()
-            || !vis.hidden_joints.is_empty();
+            || !vis.hidden_joints.is_empty()
+            || !vis.hidden_routes.is_empty();
         let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
         v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
@@ -1838,14 +1839,29 @@ fn delete_selected(app: &SolveApp, menu: &mut [Item]) {
     }
 }
 
+/// Whether every one of `bodies`, as the view names them, is set to draw no edge lines: a body
+/// on another placement of its part is set as the part's own.
+fn all_edgeless(app: &SolveApp, bodies: &[String]) -> bool {
+    let edgeless = &app.session.doc.edgeless_bodies;
+    if edgeless.is_empty() {
+        return bodies.is_empty();
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let shown = world.bodies_by_name();
+    bodies.iter().all(|b| edgeless.contains(shown.get(b.as_str()).map_or(b.as_str(), |m| m.definition_name())))
+}
+
 fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     let names = json!(bodies);
     let all_hidden = bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
     // Hide Edge Lines draws the bodies without their outlines in every visual style (#21975);
     // once every one of them is set so, the item puts them back.
-    let all_edgeless = bodies.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
+    let all_edgeless = all_edgeless(app, bodies);
     let one = bodies.len() == 1;
     let locked = bodies.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
+    // Delete takes a body from every placement of its part, so one locked on any of them stays.
+    let kept = app.session.locked_on_any_placement(bodies.iter().map(String::as_str));
+    let kept = bodies.iter().all(|b| kept.contains(b));
     let items = json!(bodies.iter().map(|b| json!({"type": "body", "name": b})).collect::<Vec<_>>());
     let several = rename_selected(app, bodies);
     let mut v = vec![
@@ -1864,7 +1880,7 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(crate::edit_clipboard::can_cut(app)),
         act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(crate::edit_clipboard::something_to_copy(app)),
         act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")).on(crate::edit_clipboard::can_paste(app)),
-        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "items": items })).on(!locked),
+        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "items": items })).on(!kept),
         cmd(app, "solid.remove", "Remove").with(json!({ "bodies": names })).on(!locked),
         // F2 renames the selection: with several bodies selected, it is Rename Selected Bodies.
         act("ui.rename", "Rename", "rename").key(if several.is_some() { "" } else { "F2" }).with(json!({ "body": bodies.first() })).on(one),
@@ -1893,10 +1909,12 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     // Under Edge Lines, a mesh body's triangle edges: each side of its triangles as a faint line,
     // to inspect how it is triangulated.
     if let [b] = bodies
-        && crate::open_meshing::session_world(&app.session).body(b).is_some_and(|m| m.body.is_mesh())
+        && let Some(shown) = crate::open_meshing::session_world(&app.session)
+            .body(b)
+            .filter(|m| m.body.is_mesh())
+            .map(|m| app.session.doc.triangle_edge_bodies.contains(m.definition_name()))
         && let Some(at) = v.iter().position(|i| i.id == "body.edge_lines")
     {
-        let shown = app.session.doc.triangle_edge_bodies.contains(b);
         v.insert(
             at + 1,
             cmd(app, "body.triangle_edges", if shown { "Hide Triangle Edges" } else { "Show Triangle Edges" })
@@ -3423,6 +3441,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         }
         "solid.convert_blend" => {
             let _ = app.run_heavy("solid.convert_blend", p);
+        }
+        crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {
+            crate::break_links::start(app, p.get("component").and_then(Value::as_u64).into_iter().collect(), true);
         }
         id if item.params.is_some() => {
             let _ = app.run(id, p);
@@ -6483,6 +6504,60 @@ mod tests {
         let other =
             items(&h.app, &Target::Body { name: "BoxC".into() }).into_iter().find(|i| i.label == "Isolate").expect("other body menu offers Isolate");
         assert_eq!(other.params, Some(json!({ "bodies": ["BoxC"] })));
+    }
+
+    /// Edge lines hidden from one placement of a part are hidden on every placement, and each
+    /// placement's menu then offers to show them again.
+    #[test]
+    fn edge_lines_hidden_on_a_copy_are_offered_again_on_every_placement() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "K"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Lid"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]})).unwrap();
+        let item = |h: &Harness, name: &str| {
+            items(&h.app, &Target::Body { name: name.into() }).into_iter().find(|i| i.id == "body.edge_lines").expect("body menu offers Edge Lines")
+        };
+        let hide = item(&h, "Lid (K:2)");
+        assert_eq!(hide.label, "Hide Edge Lines");
+        run_item(&mut h.app, &hide, Pos2::ZERO);
+        for name in ["Lid", "Lid (K:2)"] {
+            assert_eq!(item(&h, name).label, "Show Edge Lines", "{name}");
+        }
+        let show = item(&h, "Lid (K:2)");
+        run_item(&mut h.app, &show, Pos2::ZERO);
+        assert!(h.app.session.doc.edgeless_bodies.is_empty(), "shown again");
+    }
+
+    /// A body locked on one placement of its part is deleted from no other: Delete is off in the
+    /// other's menu too, and a picked copy, or a face of a locked mesh, is left out of what the
+    /// Delete key takes.
+    #[test]
+    fn a_body_locked_on_one_placement_is_not_deleted_from_another() {
+        let mut h = crate::preselect_tests::mesh_conversion_harness();
+        h.app.run("component.create", json!({"name": "K"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "Lid"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]})).unwrap();
+        let picks = [json!({"type": "body", "name": "Lid (K:2)"}), json!({"type": "face", "body": "Mesh", "index": 0, "point": [0, 0, 0]})];
+        for (pick, name) in picks.iter().zip(["Lid", "Mesh"]) {
+            h.app.run("select.set", json!({"items": [pick]})).unwrap();
+            let taken = |h: &Harness| crate::delete::selection_params(&h.app)["items"].as_array().map(Vec::len);
+            assert_eq!(taken(&h), Some(1), "{name} unlocked");
+            h.app.session.visibility.locked_bodies = vec![name.into()];
+            assert_eq!(taken(&h), Some(0), "{name} locked");
+            h.app.session.visibility.locked_bodies.clear();
+        }
+        let delete = |h: &Harness| {
+            items(&h.app, &Target::Body { name: "Lid (K:2)".into() })
+                .into_iter()
+                .find(|i| i.id == "ui.delete")
+                .expect("body menu offers Delete")
+                .enabled
+        };
+        assert!(delete(&h));
+        h.app.session.visibility.locked_bodies = vec!["Lid".into()];
+        assert!(!delete(&h), "locked on the first placement");
     }
 
     /// A mesh body's menu turns its triangle edges on and off (`body.triangle_edges`); a solid's
