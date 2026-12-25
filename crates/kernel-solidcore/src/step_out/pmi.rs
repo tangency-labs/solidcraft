@@ -173,11 +173,12 @@ fn refs(ids: &[u64]) -> String {
     format!("({})", ids.iter().map(|id| r(*id)).collect::<Vec<_>>().join(","))
 }
 
-/// What the PMI points at in the export: the part's shape, its length and angle units, the
-/// representation each face is an item of and each representation's context.
+/// What the PMI points at in the export: the part's shape, its length unit with the millimetres in
+/// it, its angle unit, the representation each face is an item of and each representation's context.
 struct Anchors {
     pds: u64,
-    mm: u64,
+    length: u64,
+    mm: f64,
     angle: Option<u64>,
     rep_of_face: BTreeMap<u64, u64>,
     context_of_rep: BTreeMap<u64, u64>,
@@ -185,7 +186,6 @@ struct Anchors {
 
 fn anchors(ex: &Exchange) -> Result<Anchors> {
     let mut pds = Vec::new();
-    let mut mm = None;
     let mut angle = None;
     for (id, e) in &ex.entities {
         if e.name() == "PRODUCT_DEFINITION_SHAPE"
@@ -194,9 +194,6 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
         {
             pds.push(*id);
         }
-        if mm.is_none() && e.has("LENGTH_UNIT") && e.has("SI_UNIT") {
-            mm = Some(*id);
-        }
         if angle.is_none() && e.has("PLANE_ANGLE_UNIT") {
             angle = Some(*id);
         }
@@ -204,7 +201,12 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
     let [pds] = pds.as_slice() else {
         return Err(invalid(format!("the export has {} parts; PMI is written for a single part", pds.len())));
     };
-    let mm = mm.ok_or_else(|| invalid("the export has no length unit"))?;
+    // The unit of the export's own contexts: a file in inches has the millimetre too, which the inch
+    // is converted from, and a density the centimetre. Every context of an export has the same one.
+    let units = ex.entities.values().find_map(|e| e.record("GLOBAL_UNIT_ASSIGNED_CONTEXT")?.first()?.as_list());
+    let length = units.into_iter().flatten().filter_map(Param::as_ref_id).find(|id| ex.get(*id).is_some_and(|e| e.has("LENGTH_UNIT")));
+    let (length, mm) =
+        length.and_then(|id| Some((id, solidcore_step::units::length_mm(ex, id)?))).ok_or_else(|| invalid("the export has no length unit"))?;
     // The faces each B-rep representation holds, through its solids, shells and oriented faces.
     const WALK: &[&str] = &[
         "MANIFOLD_SOLID_BREP",
@@ -239,7 +241,7 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
             }
         }
     }
-    Ok(Anchors { pds: *pds, mm, angle, rep_of_face, context_of_rep })
+    Ok(Anchors { pds: *pds, length, mm, angle, rep_of_face, context_of_rep })
 }
 
 fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
@@ -360,15 +362,15 @@ pub fn write_pmi(
         if !(v.is_finite() && v > 0.0) {
             return Err(invalid(format!("{v} is not a positive length")));
         }
-        Ok(format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),{})", real(v), r(at.mm)))
+        Ok(format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),{})", real(v / at.mm), r(at.length)))
     };
     // A length, or with `angle` a plane angle, as a representation item named `name` (a
     // dimension's value or one of its limits). Records in alphabetical order.
     let measure_item = |v: f64, angle: Option<u64>, name: &str| match angle {
         None => format!(
             "(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE({}),{})REPRESENTATION_ITEM({}))",
-            real(v),
-            r(at.mm),
+            real(v / at.mm),
+            r(at.length),
             string(name)
         ),
         Some(unit) => format!(
@@ -404,7 +406,7 @@ pub fn write_pmi(
         let derived = out.add(&format!("CENTRE_OF_SYMMETRY('','',{},.T.)", r(pds)));
         out.add(&format!("SHAPE_ASPECT_DERIVING_RELATIONSHIP('','',{},{})", r(derived), r(source)));
         let d = axis.vec();
-        let point = out.add(&format!("CARTESIAN_POINT('',({},{},{}))", real(origin.x), real(origin.y), real(origin.z)));
+        let point = out.add(&format!("CARTESIAN_POINT('',({},{},{}))", real(origin.x / at.mm), real(origin.y / at.mm), real(origin.z / at.mm)));
         let direction = out.add(&format!("DIRECTION('',({},{},{}))", real(d.x), real(d.y), real(d.z)));
         let line = out.add(&format!("AXIS1_PLACEMENT('axis',{},{})", r(point), r(direction)));
         let supplemental = out.add(&format!("CONSTRUCTIVE_GEOMETRY_REPRESENTATION('supplemental geometry',{},{})", refs(&[line]), r(context)));

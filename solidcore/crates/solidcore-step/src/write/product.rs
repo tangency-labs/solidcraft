@@ -23,6 +23,8 @@
 //! practice gives for a part whose solids have materials of their own. A body with no material
 //! writes none of this.
 //!
+//! Lengths are written in the header's [`LengthUnit`], millimetres unless asked otherwise.
+//!
 //! [`products`] writes products and assemblies, [`bodies`] the bodies of one part, and
 //! [`solidcore_bodies`] solidcore bodies (`solidcore_ops::Body`) as one part, in one call.
 //!
@@ -33,6 +35,7 @@ use std::fmt::Write as _;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
+use solidcore_record::step::length_unit::LengthUnit;
 use solidcore_record::step::protocol::Ap242Edition;
 
 use super::{GeomWriter, Writer, string, topology};
@@ -141,6 +144,9 @@ pub struct Header {
     /// The AP242 edition the file declares. It changes the header and the protocol's year alone:
     /// every record written here is one Edition 1 has and the later editions keep.
     pub edition: Ap242Edition,
+    /// The unit the file states its lengths in. The bodies and placements given are in millimetres
+    /// whatever it is; every length written is converted.
+    pub length_unit: LengthUnit,
 }
 
 /// Why products could not be written.
@@ -355,11 +361,8 @@ fn products_naming(
     );
     let pctx = w.add_distinct("PRODUCT_CONTEXT", &[s(""), r(app), s("mechanical")]);
     let pdctx = w.add_distinct("PRODUCT_DEFINITION_CONTEXT", &[s("part definition"), r(app), s("design")]);
-    let mm = w.add_complex(&[
-        ("LENGTH_UNIT", vec![]),
-        ("NAMED_UNIT", vec![Param::Derived]),
-        ("SI_UNIT", vec![Param::Enum("MILLI".into()), Param::Enum("METRE".into())]),
-    ]);
+    let unit = header.length_unit;
+    let length = length_unit(&mut w, unit);
     let rad = w.add_complex(&[
         ("NAMED_UNIT", vec![Param::Derived]),
         ("PLANE_ANGLE_UNIT", vec![]),
@@ -370,8 +373,8 @@ fn products_naming(
         ("SI_UNIT", vec![Param::Null, Param::Enum("STERADIAN".into())]),
         ("SOLID_ANGLE_UNIT", vec![]),
     ]);
-    let units = [mm, rad, sr];
-    let ctx = context(&mut w, units, uncertainty, 1);
+    let units = [length, rad, sr];
+    let ctx = context(&mut w, units, uncertainty / unit.mm(), 1);
     // The contexts of bodies finer than the file's, by their accuracy's bits.
     let mut finer: Vec<(u64, u64)> = Vec::new();
     let origin =
@@ -382,7 +385,7 @@ fn products_naming(
     for &(pi, p) in &reached {
         for (_, m, _) in &p.children {
             let (t, z, x) = rigid_frame(m)?;
-            let mut g = GeomWriter::new(&mut w);
+            let mut g = GeomWriter::in_unit(&mut w, unit);
             let (pt, dz, dx) = (g.point(t), g.direction(z), g.direction(x));
             // Its own entity: it is an item of the parent's representation.
             let a = w.add_distinct("AXIS2_PLACEMENT_3D", &[s(""), r(pt), r(dz), r(dx)]);
@@ -441,10 +444,11 @@ fn products_naming(
         let mut product_vertices = Vec::new();
         for (bi, b) in p.bodies.iter().enumerate() {
             let before = w.non_finite();
-            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi), &|e| {
-                keep_edge(pi, bi, e)
-            })
-            .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
+            let written =
+                topology::brep_with_face_names(&mut GeomWriter::in_unit(&mut w, unit), b.record, &b.name, &|fi| face_name(pi, bi, fi), &|e| {
+                    keep_edge(pi, bi, e)
+                })
+                .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
             if w.non_finite() != before {
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
@@ -475,7 +479,7 @@ fn products_naming(
                 match finer.iter().find(|(bits, _)| *bits == own.to_bits()) {
                     Some(&(_, c)) => c,
                     None => {
-                        let c = context(&mut w, units, own, finer.len() + 2);
+                        let c = context(&mut w, units, own / unit.mm(), finer.len() + 2);
                         finer.push((own.to_bits(), c));
                         c
                     }
@@ -596,8 +600,29 @@ fn accuracy(r: &Brep) -> f64 {
         .fold(MIN_UNCERTAINTY, f64::max)
 }
 
-/// A geometric representation context `Context #number` in millimetres, radians and steradians
-/// (`units`) that states `uncertainty` mm as its distance accuracy.
+/// The length unit `unit`: an SI unit, or for the inch and the foot a unit converted from the
+/// millimetre. The conversion factor is a simple instance, the form every reader takes.
+fn length_unit(w: &mut Writer, unit: LengthUnit) -> u64 {
+    let mut metre = |prefix: Param| {
+        w.add_complex(&[("LENGTH_UNIT", vec![]), ("NAMED_UNIT", vec![Param::Derived]), ("SI_UNIT", vec![prefix, Param::Enum("METRE".into())])])
+    };
+    let name = match unit {
+        LengthUnit::Millimetre => return metre(Param::Enum("MILLI".into())),
+        LengthUnit::Centimetre => return metre(Param::Enum("CENTI".into())),
+        LengthUnit::Metre => return metre(Param::Null),
+        LengthUnit::Inch => "INCH",
+        LengthUnit::Foot => "FOOT",
+    };
+    let mm = metre(Param::Enum("MILLI".into()));
+    // A length: the metre's exponent is 1, those of the six other base quantities are 0.
+    let exponents = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].map(Param::Real);
+    let dimensions = w.add("DIMENSIONAL_EXPONENTS", &exponents);
+    let factor = w.add("LENGTH_MEASURE_WITH_UNIT", &[Param::Typed("LENGTH_MEASURE".into(), vec![Param::Real(unit.mm())]), r(mm)]);
+    w.add_complex(&[("CONVERSION_BASED_UNIT", vec![s(name), r(factor)]), ("LENGTH_UNIT", vec![]), ("NAMED_UNIT", vec![r(dimensions)])])
+}
+
+/// A geometric representation context `Context #number` in the length unit, radians and steradians
+/// (`units`) that states `uncertainty`, in that length unit, as its distance accuracy.
 fn context(w: &mut Writer, units: [u64; 3], uncertainty: f64, number: usize) -> u64 {
     let unc = w.add_distinct(
         "UNCERTAINTY_MEASURE_WITH_UNIT",
@@ -861,6 +886,58 @@ mod tests {
         }
     }
 
+    /// A file in inches says so, and its numbers are inches: the points, radii and accuracy, and the
+    /// lengths among the parameters of its surfaces. A box of 1 × 2 × 3 inches and a cylinder of
+    /// radius 1 inch and height 2 inches hold no other lengths. The default stays millimetres.
+    #[test]
+    fn every_length_is_written_in_the_unit_the_file_states() {
+        let bx = solidcore_ops::make_box([0.0; 3], [25.4, 50.8, 76.2]).unwrap();
+        let cyl = solidcore_ops::make_cylinder([0.0; 3], 25.4, 50.8).unwrap();
+        let write = |body, length_unit| solidcore_bodies(&[("Part", body)], &Header { length_unit, ..Default::default() }).unwrap();
+        // The coordinates of the 3D points and of the 2D ones, which are surface parameters.
+        let points = |text: &str| {
+            let ex = p21::parse(text).unwrap();
+            let all = ex.entities.values().filter(|e| e.name() == "CARTESIAN_POINT");
+            let all: Vec<Vec<f64>> = all.map(|e| e.params()[1].as_list().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()).collect();
+            all.into_iter().partition::<Vec<_>, _>(|p| p.len() == 3)
+        };
+        let near = |x: f64, whole: &[f64]| whole.iter().any(|w| (x.abs() - w).abs() < 1e-12);
+        let text = write(&bx, LengthUnit::Inch);
+        let (space, uv) = points(&text);
+        assert!(space.iter().chain(&uv).flatten().all(|x| near(*x, &[0.0, 1.0, 2.0, 3.0])), "{text}");
+        assert_eq!((space.len(), uv.is_empty()), (8, false), "the corners, one of them the origin");
+        assert!(text.contains("CONVERSION_BASED_UNIT('INCH',"), "{text}");
+        let text = write(&cyl, LengthUnit::Inch);
+        assert!(text.contains("CYLINDRICAL_SURFACE('',#") && text.contains(",1.0);"), "{text}");
+        // The caps' curves start from a corner of their planes, so each point is held against those in
+        // millimetres, an inch being 25.4 of them. The writer shares equal points, and rounding
+        // decides which are equal, so the two files need not hold the same number.
+        let (inches, millimetres) = (points(&text), points(&write(&cyl, LengthUnit::Millimetre)));
+        assert!(!inches.1.is_empty(), "{text}");
+        for (inch, mm) in [(&inches.0, &millimetres.0), (&inches.1, &millimetres.1)] {
+            let same = |i: &Vec<f64>, m: &Vec<f64>| i.iter().zip(m).all(|(i, m)| (i * 25.4 - m).abs() < 1e-10);
+            assert!(inch.iter().all(|i| mm.iter().any(|m| same(i, m))), "{text}");
+            assert!(mm.iter().all(|m| inch.iter().any(|i| same(i, m))), "{text}");
+        }
+        // On a cylinder's wall u is an angle, the same in every unit, and only v a length.
+        let position = crate::geom::Placement { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], ref_direction: [1.0, 0.0, 0.0] };
+        assert_eq!(crate::write::uv_lengths(&crate::geom::Surface::Cylinder { position, radius: 25.4 }), [false, true]);
+
+        assert_eq!(write(&bx, LengthUnit::Millimetre), solidcore_bodies(&[("Part", &bx)], &Header::default()).unwrap());
+        for unit in LengthUnit::ALL {
+            let text = write(&bx, unit);
+            let ex = p21::parse(&text).unwrap();
+            let context = *ex.entities.iter().find(|(_, e)| e.has("GLOBAL_UNIT_ASSIGNED_CONTEXT")).unwrap().0;
+            let read = crate::units::context(&ex, context);
+            assert_eq!(read.units.len, unit.mm(), "{unit:?}");
+            let (record, _) = bx.to_record().unwrap();
+            let uncertainty = read.uncertainty.unwrap();
+            assert!((uncertainty - accuracy(&record)).abs() < 1e-12 * uncertainty, "{unit:?}: {uncertainty}");
+            assert_eq!(LengthUnit::from_symbol(unit.symbol()), Some(unit));
+        }
+        assert_eq!(LengthUnit::from_symbol("yd"), None);
+    }
+
     /// A face's surface is written once, for the face and for the curves of all its edges: a
     /// box's six planes, not again for each of the 24 uses of its edges.
     #[test]
@@ -973,6 +1050,7 @@ mod tests {
             preprocessor_version: "p".into(),
             originating_system: "s".into(),
             edition: Ap242Edition::First,
+            length_unit: LengthUnit::Millimetre,
         };
         let text = solidcore_bodies(&[("Block", &bx)], &header).unwrap();
         assert!(text.contains("FILE_DESCRIPTION(('d'),'2;1');\nFILE_NAME('f.step','2026-11-12T00:00:00',('a'),('o'),'p','s','');\n"), "{text}");

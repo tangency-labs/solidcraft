@@ -13,6 +13,7 @@ use crate::geom::{
     SurfaceForm, Trim, TrimPreference,
 };
 use crate::p21::Param;
+use solidcore_record::step::length_unit::LengthUnit;
 
 pub mod product;
 pub mod topology;
@@ -462,10 +463,13 @@ fn knot_spec(k: KnotSpec) -> Param {
     })
 }
 
-/// Writes geometry into a [`Writer`]. Lengths are written in millimetres and angles in radians:
-/// the representation context the caller writes must say so.
+/// Writes geometry into a [`Writer`]. Lengths are written in millimetres, or in the unit of
+/// [`GeomWriter::in_unit`], and angles in radians: the representation context the caller writes must
+/// say so.
 pub struct GeomWriter<'w> {
     pub w: &'w mut Writer,
+    /// The millimetres in the unit lengths are written in.
+    mm: f64,
     /// The 2D parameter-space context pcurves refer to, once written.
     pcurve_context: Option<u64>,
     /// How many surfaces [`GeomWriter::surface`] has written, found again or not.
@@ -475,12 +479,36 @@ pub struct GeomWriter<'w> {
 
 impl<'w> GeomWriter<'w> {
     pub fn new(w: &'w mut Writer) -> Self {
+        Self::in_unit(w, LengthUnit::Millimetre)
+    }
+
+    /// A writer of lengths in `unit`; the geometry it is given is in millimetres. The parameters
+    /// along a curve and the angles stay as they are. A curve in a surface's (u, v) is written as
+    /// given: where u or v is a length ([`uv_lengths`]) the caller divides it by the unit
+    /// ([`topology`] does).
+    pub fn in_unit(w: &'w mut Writer, unit: LengthUnit) -> Self {
         GeomWriter {
             w,
+            mm: unit.mm(),
             pcurve_context: None,
             #[cfg(test)]
             surfaces_written: 0,
         }
+    }
+
+    /// The millimetres in the unit lengths are written in.
+    pub(crate) fn mm(&self) -> f64 {
+        self.mm
+    }
+
+    /// The length `x` mm in the unit written, in 3D; a number of a 2D parameter space as it is.
+    fn len(&self, x: f64, dim: usize) -> f64 {
+        if dim == 2 { x } else { x / self.mm }
+    }
+
+    /// [`GeomWriter::len`] as a parameter.
+    fn flen(&self, x: f64, dim: usize) -> Param {
+        f(self.len(x, dim))
     }
 
     pub fn point(&mut self, p: P3) -> u64 {
@@ -488,6 +516,7 @@ impl<'w> GeomWriter<'w> {
     }
 
     fn point_in(&mut self, p: P3, dim: usize) -> u64 {
+        let p = p.map(|x| self.len(x, dim));
         self.w.add_coords("CARTESIAN_POINT", p.get(..dim).unwrap_or(&p))
     }
 
@@ -501,7 +530,8 @@ impl<'w> GeomWriter<'w> {
 
     fn vector_in(&mut self, d: P3, magnitude: f64, dim: usize) -> u64 {
         let d = self.direction_in(d, dim);
-        self.w.add("VECTOR", &[s(), r(d), f(magnitude)])
+        let magnitude = self.flen(magnitude, dim);
+        self.w.add("VECTOR", &[s(), r(d), magnitude])
     }
 
     fn placement_in(&mut self, p: &Placement, dim: usize) -> u64 {
@@ -539,19 +569,23 @@ impl<'w> GeomWriter<'w> {
             }
             Curve::Circle { position, radius } => {
                 let p = self.placement_in(position, dim);
-                self.w.add("CIRCLE", &[s(), r(p), f(*radius)])
+                let radius = self.flen(*radius, dim);
+                self.w.add("CIRCLE", &[s(), r(p), radius])
             }
             Curve::Ellipse { position, semi_axis_1, semi_axis_2 } => {
                 let p = self.placement_in(position, dim);
-                self.w.add("ELLIPSE", &[s(), r(p), f(*semi_axis_1), f(*semi_axis_2)])
+                let (semi_axis_1, semi_axis_2) = (self.flen(*semi_axis_1, dim), self.flen(*semi_axis_2, dim));
+                self.w.add("ELLIPSE", &[s(), r(p), semi_axis_1, semi_axis_2])
             }
             Curve::Hyperbola { position, semi_axis, semi_imag_axis } => {
                 let p = self.placement_in(position, dim);
-                self.w.add("HYPERBOLA", &[s(), r(p), f(*semi_axis), f(*semi_imag_axis)])
+                let (semi_axis, semi_imag_axis) = (self.flen(*semi_axis, dim), self.flen(*semi_imag_axis, dim));
+                self.w.add("HYPERBOLA", &[s(), r(p), semi_axis, semi_imag_axis])
             }
             Curve::Parabola { position, focal_dist } => {
                 let p = self.placement_in(position, dim);
-                self.w.add("PARABOLA", &[s(), r(p), f(*focal_dist)])
+                let focal_dist = self.flen(*focal_dist, dim);
+                self.w.add("PARABOLA", &[s(), r(p), focal_dist])
             }
             Curve::BSpline(b) => self.bspline_curve(b, dim),
             Curve::Polyline(pts) => {
@@ -593,7 +627,8 @@ impl<'w> GeomWriter<'w> {
             Curve::OffsetCurve3d { basis, distance, self_intersect, ref_direction } => {
                 let b = self.curve_in(basis, 3);
                 let d = self.direction(*ref_direction);
-                self.w.add("OFFSET_CURVE_3D", &[s(), r(b), f(*distance), logical(*self_intersect), r(d)])
+                let distance = self.flen(*distance, 3);
+                self.w.add("OFFSET_CURVE_3D", &[s(), r(b), distance, logical(*self_intersect), r(d)])
             }
         }
     }
@@ -683,23 +718,28 @@ impl<'w> GeomWriter<'w> {
             }
             Surface::Cylinder { position, radius } => {
                 let p = self.placement(position);
-                self.w.add("CYLINDRICAL_SURFACE", &[s(), r(p), f(*radius)])
+                let radius = self.flen(*radius, 3);
+                self.w.add("CYLINDRICAL_SURFACE", &[s(), r(p), radius])
             }
             Surface::Cone { position, radius, semi_angle } => {
                 let p = self.placement(position);
-                self.w.add("CONICAL_SURFACE", &[s(), r(p), f(*radius), f(*semi_angle)])
+                let radius = self.flen(*radius, 3);
+                self.w.add("CONICAL_SURFACE", &[s(), r(p), radius, f(*semi_angle)])
             }
             Surface::Sphere { position, radius } => {
                 let p = self.placement(position);
-                self.w.add("SPHERICAL_SURFACE", &[s(), r(p), f(*radius)])
+                let radius = self.flen(*radius, 3);
+                self.w.add("SPHERICAL_SURFACE", &[s(), r(p), radius])
             }
             Surface::Torus { position, major_radius, minor_radius } => {
                 let p = self.placement(position);
-                self.w.add("TOROIDAL_SURFACE", &[s(), r(p), f(*major_radius), f(*minor_radius)])
+                let (major_radius, minor_radius) = (self.flen(*major_radius, 3), self.flen(*minor_radius, 3));
+                self.w.add("TOROIDAL_SURFACE", &[s(), r(p), major_radius, minor_radius])
             }
             Surface::DegenerateTorus { position, major_radius, minor_radius, select_outer } => {
                 let p = self.placement(position);
-                self.w.add("DEGENERATE_TOROIDAL_SURFACE", &[s(), r(p), f(*major_radius), f(*minor_radius), boolean(*select_outer)])
+                let (major_radius, minor_radius) = (self.flen(*major_radius, 3), self.flen(*minor_radius, 3));
+                self.w.add("DEGENERATE_TOROIDAL_SURFACE", &[s(), r(p), major_radius, minor_radius, boolean(*select_outer)])
             }
             Surface::BSpline(b) => self.bspline_surface(b),
             Surface::Revolution { profile, axis } => {
@@ -714,11 +754,16 @@ impl<'w> GeomWriter<'w> {
             }
             Surface::Offset { basis, distance, self_intersect } => {
                 let b = self.surface(basis);
-                self.w.add("OFFSET_SURFACE", &[s(), r(b), f(*distance), logical(*self_intersect)])
+                let distance = self.flen(*distance, 3);
+                self.w.add("OFFSET_SURFACE", &[s(), r(b), distance, logical(*self_intersect)])
             }
             Surface::RectangularTrimmed { basis, u1, u2, v1, v2, u_sense, v_sense } => {
                 let b = self.surface(basis);
-                self.w.add("RECTANGULAR_TRIMMED_SURFACE", &[s(), r(b), f(*u1), f(*u2), f(*v1), f(*v2), boolean(*u_sense), boolean(*v_sense)])
+                let [u, v] = uv_lengths(basis).map(|length| if length { self.mm } else { 1.0 });
+                self.w.add(
+                    "RECTANGULAR_TRIMMED_SURFACE",
+                    &[s(), r(b), f(*u1 / u), f(*u2 / u), f(*v1 / v), f(*v2 / v), boolean(*u_sense), boolean(*v_sense)],
+                )
             }
         }
     }
@@ -752,6 +797,23 @@ impl<'w> GeomWriter<'w> {
                 ("SURFACE", vec![]),
             ]),
         }
+    }
+}
+
+/// Whether the surface's u and v are lengths, so they are numbers of the file's length unit: both
+/// of a plane, v of a cylinder and of a cone (ISO 10303-42). Every other parameter is an angle, a
+/// knot value or the parameter of a curve, whose own size carries the unit.
+pub fn uv_lengths(sf: &Surface) -> [bool; 2] {
+    match sf {
+        Surface::Plane { .. } => [true, true],
+        Surface::Cylinder { .. } | Surface::Cone { .. } => [false, true],
+        Surface::Offset { basis, .. } | Surface::RectangularTrimmed { basis, .. } => uv_lengths(basis),
+        Surface::Sphere { .. }
+        | Surface::Torus { .. }
+        | Surface::DegenerateTorus { .. }
+        | Surface::BSpline(_)
+        | Surface::Revolution { .. }
+        | Surface::Extrusion { .. } => [false, false],
     }
 }
 

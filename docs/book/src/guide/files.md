@@ -102,6 +102,11 @@ receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File â€
 STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
 writes the file, with the same model and PMI: only the schema identifier and year it declares change.
 
+A STEP file also says which unit its lengths are in, and SolidCraft writes millimetres, whatever units
+the design shows. When the receiver asks for another, choose centimetres, metres, inches or feet as the
+length unit in the same STEP options, or pass `"units": "in"` (`mm`, `cm`, `m`, `in` or `ft`) to
+`file.export_step`. The model keeps its size.
+
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
 depth across repeated imports and exports, call `file.export_step` with

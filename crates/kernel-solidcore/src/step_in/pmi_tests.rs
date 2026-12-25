@@ -220,6 +220,45 @@ fn bodies_and_pmi_read_back_the_same_from_every_edition() {
     }
 }
 
+/// #34015: every kind of PMI reads back the same from a file in any length unit: the sizes,
+/// distances, deviations and tolerance zones in millimetres, the angles as they were.
+#[test]
+fn every_kind_of_pmi_reads_back_the_same_from_every_length_unit() {
+    let (bodies, pmi) = every_kind();
+    let exported: Vec<ExportBody> = bodies.iter().map(|body| ExportBody { name: "Part".into(), body, color: None }).collect();
+    // Dividing by the unit and multiplying back rounds the last digits.
+    let round = |x: f64| (x * 1e9).round() / 1e9;
+    let read = |length_unit| {
+        let header = StepHeader { length_unit, ..Default::default() };
+        let text = step_export_bodies_with_pmi(&exported, &header, |_, _| String::new(), &pmi).unwrap().text;
+        let imported = crate::step_import(&text).unwrap();
+        assert!(imported.warnings.is_empty(), "{length_unit:?}: {:?}", imported.warnings);
+        let mut read = step_read_pmi(&text, &imported.bodies).unwrap();
+        assert_eq!(read.not_read, Vec::<String>::new(), "{length_unit:?}");
+        for t in &mut read.pmi.tolerances {
+            t.value_mm = round(t.value_mm);
+        }
+        for d in &mut read.pmi.dimensions {
+            d.value = round(d.value);
+            d.deviations = d.deviations.map(|d| d.map(round));
+        }
+        // The axis a distance is measured from is geometry added after the export: the second pin's,
+        // through (80, 15).
+        let ex = p21::parse(&text).unwrap();
+        let axis = ex.entities.values().find(|e| e.name() == "AXIS1_PLACEMENT").unwrap().params()[1].as_ref_id().unwrap();
+        let point =
+            ex.get(axis).unwrap().params()[1].as_list().unwrap().iter().map(|x| round(x.as_f64().unwrap() * length_unit.mm())).collect::<Vec<_>>();
+        assert_eq!(point[..2], [80.0, 15.0], "{length_unit:?}");
+        read.pmi
+    };
+    let mm = read(crate::LengthUnit::Millimetre);
+    assert_eq!((mm.datums.is_empty(), mm.dimensions.len(), mm.tolerances.len()), (false, pmi.dimensions.len(), pmi.tolerances.len()));
+    assert_eq!(mm.dimensions[0].value, 10.0);
+    for unit in crate::LengthUnit::ALL {
+        assert_eq!(read(unit), mm, "{unit:?}");
+    }
+}
+
 /// A file with no PMI reads as none; a record whose face is not in the file is left out and said.
 #[test]
 fn a_file_without_pmi_reads_none_and_what_cannot_be_read_is_listed() {
