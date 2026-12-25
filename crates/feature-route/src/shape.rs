@@ -1208,11 +1208,13 @@ fn checked(shape: Shape, contact: Option<WallContact>, surface: Support, tol: f6
     for (span, _) in shape.spans.iter().enumerate().filter(|(_, sp)| sp.pulled_straight()) {
         let Some(touch) = straight_contact(&shape, span, surface, tol) else { continue };
         if let Some(prev) = &mut contact {
-            // Split at a tie, a continuous landing is still one interval.
+            // Split at a tie, a continuous landing is still one interval. So
+            // is a tie a span of no length sits on: that span has no chord to
+            // touch with, and it cannot separate two touches on one face.
             if let (Some(a), Some(b)) = (&mut prev.straight, touch.straight)
                 && a.end == 1.0
                 && b.start == 0.0
-                && a.end_span + 1 == span
+                && shape.spans.get(a.end_span + 1..span).is_some_and(|between| between.iter().all(|sp| sp.length_mm == 0.0))
             {
                 a.end_span = span;
                 a.end = b.end;
@@ -2818,6 +2820,30 @@ mod tests {
         // the join would almost halve the measured radius there.
         let eye = v(-8.01, 2.0, 0.0);
         check([v(-18.01, 2.5, 0.0), eye, v(41.99, 2.0, 0.0)], eye, g.join);
+    }
+
+    #[test]
+    fn a_repeated_anchor_between_two_landings_keeps_one_landing() {
+        let g = GuideProfile::over_edge(Vec3::ZERO, Vec3::X, Vec3::Y, 8.0, 2.0).unwrap();
+        let opts = ShapeOptions::default();
+        let points = [v(-40.0, 2.0, 0.0), v(-20.0, 2.0, 0.0), v(-20.0, 2.0, 0.0), v(-10.0, 2.0, 0.0)];
+        let lengths = [20.0, 0.0, 10.0];
+        let eyes = points.map(tied);
+        let free = shape(&eyes, &lengths, None, opts).unwrap();
+        let held = shape_along_guide(&eyes, &lengths, None, g, opts).unwrap();
+        assert_eq!(free.points(), held.shape.points());
+        let c = held.contact.unwrap();
+        let (a, b) = c.endpoints(&held.shape).unwrap();
+        assert!((a - points[0]).len() < 1e-9 && (b - points[3]).len() < 1e-9);
+        let mid = c.midpoint_on(&held.shape, Support::Guide(g)).unwrap();
+        assert!((mid - (points[0] + points[3]) * 0.5).len() < 1e-9);
+        // A span that leaves the wall between the landings still separates
+        // them: the cable would take the wall at more than one place at once.
+        let off = v(-15.0, 30.0, 0.0);
+        let apart = [points[0], points[1], off, v(-14.0, 2.0, 0.0), v(-10.0, 2.0, 0.0)];
+        let lengths = [20.0, (off - apart[1]).len(), (apart[3] - off).len(), 4.0];
+        let err = shape_along_guide(&apart.map(tied), &lengths, None, g, opts).unwrap_err();
+        assert!(matches!(err, WallError::Unsupported(_)), "{err:?}");
     }
 
     #[test]
