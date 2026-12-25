@@ -559,14 +559,13 @@ pub fn find_rounds(k: &Kernel, b: &mut Brep) -> Result<FoundRounds> {
                 }
                 continue;
             };
-            let smooth = match tangent.get(&e) {
-                Some(&t) => t,
-                None => {
-                    let t = unless_stopped(edge::is_tangent_edge(k, b, e, TANGENT_DEG, false))?
-                        .unwrap_or(false);
-                    tangent.insert(e, t);
-                    t
-                }
+            let smooth = if let Some(&t) = tangent.get(&e) {
+                t
+            } else {
+                let t = unless_stopped(edge::is_tangent_edge(k, b, e, TANGENT_DEG, false))?
+                    .unwrap_or(false);
+                tangent.insert(e, t);
+                t
             };
             if smooth {
                 beside.entry(f).or_default().push((e, g));
