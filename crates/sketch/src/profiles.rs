@@ -2079,16 +2079,19 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
     let free_form = |ci: &&usize| {
         sk.curves.get(**ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
     };
-    if curves.iter().filter(free_form).nth(1).is_none() {
-        return all;
-    }
     let area = |i: &Island| i.loops.iter().map(|l| l.area).sum::<f64>();
     // The most that a strip between two drawings of the same outline can hold.
     let strip = |i: &Island| i.loops.iter().flat_map(|l| &l.lp.segs).map(Seg2::length).sum::<f64>() * APART;
-    let by_pieces = if all.whole { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
+    // Lines and arcs drawn twice next to nothing apart can lose their whole area: their corners are
+    // then too near each other to be told apart. Only where the search found crumbs at most.
+    let straight = curves.iter().filter(free_form).nth(1).is_none();
+    if straight && ((all.whole && !all.loose) || area(&all) > strip(&all)) {
+        return all;
+    }
+    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
-    let Some(mut drawings) = Drawings::new(sk, curves) else { return all };
+    let Some(mut drawings) = Drawings::new(sk, curves, straight) else { return all };
     let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
         let one = island_loops(sk, &drawings.once(leave_out)?, max_edges, Turns::ByPieces);
         let strip = strip(&one);
@@ -2123,6 +2126,8 @@ struct Island {
     /// Whether the walk went round every region its curves enclose ([`walks_every_region`]), with
     /// no sliver dropped.
     whole: bool,
+    /// Whether an edge was left out because it leads nowhere.
+    loose: bool,
 }
 
 /// The outline round all the regions of one connected component: each curve once, where two
@@ -3314,7 +3319,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         }
     }
     let unambiguous_splits = edges.len() == edge_count && alive.iter().all(|&kept| kept);
+    let before = alive.iter().filter(|a| **a).count();
     let degree = prune_dangling_edges(n, &edges, &mut alive);
+    let loose = alive.iter().filter(|a| **a).count() < before;
     // A split within an analytic curve is transparent to boundary identity only when its
     // other incident edges were dangling. Collapsed or overlapping edges cannot supply
     // that proof. Complete loop coverage still checks every piece in order.
@@ -3495,7 +3502,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             (regions > 1).then(|| (comp, Arc::new(Outside { loops: round, regions })))
         })
         .collect();
-    Island { loops, outsides, incomplete, whole }
+    Island { loops, outsides, incomplete, whole, loose }
 }
 
 /// Prune dangling edges (any alive edge with an endpoint of degree < 2) in O(N + E) via
@@ -4024,10 +4031,13 @@ pub fn profile_by_curves(profiles: &[Profile], ids: &[String]) -> Result<usize, 
 
 /// What a saved list of curves stands for where an outline is drawn twice, a hair apart, and
 /// the search now takes one of the two drawings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DrawnTwicePick {
     /// The profile, by index, that all the curves lie along, together all the way round it.
     Profile(usize),
+    /// The profiles, by index, that a side drawn twice divides the saved area into: the search did
+    /// not see that it does, and took the outline round them.
+    Divided(Vec<usize>),
     /// A crumb between the two drawings, which is part of the profile beside it now.
     Crumb,
 }
@@ -4049,6 +4059,12 @@ pub fn pick_drawn_twice(profiles: &[Profile], ids: &[String]) -> Option<DrawnTwi
     match (whole.next(), whole.next()) {
         (Some((i, _)), None) => Some(DrawnTwicePick::Profile(*i)),
         (None, _) if !beside.is_empty() => Some(DrawnTwicePick::Crumb),
+        (None, _) => {
+            let parts: Vec<(usize, &Profile)> = profiles.iter().enumerate().filter(|(_, p)| second(p) && around(p)).collect();
+            let curves = |p: &Profile| p.outer_curves.iter().chain(p.outer_alternates.iter().flatten()).cloned().collect::<Vec<String>>();
+            let all: HashSet<String> = parts.iter().flat_map(|(_, p)| curves(p)).collect();
+            (parts.len() > 1 && want.iter().all(|w| all.contains(*w))).then(|| DrawnTwicePick::Divided(parts.iter().map(|(i, _)| *i).collect()))
+        }
         _ => None,
     }
 }
@@ -4911,7 +4927,8 @@ pub fn merge_picked(profiles: &[Profile], regions: &[Region2]) -> Vec<Region2> {
         return merged;
     }
     let folded = length(&merged) > long + 4.0 * APART;
-    let lost = (area(&merged) - area(&whole)).abs() > 1e-4 * long;
+    // More than the outline holds is a strip between the drawings, which the union has kept.
+    let lost = area(&whole) - area(&merged) > 1e-4 * long;
     if merged.len() != whole.len() || folded || lost { whole } else { merged }
 }
 
@@ -6089,6 +6106,7 @@ mod tests {
                 outsides: Vec::new(),
                 incomplete: false,
                 whole: true,
+                loose: false,
             }));
             curve_seq += 1;
             cid
@@ -6140,7 +6158,7 @@ mod tests {
         let mut with_nan = islands.clone();
         let mut nan_loop = IslandLoop::new(rect_loop(500.0, 0.0, 510.0, 10.0), vec!["nan".into()], 0, None, (1, curve_seq, 0));
         nan_loop.area = f64::NAN;
-        with_nan.push(Arc::new(Island { loops: vec![nan_loop], outsides: Vec::new(), incomplete: false, whole: true }));
+        with_nan.push(Arc::new(Island { loops: vec![nan_loop], outsides: Vec::new(), incomplete: false, whole: true, loose: false }));
         assert_same(&assemble(&sk, &with_nan), &assemble_naive(&sk, &with_nan));
     }
 
@@ -7078,7 +7096,7 @@ mod tests {
         fn island_of(weight: usize) -> Arc<Island> {
             let corners: Vec<Vec2> = (0..weight / 2 - 1).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect();
             let lp = IslandLoop::new(Loop2::polygon(&corners), Vec::new(), 0, None, (1, 0, 0));
-            Arc::new(Island { loops: vec![lp], outsides: Vec::new(), incomplete: false, whole: true })
+            Arc::new(Island { loops: vec![lp], outsides: Vec::new(), incomplete: false, whole: true, loose: false })
         }
 
         /// A drag over circles of one weight: `held` stay put, `moved` follow the drag. They fit in

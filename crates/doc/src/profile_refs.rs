@@ -850,9 +850,14 @@ fn selection_indices_in(
                         && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
                         && let Some(pick) = solidcraft_sketch::pick_drawn_twice(&ss.profiles, curves)
                     {
+                        let mut add = |index: usize| {
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                        };
                         match pick {
-                            solidcraft_sketch::DrawnTwicePick::Profile(index) if !indices.contains(&index) => indices.push(index),
-                            solidcraft_sketch::DrawnTwicePick::Profile(_) => {}
+                            solidcraft_sketch::DrawnTwicePick::Profile(index) => add(index),
+                            solidcraft_sketch::DrawnTwicePick::Divided(parts) => parts.into_iter().for_each(add),
                             solidcraft_sketch::DrawnTwicePick::Crumb => {
                                 gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
                             }
