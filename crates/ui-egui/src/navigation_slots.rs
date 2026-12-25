@@ -41,7 +41,7 @@ pub(crate) const VISUAL_STYLES: [(&str, &str); 6] = [
 
 /// Each visual style's icon, in [`VISUAL_STYLES`] order.
 const VISUAL_STYLE_ICONS: [&str; VISUAL_STYLES.len()] =
-    ["style_shaded_edges", "style_shaded", "style_wireframe", "style_hidden_edges", "style", "style_translucent"];
+    ["style_shaded_edges", "style_shaded", "style_wireframe", "style_hidden_edges", "style_sharp_edges", "style_faint_tangents"];
 
 /// The translated labels and icons of the Visual style dropdown.
 pub(crate) fn visual_style_options() -> [(&'static str, &'static str); VISUAL_STYLES.len()] {

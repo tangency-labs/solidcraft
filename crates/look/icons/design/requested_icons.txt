@@ -398,9 +398,11 @@ status_error	false
 status_pin	false
 status_recovery	false
 style	false
+style_faint_tangents	false
 style_hidden_edges	false
 style_shaded	false
 style_shaded_edges	false
+style_sharp_edges	false
 style_translucent	false
 style_wireframe	false
 suppress	false
