@@ -983,6 +983,7 @@ fn copies_of_a_drafted_rib_saved_by_0_70_0_open_as_saved_and_say_they_came_out_d
 /// A text drawn twice a tenth of a micron apart is a body per letter. The `d` was left out without
 /// a word, with the crumbs between its two drawings beside it. Drawn once, it takes 119.307 mm³ at
 /// 1 mm high.
+/// So was the `Z`, and of the `q` only the plug of its hole was built.
 #[test]
 fn a_text_drawn_twice_keeps_every_letter() {
     let bodies = |text: &str, places: &[[f64; 2]]| {
@@ -998,7 +999,12 @@ fn a_text_drawn_twice_keeps_every_letter() {
         volumes.sort_by(f64::total_cmp);
         volumes
     };
-    for (text, at, letters) in [("Owsd", [0.0001, -4.7152524090479035e-05], 4), ("KDh", [0.0001, -9.9171266631736e-05], 3)] {
+    for (text, at, letters) in [
+        ("Owsd", [0.0001, -4.7152524090479035e-05], 4),
+        ("KDh", [0.0001, -9.9171266631736e-05], 3),
+        ("q", [0.0001, 0.0], 1),
+        ("Z3f", [0.0001, 0.0], 3),
+    ] {
         let (once, twice) = (bodies(text, &[[0.0, 0.0]]), bodies(text, &[[0.0, 0.0], at]));
         assert_eq!((once.len(), twice.len()), (letters, letters), "{text}: {twice:?} for {once:?}");
         for (a, b) in twice.iter().zip(&once) {
@@ -1030,6 +1036,28 @@ fn an_area_closed_by_a_side_drawn_twice_saved_by_0_70_0_opens_as_saved_and_undo_
     // All that either top closes: the area under the drawn splines (Green's theorem) is
     // 548.168 mm2, and the chords between crossings stay within 0.07 mm2 of it.
     assert!((volume(&mut s) - 2.0 * 548.168).abs() < 2.0 * 0.07, "{}", volume(&mut s));
+}
+
+/// `plate-across-splines-0.72.0.sc` was saved by SolidCraft 0.72.0: a 96.3 x 59.962 mm rectangle
+/// with a spline drawn twice across it, 1e-5 mm apart, its one area extruded 1 mm. 0.72.0 did not
+/// see that the splines divide the rectangle. Rebuilt, the pick takes both parts, so it is the
+/// same plate and follows an edit.
+#[test]
+fn a_plate_picked_whole_across_a_spline_drawn_twice_saved_by_0_72_0_rebuilds_whole() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-across-splines-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let measured = |s: &mut Session| {
+        let all = run(s, "inspect.measure", json!({}));
+        (all["bodies"].as_array().unwrap().len(), all["total"]["volume_mm3"].as_f64().unwrap())
+    };
+    let plate = 96.3 * 59.962;
+    let whole = |(bodies, volume): (usize, f64), height: f64| bodies == 1 && (volume - plate * height).abs() < 1e-3;
+    assert!(whole(measured(&mut s), 1.0), "{:?}", measured(&mut s));
+    s.settle_recheck(true);
+    assert!(whole(measured(&mut s), 1.0), "{:?}", measured(&mut s));
+    run(&mut s, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": "2"}}));
+    assert!(whole(measured(&mut s), 2.0), "{:?}", measured(&mut s));
 }
 
 /// `outline-drawn-twice-0.70.0.sc` was saved by SolidCraft 0.70.0: an outline of three splines drawn

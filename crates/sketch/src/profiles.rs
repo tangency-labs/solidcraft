@@ -3967,10 +3967,13 @@ pub fn profile_by_curves(profiles: &[Profile], ids: &[String]) -> Result<usize, 
 
 /// What a saved list of curves stands for where an outline is drawn twice, a hair apart, and
 /// the search now takes one of the two drawings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DrawnTwicePick {
     /// The profile, by index, that all the curves lie along, together all the way round it.
     Profile(usize),
+    /// The profiles, by index, that a side drawn twice divides the saved area into: the search did
+    /// not see that it does, and took the outline round them.
+    Divided(Vec<usize>),
     /// A crumb between the two drawings, which is part of the profile beside it now.
     Crumb,
 }
@@ -3992,6 +3995,12 @@ pub fn pick_drawn_twice(profiles: &[Profile], ids: &[String]) -> Option<DrawnTwi
     match (whole.next(), whole.next()) {
         (Some((i, _)), None) => Some(DrawnTwicePick::Profile(*i)),
         (None, _) if !beside.is_empty() => Some(DrawnTwicePick::Crumb),
+        (None, _) => {
+            let parts: Vec<(usize, &Profile)> = profiles.iter().enumerate().filter(|(_, p)| second(p) && around(p)).collect();
+            let curves = |p: &Profile| p.outer_curves.iter().chain(p.outer_alternates.iter().flatten()).cloned().collect::<Vec<String>>();
+            let all: HashSet<String> = parts.iter().flat_map(|(_, p)| curves(p)).collect();
+            (parts.len() > 1 && want.iter().all(|w| all.contains(*w))).then(|| DrawnTwicePick::Divided(parts.iter().map(|(i, _)| *i).collect()))
+        }
         _ => None,
     }
 }
