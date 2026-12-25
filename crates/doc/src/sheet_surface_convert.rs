@@ -3628,25 +3628,13 @@ fn tear_slits(sheet: &Sheet, dev: &Development, torn: &[(usize, usize, bool)], d
 pub(crate) fn in_material(regions: &[Region2], [a, b]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
     let cut = Seg2::Line { a, b };
     let edges = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs);
-    let along: Vec<Seg2> = edges.filter_map(|edge| stretch_on(&cut, edge)).collect();
+    let along: Vec<Seg2> = edges.filter_map(|edge| cut.shared_with(edge, ON_LINE)).collect();
     cut.uncovered_by(&along, ON_LINE)
         .iter()
         .flat_map(|piece| between_crossings(regions, [piece.start(), piece.end()]))
         // A rounding at a piece's end is no cut.
         .filter(|[p, q]| p.dist(*q) > ON_LINE)
         .collect()
-}
-
-/// The stretch of the straight line `cut` that lies on the straight edge `edge`, which may run on
-/// past either end of it. `None` where they only cross or touch.
-fn stretch_on(cut: &Seg2, edge: &Seg2) -> Option<Seg2> {
-    if !matches!(edge, Seg2::Line { .. }) {
-        return None;
-    }
-    let (s, e) = (cut.closest_param(edge.start()), cut.closest_param(edge.end()));
-    let (from, to) = (cut.point_at(s.min(e)), cut.point_at(s.max(e)));
-    let on_edge = edge.distance_to(from) <= ON_LINE && edge.distance_to(to) <= ON_LINE;
-    (on_edge && from.dist(to) > ON_LINE).then_some(Seg2::Line { a: from, b: to })
 }
 
 /// The stretches of `[a, b]`, which runs along no edge of the flat `regions`, inside them (see

@@ -15165,37 +15165,34 @@ fn assert_cuts(cuts: &[[cad_values::Vec2; 2]], want: &[[f64; 4]], what: &str) {
 
 /// A tear beside a set back flange ends at the plate's edge: past it the flange's side is free, and
 /// the outline holds it (#39416: written twice more, as a cut out and back). On each edge of a plate
-/// 60 x 40, one side slanted from (60, 0) to (45, 40), with the flange bent to either side of the
-/// sheet. The edge runs anticlockwise round the plate, along `u` from `p`, and a set-back of 10 is
-/// from its start or its end; the cut lies square to the edge from 2.5 inside it. 6 out from the
-/// edge, on the flange's side, the DXF has one line.
+/// 60 x 32, one side slanted from (60, 0) to (36, 32), with the flange bent to either side of the
+/// sheet. A set-back of 10 is from an edge's start or its end, anticlockwise round the plate; the cut
+/// lies square to the edge, from 2.5 inside it. 6 out from the edge, on the flange's side, the DXF
+/// has one line. The slanted edge is 40 long along (-0.6, 0.8), out of the plate along (0.8, 0.6):
+/// 10 from its start is (54, 8), 2.5 inside that (52, 6.5), 6 out (58.8, 11.6).
 #[test]
 fn a_tear_beside_a_set_back_flange_ends_at_the_plates_edge() {
-    let plate = [[0.0, 0.0], [60.0, 0.0], [45.0, 40.0], [0.0, 40.0]];
-    for (k, p) in plate.iter().enumerate() {
-        let q = plate[(k + 1) % 4];
-        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
-        let l = dx.det_hypot(dy);
-        let u = [dx / l, dy / l];
-        for (z, start, end) in [(0, 10, 0), (0, 0, 10), (0, 10, 10), (1, 10, 0), (1, 0, 10), (1, 10, 10)] {
-            let what = format!("edge {k}, face z {z}, set back {start} and {end}");
-            let middle = json!([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, z]);
-            let [cuts, lines] = torn_flat(&[&plate], json!({"edges": [middle], "height": 15, "start_setback": start, "end_setback": end}));
-            let at: Vec<f64> = [(start, 10.0), (end, l - 10.0)].into_iter().filter(|(back, _)| *back > 0).map(|(_, s)| s).collect();
-            // `d` out of the plate from the edge's point `s` along it; the plate lies left of `u`.
-            let out = |s: f64, d: f64| [p[0] + u[0] * s + u[1] * d, p[1] + u[1] * s - u[0] * d];
-            let want: Vec<[f64; 4]> = at
-                .iter()
-                .map(|&s| {
-                    let ([x0, y0], [x1, y1]) = (out(s, -2.5), out(s, 0.0));
-                    [x0, y0, x1, y1]
-                })
-                .collect();
-            assert_cuts(&cuts, &want, &what);
-            for &s in &at {
-                let side = cad_values::Vec2::new(out(s, 6.0)[0], out(s, 6.0)[1]);
-                let there = lines.iter().filter(|l| cad_values::Seg2::Line { a: l[0], b: l[1] }.distance_to(side) < 1e-6).count();
-                assert_eq!(there, 1, "{what}: {lines:?}");
+    let plate = [[0.0, 0.0], [60.0, 0.0], [36.0, 32.0], [0.0, 32.0]];
+    // Each edge's middle, then the cut and the point 6 out at a set-back from its start and its end.
+    let edges = [
+        ([30, 0], ([10.0, 2.5, 10.0, 0.0], [10.0, -6.0]), ([50.0, 2.5, 50.0, 0.0], [50.0, -6.0])),
+        ([48, 16], ([52.0, 6.5, 54.0, 8.0], [58.8, 11.6]), ([40.0, 22.5, 42.0, 24.0], [46.8, 27.6])),
+        ([18, 32], ([26.0, 29.5, 26.0, 32.0], [26.0, 38.0]), ([10.0, 29.5, 10.0, 32.0], [10.0, 38.0])),
+        ([0, 16], ([2.5, 22.0, 0.0, 22.0], [-6.0, 22.0]), ([2.5, 10.0, 0.0, 10.0], [-6.0, 10.0])),
+    ];
+    for ([x, y], at_start, at_end) in edges {
+        for z in [0, 1] {
+            for (start, end, want) in [(10, 0, vec![at_start]), (0, 10, vec![at_end]), (10, 10, vec![at_start, at_end])] {
+                let what = format!("edge at {x}, {y}, face z {z}, set back {start} and {end}");
+                let flange = json!({"edges": [[x, y, z]], "height": 15, "start_setback": start, "end_setback": end});
+                let [cuts, lines] = torn_flat(&[&plate], flange);
+                let (want, sides): (Vec<[f64; 4]>, Vec<[f64; 2]>) = want.into_iter().unzip();
+                assert_cuts(&cuts, &want, &what);
+                for [sx, sy] in sides {
+                    let side = cad_values::Vec2::new(sx, sy);
+                    let there = lines.iter().filter(|l| cad_values::Seg2::Line { a: l[0], b: l[1] }.distance_to(side) < 1e-6).count();
+                    assert_eq!(there, 1, "{what}: {lines:?}");
+                }
             }
         }
     }
