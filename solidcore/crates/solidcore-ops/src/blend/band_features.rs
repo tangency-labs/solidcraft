@@ -203,9 +203,15 @@ pub(super) fn round_over(
         }
         Ok(lost)
     };
-    let refused = |kind, at: Point3| Error::BandFeatureLost {
-        kind,
-        at: [at.x, at.y, at.z],
+    // this refusal is not a kernel call's: the code and words of one that failed on the way (a
+    // route of the round given up, the join that was to give a piece back) are not its own
+    // (solidcraft#39484)
+    let refused = |kind, at: Point3| {
+        crate::session::failure_back((None, None));
+        Error::BandFeatureLost {
+            kind,
+            at: [at.x, at.y, at.z],
+        }
     };
     let gone = lost(&plain)?;
     if let Some(&(kind, at, _)) = gone.iter().find(|&&(_, _, first)| first) {

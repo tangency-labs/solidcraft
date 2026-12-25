@@ -367,6 +367,65 @@ fn a_round_0_69_0_lost_a_piece_of_a_pin_to_says_so_when_opened() {
     assert!((volume(&mut s) - want).abs() < 1e-5, "the piece there: {} against {want}", volume(&mut s));
 }
 
+/// #39484: a round over a short pin, beside a notch in the floor or at a post's foot, where the
+/// pin's piece may not be joined back. The part is the one made with the round first and the pin
+/// after it, or the round is refused naming the pin. It was refused with the words of the join
+/// that failed inside it ("the union deleted face 10"), or as larger than its faces.
+#[test]
+fn a_round_that_cannot_join_a_pins_piece_back_names_the_pin() {
+    let notched = [
+        ("solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 12, "operation": "new", "body_name": "P"})),
+        ("solid.box", json!({"corner": [0, -10, 12], "length": 40, "width": 10, "height": 14, "operation": "join", "targets": ["P"]})),
+        (
+            "solid.box",
+            json!({"corner": [-1, -31, 11.283], "length": 7.918331524955243, "width": 19.604995071312267, "height": 2.717, "operation": "cut", "targets": ["P"]}),
+        ),
+    ];
+    let post = [
+        ("solid.box", json!({"corner": [0, -40, 0], "length": 40, "width": 40, "height": 12, "operation": "new", "body_name": "P"})),
+        (
+            "solid.cylinder",
+            json!({"base": [20, -20, 11], "radius": 2.408109729887883, "height": 12, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
+        ),
+    ];
+    for (what, part, pin, round) in [
+        (
+            "beside a notch",
+            &notched[..],
+            json!({"base": [20, -11.350200000000001, 10], "radius": 1.0348, "height": 2.21728, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
+            json!({"edges": [[38, -10, 12]], "radius": 2.39}),
+        ),
+        (
+            "at a post",
+            &post[..],
+            json!({"base": [24.951842756502863, -23.640593100951087, 10], "radius": 0.9243, "height": 2.00312, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]}),
+            json!({"edges": [[22.408109729887883, -20, 12]], "radius": 4.44, "type": "curvature"}),
+        ),
+    ] {
+        let sharp = || {
+            let mut s = Session::default();
+            for (command, params) in part {
+                run(&mut s, command, params.clone());
+            }
+            s
+        };
+        let mut first = sharp();
+        run(&mut first, "solid.fillet", round.clone());
+        run(&mut first, "solid.cylinder", pin.clone());
+        let want = volume(&mut first);
+        let mut s = sharp();
+        run(&mut s, "solid.cylinder", pin);
+        let before = volume(&mut s);
+        match s.execute("solid.fillet", &round) {
+            Ok(_) => assert!((volume(&mut s) - want).abs() < 1e-5, "{what}: {} against {want}", volume(&mut s)),
+            Err(e) => {
+                assert!(e.to_string().contains("remove the boss inside its band"), "{what}: {e}");
+                assert!((volume(&mut s) - before).abs() < 1e-9, "{what}: the part is as it was");
+            }
+        }
+    }
+}
+
 /// `fillet-pin-touches-counterbore-refused-0.69.0.sc`, saved by SolidCraft 0.69.0
 /// (`solidcraft-cli run --allow-errors --save`): the first part of [`TOUCHING_PINS`], its G2 round
 /// made at 0.5, short of the counterbore, and changed to 4 (`r`), which 0.69.0 refused. The part
