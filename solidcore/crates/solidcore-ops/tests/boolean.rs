@@ -20265,6 +20265,92 @@ fn a_ring_past_a_chamfered_end_meets_the_chamfer() {
     assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
 }
 
+/// The section `points` (distance from the Z axis, height) turned about Z.
+fn turned_about_z(points: &[[f64; 2]]) -> Body {
+    let at = |i: usize| {
+        let [r, z] = points[i % points.len()];
+        [r, 0.0, z]
+    };
+    let sides: Vec<Curve> = (0..points.len())
+        .map(|i| Curve::Line {
+            start: at(i),
+            end: at(i + 1),
+        })
+        .collect();
+    revolve(&sides, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap()
+}
+
+/// A ray that ends on a cone's tip tells the side of the cone it came from, not that of the plane
+/// tangent to the cone along its seam: points on the axes through the tip at the origin, of a cone
+/// below it and of a block with such a cone taken out, whole and cut to a half and a quarter
+/// through the axis (#37969). The points level with the tip were read on the wrong side.
+#[test]
+fn points_on_the_axes_through_a_cone_s_tip_are_read_on_their_own_side() {
+    all_fixes();
+    let cone = || turned_about_z(&[[0.0, 0.0], [0.0, -5.0], [3.0, -5.0]]);
+    let pit = || turned_about_z(&[[0.0, 0.0], [3.0, -5.0], [6.0, -5.0], [6.0, 4.0], [0.0, 4.0]]);
+    let cut = |b: Body, from: [f64; 3]| {
+        let half = make_box(from, [40.0, 40.0, 40.0]).unwrap();
+        boolean(b, half, BooleanOp::Intersect).unwrap().unwrap()
+    };
+    let half = [0.0, -20.0, -20.0];
+    let quarter = [0.0, 0.0, -20.0];
+    // off the cut planes, so no point is on a face
+    let level: Vec<[f64; 3]> = [0.02, 1.0, 4.5]
+        .into_iter()
+        .flat_map(|r| [[r, 0.0, 0.0], [-r, 0.0, 0.0], [0.0, r, 0.0], [0.0, -r, 0.0]])
+        .collect();
+    let read = |b: &Body, p: [f64; 3], want: PointClass| {
+        assert_eq!(b.classify_point(p).unwrap(), want, "{p:?}");
+    };
+    let (whole_cone, whole_pit) = (cone(), pit());
+    for &p in &level {
+        read(&whole_cone, p, PointClass::Outside);
+        read(&whole_pit, p, PointClass::Inside);
+    }
+    for b in [&whole_cone, &cut(cone(), half), &cut(cone(), quarter)] {
+        read(b, [0.0, 0.0, 2.0], PointClass::Outside);
+        read(b, [0.1, 0.1, -2.0], PointClass::Inside);
+        read(b, [2.0, 2.0, -2.0], PointClass::Outside);
+        read(b, [2.0, 2.0, 0.0], PointClass::Outside);
+    }
+    for b in [&whole_pit, &cut(pit(), half), &cut(pit(), quarter)] {
+        read(b, [0.1, 0.1, -2.0], PointClass::Outside);
+        read(b, [2.0, 2.0, -2.0], PointClass::Inside);
+        read(b, [2.0, 2.0, 0.0], PointClass::Inside);
+    }
+}
+
+/// A radius 10 ball cut flat at z = 6 meets a turned tool whose cone has its tip in the middle of
+/// the flat, 45 degrees down: the two share all of the ball's part above that cone. The middle of
+/// the flat's rim, level with the tip, was read outside the tool, and the intersection refused as
+/// a whole operand kept (#37969).
+///
+/// The part has 16 pi 16 (30 - 16) / 3 mm^3 (a cap of height 16). The cone z = 6 - r meets the
+/// ball at r = 3 + sqrt(41); below it stay the cone, pi r^3 / 3, and the cap of height
+/// h = 16 - r, pi h^2 (30 - h) / 3.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own volume, not ops computing geometry
+fn a_ball_s_flat_end_meets_a_turned_tool_with_its_tip_in_the_flat() {
+    all_fixes();
+    let block = make_box([-20.0, -20.0, 6.0], [40.0, 40.0, 20.0]).unwrap();
+    let ball = make_sphere([0.0; 3], 10.0).unwrap();
+    let part = boolean(ball, block, BooleanOp::Subtract).unwrap().unwrap();
+    let tool = turned_about_z(&[[0.0, 6.0], [14.0, -8.0], [14.0, 9.0], [0.0, 9.0]]);
+    let cap = |h: f64| PI * h * h * (30.0 - h) / 3.0;
+    let r = 3.0 + 41.0_f64.sqrt();
+    let left = PI * r * r * r / 3.0 + cap(16.0 - r);
+    let common = boolean(
+        part.copy().unwrap(),
+        tool.copy().unwrap(),
+        BooleanOp::Intersect,
+    );
+    let common = volume(&common.unwrap().unwrap());
+    assert!(near(common, cap(16.0) - left), "{common}");
+    let rest = volume(&boolean(part, tool, BooleanOp::Subtract).unwrap().unwrap());
+    assert!(near(rest, left), "{rest}, not {left}");
+}
+
 /// #34616: two round cross holes overlapping by 0.00002 mm at right angles (one along Z, one
 /// along Y) must cut cleanly on a 60 m block—at the origin, turned, moved far from the origin,
 /// and both—just as they do at 60 mm and 0.6 mm, and crossed cylinders must also union,
