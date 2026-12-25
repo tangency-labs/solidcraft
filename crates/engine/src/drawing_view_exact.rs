@@ -1132,7 +1132,7 @@ fn in_front(reference: &[bool], hide_model: bool, boxes: &[ViewBox], drawn: &mut
 /// (a shaft's end circle in a side view) is the line it covers ([`edge_on`], #29148); another conic (a
 /// circle seen at an angle) is cut into chords within `chord` on paper, a proven bound. Anything else
 /// is chords of its polyline, sampled, as is geometry already `chorded` by [`clipped`].
-fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord: f64, chorded: bool) -> (Vec<Seg2>, CurveAccuracy) {
+pub(super) fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord: f64, chorded: bool) -> (Vec<Seg2>, CurveAccuracy) {
     let mut path: Vec<Seg2> = Vec::with_capacity(geometry.len());
     let (mut flattened, mut proven) = (chorded, !chorded);
     for seg in geometry {

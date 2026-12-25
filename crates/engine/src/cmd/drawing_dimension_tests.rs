@@ -7407,7 +7407,7 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
     let view_id = drawing.views[0].id;
     let centre = drawing.view_centre(view_id).unwrap();
     let on_sheet = crate::drawing_view::on_sheet(&s, drawing, view_id, "test").unwrap();
-    let frame = crate::drawing_view::view_frame(&drawing.resolve_view(view_id).unwrap(), &on_sheet.extents.model, centre, "test").unwrap();
+    let frame = crate::drawing_view::view_frame(&drawing.resolve_view(view_id).unwrap(), &on_sheet.extents, centre, "test").unwrap();
     let above_id = solidcraft_doc::ids::decode(above["dimension"].as_str().unwrap()).unwrap();
     let below_id = solidcraft_doc::ids::decode(below["dimension"].as_str().unwrap()).unwrap();
     let dim_ids = [above_id, below_id];

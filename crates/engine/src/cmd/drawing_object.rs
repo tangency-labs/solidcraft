@@ -89,9 +89,10 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let mut stays = |object: u64, why: &str| not_moved.push(NotMoved { object: ids::encode(object), why: why.to_owned() });
 
     // Views first: what sits on a view asked for goes with it, and the views lined up with one follow it.
-    let listed: BTreeSet<u64> = objects.iter().copied().filter(|id| original.view(*id).is_some()).collect();
+    // A section revolved into its parent goes with it, and nowhere by itself.
+    let mut listed: BTreeSet<u64> = objects.iter().copied().filter(|id| original.view(*id).is_some()).collect();
     let mut views: BTreeSet<u64> = BTreeSet::new();
-    for &id in &listed {
+    for &id in listed.iter().filter(|id| !original.is_revolved(**id)) {
         if views.contains(&id) {
             continue;
         }
@@ -100,6 +101,13 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
         views.extend(went.iter().copied());
         moved.extend(went);
     }
+    listed.retain(|&id| {
+        let went = views.contains(&id) || !original.is_revolved(id);
+        if !went {
+            stays(id, "a revolved section stays at its cutting line: move its parent view, or the line itself");
+        }
+        went
+    });
     // How far each view went: one that only followed a view asked for still went some way, which what
     // sits on it and is asked for itself makes up, so it ends `by` from where it was on paper.
     let mut view_moves: BTreeMap<u64, Vec2> = BTreeMap::new();

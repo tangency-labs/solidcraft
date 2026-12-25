@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
 use solidcraft_doc::drawing::fold::Axonometry;
-use solidcraft_doc::drawing::view::{Beside, DetailBoundary, Diagonal, QuarterTurn, ViewPlace};
+use solidcraft_doc::drawing::view::{Beside, CutOnly, DetailBoundary, Diagonal, QuarterTurn, ViewPlace};
 use solidcraft_doc::drawing_view::{HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, Shows, TangentEdges, ViewDirection, ViewSettings};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale};
@@ -966,6 +966,9 @@ pub struct InspectResult {
     /// Whether thin faces are hatched, for section views that offer the choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hatch_thin_faces: Option<bool>,
+    /// For a section view that shows only its cut faces, where it puts them: `revolved` or `removed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_only: Option<CutOnlyParam>,
     /// Which way it looks, as resolved through its parents.
     pub direction: ViewResult,
     pub place: PlaceParam,
@@ -1537,6 +1540,31 @@ pub struct SectionParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlaceParam")]
     pub place: Option<PlaceParam>,
+    /// Show only the hatched cut faces, with nothing of what lies behind them, for a line of kind
+    /// `full` (when not given, the whole part behind the cut). `revolved` turns them into the parent
+    /// view at the cutting line, and takes no `place`; `removed` puts them at `place`.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CutOnlyParam")]
+    pub cut_only: Option<CutOnlyParam>,
+}
+
+/// Where a section that shows its cut faces alone puts them: `revolved` or `removed`.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct CutOnlyParam(pub CutOnly);
+
+impl JsonSchema for CutOnlyParam {
+    fn schema_name() -> Cow<'static, str> {
+        "CutOnly".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Where a section that shows its cut faces alone puts them: turned into its parent view at the cutting line, or at a place of its own.",
+            "type": "string",
+            "enum": CutOnly::ALL.map(CutOnly::name)
+        })
+    }
 }
 
 /// A section view's cutting line, as the drawing saves it.
@@ -1658,13 +1686,15 @@ pub struct OutsideResult {
 pub struct ExtentsResult {
     pub min: [f64; 2],
     pub max: [f64; 2],
-    /// How far the display mesh may lie inside a curved face: the largest display tolerance.
+    /// How far the display mesh may lie inside a curved face: the largest display tolerance. For cut
+    /// faces, how far a free-form edge may lie outside the box.
     pub error_mm: f64,
-    /// `approximate`: measured on the display mesh; `exact`: a flat pattern view's flat; `placeholder`:
-    /// nothing to measure, so the box is the placeholder's.
+    /// `approximate`: measured on the display mesh, or on cut faces with a free-form edge; `exact`: a
+    /// flat pattern view's flat, or cut faces; `placeholder`: nothing to measure, so the box is the
+    /// placeholder's.
     pub status: &'static str,
-    /// `display_mesh` or `flat_pattern`; with a placeholder, why: `past_walk_limit`, `no_bodies`,
-    /// `not_placed`, `nothing_chosen` or `no_flat`.
+    /// `display_mesh`, `flat_pattern` or `cut_faces`; with a placeholder, why: `past_walk_limit`,
+    /// `no_bodies`, `not_placed`, `nothing_chosen`, `no_flat`, `cut_away`, `not_cut` or `no_cut_faces`.
     pub provenance: &'static str,
 }
 

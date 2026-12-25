@@ -393,6 +393,26 @@ fn overlapping_views_are_check_only_and_keep_export_and_print_warnings() {
     assert_eq!(serde_json::to_value(&printed.outside_sheet).unwrap(), outside);
 }
 
+/// A revolved section lies over its parent view on purpose (#37702), so the two are not listed as
+/// overlapping, nor is a dimension of either as lying over the other. A removed one put over a view is,
+/// as any view would be.
+#[test]
+fn a_revolved_section_over_its_parent_is_no_overlap() {
+    let (mut s, front, _) = plate_views();
+    let line = json!({"kind": "full", "points": [[50, -10], [50, 20]], "arrows": "right"});
+    run(&mut s, "drawing.view.section", json!({"parent": front, "line": line, "cut_only": "revolved"}));
+    // The plate's upright end, dimensioned 50 mm to either side: one line runs through the section.
+    for offset in [50.0, -50.0] {
+        run(&mut s, "drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [0, 0, 5]}}, "offset_mm": offset}));
+    }
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_views").is_empty(), "{reply}");
+    let over = json!({"parent": front, "line": line, "cut_only": "removed", "place": {"at": [250, 180]}});
+    let removed = run(&mut s, "drawing.view.section", over)["view"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_views").contains(&named("view", &removed)), "{reply}");
+}
+
 /// Moving the views apart restores a 10 mm gap at 2:1. Growing L by 20 mm then grows the front
 /// view by 40 paper mm, closing that gap and overlapping the left view by 10 mm (#19881).
 #[test]

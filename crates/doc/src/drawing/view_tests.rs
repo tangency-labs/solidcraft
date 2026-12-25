@@ -1206,7 +1206,7 @@ fn a_section_view_resolves_saves_and_goes_with_its_parent() {
     let right_basis = d.resolve_view(right).unwrap().basis;
     let resolved = d.resolve_view(cut).unwrap();
     assert_eq!(resolved.basis, line.basis(&right_basis).unwrap());
-    assert_eq!(resolved.cut, Some(Cut { line: line.clone(), parent: right_basis, hatch_thin_faces: false }));
+    assert_eq!(resolved.cut, Some(Cut { line: line.clone(), parent: right_basis, hatch_thin_faces: false, faces_only: None }));
     assert_eq!(resolved.scale, Setting { value: "1:2".parse().unwrap(), set_by: SetBy::Parent(front) });
     assert_eq!(resolved.visual_style, Setting { value: VisualStyle::VisibleHidden, set_by: SetBy::Parent(right) });
     let after = d.resolve_view(beyond).unwrap();
@@ -1253,6 +1253,118 @@ fn thin_section_hatches_round_trip_by_view_id_and_leave_with_the_section() {
     d.remove_objects(&d.with_contents(vec![section]));
     d.validate().unwrap();
     assert!(file(&d).get("thin_section_hatches").is_none());
+}
+
+/// Sections that show their cut faces alone (#37702) save by view id, outside the views, so a file with
+/// none keeps its bytes and an older reader draws the whole section. They resolve with their place, as a
+/// detail of one does, and leave with the section. Only a section with a straight line can be one.
+#[test]
+fn cut_only_sections_round_trip_by_view_id_and_leave_with_the_section() {
+    let (mut d, mut ids, front) = front();
+    let (turned, apart) = (
+        add(&mut d, &mut ids, section(front), ViewPlace::At([320.0, 60.0]), ViewOverrides::default()),
+        add(&mut d, &mut ids, section(front), ViewPlace::At([320.0, 90.0]), ViewOverrides::default()),
+    );
+    let old = file(&d);
+    assert!(old.get("cut_only_sections").is_none());
+    let whole = Drawing::from_value(old).unwrap();
+    assert_eq!((whole.cut_only(turned), whole.resolve_view(turned).unwrap().cut.unwrap().faces_only), (None, None));
+
+    d.cut_only_sections.insert(HatchedSection(turned), CutOnly::Revolved);
+    d.cut_only_sections.insert(HatchedSection(apart), CutOnly::Removed);
+    d.validate().unwrap();
+    let text = d.to_json().unwrap();
+    assert_eq!(file(&d)["cut_only_sections"], json!({ids::encode(turned): "revolved", ids::encode(apart): "removed"}));
+    for read in [Drawing::from_json(&text).unwrap(), Drawing::from_value(file(&d)).unwrap()] {
+        for (view, only) in [(turned, CutOnly::Revolved), (apart, CutOnly::Removed)] {
+            let cut = read.resolve_view(view).unwrap().cut.unwrap();
+            assert_eq!(cut.revolved(), only == CutOnly::Revolved);
+            assert_eq!(cut.faces_only, Some(CutFaceView { place: only, parent_cut: None }));
+        }
+        assert_eq!(read.to_json().unwrap(), text);
+    }
+
+    let why = refused(&d, |v| v["cut_only_sections"] = json!({ids::encode(front): "removed"}));
+    assert!(why.contains("only a section view can show its cut faces alone"), "{why}");
+    let why = refused(&d, |v| v["cut_only_sections"] = json!({ids::encode(turned): "sideways"}));
+    assert!(why.contains("sideways"), "{why}");
+    let half = CuttingLine::new(SectionKind::Half, vec![Vec2::new(-30.0, 5.0), Vec2::new(0.0, 5.0), Vec2::new(0.0, 30.0)], ArrowSide::Right);
+    let mut bent = d.clone();
+    view_mut(&mut bent, apart).kind = ViewKind::Section { parent: front, line: half.unwrap() };
+    let why = bent.validate().unwrap_err().to_string();
+    assert!(why.contains("a removed section has a straight cutting line"), "{why}");
+
+    d.remove_objects(&d.with_contents(vec![turned]));
+    d.validate().unwrap();
+    assert_eq!(d.cut_only_sections.len(), 1);
+    d.remove_objects(&d.with_contents(vec![apart]));
+    d.validate().unwrap();
+    assert!(file(&d).get("cut_only_sections").is_none());
+}
+
+/// A revolved section is part of its parent's picture (#37702): its centre is its parent's wherever it
+/// was saved, it goes along when the parent moves and nowhere by itself, it takes no letter, and it
+/// draws the parent's parts at the parent's scale on the parent's sheet. A removed one keeps its place,
+/// its letter and a scale of its own. Neither has views made beside it, but a detail of one enlarges it.
+#[test]
+fn a_revolved_section_stays_with_its_parent_and_a_removed_one_stands_apart() {
+    let (mut d, mut id_source, [front, ..]) = three();
+    let turned = add(&mut d, &mut id_source, section(front), ViewPlace::At([1.0, 1.0]), ViewOverrides::default());
+    let apart = add(&mut d, &mut id_source, section(front), ViewPlace::At([320.0, 60.0]), ViewOverrides::default());
+    d.cut_only_sections.insert(HatchedSection(turned), CutOnly::Revolved);
+    d.cut_only_sections.insert(HatchedSection(apart), CutOnly::Removed);
+    d.validate().unwrap();
+
+    let at = d.view_centre(front).unwrap();
+    assert_eq!((d.view_centre(turned).unwrap(), d.view_centre(apart).unwrap()), (at, Vec2::new(320.0, 60.0)));
+    let to = at + Vec2::new(12.0, -7.0);
+    let moved = d.move_view(front, to, false).unwrap();
+    assert!(moved.contains(&turned) && !moved.contains(&apart), "{moved:?}");
+    assert_eq!((d.view_centre(turned).unwrap(), d.view_centre(apart).unwrap()), (to, Vec2::new(320.0, 60.0)));
+    let why = d.move_view(turned, Vec2::new(50.0, 50.0), true).unwrap_err().to_string();
+    assert!(why.contains("a revolved section stays at its cutting line"), "{why}");
+    d.move_view(apart, Vec2::new(300.0, 40.0), false).unwrap();
+    assert_eq!(d.view_centre(apart).unwrap(), Vec2::new(300.0, 40.0));
+
+    d.give_letter(turned).unwrap();
+    d.give_letter(apart).unwrap();
+    assert_eq!((letter(&d, turned), letter(&d, apart).as_deref()), (None, Some("A")));
+    assert_eq!((d.label_text(turned), d.label_text(apart).as_deref()), (None, Some("A-A")));
+
+    let refused_with = |view: u64, change: &dyn Fn(&mut View)| {
+        let mut other = d.clone();
+        change(view_mut(&mut other, view));
+        other.validate().err().map(|e| e.to_string())
+    };
+    let scaled = |view: &mut View| view.settings.scale = Some("2:1".parse().unwrap());
+    assert!(refused_with(turned, &scaled).is_some_and(|why| why.contains("it takes `scale` from it")));
+    assert_eq!(refused_with(apart, &scaled), None);
+    let rotated = |view: &mut View| view.rotation = 90.0;
+    assert!(refused_with(turned, &rotated).is_some_and(|why| why.contains("no rotation of its own")));
+    assert_eq!(refused_with(apart, &rotated), None);
+
+    for view in [turned, apart] {
+        for refused in [d.can_project_from(view), d.can_section(view)] {
+            assert!(refused.unwrap_err().to_string().contains("a view made from a revolved or removed section"));
+        }
+        d.can_detail(view).unwrap();
+    }
+}
+
+/// A revolved section of a section view carries that view's own cut: the parent's middle, which it is
+/// placed from, is the middle of what that cut keeps. A detail of one shows the same cut faces.
+#[test]
+fn a_revolved_section_of_a_section_knows_its_parents_cut() {
+    let (mut d, mut ids, front) = front();
+    let outer = add(&mut d, &mut ids, section(front), ViewPlace::At([320.0, 60.0]), ViewOverrides::default());
+    let inner = add(&mut d, &mut ids, section(outer), ViewPlace::At([320.0, 60.0]), ViewOverrides::default());
+    d.cut_only_sections.insert(HatchedSection(inner), CutOnly::Revolved);
+    d.validate().unwrap();
+    let only = d.resolve_view(inner).unwrap().cut.unwrap().faces_only.unwrap();
+    assert_eq!(only.parent_cut.as_deref(), d.resolve_view(outer).unwrap().cut.as_ref());
+    d.cut_only_sections.insert(HatchedSection(inner), CutOnly::Removed);
+    let only = d.resolve_view(inner).unwrap().cut.unwrap().faces_only.unwrap();
+    assert_eq!(only.parent_cut, None, "a removed one is placed at a point");
 }
 
 /// A section's label is named by its cutting line (ISO 128-30, #26386): its letter reads twice about a

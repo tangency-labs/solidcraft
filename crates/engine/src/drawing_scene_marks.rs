@@ -489,7 +489,9 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
     let mut lines = Vec::new();
     for item in &shown.bodies {
         let Some(body) = shown.body(item) else { return Err(bad(CMD, "a shown body no longer exists")) };
-        if body.body.is_mesh() {
+        // A section of its cut faces alone leaves out reference parts, as they aren't cut.
+        let alone = view.cut.as_ref().is_some_and(|cut| cut.faces_only.is_some());
+        if body.body.is_mesh() || (alone && item.reference) {
             continue;
         }
         // A section view marks only what its cut keeps. A part drawn uncut keeps all of it.
@@ -512,10 +514,17 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
 const ON_CUT_MM: f64 = 1e-6;
 
 /// Whether a section view's `cut` keeps the model point `at`: it lies on the arrows' side of the
-/// cutting line, or on the line. Without a cut everything is kept.
+/// cutting line, or on the line. A section of its cut faces alone keeps only what lies on the line, for
+/// nothing behind it is drawn. Without a cut everything is kept.
 fn cut_keeps(cut: Option<&Cut>, at: Vec3) -> bool {
     let Some(cut) = cut else { return true };
     let p = cut.parent.to_local(at);
+    if cut.faces_only.is_some() {
+        return match cut.line.points() {
+            &[a, b, ..] => cad_geom::loop_lines::foot(p, [a, b]).is_some_and(|on_line| on_line.dist(p) <= ON_CUT_MM),
+            _ => false,
+        };
+    }
     let mut around = Aabb2::EMPTY;
     around.add(p);
     let Ok(region) = cut.line.kept(around) else { return true };
