@@ -5859,12 +5859,15 @@ impl PhysicalOverride {
     pub const MAX_MASS: f64 = 1e9;
 
     /// Whether these are numbers a command accepts, unlike what a hand-edited file could hold.
+    /// Every number is at most [`crate::format::MAX_REAL`] either way: a design file refuses
+    /// a larger one, so it would save but not open again.
     pub fn is_sane(&self) -> bool {
+        let held = |x: &f64| x.is_finite() && x.abs() <= crate::format::MAX_REAL;
         self.mass.is_finite()
             && self.mass > 0.0
             && self.mass <= Self::MAX_MASS
-            && self.com.is_none_or(|c| c.iter().all(|x| x.is_finite()))
-            && self.inertia.is_none_or(|i| i.iter().all(|x| x.is_finite()) && i[..3].iter().all(|x| *x > 0.0))
+            && self.com.is_none_or(|c| c.iter().all(held))
+            && self.inertia.is_none_or(|i| i.iter().all(held) && i[..3].iter().all(|x| *x > 0.0))
     }
 }
 
@@ -6407,6 +6410,9 @@ pub enum PatternKind {
         /// `spacing` is the distance from the first to the last instance.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extent: bool,
+        /// Space the instances over the remaining path, or a full lap for a closed chain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        even_spacing: bool,
         /// Run from the path's other end.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
