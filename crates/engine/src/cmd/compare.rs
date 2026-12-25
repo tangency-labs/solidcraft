@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
      (face indices, as model.faces lists them), resolution (along, line_spacing_mm, lines, skipped_lines: the lines the volume was sampled along; no lines where the cut measured it); \
      only_in_a, only_in_b: regions (how many listed regions are on that side) and volume_mm3 (their volume together, null when one of them is not measured); \
      unlisted_regions: the regions past max_regions, counted but not measured; identical: true only with no region listed or unlisted, no deviating \
-     point left out of them and no point that could not be measured; verdict, which adds \"(and N more, not measured)\" for unlisted regions; warnings (faces that could not be read, points that \
+     point left out of them, and no face that could not be read nor point that could not be measured; verdict, which adds \"(and N more, not measured)\" for unlisted regions; warnings (faces that could not be read, points that \
      could not be measured or placed in a region, a body that encloses no volume, a cut that could not be made or was stopped); sampling: spacing_mm, points_a, points_b (how many points of each surface were read); colored_faces, with \
      color: how many faces were coloured. The regions are found from the two \
      surfaces, so near-identical bodies compare too",
@@ -801,10 +801,11 @@ fn compare_surfaces(cmd: &str, bodies: [(&String, &Surface<'_>); 2], o: &Compare
 }
 
 /// Whether the comparison found no difference: no region, listed or not, no deviating point left
-/// out of the regions because its side could not be told, and no point of either surface whose
-/// distance could not be measured, which may deviate.
+/// out of the regions because its side could not be told, and nothing either surface was read
+/// without ([`Gaps`]): a point that could not be measured may deviate, and so may a face that
+/// could not be read, which two versions of one part often share, neither with a point there.
 fn is_identical(c: &compare::Comparison, gaps: [Gaps; 2]) -> bool {
-    c.regions.is_empty() && c.unlisted == 0 && c.unplaced == 0 && gaps.iter().all(|g| g.points == 0)
+    c.regions.is_empty() && c.unlisted == 0 && c.unplaced == 0 && gaps == [Gaps::default(); 2]
 }
 
 fn deviation(d: &compare::Deviation) -> Deviation {
