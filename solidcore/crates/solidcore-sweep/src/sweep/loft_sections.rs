@@ -46,10 +46,12 @@
 //! **Circles.** A full circle has no corners of its own: it is split at the directions of the
 //! section before it (the first section that is not a circle when it comes first, or the one
 //! with the most segments when every section is a circle) and started where its vertices line up
-//! best with that section's. Where those directions turn back on themselves (a comb, a U), only the
-//! vertices on the section's convex hull give a direction, and those in a pocket between two of
-//! them split the arc between by their shares of the length: from a point inside, the hull's
-//! vertices are always seen in order, and a pocket's pieces stay between its mouth's walls.
+//! best with that section's. Where those directions turn back on themselves (a comb, a U), it is
+//! split at the shares of the section's perimeter instead. In a loft of these two sections alone,
+//! in parallel planes and without rails, those walls are judged before they are made: where they
+//! fold ([`folds`]) or two of them are proved to cross ([`crossing`]), the circle is split by the
+//! section's convex hull ([`hull_turn`]) if the walls are then proved apart, and otherwise the loft
+//! is refused.
 //!
 //! **Runs of one curve.** A loft's result depends on the curves as they were drawn, not on how a
 //! curve is stored: the segments of one drawn curve (a spline's spans) are one curve for the
@@ -66,7 +68,8 @@
 //!
 //! **Folds.** Two sections in parallel planes whose ruled walls, paired as matched, would fold
 //! through themselves are refused ([`SweepFailure::LoftWallsFold`]): the skin would build a wall
-//! that passes through itself.
+//! that passes through itself. So is a circle on a section whose directions turn back, where two
+//! walls pass through each other (see **Circles**).
 //!
 //! **Connectors and rails.** A connector is a point on every section the walls must join: each
 //! point is a vertex of its section, and the vertices between two connectors pair as they would
@@ -88,6 +91,7 @@ use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::math::{Point2, Vec2, Vec3, EFF_ZERO_SQRT};
 use crate::prism::profile::{casteljau, conic_segment, cross2, Seg2, H2};
 
+mod crossing;
 mod folds;
 pub mod handles;
 pub mod open;
@@ -2904,42 +2908,37 @@ fn spaced(s: &Seg2, l: f64, ts: &[f64]) -> Vec<f64> {
 
 // --- Circles -------------------------------------------------------------------------------
 
-/// The angles, increasing within one turn, at which a circle breaks for each vertex of the loop
-/// it follows, and whether each is that vertex's own (else they are only the perimeter's shares).
-/// `points` are the loop's vertices from its centroid, `along` their directions measured in the
-/// loop's direction of travel, and `fractions` the shares of its perimeter before them.
-///
-/// The directions themselves, where they go round once in order. Otherwise the loop is not
-/// star-shaped and its directions turn back: those of the vertices on its convex hull still go
-/// round in order, and the vertices in a pocket between two of them share the angle between by
-/// their shares of the length (#34009: the shares of the whole perimeter, taken from the first
-/// vertex on, turned a comb's teeth away from the side they stand on, and the walls folded
-/// through each other). Where not even the hull's go round (the centroid lies outside it, as
-/// curved pieces can put it), the shares of the perimeter from the first direction, or evenly.
-fn followed_turn(points: &[Vec2], along: &[f64], fractions: &[f64]) -> (Vec<f64>, bool) {
+/// The angles, increasing within one turn, at which a circle breaks for the vertices of a loop
+/// whose directions `along` do not go round once in order: from the first of them at the loop's
+/// perimeter `fractions`, or evenly. Forcing the directions to increase wound the circle round
+/// many times.
+fn shares_turn(along: &[f64], fractions: &[f64]) -> Vec<f64> {
     use std::f64::consts::TAU;
-    if let Some(run) = one_turn(along).or_else(|| hull_turn(points, along, fractions)) {
-        return (run, true);
-    }
     let n = along.len();
     let start = along
         .first()
         .copied()
         .filter(|a| a.is_finite())
         .unwrap_or(0.0);
-    let run = if usable_fractions(n, fractions) {
+    if usable_fractions(n, fractions) {
         fractions.iter().map(|f| start + TAU * f).collect()
     } else {
         (0..n)
             .map(|i| start + TAU * (i as f64 / n as f64))
             .collect()
-    };
-    (run, false)
+    }
 }
 
-/// [`followed_turn`] for a loop whose directions turn back: the hull's vertices at their
-/// directions, each other one at its share of the length between the two either side of it.
-/// `None` where that does not go round once in order.
+/// The angles at which a circle breaks for the vertices of a loop whose directions turn back,
+/// taken from its convex hull: the hull's vertices at their directions, which go round in order
+/// seen from any point inside, and each vertex in a pocket between two of them at its share of the
+/// length between those two. `points` are the loop's vertices from its centroid, `along` their
+/// directions measured in the loop's direction of travel, and `fractions` the shares of its
+/// perimeter before them. `None` where that does not go round once in order (the centroid lies
+/// outside the hull of the vertices, as curved pieces can put it).
+///
+/// The shares of the whole perimeter turn a comb's teeth away from the side they stand on, and
+/// the walls pass through each other (#34009).
 fn hull_turn(points: &[Vec2], along: &[f64], fractions: &[f64]) -> Option<Vec<f64>> {
     use std::f64::consts::TAU;
     let n = along.len();
@@ -3029,7 +3028,7 @@ fn on_hull(points: &[Vec2]) -> Option<Vec<usize>> {
 }
 
 /// The break angles of a circle in its own plane, increasing, for the angles `run` along the
-/// travel of the loop it follows ([`followed_turn`]), which goes `clockwise` in that plane.
+/// travel of the loop it follows, which goes `clockwise` in that plane.
 fn circle_breaks(run: &[f64], clockwise: bool) -> Vec<f64> {
     if clockwise {
         run.iter().rev().map(|a| -a).collect()
@@ -3109,9 +3108,10 @@ fn arc_overlaps(pieces: &[Seg2], originals: &[Seg2]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// The full circle `l` re-split into arcs at the angles `run` of the vertices of the loop it follows
-/// ([`followed_turn`]), which goes `clockwise` in this circle's plane; the arcs run counter-
-/// clockwise, and each piece runs over every given segment the arcs of `l` it overlaps ran over.
+/// The full circle `l` re-split into arcs at the angles `run` (increasing within one turn, along the
+/// travel of the loop it follows, which goes `clockwise` in this circle's plane); the arcs run
+/// counter-clockwise, and each piece runs over every given segment the arcs of `l` it overlaps ran
+/// over.
 fn circle_resampled(l: &Traced, run: &[f64], clockwise: bool) -> Option<Traced> {
     if !is_circle(&l.segs) || run.is_empty() {
         return None;
@@ -3762,9 +3762,9 @@ struct Pin {
 
 /// The full circle `circle` re-split at the `n` vertices of the loop `followed` it follows (in
 /// that loop's order: counter-clockwise in its plane, clockwise when `back`), keeping the
-/// `pins`. Vertex i lands where the rule without pins puts it (`today`, the angles of
-/// [`followed_turn`]), turned and spread so each pin's followed place lands at its angle: between two
-/// pins in order, each break at the same share of today's angle between them.
+/// `pins`. Vertex i lands where the rule without pins puts it (`today`: its angle along the travel,
+/// increasing within one turn), turned and spread so each pin's followed place lands at its angle:
+/// between two pins in order, each break at the same share of today's angle between them.
 fn circle_pinned(
     circle: &Traced,
     back: bool,
@@ -4384,8 +4384,8 @@ fn match_runs(
             .collect();
         let sign = if w.back { -1.0 } else { 1.0 };
         let along: Vec<f64> = local.iter().map(|d| sign * angle(*d)).collect();
-        let (run, own) = followed_turn(&local, &along, &shares_of(&fl));
-        let mut r = if pinned_circles {
+        let shares = shares_of(&fl);
+        let pins: Vec<Pin> = if pinned_circles {
             let Some(Seg2::Arc { center, .. }) = w.l.segs.first().copied() else {
                 return Err(unpaired());
             };
@@ -4426,21 +4426,22 @@ fn match_runs(
             if pins.is_empty() {
                 return Err(unpaired());
             }
-            circle_pinned(&w.l, w.back, &fl, &run, &pins, k)?
+            pins
         } else {
+            Vec::new()
+        };
+        // The circle broken at the angles `run`, started where every vertex lines up best with the
+        // direction in `aims` of the same number.
+        let broken = |run: &[f64], aims: &[Vec2]| -> Result<Traced> {
+            if pinned_circles {
+                return circle_pinned(&w.l, w.back, &fl, run, &pins, k);
+            }
             // The followed loop winds counter-clockwise about the normal the sections share, so
             // clockwise in this plane's own axes when it faces back.
-            let mut r = circle_resampled(&w.l, &run, w.back)
+            let mut r = circle_resampled(&w.l, run, w.back)
                 .ok_or_else(unpaired)?
                 .oriented(w.back);
-            // Start where every vertex lines up best with the break made for the followed one of
-            // the same number, or where the breaks are no vertex's own, with that vertex (the
-            // largest sum of dot products of their directions from the centroids).
-            let aims: Vec<Vec2> = if own {
-                run.iter().map(|a| from_angle(sign * a)).collect()
-            } else {
-                local
-            };
+            // The largest sum of dot products of their directions from the centroids.
             let c = centroid(&r.segs);
             let m = r.segs.len();
             let fit = |k: usize| -> f64 {
@@ -4452,8 +4453,43 @@ fn match_runs(
             if let Some(k) = (0..m).min_by(|a, b| fit(*b).total_cmp(&fit(*a))) {
                 r.rotate_left(k);
             }
-            r
+            Ok(r)
         };
+        let in_order = one_turn(&along);
+        let turns_back = in_order.is_none();
+        let run = in_order.unwrap_or_else(|| shares_turn(&along, &shares));
+        let mut r = broken(&run, &local)?;
+        // The walls of two sections in parallel planes without rails are ruled, so whether they
+        // pass through each other is known before they are made. (Where a joint of the followed
+        // loop goes on one curve, its pieces do not pair one to one: not judged.)
+        let ruled = placed(fi)
+            .zip(placed(k))
+            .filter(|(pa, pb)| wound.len() == 2 && guides.is_empty() && pa.parallel(pb));
+        if let (true, Some((pa, pb))) = (turns_back, ruled) {
+            let corners = !joined || (0..fl.segs.len()).all(|i| fl.is_hard(i));
+            let axes = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]
+                .map(|d| w.frame.undir(followed.frame.dir(d)));
+            let judged = |c: &Traced| {
+                if folds::walls_fold(&fl, &pa, c, &pb, &[]) {
+                    crossing::Walls::Cross
+                } else {
+                    crossing::walls_cross(&fl.segs, fc, axes, &c.segs)
+                }
+            };
+            if corners && judged(&r) == crossing::Walls::Cross {
+                // A break by the hull that cannot be made (a connector leaves it no room) is no
+                // way out either.
+                r = hull_turn(&local, &along, &shares)
+                    .and_then(|run| {
+                        let aims: Vec<Vec2> = run.iter().map(|a| from_angle(sign * a)).collect();
+                        broken(&run, &aims).ok()
+                    })
+                    .filter(|c| judged(c) == crossing::Walls::Apart)
+                    .ok_or_else(|| {
+                        SolidError::sweep(OP, SweepFailure::LoftWallsFold { section: fi.min(k) })
+                    })?;
+            }
+        }
         if r.segs.len() > max_segments {
             return Err(too_many(r.segs.len()));
         }
@@ -5860,6 +5896,126 @@ mod tests {
             {
                 assert!(dist(a, p(b.x, -b.y)) < 1e-9, "{q:?}: {a:?} and {b:?}");
             }
+        }
+    }
+
+    /// A circle of radius 10 about (20, 15), as one arc.
+    fn circle_over_a_slot() -> Vec<Seg2> {
+        vec![Seg2::Arc {
+            center: p(20.0, 15.0),
+            radius: 10.0,
+            start: 0.0,
+            sweep: 2.0 * PI,
+        }]
+    }
+
+    /// Outlines whose walls to a circle pass through each other however the circle is broken are
+    /// refused, whichever is first: a hook (a slot that turns back round a corner), which was
+    /// refused already, and a T-slot, which was built with crossed walls. Under the T-slot's lips
+    /// the outline runs back over its mouth, against the way the circle runs there, so on the way
+    /// up the lip's edge shrinks and turns round between two walls that stay side by side.
+    #[test]
+    fn an_outline_that_crosses_its_walls_to_a_circle_however_it_pairs_is_refused() {
+        let hook = [
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (40.0, 30.0),
+            (16.0, 30.0),
+            (16.0, 14.0),
+            (28.0, 14.0),
+            (28.0, 18.0),
+            (20.0, 18.0),
+            (20.0, 26.0),
+            (36.0, 26.0),
+            (36.0, 4.0),
+            (4.0, 4.0),
+            (4.0, 30.0),
+            (0.0, 30.0),
+        ];
+        let t_slot = [
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (40.0, 20.0),
+            (24.0, 20.0),
+            (24.0, 14.0),
+            (30.0, 14.0),
+            (30.0, 6.0),
+            (10.0, 6.0),
+            (10.0, 14.0),
+            (16.0, 14.0),
+            (16.0, 20.0),
+            (0.0, 20.0),
+        ];
+        for outline in [&hook[..], &t_slot[..]] {
+            let (outline, circle) = (poly(outline), circle_over_a_slot());
+            for given in [
+                [at(0.0, outline.clone()), at(40.0, circle.clone())],
+                [at(0.0, circle.clone()), at(40.0, outline.clone())],
+            ] {
+                let said = match_loft_sections(&given, 100).unwrap_err().to_string();
+                assert!(said.contains("fold through themselves"), "{said}");
+            }
+        }
+    }
+
+    /// A dovetail slot is wider at its floor than at its mouth, and still pairs with a circle
+    /// without crossing walls, by its hull: its mouth's corners (24, 20) and (16, 20) run to the
+    /// circle in their directions from its centroid. The shares of the perimeter folded a wall.
+    /// The centroid: the 40 x 20 block (area 800, middle 10 up) without the slot (14 high, 20
+    /// wide at 6 and 8 at 20: area 196, its middle 6 + 14 (20 + 2 * 8) / (3 * 28) = 12 up), so
+    /// (8000 - 2352) / 604 up.
+    #[test]
+    fn a_dovetail_and_a_circle_pair_by_the_hull() {
+        let dovetail = poly(&[
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (40.0, 20.0),
+            (24.0, 20.0),
+            (30.0, 6.0),
+            (10.0, 6.0),
+            (16.0, 20.0),
+            (0.0, 20.0),
+        ]);
+        let given = [at(0.0, dovetail), at(40.0, circle_over_a_slot())];
+        let m = match_loft_sections(&given, 100).unwrap();
+        sound(&m);
+        let centre = p(20.0, 5648.0 / 604.0);
+        for q in [(24.0, 20.0), (16.0, 20.0)] {
+            let on = angle(partner(&m, q) - p(20.0, 15.0));
+            assert!(apart(on, angle(p(q.0, q.1) - centre)) < 1e-9, "{q:?}");
+        }
+        for k in 1..64 {
+            let share = f64::from(k) / 64.0;
+            assert!(!outline_crosses(&slice(&m, share)), "{share} of the way up");
+        }
+    }
+
+    /// An outline whose corners turn back and whose walls stay apart by the shares of its
+    /// perimeter keeps that pairing: a block with a stepped slot, 184 round, whose centroid is
+    /// (20, 87.4 / 7) (1200 less 24 x 8 at 26 up and 12 x 14 at 15 up). Its corner after 40 of the
+    /// 184 is 40 / 184 of a turn on from the first.
+    #[test]
+    fn an_outline_whose_walls_stay_apart_keeps_its_pairing_with_a_circle() {
+        let stepped = poly(&[
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (40.0, 30.0),
+            (32.0, 30.0),
+            (32.0, 22.0),
+            (26.0, 22.0),
+            (26.0, 8.0),
+            (14.0, 8.0),
+            (14.0, 22.0),
+            (8.0, 22.0),
+            (8.0, 30.0),
+            (0.0, 30.0),
+        ]);
+        let given = [at(0.0, stepped), at(40.0, circle_over_a_slot())];
+        let m = match_loft_sections(&given, 100).unwrap();
+        let first = angle(p(-20.0, -87.4 / 7.0));
+        for (q, round) in [((0.0, 0.0), 0.0), ((40.0, 0.0), 40.0), ((0.0, 30.0), 154.0)] {
+            let on = angle(partner(&m, q) - p(20.0, 15.0));
+            assert!(apart(on, first + 2.0 * PI * round / 184.0) < 1e-9, "{q:?}");
         }
     }
 
