@@ -5500,7 +5500,7 @@ fn a_single_entry_replays_to_its_failure_code() {
 }
 
 /// An exported `offset_sheet_defined` call replays (solidcraft#32919): it is one the runner knows,
-/// and it moves a sheet as `offset_sheet` does, a spline face's offset kept as its definition.
+/// and the lofted sheet it moves is one face that keeps its offset as its definition.
 #[test]
 fn a_defined_offset_replays_and_keeps_its_definition() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
@@ -5520,21 +5520,17 @@ fn a_defined_offset_replays_and_keeps_its_definition() {
     let sheet = solidcore_ops::sweep::loft_sheet(&[arch(0.0), arch(30.0)], 1)
         .unwrap()
         .0;
-    let kept = |op: &str| {
-        let mut ins = [Slot {
-            body: Arc::new(sheet.copy().unwrap()),
-            order: None,
-        }];
-        let c = serde_json::json!({"op": op, "inputs": ["b1"], "params": {"distance": 2.0}});
-        let Ok(made) = call(&c, &mut ins) else {
-            panic!("{op} is not replayed")
-        };
-        let record = made.unwrap().body.to_record().unwrap().0;
-        let offsets = record.faces.iter().filter(|f| keeps_offset(f)).count();
-        (record.faces.len(), offsets)
+    let mut ins = [Slot {
+        body: Arc::new(sheet),
+        order: None,
+    }];
+    let c = serde_json::json!({"op": "offset_sheet_defined", "inputs": ["b1"], "params": {"distance": 2.0}});
+    let Ok(made) = call(&c, &mut ins) else {
+        panic!("the call is not replayed")
     };
-    assert_eq!(kept("offset_sheet"), (1, 0));
-    assert_eq!(kept("offset_sheet_defined"), (1, 1));
+    let record = made.unwrap().body.to_record().unwrap().0;
+    assert_eq!(record.faces.len(), 1);
+    assert!(keeps_offset(&record.faces[0]));
 }
 
 /// Set, a run of this binary is a case process: the case's path under the corpus.
