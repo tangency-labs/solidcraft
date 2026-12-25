@@ -1426,7 +1426,13 @@ impl<'t> Assembly<'t> {
         if twins > 0 {
             notes.push(format!("{twins} edges the file writes twice (two edges on the same vertices and one curve, each used by one face) made one"));
         }
-        let paired = self.pair_slit_edges()?;
+        let paired = {
+            let mut uses = self.edge_positions();
+            if matches!(kind, Kind::Solid | Kind::Voids) && self.drop_folded_walls(&mut shells, &uses, &mut notes)? {
+                uses = self.edge_positions();
+            }
+            self.pair_slit_edges(&uses)?
+        };
         if paired > 0 {
             notes.push(format!("{paired} loops of no area written on two coincident edges rewritten to run out and back on one"));
         }
@@ -2320,16 +2326,8 @@ impl<'t> Assembly<'t> {
         Ok(redirect.len())
     }
 
-    /// A loop that walks a line, or lines that branch like a tree, out and back, where the way out
-    /// is on one edge and the way back on another of the same vertices, curve record and interval
-    /// (a bore or a cavity that touches a flat face along a line writes the loop so), and each of
-    /// the two edges is also used by exactly one other face. The loop is a slit of no area, so it
-    /// is rewritten to use one edge of each two twice, and the other faces then share the other
-    /// edge: the pairing a file that writes the slit as one edge has. Without this the loop is not
-    /// seen as a slit and the shell reads as contradictory. The line may be in several pieces, each
-    /// with two edges of its own (#37222); a piece may also be one edge walked both ways.
-    /// Returns how many loops were rewritten.
-    fn pair_slit_edges(&mut self) -> R<usize> {
+    /// Each edge's uses, in file order, before rewriting folded walls and slits.
+    fn edge_positions(&self) -> EdgePositions {
         let mut uses: HashMap<u32, Vec<(usize, usize, usize)>> = HashMap::new();
         for (fi, face) in self.faces.iter().enumerate() {
             for (li, l) in face.loops.iter().enumerate() {
@@ -2340,6 +2338,19 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
+        uses
+    }
+
+    /// A loop that walks a line, or lines that branch like a tree, out and back, where the way out
+    /// is on one edge and the way back on another of the same vertices, curve record and interval
+    /// (a bore or a cavity that touches a flat face along a line writes the loop so), and each of
+    /// the two edges is also used by exactly one other face. The loop is a slit of no area, so it
+    /// is rewritten to use one edge of each two twice, and the other faces then share the other
+    /// edge: the pairing a file that writes the slit as one edge has. Without this the loop is not
+    /// seen as a slit and the shell reads as contradictory. The line may be in several pieces, each
+    /// with two edges of its own (#37222); a piece may also be one edge walked both ways.
+    /// Returns how many loops were rewritten.
+    fn pair_slit_edges(&mut self, uses: &EdgePositions) -> R<usize> {
         let mut work: Vec<SlitTwins> = Vec::new();
         let mut touched: HashSet<u32> = HashSet::new();
         let mut count = 0;
@@ -3458,6 +3469,10 @@ fn bounded_by(s: &BSurface, extent: [[f64; 2]; 2], tol: f64) -> Option<[[f64; 2]
     }
     Some(out)
 }
+
+/// Face, loop and position of one use of an edge.
+type EdgePosition = (usize, usize, usize);
+type EdgePositions = HashMap<u32, Vec<EdgePosition>>;
 
 /// Two edges on one line that a loop of no area runs out and back on ([`Assembly::slit_twins`]):
 /// the loop's use of `x` and the other face's use of `y`, each as face, loop and place in the loop.

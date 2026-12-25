@@ -13162,6 +13162,79 @@ fn read_shell(mut w: W, faces: &[u64]) -> (solidcore_ops::body::Body, usize, f64
     (body, s.brep.faces.len(), volume)
 }
 
+/// #40244: the notch wall runs back on itself from y = 10 to 18 and back to 10, with
+/// distinct vertices at the two visits to the same corner. Open the fold by `width`
+/// to make a real triangular rib (base width, height 8) on the lip of the notch.
+fn notched_prism(width: f64) -> Solid {
+    let mut w = W::default();
+    let outline = [[0., 0.], [30., 0.], [30., 30.], [0., 30.], [0., 20.], [8., 20.], [8., 10.], [8. - width / 2., 18.], [8. - width, 10.], [0., 10.]];
+    let [bottom, top] = [0., 10.].map(|z| {
+        outline.map(|[x, y]| {
+            let p = [x, y, z];
+            (w.vertex(p), p)
+        })
+    });
+    let uprights: Vec<_> = bottom.iter().zip(top).map(|(&a, b)| w.line_edge(a, b, true, 1.)).collect();
+    let mut faces = Vec::new();
+    let (mut floor, mut lid) = (Vec::new(), Vec::new());
+    for i in 0..outline.len() {
+        let j = (i + 1) % outline.len();
+        let lo = w.line_edge(bottom[i], bottom[j], true, 1.);
+        let hi = w.line_edge(top[i], top[j], true, 1.);
+        floor.push(w.oe(lo, false));
+        lid.push(w.oe(hi, true));
+        let side = [w.oe(lo, true), w.oe(uprights[j], true), w.oe(hi, false), w.oe(uprights[i], false)];
+        let bound = w.bound(&side, true, true);
+        let along = sub3(bottom[j].1, bottom[i].1);
+        let plane = w.plane(bottom[i].1, [along[1], -along[0], 0.], along);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    floor.reverse();
+    for (edges, z, normal) in [(floor, 0., -1.), (lid, 10., 1.)] {
+        let bound = w.bound(&edges, true, true);
+        let plane = w.plane([0., 0., z], [0., 0., normal], [1., 0., 0.]);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('part',#{shell})"));
+    one_solid(&w.file_with_uncertainty(&[solid], 1e-6))
+}
+
+#[test]
+fn a_folded_notch_wall_leaves_a_solid_that_cuts() {
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::check::CheckLevel;
+
+    let s = notched_prism(0.);
+    assert!(!s.sheet);
+    assert_eq!(counts(&s.brep), [2, 1, 10, 24, 16]);
+    assert!(s.notes.iter().any(|n| n.starts_with("2 faces not imported: one side of a zero-thickness flap (faces #")), "{:?}", s.notes);
+    // Check the record the reader made, without a second heal on conversion.
+    let (body, _) = solidcore_ops::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    // Two 30 × 30 − 8 × 10 ends and a perimeter of 4 × 30 + 2 × 8, extruded 10.
+    let mass = body.mass_properties(1e-9).unwrap();
+    assert!((mass.volume - 8200.).abs() < 1e-6, "{mass:?}");
+    assert!((mass.area - 3000.).abs() < 1e-6, "{mass:?}");
+    let tool = solidcore_ops::make_box([20., 5., -1.], [4., 4., 12.]).unwrap();
+    let cut = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let volume = cut.mass_properties(1e-9).unwrap().volume;
+    assert!((volume - (8200. - 4. * 4. * 10.)).abs() < 1e-6, "{volume}");
+}
+
+#[test]
+fn a_notch_wall_with_a_thin_triangular_rib_keeps_both_sides() {
+    let width = 0.01;
+    let s = notched_prism(width);
+    assert_eq!(counts(&s.brep), [2, 1, 12, 30, 20]);
+    let (volume, report) = volume_and_check(&s);
+    assert!(report.is_valid(), "{report}");
+    assert!((volume - (8200. + width * 8. / 2. * 10.)).abs() < 1e-6, "{volume}");
+}
+
 /// #37222: a face's inner bound that walks lines branching from a point (a Y, a cross, a branch
 /// off a branch) out and back encloses nothing: the block is the plain 20 x 20 x 10 block.
 #[test]
