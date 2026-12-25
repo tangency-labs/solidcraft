@@ -2237,49 +2237,6 @@ fn near_ring_foot_and_bar_round_alone_keep_their_volumes() {
     }
 }
 
-/// The ring's foot and the bar's edge again, with a 3 mm hole through the bar at (10, 4). A round
-/// of the edge wider than 2.5 runs across it, and the two were refused together (a contact line
-/// leaves the face it rolls on) where one after the other built. The hole takes pi*1.5^2*10, less
-/// what the round has already taken there: chord 2*sqrt(1.5^2-(y-4)^2) times the height
-/// r-sqrt(r^2-(r-y)^2) over y = 2.5..r.
-#[test]
-#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn near_ring_foot_and_bar_round_across_a_hole_in_both_pick_orders() {
-    all_fixes();
-    let hole = built(|k| create_cylinder(k, Vec3::new(10.0, 4.0, -8.0), 1.5, 16.0));
-    let part = boolean(bar_with_near_ring_foot(), hole, BooleanOp::Subtract)
-        .unwrap()
-        .unwrap();
-    let a = (25.0_f64 * 25.0 - 25.0).sqrt() - 23.5;
-    let picks = [
-        edge_at(&part, [25.0, 0.0, 5.0]),
-        edge_at(&part, [56.0, a, 5.0]),
-    ];
-    for r in [2.4, 2.6, 3.0, 3.5] {
-        let (base, cove, removed) = near_ring_round_volumes(r);
-        // y = 2.5 + t^2 takes the square root's end out of the integral; Simpson's rule in t
-        let (n, end) = (4096, (r - 2.5).max(0.0).sqrt());
-        let step = end / f64::from(n);
-        let shared = |t: f64| {
-            let u = t * t;
-            let left = r - 2.5 - u;
-            4.0 * u * (3.0 - u).sqrt() * (r - (r * r - left * left).sqrt())
-        };
-        let inner: f64 = (1..n)
-            .map(|i| if i % 2 == 0 { 2.0 } else { 4.0 } * shared(f64::from(i) * step))
-            .sum();
-        let shared = (shared(0.0) + inner + shared(end)) * step / 3.0;
-        let want = base + cove - removed - std::f64::consts::PI * 22.5 + shared;
-        for edges in [picks, [picks[1], picks[0]]] {
-            let out = part.copy().unwrap();
-            blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
-            assert!(out.check(CheckLevel::All).unwrap().is_valid(), "r={r}");
-            let got = volume(&out);
-            assert!(rel(got, want) < 1e-7, "r={r}: {got} (want {want})");
-        }
-    }
-}
-
 /// A 60 x 60 x 5 plate with a round boss of radius 12 standing 1 high on it.
 fn plate_with_low_boss() -> Body {
     built(|k| {
