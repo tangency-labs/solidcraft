@@ -295,12 +295,17 @@ pub struct SweepPair {
     /// `gap_tolerance` of travel apart may be given as one; where a longer free stretch between
     /// them is not ruled out, `certain` is false. One no longer than `gap_tolerance`, in which the
     /// gap goes below `clearance` by less than half of it, may be missing: `min_clearance_at_least`
-    /// is then below `clearance`, or 0.
+    /// is then below `clearance`, or 0. Where `exact` is false, the stretches are those of the
+    /// triangles: an end may be off by twice `gap_tolerance` either way, and a stretch of up to
+    /// three times that length may be missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub too_close: Option<Vec<[f64; 2]>>,
     /// With `gap_tolerance`: whether the least gap and the stretches are known to it. False too
     /// where they may come free for ten times `gap_tolerance` or more within a stretch of
-    /// `too_close`: a long one is looked at in a limited number of places.
+    /// `too_close`: a long one is looked at in a limited number of places. False as well where a gap
+    /// measured on triangles stays so near `clearance`, for more than `gap_tolerance` of travel,
+    /// that the faces may be closer than it or not. Without a `clearance` that is a touch, which
+    /// triangles do not tell from a slight overlap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certain: Option<bool>,
     /// Why `certain` is false.

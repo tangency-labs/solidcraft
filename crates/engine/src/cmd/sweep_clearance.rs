@@ -49,8 +49,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
          → pairs: [{a (a body of the occurrence), b, min_clearance (least distance over the positions, 0 when they overlap or touch; null when none could be measured), at (the first position where it is reached), \
          overlap_intervals: [[first, last]…] (runs of consecutive positions in contact, in sweep order), first_contact (the first position in contact, refined with contact_tolerance; null when never), unchecked_steps, \
          from, to (where the two bodies are nearest at `at`: the point on a and on b, in world coordinates; absent when they overlap there); \
-         with gap_tolerance also min_clearance_at_least (nowhere on the sweep are they closer than this), min_clearance_at_most? (only with exact false: the least gap is no more than this; it may be more than min_clearance, which was measured on the triangles), too_close: [[first, last]…] (every stretch of the sweep where they overlap or are closer than `clearance`, in sweep order: each end is at most gap_tolerance outside the true one; two with less than ten times gap_tolerance free between them may be given as one; one no longer than gap_tolerance that goes below `clearance` by less than half of it may be missing, min_clearance_at_least is then below `clearance`, or 0), \
-         certain (false: the least gap lies between min_clearance_at_least and min_clearance, or min_clearance_at_most where that is given, and a stretch may be missing, too long or free somewhere within), uncertain? (why), exact? (false: gaps and overlaps measured on triangles, a mesh body's own)}] (the nearest first); \
+         with gap_tolerance also min_clearance_at_least (nowhere on the sweep are they closer than this), min_clearance_at_most? (only with exact false: the least gap is no more than this; it may be more than min_clearance, which was measured on the triangles), too_close: [[first, last]…] (every stretch of the sweep where they overlap or are closer than `clearance`, in sweep order: each end is at most gap_tolerance outside the true one; two with less than ten times gap_tolerance free between them may be given as one; one no longer than gap_tolerance that goes below `clearance` by less than half of it may be missing, min_clearance_at_least is then below `clearance`, or 0; with exact false an end may be off by twice gap_tolerance, and one of three times that length be missing), \
+         certain (false: the least gap lies between min_clearance_at_least and min_clearance, or min_clearance_at_most where that is given, and a stretch may be missing, too long or free somewhere within; also false where a gap measured on triangles stays so near `clearance` for longer than gap_tolerance that it may be below it or not: without `clearance`, a touch), uncertain? (why), exact? (false: gaps and overlaps measured on triangles, a mesh body's own)}] (the nearest first); \
          with gap_tolerance also certain (every pair is; false as soon as one is not or is unchecked, and for a joint that turns: then the sweep is not shown to be clear) and unchecked: [{a, b, reason}] (pairs that could not be measured at some position: never counted as clear); \
          not_checked?: [bodies of the moving occurrence that `bodies` left out: they move with it but none of their pairs was tested; omitted when none]; intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
          Each position is tried on a copy: the design is not changed; contact sets do not stop a joint",
@@ -185,9 +185,10 @@ fn unplace(t: &Session, s: &Session) {
 enum Seen {
     Overlap,
     /// An overlap of triangles, a mesh body's among them, that stand up to `off` (mm) off the
-    /// faces.
+    /// faces. Unless it is `sure`, the bodies may only touch, or be that far apart.
     MeshOverlap {
         off: f64,
+        sure: bool,
     },
     Gap(Gap),
     Unchecked,

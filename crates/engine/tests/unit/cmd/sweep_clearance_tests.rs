@@ -634,18 +634,24 @@ fn an_overlap_of_triangles_is_not_exact() {
 }
 
 /// A square mesh bar in a round bore: its edges, at (±3, ±4), are √(3² + 4²) = 5 mm from the axis
-/// of the bore of radius 6, so 1 mm from its wall all along the slide. The triangles of the wall
-/// have their corners on the circle and their sides nearer the axis, so they measure less. The
-/// range the reply gives holds the 1 mm all the same: from less than a tolerance below what was
-/// measured to at most half a tolerance above it.
-#[test]
-fn the_range_of_a_gap_measured_on_triangles_holds_the_true_one() {
+/// of the bore of radius 6, so 1 mm from its wall all along a slide along z. The triangles of the
+/// wall have their corners on the circle and their sides nearer the axis, so they measure less.
+/// The name of the bar and the occurrence of the bore are given too.
+fn bar_in_a_bore(test: &str) -> (Session, String, u64) {
     let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Sleeves"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 4, "corner": [-10, -10, 0], "body_name": "Sleeve"}));
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 6, "height": 6, "operation": "cut", "targets": ["Sleeve"]}));
-    let bar = scan(&mut s, "bore", &[[[-3, -4, -5], [3, 4, 15]]]);
+    let bar = scan(&mut s, test, &[[[-3, -4, -5], [3, 4, 15]]]);
     let o = occurrence(&s, "Sleeves");
+    (s, bar, o)
+}
+
+/// The range the reply gives for the bar in the bore holds the 1 mm that the triangles do not
+/// measure: from less than a tolerance below what they do to at most half a tolerance above it.
+#[test]
+fn the_range_of_a_gap_measured_on_triangles_holds_the_true_one() {
+    let (mut s, bar, o) = bar_in_a_bore("bore");
     let r = run(&mut s, SWEEP, json!({"occurrence": o, "direction": [0, 0, 1], "from": 0, "to": 1, "step": 1, "gap_tolerance": 0.1}));
     let p = pair(&r, "Sleeve", &bar);
     let [least, floor, most] = ["min_clearance", "min_clearance_at_least", "min_clearance_at_most"].map(|k| f(&p[k]));
@@ -653,6 +659,62 @@ fn the_range_of_a_gap_measured_on_triangles_holds_the_true_one() {
     assert!(floor <= 1.0 && 1.0 <= most, "{p}");
     assert!(least - floor <= 0.1 + 1e-5 && most - least <= 0.05 + 1e-5, "{p}");
     assert_eq!((&p["exact"], &p["certain"], stretches(p).len()), (&json!(false), &json!(true), 0), "{p}");
+}
+
+/// The bar is 1 mm from the wall of the bore all the way, the triangles measure up to 0.029 mm (the
+/// sleeve's display tolerance: its diagonal of 28.6 mm / 1000) less. Asked for 1 mm, they do not
+/// tell that it is not too close, and the reply says so; for 0.5 or 1.5 mm they do.
+#[test]
+fn a_gap_on_triangles_right_at_the_clearance_is_not_certain() {
+    let (mut s, bar, o) = bar_in_a_bore("bore-at-the-clearance");
+    for (clearance, certain, close) in [(0.5, true, Some(vec![])), (1.0, false, None), (1.5, true, Some(vec![[0.0, 1.0]]))] {
+        let call = json!({"occurrence": o, "direction": [0, 0, 1], "from": 0, "to": 1, "step": 1, "gap_tolerance": 0.1, "clearance": clearance});
+        let r = run(&mut s, SWEEP, call);
+        let p = pair(&r, "Sleeve", &bar);
+        assert_eq!((&p["certain"], &r["certain"]), (&json!(certain), &json!(certain)), "clearance {clearance}: {r}");
+        assert!(close.is_none_or(|close| stretches(p) == close), "clearance {clearance}: {p}");
+        let why = p["uncertain"].as_str().unwrap_or_default();
+        assert_eq!(why.contains("triangles, which leave open"), !certain, "clearance {clearance}: {p}");
+    }
+}
+
+/// A mesh plate that lies on top of `Block` (z 0 to 10) touches it all the way: its triangles, at a
+/// distance of 0, are those of a slight overlap too. Without a clearance the two are told apart by
+/// nothing, so the pair is not certain; it is closer than 0.5 mm in any case. Pressed 1 mm into
+/// `Block` the plate overlaps it for certain.
+#[test]
+fn a_touch_on_triangles_is_not_certain_without_a_clearance() {
+    for (bottom, clearance, certain) in [(10, 0.0, false), (10, 0.5, true), (9, 0.0, true)] {
+        let (mut s, mesh) = carriage_and_scan(&format!("plate-{bottom}-{certain}"), &[[[30, 2, bottom], [60, 8, 12]]]);
+        let o = occurrence(&s, "Carriage");
+        let call = json!({"occurrence": o, "direction": [1, 0, 0], "from": 36, "to": 42, "step": 3, "gap_tolerance": 0.1, "clearance": clearance});
+        let r = run(&mut s, SWEEP, call);
+        let p = pair(&r, "Block", &mesh);
+        assert_eq!((f(&p["min_clearance"]), stretches(p)), (0.0, vec![[36.0, 42.0]]), "bottom {bottom}, clearance {clearance}: {p}");
+        assert_eq!((&p["certain"], &r["certain"]), (&json!(certain), &json!(certain)), "bottom {bottom}, clearance {clearance}: {r}");
+    }
+}
+
+/// A sheet (y = 5, x 2 to 8, z 0 to 20) goes through `Block`: it is open, so whether the two
+/// overlap cannot be told. A sweep of one position then has no gap at all, and the pair is not
+/// certain, as over several positions.
+#[test]
+fn a_pair_that_could_not_be_measured_is_never_certain() {
+    let mut s = crate::session();
+    block(&mut s, "Carriage", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[2, 5], [8, 5]]}))["created"]["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Sheet"}));
+    let o = occurrence(&s, "Carriage");
+    for to in [0, 1] {
+        let r = run(&mut s, SWEEP, json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": to, "step": 1, "gap_tolerance": 0.1}));
+        let p = pair(&r, "Block", "Sheet");
+        assert_eq!((&p["min_clearance"], &p["certain"], &r["certain"]), (&Value::Null, &json!(false), &json!(false)), "to {to}: {r}");
+        assert!(p["uncertain"].as_str().unwrap_or_default().contains("could not be measured"), "to {to}: {p}");
+        assert_eq!(r["unchecked"].as_array().map(Vec::len), Some(1), "to {to}: {r}");
+    }
 }
 
 /// A 0.5 mm slat (x 1 to 1.5) slid through a beam (x 0 to 131) is free only in the beam's slot,

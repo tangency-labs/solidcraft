@@ -105,6 +105,7 @@ pub mod symmetry;
 pub mod tangent_draft;
 pub mod torus_view;
 pub mod travel_bound;
+pub mod triangle_crossing;
 pub mod triangle_parts;
 pub mod values;
 pub mod vec_geom;

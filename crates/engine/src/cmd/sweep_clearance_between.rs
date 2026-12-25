@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use cad_geom::travel_bound::{box_over_slide, gap_ceiling, gap_floor, off_the_slide, slide_apart, slide_per_unit};
+use cad_geom::triangle_crossing::{TriangleCrossing, triangle_crossing};
 use cad_geom::triangle_parts::{TrianglePart, triangle_parts};
 use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Mat, ModelBody, mat_inverse};
@@ -53,9 +54,13 @@ const NEAREST_TRIED: usize = 16;
 /// that is given as too close throughout. A shorter free stretch between them may not be listed.
 const SHORT_FREE: f64 = 10.0;
 /// Halvings of one pair's stretches longer than [`SHORT_FREE`] that lie between two positions
-/// where it is too close, to find where it comes free in between. No round of them is begun past
-/// it (a round begun is finished), and the pair is not certain while such a stretch is left.
+/// where it is too close, to find where it comes free in between, and of those that triangles leave
+/// open at an end. No round of them is begun past it (a round begun is finished), and the pair is
+/// not certain while such a stretch is left.
 const MAX_WINDOWS: usize = 32;
+/// The places where the triangles of a pair cross, the longest crossings first, that are looked at
+/// for a point inside both bodies.
+const CROSSINGS_TRIED: usize = 8;
 /// Where the probe that tells the moving parts from the others is taken, as a share of the sweep:
 /// not a simple fraction, so that it falls on no position of an even step.
 const PROBE: f64 = 0.381_966_011_250_105;
@@ -327,7 +332,7 @@ impl Point {
         let (lo, hi) = match seen {
             Seen::Overlap => (0.0, 0.0),
             // The faces may stand as far apart as the triangles stand off them.
-            Seen::MeshOverlap { off } => (0.0, off + SLACK),
+            Seen::MeshOverlap { off, .. } => (0.0, off + SLACK),
             Seen::Gap(g) => (g.distance - g.off - SLACK, g.distance + g.off + SLACK),
             Seen::Unchecked => (f64::NEG_INFINITY, f64::INFINITY),
         };
@@ -349,7 +354,7 @@ impl Point {
     fn off(&self) -> f64 {
         match self.seen {
             Some(Seen::Gap(g)) => g.off,
-            Some(Seen::MeshOverlap { off }) => off,
+            Some(Seen::MeshOverlap { off, .. }) => off,
             _ => 0.0,
         }
     }
@@ -357,6 +362,16 @@ impl Point {
     /// Whether it was measured on triangles.
     fn on_triangles(&self) -> bool {
         matches!(self.seen, Some(Seen::Gap(Gap { exact: false, .. }) | Seen::MeshOverlap { .. }))
+    }
+
+    /// Whether the triangles it was measured on stand off the faces by so much that the pair may
+    /// be too close or not. [`Point::close`] then says what the triangles do.
+    fn undecided(&self, threshold: f64) -> bool {
+        match self.seen {
+            Some(Seen::Gap(g)) => g.off > 0.0 && self.lo < threshold && threshold <= self.hi,
+            Some(Seen::MeshOverlap { sure, .. }) => !sure && threshold <= self.hi,
+            _ => false,
+        }
     }
 }
 
@@ -367,7 +382,8 @@ enum Halve {
     Gap,
     /// The least gap is first reached in it.
     First,
-    /// The pair is too close at both ends and may come free between them.
+    /// The pair is too close at both ends and may come free between them, or its triangles leave
+    /// it open at both.
     Window,
 }
 
@@ -377,7 +393,8 @@ enum Stretch {
     Halve(Halve),
     /// Something may lie in it that halving it does not find.
     Open,
-    /// Too close at both ends, and too long to be given as too close throughout.
+    /// Too close at both ends, or left open there by the triangles, and too long to be given as
+    /// the same throughout.
     Long,
 }
 
@@ -434,20 +451,26 @@ impl Track {
         // more than the tolerance; it is never below 0.
         let near = floor < aim.threshold - 2.0 * SLACK;
         let lower = floor.max(0.0) < least - aim.tolerance - 2.0 * SLACK;
+        let undecided = [p, q].map(|p| p.undecided(aim.threshold));
+        let window = if self.windows < MAX_WINDOWS { Stretch::Halve(Halve::Window) } else { Stretch::Long };
         match (p.close(aim.threshold), q.close(aim.threshold)) {
             (None, None) => Stretch::Open,
             (None, _) | (_, None) if !near && !lower => Stretch::Settled,
             (None, _) | (_, None) if fine => Stretch::Open,
             (None, _) | (_, None) => Stretch::Halve(Halve::Gap),
             _ if fine => Stretch::Settled,
+            _ if lower => Stretch::Halve(Halve::Gap),
+            // Left open at both ends, by a gap that may stay beside the clearance all the way: only
+            // so many positions are spent on finding one between them that is not.
+            _ if undecided == [true, true] => window,
             (Some(x), Some(y)) if x != y => Stretch::Halve(Halve::Gap),
             (Some(false), _) if near => Stretch::Halve(Halve::Gap),
-            _ if lower => Stretch::Halve(Halve::Gap),
             (Some(false), _) => Stretch::Settled,
-            // Too close at both ends. It is so throughout, or free for a short way at most.
-            _ if gap_ceiling(p.hi, q.hi, travel) < aim.threshold || travel <= SHORT_FREE * aim.tolerance => Stretch::Settled,
-            _ if self.windows < MAX_WINDOWS => Stretch::Halve(Halve::Window),
-            _ => Stretch::Long,
+            // Too close at both ends. It is so throughout, or free for a short way at most. Where one
+            // end is left open the other is brought near it, to tell how long it stays so.
+            _ if gap_ceiling(p.hi, q.hi, travel) < aim.threshold => Stretch::Settled,
+            _ if travel <= SHORT_FREE * aim.tolerance && undecided == [false, false] => Stretch::Settled,
+            _ => window,
         }
     }
 
@@ -478,11 +501,22 @@ impl Track {
         self.points.iter().position(|p| p.distance().is_some_and(|d| d <= least + SLACK))
     }
 
+    /// Whether the triangles leave it open for more than the tolerance, or wherever the pair was
+    /// measured, if it is too close. A pass through the clearance leaves it open for a short way.
+    fn undecided(&self, aim: Aim) -> bool {
+        let open = |p: &Point| p.undecided(aim.threshold);
+        self.points.chunk_by(|p, q| open(p) && open(q)).any(|run| {
+            let (Some(first), Some(last), Some(rate)) = (run.first(), run.last(), self.rate) else { return false };
+            open(first) && (run.len() == self.points.len() || rate * (last.at - first.at).abs() > aim.tolerance)
+        })
+    }
+
     /// What the search came to for this pair.
     fn result(&self, course: &Course, aim: Aim) -> Between {
         let least = self.least();
         let mut floor = self.points.iter().map(|p| p.lo).fold(f64::INFINITY, f64::min);
-        let (mut open, mut long) = (false, false);
+        // Without a gap measured anywhere nothing is known, even of a sweep of one position.
+        let (mut open, mut long) = (least.is_none(), false);
         for two in self.points.windows(2) {
             let [p, q] = two else { continue };
             floor = floor.min(self.floor(course, p, q));
@@ -513,6 +547,8 @@ impl Track {
             Some("some positions could not be measured")
         } else if open {
             Some("the measurements or the time ran out before every stretch was settled")
+        } else if self.undecided(aim) {
+            Some("measured on triangles, which leave open for longer than the tolerance whether the pair is too close")
         } else if long {
             Some("the pair may come free within a stretch given as too close: not every part of it was looked at")
         } else if off > aim.tolerance / 2.0 {
@@ -615,7 +651,7 @@ impl Search<'_> {
 pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried> {
     let aim = Aim { threshold: sweep.threshold, tolerance };
     let (course, kept) = Course::of(s, sweep)?;
-    let mut search = Search { s, sweep, course, kept, meshes: MeshSides { tolerance, kept: HashMap::new() }, measurements: 0, left: false };
+    let mut search = Search { s, sweep, course, kept, meshes: MeshSides { aim, kept: HashMap::new() }, measurements: 0, left: false };
     let (from, to) = (search.course.from, sweep.positions.last().copied().unwrap_or(search.course.from));
 
     // The least gap may be of a pair farther apart than the clearance, so the pairs tested are
@@ -784,7 +820,7 @@ fn nearest<'a>(s: &Session, sweep: &'a Sweep, course: &Course, from: f64, to: f6
 /// The triangles of the bodies measured with a mesh body, kept for as long as a body stays where
 /// it is.
 struct MeshSides {
-    tolerance: f64,
+    aim: Aim,
     kept: HashMap<String, Arc<Side>>,
 }
 
@@ -807,19 +843,23 @@ impl Side {
 
 impl MeshSides {
     /// The gap of a pair with a mesh body, on the triangles of both: a mesh body's own, and a
-    /// solid's within half the tolerance of its faces, though never more than twenty times finer
-    /// than the ones it is shown with. Triangles that touch cannot be told from ones that cross:
-    /// both count as an overlap.
+    /// solid's within a quarter of the tolerance of its faces, though never more than twenty times
+    /// finer than the ones it is shown with. A pair that passes through the clearance is undecided
+    /// while its gap is that near it, so the pass is short enough where the gap changes by at
+    /// least half the travel. Triangles that touch and ones that cross both count as an overlap,
+    /// which is a sure one where a point inside both bodies is found.
     fn measure(&mut self, a: &ModelBody, b: &ModelBody) -> Seen {
         let (Some(of_a), Some(of_b)) = (self.side(a), self.side(b)) else { return Seen::Unchecked };
         let Some(d) = of_a.set.closest(&of_b.set, f64::INFINITY) else { return Seen::Unchecked };
         let off = of_a.off + of_b.off;
         if d.distance <= SLACK {
-            return Seen::MeshOverlap { off };
+            // Bodies `off` apart are too close all the same with a larger clearance.
+            let sure = self.aim.threshold <= off + SLACK && share_room([a, b], [&of_a, &of_b]);
+            return Seen::MeshOverlap { off, sure };
         }
         for (outer, bounds, inner) in [(a, &of_a, &of_b), (b, &of_b, &of_a)] {
             match holds(outer, bounds, inner) {
-                Some(true) => return Seen::MeshOverlap { off },
+                Some(true) => return Seen::MeshOverlap { off, sure: d.distance > off },
                 Some(false) => {}
                 None => return Seen::Unchecked,
             }
@@ -840,7 +880,7 @@ impl MeshSides {
         }
         // A mesh body gives its own triangles, whatever the tolerance.
         let shown = b.display_tol();
-        let chord = (self.tolerance / 2.0).clamp(shown / 20.0, shown);
+        let chord = (self.aim.tolerance / 4.0).clamp(shown / 20.0, shown);
         let set = TriangleSet::new(&b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).ok()?);
         let off = if own { 0.0 } else { chord };
         let side = Arc::new(Side { body: b.body.clone(), set, off, parts: OnceLock::new() });
@@ -870,4 +910,21 @@ fn holds(outer: &ModelBody, bounds: &Side, inner: &Side) -> Option<bool> {
         }
     }
     told.then_some(false)
+}
+
+/// Whether two bodies whose triangles meet overlap, however far the triangles stand off the faces:
+/// a point inside both is found, just behind the faces of both where the triangles cross. False
+/// also where none is found, as for bodies that only touch.
+fn share_room(bodies: [&ModelBody; 2], [a, b]: [&Side; 2]) -> bool {
+    let mut crossings: Vec<TriangleCrossing> = Vec::new();
+    a.set.within(&b.set, 0.0, |met| {
+        crossings.extend(a.set.triangle(met.tri_a).zip(b.set.triangle(met.tri_b)).and_then(|(x, y)| triangle_crossing(x, y)));
+    });
+    crossings.sort_by(|x, y| y.length.total_cmp(&x.length));
+    let known = |body: &ModelBody, side: &Side| side.off + body.body.tolerance().max(0.0);
+    let depth = known(bodies[0], a).max(known(bodies[1], b)) + SLACK;
+    crossings.iter().take(CROSSINGS_TRIED).any(|crossing| {
+        let p = crossing.behind(depth);
+        !solidcraft_kernel::watch::cancelled() && bodies.iter().all(|b| matches!(b.body.classify_point(p), Ok(PointClass::Inside)))
+    })
 }
