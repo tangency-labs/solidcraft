@@ -15874,7 +15874,7 @@ fn a_recess_across_an_unfolded_bends_edge_that_refold_would_lose_is_refused() {
         let (mut s, _) = unfolded_beside_a_bend(t, radius, degrees);
         let flat = exact_volume(&s);
         let error = s.execute(command, &cut).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(error.contains("leaves a recess reaching into a bend from"), "{degrees}°, {cut}: {error:?}");
+        assert!(error.contains("it reaches a bend or a seam"), "{degrees}°, {cut}: {error:?}");
         assert!((exact_volume(&s) - flat).abs() < 0.01, "{degrees}°, {cut}: the sheet changed");
     }
 }
@@ -15923,7 +15923,7 @@ fn a_recess_across_a_bends_edge_saved_by_0_72_0_keeps_its_saved_shape() {
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
-    assert!(said.contains("Box1 can't be rebuilt") && said.contains("leaves a recess reaching into a bend"), "{said:?}");
+    assert!(said.contains("Box1 can't be rebuilt") && said.contains("it reaches a bend or a seam"), "{said:?}");
     assert!((exact_volume(&s) - 19275.282).abs() < 0.005, "kept as saved: {}", exact_volume(&s));
     run(&mut s, "edit.undo", json!({}));
     assert!((exact_volume(&s) - whole).abs() < 0.005, "rebuilt without the recess: {}", exact_volume(&s));

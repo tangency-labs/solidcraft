@@ -2896,7 +2896,7 @@ fn onto_panels(
                     }
                     let recess = Recess { panel: p, region: r.clone(), far, depth: *depth };
                     if lost_in_bends(sk, &dev, &laid, &recess, tol)? > LOST_IN_BENDS {
-                        return Err(format!("leaves a recess reaching into a bend from {}: not supported yet", panel.name));
+                        return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
                     }
                 }
             }
