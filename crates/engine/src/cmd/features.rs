@@ -1454,8 +1454,8 @@ pub(super) fn check_count(s: &Session, e: &str, cmd: &str, what: &str) -> Result
 /// on the original (#9088): refused when given. A negative spacing runs the other way and is kept.
 /// Checked here, where the command is given, so a design saved with such a pattern still builds
 /// as it did.
-fn refuse_zero_spacing(s: &Session, cmd: &str, count: &str, spacing: &str, what: &str) -> Result<()> {
-    let vals = s.doc.evaluation_values();
+fn refuse_zero_spacing(doc: &solidcraft_doc::Document, cmd: &str, count: &str, spacing: &str, what: &str) -> Result<()> {
+    let vals = doc.evaluation_values();
     let copies = solidcraft_doc::expr::eval_count(count, &vals).unwrap_or(0.0);
     let step = solidcraft_doc::Document::eval_as_features(&vals, spacing, Kind::Length).unwrap_or(f64::NAN);
     if copies > 1.0 && step == 0.0 {
@@ -1490,14 +1490,19 @@ fn counted_spacings(kind: &FeatureKind) -> Vec<(&'static str, &Expr, &Expr)> {
     out
 }
 
-/// Refuses an edit of a pattern from `old` to `new` that puts its copies on the original, by a
-/// spacing of zero or by a count that makes more than one copy at such a spacing (#9088). A pattern
-/// that already had them there can still have its other values edited.
-pub(super) fn refuse_edit_to_zero_spacing(s: &Session, old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
-    for (what, count, spacing) in counted_spacings(new) {
-        let had_it =
-            || counted_spacings(old).into_iter().any(|(at, count, spacing)| at == what && refuse_zero_spacing(s, cmd, count, spacing, at).is_err());
-        if let Err(why) = refuse_zero_spacing(s, cmd, count, spacing, what)
+/// Refuses an edit of the pattern `id` that puts its copies on the original, by a spacing of zero or
+/// by a count that makes more than one copy at such a spacing (#9088). A pattern that already had
+/// them there can still have its other values edited. `before` and `after` are the design without and
+/// with the edit, each read with its own values: one of the pattern's values can be written in terms
+/// of another that the same edit changes.
+pub(super) fn refuse_edit_to_zero_spacing(before: &solidcraft_doc::Document, after: &solidcraft_doc::Document, id: u64, cmd: &str) -> Result<()> {
+    let (Some(old), Some(new)) = (before.feature(id), after.feature(id)) else { return Ok(()) };
+    for (what, count, spacing) in counted_spacings(&new.kind) {
+        let had_it = || {
+            let mut old = counted_spacings(&old.kind).into_iter();
+            old.any(|(at, count, spacing)| at == what && refuse_zero_spacing(before, cmd, count, spacing, at).is_err())
+        };
+        if let Err(why) = refuse_zero_spacing(after, cmd, count, spacing, what)
             && !had_it()
         {
             return Err(why);
@@ -6940,7 +6945,7 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
         && distance.is_default()
         && let (Some(c), Some(sp)) = (&count, &spacing)
     {
-        refuse_zero_spacing(s, cmd, c, sp, &key("spacing"))?;
+        refuse_zero_spacing(&s.doc, cmd, c, sp, &key("spacing"))?;
     }
     let mut direction = PatternDirection {
         distance,
@@ -7094,7 +7099,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
     };
     check_expr(s, &spacing, Kind::Length, cmd, "spacing")?;
-    refuse_zero_spacing(s, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
+    refuse_zero_spacing(&s.doc, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
     let orient = match str_(p, "orientation") {
         None | Some("identical") => false,
         Some("path" | "path_direction" | "along_path") => true,

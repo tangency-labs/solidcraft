@@ -2886,7 +2886,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A value the edit gives is checked as one given to the feature's own command (#37974). One the
     // feature was saved with stays as it is, so its other values can still be edited.
     super::features::check_changed_values(&s.doc, &f.kind, &nf.kind, cmd)?;
-    super::features::refuse_edit_to_zero_spacing(s, &f.kind, &nf.kind, cmd)?;
     let _saved = super::features::SavedValues::keep(&s.doc, f.kind.values().into_iter().map(|(_, value)| value));
     super::features::normalize_pattern_exclusions(
         s,
@@ -3356,9 +3355,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
         _ => Vec::new(),
     };
+    let unedited = matches!(f.kind, FeatureKind::Pattern { .. }).then(|| s.doc.clone());
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
         super::piece_names::touching_chosen(s.doc_mut(), &f);
+    }
+    // On the design as edited; a refusal puts it back, as a failed rebuild below does.
+    if let Some(unedited) = unedited {
+        super::features::refuse_edit_to_zero_spacing(&unedited, &s.doc, id, cmd)?;
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
