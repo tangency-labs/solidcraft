@@ -678,6 +678,36 @@ fn a_patch_keeps_its_3d_loop_when_a_side_is_drawn_again() {
     assert_eq!(covers(&mut s), before, "still the middle cell");
 }
 
+/// A square's three or four sides deleted and drawn again leave the patch on it, as 0.72.0 did,
+/// where the sketch has no other loop. It says that it took the loop there is, which may be another one.
+/// Beside another loop the patch still asks for its boundary.
+#[test]
+fn a_patch_keeps_its_only_3d_loop_when_most_of_its_sides_are_drawn_again() {
+    let corners = [[0, 0, 0], [40, 0, 0], [40, 40, 0], [0, 40, 0], [0, 0, 0]];
+    for sides in [3, 4] {
+        for others in [&[][..], &[10.0][..]] {
+            let (mut s, wires) = squares(&[&[40.0][..], others].concat());
+            run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "body_name": "P", "name": "Patch1" }));
+            run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+            run(&mut s, "sketch.delete", json!({ "entities": wires[0].as_array().unwrap()[..sides] }));
+            run(&mut s, "sketch.line3d", json!({ "points": corners[..=sides] }));
+            run(&mut s, "sketch.finish", json!({}));
+            if !others.is_empty() {
+                assert!(patch_error(&s).is_some_and(|e| e.contains("pick its boundary again")), "{sides} sides beside another loop");
+                continue;
+            }
+            assert_eq!(patch_error(&s), None, "{sides} sides");
+            let (area, _) = patched(&mut s);
+            assert!((area - 1600.0).abs() < 1e-9, "{sides} sides: {area}");
+            let said = |s: &Session| s.model.results.last().unwrap().warning.clone();
+            assert!(said(&s).is_some_and(|w| w.contains("was drawn again in sketch `A`")), "{sides} sides: {:?}", said(&s));
+            // Picked again, the loop is the patch's own.
+            run(&mut s, "timeline.edit", json!({ "feature": "Patch1", "set": { "profiles_3d": [0] } }));
+            assert_eq!((patch_error(&s), said(&s)), (None, None), "{sides} sides, picked again");
+        }
+    }
+}
+
 /// The sides of a pyramid share their legs: with one leg gone, a patch on a side that had it does
 /// not move to a neighbour, and the patch on a side that did not stays (#36913).
 #[test]
