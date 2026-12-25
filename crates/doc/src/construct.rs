@@ -403,7 +403,7 @@ fn worded(asked: Asked, e: kernel::KernelError) -> DocError {
     }
 }
 
-fn bodies(st: &ModelState) -> impl Iterator<Item = &ModelBody> {
+fn bodies(st: &ModelState) -> impl Iterator<Item = &ModelBody> + Clone {
     st.bodies.iter().filter(|b| !b.body.is_mesh())
 }
 
@@ -659,6 +659,11 @@ pub(crate) const MAX_VERTEX_EDGES: usize = 16;
 /// Where the edges named `names` meet: the end every one of them has, nearest `at` (two edges
 /// between the same two vertices share both). `None` when an edge is gone or they share no end.
 fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
+    named_vertex_of(bodies(st), at, names)
+}
+
+/// [`named_vertex`] among `bodies` alone.
+fn named_vertex_of<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, at: Vec3, names: &[String]) -> Option<Vec3> {
     if names.len() < 2 || names.len() > MAX_VERTEX_EDGES {
         return None;
     }
@@ -669,7 +674,7 @@ fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
             // on the body that has it: picked again by a point on it, a corner found the first
             // edge of any body through that corner, such as another body's edge running past
             // it, so a vertex took that edge's end (#8650).
-            bodies(st).find_map(|b| {
+            bodies.clone().find_map(|b| {
                 let hit = crate::name_lookup::locate_edge(b, n, at).ok()?;
                 let [v0, v1] = b.body.topology().edge_vertices(hit.edge)?;
                 let p0 = b.body.vertex_point(v0 as usize)?;
@@ -1066,13 +1071,18 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
                 let (body, face, _) = face_of(st, *at, name, body)?;
                 (body, face)
             };
-            // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
-            match kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()) {
-                Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),
-                None => Err(bad("the face is not a cylinder, cone or torus")),
-            }
+            line_of_face(b, fi)
         }
         _ => Err(bad(MODEL_AXIS_REFS)),
+    }
+}
+
+/// The axis of the round face `face` of `body`.
+fn line_of_face(body: &ModelBody, face: usize) -> Result<(Vec3, Vec3)> {
+    // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
+    match kernel::face_surface(&body.body, face).filter(|s| !s.is_lemon()) {
+        Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),
+        None => Err(bad("the face is not a cylinder, cone or torus")),
     }
 }
 
@@ -1253,11 +1263,16 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
 }
 
 /// The line a measurement is taken about, now: [`model_axis_in`] at the top of the design, except
-/// that a plain edge pick is the edge the point lies on (within [`crate::name_lookup::pick_reach`],
-/// on its exact curve). A feature takes the edge nearest its pick; a measurement whose edge is
-/// gone says so, rather than give the value about a neighbour.
+/// that a plain edge or face pick is the edge or face the point lies on (within
+/// [`crate::name_lookup::pick_reach`], on its exact curve or trimmed surface). A feature takes the
+/// edge nearest its pick; a measurement whose edge is gone says so, rather than give the value
+/// about a neighbour.
 pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
-    let GeoRef::Edge { at, name: None } = g else { return model_axis_in(Some(doc), st, g, 0) };
+    let at = match g {
+        GeoRef::Edge { at, name: None } => at,
+        GeoRef::Face { at, name: None, .. } => return measured_face_axis(st, *at),
+        _ => return model_axis_in(Some(doc), st, g, 0),
+    };
     let (body, edge) = bodies(st)
         .flat_map(|b| {
             let reach = crate::name_lookup::pick_reach(b);
@@ -1270,12 +1285,29 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
     oriented_axis(line_of_edge(body, edge)?)
 }
 
-/// The vertex a measurement is taken about, now: where the edges named `edges` meet, or without
-/// names the vertex `at` lies on (within [`crate::name_lookup::pick_reach`]). Never another one
+/// [`measured_axis`] for a plain face pick.
+fn measured_face_axis(st: &ModelState, at: Vec3) -> Result<(Vec3, Vec3)> {
+    let (body, face) = bodies(st)
+        .filter_map(|b| {
+            let faces = kernel::query::Query::of(&b.body).faces_at(at, crate::name_lookup::pick_reach(b));
+            faces.first().map(|&(distance, face)| (b, face, distance))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(body, face, _)| (body, face))
+        .ok_or_else(|| bad(mesh_pick_refusal(st, at).unwrap_or_else(|| format!("no face at {at}"))))?;
+    oriented_axis(line_of_face(body, face)?)
+}
+
+/// The vertex a measurement is taken about, now: where the edges named `edges` meet on one body (a
+/// part placed twice has them twice: the placement whose vertex is nearest `at`), or without names
+/// the vertex `at` lies on (within [`crate::name_lookup::pick_reach`]). Never another one
 /// near it, which a feature's vertex falls back to: a measurement whose vertex is gone says so.
 pub fn measured_vertex(st: &ModelState, at: Vec3, edges: Option<&[String]>) -> Result<Vec3> {
     if let Some(names) = edges {
-        return named_vertex(st, at, names).ok_or_else(|| DocError::reselect(names.join(", ")));
+        return bodies(st)
+            .filter_map(|b| named_vertex_of(std::iter::once(b), at, names))
+            .min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)))
+            .ok_or_else(|| DocError::reselect(names.join(", ")));
     }
     bodies(st)
         .flat_map(|b| {
