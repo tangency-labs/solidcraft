@@ -1,0 +1,1 @@
+make: a tangent or curvature-continuous patch whose shape rounding decided, such as one over a round hole in a curved sheet, is smoothed by its usual spans or solved more exactly, and no longer comes out wrinkled (#38491)

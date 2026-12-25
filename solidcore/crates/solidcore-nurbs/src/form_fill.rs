@@ -92,6 +92,60 @@ pub fn guide_regularization(
     UNCONSTRAINED.min(0.01 * tolerance / distance(min, max).max(tolerance))
 }
 
+/// How far the sum of a fill's fairing energies (one per control point) may exceed what it would
+/// be with all of them as the middle one, before the largest decide it.
+const UNEVEN: f64 = 3.0;
+
+/// The sum a fill's fairing energies `own` (each control point's own, positive) would have with
+/// all of them as the middle one, where a few large ones make up most of their real sum: `None`
+/// where they don't.
+///
+/// The fairing's weight is a share of that sum. A control point's energy goes with the third
+/// power of its spans' inverse width, so on edges with a few narrow spans those alone make the sum,
+/// and all the others are held a thousand times too weakly.
+pub fn typical_energy(mut own: Vec<f64>) -> Option<f64> {
+    let sum: f64 = own.iter().sum();
+    let middle = own.len() / 2;
+    own.sort_unstable_by(f64::total_cmp);
+    let typical = own.get(middle)? * own.len() as f64;
+    (typical > 0.0 && UNEVEN * typical < sum).then_some(typical)
+}
+
+/// The turn between two steps of a control net past which it counts as doubling back: the
+/// cosine of the 170 degrees of the B-rep check (`SmBSplineSurface` test 5).
+const DOUBLED_BACK: f64 = -0.984_807_753_012_208;
+
+/// Whether a row or a column of the control net `net` (`row` points to a row) doubles back on
+/// itself, as the B-rep check asks: a stitched body with such a face is refused, though the
+/// surface itself may turn so little that a grid of its normals does not show it. A step within
+/// the rounding of the two points it is between has no direction and is passed over.
+pub fn net_doubles_back(net: &[[f64; 3]], row: usize) -> bool {
+    if row == 0 {
+        return false;
+    }
+    let turns = |start: usize, stride: usize, count: usize| {
+        let points = || net.iter().skip(start).step_by(stride).take(count);
+        let mut last: Option<([f64; 3], f64)> = None;
+        for (p, q) in points().zip(points().skip(1)) {
+            let (origin, length) = ([0.0; 3], distance(*p, *q));
+            if length <= 8.0 * f64::EPSILON * (distance(origin, *p) + distance(origin, *q)) {
+                continue;
+            }
+            let step = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            if let Some((before, was)) = last {
+                let along = step[0] * before[0] + step[1] * before[1] + step[2] * before[2];
+                if along < DOUBLED_BACK * length * was {
+                    return true;
+                }
+            }
+            last = Some((step, length));
+        }
+        false
+    };
+    let rows = net.len() / row;
+    (0..rows).any(|r| turns(r * row, 1, row)) || (0..row).any(|c| turns(c, row, rows))
+}
+
 /// What a linear condition of a fill comes to on given control points: the sum over its terms of
 /// each one's coefficient vector dotted with its point, `(coefficient, point)`.
 pub fn row_value(terms: impl Iterator<Item = ([f64; 3], [f64; 3])>) -> f64 {
@@ -260,7 +314,42 @@ pub fn coons(degree: [usize; 2], knots: [&[f64]; 2], sides: [&[[f64; 4]]; 4]) ->
 
 #[cfg(test)]
 mod tests {
-    use super::row_value;
+    use super::{net_doubles_back, row_value, typical_energy};
+
+    /// A flat net of 4 by 3 points; one point moved past its neighbour along its row, or along
+    /// its column; a point on its neighbour (no direction); and a square corner.
+    #[test]
+    fn a_net_that_doubles_back_is_told() {
+        let net = |at: usize, p: [f64; 3]| {
+            let mut net: Vec<[f64; 3]> = (0..12)
+                .map(|i| [(i % 4) as f64, (i / 4) as f64, 0.0])
+                .collect();
+            net[at] = p;
+            net
+        };
+        assert!(!net_doubles_back(&net(5, [1.0, 1.0, 0.0]), 4));
+        assert!(net_doubles_back(&net(5, [2.5, 1.0, 0.0]), 4));
+        assert!(net_doubles_back(&net(5, [1.0, 2.5, 0.0]), 4));
+        assert!(!net_doubles_back(&net(5, [2.0, 1.0, 0.0]), 4));
+        assert!(!net_doubles_back(&net(5, [2.0, 1.0, 1.0]), 4));
+        assert!(!net_doubles_back(&[], 4) && !net_doubles_back(&net(0, [0.0; 3]), 0));
+    }
+
+    /// Nine energies of 1 and one of 1000 add up to 1009, and to 10 with all as the middle one.
+    /// Energies alike, one of 20 among ten (a sum of 29, under three times 10), and none at all
+    /// have no such few.
+    #[test]
+    fn a_few_large_energies_are_told_from_their_sum() {
+        let with = |x: f64| {
+            let mut own = vec![1.0; 9];
+            own.insert(4, x);
+            own
+        };
+        assert_eq!(typical_energy(with(1000.0)), Some(10.0));
+        for own in [with(1.0), with(20.0), Vec::new(), vec![0.0; 4]] {
+            assert_eq!(typical_energy(own.clone()), None, "{own:?}");
+        }
+    }
 
     /// `(1, 2, 3)·(4, 5, 6) + (0, -1, 2)·(7, 8, 9) = 32 + 10`, and nothing for no terms.
     #[test]

@@ -252,3 +252,32 @@ fn a_crown_on_six_sides_has_no_ripple_where_its_pieces_join() {
     let wall = solidcraft_kernel::measure(&s.world_state().unwrap().body("Wall").unwrap().body).unwrap().volume;
     assert!((wall - flat).abs() < 0.02 * flat, "{wall} on {flat}");
 }
+
+/// A steep crown on a three-sided opening, almost half the opening's size high, stitches into its
+/// floor (#39087). A column of the patch's control net turned back by 170.3 degrees at its top,
+/// past the 170 the check takes for a fold, though the surface nowhere folds. A stitch moves
+/// nothing, so the whole has the two sheets' area.
+#[test]
+fn a_steeply_crowned_three_sided_patch_stitches_into_its_floor() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 600, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "H"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-600, 670.82039325], "end": [600, 670.82039325], "through": [0, 900]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "H", "curves": ["a1"], "distance": 1200, "body_name": "Floor"}));
+    let hole = json!([[-14.733091198, 140.537201596], [-113.141484503, -84.656798268], [117.450686663, -78.569111049]]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    run(&mut s, "sketch.line", json!({"points": hole, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.trim", json!({"body": "Floor", "curves": {"sketch": "Hole"}, "keep": [[-560, -560, 704.556598152]]}));
+    let edges = json!([
+        [-63.937287851, 27.940201664, 897.726029044],
+        [2.15460108, -81.612954659, 899.997420938],
+        [51.358797733, 30.984045273, 898.533401658]
+    ]);
+    let crown = 0.497619857045825;
+    run(&mut s, "surface.patch", json!({"edges": edges, "body": "Floor", "continuity": "g2", "body_name": "Cover", "crown": crown}));
+    let sheets = area(&s, "Floor") + area(&s, "Cover");
+    run(&mut s, "surface.stitch", json!({"bodies": ["Floor", "Cover"], "body_name": "Whole"}));
+    let whole = area(&s, "Whole");
+    assert!((whole - sheets).abs() < 1e-6 * sheets, "{whole} against {sheets}");
+}

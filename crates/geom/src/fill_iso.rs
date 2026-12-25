@@ -146,6 +146,48 @@ const HERMITE_WEIGHT: f64 = 0.05;
 /// but rounding decides those points and the fill comes out wrinkled: one refused only because it
 /// folds is asked again at the first of these ([`iso_fill`]).
 const HEAVIER_FAIRING: [f64; 2] = [1e4, 1e6];
+/// How far rounding may move a fill's free points, against the farthest of them, before the fill
+/// is weighed or solved another way ([`Weigh`]).
+const ROUNDED: f64 = 1e-2;
+/// The largest jump in curvature across the edge ([`Achieved::jumps`], 1/mm) with which a fill
+/// weighed or solved another way stands in for the plain one: a hundredth of what the app's edge
+/// continuity tool takes for G2, as the jump between the stations can be larger.
+const CURVATURE_KEPT: f64 = 1e-4;
+/// How far (radians) such a fill may turn across the knot lines it is only C0 on in its parameter
+/// ([`knot_line_turn`]) to stand in for the plain one. Thicken takes a sharper joint for a crease:
+/// walls a hundredth of the hole's size thick were refused at 1.5e-4 and built at 4e-6.
+const JOINT_KEPT: f64 = 1e-5;
+/// How much more sharply than the plain fill it may bend where it bends most.
+const BEND_KEPT: f64 = 1.001;
+
+/// What the fairing of a fill is weighed by, and how exactly its points are solved for.
+#[derive(Clone, Copy, PartialEq)]
+enum Weigh {
+    /// The sum of its control points' energies.
+    Sum,
+    /// The same, the points refined until rounding no longer moves them
+    /// ([`solidcore_nurbs::ordered_solve::Normal::solve_refined`]).
+    Refined,
+    /// The same sum with all of them as the middle one, for a fill where a few narrow spans make up
+    /// most of the sum ([`solidcore_nurbs::form_fill::typical_energy`]); other fills are refused.
+    /// The fairing is this many times its least then. Refined too.
+    Typical(f64),
+}
+
+impl Weigh {
+    /// What to try in turn where rounding decides the plain fill of `order` or that is refused
+    /// (#38491). Measured on holes in curved sheets: by the middle point's weight a G1 fill's joints
+    /// are closer to tangent than solved exactly, and G2 holes fill that the sum refuses.
+    fn others(order: usize) -> &'static [Self] {
+        match order {
+            0 | 1 => &[Self::Typical(100.0), Self::Refined],
+            2 => &[Self::Typical(10.0), Self::Refined],
+            // (these hold the neighbours' curvature change and its rate less closely)
+            _ => &[],
+        }
+    }
+}
+
 /// Rounds of relinearising the rows of order two and up and relocating the points, per order
 /// above one (each order's right-hand side reads the lower derivatives of the last solution).
 const ROUNDS_PER_ORDER: usize = 2;
@@ -1644,7 +1686,12 @@ pub fn iso_fill(
     // cubic and with spans enough for the crown (`smooth`). Where that finer fill can't be made
     // (it folds on some large openings), the crown goes on the fill as it is made without one.
     let only_folds = std::cell::Cell::new(false);
-    let mut attempt = |smooth: bool, align: bool, heavier: f64| -> SplineResult<IsoFill> {
+    let rounding = std::cell::Cell::new(0.0);
+    // The largest jump in curvature across the edge of the last fill made.
+    let curvature = std::cell::Cell::new(0.0);
+    // How far the last fill made, where rounding matters, turns across its own knot lines.
+    let turn = std::cell::Cell::new(0.0);
+    let mut attempt = |smooth: bool, align: bool, heavier: f64, weigh: Weigh| -> SplineResult<IsoFill> {
         only_folds.set(false);
         let degree = least.max(if smooth { 3 } else { 1 }).min(MAX_SPLINE_DEGREE);
         let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
@@ -1671,7 +1718,7 @@ pub fn iso_fill(
                 halve(&mut extra, &mut spans, &spaces, coarse, shared);
                 continue;
             }
-            let (quilt, report, along) = solve(quilt, &stations, spec, heavier)?;
+            let (quilt, report, along) = solve(quilt, &stations, spec, heavier, (weigh, &rounding))?;
             let folded = quilt.patches.iter().any(folds);
             let mut wanted = along.missing(order, size, spec.angle_tol);
             if folded || report.point_deviation > spec.tol {
@@ -1682,7 +1729,11 @@ pub fn iso_fill(
             let must = !folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol);
             let refine = refinable(&spans, wanted, shared, quilt.unknowns);
             if !wanted.iter().any(|w| *w) || (must && !refine) {
+                curvature.set(along.jumps.iter().filter_map(|j| j.get(2)).copied().fold(0.0, f64::max));
                 let quilt = crowned(quilt, &stations, spec.crown, size, spec.angle_tol)?;
+                if weigh != Weigh::Sum || rounding.get() > ROUNDED {
+                    turn.set(knot_line_turn(&quilt, spec.angle_tol)?);
+                }
                 let refine = refinable(&spans, [true; 2], shared, quilt.unknowns);
                 let report = if spec.crown == 0.0 {
                     report
@@ -1700,7 +1751,12 @@ pub fn iso_fill(
                     }
                     report
                 };
-                return finished(quilt, report);
+                let made = finished(quilt, report)?;
+                // (a net that doubles back stitches to a body that is refused: another weight's may not)
+                if weigh != Weigh::Sum && made.patches.iter().any(|p| p.surface.doubles_back()) {
+                    return invalid("the fill's control points double back");
+                }
+                return Ok(made);
             }
             if !refine || heavier > 1.0 {
                 only_folds.set(folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol));
@@ -1716,21 +1772,57 @@ pub fn iso_fill(
             halve(&mut extra, &mut spans, &spaces, wanted, shared);
         }
     };
+    // Near breaks are kept while the fit works with them: making them one changes the fill. With it,
+    // whether the plain fill was refused only because it folds.
+    let mut weighed = |smooth: bool| {
+        let first = attempt(smooth, false, 1.0, Weigh::Sum);
+        let folds_only = only_folds.get();
+        let refused = first.is_err();
+        if (refused && smooth) || (!refused && rounding.get() <= ROUNDED) {
+            return (first, folds_only);
+        }
+        // On an edge with narrow spans the fairing's plain weight leaves the points of the others to
+        // rounding, and the fill wrinkles without being refused (#38491).
+        // One made that way must be as good to Thicken as the plain one it stands in for: its joints
+        // as near tangent, and nowhere bent more sharply.
+        let sharpest = |fill: &IsoFill| fill.patches.iter().map(|p| p.surface.sharpest_curvature()).fold(0.0, f64::max);
+        let plain = first.as_ref().ok().map(|fill| (turn.get(), sharpest(fill)));
+        let mut spare: Option<(f64, IsoFill)> = None;
+        for weigh in Weigh::others(order) {
+            let Ok(made) = attempt(smooth, false, 1.0, *weigh) else { continue };
+            let turned = turn.get();
+            match plain {
+                Some((joint, bend)) => {
+                    if curvature.get() <= CURVATURE_KEPT && turned <= joint.max(JOINT_KEPT) && sharpest(&made) <= bend * BEND_KEPT {
+                        return (Ok(made), false);
+                    }
+                }
+                None if turned <= JOINT_KEPT => return (Ok(made), false),
+                None => {
+                    if spare.as_ref().is_none_or(|(least, _)| turned < *least) {
+                        spare = Some((turned, made));
+                    }
+                }
+            }
+        }
+        match spare {
+            Some((_, made)) => (Ok(made), false),
+            None => (first, folds_only),
+        }
+    };
     if spec.crown != 0.0
         && order > 0
-        && let Ok(fill) = attempt(true, false, 1.0)
+        && let (Ok(fill), _) = weighed(true)
     {
         return Ok(fill);
     }
-    // Near breaks are kept while the fit works with them: making them one changes the fill.
-    let first = match attempt(false, false, 1.0) {
-        Err(first) => first,
-        made => return made,
+    let (first, folds_only) = match weighed(false) {
+        (Err(first), folds_only) => (first, folds_only),
+        (made, _) => return made,
     };
-    let folds_only = only_folds.get();
     if cornered
         && sides.len() <= 4
-        && let Ok(made) = attempt(false, true, 1.0)
+        && let Ok(made) = attempt(false, true, 1.0, Weigh::Sum)
     {
         return Ok(made);
     }
@@ -1738,7 +1830,7 @@ pub fn iso_fill(
     // edges moved by a rounding error then fill. A heavier fairing settles it on the coarsest
     // space, and what the fill must hold is checked as before.
     let [heavier, _] = HEAVIER_FAIRING;
-    if folds_only && let Ok(made) = attempt(false, false, heavier) {
+    if folds_only && let Ok(made) = attempt(false, false, heavier, Weigh::Sum) {
         return Ok(made);
     }
     Err(first)
@@ -1839,7 +1931,7 @@ fn finished(quilt: Quilt, achieved: Achieved) -> SplineResult<IsoFill> {
         }
         // The loop's order round the patch.
         sides.sort_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1)));
-        patches.push(IsoPatch { surface: patch.surface()?, sides: sides.into_iter().map(|(_, s)| s).collect() });
+        patches.push(IsoPatch { surface: patch.surface()?.with_a_gentle_net()?, sides: sides.into_iter().map(|(_, s)| s).collect() });
     }
     let spokes = quilt.spokes.iter().map(|seam| boundary_row(&quilt, seam.a)).collect::<SplineResult<_>>()?;
     let inner = quilt.inner.iter().map(|&(p, i, j)| quilt.patches.get(p).map(|x| x.at(i, j)).unwrap_or(Vec3::ZERO)).collect();
@@ -1931,8 +2023,15 @@ fn stations(
 }
 
 /// The fill's free control points by least squares (module docs), the fairing
-/// `heavier` times its least weight (more where that is singular), and what they achieve.
-fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -> SplineResult<(Quilt, Achieved, Along)> {
+/// `heavier` times its least weight (more where that is singular), and what they achieve; how far
+/// rounding moved them goes to the cell beside `weigh`.
+fn solve(
+    mut quilt: Quilt,
+    stations: &[Station],
+    spec: &IsoSpec,
+    heavier: f64,
+    weigh: (Weigh, &std::cell::Cell<f64>),
+) -> SplineResult<(Quilt, Achieved, Along)> {
     if quilt.unknowns == 0 {
         let located = spec.points.iter().map(|point| nearest(&quilt, *point)).collect::<Vec<_>>();
         let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
@@ -1945,6 +2044,15 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -
     }
     let fairing = stations.iter().map(Station::order).max().unwrap_or(1).max(1) + 1;
     let energy: Vec<Vec<(usize, usize, f64)>> = quilt.patches.iter().map(|p| energy(p, fairing)).collect::<SplineResult<_>>()?;
+    let own = own_energies(&quilt, &energy);
+    // The energy the fairing's weight is a share of, over the three coordinates.
+    let energy_scale = match weigh.0 {
+        Weigh::Sum | Weigh::Refined => own.iter().sum::<f64>(),
+        Weigh::Typical(times) => match solidcore_nurbs::form_fill::typical_energy(own) {
+            Some(typical) => typical / times,
+            None => return invalid("no narrow spans to weigh apart"),
+        },
+    };
     let mut located: Vec<(usize, [f64; 2])> = Vec::new();
     let mut report = Achieved::default();
     let mut along = Along::default();
@@ -1976,7 +2084,7 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -
             on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p - origin, 1.0);
         }
 
-        let weighted = |k: f64| least_squares(&quilt, &rows, &energy, regularization * k, origin);
+        let weighted = |k: f64| least_squares(&quilt, &rows, &energy, energy_scale, regularization * k, origin, weigh);
         // Only a solve that fails is weighted again: every other fill keeps its points.
         let solved = match weighted(heavier) {
             Ok(solved) => solved,
@@ -2078,6 +2186,40 @@ fn knot_line_rows(quilt: &Quilt, angle_tol: f64) -> SplineResult<Vec<Row>> {
         }
     }
     Ok(rows)
+}
+
+/// The largest angle (radians) by which a patch turns across its own C0 knot lines that
+/// [`knot_line_rows`] keeps tangent continuous, between the stations of those rows.
+fn knot_line_turn(quilt: &Quilt, angle_tol: f64) -> SplineResult<f64> {
+    let mut most = 0.0_f64;
+    for patch in &quilt.patches {
+        for d in 0..2 {
+            let (Some(space), Some(other)) = (patch.spaces.get(d), patch.spaces.get(1 - d)) else { continue };
+            for (x, m) in interior_knots(space) {
+                if m < space.degree() {
+                    continue;
+                }
+                let tangents = |t: f64, left: bool| -> SplineResult<[Vec3; 2]> {
+                    let [u, v] = if d == 0 { [x, t] } else { [t, x] };
+                    let side = if d == 0 { [left, false] } else { [false, left] };
+                    let by = |du: usize, dv: usize| -> SplineResult<Vec3> {
+                        let row = patch.row_sided(u, v, du, dv, side)?;
+                        Ok(row.iter().fold(Vec3::ZERO, |s, (i, j, c)| s + patch.at(*i, *j) * *c))
+                    };
+                    Ok([by(1, 0)?, by(0, 1)?])
+                };
+                let turn = |t: f64| -> SplineResult<Option<f64>> { Ok(solidcore_nurbs::spline::joint_turn(tangents(t, true)?, tangents(t, false)?)) };
+                let kept = [turn(0.0)?, turn(1.0)?].into_iter().flatten().all(|a| a <= angle_tol);
+                let count = 2 * station_count(other);
+                for i in 1..count {
+                    if let Some(a) = turn(i as f64 / count as f64)?.filter(|_| kept) {
+                        most = most.max(a);
+                    }
+                }
+            }
+        }
+    }
+    Ok(most)
 }
 
 /// A station's rows (module docs), linearised about the patch as it stands:
@@ -2203,6 +2345,13 @@ fn gram(s: &Space, m: usize) -> SplineResult<Vec<Vec<Vec<f64>>>> {
     Ok(g)
 }
 
+/// The energy each free control point has by itself, over the three coordinates: the diagonal of
+/// the patches' `energy`.
+fn own_energies(quilt: &Quilt, energy: &[Vec<(usize, usize, f64)>]) -> Vec<f64> {
+    let entries = energy.iter().enumerate().flat_map(|(p, e)| e.iter().map(move |entry| (p, entry)));
+    entries.filter(|(p, (x, y, _))| x == y && quilt.terms(*p, *x).is_some()).map(|(_, (_, _, e))| 3.0 * e).collect()
+}
+
 /// The free points minimising the weighted rows' squares plus a vanishing multiple of the
 /// patches' energy, the loop's rows held: the normal equations, solved by Cholesky.
 ///
@@ -2211,7 +2360,15 @@ fn gram(s: &Space, m: usize) -> SplineResult<Vec<Vec<Vec<f64>>>> {
 /// point moves alike. Solved about the world origin instead, a fill a metre from it came out
 /// microns from the same fill near it, and millimetres off a kilometre out (the energy that
 /// decides the free points is weak against the rounding of coordinates that large).
-fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>], regularization: f64, origin: Vec3) -> SplineResult<Vec<Vec3>> {
+fn least_squares(
+    quilt: &Quilt,
+    rows: &[Row],
+    energy: &[Vec<(usize, usize, f64)>],
+    energy_scale: f64,
+    regularization: f64,
+    origin: Vec3,
+    (weigh, rounding): (Weigh, &std::cell::Cell<f64>),
+) -> SplineResult<Vec<Vec3>> {
     let dim = 3 * quilt.unknowns;
     let mut a = if quilt.spokes.is_empty() { Normal::new(dim, bandwidth(quilt, rows, energy))? } else { Normal::blocks(block_owners(quilt))? };
     let mut b = vec![0.0; dim];
@@ -2246,13 +2403,7 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
         }
     }
     // The energy decides what the rows leave free; with no rows it is all there is.
-    let energy_trace: f64 = energy
-        .iter()
-        .enumerate()
-        .flat_map(|(p, e)| e.iter().filter(move |(x, y, _)| x == y && quilt.terms(p, *x).is_some()))
-        .map(|(_, _, e)| 3.0 * e)
-        .sum();
-    let lambda = if condition_trace > 0.0 && energy_trace > 0.0 { regularization * condition_trace / energy_trace } else { 1.0 };
+    let lambda = if condition_trace > 0.0 && energy_scale > 0.0 { regularization * condition_trace / energy_scale } else { 1.0 };
     for (p, entries) in energy.iter().enumerate() {
         for &(f, g, e) in entries {
             let Some(xs) = quilt.terms(p, f) else { continue };
@@ -2278,7 +2429,13 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
             }
         }
     }
-    let x = a.solve(b)?;
+    let x = if weigh == Weigh::Sum {
+        let (x, moved) = a.solve_measured(b)?;
+        rounding.set(moved);
+        x
+    } else {
+        a.solve_refined(b)?
+    };
     Ok((0..quilt.unknowns)
         .map(|i| {
             origin
@@ -2545,7 +2702,8 @@ fn joined(quilt: &Quilt, moved: &mut std::collections::BTreeMap<usize, Vec3>, fa
         patch.net.fill(Vec3::ZERO);
     }
     let energy: Vec<Vec<(usize, usize, f64)>> = change.patches.iter().map(|p| energy(p, fairing)).collect::<SplineResult<_>>()?;
-    let by = least_squares(&change, &rows, &energy, JOIN_FAIRING, Vec3::ZERO)?;
+    let sum = own_energies(&change, &energy).iter().sum::<f64>();
+    let by = least_squares(&change, &rows, &energy, sum, JOIN_FAIRING, Vec3::ZERO, (Weigh::Sum, &std::cell::Cell::new(0.0)))?;
     for (v, d) in moved.values_mut().zip(by) {
         *v += d;
     }

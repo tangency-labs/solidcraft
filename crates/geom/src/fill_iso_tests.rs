@@ -613,7 +613,7 @@ fn a_zero_unknown_g0_patch_measures_guides_before_accepting_the_initial_surface(
     let quilt = Quilt::new(&edges, &sides, false, &[Vec::new(), Vec::new()], 1).unwrap();
     assert_eq!(quilt.unknowns, 0);
     let points = [Vec3::new(5.0, 5.0, 3.0)];
-    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }, 1.0).unwrap();
+    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }, 1.0, (Weigh::Sum, &std::cell::Cell::new(0.0))).unwrap();
     assert!((report.point_deviation - 1.0).abs() < 1e-10, "an unsolved guide cannot be reported as zero error");
     assert!((quilt.patches[0].eval(0.5, 0.5, 0, 0).unwrap().z - 2.0).abs() < 1e-10);
     let fill = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap();
@@ -700,6 +700,48 @@ fn a_crowned_fill_has_no_crease_across_its_spokes() {
                     a.normal_deviation.to_degrees()
                 );
             }
+        }
+    }
+}
+
+/// A crowned window in a sphere, whose arcs have a full knot in their middle: the crown leaves no
+/// crease along that line of the one patch (it was 24.7° at crown 0.05 G1, 52.8° at 0.1 G2), and
+/// the middle rises by the crown times the loop's size, the diagonal of its box (G2 it rose by
+/// 0.44 of that). The window is symmetric about the x axis, so the middle is on it, crowned or not;
+/// the box here is the arcs' own, within 1 % of the one of their control points that is used.
+#[test]
+fn a_crowned_window_has_no_crease_at_its_arcs_knots_and_rises_as_asked() {
+    let edges = window();
+    let corner = Vec3::new(R * BETA.det_cos() * ALPHA.det_cos(), R * BETA.det_cos() * ALPHA.det_sin(), R * BETA.det_sin());
+    let crest = R * BETA.det_cos().max(ALPHA.det_cos());
+    let widest = 2.0 * R * ALPHA.det_sin();
+    let size = Vec3::new(crest - corner.x, widest, 2.0 * corner.z).len();
+    for order in 1..=2 {
+        let made = |crown: f64| iso_fill(&edges, &mut sphere_beside(&edges, order), &IsoSpec { crown, ..spec() }).unwrap();
+        let middle = |f: &IsoFill| f.patches[0].surface.eval(0.5, 0.5).unwrap();
+        let plain = middle(&made(0.0));
+        for crown in [0.05, 0.1, 0.3] {
+            let fill = made(crown);
+            assert!(!any_fold(&fill), "G{order} crown {crown} folds");
+            let surface = record(&fill);
+            let normal = |[u, v]: [f64; 2]| {
+                let (_, du, dv) = surface.derivs(u, v).unwrap();
+                du.cross(dv).normalized().unwrap()
+            };
+            let mut crease = 0.0f64;
+            for (side, knots) in fill.patches[0].surface.knots().iter().enumerate() {
+                for knot in knots.iter().filter(|x| **x > 0.0 && **x < 1.0) {
+                    for i in 1..40 {
+                        let at = |x: f64| if side == 0 { [x, i as f64 / 40.0] } else { [i as f64 / 40.0, x] };
+                        let (a, b) = (normal(at(knot - 1e-9)), normal(at(knot + 1e-9)));
+                        crease = crease.max(a.cross(b).len().det_asin().to_degrees());
+                    }
+                }
+            }
+            let rise = middle(&fill).x - plain.x;
+            eprintln!("window G{order} crown {crown}: crease {crease:.4}°, rise {rise:.4} of {:.4}", crown * size);
+            assert!(crease <= 0.05, "G{order} crown {crown}: a crease of {crease}°");
+            assert!((rise / (crown * size) - 1.0).abs() < 0.02, "G{order} crown {crown}: rises {rise}, asked {}", crown * size);
         }
     }
 }
