@@ -983,6 +983,7 @@ fn a_pasted_point_to_point_move_keeps_its_fixed_point_on_the_copied_block() {
 /// - to the post at (80, 20), which is (20, 20) in the part: the block is at x = 20 to 24 and y = 20
 ///   to 23. In the part the copy's corner in the second placement goes to the post as well,
 ///   wherever the paste put it; in the root the one copy's corner does, x = 80 to 84.
+///
 /// Left on the block, the first point measured from where the block already was: no way at all.
 #[test]
 fn a_pasted_point_to_point_move_measures_from_the_copy_in_the_placement_picked() {
