@@ -522,7 +522,7 @@ fn an_edited_plane_about_a_sketch_line_keeps_its_side_and_its_pivot() {
     // Z turned by 30 degrees about the line as it is drawn, through `pivot`.
     let check = |h: &Harness, line: f64, pivot: Vec3, when: &str| {
         let plane = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.0 == id).unwrap().2;
-        let (sin, cos) = line.to_radians().sin_cos();
+        let (sin, cos) = cad_geom::det::sin_cos(line.to_radians());
         let normal = Vec3::new(0.5 * sin, -0.5 * cos, 0.75_f64.sqrt());
         assert!(plane.normal().dist(normal) < 1e-6, "{when}: {:?}, not {normal:?}", plane.normal());
         assert!((pivot - plane.origin).dot(normal).abs() < 1e-6, "{when}: {plane:?} misses {pivot:?}");
