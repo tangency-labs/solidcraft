@@ -1,0 +1,44 @@
+{
+  "en": {
+    "diagnostic.sheet_recognize_fold_on_bend": "Cannot recognise sheet metal: a hem or fold follows a bend at face `{face}` at {point}. This torus face curves in two directions and cannot be unfolded. The solid is unchanged.",
+    "diagnostic.sheet_recognize_skip_all": "The same goes for: {faces}. Pick all of these faces in Skip Faces to leave them out.",
+    "diagnostic.sheet_recognize_skip_one": "Pick this face in Skip Faces to leave it out.",
+    "diagnostic.sheet_recognize_unaccounted_face": "Cannot recognise sheet metal: face `{face}` at {point} is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged."
+  },
+  "ar": {
+    "diagnostic.sheet_recognize_fold_on_bend": "يتعذّر التعرّف على الصفائح المعدنية: توجد حافة مطوية أو طيّة تتبع ثنية عند الوجه `{face}` في {point}. هذا الوجه الحلقي منحنٍ في اتجاهين ولا يمكن فرده. لم يتغيّر المجسّم.",
+    "diagnostic.sheet_recognize_skip_all": "وينطبق الأمر نفسه على: {faces}. لاستبعادها، اختر كل هذه الأوجه في «الأوجه المستبعدة».",
+    "diagnostic.sheet_recognize_skip_one": "لاستبعاده، اختر هذا الوجه في «الأوجه المستبعدة».",
+    "diagnostic.sheet_recognize_unaccounted_face": "يتعذّر التعرّف على الصفائح المعدنية: الوجه `{face}` في {point} لا ينتمي إلى لوح أو ثنية أو لفّة أو حافة صفيحة. لم يتغيّر المجسّم."
+  },
+  "de": {
+    "diagnostic.sheet_recognize_fold_on_bend": "Blech kann nicht erkannt werden: Ein Saum oder eine Falte folgt einer Biegung an Fläche `{face}` bei {point}. Diese Torusfläche ist in zwei Richtungen gekrümmt und kann nicht abgewickelt werden. Der Volumenkörper bleibt unverändert.",
+    "diagnostic.sheet_recognize_skip_all": "Dasselbe gilt für: {faces}. Um sie auszulassen, wählen Sie alle diese Flächen unter „Ausgelassene Flächen“ aus.",
+    "diagnostic.sheet_recognize_skip_one": "Um sie auszulassen, wählen Sie diese Fläche unter „Ausgelassene Flächen“ aus.",
+    "diagnostic.sheet_recognize_unaccounted_face": "Blech kann nicht erkannt werden: Fläche `{face}` bei {point} gehört zu keinem Blechabschnitt, keiner Biegung, keiner Rolle und keiner Blechkante. Der Volumenkörper bleibt unverändert."
+  },
+  "he": {
+    "diagnostic.sheet_recognize_fold_on_bend": "לא ניתן לזהות פח: שפה מקופלת או קיפול ממשיכים כיפוף בפאה `{face}` בנקודה {point}. פאת הטורוס הזו מתעקלת בשני כיוונים ולא ניתן לפרוס אותה. הגוף לא השתנה.",
+    "diagnostic.sheet_recognize_skip_all": "הדבר נכון גם לגבי: {faces}. כדי להשמיט אותן, בחרו את כל הפאות האלה תחת \"פאות לדילוג\".",
+    "diagnostic.sheet_recognize_skip_one": "כדי להשמיט אותה, בחרו את הפאה הזו תחת \"פאות לדילוג\".",
+    "diagnostic.sheet_recognize_unaccounted_face": "לא ניתן לזהות פח: הפאה `{face}` בנקודה {point} אינה שייכת ללוח, לכיפוף, לגלגול או לשפת הפח. הגוף לא השתנה."
+  },
+  "ja": {
+    "diagnostic.sheet_recognize_fold_on_bend": "板金として認識できません: 面 `{face}`({point})で、ヘムまたは折りが曲げに続いています。このトーラス面は2方向に湾曲しているため展開できません。ソリッドは変更されていません。",
+    "diagnostic.sheet_recognize_skip_all": "次の面も同様です: {faces}。これらの面を除外するには、「スキップする面」ですべて選択してください。",
+    "diagnostic.sheet_recognize_skip_one": "この面を除外するには、「スキップする面」で選択してください。",
+    "diagnostic.sheet_recognize_unaccounted_face": "板金として認識できません: 面 `{face}`({point})は、パネル、曲げ、ロール、板の端面のいずれにも該当しません。ソリッドは変更されていません。"
+  },
+  "vi": {
+    "diagnostic.sheet_recognize_fold_on_bend": "Không thể nhận dạng tấm kim loại: một mép gấp hoặc nếp gấp nối tiếp chỗ uốn tại mặt `{face}` ở {point}. Mặt xuyến này cong theo hai hướng và không thể trải phẳng. Khối đặc không thay đổi.",
+    "diagnostic.sheet_recognize_skip_all": "Điều này cũng đúng với: {faces}. Để bỏ các mặt này ra, hãy chọn tất cả trong “Bỏ qua bề mặt”.",
+    "diagnostic.sheet_recognize_skip_one": "Để bỏ mặt này ra, hãy chọn nó trong “Bỏ qua bề mặt”.",
+    "diagnostic.sheet_recognize_unaccounted_face": "Không thể nhận dạng tấm kim loại: mặt `{face}` ở {point} không thuộc tấm phẳng, chỗ uốn, đoạn cuộn hay cạnh tấm nào. Khối đặc không thay đổi."
+  },
+  "zh": {
+    "diagnostic.sheet_recognize_fold_on_bend": "无法识别为钣金:在面 `{face}`({point})处,卷边或折叠紧接着折弯。该圆环面沿两个方向弯曲,无法展开。实体未更改。",
+    "diagnostic.sheet_recognize_skip_all": "以下各面也是如此:{faces}。要排除这些面,请在“跳过的面”中全部选中它们。",
+    "diagnostic.sheet_recognize_skip_one": "要排除该面,请在“跳过的面”中选择它。",
+    "diagnostic.sheet_recognize_unaccounted_face": "无法识别为钣金:面 `{face}`({point})不属于任何平板、折弯、卷曲或板材边缘。实体未更改。"
+  }
+}
