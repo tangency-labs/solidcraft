@@ -325,7 +325,7 @@ fn read_controls(s: &Session, plane: &AnnotationPlane, controls: &ModelControlsP
             ModelControls::Dimension { constraint: constraint.clone() }
         }
     };
-    let (status, _) = s.doc.resolve_model_controls(&s.model, plane, &controls);
+    let status = s.doc.model_controls_status(&s.model, plane, &controls);
     if !matches!(status, Status::Ok) {
         let (word, why, _) = status_words(status);
         return Err(bad(cmd, why.unwrap_or_else(|| format!("the reference is {word}"))));
@@ -466,7 +466,7 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
 /// Where what `controls` names on `plane` stands with the model now. A frame on a size dimension
 /// is lost with what the dimension measures.
 pub(super) fn reference_status(s: &Session, plane: &AnnotationPlane, controls: &ModelControls) -> Status {
-    match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
+    match s.doc.model_controls_status(&s.model, plane, controls) {
         Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
             Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
         }

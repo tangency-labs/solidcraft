@@ -183,32 +183,49 @@ impl LeaderEnd {
     /// The end on face `index` of `body` of a leader put at `near`, in the body's frame: the kernel's
     /// closest point on the face as it is trimmed, and the face's normal there, both exact. None when
     /// the kernel finds no closest point, as on a mesh body.
-    ///
-    /// The kernel copies the whole body for each question, and the view asks for every annotation
-    /// after any change to the design, so an answer is kept ([`LeaderEnds`]) and asked for again only
-    /// for another body, face or point.
     pub fn on_face(body: &solidcraft_kernel::Body, index: usize, near: Vec3) -> Option<LeaderEnd> {
-        if let Some(known) = LEADER_ENDS.with(|ends| ends.borrow_mut().find(body, index, near)) {
-            return known;
-        }
-        let end = Self::ask(body, index, near);
-        // Work told to stop can have found nothing for that alone.
-        let keep = !crate::progress::cancelled();
-        LEADER_ENDS.with(|ends| {
-            let mut ends = ends.borrow_mut();
-            ends.asked += 1;
-            if keep {
-                ends.keep(body, index, near, end);
-            }
-        });
-        end
+        Self::on_faces(body, &[(index, near)]).pop().flatten()
     }
 
-    /// [`LeaderEnd::on_face`], asked of the kernel.
-    fn ask(body: &solidcraft_kernel::Body, index: usize, near: Vec3) -> Option<LeaderEnd> {
-        let at = solidcraft_kernel::point_closest(near, body, solidcraft_kernel::Members::Faces(&[index])).ok()??.to;
-        Some(LeaderEnd { at, normal: body.face_normal_at(index, at).ok().flatten(), face: Some(index) })
+    /// [`LeaderEnd::on_face`] of each face and point of `asked`, in order.
+    ///
+    /// The kernel reads the whole body for each call, and the view asks for every annotation after any
+    /// change to the design. So the ends found are kept ([`LeaderEnds`]), and the others are asked for
+    /// in one call: again only for another body, face or point.
+    pub fn on_faces(body: &solidcraft_kernel::Body, asked: &[(usize, Vec3)]) -> Vec<Option<LeaderEnd>> {
+        let known: Vec<_> = LEADER_ENDS.with(|ends| {
+            let mut ends = ends.borrow_mut();
+            asked.iter().map(|&(index, near)| ends.find(body, index, near)).collect()
+        });
+        let new: Vec<_> = asked.iter().zip(&known).filter(|(_, end)| end.is_none()).map(|(of, _)| *of).collect();
+        let mut found = if new.is_empty() { Vec::new() } else { Self::ask(body, &new) }.into_iter();
+        known.into_iter().map(|end| end.unwrap_or_else(|| found.next().flatten())).collect()
     }
+
+    /// [`LeaderEnd::on_faces`], asked of the kernel and kept.
+    fn ask(body: &solidcraft_kernel::Body, asked: &[(usize, Vec3)]) -> Vec<Option<LeaderEnd>> {
+        let found = body.closest_on_faces_with_normals(asked);
+        // Work told to stop has found nothing for that alone.
+        let stopped = matches!(found, Err(solidcraft_kernel::KernelError::Stopped(_)));
+        let mut found = found.unwrap_or_default().into_iter();
+        LEADER_ENDS.with(|ends| {
+            let mut ends = ends.borrow_mut();
+            ends.calls += 1;
+            let kept = |&(index, near): &(usize, Vec3)| {
+                let end = found.next().flatten().map(|(at, normal)| LeaderEnd { at, normal, face: Some(index) });
+                if !stopped {
+                    ends.keep(body, index, near, end);
+                }
+                end
+            };
+            asked.iter().map(kept).collect()
+        })
+    }
+}
+
+/// The status of an annotation on `face` when its name finds no face, or several.
+fn not_one_face(face: &ModelFace) -> Status {
+    Status::lost(format!("face `{}` is not found as one face", face.name))
 }
 
 /// How many answers [`LeaderEnds`] takes before it lets go of the ones not asked for since it last did:
@@ -220,7 +237,7 @@ type EndAsked = (usize, [u64; 3]);
 /// The answers to the same question on different bodies.
 type EndsFound = HashMap<EndAsked, Vec<(solidcraft_kernel::WeakBodyIdentity, Option<LeaderEnd>)>>;
 
-/// What the kernel answered [`LeaderEnd::on_face`], each for the very body it was asked on: a body
+/// What the kernel answered [`LeaderEnd::on_faces`], each for the very body it was asked on: a body
 /// changed in any way is another one. The bodies are held weakly, so none is kept alive.
 #[derive(Default)]
 struct LeaderEnds {
@@ -229,8 +246,8 @@ struct LeaderEnds {
     count: usize,
     /// The ones before them: used again, one moves to `recent`.
     older: EndsFound,
-    /// How often the kernel was asked.
-    asked: usize,
+    /// How often the kernel was called.
+    calls: usize,
 }
 
 thread_local! {
@@ -269,11 +286,11 @@ impl LeaderEnds {
     }
 }
 
-/// How often this thread has asked the kernel where a leader ends on a face ([`LeaderEnd::on_face`]):
-/// for tests.
+/// How often this thread has called the kernel for where leaders end on a body's faces
+/// ([`LeaderEnd::on_faces`]): for tests.
 #[doc(hidden)]
-pub fn leader_ends_asked() -> usize {
-    LEADER_ENDS.with(|ends| ends.borrow().asked)
+pub fn leader_end_calls() -> usize {
+    LEADER_ENDS.with(|ends| ends.borrow().calls)
 }
 
 /// A datum feature on the model: the drawing datum's content, hosted on a plane.
@@ -537,28 +554,54 @@ impl Document {
         }
     }
 
-    /// Where what `controls` names on `plane` stands with the model now, and where its leader ends
-    /// on the model when it ends on it: an edge's middle (or `along` it), the point of a face nearest
-    /// the picked one. A face not found keeps the picked point.
-    pub fn resolve_model_controls(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> (Status, Option<LeaderEnd>) {
+    /// Where what `controls` names on `plane` stands with the model now, without where its leader ends
+    /// ([`Document::resolve_annotations`]).
+    pub fn model_controls_status(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> Status {
         match controls {
-            ModelControls::Edge { edge, along } => {
-                let (status, at) = self.edge_along(model, edge, *along);
-                (status, at.map(|at| LeaderEnd { at, normal: None, face: None }))
-            }
-            ModelControls::Face { face, at } => match self.point_on_face(model, face, *at) {
-                Some(end) => (Status::Ok, Some(end)),
-                None => {
-                    (Status::lost(format!("face `{}` is not found as one face", face.name)), Some(LeaderEnd { at: *at, normal: None, face: None }))
-                }
-            },
-            ModelControls::Dimension { constraint } => {
-                if plane.sketch.constraints.iter().any(|c| &c.id == constraint) {
-                    (Status::Ok, None)
-                } else {
-                    (Status::lost(format!("dimension `{constraint}` is gone")), None)
-                }
-            }
+            ModelControls::Edge { edge, along } => self.edge_along(model, edge, *along).0,
+            ModelControls::Face { face, .. } if self.finds_one(model, Reference::Face(face)) => Status::Ok,
+            ModelControls::Face { face, .. } => not_one_face(face),
+            ModelControls::Dimension { constraint } if plane.sketch.constraints.iter().any(|c| &c.id == constraint) => Status::Ok,
+            ModelControls::Dimension { constraint } => Status::lost(format!("dimension `{constraint}` is gone")),
         }
+    }
+
+    /// Every frame and datum by its id: where what it controls stands with the model now, and where
+    /// its leader ends on the model when it ends on it: an edge's middle (or `along` it), the point of
+    /// a face nearest the picked one. A face not found keeps the picked point.
+    pub fn resolve_annotations(&self, model: &Model) -> BTreeMap<u64, (Status, Option<LeaderEnd>)> {
+        let all: Vec<(u64, &AnnotationPlane, &ModelControls)> = self
+            .annotations
+            .planes
+            .iter()
+            .flat_map(|plane| {
+                let datums = plane.datums.iter().map(|d| (d.id, &d.controls));
+                datums.chain(plane.frames.iter().map(|f| (f.id, &f.controls))).map(move |(id, controls)| (id, plane, controls))
+            })
+            .collect();
+        // Together, so that the kernel is asked once a body.
+        let faces: Vec<(&ModelFace, Vec3)> = all
+            .iter()
+            .filter_map(|(_, _, controls)| match controls {
+                ModelControls::Face { face, at } => Some((face, *at)),
+                _ => None,
+            })
+            .collect();
+        let mut on_faces = self.points_on_faces(model, &faces).into_iter();
+        let resolved = |(id, plane, controls): (u64, &AnnotationPlane, &ModelControls)| {
+            let found = match controls {
+                ModelControls::Edge { edge, along } => {
+                    let (status, at) = self.edge_along(model, edge, *along);
+                    (status, at.map(|at| LeaderEnd { at, normal: None, face: None }))
+                }
+                ModelControls::Face { face, at } => match on_faces.next().flatten() {
+                    Some(end) => (Status::Ok, Some(end)),
+                    None => (not_one_face(face), Some(LeaderEnd { at: *at, normal: None, face: None })),
+                },
+                ModelControls::Dimension { .. } => (self.model_controls_status(model, plane, controls), None),
+            };
+            (id, found)
+        };
+        all.into_iter().map(resolved).collect()
     }
 }

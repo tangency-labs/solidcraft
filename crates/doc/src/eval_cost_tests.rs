@@ -21984,15 +21984,50 @@ fn many_cosmetic_threads_edited_many_times_hold_no_body_once_the_model_is_droppe
     assert_eq!(held, 0, "{held} of {} bodies are still held after the model and the design are dropped", seen.len());
 }
 
+/// The ends of annotation leaders on one body are asked for in one call, the known ones left out, and each
+/// answer is its own face's and point's: on a rod of radius 20 round z from z = 0 to 50, the wall's straight
+/// out from the axis and the ends' straight above or below, or on their rim.
+#[test]
+fn the_ends_of_annotation_leaders_on_one_body_are_asked_for_in_one_call() {
+    use annotations::{LeaderEnd, leader_end_calls};
+    let rod = kernel::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 50.0).unwrap();
+    let face = |at: [f64; 3]| rod.faces_within(at.into(), 1e-6).unwrap()[0].0;
+    let (wall, top, bottom) = (face([20.0, 0.0, 10.0]), face([0.0, 0.0, 50.0]), face([0.0, 0.0, 0.0]));
+    // The face, the point asked for, the end and the normal there.
+    let asked: [(usize, [f64; 3], [f64; 3], [f64; 3]); 6] = [
+        (wall, [30.0, 0.0, 10.0], [20.0, 0.0, 10.0], [1.0, 0.0, 0.0]),
+        (top, [3.0, 4.0, 70.0], [3.0, 4.0, 50.0], [0.0, 0.0, 1.0]),
+        (wall, [0.0, -5.0, 40.0], [0.0, -20.0, 40.0], [0.0, -1.0, 0.0]),
+        (bottom, [3.0, 4.0, 70.0], [3.0, 4.0, 0.0], [0.0, 0.0, -1.0]),
+        (top, [30.0, 0.0, 60.0], [20.0, 0.0, 50.0], [0.0, 0.0, 1.0]),
+        (wall, [30.0, 0.0, 10.0], [20.0, 0.0, 10.0], [1.0, 0.0, 0.0]),
+    ];
+    let check = |which: &[(usize, [f64; 3], [f64; 3], [f64; 3])], calls: usize| {
+        let before = leader_end_calls();
+        let pairs: Vec<_> = which.iter().map(|(face, near, ..)| (*face, Vec3::from(*near))).collect();
+        let ends = LeaderEnd::on_faces(&rod, &pairs);
+        assert_eq!((ends.len(), leader_end_calls() - before), (which.len(), calls));
+        for (end, (face, near, at, normal)) in ends.into_iter().zip(which) {
+            let end = end.unwrap();
+            assert!(end.face == Some(*face) && end.at.dist(Vec3::from(*at)) < 1e-6, "{near:?} on face {face}: {end:?}, not {at:?}");
+            assert!(end.normal.unwrap().dist(Vec3::from(*normal)) < 1e-9, "{near:?} on face {face}: {end:?}, not {normal:?}");
+        }
+    };
+    check(&asked[2..3], 1);
+    check(&asked, 1);
+    check(&asked, 0);
+    check(&[], 0);
+}
+
 /// The ends of annotation leaders are kept for a bounded number of questions, the ones used last, and no
 /// body is held for them.
 #[test]
 fn the_kept_ends_of_annotation_leaders_are_bounded_and_hold_no_body() {
-    use annotations::{KEPT_ENDS, LeaderEnd, leader_ends_asked};
+    use annotations::{KEPT_ENDS, LeaderEnd, leader_end_calls};
     let asked = |f: &dyn Fn()| {
-        let before = leader_ends_asked();
+        let before = leader_end_calls();
         f();
-        leader_ends_asked() - before
+        leader_end_calls() - before
     };
     let plate = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let held = plate.weak_identity();

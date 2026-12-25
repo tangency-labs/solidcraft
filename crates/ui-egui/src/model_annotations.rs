@@ -220,6 +220,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         return hit;
     }
     let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.evaluation_values() };
+    let resolved = doc.resolve_annotations(&app.session.model);
     let mut all = Vec::new();
     let mut planes = Vec::new();
     for plane in &doc.annotations.planes {
@@ -242,7 +243,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         let to_world = |p: Vec2| frame.map_or(Vec3::new(p.x, p.y, 0.0), |f| f.to_world(p));
         let mut add = |id: u64, kind: Kind, layout: gdt::Result<gdt::Layout>, at: [f64; 2], controls: &ModelControls| {
             let Ok(layout) = layout else { return };
-            let (status, found) = doc.resolve_model_controls(&app.session.model, plane, controls);
+            let Some(&(ref status, found)) = resolved.get(&id) else { return };
             let dimension_lost = matches!(controls, ModelControls::Dimension { constraint } if now.as_ref().is_some_and(|n| n.is_lost(constraint)));
             let lost = plane_lost || dimension_lost || !matches!(status, Status::Ok);
             // A frame on a size dimension points at the feature it sizes: the centre of the

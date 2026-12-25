@@ -1660,7 +1660,7 @@ fn a_frame_on_a_curved_face_ends_in_the_preview_as_it_does_once_placed() {
     // Each box is on the side of the rod its leader ends on, so the rod doesn't hide the sign.
     let (front, top) = (frame("front", [-60.0, 40.0]), frame("top", [20.0, -40.0]));
     let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
-    let looked_up = solidcraft_engine::doc::annotations::leader_ends_asked;
+    let looked_up = solidcraft_engine::doc::annotations::leader_end_calls;
     let (outline, middle): ([f64; 3], [f64; 3]) = ([-10.0, 0.0, 15.0], [0.0, -10.0, 15.0]);
     for (view, frame, end, expected) in [("front", front, middle, "dot"), ("front", front, outline, "arrowhead"), ("top", top, middle, "arrowhead")] {
         look(&mut h, view);
@@ -1684,7 +1684,8 @@ fn a_frame_on_a_curved_face_ends_in_the_preview_as_it_does_once_placed() {
 }
 
 /// The placed annotations' ends are looked up again only for a changed body, however often the design changes:
-/// a change to another body looks up none, one to their own looks up each once, and the arrow follows the face.
+/// a change to another body looks up none, one to their own looks them all up in one call, and the arrow
+/// follows the face.
 #[test]
 fn a_change_to_another_body_looks_up_no_placed_leader_again() {
     let (mut h, plane) = plate_with_a_front_plane();
@@ -1698,8 +1699,8 @@ fn a_change_to_another_body_looks_up_no_placed_leader_again() {
     }
     look(&mut h, "front");
     let ink = solidcraft_theme::Tokens::get().text;
-    let looked_up = solidcraft_engine::doc::annotations::leader_ends_asked;
-    for (name, value, top, asked) in [("other", "20 mm", 10.0, 0), ("height", "30 mm", 30.0, 2), ("other", "15 mm", 30.0, 0)] {
+    let looked_up = solidcraft_engine::doc::annotations::leader_end_calls;
+    for (name, value, top, asked) in [("other", "20 mm", 10.0, 0), ("height", "30 mm", 30.0, 1), ("other", "15 mm", 30.0, 0)] {
         let before = looked_up();
         h.app.run("parameters.change", json!({"name": name, "expression": value})).unwrap();
         look(&mut h, "front");
