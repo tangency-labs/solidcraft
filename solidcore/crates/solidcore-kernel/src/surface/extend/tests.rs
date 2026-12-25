@@ -4551,6 +4551,40 @@ fn a_torus_extended_with_its_ends_apart_runs_on_for_less_than_half_of_the_open_t
     }
 }
 
+/// A quarter cylinder of radius 2 asked 3 round its axis (86 degrees) with its ends apart, past the
+/// 67.5 degrees that are a quarter of the 270 open: 3 long continued `Natural` or `Curvature`, on
+/// the cylinder. A straight run-off (`Tangent`, `Ruled`) goes no farther round than
+/// [`Surface::extended_sides`] turns it, `0.75 PI` long.
+#[test]
+fn a_straight_run_off_with_its_ends_apart_turns_no_farther_round_the_axis() {
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::ZERO, Vec3::Z, Vec3::X);
+    let mut c = Cone::create_canonical(&kk, &pl, 2.0, 2.0, 1.0, false, false).unwrap();
+    c.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 90.0, 1.0))
+        .unwrap();
+    let c = Surface::from(c);
+    let round = [BoxSide::UMin, BoxSide::UMax];
+    for (how, want) in [
+        (Continuity::Natural, 3.0),
+        (Continuity::Curvature, 3.0),
+        (Continuity::Tangent, 0.75 * PI),
+        (Continuity::Ruled, 0.75 * PI),
+    ] {
+        let e = c.extended_sides_apart(&kk, &round, how, 3.0).unwrap();
+        for side in &e.sides[..2] {
+            let (SideExtension::Extended(a) | SideExtension::UpToLimit(a)) = side else {
+                panic!("{how:?}: {:?}", e.sides);
+            };
+            let got = a.enclosure.mid();
+            assert!((got - want).abs() <= 1e-9 * want, "{how:?}: {got}");
+        }
+        if matches!(how, Continuity::Tangent | Continuity::Ruled) {
+            let plain = c.extended_sides(&kk, &round, how, 3.0).unwrap();
+            assert_eq!(e.sides, plain.sides, "{how:?}");
+        }
+    }
+}
+
 /// A torus of radii 20 and 10 over a quarter turn round its axis and from -40 to 50 degrees of its
 /// tube, carried on 14 round the tube both ways, is a B-spline without its label, whose smallest
 /// circle is 20 + 10 cos 130.2 = 13.5. Asked 42 round the axis with its ends apart (177 degrees

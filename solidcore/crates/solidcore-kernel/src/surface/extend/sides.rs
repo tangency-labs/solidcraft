@@ -72,7 +72,8 @@ const NAMING_TRIES: usize = 60;
 pub(super) struct Keeping<'a> {
     /// The source's parameters, a plane's too ([`Surface::extended_sides_keeping_parameters`]).
     pub(super) parameters: bool,
-    /// The two ends of a torus's tube apart ([`Surface::extended_sides_apart`]).
+    /// The surface's two ends apart round its tube and round its axis
+    /// ([`Surface::extended_sides_apart`]).
     pub(super) ends_apart: bool,
     /// The runs round the axis to hold ([`Surface::extended_sides_to_hold`]).
     pub(super) runs: &'a [AxisRun],
@@ -177,8 +178,10 @@ impl Surface {
     /// surface then never comes round to itself, so it has every point once, and a point past a
     /// side is nearer that side round the tube than the other. Round its axis a cone, cylinder,
     /// sphere or torus (a revolved circle arc too) runs on likewise, by `distance` along its least
-    /// circle or a little less than half of the turn left open. Every other side, kind and
-    /// continuity is extended as [`Surface::extended_sides`] extends it.
+    /// circle or a little less than half of the turn left open; not `Tangent` or `Ruled`, which
+    /// ask for a straight run-off: turned on farther, a side would follow the circle as far as
+    /// `Natural` does. Those, and every other side and kind, are extended as
+    /// [`Surface::extended_sides`] extends them.
     ///
     /// # Errors
     ///
@@ -191,7 +194,7 @@ impl Surface {
         distance: f64,
     ) -> Result<ExtendedSides> {
         let keep = Keeping {
-            ends_apart: true,
+            ends_apart: !matches!(how, Continuity::Tangent | Continuity::Ruled),
             ..Keeping::default()
         };
         self.extended_sides_with(k, asked, how, distance, keep)

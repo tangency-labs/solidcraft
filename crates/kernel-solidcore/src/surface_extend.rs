@@ -4490,7 +4490,8 @@ mod tests {
     fn cut_wall_on_its_disc(foot: f64, top: f64, slope: f64) -> Body {
         let profile = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
         let line = vec![Seg2::Line { a: Vec2::new(foot, 0.0), b: Vec2::new(top, 20.0) }];
-        let turned = |angle: f64| crate::revolve_sheet(&profile, std::slice::from_ref(&line), Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, angle).unwrap();
+        let turned =
+            |angle: f64| crate::revolve_sheet(&profile, std::slice::from_ref(&line), Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, angle).unwrap();
         let n = (1.0 + slope * slope).sqrt();
         let across = Plane::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(1.0 / n, 0.0, slope / n), Vec3::Y).unwrap();
         let corners = [[-60.0, -60.0], [60.0, -60.0], [60.0, 60.0], [-60.0, 60.0]].map(|[x, y]| Vec2::new(x, y));
@@ -6065,6 +6066,26 @@ mod tests {
         for mode in CONTINUED {
             curved_strips_meet(&cylinder_strip(FRAC_PI_2), top, Vec3::new(0.0, 10.0, 10.0), Vec3::new(0.0, 10.0, 20.0), mode);
         }
+    }
+
+    /// The cone strip of [`strips_on_a_cylinder_meet_at_each_other`] by itself (radii 10 to 12.5, a
+    /// quarter turn, 5 along its rulings), continued tangent past its ruling at x = 0 by 20, more
+    /// than a quarter of the turn it leaves open: straight along -x, not on round the cone. It runs
+    /// 20 at the ruling's middle (radius 11.25), so 20 * 12.5 / 11.25 at its outer end, in the plane
+    /// of the ruling and -x, and adds 5 * 20.
+    #[test]
+    fn a_cone_continued_tangent_past_its_ruling_runs_flat() {
+        let middle = |r: f64| Vec3::new(r * FRAC_PI_4.det_cos(), r * FRAC_PI_4.det_sin(), 20.0 + (r - 10.0) * 3.0_f64.sqrt());
+        let two = extend_surface(&cylinder_strip(FRAC_PI_2), &[middle(10.0)], &law(30.0, ExtendLimit::Distance(5.0))).unwrap();
+        let f = two.face_at(middle(11.25), 1e-6).unwrap();
+        let strip = crate::surfaces::taken(&two, two.record(), &[(f, false)]).unwrap();
+        let ruling = Vec3::new(0.0, 11.25, 20.0 + 1.25 * 3.0_f64.sqrt());
+        let out = extend_surface(&strip, &[ruling], &with(ExtendMode::Tangent, ExtendLimit::Distance(20.0), true)).unwrap();
+        assert!(crate::validity(&out).ok(), "{:?}", crate::validity(&out));
+        assert!((area(&out) - area(&strip) - 100.0).abs() < 1e-4, "{} vs {}", area(&out), area(&strip));
+        let bb = measure(&out).unwrap().bbox;
+        assert!((bb.min.x + 20.0 * 12.5 / 11.25).abs() < 1e-5, "{bb:?}");
+        assert!(out.face_at(ruling - Vec3::X * 19.0, 1e-5).is_some());
     }
 
     /// The dome trimmed at x = 17 (a trimmed edge, no side of its surface's box): strips off that

@@ -74,7 +74,7 @@
 //! - **round the axis**, no farther than a quarter of the turn the source leaves open (the
 //!   shell's rule for a round, WR-532), so it never laps itself; farther only to hold the runs
 //!   the caller names (**Runs**, below), or for a caller that keeps the ends apart
-//!   ([`apart_reach`]);
+//!   ([`apart_reach`]; not one that asks for a straight run-off, `Tangent` or `Ruled`);
 //! - **along the generator**, never past the cone's apex or the sphere's pole, and never past
 //!   the torus's full turn of its tube; for a caller that keeps the tube's two ends apart
 //!   ([`Surface::extended_sides_apart`]), a little less than half of the turn it leaves open

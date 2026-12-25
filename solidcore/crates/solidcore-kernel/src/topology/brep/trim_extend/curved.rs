@@ -7,10 +7,11 @@
 //! - The picked edge moves `distance` outward across the surface: to its geodesic offset
 //!   ([`geodesic_offset`](crate::curve::geodesic_offset::geodesic_offset)), each point the end of
 //!   the geodesic of length `distance` that leaves the edge square to it, away from the face (the
-//!   side the face's outer loop does not wind round, its winding the kernel's [`compute_loop_orientation_3d`]). An edge is offset piece
-//!   by piece between its knots (a rational circle's quarters, a cubic's simple knots: the
-//!   offset's interpolant converges slowly across any of them); one whose pieces' offsets do
-//!   not meet (a corner within the edge) is refused.
+//!   side the face's outer loop does not wind round, its winding the kernel's
+//!   [`compute_loop_orientation_3d`]). An edge is offset piece by piece between its knots (a
+//!   rational circle's quarters, a cubic's simple knots: the offset's interpolant converges
+//!   slowly across any of them); one whose pieces' offsets do not meet (a corner within the
+//!   edge) is refused.
 //! - Each neighbouring edge is carried on to where it meets the moved edge, itself carried on past
 //!   its ends, each along the geodesic leaving it along its own direction there: the moved
 //!   edge's end where the neighbour touches it, else where the neighbour crosses the moved edge,
@@ -652,7 +653,9 @@ fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
 /// Round its axis a cone, cylinder, sphere or torus is kept apart so too, and runs on as far as
 /// `distance` takes it on its smallest circle: a corner on a circle near the axis lies much farther
 /// round than the distance measured at the side's middle, and a line that does not reach its corner
-/// would be left for a geodesic without a word.
+/// would be left for a geodesic without a word. Asked for a straight run-off (`Tangent`, `Ruled`)
+/// it is not turned farther than [`Surface::extended_sides`] turns it: past that the caller's flat
+/// extension stands.
 fn grown(
     k: &Kernel,
     s: &Surface,
