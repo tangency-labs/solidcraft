@@ -1,7 +1,7 @@
 //! The dimension a chain of variables closes with.
 
 use super::refusal::name_refusal;
-use super::{ClosingRefusal, Equation, EquationKind, Limit, Range, Requirement, Variable, Violation};
+use super::{ClosingRefusal, Equation, EquationKind, Place, Range, Requirement, Undecided, Variable, Violation};
 
 /// A dimension that results from others, such as a gap.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,8 +18,12 @@ pub struct ClosingDimension {
 pub struct Closing {
     /// With every variable at its nominal value.
     pub nominal: f64,
-    /// The worst case: every variable free between its limits.
+    /// The worst case: every variable free between its limits. No variables take the closing
+    /// dimension past it.
     pub range: Range,
+    /// Values some variables within their limits do take, inside `range` and equal to it where the
+    /// worst case is known exactly. An equation that searches for it may stop with a gap.
+    pub reached: Range,
     /// How far the computed numbers may be from the exact ones for the decimals typed in.
     pub rounding: f64,
     /// One entry a variable the equation names, in the order it first names them.
@@ -31,13 +35,16 @@ pub struct Closing {
 pub struct Influence {
     /// The variable's index in the study.
     pub variable: usize,
-    /// How far the closing dimension moves for each mm of the variable.
+    /// How far the closing dimension moves for each mm of the variable, or each radian of an angle.
     pub sensitivity: f64,
-    /// The variable's limit at which the closing dimension is lowest. It is highest at the other.
-    pub min_at: Limit,
-    /// How far the variable moves the closing dimension from nominal to its minimum.
+    /// Where the variable is when the closing dimension is lowest.
+    pub min_at: Place,
+    /// Where the variable is when the closing dimension is highest.
+    pub max_at: Place,
+    /// How far the variable moves the closing dimension from nominal to its minimum: its own part
+    /// of a sum, or what it does alone where the equation is not a sum.
     pub to_min: f64,
-    /// How far the variable moves the closing dimension from nominal to its maximum.
+    /// The same towards its maximum.
     pub to_max: f64,
 }
 
@@ -48,6 +55,16 @@ pub struct ClosingResult {
     /// The limits of the requirement that the worst case passes: none, one or both, the lower one
     /// first. Always empty without a requirement.
     pub violations: Vec<Violation>,
+    /// The limits neither proved kept nor shown passed, the lower one first.
+    pub undecided: Vec<Undecided>,
+}
+
+impl ClosingResult {
+    /// Whether every limit of the requirement is proved kept. True without a requirement.
+    #[must_use]
+    pub fn satisfied(&self) -> bool {
+        self.violations.is_empty() && self.undecided.is_empty()
+    }
 }
 
 impl ClosingDimension {
@@ -60,7 +77,7 @@ impl ClosingDimension {
 
     pub(super) fn evaluate(&self, variables: &[Variable]) -> Result<ClosingResult, ClosingRefusal> {
         let closing = self.equation.closing(variables)?;
-        let violations = self.requirement.map_or_else(Vec::new, |r| r.violations(&closing));
-        Ok(ClosingResult { closing, violations })
+        let (violations, undecided) = self.requirement.map_or_else(Default::default, |r| r.judge(&closing));
+        Ok(ClosingResult { closing, violations, undecided })
     }
 }

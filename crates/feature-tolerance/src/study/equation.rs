@@ -1,7 +1,9 @@
 //! How variables make up a closing dimension. Each kind is a file of its own.
 
+mod chain;
 mod linear;
 
+pub use chain::{Chain, Direction, Link, MAX_CHAIN_VARIABLES, MAX_LINKS, Measure, Motion};
 pub use linear::{Linear, MAX_TERMS, Term};
 
 use super::{Closing, ClosingRefusal, Variable};
@@ -19,12 +21,15 @@ pub trait EquationKind {
 pub enum Equation {
     /// A sum of variables, each with a coefficient.
     Linear(Linear),
+    /// A run of shifts and turns, in a plane or in space, and a length read at its end.
+    Chain(Chain),
 }
 
 impl Equation {
     fn kind(&self) -> &dyn EquationKind {
         match self {
             Self::Linear(linear) => linear,
+            Self::Chain(chain) => chain,
         }
     }
 }

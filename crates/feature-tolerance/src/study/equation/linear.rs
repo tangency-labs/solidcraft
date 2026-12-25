@@ -3,7 +3,7 @@
 use cad_geom::linear_range::{self, Input, linear_range};
 
 use super::EquationKind;
-use crate::study::{Closing, ClosingRefusal, Influence, Limit, Range, Variable};
+use crate::study::{Closing, ClosingRefusal, Influence, Limit, Place, Range, Unit, Variable};
 
 /// Most terms of one equation.
 pub const MAX_TERMS: usize = 256;
@@ -32,8 +32,9 @@ impl EquationKind for Linear {
             _ => return Err(ClosingRefusal::TooManyTerms),
         }
         for (term, t) in self.terms.iter().enumerate() {
-            if t.variable >= variables.len() {
-                return Err(ClosingRefusal::NoSuchVariable { term });
+            let variable = variables.get(t.variable).ok_or(ClosingRefusal::NoSuchVariable { term })?;
+            if variable.unit != Unit::Millimetre {
+                return Err(ClosingRefusal::TermNotLength { term });
             }
             if !t.coefficient.is_finite() || t.coefficient == 0.0 {
                 return Err(ClosingRefusal::Coefficient { term });
@@ -46,16 +47,21 @@ impl EquationKind for Linear {
         Ok(Closing {
             nominal: range.nominal,
             range: Range { min: range.min, max: range.max },
+            reached: Range { min: range.min, max: range.max },
             rounding: range.rounding,
             influences: range
                 .shares
                 .iter()
-                .map(|share| Influence {
-                    variable: share.input,
-                    sensitivity: share.coefficient,
-                    min_at: if share.coefficient < 0.0 { Limit::Upper } else { Limit::Lower },
-                    to_min: share.to_min,
-                    to_max: share.to_max,
+                .map(|share| {
+                    let (low, high) = if share.coefficient < 0.0 { (Limit::Upper, Limit::Lower) } else { (Limit::Lower, Limit::Upper) };
+                    Influence {
+                        variable: share.input,
+                        sensitivity: share.coefficient,
+                        min_at: Place::At(low),
+                        max_at: Place::At(high),
+                        to_min: share.to_min,
+                        to_max: share.to_max,
+                    }
                 })
                 .collect(),
         })

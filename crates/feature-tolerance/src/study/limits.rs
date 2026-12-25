@@ -31,6 +31,15 @@ impl Limits {
     }
 }
 
+/// Where a variable is when a closing dimension is at its lowest or highest.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Place {
+    /// At one of its limits.
+    At(Limit),
+    /// Between its limits, at this size: a turned arm reaches farthest where it points straight.
+    Inside(f64),
+}
+
 /// The lowest and the highest value something takes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Range {

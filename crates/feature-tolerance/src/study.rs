@@ -6,13 +6,16 @@
 //! carry a [`Requirement`]. [`evaluate`] gives each closing dimension's nominal value and worst
 //! case, checks both limits of its requirement and names the variables behind each violated one.
 //!
-//! Every length is in mm. Variables are named by their index here; names are for messages.
+//! A limit is met only when that is proved: one that is neither proved kept nor shown passed is
+//! [`Undecided`].
+//!
+//! Every length is in mm and every angle in degrees, sensitivities to an angle in mm per radian. Variables are named by their index here; names are for messages.
 //!
 //! # Adding to a study
 //!
 //! Each addition is a file of its own and touches one line here or in [`equation`]:
 //!
-//! - **An equation kind** (an angle, a path in space): a file under `study/equation/` with a type
+//! - **An equation kind** (a closed loop): a file under `study/equation/` with a type
 //!   that implements [`EquationKind`], and one variant of [`Equation`]. A [`Closing`] is all that
 //!   [`evaluate`] and the requirement check read, so neither changes.
 //! - **A process kind, a temperature** or anything else about a variable: a module beside
@@ -30,12 +33,13 @@ mod refusal;
 mod requirement;
 mod variable;
 
+pub use cad_geom::limited_chain::Unit;
 pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};
-pub use equation::{Equation, EquationKind, Linear, Term};
-pub use limits::{Limit, Limits, Range};
+pub use equation::{Chain, Direction, Equation, EquationKind, Linear, Link, Measure, Motion, Term};
+pub use limits::{Limit, Limits, Place, Range};
 pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, row, shown};
-pub use requirement::{Cause, Requirement, RequirementRefusal, Violation};
-pub use variable::Variable;
+pub use requirement::{Cause, Requirement, RequirementRefusal, Undecided, Violation};
+pub use variable::{MAX_ANGLE, Variable};
 
 /// Most variables of one study.
 pub const MAX_VARIABLES: usize = 256;
