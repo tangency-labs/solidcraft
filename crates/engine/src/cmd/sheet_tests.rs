@@ -15906,9 +15906,21 @@ fn a_flange_moved_to_another_sheet_is_a_new_pick_there() {
     });
     // On A the long wall's end is free at (-300, 202); on B that wall covers the corner.
     let [[long_a, short_a], [long_b, short_b]] = walls;
+    let on_b = long_b.split(':').next().unwrap().to_string();
     for (covering, covered) in [(short_a, long_a), (long_b, short_b)] {
         run(&mut s, "sheet.corner_join", json!({"covering": covering, "covered": covered, "kind": "full_overlap"}));
     }
+    // An edge free on both, the long wall's far edge: the body alone moves the flange to it on B.
+    let mut free = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut flange = end_flange([0.0, 202.0, 21.0]);
+    flange["body"] = json!("A");
+    run(&mut free, "sheet.flange", flange);
+    let id = free.doc.features.last().unwrap().id;
+    run(&mut free, "timeline.edit", json!({"feature": id, "set": {"body": "B"}}));
+    assert!(free.model.results.iter().all(|r| r.error.is_none()), "{:?}", free.model.results);
+    let names = &free.doc.feature(id).unwrap().edge_names;
+    assert!(names.len() == 1 && names[0].contains(&on_b), "{names:?} is not on {on_b}");
+
     let mut flange = end_flange([-300.0, 202.0, 11.5]);
     flange["body"] = json!("A");
     run(&mut s, "sheet.flange", flange.clone());
