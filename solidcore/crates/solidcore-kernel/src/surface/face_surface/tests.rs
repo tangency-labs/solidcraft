@@ -439,6 +439,12 @@ fn a_ball_patch_is_certified_on_its_sphere() {
 /// points (1, 0), (1, 1/2), (3/4, 3/4), (1/2, 1), (0, 1) with weights 1, 1/sqrt 2, 2/3, 1/sqrt 2, 1;
 /// along v a quarter meridian as a quadratic of weights 1, 1, 2, both exact.
 fn octant(centre: [f64; 3], radius: f64) -> Vec<Vec<[f64; 4]>> {
+    quarter_cap(centre, radius, 1.0)
+}
+
+/// [`octant`] cut off at the colatitude whose half has the tangent `t`: the meridian's arc has the
+/// control points (0, 1), (t, 1) and (2 t, 1 - t^2) / (1 + t^2), weights 1, 1, 1 + t^2, exact.
+fn quarter_cap(centre: [f64; 3], radius: f64, t: f64) -> Vec<Vec<[f64; 4]>> {
     let s2 = core::f64::consts::FRAC_1_SQRT_2;
     let turn = [
         ([1.0, 0.0], 1.0),
@@ -447,7 +453,12 @@ fn octant(centre: [f64; 3], radius: f64) -> Vec<Vec<[f64; 4]>> {
         ([0.5, 1.0], s2),
         ([0.0, 1.0], 1.0),
     ];
-    let meridian = [(0.0, 1.0, 1.0), (1.0, 1.0, 1.0), (1.0, 0.0, 2.0)];
+    let w = 1.0 + t * t;
+    let meridian = [
+        (0.0, 1.0, 1.0),
+        (t, 1.0, 1.0),
+        (2.0 * t / w, (1.0 - t * t) / w, w),
+    ];
     turn.iter()
         .map(|&([x, y], wu)| {
             meridian
@@ -552,6 +563,38 @@ fn a_net_near_a_ball_or_past_a_corner_is_no_ball_patch() {
     )
     .unwrap();
     assert!(recognise_ball_patch(&k, &cap, domain, &[])
+        .unwrap()
+        .is_none());
+}
+
+/// A shallow piece of a ball, a hundredth of a radian from its pole to its far side, is read as its
+/// ball. A net as good as flat is not: its far corners stand a billionth over the pole's tangent
+/// plane, which puts a sphere of radius 5e10 through them, and the certificate allows for 0.02 at
+/// that size, so the bump of 0.01 in the middle of its far side passed for a ball's.
+#[test]
+fn a_shallow_ball_is_read_and_a_net_as_good_as_flat_is_not() {
+    let k = k();
+    let centre = [3.0, -4.0, 5.0];
+    let cap = bezier_patch(quarter_cap(centre, 5.0, 0.005));
+    let Some(Record::BallPatch { center, radius }) =
+        recognise_ball_patch(&k, &cap, UNIT_BOX, &[]).unwrap()
+    else {
+        panic!("no ball");
+    };
+    assert!((radius - 5.0).abs() < 1e-8, "{radius}");
+    let off = Vec3::from_array(center) - Vec3::from_array(centre);
+    assert!(off.length() < 1e-8, "{center:?}");
+
+    // the octant's rows drawn out flat: 5 and 10 from the pole, the far corners 1e-9 up
+    let mut flat = octant([0.0; 3], 5.0);
+    for (i, row) in flat.iter_mut().enumerate() {
+        let far = row[2];
+        let bump = if i == 2 { 0.01 } else { 0.0 };
+        row[0] = [0.0, 0.0, 0.0, 1.0];
+        row[1][2] = 0.0;
+        row[2] = [2.0 * far[0], 2.0 * far[1], (1e-9 + bump) * far[3], far[3]];
+    }
+    assert!(recognise_ball_patch(&k, &bezier_patch(flat), UNIT_BOX, &[])
         .unwrap()
         .is_none());
 }
