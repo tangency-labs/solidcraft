@@ -2,6 +2,8 @@
   "en": {
     "cmd.config.scoped_edit": "Edit in Configurations",
     "config.scope.all": "All Configurations",
+    "config.scope.design": "This Design Only",
+    "config.scope.names_value": "Type only the value to give it to configurations. To name it as well, choose This Design Only.",
     "config.scope.specify": "Specify Configurations...",
     "config.scope.suppress_this": "Suppress (This Configuration)",
     "config.scope.this": "This Configuration",
@@ -19,6 +21,8 @@
   "ar": {
     "cmd.config.scoped_edit": "تعديل في التكوينات",
     "config.scope.all": "كل التكوينات",
+    "config.scope.design": "هذا التصميم فقط",
+    "config.scope.names_value": "اكتب القيمة وحدها لتطبيقها على التكوينات. لتسميتها أيضًا، اختر «هذا التصميم فقط».",
     "config.scope.specify": "تحديد التكوينات...",
     "config.scope.suppress_this": "تعطيل (هذا التكوين)",
     "config.scope.this": "هذا التكوين",
@@ -36,6 +40,8 @@
   "he": {
     "cmd.config.scoped_edit": "עריכה בתצורות",
     "config.scope.all": "כל התצורות",
+    "config.scope.design": "תכן זה בלבד",
+    "config.scope.names_value": "הקלידו רק את הערך כדי להחיל אותו על תצורות. כדי לתת לו גם שם, בחרו \"תכן זה בלבד\".",
     "config.scope.specify": "בחירת תצורות...",
     "config.scope.suppress_this": "השבתה (תצורה זו)",
     "config.scope.this": "תצורה זו",
@@ -53,6 +59,8 @@
   "ja": {
     "cmd.config.scoped_edit": "構成を指定して編集",
     "config.scope.all": "すべての構成",
+    "config.scope.design": "このデザインのみ",
+    "config.scope.names_value": "構成に適用するには値だけを入力してください。名前も付ける場合は「このデザインのみ」を選択してください。",
     "config.scope.specify": "構成を指定...",
     "config.scope.suppress_this": "抑制 (この構成)",
     "config.scope.this": "この構成",
@@ -70,6 +78,8 @@
   "vi": {
     "cmd.config.scoped_edit": "Sửa trong các cấu hình",
     "config.scope.all": "Tất cả cấu hình",
+    "config.scope.design": "Chỉ thiết kế này",
+    "config.scope.names_value": "Chỉ nhập giá trị để áp dụng cho các cấu hình. Để đặt cả tên, hãy chọn Chỉ thiết kế này.",
     "config.scope.specify": "Chọn cấu hình...",
     "config.scope.suppress_this": "Bỏ kích hoạt (Cấu hình này)",
     "config.scope.this": "Cấu hình này",
@@ -87,6 +97,8 @@
   "zh": {
     "cmd.config.scoped_edit": "在配置中编辑",
     "config.scope.all": "所有配置",
+    "config.scope.design": "仅此设计",
+    "config.scope.names_value": "要应用到配置，请只输入数值。如需同时命名，请选择“仅此设计”。",
     "config.scope.specify": "指定配置...",
     "config.scope.suppress_this": "抑制（此配置）",
     "config.scope.this": "此配置",
@@ -104,6 +116,8 @@
   "de": {
     "cmd.config.scoped_edit": "In Konfigurationen bearbeiten",
     "config.scope.all": "Alle Konfigurationen",
+    "config.scope.design": "Nur diese Konstruktion",
+    "config.scope.names_value": "Nur den Wert eingeben, um ihn Konfigurationen zuzuweisen. Um ihn auch zu benennen, Nur diese Konstruktion wählen.",
     "config.scope.specify": "Konfigurationen auswählen...",
     "config.scope.suppress_this": "Unterdrücken (diese Konfiguration)",
     "config.scope.this": "Diese Konfiguration",
@@ -121,6 +135,8 @@
   "ko": {
     "cmd.config.scoped_edit": "구성에서 편집",
     "config.scope.all": "모든 구성",
+    "config.scope.design": "이 디자인만",
+    "config.scope.names_value": "구성에 적용하려면 값만 입력하세요. 이름도 지정하려면 '이 디자인만'을 선택하세요.",
     "config.scope.specify": "구성 지정...",
     "config.scope.suppress_this": "비활성화 (이 구성)",
     "config.scope.this": "이 구성",

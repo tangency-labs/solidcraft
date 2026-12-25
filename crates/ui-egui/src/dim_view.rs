@@ -191,8 +191,8 @@ pub(super) struct Edit {
     naming: Option<name_prompt::Naming>,
     /// A selection value was explicitly requested, even with persistent dimensions hidden.
     show_when_hidden: bool,
-    scope: solidcraft_engine::doc::config::ConfigEditScope,
-    scope_explicit: bool,
+    /// The configurations the value goes to, as chosen beside it. None: the design alone.
+    scope: Option<solidcraft_engine::doc::config::ConfigEditScope>,
 }
 
 /// A new [`Edit::opened`].
@@ -573,8 +573,7 @@ fn open_draft(param: String, expr: String, draft: DimensionDraft) {
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
-            scope: Default::default(),
-            scope_explicit: false,
+            scope: None,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -622,8 +621,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
-            scope: Default::default(),
-            scope_explicit: false,
+            scope: None,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -1354,6 +1352,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
         return true;
     };
     let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
+    let scope = crate::browser::config_scope_start(app, &param);
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
             param,
@@ -1377,8 +1376,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
-            scope: Default::default(),
-            scope_explicit: false,
+            scope,
         })
     });
     true
@@ -1528,6 +1526,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
             }
         },
     };
+    let scope = crate::browser::config_scope_start(app, &param);
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
             param,
@@ -1551,8 +1550,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
             opened: next_opened(),
             naming: None,
             show_when_hidden,
-            scope: Default::default(),
-            scope_explicit: false,
+            scope,
         })
     });
     true
@@ -1585,8 +1583,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
-            scope: Default::default(),
-            scope_explicit: false,
+            scope: None,
         })
     });
 }
@@ -1719,13 +1716,28 @@ fn dimension_value_or_definition(
 /// The window's value with its changed parameter rows (#16319): the parameters first, in one
 /// `parameters.change` (the command Change Parameters uses), then the value as OK applies it
 /// alone, unless it is the expression the dimension already has. One undo step takes both back;
-/// when either is refused the design goes back to the checkpoint taken first.
+/// when either is refused the design goes back to the checkpoint taken first. With configurations
+/// chosen beside the value, each row and the value go to those ([`scoped_change`]).
 fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, String> {
+    let renames = solidcraft_engine::doc::expr::definition(&e.expr).is_some();
+    // The value first: one that no configuration can take is refused before a row changes.
+    let (command, value) = scoped_change(app, value_change(app, &e.param, &e.expr), renames, e.scope.as_ref())?;
+    let scoped = command != "parameters.change";
     let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
     let unchanged = e.driven.is_none() && app.session.doc.param(&e.param).is_some_and(|p| p.expr.trim() == e.expr.trim());
-    let result = app.run("parameters.change", json!({"changes": changes})).map_err(|err| shown_error("parameters.change", &err)).and_then(|_| {
-        if unchanged {
+    let rows = if scoped {
+        changes.into_iter().try_for_each(|(name, expression)| {
+            let (command, row) = scoped_change(app, json!({"name": name, "expression": expression}), false, e.scope.as_ref())?;
+            app.run(command, row).map(|_| ()).map_err(|err| shown_error(command, &err))
+        })
+    } else {
+        app.run("parameters.change", json!({"changes": changes})).map(|_| ()).map_err(|err| shown_error("parameters.change", &err))
+    };
+    let result = rows.and_then(|()| {
+        if scoped {
+            app.run(command, value).map_err(|err| shown_error(command, &err))
+        } else if unchanged {
             Ok(json!({}))
         } else if let Some(constraint) = &e.driven {
             make_driving(app, constraint, &e.expr)
@@ -1791,26 +1803,27 @@ fn value_change(app: &SolveApp, param: &str, typed: &str) -> serde_json::Value {
 
 /// The command, and its parameters, for `change` (a `parameters.change` of one parameter) in the
 /// configurations chosen beside the value (`scope`), or in the design alone when none was chosen.
-/// Text that also names the parameter (`renames`) has no value for one configuration.
+/// Text that also names the parameter (`renames`) has no value for a configuration: refused.
 pub(crate) fn scoped_change(
     app: &SolveApp,
     change: serde_json::Value,
     renames: bool,
-    scope: &solidcraft_engine::doc::config::ConfigEditScope,
-    scope_explicit: bool,
-) -> (&'static str, serde_json::Value) {
-    use solidcraft_engine::doc::config::ConfigEditScope;
-    let chosen = scope_explicit || !matches!(scope, ConfigEditScope::AllConfigurations);
-    if renames || !chosen || app.session.doc.configs.rows.is_empty() {
-        return ("parameters.change", change);
+    scope: Option<&solidcraft_engine::doc::config::ConfigEditScope>,
+) -> Result<(&'static str, serde_json::Value), String> {
+    let Some(scope) = scope.filter(|_| !app.session.doc.configs.rows.is_empty()) else {
+        return Ok(("parameters.change", change));
+    };
+    if renames {
+        return Err(tr!("config.scope.names_value").to_string());
     }
-    ("config.scoped_edit", json!({ "param": change["name"], "expression": change["expression"], "scope": scope }))
+    Ok(("config.scoped_edit", json!({ "param": change["name"], "expression": change["expression"], "scope": scope })))
 }
 
 /// A value whose `parameters.change` computes off the window thread (#29138): its box waits,
 /// closed, for the outcome of the operation `serial` ([`heavy_finished`]).
 pub(crate) struct Waiting {
     serial: u64,
+    command: &'static str,
     edit: Edit,
 }
 
@@ -1819,8 +1832,8 @@ pub(crate) struct Waiting {
 /// meanwhile, that box keeps the keyboard and the refusal shows in the status line.
 pub(crate) fn heavy_finished(app: &mut SolveApp, serial: u64, result: &Result<serde_json::Value, String>) {
     let Some(at) = app.dim_waiting.iter().position(|w| w.serial == serial) else { return };
-    let edit = app.dim_waiting.remove(at).edit;
-    match result.clone().map_err(|err| shown_error("parameters.change", &err)) {
+    let Waiting { command, edit, .. } = app.dim_waiting.remove(at);
+    match result.clone().map_err(|err| shown_error(command, &err)) {
         Err(err) if editing() => app.set_status(err, true),
         result => answered(app, edit, result),
     }
@@ -3043,8 +3056,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
-            scope: Default::default(),
-            scope_explicit: false,
+            scope: crate::browser::config_scope_start(app, param),
         })
     });
 }
@@ -3463,6 +3475,12 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         name_line(ui);
                         false
                     };
+                    // Above the value: the names suggested for it are listed right under it.
+                    let choice = if e.sheet.is_none() && e.draft.is_none() && e.driven.is_none() {
+                        crate::browser::config_scope_selector(app, ui, "dim_view_config_scope", &mut e.scope)
+                    } else {
+                        Default::default()
+                    };
                     if !e.owned {
                         // The whole value is selected before the field reads its state, every frame
                         // until the person takes it over, so typing replaces it (#11204). Only on the
@@ -3512,14 +3530,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     if completed {
                         e.selection = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range());
                     }
-                    let scope_before = e.scope.clone();
-                    let has_scope = e.sheet.is_none()
-                        && e.draft.is_none()
-                        && e.driven.is_none()
-                        && crate::browser::config_scope_selector(app, ui, "dim_view_config_scope", &mut e.scope);
-                    let scope_popup_open = has_scope && egui::Popup::is_any_open(ctx);
-                    if has_scope && e.scope != scope_before {
-                        e.scope_explicit = true;
+                    if choice.picked {
                         r.request_focus();
                     }
                     if let Some(live) = e.live.as_mut() {
@@ -3567,7 +3578,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         // leaves the keyboard focus to the menu.
                     } else if e.fresh > 0
                         || on_pad
-                        || scope_popup_open
+                        || choice.busy
                         // The click that places a value being typed lands where the value is to
                         // go, which with Automatic placement is not under its box (#29994): it
                         // places the value, it does not close it. Only a click: Tab also takes
@@ -3585,7 +3596,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                             && pointer_pos.is_some_and(over_orientation_control)
                             && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_released()))
                     {
-                        if !scope_popup_open && !r.has_focus() {
+                        if !choice.busy && !r.has_focus() {
                             r.request_focus();
                         }
                     } else if e.live.is_none() && lost_or_outside_press && left_click_outside {
@@ -3729,13 +3740,17 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                 // parameter table's change does (#29138): the box waits, closed, for the outcome.
                 let serial = crate::operations::serial();
                 let renames = solidcraft_engine::doc::expr::definition(&submitted).is_some();
-                let (cmd_id, change) = scoped_change(app, value_change(app, &e.param, &submitted), renames, &e.scope, e.scope_explicit);
-                let result = app.run_heavy_as(cmd_id, change, serial);
-                if app.heavy_waiting(serial) {
-                    app.dim_waiting.push(Waiting { serial, edit: e });
-                    return;
+                match scoped_change(app, value_change(app, &e.param, &submitted), renames, e.scope.as_ref()) {
+                    Err(refused) => Err(refused),
+                    Ok((command, change)) => {
+                        let result = app.run_heavy_as(command, change, serial);
+                        if app.heavy_waiting(serial) {
+                            app.dim_waiting.push(Waiting { serial, command, edit: e });
+                            return;
+                        }
+                        result.map_err(|err| shown_error(command, &err))
+                    }
                 }
-                result.map_err(|err| shown_error(cmd_id, &err))
             };
             answered(app, e, result);
         }
@@ -4446,34 +4461,35 @@ mod tests {
         }
     }
 
-    /// A value typed with a choice of configurations goes to those; one typed without a choice, or
-    /// that names the parameter, changes the design as before.
+    /// A value typed with configurations chosen goes to those; with none chosen it changes the
+    /// design alone. Text that names the parameter too is refused for configurations.
     #[test]
     fn a_typed_value_goes_to_the_chosen_configurations() {
         use solidcraft_engine::doc::config::ConfigEditScope;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.run("parameters.add", json!({"name": "W", "expression": "10 mm"})).unwrap();
-        let sent = |app: &SolveApp, typed: &str, scope: &ConfigEditScope, explicit: bool| {
+        let sent = |app: &SolveApp, typed: &str, scope: Option<&ConfigEditScope>| {
             let renames = solidcraft_engine::doc::expr::definition(typed).is_some();
-            scoped_change(app, value_change(app, "W", typed), renames, scope, explicit)
+            scoped_change(app, value_change(app, "W", typed), renames, scope)
         };
         let this = ConfigEditScope::ThisConfiguration;
-        assert_eq!(sent(&app, "20", &this, true).0, "parameters.change", "no configurations");
+        assert_eq!(sent(&app, "20", Some(&this)).unwrap().0, "parameters.change", "no configurations");
         app.run("config.row", json!({"name": "Small"})).unwrap();
         app.run("config.row", json!({"name": "Big", "from": "Small"})).unwrap();
         app.run("config.activate", json!({"row": "Small"})).unwrap();
         let all = ConfigEditScope::AllConfigurations;
-        assert_eq!(sent(&app, "20", &all, false).0, "parameters.change", "nothing chosen");
-        assert_eq!(sent(&app, "Width = 20", &this, true).0, "parameters.change", "names the parameter");
-        assert_eq!(sent(&app, "20", &all, true).0, "config.scoped_edit");
+        assert_eq!(sent(&app, "20", None).unwrap().0, "parameters.change", "the design alone");
+        assert_eq!(sent(&app, "Width = 20", None).unwrap().0, "parameters.change", "the design alone, renamed");
+        assert!(sent(&app, "Width = 20", Some(&this)).is_err(), "names the parameter");
+        assert_eq!(sent(&app, "20", Some(&all)).unwrap().0, "config.scoped_edit");
         let value = |app: &SolveApp| app.session.doc.param_values().0["W"].v;
-        let (command, params) = sent(&app, "20", &this, true);
+        let (command, params) = sent(&app, "20", Some(&this)).unwrap();
         app.run(command, params).unwrap();
         assert_eq!(value(&app), 20.0);
         app.run("config.activate", json!({"row": "Big"})).unwrap();
         assert_eq!(value(&app), 10.0);
         let small = app.session.doc.configs.rows.iter().find(|r| r.name == "Small").unwrap().id;
-        let (command, params) = sent(&app, "30", &ConfigEditScope::Specify { rows: vec![small] }, true);
+        let (command, params) = sent(&app, "30", Some(&ConfigEditScope::Specify { rows: vec![small] })).unwrap();
         app.run(command, params).unwrap();
         assert_eq!(value(&app), 10.0);
         app.run("config.activate", json!({"row": "Small"})).unwrap();

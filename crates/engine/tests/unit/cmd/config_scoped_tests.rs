@@ -163,3 +163,40 @@ fn a_folder_suppressed_in_part_is_refused_for_some_configurations() {
     run(&mut s, "config.activate", json!({"row": "Two"}));
     assert_eq!(volume(&mut s).round(), 2000.0);
 }
+
+/// The table keeps naming a change no column holds after a scoped edit of something else, and does
+/// not name the edited value itself.
+#[test]
+fn a_scoped_edit_keeps_earlier_changes_listed() {
+    let build = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "W", "expression": "10 mm"}));
+        run(s, "parameters.add", json!({"name": "H", "expression": "10 mm"}));
+        run(s, "solid.box", json!({"length": "W", "width": 10, "height": "H", "name": "Block"}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 20, "origin": [50, 0, 0], "name": "Tall"}));
+        three_rows(s);
+    };
+    let listed = |s: &mut Session| run(s, "config.update_from_design", json!({"row": "Default"}))["not_captured"].clone();
+    for (scope, columns) in [("this_configuration", 1), ("all_configurations", 0)] {
+        let mut s = crate::session();
+        build(&mut s);
+        run(&mut s, "timeline.suppress", json!({"feature": "Tall", "suppressed": true}));
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "12 mm"}));
+        run(&mut s, "config.scoped_edit", json!({"param": "W", "expression": "20 mm", "scope": {"mode": scope}}));
+        assert_eq!(s.doc.configs.columns.len(), columns);
+        assert_eq!(listed(&mut s), json!(["suppress:Tall", "param:H"]), "{scope}");
+    }
+    // The other way round: a parameter changed first, then a scoped suppression.
+    let mut s = crate::session();
+    build(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "12 mm"}));
+    run(&mut s, "config.scoped_edit", json!({"feature": "Tall", "suppressed": true, "scope": {"mode": "all_configurations"}}));
+    assert_eq!(listed(&mut s), json!(["param:H"]));
+    // A text parameter is carried like a number.
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "label", "expression": "A", "unit": "text"}));
+    build(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "12 mm"}));
+    run(&mut s, "config.scoped_edit", json!({"param": "label", "expression": "B", "scope": {"mode": "all_configurations"}}));
+    assert_eq!(s.doc.text_param("label").unwrap().text, "B");
+    assert_eq!(listed(&mut s), json!(["param:H"]));
+}

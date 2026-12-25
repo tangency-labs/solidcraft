@@ -61,8 +61,10 @@ the other configurations keep the value they had:
 {"command":"config.scoped_edit","params":{"feature":"Fillet1","suppressed":true,"scope":{"mode":"specify","rows":[2,3]}}}
 ```
 
-`all_configurations` is the default. The same choice is under a dimension's value box when the
-design has configurations.
+`all_configurations` is the default. The same choice is above the value in a dimension's or a
+feature's value box when the design has configurations. A value with a column starts on **This
+Configuration**; any other starts on **This Design Only**, which changes the value as usual and
+leaves the table alone.
 
 ## Suppress one occurrence
 

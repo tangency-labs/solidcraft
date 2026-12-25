@@ -1293,6 +1293,7 @@ fn scoped_edit(s: &mut Session, p: &Value) -> Result<Value> {
         );
     let solved = s.solved_sketches();
     let before = s.doc.clone();
+    let target = edit.clone();
     s.doc_mut().apply_scoped_config_edit(edit, scope.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if touches_live
         && covers_all
@@ -1325,7 +1326,7 @@ fn scoped_edit(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(err);
     }
     if touches_live {
-        s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
+        carry_into_baseline(s, &before, &target);
     }
     if let Some(id) = s.doc.configs.active_row().map(|r| r.id) {
         remember(s, id, problems_now(s));
@@ -1333,19 +1334,78 @@ fn scoped_edit(s: &mut Session, p: &Value) -> Result<Value> {
     show(s, p)
 }
 
-/// The changes to features and parameters the configuration table has no column for, since a row
-/// was last put on the design or took the design's values in this session (or else since the
-/// design was opened or saved): each as the column key that would hold it.
-fn not_captured(s: &Session) -> Vec<String> {
-    // Before any row was put on the design in this session: the design as it was opened or last saved.
-    // A row put on the design and undone since (another active row) falls back the same way.
-    // The row by its id, which a rename keeps.
-    let baseline = match &s.config_baseline {
+/// Put what a scoped edit set (`target`, and whatever else it changed since `before`: a rule's
+/// effect, a folder's members) into the design [`not_captured`] compares with. Changes made
+/// before the edit stay listed.
+fn carry_into_baseline(s: &mut Session, before: &solidcraft_doc::Document, target: &ScopedConfigEdit) {
+    let mut baseline = capture_baseline(s).clone();
+    // The active row is what tells a baseline that still holds from one undone since.
+    baseline.configs = s.doc.configs.clone();
+    let was: BTreeMap<String, String> = before.all_param_exprs().into_iter().map(|(name, expr, _)| (name, expr)).collect();
+    for (name, expr, _) in s.doc.all_param_exprs() {
+        let edited = matches!(target, ScopedConfigEdit::Param { name: of, .. } if *of == name);
+        if !edited && was.get(&name) == Some(&expr) {
+            continue;
+        }
+        if let Some(p) = baseline.params.iter_mut().find(|p| p.name == name) {
+            p.expr = expr;
+            continue;
+        }
+        let input = baseline.features.iter().find_map(|f| Some((f.id, f.param_names.iter().position(|n| *n == name)?)));
+        if let Some((id, at)) = input
+            && let Some(f) = baseline.feature_mut(id)
+            && let Some((_, input, _)) = f.kind.inputs_mut().into_iter().nth(at)
+        {
+            *input = expr.into();
+        }
+    }
+    if let ScopedConfigEdit::Param { name, .. } = target
+        && let Some(now) = s.doc.text_params.iter().find(|p| p.name == *name)
+        && let Some(p) = baseline.text_params.iter_mut().find(|p| p.name == *name)
+    {
+        p.text = now.text.clone();
+        p.built = now.built;
+    }
+    let (in_folder, joints_in_folder) = match target {
+        ScopedConfigEdit::SuppressFolder { id, .. } => s.doc.timeline_group_contents(*id),
+        _ => Default::default(),
+    };
+    for feature in &s.doc.features {
+        let edited = in_folder.contains(&feature.id) || matches!(target, ScopedConfigEdit::SuppressFeature { id, .. } if *id == feature.id);
+        if (edited || before.feature(feature.id).is_some_and(|f| f.suppressed != feature.suppressed))
+            && let Some(f) = baseline.feature_mut(feature.id)
+        {
+            f.suppressed = feature.suppressed;
+        }
+    }
+    for joint in &s.doc.assembly.joints {
+        let edited = joints_in_folder.contains(&joint.id) || matches!(target, ScopedConfigEdit::SuppressJoint { id, .. } if *id == joint.id);
+        if (edited || before.joint(joint.id).is_some_and(|j| j.suppressed != joint.suppressed))
+            && let Some(j) = baseline.joint_mut(joint.id)
+        {
+            j.suppressed = joint.suppressed;
+        }
+    }
+    s.config_baseline = Some((s.document_id.clone(), std::sync::Arc::new(baseline)));
+}
+
+/// The design [`not_captured`] compares with. Before any row was put on the design in this
+/// session: the design as it was opened or last saved. A row put on the design and undone since
+/// (another active row) falls back the same way. The row by its id, which a rename keeps.
+fn capture_baseline(s: &Session) -> &solidcraft_doc::Document {
+    match &s.config_baseline {
         Some((id, baseline)) if *id == s.document_id && baseline.configs.active_row().map(|r| r.id) == s.doc.configs.active_row().map(|r| r.id) => {
             baseline
         }
         _ => &s.saved,
-    };
+    }
+}
+
+/// The changes to features and parameters the configuration table has no column for, since a row
+/// was last put on the design or took the design's values in this session (or else since the
+/// design was opened or saved): each as the column key that would hold it.
+fn not_captured(s: &Session) -> Vec<String> {
+    let baseline = capture_baseline(s);
     let columns = &s.doc.configs.columns;
     let mut captured_feature_state = BTreeMap::new();
     let mut captured_joint_state = BTreeMap::new();

@@ -6976,65 +6976,71 @@ pub(crate) fn body_rows(app: &SolveApp) -> Vec<String> {
     entries(app, 0, "bodies").into_iter().map(|e| e.key).collect()
 }
 
-/// The choice beside a dimension's or a feature's value of which configurations it goes to: this
-/// one, all, or the ones ticked below it. Nothing without configurations, then `false`.
+/// What the choice beside the value of `param` starts on: the active configuration where the
+/// table holds that value in a column, since its rows would put the old one back, else the design
+/// alone (`None`).
+pub(crate) fn config_scope_start(app: &SolveApp, param: &str) -> Option<solidcraft_engine::doc::config::ConfigEditScope> {
+    use solidcraft_engine::doc::config::{Column, ConfigEditScope};
+    let configs = &app.session.doc.configs;
+    let held = configs.columns.iter().any(|c| matches!(c, Column::Param(name) if name == param));
+    (held && configs.active_row().is_some()).then_some(ConfigEditScope::ThisConfiguration)
+}
+
+/// How the choice of what a value goes to stands this frame ([`config_scope_selector`]).
+#[derive(Default)]
+pub(crate) struct ScopeChoice {
+    /// Something was picked, or its list closed: the value takes the keyboard back.
+    pub picked: bool,
+    /// Its list is open or the pointer is down on it, so the keyboard the value gives up is no
+    /// click elsewhere.
+    pub busy: bool,
+}
+
+/// The choice above a dimension's or a feature's value of what it goes to: the design alone
+/// (`None`, as without configurations), the active configuration, all, or the ones ticked below
+/// it. Nothing without configurations, then `false`.
 pub(crate) fn config_scope_selector(
     app: &SolveApp,
     ui: &mut egui::Ui,
     id: &str,
-    scope: &mut solidcraft_engine::doc::config::ConfigEditScope,
-) -> bool {
+    scope: &mut Option<solidcraft_engine::doc::config::ConfigEditScope>,
+) -> ScopeChoice {
     use solidcraft_engine::doc::config::ConfigEditScope;
 
     let rows = &app.session.doc.configs.rows;
     if rows.is_empty() {
-        return false;
+        return ScopeChoice::default();
     }
-    let active_name = app.session.doc.configs.active.as_deref();
-    let this_label = tr!(app, "config.scope.this");
-    let all_label = tr!(app, "config.scope.all");
-    let specify_label = tr!(app, "config.scope.specify");
-    let mut selected = if active_name.is_some() {
-        match scope {
-            ConfigEditScope::ThisConfiguration => 0,
-            ConfigEditScope::AllConfigurations => 1,
-            ConfigEditScope::Specify { .. } => 2,
-        }
-    } else {
-        match scope {
-            ConfigEditScope::AllConfigurations => 0,
-            ConfigEditScope::Specify { .. } => 1,
-            ConfigEditScope::ThisConfiguration => 0,
-        }
-    };
-    let options = if active_name.is_some() { vec![this_label, all_label, specify_label] } else { vec![all_label, specify_label] };
-    let response = crate::ui_kit::dropdown(ui, id, &mut selected, &options);
-    if response.changed() {
-        if active_name.is_some() {
-            match selected {
-                0 => *scope = ConfigEditScope::ThisConfiguration,
-                1 => *scope = ConfigEditScope::AllConfigurations,
-                _ => {
-                    let initial = app.session.doc.configs.active_row().map(|r| vec![r.id]).unwrap_or_default();
-                    *scope = ConfigEditScope::Specify { rows: initial };
-                }
-            }
-        } else {
-            match selected {
-                0 => *scope = ConfigEditScope::AllConfigurations,
-                _ => {
-                    let initial = app.session.doc.configs.active_row().map(|r| vec![r.id]).unwrap_or_default();
-                    *scope = ConfigEditScope::Specify { rows: initial };
-                }
-            }
-        }
+    let active = app.session.doc.configs.active_row().map(|r| r.id);
+    let mut choices = vec![(None, tr!(app, "config.scope.design"))];
+    if active.is_some() {
+        choices.push((Some(ConfigEditScope::ThisConfiguration), tr!(app, "config.scope.this")));
+    }
+    choices.push((Some(ConfigEditScope::AllConfigurations), tr!(app, "config.scope.all")));
+    choices.push((Some(ConfigEditScope::Specify { rows: active.into_iter().collect() }), tr!(app, "config.scope.specify")));
+    let before = scope.clone();
+    let was_open = egui::Popup::is_any_open(ui.ctx());
+    let kind = |scope: &Option<ConfigEditScope>| scope.as_ref().map(std::mem::discriminant);
+    let mut selected = choices.iter().position(|(choice, _)| kind(choice) == kind(scope)).unwrap_or_else(|| {
+        *scope = None;
+        0
+    });
+    let options: Vec<&str> = choices.iter().map(|(_, label)| *label).collect();
+    let list = crate::ui_kit::dropdown(ui, id, &mut selected, &options);
+    let mut drawn = list.rect;
+    if list.changed()
+        && let Some((choice, _)) = choices.into_iter().nth(selected)
+    {
+        *scope = choice;
     }
 
-    if let ConfigEditScope::Specify { rows: picked } = scope {
+    if let Some(ConfigEditScope::Specify { rows: picked }) = scope {
         ui.separator();
         for row in rows {
             let mut checked = picked.contains(&row.id);
-            if crate::ui_kit::checkbox(ui, &row.name, &mut checked).changed() {
+            let tick = crate::ui_kit::checkbox(ui, &row.name, &mut checked);
+            drawn |= tick.rect;
+            if tick.changed() {
                 if checked {
                     if !picked.contains(&row.id) {
                         picked.push(row.id);
@@ -7045,7 +7051,12 @@ pub(crate) fn config_scope_selector(
             }
         }
     }
-    true
+    let open = egui::Popup::is_any_open(ui.ctx());
+    let pressed = ui.input(|i| {
+        (i.pointer.any_down() || i.pointer.any_released())
+            && [i.pointer.press_origin(), i.pointer.interact_pos()].iter().flatten().any(|p| drawn.contains(*p))
+    });
+    ScopeChoice { picked: *scope != before || (was_open && !open), busy: open || was_open || pressed }
 }
 
 #[cfg(test)]

@@ -98,12 +98,13 @@ struct Edit {
     feature: u64,
     input: Input,
     text: String,
-    /// The text the box opened with: Enter on it unchanged changes nothing.
+    /// The text the box opened with: Enter on it unchanged changes nothing, unless
+    /// other configurations were chosen to give it to.
     opened: String,
     at: Pos2,
     focused: bool,
-    scope: solidcraft_engine::doc::config::ConfigEditScope,
-    scope_explicit: bool,
+    /// The configurations the value goes to, as chosen beside it. None: the design alone.
+    scope: Option<solidcraft_engine::doc::config::ConfigEditScope>,
 }
 
 /// What one model view drew: each view (a tile of a split layout) keeps its own, so a click is
@@ -618,18 +619,8 @@ pub(crate) fn click(app: &mut SolveApp, pos: Pos2) -> bool {
             Kind::Length => crate::length_input::stored(&app.session.doc, &s.input.expression),
             _ => s.input.expression.clone(),
         };
-        EDIT.with(|e| {
-            *e.borrow_mut() = Some(Edit {
-                feature,
-                opened: text.clone(),
-                text,
-                input: s.input,
-                at,
-                focused: false,
-                scope: Default::default(),
-                scope_explicit: false,
-            })
-        });
+        let scope = crate::browser::config_scope_start(app, &s.input.name);
+        EDIT.with(|e| *e.borrow_mut() = Some(Edit { feature, opened: text.clone(), text, input: s.input, at, focused: false, scope }));
         return true;
     }
     app.viewport.edit_dimensions.is_some() && crate::dim_view::model_text_at(pos) && crate::dim_view::model_double_click(app, pos)
@@ -732,6 +723,7 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
             crate::ui_kit::Container::show_backing(ui, crate::ui_kit::Container::popup_frame(ui.style()), |ui| {
                 // A small box at the value, not one across the view.
                 ui.set_max_width(EDIT_W);
+                let choice = crate::browser::config_scope_selector(app, ui, "feature_dim_config_scope", &mut edit.scope);
                 let r = ui
                     .horizontal(|ui| {
                         crate::ui_kit::text(ui, solidcraft_ui_text::tr_label(edit.input.label), crate::ui_kit::Text::Inline);
@@ -745,17 +737,13 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
                     })
                     .inner;
 
-                let scope_before = edit.scope.clone();
-                let has_scope = crate::browser::config_scope_selector(app, ui, "feature_dim_config_scope", &mut edit.scope);
-                let scope_popup_open = has_scope && egui::Popup::is_any_open(&ctx);
-                if has_scope && edit.scope != scope_before {
-                    edit.scope_explicit = true;
+                if choice.picked {
                     r.request_focus();
                 }
 
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     close = true;
-                } else if r.lost_focus() && !scope_popup_open {
+                } else if r.lost_focus() && !choice.busy {
                     // Enter applies; focus going elsewhere (a click outside) leaves it as it was.
                     apply = ui.input(|i| i.key_pressed(egui::Key::Enter));
                     close = true;
@@ -768,13 +756,15 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
     } else {
         EDIT.with(|e| *e.borrow_mut() = Some(edit.clone()));
     }
-    if apply && edit.text.trim() != edit.opened.trim() {
+    let given = edit.scope.is_some() && edit.scope != crate::browser::config_scope_start(app, &edit.input.name);
+    if apply && (given || edit.text.trim() != edit.opened.trim()) {
         let text = typed(app, &edit.input, &edit.text);
         let renames = solidcraft_engine::doc::expr::definition(&text).is_some();
         let change = json!({ "name": edit.input.name, "expression": text });
-        let (command, params) = crate::dim_view::scoped_change(app, change, renames, &edit.scope, edit.scope_explicit);
-        if let Err(e) = app.run(command, params) {
-            app.set_status(e.to_string(), true);
+        let result = crate::dim_view::scoped_change(app, change, renames, edit.scope.as_ref())
+            .and_then(|(command, params)| app.run(command, params).map_err(|e| e.to_string()));
+        if let Err(e) = result {
+            app.set_status(e, true);
         }
     }
 }
