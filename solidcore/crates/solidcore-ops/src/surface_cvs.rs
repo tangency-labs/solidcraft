@@ -1169,6 +1169,42 @@ impl Edit {
         }
     }
 
+    /// This edit without the corners on a side of the face's net (`net`, as it was) that is one
+    /// point and that `moves` leaves within `tol` of where it was. A moved side names every point
+    /// of its row ([`field_face`]), so the far end of a flat triangle's side is among them when
+    /// only its near end moved; the edges on the still corner have nothing to follow.
+    fn without_still_points(
+        mut self,
+        net: &Net,
+        moves: &BTreeMap<(usize, usize), [f64; 3]>,
+        tol: f64,
+    ) -> Self {
+        let stayed = |p: &(usize, usize)| {
+            let at = p.0.checked_mul(net.cols).and_then(|r| r.checked_add(p.1));
+            let was = at.and_then(|n| net.points.get(n));
+            match (was, moves.get(p)) {
+                (Some(was), Some(to)) => was.iter().zip(to).all(|(a, b)| (a - b).abs() <= tol),
+                (_, to) => to.is_none(),
+            }
+        };
+        for side in [
+            Boundary::Left,
+            Boundary::Right,
+            Boundary::Bottom,
+            Boundary::Top,
+        ] {
+            let row: Vec<(usize, usize)> = (0..net.rows)
+                .flat_map(|i| (0..net.cols).map(move |j| (i, j)))
+                .filter(|&p| on_side(side, p, net.rows, net.cols))
+                .collect();
+            let one_point = net.ties.iter().any(|g| row.iter().all(|p| g.contains(p)));
+            if one_point && row.iter().all(stayed) {
+                self.corners.retain(|c| !row.contains(c));
+            }
+        }
+        self
+    }
+
     /// Whether the vertex between a use on side `a` of the face's box and the loop's next, on
     /// another side `b`, moved: its net's corner point where the two sides meet did. Two opposite
     /// sides meet across a side collapsed to a point, which has no edge (the third side of a flat
@@ -1243,20 +1279,29 @@ fn follow_and_splice(
         move_cvs(&moved, &more)?
     };
     let points: Vec<(usize, usize)> = mine.keys().copied().collect();
-    edits.push(Edit::moving(face, moved, &points, (after.rows, after.cols)));
+    edits.push(
+        Edit::moving(face, moved, &points, (after.rows, after.cols)).without_still_points(
+            &control_net(sheet)?,
+            &mine,
+            body.tolerance,
+        ),
+    );
     for (g, points) in moves {
-        let Some(dims) = faces.get(&g).map(NetFace::dims) else {
+        let Some(neighbour) = faces.get(&g) else {
             continue;
         };
+        let before = net_of(&neighbour.surface, body.tolerance)?;
         let list: Vec<((usize, usize), [f64; 3])> =
             points.iter().map(|(&p, &to)| (p, to)).collect();
-        let points: Vec<(usize, usize)> = points.into_keys().collect();
-        edits.push(Edit::moving(
-            g,
-            move_cvs(&face_sheet(body, g)?, &list)?,
-            &points,
-            dims,
-        ));
+        let named: Vec<(usize, usize)> = points.keys().copied().collect();
+        let moved = move_cvs(&face_sheet(body, g)?, &list)?;
+        edits.push(
+            Edit::moving(g, moved, &named, neighbour.dims()).without_still_points(
+                &before,
+                &points,
+                body.tolerance,
+            ),
+        );
     }
     splice(body, &edits, false)
 }

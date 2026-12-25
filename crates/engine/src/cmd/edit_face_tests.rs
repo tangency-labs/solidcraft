@@ -747,6 +747,46 @@ fn a_flat_triangle_s_corner_takes_its_upright_edge_along_on_an_open_body() {
     assert!((length - 39.0).abs() <= 1e-9, "{length}");
 }
 
+/// A flat triangle stitched along y = 0 to a flat wall under it, whose other edge at the origin,
+/// the corner two of the triangle's net points lie on, is an arc. The triangle's other corners
+/// move, as they did before #39640, the wall's upright edge at (60, 0), 40 long, with the first
+/// of them: the arc's corner stays. That corner itself cannot move: the arc cannot follow it.
+#[test]
+fn an_arc_on_a_flat_triangle_s_still_corner_does_not_hold_the_other_corners() {
+    let bottom = [20.0, 20.0, 0.0];
+    let on_the_arc = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [60, 0], [0, 60]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "S", "body_name": "P"}));
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "W"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 40]]}));
+        run(s, "sketch.arc.three_point", json!({"start": [60, 40], "end": [0, 0], "through": [20, 30]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "W", "body_name": "Wall"}));
+        run(s, "surface.stitch", json!({"bodies": ["P", "Wall"]}));
+    };
+    // the wall stands below the triangle (the XZ sketch's y is -Z), so a rise makes the upright longer
+    for (corner, upright) in [([60.0, 0.0, 0.0], 41.0), ([0.0, 60.0, 0.0], 40.0)] {
+        let mut s = Session::default();
+        on_the_arc(&mut s);
+        let moves = corner_raised(&mut s, bottom, corner, 1.0);
+        assert_eq!(moves.len(), 1, "{moves:?}");
+        run(&mut s, "surface.edit_face", json!({"body": "P", "face": bottom, "moves": moves, "freeform": true}));
+        let r = run(&mut s, "model.edges", json!({"body": "P"}));
+        let at_60 = |p: &Value| p[0].as_f64().is_some_and(|x| (x - 60.0).abs() < 1e-9) && p[1].as_f64().is_some_and(|y| y.abs() < 1e-9);
+        let edge = r["edges"].as_array().and_then(|e| e.iter().find(|e| at_60(&e["start"]) && at_60(&e["end"])));
+        let length = edge.and_then(|e| e["length"].as_f64()).unwrap_or_else(|| panic!("no upright edge at (60, 0): {r}"));
+        assert!((length - upright).abs() <= 1e-9, "{corner:?}: {length}");
+    }
+    let mut s = Session::default();
+    on_the_arc(&mut s);
+    let moves = corner_raised(&mut s, bottom, [0.0; 3], 1.0);
+    assert_eq!(moves.len(), 2, "{moves:?}");
+    let why = refused(&mut s, json!({"body": "P", "face": bottom, "moves": moves, "freeform": true}));
+    assert!(why.contains("cannot follow its moved end"), "{why}");
+}
+
 /// SolidCraft 0.72.0 saved `edit-face-triangle-corner-open-0.72.0.sc` from the open body above, its
 /// upright edge at the moved corner left 40 long. It opens, and built again the edge is 39 long.
 #[test]
