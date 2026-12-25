@@ -831,7 +831,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     let picked_at = picked.and_then(|sel| leader_end(k, sel));
     // A placed one being edited keeps its own end until Feature picks again.
     let end = match picked {
-        Some(_) => picked_at.and_then(|e| proj.to_screen(e)),
+        Some(_) => picked_at.and_then(|e| proj.to_screen(e)).map(Into::into),
         None => k.editing.and_then(|id| model_annotations::end_of(app, id, proj, painter.clip_rect(), rect)),
     };
     let on_face = match picked {

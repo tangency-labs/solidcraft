@@ -1596,6 +1596,19 @@ fn leader_sign(h: &Harness, ink: egui::Color32, at: Vec3) -> Option<&'static str
     })
 }
 
+/// The datum triangle drawn in `ink` whose base has its middle at `at` on the model: its apex, then the two
+/// corners of its base.
+fn datum_triangle(h: &Harness, ink: egui::Color32, at: Vec3) -> Option<[egui::Pos2; 3]> {
+    let end = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()).to_screen(at).expect("in front of the camera");
+    h.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Path(path) if path.closed && path.fill == ink => match path.points[..] {
+            [apex, a, b] if a.lerp(b, 0.5).distance(end) < 0.1 => Some([apex, a, b]),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
 /// RFC 0025 §5.3 (#39544): a frame's leader on a face the view sees edge-on ends with an arrowhead, as on
 /// an edge; on one seen as a face, with a dot. The tool's preview ends as the placed one does.
 #[test]
@@ -1683,8 +1696,9 @@ fn a_datum_stays_on_its_face_when_a_change_moves_it() {
 }
 
 /// #39544: a datum on a size dimension has its triangle on the dimension line, at the point of it
-/// nearest the box, as on a drawing sheet (#31806), and so has the tool's preview of it. A frame on the
-/// dimension keeps its arrow to the hole's centre.
+/// nearest the box, as on a drawing sheet (#31806), and so has the tool's preview of it. The whole base is on
+/// the slanted line, and the leader comes to the apex, on the box's side. A frame on the dimension keeps its
+/// arrow to the hole's centre.
 #[test]
 fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
     use solidcraft_engine::geom::prelude::*;
@@ -1712,11 +1726,30 @@ fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
         assert!((14.0..20.0).contains(&reach), "{reach}");
         top.to_world(Vec2::new(40.0 + along[0] * reach, 20.0 + along[1] * reach))
     };
+    // How far, in points, each corner of the triangle is off the line on screen, to the right of its run from
+    // the centre up to the text: the side the box is on. Its base is 2 x 6 wide and its apex 7 off it, times
+    // how much larger than their smallest the signs are drawn.
+    let square_on_the_line = |h: &Harness, ink| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let [from, to] = [(40.0, 20.0), (62.0, 34.0)].map(|(x, y)| proj.to_screen(top.to_world(Vec2::new(x, y))).unwrap());
+        let run = (to - from).normalized();
+        let right = egui::vec2(-run.y, run.x);
+        let [apex, a, b] = datum_triangle(h, ink, foot(h)).expect("a triangle on the line");
+        let grow = crate::model_annotations::pixels_per_mm(proj.rect, h.app.preferences.ui_scale) * 3.5 / 16.0;
+        for (corner, off) in [(apex, 7.0), (a, 0.0), (b, 0.0)] {
+            assert!(((corner - from).dot(right) - off * grow).abs() < 0.05, "{corner:?} is {} off", (corner - from).dot(right));
+        }
+        assert!((a.distance(b) - 12.0 * grow).abs() < 0.05, "{a:?} to {b:?}");
+        let to_apex = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::LineSegment { points, .. } if points[1].distance(apex) < 0.05);
+        assert!(h.shapes.iter().any(to_apex), "the leader comes to the apex");
+    };
     let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
     assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, ink, at)), [Some("triangle"), None]);
+    square_on_the_line(&h, ink);
     crate::model_gdt::edit(&mut h.app, datum);
     h.frames(3);
     assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, accent, at)), [Some("triangle"), None], "the preview");
+    square_on_the_line(&h, accent);
     h.app.dialog = None;
 
     let position = json!({"plane": plane, "controls": on_it, "at": [10, 45], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true});
@@ -1870,6 +1903,37 @@ fn an_annotation_is_dimmed_behind_another_placement_of_its_part() {
         let signs = [on_first, on_second].map(|at| [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, at.into())));
         assert_eq!(signs, expected, "from the {view}");
     }
+}
+
+/// #39544: on a dimension line a datum's triangle has its whole base on the line and its leader comes to its
+/// apex; on a level line that is the triangle the leader pointed at the box anyway. On screen, y down.
+#[test]
+fn a_datum_triangle_stands_square_on_its_dimension_line() {
+    use crate::model_annotations::{Kind, ScreenEnd, leader};
+    use egui::{Rect, vec2};
+    let ink = solidcraft_theme::Tokens::get().text;
+    let drawn = |centre: egui::Pos2, square: Option<egui::Vec2>| {
+        let rect = Rect::from_center_size(centre, vec2(50.0, 22.0));
+        let (line, sign) = leader(rect, ScreenEnd { at: pos2(0.0, 0.0), square }, Kind::Datum, false, ink, 1.0)?;
+        let egui::Shape::Path(triangle) = sign else { panic!("a triangle") };
+        Some([line.to_vec(), triangle.points].concat())
+    };
+    let near = |points: Option<Vec<egui::Pos2>>, expected: [(f32, f32); 5]| {
+        let points = points.expect("a leader");
+        let close = points.len() == 5 && points.iter().zip(expected).all(|(p, (x, y))| p.distance(pos2(x, y)) < 1e-3);
+        assert!(close, "{points:?}, not {expected:?}");
+    };
+    // A line up to the right along (4, -3)/5; square to it, up to the left, is (-3, -4)/5. The box's centre
+    // is 50 that way from the line's point (0, 0): (-30, -40), so its lower right corner is (-5, -29) and the
+    // leader starts there. The apex is 7 that way, (-4.2, -5.6), and the base's corners are 6 along the line
+    // each way, (4.8, -3.6) and (-4.8, 3.6), both on it: 3x + 4y = 0.
+    near(drawn(pos2(-30.0, -40.0), Some(vec2(-0.6, -0.8))), [(-5.0, -29.0), (-4.2, -5.6), (-4.2, -5.6), (-4.8, 3.6), (4.8, -3.6)]);
+    // A level line under the box: the same triangle as one that points along its leader, which the line ends in.
+    let level = [(0.0, -29.0), (0.0, -7.0), (0.0, -7.0), (-6.0, 0.0), (6.0, 0.0)];
+    near(drawn(pos2(0.0, -40.0), Some(vec2(0.0, -1.0))), level);
+    near(drawn(pos2(0.0, -40.0), None), [level[0], (0.0, 0.0), level[2], level[3], level[4]]);
+    // The box on the line's end draws none, whatever way the triangle would point.
+    assert_eq!(drawn(pos2(0.0, 0.0), Some(vec2(0.0, -1.0))), None);
 }
 
 /// The size of a model annotation's paper mm on screen: a floor that follows the UI scale (it is in
