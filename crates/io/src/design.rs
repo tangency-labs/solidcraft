@@ -380,8 +380,9 @@ pub fn write_design_container_with_thumbnail(
 
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
 /// not open it again, since that may be the fault being reported. Another program's data in the
-/// design's file ([`Document::other_entries`]) stays out: no fault needs it, and the person
-/// reporting may not know it is there. Saving uses the writers above.
+/// design's file ([`Document::other_entries`], or a newer build's parts outside SolidCraft's
+/// folders) stays out: no fault needs it, and the person reporting may not know it is there.
+/// Saving uses the writers above.
 pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
     write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Report, None)
 }
@@ -676,6 +677,10 @@ fn write_container(
         // A signed save writes the chain the caller carries; older raw records cannot be checked
         // here, so they are replaced rather than kept beside the new entry.
         if matches!(contents, ContainerContents::Signed(_)) && name.starts_with("provenance/") {
+            continue;
+        }
+        // In a newer build's file another program's data is among these parts.
+        if matches!(contents, ContainerContents::Report) && !is_own_entry(name) {
             continue;
         }
         writer.part(name, bytes, true)?;
@@ -5964,6 +5969,10 @@ mod tests {
         // And again: nothing is lost on the way round, the design's own blobs included.
         let twice = crate::read_design(&write_design_container(&opened).unwrap()).unwrap();
         assert_eq!(twice, opened);
+        // A report leaves out what may be another program's, and keeps what the design names (#39725).
+        let report = parts(&write_design_container_as_is(&opened).unwrap());
+        assert!(!report.contains_key("future/notes.bin"));
+        assert_eq!(report[&blob], payload);
 
         // A payload in an encoding this build doesn't have costs its feature, not the design.
         let mut entries = entries.clone();
