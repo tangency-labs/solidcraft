@@ -212,33 +212,54 @@ fn a_block_lofted_to_a_cylinder_as_wide_as_itself_shells_thin() {
 #[test]
 fn a_block_lofted_to_a_rod_shells_at_the_walls_the_releases_build() {
     for (wall, want) in [(0.434, 2833.709946), (0.7, 4483.604129)] {
-        let mut s = crate::session();
-        run(
-            &mut s,
-            "solid.box",
-            json!({"corner": [-12.58, 0, 0], "length": 12.58, "width": 59.79, "height": 16.153, "operation": "new", "body_name": "S"}),
-        );
-        for (x, name) in [(0.0, "R"), (19.001, "Q")] {
-            run(&mut s, "sketch.create", json!({"plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": name}));
-            if name == "R" {
-                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [59.79, 16.153]}));
-            } else {
-                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 7.194}));
-            }
-            run(&mut s, "sketch.finish", json!({}));
-        }
-        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "R"}, {"sketch": "Q"}], "operation": "join", "targets": ["S"]}));
-        run(
-            &mut s,
-            "solid.cylinder",
-            json!({"base": [19.001, 0, 0], "axis": [1, 0, 0], "radius": 7.194, "height": 27.944, "operation": "join", "targets": ["S"]}),
-        );
-        run(&mut s, "solid.shell", json!({"thickness": wall, "faces": [], "body": "S"}));
-        let said = run(&mut s, "inspect.measure", json!({}));
-        assert_eq!(said["bodies"][0]["closed"], Value::Bool(true), "{said}");
-        let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        let got = closed_shell_of_a_block_lofted_to_a_rod([12.58, 59.79, 16.153], 7.194, [19.001, 27.944], wall);
         assert!((got - want).abs() < 1e-4, "wall {wall}: {got} mm³, not {want}");
     }
+}
+
+/// #40041: a shell that builds only with the newer way to turn such ends and the rules for a
+/// touching wall, which are tried for what the newer way is refused for and not for what the older
+/// one is. 0.72.0 refuses it at this wall and at 2.3 and 2.45 mm.
+///
+/// The volume is that of the parabola through nothing at no wall and the shells at 2.3 and 2.45 mm
+/// (17118.1767816 and 18079.460214), 18734.80 mm³. The part left out, the walls' third order, is
+/// under 1 mm³ here; a wall 0.001 mm too thick all over would be 6 mm³.
+#[test]
+fn a_block_lofted_to_a_rod_shells_where_only_the_newer_turns_close_it() {
+    let got = closed_shell_of_a_block_lofted_to_a_rod([5.26, 46.892, 28.387], 16.443, [24.65, 15.773], 2.554);
+    assert!((got - 18734.8).abs() < 1.0, "{got} mm³");
+}
+
+/// The volume of the closed shell, its wall `wall`, of a block (length along X, width, height)
+/// lofted from its face at X = 0 to a circle about the block's corner, `lengths[0]` away, and
+/// carried on from there as a rod `lengths[1]` long.
+fn closed_shell_of_a_block_lofted_to_a_rod(block: [f64; 3], radius: f64, lengths: [f64; 2], wall: f64) -> f64 {
+    let ([length, width, height], [loft, rod]) = (block, lengths);
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-length, 0, 0], "length": length, "width": width, "height": height, "operation": "new", "body_name": "S"}),
+    );
+    for (x, name) in [(0.0, "R"), (loft, "Q")] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": name}));
+        if name == "R" {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [width, height]}));
+        } else {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "R"}, {"sketch": "Q"}], "operation": "join", "targets": ["S"]}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [loft, 0, 0], "axis": [1, 0, 0], "radius": radius, "height": rod, "operation": "join", "targets": ["S"]}),
+    );
+    run(&mut s, "solid.shell", json!({"thickness": wall, "faces": [], "body": "S"}));
+    let said = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(said["bodies"][0]["closed"], Value::Bool(true), "{said}");
+    said["bodies"][0]["volume_mm3"].as_f64().unwrap()
 }
 
 /// Two insides that nearly touch cross along two curves with the same ends, one of which is the
