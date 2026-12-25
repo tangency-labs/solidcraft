@@ -49,6 +49,19 @@ fn cut_deeper(g: &Groove) -> Result<()> {
 /// [`cut_deeper`] with the rigor this thread has: certified where nothing asks otherwise.
 #[track_caller]
 fn cut_deeper_here(g: &Groove) -> Result<()> {
+    let ([inner, outer, half], [mid, width, height]) = (g.ring, g.groove);
+    let angle = g.angle.to_radians();
+    let grooved = angle * ((outer * outer - inner * inner) * half - 4.0 * mid * width * height);
+    let [_, got] = volumes(g, g.angle / 2.0, |got| assert!(rel(got, grooved) < 1e-6, "the groove: {got} against {grooved}"))?;
+    let want = grooved - width * width * g.pitch * angle / 4.0;
+    assert!(rel(got, want) < 1e-6, "{got} against {want}, {grooved} before the cut");
+    Ok(())
+}
+
+/// The volume with the groove cut, which `grooved` is given before the disc is, and with both, of
+/// a sector turned by `turned` degrees from where the revolve leaves it.
+#[track_caller]
+fn volumes(g: &Groove, turned: f64, grooved: impl Fn(f64)) -> Result<[f64; 2]> {
     let [inner, outer, half] = g.ring;
     let [mid, width, height] = g.groove;
     let [x, y] = g.dir;
@@ -64,22 +77,17 @@ fn cut_deeper_here(g: &Groove) -> Result<()> {
     run(&mut s, "sketch.finish", json!({}));
     let axis = json!({"origin": [0, 0, 0], "dir": [0, 0, 1]});
     run(&mut s, "solid.revolve", json!({"sketch": "R", "axis": axis, "angle": g.angle, "operation": "new", "body_name": "A"}));
-    run(&mut s, "solid.move", json!({"bodies": ["A"], "axis": [0, 0, 1], "angle": format!("{} deg", g.angle / 2.0)}));
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "axis": [0, 0, 1], "angle": format!("{turned} deg")}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, g.start], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}, "name": "Gs"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [mid - width, -height], "p1": [mid + width, height]}));
     coil(&mut s, "Gs", "G")?;
-    let angle = g.angle.to_radians();
-    let grooved = angle * ((outer * outer - inner * inner) * half - 4.0 * mid * width * height);
-    let got = volume(&mut s);
-    assert!(rel(got, grooved) < 1e-6, "the groove: {got} against {grooved}");
+    let before = volume(&mut s);
+    grooved(before);
     let along = g.start + g.over + if matches!(g.wall, Wall::Roof) { height } else { -height };
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, along], "x_dir": [x, y, 0], "y_dir": [-y, x, 0]}, "name": "Ds"}));
     run(&mut s, "sketch.circle.center", json!({"center": [mid, 0], "radius": width + g.over}));
     coil(&mut s, "Ds", "B")?;
-    let want = grooved - width * width * g.pitch * angle / 4.0;
-    let got = volume(&mut s);
-    assert!(rel(got, want) < 1e-6, "{got} against {want}, {grooved} before the cut");
-    Ok(())
+    Ok([before, volume(&mut s)])
 }
 
 /// The one that came back uncut and is cut right now.
@@ -128,6 +136,47 @@ fn a_disc_along_a_groove_s_roof_that_is_missed_is_refused() {
     ] {
         if let Err(e) = cut_deeper(&g) {
             assert!(e.to_string().contains("inside the tool"), "{e}");
+        }
+    }
+}
+
+/// A disc that goes round more than once, and so through the sector twice: one of the two passes
+/// was left in with no message, as the other took enough off. Cut right, or refused. What it takes
+/// off is summed over plane sections through the axis, to a fiftieth.
+#[test]
+fn a_disc_that_passes_a_sector_twice_never_leaves_one_pass_uncut() {
+    for (g, want) in [
+        (
+            Groove {
+                angle: 120.0,
+                ring: [6.220000000000001, 10.1, 4.197606],
+                groove: [8.16, 0.94, 0.59],
+                pitch: 1.548,
+                turns: 1.369,
+                start: -1.059606,
+                dir: [-0.4000291372372651, 0.9165024219068978],
+                wall: Wall::Roof,
+                over: 0.0,
+            },
+            1.11224,
+        ),
+        (
+            Groove {
+                angle: 120.0,
+                ring: [6.069999999999999, 10.629999999999999, 5.32843],
+                groove: [8.35, 1.28, 0.51],
+                pitch: 2.508,
+                turns: 1.045,
+                start: -1.31043,
+                dir: [-0.9900236577165576, 0.1409012319375822],
+                wall: Wall::Roof,
+                over: 0.0,
+            },
+            2.29581,
+        ),
+    ] {
+        if let Ok([before, after]) = solidcraft_kernel::rigor::following_designs(|| volumes(&g, -g.angle / 2.0, |_| {})) {
+            assert!(rel(before - after, want) < 0.02, "{} taken off, {want} is right", before - after);
         }
     }
 }

@@ -68,15 +68,9 @@ mod smlib {
 
     /// The refusal of `made`, `a` less `b`, where part of `b` was left in
     /// ([`solidcraft_smlib::Brep::uncut_at`]), or the stop where the work was stopped. `None` where
-    /// none is found, or where that cannot be told. Looked for only where the cut took next to
-    /// nothing off ([`LOST`]): locating points costs far more than the volumes, which are kept with
-    /// the bodies and asked for again.
+    /// none is found, or where that cannot be told. However much the cut took off: a tool that
+    /// goes through `a` twice may have been taken out in one place and left in the other.
     fn uncut(a: &Body, b: &Body, made: &Body) -> Option<KernelError> {
-        if let (Ok(before), Ok(after)) = (a.measured_volume(), made.measured_volume())
-            && after < before * (1.0 - LOST)
-        {
-            return None;
-        }
         let at = || -> Result<Option<[f64; 3]>> { a.smlib()?.uncut_at(&*b.smlib()?, &*made.smlib()?).map_err(|e| failed("operation", e)) };
         match at() {
             Ok(at) => at.map(|[x, y, z]| {
