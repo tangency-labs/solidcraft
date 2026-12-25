@@ -515,6 +515,36 @@ pub fn screw_tangent(p: [f64; 3], origin: [f64; 3], axis: [f64; 3], pitch: f64) 
     )
 }
 
+/// `turns`, or the whole number of turns nearest it (one at least) where the screw motion about
+/// `axis` through `origin`, rising `pitch` per turn, ends every one of `points` within `within` of
+/// where `turns` ends it. For turns read back from a helix's points: a whole turn comes back a
+/// hair short or long, and only the whole number ends a profile in the plane it started in.
+/// `turns` as given with no points, an axis of no length or a number that is not finite.
+#[must_use]
+pub fn whole_turns(
+    turns: f64,
+    points: &[[f64; 3]],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    pitch: f64,
+    within: f64,
+) -> f64 {
+    let whole = turns.round();
+    let Some(k) = unit(axis) else {
+        return turns;
+    };
+    // The tangent is as long as the point's way along its helix in one turn.
+    let near = |p: &[f64; 3]| {
+        let along = screw_tangent(*p, origin, k, pitch);
+        (turns - whole).abs() * dot(along, along).sqrt() <= within
+    };
+    if whole >= 1.0 && !points.is_empty() && points.iter().all(near) {
+        whole
+    } else {
+        turns
+    }
+}
+
 /// Whether `direction` runs along `axis`, either way, within an angle whose sine is `sine`.
 /// `false` for a direction or an axis of no length.
 #[must_use]
@@ -1263,6 +1293,40 @@ mod tests {
                 "{got:?} {want:?}"
             );
         }
+    }
+
+    #[test]
+    fn turns_a_hair_off_a_whole_number_are_that_number() {
+        // The farther point goes 2π · 5 along and 4 up in a turn: 31.67 mm.
+        let (origin, axis, pitch) = ([1.0, 2.0, 3.0], [0.0, 0.0, 2.0], 4.0);
+        let points = [[4.0, 2.0, 3.0], [1.0, 7.0, 9.0]];
+        let turn = (std::f64::consts::TAU * 5.0).det_hypot(4.0);
+        let made = |t: f64| whole_turns(t, &points, origin, axis, pitch, 4e-5);
+        for whole in [1.0, 2.0, 7.0] {
+            for off in [0.0, 1e-12, -1e-12, 3.9e-5 / turn, -3.9e-5 / turn] {
+                assert_eq!(made(whole + off), whole, "{whole} {off}");
+            }
+            for off in [4.1e-5 / turn, -4.1e-5 / turn, 0.25, -0.25] {
+                assert_eq!(made(whole + off), whole + off, "{whole} {off}");
+            }
+        }
+        // No whole turn to round to.
+        for t in [1e-9, 1e-3, 0.4999, -1.0] {
+            assert_eq!(made(t), t);
+        }
+        // A falling helix alike; nothing to judge by, or no motion, leaves the turns as given.
+        let off = 1.0 - 1e-12;
+        assert_eq!(whole_turns(off, &points, origin, axis, -pitch, 4e-5), 1.0);
+        assert_eq!(whole_turns(off, &[], origin, axis, pitch, 4e-5), off);
+        assert_eq!(
+            whole_turns(off, &points, origin, [0.0; 3], pitch, 4e-5),
+            off
+        );
+        assert_eq!(whole_turns(off, &points, origin, axis, f64::NAN, 4e-5), off);
+        let lost = [[f64::NAN; 3], points[0]];
+        assert_eq!(whole_turns(off, &lost, origin, axis, pitch, 4e-5), off);
+        assert!(made(f64::NAN).is_nan());
+        assert!(made(f64::INFINITY).is_infinite());
     }
 
     #[test]

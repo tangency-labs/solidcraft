@@ -25564,12 +25564,7 @@ fn sweep_along_equation_helix(
         return Ok(None);
     }
     let vec = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-    // A profile that would sweep over itself makes a body the kernel's check refuses only later.
-    let swept = |r: &Region2| {
-        kernel::require_unfolded_screw_section(&plane, r, vec(origin), vec(axis), pitch)?;
-        kernel::sweep_helix(&plane, r, vec(origin), vec(axis), pitch, turns)
-    };
-    let screw = |r: &Region2| match swept(r) {
+    let screw = |r: &Region2| match kernel::sweep_along_helix(&plane, r, vec(origin), vec(axis), pitch, turns) {
         Ok(body) => Some(body),
         Err(e) => {
             log::debug!("a sweep along an equation curve's helix as its screw sweep: {e}; swept along the drawn curve instead");

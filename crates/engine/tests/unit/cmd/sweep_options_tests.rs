@@ -1162,3 +1162,68 @@ fn a_sweep_the_screw_sweep_does_not_make_follows_the_equation_curve_as_drawn() {
         assert!((equation - drawn).abs() < 1e-12 * drawn, "{name}: {equation} vs {drawn}");
     }
 }
+
+/// Parts from the review of #36997: a bead of exactly one turn, taller than its pitch, so its
+/// first and last sections overlap in one plane, joined to a cylinder on the axis. The turns are
+/// read back from the drawn path (SolidCraft's own Helix, or an equation curve started a few turns
+/// on) and came out a hair short of one, which put the two end faces in planes that were almost
+/// one: the first part came back open without a word, the others were refused. The profile is a
+/// trapezoid with two sides along the axis, on a plane through it, so the joined volume is the
+/// cylinder and 2π ∫ r · its height dr outside it, a quadratic Simpson's rule gives exactly.
+#[test]
+fn a_bead_of_one_turn_taller_than_its_pitch_joins_its_cylinder() {
+    // The path's radius, start and pitch; the profile's inner and outer sides (radius, from, to); the core's radius and height.
+    let detached = ((8.039, 2.857, 1.425912), [(9.72671711165552, 1.541, 1.541), (10.88071711165552, 1.541, 4.173)], (8.039, 6.831));
+    let across = ((5.11, 2.282, 1.135158), [(4.147, 1.324, 3.24), (6.073, 2.1862, 2.3778)], (5.341, 6.638));
+    let level = ((5.618, 2.438, 1.135), [(5.205, 1.719, 3.157), (6.032, 2.0785, 2.7975)], (5.618, 6.011));
+    for (name, started, ((radius, from, pitch), [inner, outer], (core, height))) in [
+        ("apart from the core", None, detached),
+        ("across the core's wall", None, across),
+        ("on the core's wall", None, level),
+        ("on the core's wall, its curve from t = 7", Some(7), level),
+        ("apart from the core, its curve from t = 0", Some(0), detached),
+    ] {
+        let mut s = crate::session();
+        if let Some(t0) = started {
+            run(&mut s, "sketch.create3d", json!({"name": "H"}));
+            run(
+                &mut s,
+                "sketch.equation_curve",
+                json!({"sketch": "H", "x": format!("{radius} * cos(t * 360)"), "y": format!("{radius} * sin(t * 360)"), "z": format!("{from} + {pitch} * (t - {t0})"), "start": t0, "end": t0 + 1}),
+            );
+        } else {
+            run(&mut s, "solid.cylinder", json!({"base": [0, 0, from], "radius": radius, "height": pitch, "operation": "new", "body_name": "Bar"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+            run(&mut s, "sketch.helix", json!({"face": [radius, 0, from + 0.5 * pitch], "input": "turns", "turns": 1}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"plane": {"origin": [0, 0, 0], "normal": [0, -1, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "C"}),
+        );
+        let mut points = vec![[inner.0, inner.1], [outer.0, outer.1], [outer.0, outer.2]];
+        if inner.2 > inner.1 {
+            points.push([inner.0, inner.2]);
+        }
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.cylinder", json!({"radius": core, "height": height, "operation": "new", "body_name": "Core"}));
+        run(
+            &mut s,
+            "solid.sweep",
+            json!({"sketch": "C", "path_sketch": "H", "path": [{"curve": "w1", "sketch": "H"}], "operation": "join", "orientation": [0, 0, 1], "targets": ["Core"]}),
+        );
+        let body = &s.world_state().unwrap().body("Core").unwrap().body.clone();
+        let v = solidcraft_kernel::validity(body);
+        assert!(v.ok(), "{name}: {v:?}");
+        let ring = |r: f64| {
+            let along = (r - inner.0) / (outer.0 - inner.0);
+            r * ((inner.2 - inner.1) * (1.0 - along) + (outer.2 - outer.1) * along)
+        };
+        let a = f64::max(core, inner.0);
+        let want = PI * core * core * height + 2.0 * PI * (outer.0 - a) / 6.0 * (ring(a) + 4.0 * ring(0.5 * (a + outer.0)) + ring(outer.0));
+        let got = measure(&s, "Core").volume;
+        assert!((got - want).abs() < 1e-8 * want, "{name}: {got} vs {want}");
+    }
+}
