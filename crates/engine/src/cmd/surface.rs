@@ -5291,6 +5291,59 @@ mod tests {
         assert!(err.contains("stays_surface"), "{err}");
     }
 
+    /// #40160: stitching two stacked cylinder tubes, their end discs, and a middle disc across
+    /// their shared join must refuse to silently drop the middle disc in every body order
+    /// (including `allow_open: true`, `stays_surface: true`, and pre-stitched cups). Without the
+    /// middle disc, the remaining four sheets close into the exact `pi * 20^2 * 40` solid.
+    #[test]
+    fn stitch_refuses_a_sheet_dividing_a_closed_body_in_every_order() {
+        let make_five = || {
+            let mut s = Session::default();
+            for (name, z) in [("SLow", 0.0), ("SHigh", 15.0), ("SBottom", 0.0), ("SMiddle", 15.0), ("STop", 40.0)] {
+                run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(&mut s, "surface.extrude", json!({"sketch": "SLow", "distance": 15, "body_name": "Low"}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SHigh", "distance": 25, "body_name": "High"}));
+            run(&mut s, "surface.patch", json!({"sketch": "SBottom", "body_name": "Bottom"}));
+            run(&mut s, "surface.patch", json!({"sketch": "SMiddle", "body_name": "Middle"}));
+            run(&mut s, "surface.patch", json!({"sketch": "STop", "body_name": "Top"}));
+            s
+        };
+
+        for (tag, params) in [
+            ("mid_1st", json!({"bodies": ["Middle", "Low", "High", "Bottom", "Top"]})),
+            ("mid_2nd", json!({"bodies": ["Low", "Middle", "High", "Bottom", "Top"]})),
+            ("mid_4th", json!({"bodies": ["Low", "High", "Bottom", "Middle", "Top"]})),
+            ("mid_5th", json!({"bodies": ["Low", "High", "Bottom", "Top", "Middle"]})),
+            ("allow_open", json!({"bodies": ["Low", "High", "Bottom", "Middle", "Top"], "allow_open": true})),
+            ("stays_surface", json!({"bodies": ["Low", "High", "Bottom", "Middle", "Top"], "stays_surface": true})),
+        ] {
+            let mut s = make_five();
+            let err = s.execute("surface.stitch", &params).unwrap_err().to_string();
+            assert!(err.contains("divides a closed body"), "{tag}: expected dividing-sheet refusal, got {err}");
+            assert_eq!(s.world_state().unwrap().bodies.len(), 5, "{tag}: no body should be lost on refusal");
+        }
+
+        // Two pre-stitched cups plus the middle disc must give the same refusal in either order.
+        for order in [["Low", "High", "Middle"], ["Middle", "Low", "High"]] {
+            let mut s = make_five();
+            run(&mut s, "surface.stitch", json!({"bodies": ["Low", "Bottom"], "allow_open": true}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["High", "Top"], "allow_open": true}));
+            let err = s.execute("surface.stitch", &json!({"bodies": order})).unwrap_err().to_string();
+            assert!(err.contains("divides a closed body"), "{order:?}: expected dividing-sheet refusal, got {err}");
+        }
+
+        // Without the dividing disc, the four outer surfaces close into the exact cylinder solid.
+        let mut s = make_five();
+        let reply = run(&mut s, "surface.stitch", json!({"bodies": ["Low", "High", "Bottom", "Top"]}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        let want = std::f64::consts::PI * 20.0 * 20.0 * 40.0;
+        let got = volume(&s, "Low");
+        assert!((got - want).abs() < 1e-2, "got={got}, want={want}");
+    }
+
     /// Open results still succeed, but the reply and timeline say how many boundaries remain.
     #[test]
     fn stitch_reports_open_boundary_edges() {

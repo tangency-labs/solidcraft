@@ -40,8 +40,8 @@ use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
 use solidcore::topology::brep::p2::{cover_widest_tolerance, is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{
-    brep_copy, delete_face, merge_brep, notify_serial, orient_trimmed_surfaces, topology_ref,
-    with_kernel_callbacks, DeleteFaceOptions,
+    brep_copy, brep_copy_mapped, delete_face, merge_brep, notify_serial, orient_trimmed_surfaces,
+    topology_ref, with_kernel_callbacks, DeleteFaceOptions,
 };
 use solidcore::topology::brep::p4::{stitch_faces, stitch_faces_at_requested_tolerance};
 use solidcore::topology::brep::p5::{
@@ -53,6 +53,7 @@ use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
+use solidcore::EntityRef;
 
 use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status;
@@ -72,9 +73,9 @@ type Out<T> = std::result::Result<T, Error>;
 /// # Errors
 /// [`Error::Argument`] for a tolerance that is not finite and positive; [`Error::Unsupported`]
 /// where gluing the lamina edges onto shared edges would open the solid or leave a new edge
-/// with more than two faces ([`close_onto_shared_edges`]); [`Error::UnsureRegion`] for a region
-/// the kernel is unsure is material, where the second pass judges the gluing; the kernel's
-/// status.
+/// with more than two faces; [`Error::Refused`] where gluing would bury a picked open sheet
+/// inside a closed body ([`close_onto_shared_edges`]); [`Error::UnsureRegion`] for a region the
+/// kernel is unsure is material, where the second pass judges the gluing; the kernel's status.
 // The body is consumed: its B-rep is taken out under the kernel's lock.
 #[allow(clippy::needless_pass_by_value)]
 pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
@@ -114,6 +115,7 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool, requested: bool) -> Resu
     }
     run_taking("SmBrep::StitchFaces", &[("body", &body)], |k| {
         let mut b = std::mem::replace(&mut *body.lock(), Brep::new());
+        let input_solid_faces = solid_faces(&b)?;
         let outcome = if requested {
             stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
         } else {
@@ -124,7 +126,14 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool, requested: bool) -> Resu
             Err(e) => return Ok(Err(status(e))),
         };
         if lamina != 0 {
-            b = match close_onto_shared_edges(k, b, tolerance, &mut lamina, requested)? {
+            b = match close_onto_shared_edges(
+                k,
+                b,
+                tolerance,
+                &mut lamina,
+                requested,
+                &input_solid_faces,
+            )? {
                 Ok(b) => b,
                 Err(e) => return Ok(Err(e)),
             };
@@ -278,6 +287,32 @@ fn material(b: &Brep, r: Option<RegionId>) -> solidcore::Result<bool> {
     r.map_or(Ok(false), |r| region_material(b, r))
 }
 
+/// The faces of `b` that already bound at least one material region before stitching.
+fn solid_faces(b: &Brep) -> solidcore::Result<Vec<FaceId>> {
+    let mut out = Vec::new();
+    for f in bl::faces(b, None)? {
+        let [r1, r2] = face_side_regions(b, f)?;
+        if material(b, r1)? || material(b, r2)? {
+            out.push(f);
+        }
+    }
+    Ok(out)
+}
+
+/// The faces of `b` with material on both sides (whether separating two material regions or
+/// lying inside one).
+fn faces_in_material(b: &Brep) -> solidcore::Result<Vec<FaceId>> {
+    let mut inside = Vec::new();
+    for f in bl::faces(b, None)? {
+        if let [Some(r1), Some(r2)] = face_side_regions(b, f)? {
+            if material(b, Some(r1))? && material(b, Some(r2))? {
+                inside.push(f);
+            }
+        }
+    }
+    Ok(inside)
+}
+
 /// The faces of `b` lying between two material regions.
 fn faces_between_material(b: &Brep) -> solidcore::Result<Vec<FaceId>> {
     let mut inside = Vec::new();
@@ -374,6 +409,10 @@ fn remove_faces(k: &mut Kernel, b: &mut Brep, inside: Vec<FaceId>) -> Out<()> {
 /// - a side that was material is not after (the gluing opens a material region to the
 ///   outside: a sheet with no sector between the faces at its rim), whatever else it closed:
 ///   refused, [`Error::Unsupported`];
+/// - if any face that came into the stitch as an open sheet (not in `input_solid_faces`, nor a
+///   partition the body came with) now has material on both sides, the sheet divides a closed
+///   body along shared edges and cannot be sewn in without silently dropping it: refused,
+///   [`Error::Refused`];
 /// - no side that was not material is after (the sheet bounds nothing with the solid's
 ///   faces): `b` as the manifold stitch left it, its sheet's edges lamina, so the stitch reports
 ///   it not closed. Gluing onto shared edges is for closing a space; this is the contract, not a
@@ -389,8 +428,15 @@ fn close_onto_shared_edges(
     tolerance: f64,
     lamina: &mut u32,
     requested: bool,
+    input_solid_faces: &[FaceId],
 ) -> solidcore::Result<Out<Brep>> {
-    let mut c = brep_copy(k, &b)?;
+    let (mut c, copy_map) = brep_copy_mapped(k, &b)?;
+    let mut solid_in_copy = Vec::new();
+    for &f in input_solid_faces {
+        if let Some(EntityRef::Face(cf)) = copy_map.get_at(Some(EntityRef::Face(f)))? {
+            solid_in_copy.push(cf);
+        }
+    }
     let sides = material_sides(&c)?;
     let partitions = faces_between_material(&c)?;
     let spines = spine_edges(&c)?;
@@ -411,6 +457,15 @@ fn close_onto_shared_edges(
         return Ok(Err(Error::Unsupported(
             "gluing a sheet onto shared edges would open the solid",
         )));
+    }
+    if faces_in_material(&c)?
+        .into_iter()
+        .any(|f| !partitions.contains(&f) && !solid_in_copy.contains(&f))
+    {
+        return Ok(Err(Error::Refused {
+            operation: "SmBrep::StitchFaces",
+            reason: "a sheet divides a closed body along shared edges: an edge joins only two faces, so stitch the body without the dividing sheet",
+        }));
     }
     if !closed {
         return Ok(Ok(b));
@@ -1395,5 +1450,157 @@ mod tests {
         assert_eq!(cut.len(), 2);
         let (joined, _) = join_edges_at(&two, &order, &cut).unwrap();
         assert_eq!(joined.counts().unwrap(), [1, 4, 4]);
+    }
+
+    /// #40160: a sheet dividing a closed body along shared edges (two stacked cylinders with a
+    /// disc across their join, or a box of flat sheets with a middle divider) must never be
+    /// silently dropped, and every input order must give the same refusal. Removing the dividing
+    /// sheet still stitches cleanly into the exact closed solid.
+    #[test]
+    fn a_sheet_dividing_a_closed_body_is_refused_in_every_order() {
+        use solidcore::topology::brep::sheet::sheet_on;
+        all_fixes();
+        let make_rect =
+            |origin: Point3, u: solidcore::Vec3, v: solidcore::Vec3, w: f64, h: f64| -> Body {
+                session::run("rect", |k| {
+                    let p = Plane::new(
+                        origin,
+                        u,
+                        v,
+                        Vec2::new(1.0, 1.0),
+                        &Extent2d::from_bounds(0.0, 0.0, w, h),
+                    );
+                    let (b, _) = sheet_on(k, Surface::from(p), 1e-6)?;
+                    Ok(b)
+                })
+                .map(Body::new)
+                .unwrap()
+            };
+        let vx = solidcore::Vec3::new(1.0, 0.0, 0.0);
+        let vy = solidcore::Vec3::new(0.0, 1.0, 0.0);
+        let vz = solidcore::Vec3::new(0.0, 0.0, 1.0);
+        let left_cap = make_rect(Point3::new(0.0, 0.0, 0.0), vy, vz, 10.0, 10.0);
+        let right_cap = make_rect(Point3::new(20.0, 0.0, 0.0), vy, vz, 10.0, 10.0);
+        let mid = make_rect(Point3::new(10.0, 0.0, 0.0), vy, vz, 10.0, 10.0);
+        let l_bot = make_rect(Point3::new(0.0, 0.0, 0.0), vx, vy, 10.0, 10.0);
+        let l_top = make_rect(Point3::new(0.0, 0.0, 10.0), vx, vy, 10.0, 10.0);
+        let l_front = make_rect(Point3::new(0.0, 0.0, 0.0), vx, vz, 10.0, 10.0);
+        let l_back = make_rect(Point3::new(0.0, 10.0, 0.0), vx, vz, 10.0, 10.0);
+        let r_bot = make_rect(Point3::new(10.0, 0.0, 0.0), vx, vy, 10.0, 10.0);
+        let r_top = make_rect(Point3::new(10.0, 0.0, 10.0), vx, vy, 10.0, 10.0);
+        let r_front = make_rect(Point3::new(10.0, 0.0, 0.0), vx, vz, 10.0, 10.0);
+        let r_back = make_rect(Point3::new(10.0, 10.0, 0.0), vx, vz, 10.0, 10.0);
+
+        let assert_dividing_refused = |tag: &str, list: &[&Body]| {
+            let err = stitch_at_requested_tolerance(gather(list).unwrap(), 0.01).unwrap_err();
+            assert!(
+                matches!(err, Error::Refused { reason, .. } if reason.contains("divides a closed body")),
+                "{tag}: expected dividing-sheet refusal, got {err:?}"
+            );
+        };
+
+        assert_dividing_refused(
+            "box_mid_last",
+            &[
+                &left_cap, &l_bot, &l_top, &l_front, &l_back, &right_cap, &r_bot, &r_top, &r_front,
+                &r_back, &mid,
+            ],
+        );
+        assert_dividing_refused(
+            "box_mid_first",
+            &[
+                &mid, &left_cap, &l_bot, &l_top, &l_front, &l_back, &right_cap, &r_bot, &r_top,
+                &r_front, &r_back,
+            ],
+        );
+        // Without the dividing sheet, the 10 outer sheets still close into the 2000 mm^3 solid.
+        let (box_solid, closed) = stitch_at_requested_tolerance(
+            gather(&[
+                &left_cap, &l_bot, &l_top, &l_front, &l_back, &right_cap, &r_bot, &r_top, &r_front,
+                &r_back,
+            ])
+            .unwrap(),
+            0.01,
+        )
+        .unwrap();
+        assert!(closed);
+        assert!((box_solid.volume(1e-6).unwrap() - 2000.0).abs() < 1e-4);
+        // Stitching a dividing sheet into an already-closed solid is refused too.
+        assert_dividing_refused("box_solid_plus_mid", &[&box_solid, &mid]);
+
+        let circle = |z: f64| -> crate::sweep::Curve {
+            crate::sweep::Curve::Arc {
+                center: [0.0, 0.0, z],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 20.0,
+                start: 0.0,
+                end: std::f64::consts::TAU,
+            }
+        };
+        let low = crate::sweep::extrude(
+            &[circle(0.0)],
+            [0.0, 0.0, 1.0],
+            15.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            false,
+        )
+        .unwrap();
+        let high = crate::sweep::extrude(
+            &[circle(15.0)],
+            [0.0, 0.0, 1.0],
+            25.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            false,
+        )
+        .unwrap();
+        let bot = crate::sweep::planar_faces(&[circle(0.0)]).unwrap();
+        let mid_d = crate::sweep::planar_faces(&[circle(15.0)]).unwrap();
+        let top = crate::sweep::planar_faces(&[circle(40.0)]).unwrap();
+
+        for (tag, list) in [
+            ("cyl_mid_1st", [&mid_d, &low, &high, &bot, &top]),
+            ("cyl_mid_2nd", [&low, &mid_d, &high, &bot, &top]),
+            ("cyl_mid_3rd", [&low, &high, &mid_d, &bot, &top]),
+            ("cyl_mid_4th", [&low, &high, &bot, &mid_d, &top]),
+            ("cyl_mid_5th", [&low, &high, &bot, &top, &mid_d]),
+        ] {
+            assert_dividing_refused(tag, &list);
+        }
+
+        let cup1 = stitch_at_requested_tolerance(gather(&[&low, &bot]).unwrap(), 0.01)
+            .unwrap()
+            .0;
+        let cup2 = stitch_at_requested_tolerance(gather(&[&high, &top]).unwrap(), 0.01)
+            .unwrap()
+            .0;
+        assert_dividing_refused("cups_mid_last", &[&cup1, &cup2, &mid_d]);
+        assert_dividing_refused("cups_mid_first", &[&mid_d, &cup1, &cup2]);
+
+        // Without the middle disc, the cylinder closes into the exact pi * 20^2 * 40 solid.
+        let (cyl_solid, closed) =
+            stitch_at_requested_tolerance(gather(&[&low, &high, &bot, &top]).unwrap(), 0.01)
+                .unwrap();
+        assert!(closed);
+        let want = std::f64::consts::PI * 400.0 * 40.0;
+        assert!((cyl_solid.volume(1e-6).unwrap() - want).abs() < 1e-2);
+        // Stitching the dividing disc into the already-closed cylinder is also refused.
+        let err = stitch_at_requested_tolerance(gather(&[&cyl_solid, &mid_d]).unwrap(), 0.01)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "cyl_solid_plus_mid: expected refusal, got {err:?}"
+        );
+
+        // Open T-junction of three sheets (no closed body): still succeeds as an open surface.
+        let w1 = make_rect(Point3::new(-10.0, 0.0, 0.0), vx, vz, 10.0, 10.0);
+        let w2 = make_rect(Point3::new(0.0, 0.0, 0.0), vx, vz, 10.0, 10.0);
+        let w3 = make_rect(Point3::new(0.0, 0.0, 0.0), vy, vz, 10.0, 10.0);
+        let (t_open, closed) =
+            stitch_at_requested_tolerance(gather(&[&w1, &w2, &w3]).unwrap(), 0.01).unwrap();
+        assert!(!closed);
+        assert_eq!(t_open.counts().unwrap()[0], 3);
     }
 }
