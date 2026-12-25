@@ -21,6 +21,8 @@
 //! - **A saved record:** the saved type lives in the crate that saves it, with its conversion to a
 //!   [`Study`]. The types here have no serialised form, so they can change without a format change.
 
+use std::collections::BTreeMap;
+
 mod closing;
 pub mod equation;
 mod limits;
@@ -64,30 +66,36 @@ pub fn evaluate(study: &Study) -> Result<Vec<ClosingResult>, StudyRefusal> {
 
 /// The counts, names and numbers that need no equation.
 fn check(study: &Study) -> Result<(), StudyRefusal> {
-    match study.variables.len() {
-        0 => return Err(StudyRefusal::NoVariables),
-        1..=MAX_VARIABLES => {}
-        _ => return Err(StudyRefusal::TooManyVariables),
-    }
+    check_variables(&study.variables)?;
     match study.closing_dimensions.len() {
         0 => return Err(StudyRefusal::NoClosingDimensions),
         1..=MAX_CLOSING_DIMENSIONS => {}
         _ => return Err(StudyRefusal::TooManyClosingDimensions),
     }
-    let mut seen = std::collections::BTreeMap::new();
-    for (index, variable) in study.variables.iter().enumerate() {
-        let refused = |why| StudyRefusal::Variable { index, name: variable.name.clone(), why };
-        variable.check().map_err(refused)?;
-        if let Some(first) = seen.insert(variable.name.as_str(), index) {
-            return Err(refused(VariableRefusal::NameTaken { first }));
-        }
-    }
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen = BTreeMap::new();
     for (index, dimension) in study.closing_dimensions.iter().enumerate() {
         let refused = |why| StudyRefusal::Closing { index, name: dimension.name.clone(), why };
         dimension.check().map_err(refused)?;
         if let Some(first) = seen.insert(dimension.name.as_str(), index) {
             return Err(refused(ClosingRefusal::NameTaken { first }));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the variables on their own, before a caller looks them up by name.
+pub fn check_variables(variables: &[Variable]) -> Result<(), StudyRefusal> {
+    match variables.len() {
+        0 => return Err(StudyRefusal::NoVariables),
+        1..=MAX_VARIABLES => {}
+        _ => return Err(StudyRefusal::TooManyVariables),
+    }
+    let mut seen = BTreeMap::new();
+    for (index, variable) in variables.iter().enumerate() {
+        let refused = |why| StudyRefusal::Variable { index, name: variable.name.clone(), why };
+        variable.check().map_err(refused)?;
+        if let Some(first) = seen.insert(variable.name.as_str(), index) {
+            return Err(refused(VariableRefusal::NameTaken { first }));
         }
     }
     Ok(())
