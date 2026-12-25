@@ -112,7 +112,7 @@ impl JsonSchema for CompareMap {
 #[serde(untagged)]
 pub enum CompareReply {
     Comparison(Box<Comparison>),
-    Map(MapReply),
+    Map(Box<MapReply>),
 }
 
 /// The reply to `map.only` and to `clear`.
