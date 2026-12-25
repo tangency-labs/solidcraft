@@ -1,0 +1,1 @@
+offset: trim a fold seam's new corner at the unique intersection of its incident edge curves so an inward shell over a tight spline tip closes its loops

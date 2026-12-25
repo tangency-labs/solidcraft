@@ -1512,6 +1512,11 @@ impl<'a, O> From<MergeContext<'a, O>> for MergeContextWithIdentity<'a, O> {
 /// [`CurveClassification::merge_point_class_mut`] (upstream edits the objects behind
 /// its `SmVertex*`, `SmEdge*`, `SmFace*` and `SmRegion*` pointers).
 pub trait MergeIntervalBrep<O>: ClassGeometryMut<O> {
+    /// Whether the classification carries explicit fold preimage branch evidence.
+    fn has_fold_preimages(&self) -> bool {
+        false
+    }
+
     /// The mutable context of topology handle `object` (a vertex, edge, face or
     /// region); `None` for a handle the adapter cannot resolve (an invalid-input error
     /// for the caller).
@@ -1903,6 +1908,7 @@ impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
             // no object, or not topology: upstream's error returns, before any edit
             return pc.merge_into_object(self.k, src_point);
         };
+        let preserve_branch = self.g.has_fold_preimages();
         let MergeContextWithIdentity {
             brep,
             target,
@@ -1913,7 +1919,7 @@ impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
             .g
             .merge_context_with_curve_identity(object)
             .ok_or_else(unresolved_mut)?;
-        pc.merge_into_brep_with_curve_identity(
+        pc.merge_into_brep_on_branch(
             self.k,
             src_point,
             BrepMergeWithIdentity {
@@ -1923,6 +1929,7 @@ impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
                 notifications: &mut notifications,
                 curve_identity,
             },
+            preserve_branch,
         )
     }
     fn compute_face_point_class(

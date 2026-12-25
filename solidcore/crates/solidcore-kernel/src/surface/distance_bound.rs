@@ -769,8 +769,24 @@ impl BezierPatches {
         p: Point3,
         want: f64,
     ) -> Result<f64> {
+        self.distance_lower_bound_with_poll(uv_box, p, want, || Ok(()))
+    }
+
+    /// (not upstream) [`Self::distance_lower_bound`], polling the caller's work limit before
+    /// reading each patch and before splitting each piece.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::distance_lower_bound`]'s, and the poll's.
+    pub fn distance_lower_bound_with_poll(
+        &self,
+        uv_box: Option<&Extent2d>,
+        p: Point3,
+        want: f64,
+        mut poll: impl FnMut() -> Result<()>,
+    ) -> Result<f64> {
         validate_distance_request(p, want)?;
-        let (pieces, slack) = self.pieces_about(uv_box, p)?;
+        let (pieces, slack) = self.pieces_about_with_poll(uv_box, p, &mut poll)?;
         let want_net = want + slack;
         let mut made = pieces.len();
         let mut heap: BinaryHeap<Piece> = pieces.into_iter().collect();
@@ -793,6 +809,7 @@ impl BezierPatches {
             {
                 return Ok(off(nearest.lower));
             }
+            poll()?;
             for q in nearest.quarters()? {
                 heap.push(q);
             }

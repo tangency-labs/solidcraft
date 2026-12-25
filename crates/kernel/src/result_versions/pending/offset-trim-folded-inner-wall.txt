@@ -1,0 +1,1 @@
+offset: we trim certified single-face inward offset folds instead of refusing a wall thicker than a local convex radius

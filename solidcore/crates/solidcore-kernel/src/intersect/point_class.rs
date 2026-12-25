@@ -1822,6 +1822,20 @@ impl<O: ClassObject> PointClassification<O> {
         src_point: Point3,
         context: BrepMergeWithIdentity<'_, '_, O>,
     ) -> Result<MergeOutputs<O>> {
+        self.merge_into_brep_on_branch(k, src_point, context, false)
+    }
+
+    /// Merge a classified UV branch without replacing a valid parameter by a
+    /// different spatial foot. Only fold arrangements supply this branch evidence.
+    /// # Errors
+    /// The same topology and identity errors as the ordinary merge.
+    pub fn merge_into_brep_on_branch(
+        &mut self,
+        k: &mut Kernel,
+        src_point: Point3,
+        context: BrepMergeWithIdentity<'_, '_, O>,
+        preserve_branch: bool,
+    ) -> Result<MergeOutputs<O>> {
         use crate::error::EntityRef;
         use crate::geom::tol::ScaledZero;
         use crate::topology::{brep::p9, vertex};
@@ -1869,7 +1883,14 @@ impl<O: ClassObject> PointClassification<O> {
             EntityRef::Edge(e) => {
                 resolves(ClassObjectKind::Edge)?;
                 // Not upstream (#2621, WR-751): where the edge passes the point
-                let t = split_parameter(k, b, e, self.t_param(), src_point)?;
+                let t = split_parameter(
+                    k,
+                    b,
+                    e,
+                    self.t_param(),
+                    src_point,
+                    preserve_branch && self.are_parameters_set(),
+                )?;
                 let split = p9::make_vertex_split_edge_with_curve_identity(
                     k,
                     b,
@@ -2235,12 +2256,26 @@ pub fn object_zone_tol_3d<O: ClassObject>(
 /// vertex moves to the point (2.9e-5 in #2621, where a groove flank meets a fillet's top
 /// circle at 5 degrees, against the edge's 2.7e-6 from the point); split nearest the
 /// point, both pieces end within the edge's accuracy of it.
-fn split_parameter(k: &Kernel, b: &Brep, e: EdgeId, t: f64, src_point: Point3) -> Result<f64> {
+fn split_parameter(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    t: f64,
+    src_point: Point3,
+    parameters_set: bool,
+) -> Result<f64> {
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(t);
     };
     let interval = edge::interval(b, e)?;
     let at_t = curve.evaluate_point(k, t)?.distance(src_point);
+    // A UV classification identifies a parameter branch, not just a spatial
+    // point. At a self-intersection a globally nearer foot can be on the other
+    // branch. Keep the classified parameter when it already meets the edge's
+    // tolerance; projection is needed only to repair an inconsistent parameter.
+    if parameters_set && interval.contains_value(t, 0.0) && at_t <= edge::tolerance(b, e)? {
+        return Ok(t);
+    }
     let nearest = curve.drop_point(
         k,
         &interval,
@@ -3027,6 +3062,48 @@ mod tests {
     use crate::math::Vec2;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::surface::plane::Plane;
+
+    #[test]
+    fn unset_split_parameter_projects_even_inside_edge_tolerance() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let e = crate::topology::brep::p1::edges(&b, None).unwrap()[0];
+        let edge = b.edge_mut(e).unwrap();
+        edge.curve = Some(Curve::from(crate::curve::line::Line::from_points(
+            Point3::ZERO,
+            Point3::new(1.0, 0.0, 0.0),
+            3,
+        )));
+        edge.interval = Extent1d::from_min_max(-1.0, 1.0);
+        edge.tolerance = 1e-4;
+        let source = Point3::new(5e-5, 0.0, 0.0);
+        let projected = split_parameter(&k, &b, e, 0.0, source, false).unwrap();
+        assert!((projected - 5e-5).abs() < 1e-12);
+        assert_eq!(split_parameter(&k, &b, e, 0.0, source, true).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn ordinary_split_projects_a_set_parameter_to_the_exact_foot() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let e = crate::topology::brep::p1::edges(&b, None).unwrap()[0];
+        let record = b.edge_mut(e).unwrap();
+        record.curve = Some(Curve::from(crate::curve::line::Line::from_points(
+            Point3::ZERO,
+            Point3::new(1.0, 0.0, 0.0),
+            3,
+        )));
+        record.interval = Extent1d::from_min_max(-1.0, 1.0);
+        record.tolerance = 1e-4;
+        // The ordinary merge passes no fold evidence even when its parameter is set.
+        let source = Point3::new(5e-5, 0.0, 0.0);
+        let projected = split_parameter(&k, &b, e, 0.0, source, false).unwrap();
+        assert!((projected - 5e-5).abs() < 1e-12);
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct H(ClassObjectKind, u32);

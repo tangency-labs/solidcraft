@@ -896,3 +896,181 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
         assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
     }
 }
+
+/// The quadratic Bezier (-.3,-.45), (0,.45), (.3,-.45) is z=-5x²:
+/// its apex radius .1 mm is below the .11 mm inward wall. Close it at
+/// z=-.8 with vertical sides x=+/-.3; its area is .6*.8-10*.3³/3=.39.
+///
+/// For d=.11 the retained right offset is X=x-10dx/w, Z=-5x²-d/w,
+/// w=sqrt(1+100x²). The seam foot is s=sqrt((10d)²-1)/10; the side foot
+/// b solves X(b)=.19 on the increasing branch (b=.29414604371369357).
+/// A primitive of Z X' is F=-5x³/3-d*asinh(10x)/20-dx/(2w)
+/// +d²*(atan(10x)+10x/(1+100x²))/2. Thus the cavity area is
+/// 2*(F(b)-F(s)+.69*.19)=.16588378598828568, and its depth is .4-.11.
+/// The shell volume is .39*.4-.16588378598828568*.29=.10789370206339718.
+#[test]
+fn shell_trims_a_convex_spline_tip_tighter_than_its_wall() -> Result<(), Box<dyn std::error::Error>> {
+    use solidcraft_geom::prelude::*;
+    let mut s = crate::session();
+    s.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    run(&mut s, "sketch.create", json!({"name":"Tight outline","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}));
+    run(&mut s, "sketch.spline.control_point", json!({"degree":2,"periodic":false,"points":[[-0.3,-0.45],[0,0.45],[0.3,-0.45]]}));
+    run(&mut s, "sketch.line", json!({"points":[[0.3,-0.45],[0.3,-0.8],[-0.3,-0.8],[-0.3,-0.45]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Tight outline","distance":0.4,"operation":"new","body_name":"Tight"}));
+    sound(&s);
+    let outer = s.model.state().bodies.first().ok_or("missing original body")?.body.clone();
+    let tolerance = 1e-5;
+    let original_volume = outer.volume_at(1e-7).ok_or("missing original volume")?;
+    assert!((original_volume - 0.156).abs() <= 4.0 * tolerance);
+    assert!(outer.is_manifold_solid()?);
+    let opening = [0.0, -0.4, -0.5];
+    run(&mut s, "solid.shell", json!({"body":"Tight","faces":[opening],"thickness":0.11}));
+    sound(&s);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies.first().ok_or("missing shelled body")?.body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert!(body.is_manifold_solid()?);
+    let volume = body.volume_at(1e-7).ok_or("missing shell volume")?;
+    assert!(volume > 0.0 && volume < original_volume);
+    // The boundaries have area <4 mm² and total edge length <20 mm. At tol=1e-5,
+    // the edge/corner terms are <1e-8 mm³, so 5*tol bounds the volume envelope.
+    assert!((volume - 0.107_893_702_063_397_18).abs() <= 5.0 * tolerance, "shell volume {volume}");
+    let outer_record = solidcraft_kernel::brep_record(&outer)?;
+    let outer_query = solidcraft_kernel::query::Query::of(&outer);
+    let removed = outer_query.faces_at(cad_values::Vec3::from(opening), tolerance);
+    assert_eq!(removed.len(), 1);
+    let removed_face = removed.first().ok_or("missing opening face")?.1;
+    let retained: Vec<_> = (0..outer_record.faces.len()).filter(|&f| f != removed_face).collect();
+    let record = solidcraft_kernel::brep_record(body)?;
+    let query = solidcraft_kernel::query::Query::of(body);
+    let mut samples = 0;
+    for (index, face) in record.faces.iter().enumerate() {
+        let surface = match &face.nurbs {
+            Some(surface) => surface,
+            None => &face.surface,
+        };
+        let [[u0, u1], [v0, v1]] = face.domain;
+        for i in 0..17 {
+            for j in 0..5 {
+                let uv = [u0 + (u1 - u0) * (f64::from(i) + 0.5) / 17.0, v0 + (v1 - v0) * (f64::from(j) + 0.5) / 5.0];
+                let p = solidcraft_kernel::evaluate::surface_at(surface, uv)?.ok_or("missing surface point")?;
+                if !query.face_contains(index, p, tolerance) || (p.y + 0.4).abs() <= tolerance {
+                    continue;
+                }
+                let distance = solidcraft_kernel::point_closest(p, &outer, solidcraft_kernel::Members::Faces(&retained))?
+                    .ok_or("missing exact wall distance")?;
+                assert!(distance.exact);
+                if distance.distance <= tolerance {
+                    let normal = query.face_normal(index, uv).ok_or("missing face normal")?;
+                    let unchanged = outer_query.faces_at(p, tolerance).into_iter().any(|(_, original)| {
+                        if !retained.contains(&original) {
+                            return false;
+                        }
+                        let Some(original_uv) = outer_query.face_uv(original, p, tolerance) else { return false };
+                        let Some(original_normal) = outer_query.face_normal(original, original_uv) else { return false };
+                        normal.dot(original_normal) > 0.0
+                    });
+                    if unchanged {
+                        continue;
+                    }
+                }
+                assert!(distance.distance >= 0.11 - tolerance, "wall at {p:?}: {}", distance.distance);
+                samples += 1;
+            }
+        }
+    }
+    assert!(samples >= 30, "only {samples} inner wall samples");
+    Ok(())
+}
+
+/// The part of the test above `k` times its size (0.6 k mm wide, tip radius 0.1 k mm),
+/// shelled with the same end open.
+fn shell_spline_tip(k: f64, wall: f64) -> (Session, Result<(), String>) {
+    let mut s = crate::session();
+    s.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    let (x, low, high, foot) = (0.3 * k, -0.45 * k, 0.45 * k, -0.8 * k);
+    run(&mut s, "sketch.create", json!({"name":"T","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}));
+    run(&mut s, "sketch.spline.control_point", json!({"degree":2,"periodic":false,"points":[[-x,low],[0,high],[x,low]]}));
+    run(&mut s, "sketch.line", json!({"points":[[x,low],[x,foot],[-x,foot],[-x,low]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"T","distance":0.4 * k,"operation":"new","body_name":"B"}));
+    let shelled =
+        s.execute("solid.shell", &json!({"body":"B","faces":[[0.0, -0.4 * k, -0.5 * k]],"thickness":wall})).map(|_| ()).map_err(|e| e.to_string());
+    (s, shelled)
+}
+
+/// The shell came out, one sound body of volume `want`. The boundary's area grows as `k²`,
+/// and the bound on the volume with it.
+fn assert_spline_tip_shell(s: &Session, k: f64, want: f64) {
+    sound(s);
+    let got = s.model.state().bodies.first().and_then(|b| b.body.volume_at(1e-7));
+    assert!(got.is_some_and(|v| (v - want).abs() <= 5e-5 * k * k), "shell volume {got:?}, want {want}");
+}
+
+/// Walls of 1.15 times the tip radius, also at ten times the size. The volume is the closed
+/// form of the test above at a wall of 0.115, times `k³`.
+#[test]
+fn shell_trims_spline_tips_at_other_walls_and_sizes() {
+    for (k, wall, want) in [(1.0, 0.115, 0.111_040_226_896_123), (10.0, 1.15, 111.040_226_896_123)] {
+        let (s, shelled) = shell_spline_tip(k, wall);
+        assert_eq!(shelled, Ok(()), "size {k}, wall {wall}");
+        assert_spline_tip_shell(&s, k, want);
+    }
+}
+
+/// A wall of 1.05 times the tip radius builds with "Certify geometry" off, as a new design has
+/// it. With it on, one trimmed piece's distance is not proved, and the shell is refused for
+/// the fold with the wall that works.
+#[test]
+fn shell_of_a_spline_tip_just_past_its_radius_builds_only_uncertified() {
+    let (_, shelled) = shell_spline_tip(1.0, 0.105);
+    let limit = "the face's offset would fold there; on that side the wall must be thinner than 0.1 mm";
+    assert!(shelled.as_ref().is_err_and(|e| e.contains(limit)), "{shelled:?}");
+    solidcraft_kernel::rigor::following_designs(|| {
+        let (s, shelled) = shell_spline_tip(1.0, 0.105);
+        assert_eq!(shelled, Ok(()));
+        assert_spline_tip_shell(&s, 1.0, 0.104_612_735_474_926);
+    });
+}
+
+/// A loft with no spline tip whose fold the trimming cannot certify: each box of the proof
+/// splits many patches, so the second attempt's work limit must count them. It is refused
+/// as without the trimming.
+#[test]
+fn shell_of_a_folding_loft_is_refused_with_the_wall_limit() {
+    let mut s = crate::session();
+    let spline = [[2.1189, 0.0], [1.0877, 2.3796], [-1.0443, 1.7633], [-2.7097, 0.0], [-0.873, -2.1247], [1.3906, -1.7223]];
+    run(&mut s, "sketch.create", json!({"name":"A","plane":"XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":2.427_301_861_059_554_7}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"name":"Bm","plane":"XY","offset":4}));
+    run(&mut s, "sketch.spline.control_point", json!({"points":spline,"degree":3,"periodic":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"name":"Ct","plane":"XY","offset":8}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections":[{"sketch":"A"},{"sketch":"Bm"},{"sketch":"Ct"}],"operation":"new","body_name":"B"}));
+    let shelled = s.execute("solid.shell", &json!({"body":"B","faces":[[0,0,8]],"thickness":1.6,"direction":"inside"}));
+    let limit = "the face's offset would fold there; on that side the wall must be thinner than 1.04 mm";
+    assert!(shelled.as_ref().is_err_and(|e| e.to_string().contains(limit)), "{:?}", shelled.err());
+}
+
+/// A wall past the tip radius that may not be trimmed: the shell is either right, or refused
+/// for the fold with the wall that works, never with a later step's failure. Ten times the
+/// size under a 1.1 mm wall is 1000 times the volume of the first test; half that size under
+/// 0.51 mm is 125 times the closed form at a wall of 0.102.
+#[test]
+fn shell_of_a_spline_tip_builds_right_or_names_the_wall_that_works() {
+    for (k, wall, radius, want) in [(10.0, 1.1, "1", 107.893_702_063_397), (5.0, 0.51, "0.5", 12.822_326_895_173)] {
+        let (s, shelled) = shell_spline_tip(k, wall);
+        match shelled {
+            Ok(()) => assert_spline_tip_shell(&s, k, want),
+            Err(e) => {
+                let limit = format!("the face's offset would fold there; on that side the wall must be thinner than {radius} mm");
+                assert!(e.contains(&limit), "size {k}, wall {wall}: {e}");
+            }
+        }
+    }
+}
