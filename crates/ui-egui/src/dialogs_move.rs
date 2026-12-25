@@ -41,6 +41,11 @@ const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNA
 /// The From, To and Point inputs also take sketch points (2D and 3D) and construction points (#14473).
 pub(crate) const PLACEMENT_POINTS: crate::selection::Accept = POINTS | crate::selection::POINTS | EXTERNAL_POINTS | CONSTRUCTION_POINTS;
 
+/// Whether an input takes [`PLACEMENT_POINTS`], with a scan's points or without (`set_object`).
+pub(crate) fn takes_placement_points(accept: crate::selection::Accept) -> bool {
+    accept & !CLOUD_POINTS == PLACEMENT_POINTS
+}
+
 /// What Move/Copy moves, one kind at a time (the Object row). More kinds can follow these.
 pub const OBJECTS: [&str; 3] = ["Components", "Bodies", "Point Clouds"];
 pub const OBJECT_COMPONENTS: usize = 0;
@@ -182,6 +187,15 @@ fn set_object(d: &mut Dialog, o: usize) {
     // of a body would take the click meant for the body.
     if let Some(input) = d.inputs.first_mut() {
         input.accept = if o == OBJECT_CLOUDS { CLOUD_POINTS } else { BODY_OR_FEATURE };
+    }
+    // So do the points a cloud is moved by (From, To, Point and the pivots, which all take the
+    // origin): a cloud has no vertex of its own to pick.
+    for input in d.inputs.iter_mut().skip(1).filter(|i| i.accept & ORIGIN != 0) {
+        if o == OBJECT_CLOUDS {
+            input.accept |= CLOUD_POINTS;
+        } else {
+            input.accept &= !CLOUD_POINTS;
+        }
     }
 }
 
@@ -420,17 +434,22 @@ pub(crate) fn shown_point(app: &SolveApp, body: &str, p: Vec3) -> Vec3 {
     made(app, d).map_or(p, |m| apply_point(&m, p))
 }
 
-/// A pick on a moved body is made where the move so far shows it; the current type measures
-/// from where the earlier types leave the body, so the pick is taken back by the current type's
+/// A pick on a moved body or point cloud is made where the move so far shows it; the current type
+/// measures from where the earlier types leave it, so the pick is taken back by the current type's
 /// own move. Kept there, a pivot or From point picked mid-move doesn't move with the move it
 /// sets.
 pub(crate) fn from_shown(app: &SolveApp, sel: Sel) -> Sel {
-    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }) && on_moved(&bodies_of(app, d), &sel)) else { return sel };
+    let moved = |d: &Dialog| match &sel {
+        Sel::PointCloudPoint { cloud, .. } => clouds(d).contains(cloud),
+        _ => on_moved(&bodies_of(app, d), &sel),
+    };
+    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }) && moved(d)) else { return sel };
     let Some(back) = made(app, d).and_then(|m| mat_inverse(&m)) else { return sel };
     match sel {
         Sel::Edge { body, index, point } => Sel::Edge { body, index, point: apply_point(&back, point) },
         Sel::Face { body, index, point } => Sel::Face { body, index, point: apply_point(&back, point) },
         Sel::Vertex { body, point } => Sel::Vertex { body, point: apply_point(&back, point) },
+        Sel::PointCloudPoint { cloud, index, point } => Sel::PointCloudPoint { cloud, index, point: apply_point(&back, point) },
         other => other,
     }
 }
@@ -1054,6 +1073,28 @@ pub(crate) fn moves_cloud(app: &SolveApp, id: ObjectId) -> bool {
     app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && clouds(d).contains(&id))
 }
 
+/// Whether `s` is a point that stands for a whole cloud the open Move/Copy dialog moves (a pick in
+/// Selection), so the view marks no point. One picked to move by (From, To, Point or a pivot) is
+/// marked where it was kept, as a body's vertex is (see [`from_shown`]).
+pub(crate) fn stands_for_cloud(app: &SolveApp, s: &Sel) -> bool {
+    let Sel::PointCloudPoint { cloud, .. } = s else { return false };
+    moves_cloud(app, *cloud) && !app.dialog.as_ref().is_some_and(|d| d.inputs.iter().skip(1).any(|i| i.items.contains(s)))
+}
+
+/// The item a row of input `input` lights in the view while the pointer is over it: a moved
+/// cloud's row in Selection, the point it was picked by where the view shows the cloud now.
+pub(crate) fn row_item(app: &SolveApp, input: usize, item: &Sel) -> Sel {
+    if input == 0
+        && let Sel::PointCloudPoint { cloud, index, .. } = item
+        && moves_cloud(app, *cloud)
+        && let Some(c) = app.session.doc.point_clouds.iter().find(|c| c.id == *cloud)
+        && let Some(point) = crate::point_clouds::shown(app, c).world_point(*index)
+    {
+        return Sel::PointCloudPoint { cloud: *cloud, index: *index, point };
+    }
+    item.clone()
+}
+
 /// Where the open Move/Copy dialog shows point cloud `id` while it moves it: its placement moved
 /// by the move as it stands (the earlier types' and the current one's), or `None` when the dialog
 /// doesn't move it or the move doesn't evaluate. The view draws the cloud there (`point_clouds`).
@@ -1401,7 +1442,7 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
             // The centre is found where the body was modelled; the picked point is where it stands.
             Some(crate::dialogs::edge_circle_in(&st, body, *index).map_or(*point, |(c, ..)| carried(d, on_moved(&bodies_of(app, d), s), c)))
         }
-        Sel::Vertex { point, .. } | Sel::Face { point, .. } => Some(*point),
+        Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::PointCloudPoint { point, .. } => Some(*point),
         // A sketch point on another copy of its part, where that copy stands.
         Sel::PlacedSketchPoint { sketch, id, path } => {
             crate::open_meshing::session_world(&app.session).placed_sketch_point(*sketch, path, id).map(|(at, _)| at)

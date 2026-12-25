@@ -4109,6 +4109,99 @@ fn a_point_cloud_is_never_copied_and_takes_no_parameter() {
     assert!(commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "a parameter in Point to Position's place");
 }
 
+/// `mode` chosen in the Move Type row, as a click there chooses it.
+fn choose_type(h: &mut crate::scenario::Harness, mode: usize) {
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, mode);
+    h.app.dialog = Some(d);
+    h.frames(2);
+}
+
+/// Where the view shows the cloud's point `index`.
+fn shown_cloud_point(h: &crate::scenario::Harness, cloud: ObjectId, index: usize) -> Vec3 {
+    let c = h.app.session.doc.point_clouds.iter().find(|c| c.id == cloud).unwrap();
+    crate::point_clouds::shown(&h.app, c).world_point(index).unwrap()
+}
+
+/// Clicks find a moved cloud where it is drawn, and a point picked on it counts from there: 100 mm
+/// along X, then Point to Point from the cloud to a corner, puts the picked point on the corner,
+/// not 100 mm past it. A From picked again once To is in is taken back by that move, as a body's
+/// vertex is.
+#[test]
+fn a_point_picked_on_a_moved_cloud_counts_from_where_the_view_shows_it() {
+    use crate::viewport::Hit;
+    let (mut h, cloud) = box_and_cloud("from");
+    h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": [0, 40, 0]})).unwrap();
+    h.app.cam.target = Vec3::new(50.0, 30.0, 0.0);
+    h.app.cam.yaw = 0.0;
+    h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    h.app.cam.distance = 300.0;
+    open_on_cloud(&mut h.app, cloud);
+    h.frames(2);
+    choose_type(&mut h, TRANSLATE);
+    type_x(&mut h, "100 mm");
+    h.frames(2);
+    let picked_at = |h: &crate::scenario::Harness, p: Vec3| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let hits = crate::viewport::pick(&h.app, &proj, proj.to_screen(p).unwrap());
+        hits.into_iter().find_map(|hit| if let Hit::PointCloudPoint { index, point, .. } = hit { Some((index, point)) } else { None })
+    };
+    assert_eq!(picked_at(&h, Vec3::new(10.0, 0.0, 0.0)), None, "nothing is left where the cloud was");
+    let (index, at) = picked_at(&h, Vec3::new(110.0, 0.0, 0.0)).expect("the cloud is found where it is drawn");
+    assert_eq!(index, 1);
+    near(at, Vec3::new(110.0, 0.0, 0.0));
+    // Selection's row marks the point there too, and the view no point of its own.
+    let row = picks(&h)[0].clone();
+    let Sel::PointCloudPoint { point, .. } = row_item(&h.app, 0, &row) else { panic!("a cloud point") };
+    near(point, Vec3::new(100.0, 0.0, 0.0));
+    assert!(stands_for_cloud(&h.app, &row));
+
+    choose_type(&mut h, POINT_TO_POINT);
+    let click = |h: &mut crate::scenario::Harness, p: Vec3| h.step(&json!({"click": {"world": [p.x, p.y, p.z]}})).unwrap();
+    let from = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs[1].items.clone();
+    click(&mut h, Vec3::new(110.0, 0.0, 0.0));
+    let [Sel::PointCloudPoint { index: 1, point, .. }] = from(&h)[..] else { panic!("From is the clicked point: {:?}", from(&h)) };
+    near(point, Vec3::new(110.0, 0.0, 0.0));
+    assert!(!stands_for_cloud(&h.app, &from(&h)[0]), "From is marked");
+    let corner = Vec3::new(0.0, 40.0, 20.0);
+    click(&mut h, corner);
+    near(shown_cloud_point(&h, cloud, 1), corner);
+
+    // From again, on the cloud's other point, now shown 10 mm before the corner.
+    h.app.dialog.as_mut().unwrap().active = 1;
+    h.frames(2);
+    click(&mut h, Vec3::new(-10.0, 40.0, 20.0));
+    let [Sel::PointCloudPoint { index: 0, point, .. }] = from(&h)[..] else { panic!("From is the other point: {:?}", from(&h)) };
+    near(point, Vec3::new(100.0, 0.0, 0.0));
+    let d = h.app.dialog.as_ref().unwrap();
+    let label = crate::dialogs::selection_label(&h.app.session, h.app.preferences.origin_plane_names, d, &d.inputs[1], &d.inputs[1].items[0]);
+    assert_eq!(label, format!("two · {}", crate::snap_wake::label(point)), "its row names the point kept");
+    near(shown_cloud_point(&h, cloud, 0), corner);
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let c = h.app.session.doc.point_clouds.iter().find(|c| c.id == cloud).unwrap();
+    near(c.world_point(0).unwrap(), corner);
+    near(c.world_point(1).unwrap(), Vec3::new(10.0, 40.0, 20.0));
+}
+
+/// The points a cloud moves by take a scan's points only while clouds move, and sketch points
+/// either way.
+#[test]
+fn from_and_to_take_scan_points_only_while_clouds_move() {
+    for mode in [FREE, ROTATE, POINT_TO_POINT, POINT_TO_POSITION] {
+        let mut d = move_dialog(mode);
+        let plain: Vec<_> = d.inputs.iter().skip(1).map(|i| i.accept).collect();
+        set_object(&mut d, OBJECT_CLOUDS);
+        for (input, plain) in d.inputs.iter().skip(1).zip(&plain) {
+            let point = input.accept != AXIS_PICKS;
+            assert_eq!(input.accept & CLOUD_POINTS != 0, point, "{}", input.label);
+            assert_eq!(takes_placement_points(input.accept), takes_placement_points(*plain), "{}", input.label);
+        }
+        set_object(&mut d, OBJECT_BODIES);
+        assert_eq!(d.inputs.iter().skip(1).map(|i| i.accept).collect::<Vec<_>>(), plain);
+    }
+}
+
 /// #24384: three clicks on one face are three To points, and the list shows each as its own row,
 /// told apart by where it is; taking one row out leaves the other two.
 #[test]
