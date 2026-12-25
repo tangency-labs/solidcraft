@@ -6128,6 +6128,281 @@ fn dipping_arch_round(b: &Body, bump: f64, r: f64) {
     );
 }
 
+/// A hub, a cylinder of radius `radius` about z standing on a level face, and that face's edge
+/// that runs tangentially into the hub's foot at V: `edge(s)` is the edge's point and tangent in
+/// the face's plane, from V at `s = 0`. Heights are above the face.
+struct Foot<'a> {
+    radius: f64,
+    edge: &'a dyn Fn(f64) -> [[f64; 2]; 2],
+}
+
+impl Foot<'_> {
+    /// The ball of radius `r` that touches the hub and rides the edge at `s`: the edge's point,
+    /// the ball's centre and its contact with the hub. The centre lies in the plane through the
+    /// edge's point square to the edge, `radius + r` from the axis and `r` from that point, above
+    /// the face.
+    fn ball(&self, r: f64, s: f64) -> [[f64; 3]; 3] {
+        let [e, t] = (self.edge)(s);
+        // the unit normal of the edge in the plane, away from the hub
+        let l = t[0].hypot(t[1]);
+        let n = [t[1] / l, -t[0] / l];
+        let n = if n[0] * e[0] + n[1] * e[1] < 0.0 {
+            [-n[0], -n[1]]
+        } else {
+            n
+        };
+        let reach = self.radius + r;
+        let along = e[0] * n[0] + e[1] * n[1];
+        let out = -along + (along * along - (e[0] * e[0] + e[1] * e[1] - reach * reach)).sqrt();
+        let c = [
+            e[0] + out * n[0],
+            e[1] + out * n[1],
+            (r * r - out * out).max(0.0).sqrt(),
+        ];
+        let k = self.radius / reach;
+        [[e[0], e[1], 0.0], c, [c[0] * k, c[1] * k, c[2]]]
+    }
+
+    /// Where in `(0, far)` the ball of radius `r` rolling on the hub and the face meets the edge:
+    /// its contact line on the face is the circle of radius `radius + r` about the axis.
+    fn leaves(&self, r: f64, far: f64) -> f64 {
+        let (mut lo, mut hi) = (0.0_f64, far);
+        for _ in 0..200 {
+            let s = 0.5 * (lo + hi);
+            let [e, _] = (self.edge)(s);
+            if e[0].hypot(e[1]) < self.radius + r {
+                lo = s;
+            } else {
+                hi = s;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    /// What the round of radius `r` adds per radian about the axis where its ball rolls on the
+    /// face: the section, `r - r cos t` high at `radius + r - r sin t` from the axis.
+    fn turned(&self, r: f64) -> f64 {
+        gauss_legendre(32)
+            .iter()
+            .map(|&(x, w)| {
+                let t = 0.25 * PI * (1.0 + x);
+                0.25 * PI * w * (r - r * t.cos()) * (self.radius + r - r * t.sin()) * r * t.cos()
+            })
+            .sum()
+    }
+
+    /// What it adds where the ball rides the edge, from V to `leaves`: the fill lies under the arcs
+    /// from the edge to the hub, `z |d(x, y) / d(s, u)|` over the arcs' points, `s` along the edge
+    /// and `u` along the arc, which shrinks to nothing at V. By Gauss-Legendre, the derivatives by
+    /// central differences.
+    fn ridden(&self, r: f64, leaves: f64) -> f64 {
+        let point = |s: f64, u: f64| -> [f64; 3] {
+            let [e, c, q] = self.ball(r, s);
+            let (a, b) = (
+                [0, 1, 2].map(|i| e[i] - c[i]),
+                [0, 1, 2].map(|i| q[i] - c[i]),
+            );
+            let dot: f64 = (0..3).map(|i| a[i] * b[i]).sum();
+            let w = (dot / (r * r)).clamp(-1.0, 1.0).acos();
+            let (ka, kb) = (((1.0 - u) * w).sin() / w.sin(), (u * w).sin() / w.sin());
+            [0, 1, 2].map(|i| c[i] + ka * a[i] + kb * b[i])
+        };
+        let nodes = gauss_legendre(32);
+        let (ds, du) = (1e-6 * leaves, 1e-5);
+        let mut total = 0.0;
+        for &(x, wx) in &nodes {
+            let s = 0.5 * leaves * (1.0 + x);
+            for &(y, wy) in &nodes {
+                let u = 0.5 * (1.0 + y);
+                let (s0, s1) = (point(s - ds, u), point(s + ds, u));
+                let (u0, u1) = (point(s, u - du), point(s, u + du));
+                let along = [0, 1].map(|i| (s1[i] - s0[i]) / (2.0 * ds));
+                let across = [0, 1].map(|i| (u1[i] - u0[i]) / (2.0 * du));
+                let plan = (along[0] * across[1] - along[1] * across[0]).abs();
+                total += wx * wy * 0.25 * leaves * point(s, u)[2] * plan;
+            }
+        }
+        total
+    }
+}
+
+/// The oracle itself, on a hub of radius 10 whose face's edge is `x = -(10 + s^2 / 20)`, `y = s`:
+/// a quarter turn of the fill, against the lower envelope of the balls worked out outside the
+/// kernel (3,000 balls, 260 rays of 40 points), which lies below it by its grid only.
+#[test]
+fn the_fading_round_s_oracle_agrees_with_its_balls_lower_envelope() {
+    let edge = |s: f64| [[-(10.0 + 0.05 * s * s), s], [-0.1 * s, 1.0]];
+    let foot = Foot {
+        radius: 10.0,
+        edge: &edge,
+    };
+    for (r, envelope) in [(2.0, 11.725_532_7), (1.0, 3.021_104_3), (0.5, 0.776_234_3)] {
+        let leaves = foot.leaves(r, 14.0);
+        let [_, c, _] = foot.ball(r, leaves);
+        let from_v = c[1].atan2(-c[0]);
+        let fill = foot.turned(r) * (0.5 * PI - from_v) + foot.ridden(r, leaves);
+        assert!((fill - envelope).abs() < 1e-5, "R{r}: {fill} vs {envelope}");
+    }
+}
+
+/// The part #16948 reports, built again from its own dimensions: a cylinder of radius 22.5 with an
+/// arm 18 wide and 7.5 high, the arm's long top edges cut 7.5 down at 30 degrees, the cylinder's
+/// bottom rim 7.5 up at 40 degrees, and the two concave edges between those cuts rounded R15. The
+/// arm's top is 7.5 high, where the cylinder's cut ends too, so each R15 round's edge on it runs
+/// tangentially into the cylinder's foot, at (17.819, +-13.738, 7.5).
+fn reported_part() -> Body {
+    use solidcore_ops::{chamfer_sides_facing, ChamferSecond};
+    let hub = make_cylinder([0.0, 0.0, 0.0], 22.5, 30.0).unwrap();
+    let arm = make_box([0.0, -9.0, 0.0], [110.0, 18.0, 7.5]).unwrap();
+    let b = boolean(hub, arm, BooleanOp::Union).unwrap().unwrap();
+    let up = [0.0, 0.0, 1.0];
+    let cut = |edges: &[usize], degrees: f64| {
+        let second = ChamferSecond::Angle(degrees.to_radians());
+        chamfer_sides_facing(&b, edges, 7.5, second, up).unwrap();
+    };
+    cut(
+        &[
+            edge_at(&b, [65.0, -9.0, 0.0]),
+            edge_at(&b, [65.0, 9.0, 0.0]),
+        ],
+        30.0,
+    );
+    cut(&[edge_at(&b, [-22.5, 0.0, 0.0])], 40.0);
+    let between =
+        [-1.0, 1.0].map(|side| nearest_edge(&b, [18.097_058_6, side * 6.827_108_47, 3.736_441_47]));
+    blend(&b, Blend::Round, &between, &[15.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The edge of `b` nearest `p`, within 1e-5 of it.
+fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
+    let (k, brep) = common::kernel_copy(b);
+    let q = solidcore::Vec3::from_array(p);
+    let (at, gap) = brep
+        .edge_list()
+        .iter()
+        .map(|&e| {
+            solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q)
+                .unwrap()
+                .closest
+                .distance
+        })
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    assert!(gap < 1e-5, "no edge at {p:?}: the nearest is {gap} away");
+    at
+}
+
+/// #16948: the reported fillet, the cylinder's foot on the arm's top picked whole, at the
+/// reported 2 mm and at 1 and 0.5 mm. At both its ends the arm's top closes to a point between the
+/// foot and the R15 round's edge, so no ball fits on it near there, at any radius, and the
+/// fillet was refused. The wall below that edge falls back under it, so it cannot be carried on
+/// up to end the round either. The round fits all the same: where its contact line reaches the
+/// edge, the ball rides the edge up to the point, and the round fades to nothing there.
+///
+/// Its volume is the part's plus the section turned from one ride to the other and the two rides,
+/// each worked out from the R15 round's edge as the part has it before the fillet.
+///
+/// The part has 10 faces: the cylinder's top, wall and cut, the bottom, the arm's top, end and
+/// two cuts, and the R15 rounds. The foot is four edges, split at y = +-9 and at the wall's seam
+/// (y = 0), and each side's ride splits one more off, so the round is six faces. Between them lie
+/// five sections, with two vertices each; the foot's three inner vertices go and its two end
+/// points stay: 16 + 10 - 3 = 23 vertices and 16 faces, so 37 edges.
+#[test]
+fn the_reported_cylinder_s_foot_is_rounded_to_both_its_points() {
+    use solidcore::intersect::point_class::PointClassType;
+    use solidcore::query::api_queries::{face_classify_uv, surface_closest_point};
+    fixes();
+    let b = reported_part();
+    let before = b.volume(1e-10).unwrap();
+    // the foot's four edges, two on each side of y = 0
+    let picks = [0.2_f64, 0.52, -0.2, -0.52]
+        .map(|a| nearest_edge(&b, [22.5 * a.cos(), 22.5 * a.sin(), 7.5]));
+    assert_eq!(b.counts().unwrap(), [10, 24, 16]);
+    // the R15 round's edge on the arm's top, from V outward
+    let (k, brep) = common::kernel_copy(&b);
+    let v = solidcore::Vec3::new(17.819_088_971_6, 13.737_906_253_2, 7.5);
+    let (curve, ivl, at_start) = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !picks.contains(i))
+        .find_map(|(_, &e)| {
+            let curve = solidcore::topology::edge::curve(&brep, e).unwrap()?.clone();
+            let ivl = solidcore::topology::edge::interval(&brep, e).unwrap();
+            let [a, z] = [ivl.min(), ivl.max()].map(|t| curve.evaluate_point(&k, t).unwrap());
+            let level = (a.z - 7.5).abs() < 1e-6 && (z.z - 7.5).abs() < 1e-6;
+            let out = |p: solidcore::Vec3| p.x.hypot(p.y) > 22.6;
+            if level && a.distance(v) < 1e-4 && out(z) {
+                Some((curve, ivl, true))
+            } else if level && z.distance(v) < 1e-4 && out(a) {
+                Some((curve, ivl, false))
+            } else {
+                None
+            }
+        })
+        .expect("the R15 round's edge on the arm's top");
+    let rim = |s: f64| {
+        let t = ivl.evaluate(if at_start { s } else { 1.0 - s });
+        let d = curve.evaluate(&k, t, 1, true, true).unwrap();
+        let along = if at_start { d[1] } else { -d[1] };
+        [[d[0].x, d[0].y], [along.x, along.y]]
+    };
+    let foot = Foot {
+        radius: 22.5,
+        edge: &rim,
+    };
+    for r in [2.0, 1.0, 0.5] {
+        let c = b.copy().unwrap();
+        let left = edge_rides_left();
+        let refused = blend(&c, Blend::Round, &picks, &[r], &[], Corners::Filled);
+        assert!(refused.is_err(), "R{r} is built without the ride");
+        assert_eq!(c.counts().unwrap(), [10, 24, 16]);
+        assert!(edge_rides_left() > left, "R{r}: the ride left out is noted");
+        let riding = BlendOptions {
+            edge_overflow: EdgeOverflow::RideEdges,
+            ..BlendOptions::default()
+        };
+        blend_with(&c, Blend::Round, &picks, &[r], &[], Corners::Filled, riding)
+            .unwrap_or_else(|err| panic!("R{r}: {err:?}"));
+        let report = c.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R{r}: {report}");
+        assert_eq!(c.solid_count().unwrap(), 1);
+        assert_eq!(c.counts().unwrap(), [16, 37, 23], "R{r}");
+        let leaves = foot.leaves(r, 1.0);
+        let [_, at, _] = foot.ball(r, leaves);
+        let fill = 2.0 * (foot.turned(r) * at[1].atan2(at[0]) + foot.ridden(r, leaves));
+        let added = c.volume(1e-10).unwrap() - before;
+        // the fit's bound over the round, at most a quarter circle wide along the foot
+        let bound = 1e-5 * 0.5 * PI * r * 1.4 * (22.5 + r);
+        assert!(
+            (added - fill).abs() < bound,
+            "R{r}: adds {added}, not {fill}"
+        );
+        // three of the balls that ride: a face holds the middle of each one's arc
+        let (k, mut brep) = common::kernel_copy(&c);
+        for part in [0.25, 0.5, 0.75] {
+            let [on, centre, hub] = foot.ball(r, part * leaves);
+            let half = [0, 1, 2].map(|i| on[i] + hub[i] - 2.0 * centre[i]);
+            let l = half.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let q = [0, 1, 2].map(|i| centre[i] + half[i] * r / l);
+            let q = solidcore::Vec3::new(q[0], q[1], q[2] + 7.5);
+            let holds = brep.face_list().to_vec().into_iter().any(|f| {
+                let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+                let hit = surface_closest_point(&k, surface, q).unwrap();
+                hit.closest.distance < 5e-5
+                    && face_classify_uv(&k, &mut brep, f, hit.uvs[0]).unwrap()
+                        == PointClassType::Face
+            });
+            assert!(
+                holds,
+                "R{r} at {part}: no face holds the ball's arc at {q:?}"
+            );
+        }
+    }
+}
+
 fn edge_contact_section(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
     r * c - (c * (r - h) + r * r * (c / r).asin()) / 2.0
