@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -1269,7 +1270,7 @@ fn measured_points_are_checked_with_what_the_datums_hold_and_no_more() {
         let checked = check_points(&mut s, id, &around);
         assert_eq!((checked["reason"].as_str(), &checked["coverage"]["measured"]), (Some("missing_sector"), &json!(8)), "{checked}");
         let empty: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
-        assert!((empty[0] - 40.0).hypot(empty[2] - 15.0) > 6.0 && empty[1].abs() < 1e-9, "a place on the face, not in the hole: {checked}");
+        assert!((empty[0] - 40.0).det_hypot(empty[2] - 15.0) > 6.0 && empty[1].abs() < 1e-9, "a place on the face, not in the hole: {checked}");
         // A point in the hole's middle is 6 from the face.
         let in_hole: Vec<[f64; 3]> = points.iter().copied().chain([[40.0, 0.0, 15.0]]).collect();
         assert_undecided(&check_points(&mut s, id, &in_hole), "off_the_face", "1 of 37 points are more than 1 mm from the face, point 36");
@@ -1337,7 +1338,7 @@ fn a_thin_rim_needs_measured_points_all_the_way_round() {
     let id = tolerance_on(&mut s, plane, json!({"face": [49.75, 0, 10]}), "flatness", 0.05, &[]);
     let round: Vec<[f64; 3]> = (0..24)
         .map(|i| f64::from(i) * 15.0_f64.to_radians())
-        .map(|turn| [49.75 * turn.cos(), 49.75 * turn.sin(), 10.0 + 0.01 * (2.0 * turn).cos()])
+        .map(|turn| [49.75 * turn.det_cos(), 49.75 * turn.det_sin(), 10.0 + 0.01 * (2.0 * turn).det_cos()])
         .collect();
     let checked = check_points(&mut s, id, &round);
     assert_width(&checked, "fits", 0.02);
@@ -1348,7 +1349,7 @@ fn a_thin_rim_needs_measured_points_all_the_way_round() {
     assert_eq!((checked["reason"].as_str(), &checked["coverage"]["measured"]), (Some("missing_sector"), &json!(7)), "{checked}");
     let [x, y, z]: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
     assert!(
-        x.hypot(y) > 49.6 && x.hypot(y) < 49.9 && x > 17.0 && y > 17.0 && (z - 10.0).abs() < 1e-9,
+        (49.6..49.9).contains(&x.det_hypot(y)) && x > 17.0 && y > 17.0 && (z - 10.0).abs() < 1e-9,
         "on the rim there, clear of its edges: {checked}"
     );
 }
