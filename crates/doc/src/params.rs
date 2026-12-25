@@ -773,7 +773,7 @@ impl Document {
     /// of its own, so an expression whose value would be another one in that unit is refused, and so
     /// is a unit of another kind. An empty unit is none given.
     fn with_given_unit(&self, name: &str, e: &str, kind: Kind, unit: &str) -> Result<String> {
-        let unit = unit.trim();
+        let unit = unit_spelling(unit.trim());
         if unit.is_empty() {
             return Ok(e.to_string());
         }
@@ -787,7 +787,6 @@ impl Document {
             return Ok(e.to_string());
         }
         if expr::is_bare_number(e) {
-            let unit = if matches!(unit, "°" | "degree" | "degrees") { "deg" } else { unit };
             return Ok(format!("{} {unit}", e.trim()));
         }
         let (vals, _) = self.param_values();
@@ -2072,6 +2071,20 @@ impl ParamUser {
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
         }
+    }
+}
+
+/// The spelling an expression reads the unit `unit` in: the inch, foot and degree marks and words as
+/// `in`, `ft` and `deg`, and a unit typed in capitals (`MM`) as [`expr::UNITS`] lists it. Any other
+/// text comes back as it is.
+fn unit_spelling(unit: &str) -> &str {
+    let listed = |name: &str| expr::UNITS.iter().map(|(n, _, _)| *n).find(|n| *n == name);
+    let lower = unit.to_lowercase();
+    match lower.as_str() {
+        "\"" | "″" => "in",
+        "'" | "′" => "ft",
+        "°" | "degree" | "degrees" => "deg",
+        lower => listed(unit).or_else(|| listed(expr::canonical_unit(lower))).unwrap_or(unit),
     }
 }
 
