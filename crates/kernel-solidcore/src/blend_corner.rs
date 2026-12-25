@@ -856,6 +856,39 @@ mod tests {
         assert!((v - (before - removed)).abs() < 1e-6 * before, "{v} vs {}", before - removed);
     }
 
+    #[test]
+    fn reblend_between_unequal_rims_keeps_the_upright_and_both_mitre_origins() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 12.0)).unwrap();
+        let rim = |z| [Vec3::new(15.0, 0.0, z), Vec3::new(30.0, 10.0, z), Vec3::new(15.0, 20.0, z), Vec3::new(0.0, 10.0, z)];
+        let top = fillet(&block, &rim(12.0), 2.5).unwrap();
+        let both = fillet(&top, &rim(0.0), 5.0).unwrap();
+        let pick = [Vec3::new(30.0, 20.0, 7.25)];
+        let (edges, _) = crate::blend_smlib::picked_edges(&both, &pick).unwrap();
+        let upright = edges[0];
+        let (later, _) = later_corners(&both, &edges, &[5.0], crate::FilletTurn::Auto).unwrap().unwrap();
+        assert_eq!(later.seams.len(), 2);
+        let (rounded, dropped) = crate::blend_smlib::fillet_removing(&both, &pick, 5.0, crate::FilletTurn::Auto).unwrap();
+        assert!(dropped.is_empty());
+        assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
+        assert_eq!(rounded.rounds().unwrap().1, &[(upright, 5.0)]);
+        let h = rounded.history().expect("history over the body with both rims");
+        let origin = |edge| FaceOrigin::Edge { operand: 0, edge };
+        let generated: Vec<_> = h.faces.iter().filter(|p| p.change == Change::Generated).collect();
+        assert_eq!(generated.len(), 3);
+        assert!(generated.iter().any(|p| p.origins == [origin(upright)]));
+        for seam in later.seams {
+            assert!(generated.iter().any(|p| p.origins.len() == 2 && p.origins.contains(&origin(upright)) && p.origins.contains(&origin(seam))));
+            assert!(!h.edges.iter().any(|e| e.origins.contains(&EdgeOrigin::Edge { operand: 0, edge: seam })));
+        }
+        // Each of the six planes and eight earlier strips still has one face of its own.
+        assert_eq!(both.face_count(), 14);
+        for face in 0..both.face_count() {
+            let from = FaceOrigin::Face { operand: 0, face };
+            assert_eq!(h.faces.iter().filter(|p| p.origins == [from]).count(), 1);
+        }
+        assert_eq!(round_levels(&rounded).len(), 3);
+    }
+
     /// Re-blending earlier rounds with a later fillet whose [`crate::FilletTurn`] differs must
     /// keep each earlier Turn corner's own turn choice and preserve rebased history across
     /// sequential corners:
