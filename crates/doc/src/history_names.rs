@@ -956,6 +956,19 @@ fn another_line(a: &str, b: &str) -> bool {
     feature(a).is_some() && feature(a) == feature(b) && instance_suffix(a).1 == instance_suffix(b).1
 }
 
+/// `name`, a stored name without its instance, with the stem `current` has where the face of `info`,
+/// called `current`, is a side made from several sketch lines and `name` names it by another of them.
+fn by_own_line<'a>(info: &FaceInfo, current: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
+    let (own, stem) = (crate::naming::strip_piece(current), crate::naming::strip_piece(name));
+    let same_side = own != stem && another_line(own, stem);
+    match name.strip_prefix(stem) {
+        Some(piece) if same_side && info.synonyms.iter().any(|s| crate::naming::strip_piece(instance_suffix(s).0) == stem) => {
+            format!("{own}{piece}").into()
+        }
+        _ => name.into(),
+    }
+}
+
 /// Whether piece name `name` is the piece named `current`, written with other round names: told
 /// apart by as many faces, each the same or another name of it, and numbered alike.
 fn written_otherwise(current: &str, name: &str) -> bool {
@@ -1408,6 +1421,8 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     if at != here {
         return None;
     }
+    let by_line = info.map(|info| by_own_line(info, current, name));
+    let name = by_line.as_deref().unwrap_or(name);
     // The named face (or piece) was split further: this is one of its pieces.
     if descends(current, name) {
         return Some(Match::Piece);
@@ -1576,6 +1591,7 @@ pub(crate) fn piece_overlap(names: &Names, index: usize, name: &str) -> Option<(
     if at != here || !name_core.ends_with(']') || !current.ends_with(']') {
         return None;
     }
+    let name_core = &*by_own_line(info, current, name_core);
     let (stem, around) = crate::piece_names::piece_parts(name_core)?;
     if around.is_empty() || crate::naming::strip_piece(current) != crate::naming::strip_piece(stem) {
         return None;
@@ -1625,6 +1641,7 @@ pub(crate) fn qualifier_status(names: &Names, index: usize, name: &str, other_fa
     if at != here || !name_core.ends_with(']') {
         return None;
     }
+    let name_core = &*by_own_line(info, current, name_core);
     let (stem, around) = crate::piece_names::piece_parts(name_core)?;
     if around.is_empty() || crate::naming::strip_piece(current) != crate::naming::strip_piece(stem) {
         return None;

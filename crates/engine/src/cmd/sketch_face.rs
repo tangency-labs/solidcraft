@@ -41,7 +41,7 @@ pub(in crate::cmd) fn capture_centred(s: &Session, value: &Value, cmd: &str) -> 
 }
 
 /// Internal face-profile compatibility only; never exposed as a command parameter. `clicked` is
-/// where the user picked the face, in world coordinates, when `value` has another point of it.
+/// where the user picked the face, in its body's own coordinates, when `value` has another point of it.
 pub(in crate::cmd) fn capture_internal(s: &Session, value: &Value, cmd: &str, clicked: Option<cad_values::Vec3>) -> Result<PlaneRef> {
     capture_attempt(s, value, cmd, true, IndexMode::Exact, false, clicked)
 }
@@ -335,7 +335,7 @@ fn capture_impl(
                     }
                     None => picked,
                 };
-                chosen = Some((body, index, path.clone(), picked, clicked.map_or(local_point, |p| apply_point(&inverse, p))));
+                chosen = Some((body, index, path.clone(), picked, clicked.unwrap_or(local_point)));
                 chosen_name = Some(world_name);
             }
         }
@@ -375,7 +375,7 @@ fn capture_impl(
         return Ok(Ok(PlaneRef::Custom { plane }));
     }
     let at = apply_point(&author_inverse, point);
-    let name = solidcraft_doc::naming::face_names(body).get(index).cloned();
+    let name = doc.picked_face_name(&state, body, index, local_click)?;
     let anchor = match doc.capture_face_anchor_at((&state, local_click), body, index, &plane, &path, s.active_component, &author_path) {
         Ok(anchor) => Some(Box::new(anchor)),
         Err(solidcraft_doc::DocError::Invalid(message))

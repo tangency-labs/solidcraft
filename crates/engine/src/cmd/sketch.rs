@@ -1880,19 +1880,19 @@ pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) ->
 }
 
 /// Used only by face Extrude/Revolve/Sweep/PressPull, preserving pre-certificate linked profiles.
-/// `clicked` is where the user picked the face, in world coordinates.
+/// `clicked` is where the user picked the face, in its body's own coordinates.
 pub(super) fn create_face_profile(s: &mut Session, p: &Value, body: &str, index: usize, clicked: Vec3) -> Result<Value> {
     let value = p.get("plane").ok_or_else(|| bad("face profile", "missing picked face plane"))?;
     let plane = face::capture_internal(s, value, "face profile", Some(clicked))?;
-    create_sketch_with_plane(s, p, plane, Some((body, index)))
+    create_sketch_with_plane(s, p, plane, Some((body, index, clicked)))
 }
 
-pub(super) fn create_sketch_with_plane(s: &mut Session, p: &Value, plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<Value> {
+pub(super) fn create_sketch_with_plane(s: &mut Session, p: &Value, plane: PlaneRef, internal_body: Option<(&str, usize, Vec3)>) -> Result<Value> {
     reply("sketch.create", sketch_on_plane(s, p, plane, internal_body)?)
 }
 
 /// A new sketch on `plane`, as `sketch.create` replies.
-pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, plane: PlaneRef, internal_body: Option<(&str, usize)>) -> Result<CreateResult> {
+pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, plane: PlaneRef, internal_body: Option<(&str, usize, Vec3)>) -> Result<CreateResult> {
     sketch_on_plane_with_translation(s, p, plane, internal_body, None)
 }
 
@@ -1900,7 +1900,7 @@ pub(super) fn sketch_on_plane_with_translation(
     s: &mut Session,
     p: &Value,
     mut plane: PlaneRef,
-    internal_body: Option<(&str, usize)>,
+    internal_body: Option<(&str, usize, Vec3)>,
     translation: Option<Vec3>,
 ) -> Result<CreateResult> {
     let sketching_view = s.requested_sketch_view(p, "sketch.create")?;
@@ -1948,9 +1948,9 @@ pub(super) fn sketch_on_plane_with_translation(
     {
         link = super::sketch_project::auto_project_face(s, id, at)?;
         if link.is_none()
-            && let Some((body, index)) = internal_body
+            && let Some((body, index, clicked)) = internal_body
         {
-            link = Some(super::sketch_project::project_internal_face(s, id, body, index)?);
+            link = Some(super::sketch_project::project_internal_face(s, id, body, (index, clicked))?);
         }
         if s.project_construction
             && let Some(link) = &link
