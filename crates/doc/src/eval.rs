@@ -18434,7 +18434,7 @@ fn vertex_chamfer_body(st: &ModelState, body: &Option<crate::BodyName>, picks: &
 }
 
 /// How far `p` is from body `b`'s exact box (0 inside it).
-fn box_dist(b: &ModelBody, p: Vec3) -> f64 {
+pub(crate) fn box_dist(b: &ModelBody, p: Vec3) -> f64 {
     #[cfg(test)]
     cost_tests::count(|c| c.tight_boxes += 1);
     match b.body.exact_bounds() {
@@ -18661,7 +18661,7 @@ fn faces_near(st: &ModelState, p: Vec3, reach: f64, scope: &[String]) -> Vec<Nea
 /// finds them; measuring each face of a detailed body on its own takes far longer. It is asked a
 /// hair further than `reach`, so rounding never drops a face that is just within it. Every face
 /// when the reach has no limit or the kernel can't tell.
-fn faces_to_measure(b: &ModelBody, p: Vec3, reach: f64) -> Vec<usize> {
+pub(crate) fn faces_to_measure(b: &ModelBody, p: Vec3, reach: f64) -> Vec<usize> {
     let all = || (0..b.body.face_count()).collect();
     if !reach.is_finite() || !p.is_finite() {
         return all();

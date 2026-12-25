@@ -247,21 +247,56 @@ pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references:
     reference_edge_names(st, Vec3::new(x, y, z), &edges)
 }
 
+/// How much further from a point than the nearest body `b` may be and still count as equally near
+/// (parts that touch there).
+fn tie(b: &ModelBody) -> f64 {
+    (b.body.size() * 1e-4).max(1e-6)
+}
+
 /// The (non-mesh) body whose surface is nearest `p`; of the bodies equally near (parts that touch
 /// at `p`), the one the `edges` run along, so a reference edge picked on one part is not looked
-/// for on the part beside it.
+/// for on the part beside it. The window asks this while an edge is picked, so only the bodies
+/// whose exact box comes as near `p` as the nearest surface are measured, and of those only the
+/// faces that do: measuring every face of a design of a thousand parts held it for seconds
+/// (#39304).
 fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3]) -> Result<Option<&'a ModelBody>> {
-    let mut near = Vec::new();
-    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
-        if let Some((d, _)) = nearest_exact_face(b, p)? {
-            near.push((d, b));
+    // Each body with how far its exact box is from `p`, nearest first. One whose box the kernel
+    // can't give is never ruled out by it.
+    let mut boxed: Vec<(f64, usize, &ModelBody)> = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.body.is_mesh())
+        .map(|(i, b)| (Some(crate::eval::box_dist(b, p)).filter(|d| d.is_finite()).unwrap_or(0.0), i, b))
+        .collect();
+    boxed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // `p` lies on a body, as nearly every hole's point does: that body says how near is near.
+    let mut nearest = f64::INFINITY;
+    for (apart, _, b) in &boxed {
+        if *apart <= tie(b)
+            && let Some((d, _)) = nearest_exact_face(b, p, tie(b))?
+        {
+            nearest = d;
+            break;
         }
     }
-    let Some(nearest) = near.iter().map(|(d, _)| *d).min_by(f64::total_cmp) else { return Ok(None) };
-    let tied: Vec<&ModelBody> = near.iter().filter(|(d, b)| *d <= nearest + (b.body.size() * 1e-4).max(1e-6)).map(|(_, b)| *b).collect();
+    let mut near = Vec::new();
+    for (apart, i, b) in boxed {
+        // Twice the tie, so that a box's own rounding never rules out a body that ties.
+        let reach = nearest + 2.0 * tie(b);
+        if apart <= reach
+            && let Some((d, _)) = nearest_exact_face(b, p, reach)?
+        {
+            nearest = nearest.min(d);
+            near.push((i, d, b));
+        }
+    }
+    // Of bodies equally near, the first in the model.
+    near.sort_by_key(|(i, _, _)| *i);
+    let tied: Vec<&ModelBody> = near.iter().filter(|(_, d, b)| *d <= nearest + tie(b)).map(|(_, _, b)| *b).collect();
     let has_edges = |b: &ModelBody| {
         let reach = (b.body.size() * 1e-2).max(1e-3);
-        edges.iter().all(|q| matches!(b.body.nearest_edge(*q, (b.body.size() * 1e-4).max(1e-6)), Ok(Some((_, d))) if d <= reach))
+        edges.iter().all(|q| matches!(b.body.nearest_edge(*q, tie(b)), Ok(Some((_, d))) if d <= reach))
     };
     Ok(tied.iter().find(|b| has_edges(b)).or(tied.first()).copied())
 }
@@ -330,7 +365,7 @@ fn flat_face(b: &ModelBody, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3, usize)]) 
         let theirs = topology.edge_faces(*i);
         faces.retain(|f| theirs.contains(f));
     }
-    let at_face = nearest_exact_face(b, at)?.filter(|(d, _)| *d <= tol).and_then(|(_, f)| plane(f));
+    let at_face = nearest_exact_face(b, at, tol)?.and_then(|(_, f)| plane(f));
     if let Some(hit) = at_face
         && faces.contains(&hit.0)
     {
@@ -378,14 +413,22 @@ fn face_side(b: &ModelBody, face: usize, mid: Vec3, across: Vec3, normal: Vec3, 
     }
 }
 
-/// Nearest face by exact trimmed-surface distance, independent of the display plan.
-fn nearest_exact_face(b: &ModelBody, p: Vec3) -> Result<Option<(f64, usize)>> {
+/// The nearest face within `reach` of `p` by exact trimmed-surface distance, independent of the
+/// display plan. One question to the kernel finds the faces that may be within a finite reach;
+/// only those are measured, as each measurement reads the whole body again.
+fn nearest_exact_face(b: &ModelBody, p: Vec3, reach: f64) -> Result<Option<(f64, usize)>> {
+    // A face solved in closed form has no check of its own.
+    let go_on = || match solidcraft_kernel::stop_token() {
+        Some(token) if token.is_cancelled() => Err(KernelError::Stopped("the nearest face to a hole: cancelled".into())),
+        _ => Ok(()),
+    };
+    let faces = crate::eval::faces_to_measure(b, p, reach);
+    go_on()?;
     let mut near: Option<(f64, usize)> = None;
-    for f in 0..b.body.face_count() {
-        // A face solved in closed form has no check of its own.
-        if solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled()) {
-            return Err(KernelError::Stopped("the nearest face to a hole: cancelled".into()).into());
-        }
+    for f in faces {
+        go_on()?;
+        #[cfg(test)]
+        crate::eval::cost_tests::count(|c| c.faces_measured += 1);
         let hit = match b.body.closest_to_point(&[f], &[], p.into()) {
             Ok(hit) => hit,
             Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
@@ -393,6 +436,7 @@ fn nearest_exact_face(b: &ModelBody, p: Vec3) -> Result<Option<(f64, usize)>> {
             Err(_) => None,
         };
         if let Some(hit) = hit
+            && hit.distance <= reach
             && near.is_none_or(|(d, _)| hit.distance < d)
         {
             near = Some((hit.distance, f));
