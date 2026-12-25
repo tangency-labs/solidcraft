@@ -65,6 +65,11 @@ pub fn translation_measure(delta: Vec3, basis: [Vec3; 3]) -> (f64, [f64; 3]) {
     kernel::translation_measure(vec3(delta), basis.map(vec3))
 }
 
+/// Scale factors stepped from one for a snapped scale gesture: the open maths crate's own.
+pub fn quantise_factors(factors: [f64; 3], step: f64) -> Option<[f64; 3]> {
+    solidcore::numerics::quantise_factors(factors, step)
+}
+
 /// The axes of a plane facing a viewport ray.
 pub fn view_plane_basis(direction: Vec3, right: Vec3) -> Option<[Vec3; 2]> {
     kernel::view_plane_basis(vec3(direction), vec3(right)).map(|axes| axes.map(record_vec3))
