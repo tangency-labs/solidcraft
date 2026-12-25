@@ -103,7 +103,7 @@ struct Circled {
     revision: u64,
     place: Vec3,
     edge: Vec3,
-    targets: Vec<String>,
+    targets: (Vec<String>, Vec<u64>),
     frame: Option<CircleFrame>,
 }
 
@@ -190,7 +190,7 @@ struct Framed {
     revision: u64,
     place: Vec3,
     edges: [Option<Vec3>; 2],
-    targets: Vec<String>,
+    targets: (Vec<String>, Vec<u64>),
     frame: Option<(ReferenceFrame, Vec<usize>)>,
 }
 
@@ -286,9 +286,11 @@ fn edges(d: &Dialog) -> [Option<Vec3>; 2] {
     })
 }
 
-/// The bodies picked in the dialog's Target Bodies.
-fn targets(d: &Dialog) -> Vec<String> {
-    d.inputs.iter().find(|i| i.label == TARGETS).map(|i| i.items.body_names()).unwrap_or_default()
+/// What is picked in the dialog's Target Bodies: bodies, and features whose bodies are looked up at
+/// each rebuild.
+fn targets(d: &Dialog) -> (Vec<String>, Vec<u64>) {
+    let input = d.inputs.iter().find(|i| i.label == TARGETS);
+    input.map(|i| (i.items.body_names(), crate::dialogs::sel_feature_ids(&i.items))).unwrap_or_default()
 }
 
 /// What decides the drill's direction ([`direction`]) and the bodies the references are measured
@@ -800,23 +802,29 @@ pub(crate) fn component_of(s: &Session, d: &Dialog) -> u64 {
 /// names none (#34880 review).
 fn origin_scope(s: &Session, d: &Dialog) -> Vec<String> {
     let st = crate::open_meshing::session_world(s);
-    let picked = targets(d);
+    let (mut picked, features) = targets(d);
     let hole = matches!(d.kind, Kind::Hole { .. });
     let Some(f) = d.editing.and_then(|(id, _)| s.doc.feature(id)) else {
         // a new hole that names no body cuts the active component's own (`solid.hole`)
-        return if picked.is_empty() && hole && !s.cut_takes_every_body(&st) {
-            st.bodies.iter().filter(|b| !b.envelope && b.component == s.active_component).map(|b| b.name.clone()).collect()
-        } else {
-            picked
-        };
+        if picked.is_empty() && features.is_empty() && hole && !s.cut_takes_every_body(&st) {
+            return st.bodies.iter().filter(|b| !b.envelope && b.component == s.active_component).map(|b| b.name.clone()).collect();
+        }
+        for made in features.iter().flat_map(|id| st.feature_body_names(*id)) {
+            if !picked.iter().any(|n| n == made) {
+                picked.push(made.to_string());
+            }
+        }
+        return picked;
     };
     // Target Bodies emptied in the window name none, unless it keeps the saved `*`.
     let emptied = hole && !d.extra.contains_key("participants") && d.inputs.iter().any(|i| i.label == TARGETS);
-    if picked == f.participants || (picked.is_empty() && !emptied) {
+    let features: Vec<_> = features.into_iter().map(solidcraft_engine::doc::FeatureId).collect();
+    if (picked == f.participants && features == f.participant_features) || (picked.is_empty() && features.is_empty() && !emptied) {
         return solidcraft_engine::doc::hole_reference::reference_scope(&st, f);
     }
     let mut f = f.clone();
     f.participants = picked;
+    f.participant_features = features;
     solidcraft_engine::doc::hole_reference::reference_scope(&st, &f)
 }
 

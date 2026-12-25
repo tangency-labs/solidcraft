@@ -2192,7 +2192,7 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
-const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names"];
+const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls"];
 
 /// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
 /// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
@@ -3059,7 +3059,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => position.0,
         };
-        // The bodies whose faces decide are those the hole is evaluated on: the ones it names, every
+        // The bodies whose faces decide are those the hole is evaluated on: the ones it names and
+        // those its target features make, every
         // body for `*`, and for a hole that names none those it cuts by default, not another
         // component's body with a face through the position (#34880 review). Pinned by
         // `resetting_the_direction_of_a_hole_naming_no_body_reads_the_face_of_the_body_it_cuts`.
@@ -3121,7 +3122,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state_before(id), base, a, &nf.participants);
+                let st = s.model.state_before(id);
+                let scope = solidcraft_doc::hole_reference::reference_scope(&st, &nf);
+                nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &st, base, a, &scope);
             }
         }
     }
@@ -3225,11 +3228,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if nf.kind.face_points() != f.kind.face_points() || f.kind.face_point_fields().iter().any(|path| sets_path(set, path)) {
         if nf.kind.face_points().is_empty() {
             nf.face_names.clear();
+            nf.sheet_walls.clear();
         } else if unbuilt_before {
             return Err(picks_past_marker(cmd, &f.name, "picked faces"));
         } else {
             s.flush_deferred_edits();
-            nf.face_names = solidcraft_doc::face_point_names(&s.doc, &s.model.state_before(id), &nf.kind, nf.component)?;
+            let before = s.model.state_before(id);
+            nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &nf.kind, nf.component)?;
+            nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names, nf.component);
             nf.plain_face_names = false;
             nf.piece_face_names = false;
         }
@@ -3239,7 +3245,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     keep_datum_frames(&f.kind, &mut nf.kind);
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
     // saved designs untouched when evaluated directly.
-    if matches!(nf.kind, FeatureKind::Hole { .. }) && (nf.kind != f.kind || nf.participants != f.participants) {
+    if matches!(nf.kind, FeatureKind::Hole { .. })
+        && (nf.kind != f.kind || nf.participants != f.participants || nf.participant_features != f.participant_features)
+    {
         super::features::check_hole_tip_angle_on(s, &nf.kind, cmd)?;
     }
     // A new To or From Object pick measures against the placements shown now (#16732).
@@ -5224,7 +5232,9 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
                 solidcraft_doc::hole_reference::reference_names(&st, position.0, references, &scope)
             }
             FeatureKind::Cylinder { references, base, .. } | FeatureKind::Cone { references, base, .. } if missing(references) => {
-                solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state_before(old.id), base, references, &f.participants)
+                let st = s.model.state_before(old.id);
+                let scope = solidcraft_doc::hole_reference::reference_scope(&st, f);
+                solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &st, base, references, &scope)
             }
             _ => return f.edge_names.clone(),
         };
@@ -6319,9 +6329,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // A hole's and a primitive's `targets` are the bodies it takes part in: an edit that names
     // them changes them (#17623), rather than the old participants overriding them. An explicitly
     // empty `targets: []` on a Hole clears stored participants back to automatic scoping (#25466).
+    let explicit_participants = params.get("participants").is_some();
+    let has_target_features_param = params.get("target_features").is_some_and(|v| match v {
+        Value::Array(a) => !a.is_empty(),
+        Value::Number(_) => true,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => false,
+    });
     // A hole's `body` given alone is the one body drilled, as `solid.hole` reads it (#36994).
     let hole_body = matches!(old.kind, FeatureKind::Hole { .. })
-        && params.get("participants").is_none()
+        && !explicit_participants
         && params.get("body").and_then(Value::as_str).is_some_and(|b| !b.trim().is_empty());
     let targets_are_participants = hole_body
         || matches!(
@@ -6333,18 +6350,28 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | FeatureKind::Torus { .. }
                 | FeatureKind::Cone { .. }
                 | FeatureKind::Wedge { .. }
-        ) && params.get("participants").is_none()
-            && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
+        ) && !explicit_participants
+            && (has_target_features_param
+                || params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. })));
     // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it
     // touches: the old participants are no scope of its, and none are kept.
     let all_touched = params.get("all_bodies_touched").and_then(Value::as_bool) == Some(true)
-        && params.get("targets").and_then(Value::as_array).is_none_or(|t| t.is_empty());
+        && params.get("targets").and_then(Value::as_array).is_none_or(|t| t.is_empty())
+        && !has_target_features_param;
     if !old.participants.is_empty()
         && !targets_are_participants
         && let Some(parameters) = params.as_object_mut()
     {
         let kept = if all_touched { json!([]) } else { json!(old.participants) };
         parameters.entry("participants").or_insert(kept);
+    }
+    if !old.participant_features.is_empty()
+        && !targets_are_participants
+        && !all_touched
+        && !explicit_participants
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("target_features").or_insert_with(|| json!(old.participant_features));
     }
     let flange_corners = if matches!(old.kind, FeatureKind::SheetFlange { .. })
         && cid == "sheet.flange"
@@ -6908,11 +6935,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
         slot.face_names = new.face_names;
+        slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;
         slot.piece_face_names = new.piece_face_names;
         slot.param_names = param_names;
-        if params.get("participants").is_some() || targets_are_participants {
+        if params.get("participants").is_some() || params.get("target_features").is_some() || targets_are_participants || all_touched {
             slot.participants = new.participants;
+            slot.participant_features = new.participant_features;
         }
         slot.keep_removed = keep_removed;
         // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.

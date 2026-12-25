@@ -504,12 +504,25 @@ fn in_scope(scope: &[String], name: &str) -> bool {
 
 /// The bodies feature `f` measures its references on, as evaluation places it and its dialog
 /// shows it (#34880 review): a Hole's, Cylinder's or Cone's participants, a part scope as that
-/// part's bodies; for a Hole that names none, the bodies it cuts by default, its component's own
-/// ([`ModelBody::in_default_scope`]), not another component's body that shares its face. Empty
-/// (every body) for any other feature, and for a Hole whose component holds no body.
+/// part's bodies, and with target features those they make now; for a Hole that names none, the
+/// bodies it cuts by default, its component's own ([`ModelBody::in_default_scope`]), not another
+/// component's body that shares its face. Empty (every body) for any other feature, and for a Hole
+/// whose component holds no body. Pinned by
+/// `references_are_measured_on_the_bodies_the_target_features_make`.
 pub fn reference_scope(st: &ModelState, f: &crate::Feature) -> Vec<String> {
     use crate::FeatureKind;
     match f.kind {
+        FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. } if !f.participant_features.is_empty() => {
+            // The names a feature with target features cuts, as evaluation resolves them: neither
+            // every body nor a part's stands beside them.
+            let mut names: Vec<String> = f.participants.iter().filter(|n| *n != "*" && !n.starts_with(crate::PART_SCOPE)).cloned().collect();
+            for made in f.participant_features.iter().flat_map(|id| st.feature_body_names(id.0)) {
+                if !names.iter().any(|n| n == made) {
+                    names.push(made.to_string());
+                }
+            }
+            names
+        }
         FeatureKind::Hole { .. } if f.participants.is_empty() => st.bodies.iter().filter(|b| b.in_default_scope(f)).map(|b| b.name.clone()).collect(),
         FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. } => {
             crate::eval::scope_bodies(st, &f.participants).into_owned()

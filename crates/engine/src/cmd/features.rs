@@ -409,7 +409,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the hole drilled at the thread's minor diameter (the middle of thread_class's limits, else the basic one), its drill point where the tap drill's is (a taper thread's hole stays at its drill), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
-            "body?: body name (the body `position` was picked on, read in that body's frame; with no `targets` or `participants` it is the only body drilled; a list of them that leaves it out is refused); ",
+            "body?: body name (the body `position` was picked on, read in that body's frame; with no `targets`, `target_features` or `participants` it is the only body drilled; when those given leave it out it is refused); ",
             "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
             "mirror_outward?: bool (a direction that leaves the face the hole starts on is mirrored into it, as designs saved before an explicit direction was kept drilled; set on those holes, keeps them as they were when edited)",
             feature_common_doc!(),
@@ -1696,10 +1696,15 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
     );
+    let participant_feature_cmd = primitive || matches!(kind, FeatureKind::Hole { .. });
+    let participant_features = if participant_feature_cmd { feature_body_refs(s, p, "target_features", UNKNOWN_COMMAND)? } else { Vec::new() };
     let (participants, key) = match string_list(UNKNOWN_COMMAND, p, "participants")? {
         v if v.is_empty() && primitive => (string_list(UNKNOWN_COMMAND, p, "targets")?, "targets"),
         v => (v, "participants"),
     };
+    if !participant_features.is_empty() && participants.iter().any(|b| b == "*") {
+        return Err(EngineError::Other("cannot combine `\"*\"` with `target_features`".into()));
+    }
     let part_scope = matches!(participants.as_slice(), [one] if one.starts_with(solidcraft_doc::PART_SCOPE));
     if participants.len() > 10_000 || (!part_scope && participants.iter().any(|b| b != "*" && s.model.state().body(b).is_none())) {
         return Err(EngineError::Other(format!("`{key}` must list existing bodies")));
@@ -1713,6 +1718,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let participants = if participants.is_empty()
         && !primitive
         && kind.target_features().is_empty()
+        && participant_features.is_empty()
         && (matches!(str_(p, "operation").and_then(Operation::parse), Some(Operation::Cut | Operation::Intersect))
             || matches!(&kind, FeatureKind::Extrude { operation: Operation::Cut | Operation::Intersect, .. } | FeatureKind::Hole { .. }))
         && s.cut_takes_every_body(&s.model.state())
@@ -1750,12 +1756,14 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             // is placed (`default_cut_bodies`) and as evaluation reads the names back
             // (`reference_scope`), not on another component's body that shares the edge; named
             // participants keep their own scope (#34880 review).
-            let own = if participants.is_empty() { default_cut_bodies(s, &st) } else { None };
+            let named = resolved_body_names(s, &participants, &participant_features);
+            let own = if named.is_empty() { default_cut_bodies(s, &st) } else { None };
             let st = solidcraft_doc::hole_reference::reference_state(&s.doc, &st, &kind, s.active_component);
-            solidcraft_doc::hole_reference::reference_names(&st, position.0, references, own.as_deref().unwrap_or(participants.as_slice()))
+            solidcraft_doc::hole_reference::reference_names(&st, position.0, references, own.as_deref().unwrap_or(named.as_slice()))
         }
         FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if !references.is_empty() => {
-            solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state(), base, references, &participants)
+            let named = resolved_body_names(s, &participants, &participant_features);
+            solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state(), base, references, &named)
         }
         _ => names,
     };
@@ -1769,14 +1777,18 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
+    // A picked sheet of a Midsurface keeps the walls it is between (#39192).
+    let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
+        f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
         // A cut or a join made now gives a body's name to its largest piece (#29302, #37253).
         f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
         f.participants = participants;
+        f.participant_features = participant_features;
         f.touching = touching;
         f.keep_removed = keep_removed;
         f.edge_refs = refs;
@@ -3722,11 +3734,13 @@ fn standing_references(
         .get("base")
         .and_then(vec3)
         .ok_or_else(|| bad(cmd, format!("`references` place a {what} by its `base` given as numbers, not length expressions")))?;
-    // the bodies it cuts, as evaluation takes them from its participants (#34880 review)
+    // the bodies it cuts, as evaluation takes them from its participants and target features
+    // (#34880 review)
     let named = match string_list(cmd, p, "participants")? {
         v if v.is_empty() => string_list(cmd, p, "targets")?,
         v => v,
     };
+    let named = resolved_body_names(s, &named, &feature_body_refs(s, p, "target_features", cmd)?);
     let base = referenced_centre(s, &s.model.state(), cmd, &mut references, at, -axis, &named)?;
     Ok((point_expr(base), references))
 }
@@ -8892,10 +8906,19 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                         v => v,
                     },
                 };
-                let scope: &[String] = match (named.iter().any(|b| b == "*"), &picked) {
-                    (true, _) => &[],
-                    (false, Some(under)) if named.is_empty() => under,
-                    _ => &named,
+                let target_features = feature_body_refs(s, p, "target_features", cmd)?;
+                let resolved_scope =
+                    (!named.iter().any(|b| b == "*") && !target_features.is_empty()).then(|| resolved_body_names(s, &named, &target_features));
+                let scope: &[String] = if named.iter().any(|b| b == "*") {
+                    &[]
+                } else if let Some(resolved) = resolved_scope.as_deref() {
+                    resolved
+                } else if named.is_empty()
+                    && let Some(under) = &picked
+                {
+                    under
+                } else {
+                    &named
                 };
                 let st = s.model.state();
                 let d = solidcraft_doc::hole_direction_at(&st, position, scope).ok_or_else(|| {
@@ -8915,10 +8938,13 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // extrude's), else `body`, an empty or null `participants` naming none (#36994).
     let given = string_list(cmd, p, "participants")?;
     let targets = string_list(cmd, p, "targets")?;
+    let target_features = feature_body_refs(s, p, "target_features", cmd)?;
     // The bodies a hole that names none drills, stored as its participants below: worked out here,
     // before its references place it, so the origin, an axis and the edges are measured on those
     // bodies, not on a hidden body that overlaps them at the pick (#34880 review).
-    let implicit = if !given.is_empty() || !targets.is_empty() {
+    let implicit = if !given.is_empty() || !targets.is_empty() || !target_features.is_empty() {
+        // Upstream features alone: the bodies they make are looked up at each rebuild, and no
+        // other body is drilled.
         None
     } else if let Some(body) = &body {
         Some(vec![body.clone()])
@@ -8975,7 +9001,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     } else {
         std::borrow::Cow::Borrowed(&*state)
     };
-    // The hole is placed on the bodies it is stored to drill below (#34880 review).
+    // The hole is placed on the bodies it is stored to drill below (#34880 review), those its
+    // target features make among them, as evaluation takes them (`reference_scope`).
     let named = if !given.is_empty() {
         given.clone()
     } else if !targets.is_empty() {
@@ -8983,6 +9010,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     } else {
         implicit.clone().unwrap_or_default()
     };
+    let named = resolved_body_names(s, &named, &target_features);
     // A position in the air is taken onto the face its axis enters first, as evaluation snaps it,
     // before the references move it: measured from the point in the air, an origin offset would
     // put the centre off the part's top while the hole is drilled into it (#34880 review).
@@ -9196,7 +9224,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         other => other,
     };
     let mut p = p.clone();
-    // The bodies to drill, stored as the references were placed on them above.
+    // The bodies to drill, stored as the references were placed on them above. Those of
+    // `target_features` are not: they are looked up at each rebuild.
     if given.is_empty() {
         if !targets.is_empty() {
             p["participants"] = json!(targets);
@@ -9288,8 +9317,8 @@ pub(super) fn check_hole_tip_angle_on(s: &Session, kind: &FeatureKind, cmd: &str
 }
 
 /// A hole's `body` (#36994): the body its position was picked on, and the one it drills when
-/// neither `participants` nor `targets` names any. A name that no body has, or one that the
-/// bodies named leave out, is refused.
+/// none of `participants`, `targets` and `target_features` names any. A name that no body has, or
+/// one that the bodies named, those the `target_features` make among them, leave out, is refused.
 fn hole_body(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
     let Some(body) = str_(p, "body").filter(|b| !b.trim().is_empty()) else { return Ok(None) };
     if s.model.state().body(body).is_none() {
@@ -9299,7 +9328,10 @@ fn hole_body(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
         v if v.is_empty() => (string_list(cmd, p, "targets")?, "targets"),
         v => (v, "participants"),
     };
-    if !named.is_empty() && !named.iter().any(|b| b == "*" || b == body) {
+    let features = feature_body_refs(s, p, "target_features", cmd)?;
+    let given = !named.is_empty() || !features.is_empty();
+    if given && !named.iter().any(|b| b == "*" || b == body) && !resolved_body_names(s, &[], &features).iter().any(|b| b == body) {
+        let key = if named.is_empty() { "target_features" } else { key };
         return Err(bad(cmd, format!("`body` is `{}`, which `{key}` leaves out: name the bodies to drill in `{key}` alone", brief(body))));
     }
     Ok(Some(body.to_string()))

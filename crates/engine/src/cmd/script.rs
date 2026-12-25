@@ -416,7 +416,8 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
                 }
             }
             FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if need_edge_names => {
-                let names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &st, base, references, &f.participants);
+                let scope = solidcraft_doc::hole_reference::reference_scope(&st, f);
+                let names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &st, base, references, &scope);
                 if names.iter().any(|n| !n.is_empty()) {
                     f.edge_names = names;
                 }
@@ -462,6 +463,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
         if let Some(names) = names
             && names.iter().any(|n| !n.is_empty())
         {
+            f.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &st, &f.kind, &names, f.component);
             f.face_names = names;
         }
     }

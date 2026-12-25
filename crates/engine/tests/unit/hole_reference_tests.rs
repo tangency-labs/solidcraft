@@ -2387,6 +2387,72 @@ fn a_reference_edge_beside_an_axis_is_the_closer_bodys() {
     assert!((c - 6000.0).abs() < 1e-6, "C is left whole: {c}");
 }
 
+/// Target Bodies given as features (#34980) are the bodies the references are measured on too:
+/// those the features make at each rebuild. A narrow plate A and a wide one B lie over each other
+/// with one top. A hole and a cylinder 28 mm along x, placed by an offset from the origin or by a
+/// distance from the Y axis, are off A's top and on B's; with `target_features` naming the feature
+/// of B they are cut there and A stays whole, after an edit of the distance, after B grows and
+/// after saving and opening. Measured on every body they are refused, as off A's face.
+#[test]
+fn references_are_measured_on_the_bodies_the_target_features_make() {
+    let whole = |s: &Session, body: &str, want: f64| {
+        let v = volume_of(s, body);
+        assert!((v - want).abs() < 1e-6 * want, "{body}: {v}, by hand {want}");
+    };
+    let features: [(&str, fn(Value) -> Value); 2] = [
+        ("solid.hole", |r| json!({"position": [10, 0, 10], "diameter": 4, "depth": 3, "name": "F", "target_features": ["WB"], "references": r})),
+        (
+            "solid.cylinder",
+            |r| json!({"base": [10, 0, 10], "axis": [0, 0, -1], "radius": 2, "height": 3, "operation": "cut", "name": "F", "target_features": ["WB"], "references": r}),
+        ),
+    ];
+    for (command, params) in features {
+        for by_axis in [false, true] {
+            let references = |x: f64| {
+                if by_axis {
+                    json!([{"axis": "y", "distance": x}, {"axis": "x", "distance": 0}])
+                } else {
+                    json!([{"origin": true, "offset": [x, 0]}])
+                }
+            };
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "wide", "expression": "80 mm"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "operation": "new", "body_name": "A", "name": "WA"}),
+            );
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": "wide", "width": 40, "height": 10, "corner": [-20, -20, 0], "operation": "new", "body_name": "B", "name": "WB"}),
+            );
+            run(&mut s, command, params(references(28.0)));
+            let check = |s: &Session, x: f64, wide: f64, when: &str| {
+                let f = s.doc.find_feature("F").unwrap();
+                assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{command} {when}: {:?}", s.model.result(f.id).map(|r| &r.error));
+                assert!(
+                    f.participants.is_empty() && f.participant_features.len() == 1,
+                    "{command} {when}: {:?} {:?}",
+                    f.participants,
+                    f.participant_features
+                );
+                body_bored_at(s, "B", [x, 0.0, 9.0], 2.0);
+                whole(s, "A", 16000.0);
+                whole(s, "B", wide * 400.0 - 12.0 * PI);
+            };
+            check(&s, 28.0, 80.0, "made");
+            run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"references": references(33.0)}}));
+            check(&s, 33.0, 80.0, "edited");
+            run(&mut s, "parameters.change", json!({"name": "wide", "expression": "90 mm"}));
+            check(&s, 33.0, 90.0, "rebuilt");
+            let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            opened.refresh();
+            check(&opened, 33.0, 90.0, "opened");
+        }
+    }
+}
+
 /// #34880 review: a feature on an axis leaves it on the side it was picked on when its distance is
 /// raised from 0. The plate reaches from (-20, -20) to (30, 20); the feature stands `gap` from the Y
 /// axis and 7 mm from the X axis. Picked at (10, 8) with `gap` = 0 it is bored at (0, 7), and `gap`
