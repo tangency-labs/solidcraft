@@ -4177,3 +4177,27 @@ fn a_leaning_rods_reduced_round_saved_by_0_72_0_says_it_came_out_differently() {
     let (rebuilt, want) = (volume(&mut s), tilted_rod_volume(4.5e-7, "solid.fillet"));
     assert!((rebuilt - want).abs() < 1e-2, "rebuilt at the full radius: {rebuilt} for {want}");
 }
+
+/// #39425: a flat end drawn as several lines in a row, in a sketch whose plane leans by up to 3.9e-7,
+/// is one face, as in 0.72.0: its pieces sweep one plane. Each level with its own outer end, they would
+/// be planes up to 8e-6 apart, which don't merge. A 25 by 90 rod and the same with a 10 mm bore.
+#[test]
+fn a_flat_end_drawn_in_pieces_is_one_face_where_the_sketch_plane_leans() {
+    for tilt in [0.0, 1e-9, 2e-7, 3.9e-7_f64] {
+        for (inner, breaks, faces) in [(0.0, &[10.0][..], 3), (0.0, &[20.0, 10.0, 5.0][..], 3), (10.0, &[18.0][..], 4)] {
+            let mut points = vec![[inner, 0.0], [25.0, 0.0], [25.0, 90.0]];
+            points.extend(breaks.iter().map(|r| [*r, 90.0]));
+            points.extend([[inner, 90.0], [inner, 0.0]]);
+            let mut s = Session::default();
+            let plane = json!({"origin": [0, 0, 0], "x_dir": [1.0, 0.0, -tilt], "y_dir": [tilt, 0.0, 1.0]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "angle": "360 deg"}));
+            let made = s.model.state().bodies[0].body.face_count();
+            assert_eq!(made, faces, "tilt {tilt:e}, bore {inner}, broken at {breaks:?}");
+            let want = PI * (625.0 - inner * inner) * 90.0;
+            assert!((volume(&mut s) - want).abs() < 0.5, "tilt {tilt:e}, bore {inner}: {}", volume(&mut s));
+        }
+    }
+}
