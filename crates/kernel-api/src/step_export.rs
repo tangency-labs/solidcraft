@@ -5,6 +5,8 @@
 //! pattern size counts ([`RoundFeature`]). The kernel writes the entities; which
 //! annotation becomes which record is decided above it.
 
+pub use solidcore_record::step::protocol::Ap242Edition;
+
 /// A whole round hole or boss of a body, as a PMI size of several like features (`4X Ø6`) counts
 /// them: its faces (the body's face indices, ascending), its axis and its size.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +70,8 @@ pub struct StepHeader {
     pub organization: String,
     /// FILE_DESCRIPTION text; `SolidCraft model` when empty.
     pub description: String,
+    /// The AP242 edition a STEP file declares (IGES has none).
+    pub edition: Ap242Edition,
 }
 
 /// STEP text and the exact written identity of each input body's faces.
