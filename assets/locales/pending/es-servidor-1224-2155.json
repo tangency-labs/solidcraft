@@ -1,7 +1,7 @@
 {
   "es": {
     "cmd.inspect_terminals": "Buscar terminales",
-    "cmd.surface_inset": "Reducir superficie",
+    "cmd.surface_inset": "Retranquear superficie",
     "forms.add_face.help": "Haz clic en 3 o 4 puntos del Form, en orden, alrededor de la nueva cara. Haz clic otra vez en un punto elegido para quitarlo; Retroceso deshace el último. La cara sigue la dirección de las caras vecinas y, con la simetría activada, también se añaden sus copias.",
     "forms.add_face.picked": "Puntos elegidos: {count}",
     "forms.add_face.take_back": "Deshacer último punto",
