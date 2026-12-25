@@ -2748,6 +2748,8 @@ impl ModelState {
             None => self.name_kept_by.remove(&f.id),
             Some(kept_by) => self.name_kept_by.insert(f.id, kept_by),
         };
+        // Once the pieces of a divided body have their names, its thread records go with them.
+        threads_to_pieces(self, doc, before, f);
         // What a cut that split a body says, with the pieces named as they are now (#29302).
         let names_before: Option<Vec<String>> =
             (self.bodies.len() > before.bodies.len() && takes_material(doc, f, 0)).then(|| before.bodies.iter().map(|b| b.name.clone()).collect());
@@ -28094,6 +28096,97 @@ fn dedup_threads(st: &mut ModelState) {
         });
     }
     st.modelled_threads.retain(|_, made| !made.is_empty());
+}
+
+/// The stretch of thread `t` that `body` has the wall of, along the thread's axis: from the lowest
+/// to the highest of its cylinders on that axis, between the diameters of the thread and facing the
+/// same way. `None` when it has no such wall.
+fn thread_wall_stretch(body: &Body, t: &ThreadInfo) -> Option<(f64, f64)> {
+    let tol = (t.radius * 1e-6).max(1e-6);
+    let low = t.radius.min(t.major_diameter * 0.5 - t.pitch) - tol;
+    let high = t.radius.max(t.major_diameter * 0.5) + tol;
+    let thread = (t.axis_point.into(), t.axis.vec().into(), (t.start, t.end));
+    let walls = (0..body.face_count()).filter_map(|face| {
+        let Some(kernel::FaceSurface::Cylinder { radius, .. }) = kernel::face_surface(body, face) else { return None };
+        if radius < low || radius > high {
+            return None;
+        }
+        // A bore is no shaft: the outside of a thin boss is on its bore's axis too, and a screw in
+        // its tapped hole is on the hole's.
+        let wall = kernel::exact_cylinder_face(body, face).filter(|wall| wall.internal == t.internal)?;
+        let (origin, axis): ([f64; 3], [f64; 3]) = (wall.axis_point.into(), wall.axis.vec().into());
+        if kernel::coaxial_overlap(thread, (origin, axis, (wall.start, wall.end)), tol, 1e-6) <= tol {
+            return None;
+        }
+        // The wall's ends, measured along the thread's axis.
+        let [a, b] = [wall.start, wall.end].map(|at| {
+            let end = solidcraft_kernel::affine::parallelogram_point(origin, axis, axis, at, 0.0);
+            solidcraft_kernel::affine::distance_along(thread.0, thread.1, end)
+        });
+        Some((a.min(b).max(t.start), a.max(b).min(t.end)))
+    });
+    walls.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
+/// A body divided into `pieces` (its own name among them) takes each thread record to the pieces
+/// that have its wall. Where several have it, each takes a copy with the stretch its own walls
+/// cover: all of it when the thread was halved along its axis, a part when it was cut across. A
+/// record no piece has the wall of stays as it was.
+fn split_threads(st: &mut ModelState, source: &str, pieces: &[String]) {
+    if pieces.len() < 2 {
+        return;
+    }
+    let bodies = &st.bodies;
+    let carry = |t: ThreadInfo, out: &mut Vec<ThreadInfo>| {
+        if t.body != source {
+            return out.push(t);
+        }
+        let held: Vec<_> = pieces
+            .iter()
+            .filter_map(|name| bodies.iter().find(|b| b.name == *name).and_then(|b| thread_wall_stretch(&b.body, &t)).map(|s| (name, s)))
+            .collect();
+        match held.as_slice() {
+            [] => out.push(t),
+            // The only piece with the wall keeps the record as it was.
+            [(name, _)] => out.push(ThreadInfo { body: (*name).clone(), ..t }),
+            _ => out.extend(held.into_iter().map(|(name, (start, end))| ThreadInfo { body: name.clone(), start, end, ..t.clone() })),
+        }
+    };
+    for list in std::iter::once(&mut st.threads).chain(st.modelled_threads.values_mut()) {
+        if list.iter().any(|t| t.body == source) {
+            for t in std::mem::take(list) {
+                carry(t, list);
+            }
+        }
+    }
+}
+
+/// Give the thread records of each body that `f` divided to its pieces ([`split_threads`]).
+fn threads_to_pieces(st: &mut ModelState, doc: &Document, before: &ModelState, f: &Feature) {
+    let split = match &f.kind {
+        FeatureKind::Split { body, .. } => Some(body),
+        _ if takes_material(doc, f, 0) => None,
+        _ => return,
+    };
+    let sources: std::collections::BTreeSet<String> =
+        st.threads.iter().chain(st.modelled_threads.values().flatten()).map(|t| t.body.clone()).collect();
+    if sources.is_empty() {
+        return;
+    }
+    let old: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
+    for source in sources {
+        let pieces: Vec<String> = st
+            .bodies
+            .iter()
+            .filter(|b| {
+                let new_piece = !old.contains(b.name.as_str())
+                    && (split.is_some_and(|body| body.0 == source) || b.split_from.as_deref() == Some(source.as_str()) || b.kept_removed);
+                b.name == source || new_piece
+            })
+            .map(|b| b.name.clone())
+            .collect();
+        split_threads(st, &source, &pieces);
+    }
 }
 
 /// Assign cosmetic and modelled thread records to the exact output lumps after a union splits its

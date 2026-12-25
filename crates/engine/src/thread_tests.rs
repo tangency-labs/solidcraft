@@ -7811,3 +7811,122 @@ fn thread_on_cylinder_face_with_capped_rim_still_builds() {
     assert_eq!(reply["thread"]["designation"], "M20");
     assert_eq!(s.model.state().threads.len(), 1);
 }
+
+/// Each listed thread as (body, x of its axis), in order of x, and whether that body reaches it.
+fn threads_and_their_bodies(s: &mut Session) -> Vec<(String, f64, bool)> {
+    let listed = run(s, "model.threads", json!({}));
+    let mut out: Vec<(String, f64, bool)> = listed["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| {
+            let body = t["body"].as_str().unwrap_or_default().to_string();
+            let x = t["axis_point"][0].as_f64().unwrap_or(f64::NAN);
+            let reaches = s.model.state().body(&body).is_some_and(|b| {
+                let b = b.body.exact_bounds().unwrap();
+                (b.min.x - 1e-6..=b.max.x + 1e-6).contains(&x)
+            });
+            (body, x, reaches)
+        })
+        .collect();
+    out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// A Split Body, or a cut that leaves a body in pieces, takes each thread along with the piece
+/// that has its wall. A plane along a hole's axis leaves half the thread in each piece, so both
+/// list it.
+#[test]
+fn threads_go_with_the_pieces_of_a_split_body() {
+    for modeled in [false, true] {
+        for (command, divide, want) in [
+            ("solid.split_body", json!({"body": "Plate", "plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}}), vec![15.0, 45.0]),
+            ("solid.box", json!({"corner": [28, -1, -1], "length": 4, "width": 42, "height": 12, "operation": "cut"}), vec![15.0, 45.0]),
+            ("solid.split_body", json!({"body": "Plate", "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}}), vec![15.0, 15.0, 45.0]),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+            for x in [15, 45] {
+                run(&mut s, "solid.hole", json!({"position": [x, 20, 10], "thread": "M6", "depth": 8, "modeled": modeled}));
+            }
+            run(&mut s, command, divide.clone());
+            let threads = threads_and_their_bodies(&mut s);
+            let at: Vec<f64> = threads.iter().map(|t| t.1).collect();
+            assert!(at.len() == want.len() && at.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{modeled} {divide}: {threads:?}");
+            assert!(threads.iter().all(|t| t.2), "{modeled} {divide}: a thread is listed on a body that does not reach it: {threads:?}");
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(threads_and_their_bodies(&mut reopened), threads, "{modeled} {divide}: after reopening");
+            if want.len() == 3 {
+                assert_ne!(threads[0].0, threads[1].0, "{modeled} {divide}: both halves of the split hole: {threads:?}");
+            }
+        }
+    }
+}
+
+/// A boss of radius 3 around an M6 bore, split beside the bore: the cap holds only the outside of
+/// the boss, which is on the thread's axis but is no wall of an internal thread.
+#[test]
+fn a_split_beside_a_threaded_bore_gives_the_outside_no_thread() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 3, "height": 10, "body_name": "Boss"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "thread": "M6", "depth": 8}));
+    run(&mut s, "solid.split_body", json!({"body": "Boss", "plane": {"origin": [2.7, 0, 0], "normal": [1, 0, 0]}}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let threads = threads_and_their_bodies(&mut s);
+    assert_eq!(threads.len(), 1, "{threads:?}");
+}
+
+/// Each thread record's body, its side, and the heights its stretch runs between (threads along Z).
+fn thread_heights(s: &Session) -> Vec<(String, bool, f64, f64)> {
+    let state = s.model.state();
+    let mut out: Vec<(String, bool, f64, f64)> = state
+        .threads
+        .iter()
+        .chain(state.modelled_threads.values().flatten())
+        .map(|t| {
+            let [a, b] = [t.start, t.end].map(|at| t.axis_point.z + t.axis.vec().z * at);
+            (t.body.clone(), t.internal, a.min(b), a.max(b))
+        })
+        .collect();
+    out.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// A tapped through hole cut across leaves each piece the length of thread it has, not all of it.
+#[test]
+fn a_thread_cut_across_is_listed_at_each_pieces_length() {
+    for modeled in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "thread": "M6", "extent": "through", "modeled": modeled}));
+        run(&mut s, "solid.split_body", json!({"body": "Plate", "plane": {"origin": [0, 0, 4], "normal": [0, 0, 1]}}));
+        let threads = thread_heights(&s);
+        let heights: Vec<(f64, f64)> = threads.iter().map(|t| (t.2, t.3)).collect();
+        let want = [(0.0, 4.0), (4.0, 10.0)];
+        assert!(
+            heights.len() == 2 && heights.iter().zip(want).all(|(a, b)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6),
+            "{modeled}: {threads:?}"
+        );
+    }
+}
+
+/// A screw stands in a tapped hole, on the same axis. A cut through both that keeps what it removes
+/// leaves no piece of one with the other's thread.
+#[test]
+fn a_screw_and_its_tapped_hole_keep_their_own_threads_when_cut_through() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "thread": "M6", "extent": "through"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 3, "height": 20, "operation": "new", "body_name": "Screw"}));
+    run(&mut s, "solid.thread", json!({"face": [23, 20, 15], "designation": "M6"}));
+    run(&mut s, "solid.box", json!({"corner": [-1, -1, 4], "length": 42, "width": 42, "height": 2, "operation": "cut", "keep_removed": true}));
+    let threads = thread_heights(&s);
+    assert!(threads.len() > 2, "{threads:?}");
+    for (body, internal, ..) in &threads {
+        let wide = s.model.state().body(body).map(|b| {
+            let b = b.body.exact_bounds().unwrap();
+            b.max.x - b.min.x > 10.0
+        });
+        assert_eq!(wide, Some(*internal), "{threads:?}");
+    }
+}
