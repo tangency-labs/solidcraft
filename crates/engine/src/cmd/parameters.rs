@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
-use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, keep_point_order, keep_sides_at_zero, solve_with};
+use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, joint_doubles_back, keep_point_order, keep_sides_at_zero, solve_with};
 
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
@@ -583,7 +583,8 @@ fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) 
 /// dimension that merely references `name` (a length of `width * 2`) is left to the normal
 /// solve, so both ends can still move. The sketch is solved here with those points held, before
 /// the design evaluates from its stored positions. Where holding them can't solve (a symmetry
-/// moves both ends), evaluation solves as before. A sketch that already has offset curves pins
+/// moves both ends), or would fold a curve back over the one it runs smoothly into (#39654),
+/// evaluation solves as before. A sketch that already has offset curves pins
 /// that dimension's first point and runs the full solve, so a tangent cap does not jump to
 /// another branch (#4823).
 fn keep_dimension_start(s: &mut Session, name: &str) {
@@ -610,7 +611,7 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let solved = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
             let hold = Hold { points, radii: Vec::new() };
-            solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
+            solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation() && !joint_doubles_back(stored, &trial)
         } else {
             // A solve against stale offset points can stretch an attached cap into a different
             // tangency branch. Keep the start through the complete solve/refresh sequence.

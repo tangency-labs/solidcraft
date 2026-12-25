@@ -3403,6 +3403,14 @@ fn doubled_joints(sk: &Sketch, joints: &[SmoothJoint]) -> Vec<String> {
         .collect()
 }
 
+/// Whether a joint that Tangent or Curvature holds, and that the curves of `before` run through
+/// smoothly, doubles back in a sharp point in `after`, the same sketch solved for other values. A
+/// [`solve_with`] does not look at that, [`solve_after_edit`] does: ask this before the result of
+/// the first is stored as the state the second starts from.
+pub fn joint_doubles_back(before: &Sketch, after: &Sketch) -> bool {
+    !doubled_joints(after, &smooth_joints(before)).is_empty()
+}
+
 /// The layout that reads every point and radius of `sk` where it is, with no variables.
 fn as_it_stands(sk: &Sketch) -> Layout {
     Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() }

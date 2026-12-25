@@ -2254,7 +2254,10 @@ fn a_width_that_would_fold_a_line_back_over_the_curve_it_runs_into_is_refused() 
         }
         format!("p{}", points.len())
     };
-    for case in ["arc", "tangent spline", "curvature spline"] {
+    // Measured from the origin, the change is first solved with the origin held, and that result
+    // is stored; measured to it, the origin is not held and the evaluation solves alone.
+    let cases = ["arc", "tangent spline", "curvature spline"].into_iter().flat_map(|case| [(case, true), (case, false)]);
+    for (case, from_origin) in cases {
         let mut s = Session::default();
         run(&mut s, "parameters.add", json!({"name": "width", "expression": "40 mm"}));
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -2266,13 +2269,14 @@ fn a_width_that_would_fold_a_line_back_over_the_curve_it_runs_into_is_refused() 
             "tangent spline" => spline(&mut s, "sketch.constraint.tangent", &[[30.0, 0.0], [34.0, 0.0], [40.0, 4.0], [40.0, 10.0]]),
             _ => spline(&mut s, "sketch.constraint.curvature", &[[30.0, 0.0], [33.0, 0.0], [36.0, 0.0], [40.0, 4.0], [40.0, 10.0]]),
         };
-        run(&mut s, "sketch.dimension", json!({"entities": ["origin", end], "type": "distance_x", "value": "width"}));
+        let entities = if from_origin { json!(["origin", end]) } else { json!([end, "origin"]) };
+        run(&mut s, "sketch.dimension", json!({"entities": entities, "type": "distance_x", "value": "width"}));
         run(&mut s, "sketch.finish", json!({}));
         let feature = s.doc.find_feature("Sketch1").map(|f| f.id).unwrap_or_default();
         let e = err(&mut s, "parameters.change", json!({"name": "width", "expression": "5 mm"}));
-        assert!(e.contains("flip the sketch over") || e.contains("shrink l1 to a point"), "{case}: {e}");
-        assert!(e.contains("the values were not changed"), "{case}: {e}");
-        assert!((far_x(&s, feature) - 40.0).abs() < 1e-6, "{case}: the sketch is where it was");
+        assert!(e.contains("flip the sketch over") || e.contains("shrink l1 to a point"), "{case}, from the origin {from_origin}: {e}");
+        assert!(e.contains("the values were not changed"), "{case}, from the origin {from_origin}: {e}");
+        assert!((far_x(&s, feature) - 40.0).abs() < 1e-6, "{case}, from the origin {from_origin}: the sketch is where it was");
         // Widths that leave the line a length still work, both ways.
         assert_width_follows(&mut s, feature, &[12.0, 40.0]);
     }
