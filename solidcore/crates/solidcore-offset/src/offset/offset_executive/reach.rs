@@ -378,44 +378,61 @@ pub(super) fn carries_round(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<bo
 ///
 /// # Errors
 ///
-/// Those of the evaluations and drops.
+/// Those of [`cosines_along`].
 fn meet_at_an_angle(
     k: &Kernel,
     b: &Brep,
     e: crate::topology::EdgeId,
     faces: [FaceId; 2],
 ) -> Result<bool> {
+    let limit = det::cos(SMOOTH_DEG.to_radians());
+    Ok(cosines_along(k, b, e, faces)?.is_some_and(|cos| cos < limit))
+}
+
+/// The largest cosine, whichever way they point, between the normals of the surfaces of the faces
+/// `faces` at [`SMOOTH_AT`] along their edge `e`; `None` where one is not found.
+///
+/// # Errors
+///
+/// Those of the evaluations and drops.
+fn cosines_along(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    faces: [FaceId; 2],
+) -> Result<Option<f64>> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
-    let limit = det::cos(SMOOTH_DEG.to_radians());
     let Some(curve) = edge::curve(b, e)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let interval = edge::interval(b, e)?;
+    let mut largest = 0.0_f64;
     for t in SMOOTH_AT {
         let p = curve.evaluate_point(k, interval.evaluate(t))?;
         let mut normals = Vec::new();
         for face in faces {
             let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
-                return Ok(false);
+                return Ok(None);
             };
             let domain = surface.natural_uv_domain_with_nurb(k)?;
             let on = surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
             if !on.success {
-                return Ok(false);
+                return Ok(None);
             }
             normals.push(surface.evaluate_normal(k, on.result_uv, Side::Left, Side::Left)?);
         }
         let [a, c] = normals.as_slice() else {
-            return Ok(false);
+            return Ok(None);
         };
         // (a cosine that is not a number is not an angle)
         let cos = a.dot(*c).abs() / (a.length() * c.length());
-        if cos.is_nan() || cos >= limit {
-            return Ok(false);
+        if cos.is_nan() {
+            return Ok(None);
         }
+        largest = largest.max(cos);
     }
-    Ok(true)
+    Ok(Some(largest))
 }
 
 /// The torus `surface` is, or is the offset of, and its minor radius; `None` where it is held as
@@ -2696,11 +2713,23 @@ fn moved_face_clear_by(
             if near.is_empty() {
                 return Ok(true);
             }
-            let Some(band) = band::Band::of(k, b, own, ring, found, tolerance)? else {
+            let dg = std::env::var_os("SC38288").is_some(); // DIAG
+            if std::env::var_os("SC_NOBAND").is_some() {
+                return Ok(false);
+            } // DIAG
+            let made = band::Band::of(k, b, own, ring, found, tolerance)?; // DIAG
+            if dg {
+                eprintln!("DIAG own {own:?} ring {ring:?} reach {} shift {} apart {:?}\nDIAG band {made:?}\nDIAG near {near:?}", found.reach, found.shift, found.apart);
+            } // DIAG
+            let Some(band) = made else {
                 return Ok(false);
             };
             for c in &near {
-                if !band.clear_of(k, c, tolerance)? {
+                let clear = band.clear_of(k, c, tolerance)?; // DIAG
+                if dg {
+                    eprintln!("DIAG clear {clear} of {c:?}");
+                } // DIAG
+                if !clear {
                     return Ok(false);
                 }
             }

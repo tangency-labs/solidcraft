@@ -22717,7 +22717,7 @@ fn a_rings_round_top_moves_along_its_axis_where_its_torus_meets_the_bottom() {
             side,
         };
         for degrees in [90.0, 360.0] {
-            for up in [1.0, -1.0, 0.01, 4.0] {
+            for up in [1.0, -1.0, 0.01, 3.0] {
                 let what = format!("{side} {degrees} up {up}");
                 let b = r.body(degrees);
                 let o = order(&b);
@@ -22728,6 +22728,36 @@ fn a_rings_round_top_moves_along_its_axis_where_its_torus_meets_the_bottom() {
             }
         }
     }
+}
+
+/// solidcraft#38288: a round top on a tube of radius 9, 8.25 between the heights its walls cut the
+/// tube at, moved up 5: the lower of the two is then nearer the old edges than the top's own, which
+/// the reach does not tell apart. Refused, not built on the wrong side of the tube; moved up 1 it
+/// builds.
+#[test]
+fn a_round_top_moved_past_the_middle_of_its_tube_is_refused_not_built_on_the_other_side() {
+    all_fixes();
+    let r = RoundTopped {
+        inner: 17.0,
+        outer: 33.0,
+        high: 6.0,
+        tube: 9.0,
+        middle: 25.0,
+        side: 1.0,
+    };
+    let (none, z) = ([0.0; 3], [0.0, 0.0, 1.0]);
+    let b = r.body(360.0);
+    let (o, top) = (order(&b), round_top(&b));
+    match transform_face(&b, &o, top, [0.0, 0.0, 5.0], none, z, 0.0) {
+        Err(Error::OffsetRefused {
+            why: crate::OffsetRefusal::ReachUncertified,
+            ..
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+    is_round_topped(&b, 360.0, r.volume(0.0, 0.0), "refused");
+    transform_face(&b, &o, top, [0.0, 0.0, 1.0], none, z, 0.0).unwrap();
+    is_round_topped(&b, 360.0, r.volume(0.0, 1.0), "up 1");
 }
 
 /// solidcraft#38288: a move that takes the top into a face that is not beside it stays refused and

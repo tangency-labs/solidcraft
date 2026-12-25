@@ -22,12 +22,19 @@
 //! at each end by as much, and as deep as from the old face to the new one. Round the axis two
 //! points `s` apart are at most `asin(s / ρ)` apart, `ρ` the nearest the old face comes to it.
 //!
+//! A neighbour's surface cuts the tube twice, and where the centres are apart (Move Face) the
+//! meeting nearest an old edge can be the other one, on the far side of where the neighbour would
+//! be tangent to the tube. The nearest is the edge's own where the tube's normal turns less, from
+//! the old edge to the band's end, than the angle the two faces meet at; a face that moves
+//! farther has no band. About one centre circle a wall's own meeting is always the nearer.
+//!
 //! ARGUED, as the executive's extension is: the edges' and corners' reaches hold the new face's
 //! boundary, and the face lies between its boundary as the old one did.
 
 use super::{
-    as_torus, exact_class, round_up, surface_gap, torus_axis_slack, Brep, Di, Dv, Exact, FaceId,
-    Implicit, Ivl, Kernel, LocalReach, Point2, Result, SurfaceKind, Vec3, LOCAL_OP, MAX_INTERVALS,
+    as_torus, cosines_along, exact_class, round_up, surface_gap, torus_axis_slack, Brep, Di, Dv,
+    Exact, FaceId, Implicit, Ivl, Kernel, LocalReach, Point2, Result, SurfaceKind, Vec3, LOCAL_OP,
+    MAX_INTERVALS,
 };
 use crate::blend::fillet_section::interval::{cmax, cmin, sin_cos_certified};
 use crate::math::det;
@@ -93,11 +100,35 @@ fn angle_of(x: f64) -> f64 {
     }
 }
 
+/// The least angle, in radians, that `own`'s surface meets a face beside it at, as they stand
+/// ([`cosines_along`]): 0 where one is not found.
+///
+/// # Errors
+///
+/// Those of the topology's queries; a cancellation.
+fn least_angle(k: &Kernel, b: &Brep, own: FaceId) -> Result<f64> {
+    let mut cosine = 0.0_f64;
+    for e in crate::topology::face::p4::edges(b, own, None, false, None)? {
+        for beside in crate::topology::edge::faces(b, e, None)? {
+            if beside == own {
+                continue;
+            }
+            match cosines_along(k, b, e, [own, beside]) {
+                Ok(Some(found)) => cosine = cosine.max(found),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(None) | Err(_) => return Ok(0.0),
+            }
+        }
+    }
+    Ok(FRAC_PI_2 - det::asin(cosine.min(1.0)))
+}
+
 impl Band {
     /// The band of `own`, a face on a ring torus of `b`, whose new surface is the ring torus
     /// `new` about an axis of the same direction, and whose new boundary is within `found`'s reach of its old one. `None` where the face's part of its
-    /// torus is not known, the new torus is another ring or as far off as the tube is wide, or
-    /// an edge's surfaces no longer meet (that edge bounds nothing).
+    /// torus is not known, the new torus is another ring or as far off as the tube is wide, it
+    /// moved so far that an edge's nearest meeting may not be its own (module docs), or an
+    /// edge's surfaces no longer meet (that edge bounds nothing).
     ///
     /// # Errors
     ///
@@ -179,7 +210,11 @@ impl Band {
         let reach = i(found.reach);
         let sine2 = (reach * reach - i(between) * i(between)) / (i(4.0) * i(minor) * near);
         let round = 2.0 * angle_of(i(sine2.hi.max(0.0)).sqrt().hi);
-        let tube = wider(tube, round + angle_of((i(apart) / i(old_minor)).hi));
+        let round = round + angle_of((i(apart) / i(old_minor)).hi);
+        if apart > tolerance && round >= least_angle(k, b, own)? {
+            return Ok(None);
+        }
+        let tube = wider(tube, round);
         let turn = wider(
             turn,
             angle_of((reach / past).hi) + angle_of((i(apart) / past).hi),
