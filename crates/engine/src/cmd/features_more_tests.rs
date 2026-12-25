@@ -13363,6 +13363,33 @@ fn three_crossing_rods_a_hair_out_of_line_that_need_the_finer_tolerance_join() {
     assert!((volume - expected).abs() < 0.01, "{volume} mm3, expected {expected}");
 }
 
+/// Beside [`three_crossing_rods_a_hair_out_of_line_that_need_the_finer_tolerance_join`]: three rods
+/// that join only at their own tolerance. At the finer one the far-apart end discs of the two side
+/// by side give, the rod across them was refused ("no radial sector of the edge takes the new edge
+/// use"), so the join is tried again with those discs left out. One body: three round sides and
+/// six ends, and each crossing holds 16 r^3 / 3 twice.
+#[test]
+fn three_crossing_rods_a_hair_out_of_line_that_need_their_own_tolerance_join() {
+    let mut s = Session::default();
+    let (r, length) = (3.738_f64, 38.77_f64);
+    for (name, base, axis, about, turn, origin) in [
+        ("X0", [-7.476, 0.0, 0.0], [1, 0, 0], [0, 1, 1], "-0.0001720 deg", [19.385, 0.0, 0.0]),
+        ("X1", [-7.476, 11.91, 0.0], [1, 0, 0], [0, 1, 1], "-0.0001720 deg", [19.385, 11.91, 0.0]),
+        ("Y0", [0.0, -7.476, 0.0], [0, 1, 0], [1, 0, 1], "-0.0000120 deg", [0.0, 19.385, 0.0]),
+    ] {
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": length, "base": base, "axis": axis, "operation": "new", "body_name": name}));
+        run(&mut s, "solid.move", json!({"bodies": [name], "axis": about, "angle": turn, "origin": origin}));
+    }
+    run(&mut s, "solid.combine", json!({"target": "X0", "tools": ["X1", "Y0"], "operation": "join"}));
+    let m = measure(&mut s);
+    assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], true, "{m}");
+    assert_eq!(m["bodies"][0]["faces"], 9, "{m}");
+    let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let expected = 3.0 * std::f64::consts::PI * r * r * length - 2.0 * 16.0 * r * r * r / 3.0;
+    assert!((volume - expected).abs() < 0.01, "{volume} mm3, expected {expected}");
+}
+
 /// Three rods a hair out of line that are joined and then shelled, open at one end. At the finer
 /// tolerance their far-apart end discs give, the joined body shells; at the rods' own tolerance
 /// the join passes and the shell of it is refused, so the join must not start with that one.
