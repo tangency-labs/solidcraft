@@ -754,8 +754,8 @@ fn the_model_holds_what_the_view_hides() {
 }
 
 /// With physics asked for and the design's placements rigid, the model holds the joints and each
-/// body's mass; a placement that is not rigid, or no request, leaves both out, and the first
-/// placement that is not rigid is named.
+/// body's mass; a placement that is not rigid, or no request, leaves both out. The first placement
+/// that is not rigid is named, with the reason.
 #[test]
 fn the_model_holds_the_physics_only_where_it_fits() {
     let (doc, model) = galvanometer();
@@ -778,7 +778,7 @@ fn the_model_holds_the_physics_only_where_it_fits() {
     let name = o.name.clone();
     let exported = export_model_of(&mirrored, &st, &world, &[], &asked);
     assert!(exported.physics.is_none());
-    assert_eq!(exported.structure.unwrap().unplaced, Some(name));
+    assert_eq!(exported.structure.unwrap().unplaced, Some(format!("{name}: its placement is not a rigid one")));
 }
 
 /// A placement that is not a rigid one is never written as one: the bodies are written where the
