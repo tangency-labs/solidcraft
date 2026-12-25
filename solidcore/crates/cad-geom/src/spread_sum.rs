@@ -92,18 +92,15 @@ pub fn correlated_spread_sum(
         min = min.max(low);
         max = max.min(high);
     }
-    [min, max]
-        .into_iter()
-        .all(f64::is_finite)
-        .then(|| SpreadSum {
-            mean_min,
-            mean_max,
-            sigma,
-            min,
-            max,
-            shares,
-            reach,
-        })
+    (min.is_finite() && max.is_finite()).then_some(SpreadSum {
+        mean_min,
+        mean_max,
+        sigma,
+        min,
+        max,
+        shares,
+        reach,
+    })
 }
 
 impl SpreadSum {
