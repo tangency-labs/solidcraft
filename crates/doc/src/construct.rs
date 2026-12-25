@@ -10,7 +10,7 @@ use cad_geom::chain::AtBranch;
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ use solidcraft_kernel::{self as kernel, FaceSurface};
 
 use crate::eval::{ModelBody, ModelState};
 use crate::expr::{Kind, Value};
+use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, Rounds, Suffix};
 use crate::{DocError, Document, PlaneRef, Result};
 
 /// Something picked to build construction geometry from.
@@ -34,7 +35,8 @@ pub enum GeoRef {
     /// The design origin.
     Origin,
     /// A body vertex: where the edges named `edges` meet (the end they share), else the one
-    /// nearest `at`.
+    /// nearest `at` on the bodies that still have a face of theirs. Without names (older
+    /// designs), the one nearest `at` on any body.
     Vertex {
         at: Vec3,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -689,6 +691,55 @@ fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
     shared_ends(&ends).into_iter().min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)))
 }
 
+/// What made a face: a feature, and the pattern or mirror copies the face is of (`@F5.2`, the
+/// feature that copied and which copy), so that a copied body is told from the body it was copied
+/// from and from the other copies.
+type Maker = (FeatureId, Vec<(FeatureId, u32)>);
+
+/// What made the faces that meet at the vertex whose edges are named `names`. A fillet's or a
+/// shell's face counts as the faces it was made from: one fillet can round several bodies. Empty
+/// when the names say no feature.
+fn vertex_makers(names: &[String]) -> BTreeSet<Maker> {
+    let mut out = BTreeSet::new();
+    for name in names {
+        if let Ok(edge) = EdgeName::parse(crate::naming::legacy_name(name).unwrap_or(name)) {
+            edge.faces.iter().for_each(|f| push_makers(f, &[], &mut out));
+        }
+    }
+    out
+}
+
+/// [`vertex_makers`] of one face, itself in a face of the copies `copied`.
+fn push_makers(face: &FaceName, copied: &[(FeatureId, u32)], out: &mut BTreeSet<Maker>) {
+    let own = face.suffixes.iter().filter_map(|s| match s {
+        Suffix::Copy { feature, instance } => Some((*feature, *instance)),
+        Suffix::Piece(_) | Suffix::Numbered(_) => None,
+    });
+    let copies: Vec<(FeatureId, u32)> = own.chain(copied.iter().copied()).collect();
+    match &face.base {
+        Base::Made { feature, .. } | Base::Blend { feature, rounds: Rounds::Index(_) } => {
+            out.insert((*feature, copies));
+        }
+        Base::Blend { rounds: Rounds::Edge(edge), .. } => edge.faces.iter().for_each(|f| push_makers(f, &copies, out)),
+        Base::Inner { offsets, .. } => push_makers(offsets, &copies, out),
+        Base::BodyFace { .. } | Base::Other(_) => {}
+    }
+}
+
+/// Whether `b` has a face made by one of `makers`. A body keeps the names of its faces when it is
+/// renamed, moved, split, moved to another component or joined into another body (a face merged
+/// into another there answers to its old name too).
+fn has_face_of(b: &ModelBody, makers: &BTreeSet<Maker>) -> bool {
+    let names = crate::naming::names(b);
+    let older = names.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases).chain(&i.former));
+    names.faces.iter().chain(older).any(|name| {
+        let Ok(face) = FaceName::parse(crate::naming::legacy_name(name).unwrap_or(name)) else { return false };
+        let mut made = BTreeSet::new();
+        push_makers(&face, &[], &mut made);
+        !made.is_disjoint(makers)
+    })
+}
+
 /// How near two points of a body are the same point: a millionth of their distance from the
 /// origin, and at least a millionth of a millimetre.
 pub(crate) fn point_tolerance(p: Vec3) -> f64 {
@@ -824,18 +875,27 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             if let Some(v) = edges.as_deref().and_then(|names| named_vertex(ctx.st, *at, names)) {
                 return Ok(v);
             }
+            // The nearest corner is no more than a guess at where the corner went, so with the names
+            // of its edges it is taken only on a body that still has something of what they name. On
+            // any other body it is another part's corner, however near (#40473): only one that
+            // stands where the corner was picked is taken there, as the same place.
+            let makers = edges.as_deref().map(vertex_makers).filter(|m| !m.is_empty());
             let mut best: Option<(f64, Vec3)> = None;
             for b in bodies(ctx.st) {
                 let tol = (b.body.size() * 1e-3).max(1e-3);
                 let Ok(ends) = b.body.edge_ends(tol) else { continue };
+                let named = makers.as_ref().is_none_or(|m| has_face_of(b, m));
                 for v in ends.into_iter().flatten() {
                     let d = v.dist(*at);
-                    if best.is_none_or(|(bd, _)| d < bd) {
+                    if (named || d <= tol) && best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, v));
                     }
                 }
             }
-            best.map(|(_, v)| v).ok_or_else(|| bad("there is no vertex"))
+            best.map(|(_, v)| v).ok_or_else(|| match edges.as_deref().and_then(<[String]>::first) {
+                Some(name) if makers.is_some() => DocError::reselect(name),
+                _ => bad("there is no vertex"),
+            })
         }
         GeoRef::ConstructPoint { feature } => match construct(ctx, *feature)? {
             ConstructGeom::Point(p) => Ok(*p),

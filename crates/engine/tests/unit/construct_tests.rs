@@ -3753,3 +3753,143 @@ fn reverse_must_be_true_or_false() {
         assert_eq!(*s.doc, before);
     }
 }
+
+/// A 4 mm box named `body`, made by the feature `Make<body>`.
+fn cube(s: &mut Session, body: &str, corner: [i32; 3]) {
+    let name = format!("Make{body}");
+    let params = json!({"length": 4, "width": 4, "height": 4, "corner": corner, "operation": "new_body", "name": name, "body_name": body});
+    run(s, "solid.box", params);
+}
+
+/// The error of the feature `name`, or nothing.
+fn error_of(s: &Session, name: &str) -> String {
+    let id = s.doc.find_feature(name).unwrap().id;
+    s.model.result(id).unwrap().error.clone().unwrap_or_default()
+}
+
+/// The low corner of body `name`.
+fn low(s: &Session, name: &str) -> Vec3 {
+    s.model.state().body(name).unwrap().body.exact_bounds().unwrap().min
+}
+
+/// #40473: what is placed by a corner of a body goes to no other body's corner when the feature of
+/// its body is suppressed or deleted, or its copy is gone from the pattern. It was put on the
+/// nearest corner of any body, however far away, and nothing said so. It asks for a new pick, as an
+/// edge or a face does, and is where it was once the body is back.
+#[test]
+fn a_corner_of_a_body_that_is_gone_is_not_the_nearest_one_of_another() {
+    let on = json!({"vertex": [4, 4, 4]});
+    for (command, params) in [
+        ("construct.point.vertex", json!({"point": on})),
+        ("construct.point.average", json!({"points": [on, {"vertex": [4, 0, 4]}]})),
+        ("construct.axis.two_points", json!({"a": {"vertex": [4, 4, 0]}, "b": on})),
+        ("construct.axis.normal_to_face", json!({"face": {"plane": "XY"}, "point": on})),
+        ("construct.plane.square_to_line", json!({"line": {"axis": "Z"}, "point": on})),
+        ("construct.plane.axis_point", json!({"axis": {"axis": "X"}, "point": on})),
+        ("construct.plane.three_points", json!({"a": {"vertex": [0, 0, 4]}, "b": {"vertex": [4, 0, 4]}, "c": {"vertex": [0, 4, 4]}})),
+        ("solid.scale", json!({"bodies": ["K"], "factor": 2, "about": on})),
+    ] {
+        for gone in ["timeline.suppress", "timeline.delete"] {
+            let mut s = crate::session();
+            cube(&mut s, "A", [0, 0, 0]);
+            cube(&mut s, "B", [20, 0, 10]);
+            cube(&mut s, "K", [200, 200, 200]);
+            let mut asked = params.clone();
+            asked["name"] = json!("X");
+            run(&mut s, command, asked);
+            assert_eq!(error_of(&s, "X"), "", "{command} {params}");
+            let made = low(&s, "K");
+            run(&mut s, gone, json!({"feature": "MakeA"}));
+            let said = error_of(&s, "X");
+            assert!(said.contains("X: the reference `F1:") && said.contains("reselect it"), "{command} {params}, {gone}: {said}");
+            assert!(near(low(&s, "K"), Vec3::new(200.0, 200.0, 200.0)), "{command}: nothing is scaled");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(error_of(&s, "X"), "", "{command} {params}, back");
+            assert!(near(low(&s, "K"), made), "{command}, back");
+        }
+    }
+    // The third copy of a pattern of two: neither the body copied nor the other copy is it.
+    let mut s = crate::session();
+    cube(&mut s, "A", [0, 0, 0]);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["A"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30, "name": "Row"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [4, 64, 4]}, "name": "X"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"spacing1": "40"}}}));
+    assert!(near(point(&s, "X"), Vec3::new(4.0, 84.0, 4.0)), "it follows its copy: {:?}", point(&s, "X"));
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"count1": "2"}}}));
+    assert!(error_of(&s, "X").contains("reselect it"), "{}", error_of(&s, "X"));
+}
+
+/// #40473: a corner of a chamfer goes to the block's own corner beside it when the chamfer is
+/// suppressed, as in 0.72.0 (each place below is what 0.72.0 gives), whatever became of the block
+/// in between: it is the same body under another name, in another body, in pieces, in another
+/// component, moved, copied, hollow or read from a file. A corner of another body that stands
+/// exactly where the picked one was is taken too: the place is the same.
+#[test]
+fn a_corner_stays_on_its_body_however_the_body_was_changed() {
+    let component = [
+        ("component.create", json!({"name": "Part", "grounded": false})),
+        ("component.activate", json!({"component": 0})),
+        ("component.move_bodies", json!({"bodies": ["A"], "component": "Part"})),
+    ];
+    let steps: [(&str, Vec<(&str, Value)>, [i32; 3], [f64; 3]); 10] = [
+        ("as made", vec![], [3, 0, 4], [4.0, 0.0, 4.0]),
+        ("renamed", vec![("body.rename", json!({"body": "A", "name": "New"}))], [3, 0, 4], [4.0, 0.0, 4.0]),
+        (
+            "joined into another body",
+            vec![
+                ("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 4, 0], "operation": "new_body", "body_name": "B"})),
+                ("solid.combine", json!({"target": "B", "tools": ["A"], "operation": "join"})),
+            ],
+            [3, 0, 4],
+            [4.0, 0.0, 4.0],
+        ),
+        ("split", vec![("solid.split_body", json!({"body": "A", "plane": {"origin": [0, 2, 0], "normal": [0, 1, 0]}}))], [3, 0, 4], [4.0, 0.0, 4.0]),
+        ("in a component", component.to_vec(), [3, 0, 4], [4.0, 0.0, 4.0]),
+        (
+            "a pattern's copy",
+            vec![("solid.pattern.rectangular", json!({"bodies": ["A"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}))],
+            [3, 30, 4],
+            [4.0, 30.0, 4.0],
+        ),
+        ("a mirror's copy", vec![("solid.mirror", json!({"bodies": ["A"], "plane": "XZ"}))], [3, -4, 4], [4.0, -4.0, 4.0]),
+        ("moved", vec![("solid.move", json!({"bodies": ["A"], "translate": [0, 0, 7]}))], [3, 0, 11], [4.0, 0.0, 11.0]),
+        ("a Move's copy", vec![("solid.move", json!({"bodies": ["A"], "translate": [0, 0, 7], "copy": true}))], [3, 0, 11], [4.0, 0.0, 11.0]),
+        ("hollow", vec![("solid.shell", json!({"faces": [[2, 2, 0]], "thickness": 0.5}))], [3, 0, 4], [3.5, 0.5, 3.5]),
+    ];
+    for (what, changes, at, then) in steps {
+        let mut s = crate::session();
+        cube(&mut s, "A", [0, 0, 0]);
+        cube(&mut s, "Far", [60, 0, 0]);
+        run(&mut s, "solid.chamfer", json!({"edges": [[4, 2, 4]], "distance": 1, "name": "Ch"}));
+        for (command, params) in changes {
+            run(&mut s, command, params);
+        }
+        run(&mut s, "construct.point.vertex", json!({"point": {"vertex": at}, "name": "X"}));
+        assert!(near(point(&s, "X"), Vec3::new(at[0].into(), at[1].into(), at[2].into())), "{what}: {:?}", point(&s, "X"));
+        run(&mut s, "timeline.suppress", json!({"feature": "Ch", "suppressed": true}));
+        assert_eq!(error_of(&s, "X"), "", "{what}");
+        assert!(near(point(&s, "X"), Vec3::new(then[0], then[1], then[2])), "{what}, chamfer off: {:?}", point(&s, "X"));
+    }
+    // The block read from a STEP file.
+    let path = std::env::temp_dir().join(format!("solidcraft-corner-40473-{}.step", std::process::id()));
+    let mut s = crate::session();
+    cube(&mut s, "A", [0, 0, 0]);
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
+    let mut s = crate::session();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    std::fs::remove_file(&path).unwrap();
+    cube(&mut s, "Far", [60, 0, 0]);
+    run(&mut s, "solid.chamfer", json!({"edges": [[4, 2, 4]], "distance": 1, "name": "Ch"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [3, 0, 4]}, "name": "X"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Ch", "suppressed": true}));
+    assert_eq!(error_of(&s, "X"), "", "read from a file");
+    assert!(near(point(&s, "X"), Vec3::new(4.0, 0.0, 4.0)), "read from a file: {:?}", point(&s, "X"));
+    // Another body with a corner where this one was: the place is the same, so it stays.
+    let mut s = crate::session();
+    cube(&mut s, "A", [0, 0, 0]);
+    cube(&mut s, "Beside", [4, 0, 0]);
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [4, 4, 4]}, "name": "X"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "MakeA", "suppressed": true}));
+    assert_eq!(error_of(&s, "X"), "");
+    assert!(near(point(&s, "X"), Vec3::new(4.0, 4.0, 4.0)));
+}

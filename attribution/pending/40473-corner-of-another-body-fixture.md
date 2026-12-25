@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/corner-of-another-body-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: three 4 mm boxes, a construction point and a Scale, saved with SolidCraft 0.72.0 |
