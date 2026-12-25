@@ -24253,13 +24253,29 @@ fn a_flat_moved_in_past_a_hole_with_a_rounded_rim_is_right_or_refused() {
 /// #33940: the top of a post of radius 4, 12 high, with two notches in its rim and the rim between
 /// them rounded 0.3 on one side, moved in by less than the round, by the round and by more. The
 /// round goes down with the top, so the post loses its section between the notches times the move.
-/// By 0.3 and more the layer's Booleans took the round along and left the rim sharp.
+/// By 0.3 and more the layer's Booleans took the round along and left the rim sharp where the
+/// post is an extruded circle, as SolidCraft draws it: its seam, at 0.6131, parts the rounded rim.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_flat_moved_in_carries_the_round_on_a_piece_of_its_edge() {
     all_fixes();
     let notched = |both: bool| {
-        let mut b = make_cylinder([0.0; 3], 4.0, 12.0).unwrap();
+        let mut b = crate::sweep::extrude(
+            &[crate::sweep::Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 4.0,
+                start: 0.6131,
+                end: 0.6131 + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            12.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
         for (at, size) in [
             ([3.0, -0.7, 5.0], [3.0, 1.4, 10.0]),
             ([-0.7, 3.0, 5.0], [1.4, 3.0, 10.0]),
