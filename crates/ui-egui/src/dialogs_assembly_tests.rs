@@ -7068,7 +7068,7 @@ fn edit_surface_extrude_in_a_moved_part_leaves_another_parts_face_alone() {
         solidcraft_engine::doc::FeatureKind::SurfaceExtrude { extent, .. } => extent.to.unwrap().0,
         other => panic!("{other:?}"),
     };
-    let saved = solidcraft_engine::doc::math::Vec3::new(20.0, 15.0, 30.0);
+    let saved = Vec3::new(20.0, 15.0, 30.0);
     assert!((to(&h.app) - saved).len() < 1e-9, "{:?}", to(&h.app));
     h.app.edit_feature(id);
     let d = h.app.dialog.take().unwrap();
