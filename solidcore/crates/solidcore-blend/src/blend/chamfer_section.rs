@@ -126,6 +126,19 @@ impl Support {
         (half.abs() <= 1.0 + 4.0 * f64::EPSILON).then(|| 2.0 * det::asin(half.clamp(-1.0, 1.0)) / k)
     }
 
+    /// The arc length to the point where the line from `q`, `h` long and leading away from the edge,
+    /// touches the face's curve: `q` is `h` from that point along the tangent there.
+    fn touched_from(&self, q: V, h: f64) -> f64 {
+        let (k, x, y) = (self.kappa, dot(q, self.t), dot(q, self.m));
+        if k.abs() < STRAIGHT {
+            return h + x;
+        }
+        // from `q` the centre is `(-k x, 1 - k y) / k` in the frame at the edge, and
+        // `(k h, 1) / k` in the one at the foot, turned by `k s`
+        let up = 1.0 - k * y;
+        det::atan2(k * (h * up + x), up - k * k * h * x) / k
+    }
+
     /// The arc length of the point `p` on the face's circle (from the edge), or `None` where
     /// it falls behind the edge.
     fn arc_of(&self, p: V) -> Option<f64> {
@@ -537,6 +550,14 @@ pub(crate) fn blocked_by(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Opti
 /// stands off both.
 pub(crate) fn foot_of_offsets(wedge: f64, kappa: [f64; 2], r: [f64; 2], on: usize) -> Option<f64> {
     let [a, b] = &supports(wedge, kappa);
+    let held = |f: &Support, r: f64| r - 0.5 * f.kappa * r * r;
+    let (p, _) = point_off_both([a, b], [held(a, r[0]), held(b, r[1])])?;
+    if on == 0 { a } else { b }.arc_of(p)
+}
+
+/// The point `p` with `p . m = x + kappa |p|^2 / 2` on each of two supports, `x` in their order,
+/// and the root `|p|^2` it was found at: both `p . m` are linear in it. `None` where there is none.
+fn point_off_both([a, b]: [&Support; 2], [x, y]: [f64; 2]) -> Option<(V, f64)> {
     let across = cross(a.m, b.m);
     // the point whose `p . m` are `x` and `y`
     let at = |x: f64, y: f64| {
@@ -545,16 +566,13 @@ pub(crate) fn foot_of_offsets(wedge: f64, kappa: [f64; 2], r: [f64; 2], on: usiz
             (y * a.m[0] - x * b.m[0]) / across,
         ]
     };
-    let held = |f: &Support, r: f64| r - 0.5 * f.kappa * r * r;
-    let fixed = at(held(a, r[0]), held(b, r[1]));
+    let fixed = at(x, y);
     let slope = at(0.5 * a.kappa, 0.5 * b.kappa);
     // |fixed + slope u|^2 = u, the root that is |fixed|^2 on straight faces
     let half = 0.5 - dot(fixed, slope);
     let root = (half * half - dot(fixed, fixed) * dot(slope, slope)).sqrt();
     let u = dot(fixed, fixed) / (half + root);
-    u.is_finite()
-        .then(|| add(fixed, scale(slope, u)))
-        .and_then(|p| if on == 0 { a } else { b }.arc_of(p))
+    u.is_finite().then(|| (add(fixed, scale(slope, u)), u))
 }
 
 /// The straight distance from the edge to the point at arc length `s` along a face that bends by
@@ -577,46 +595,58 @@ fn wedge_at_feet(wedge: f64, [ka, kb]: [f64; 2], [fa, fb]: [f64; 2]) -> f64 {
     wedge - ka * fa - kb * fb
 }
 
+/// The setbacks from the edge, on faces read as straight, of the offsets the chamfer of the
+/// distances `d` has beside faces that bend: made of them at `wedge` it has its feet at `d`.
+/// `None` where the section has no such chamfer.
+pub(crate) fn straight_setbacks(wedge: f64, kappa: [f64; 2], d: [f64; 2]) -> Option<[f64; 2]> {
+    let Ok(Section::Fits(r)) = offsets(wedge, kappa, ChamferSize::Distances(d)) else {
+        return None;
+    };
+    let made = ChamferDefinition::of_offsets(r, wedge).ok()?;
+    Some(made.setbacks())
+}
+
 /// The setbacks of the chamfer of the distances `d` as one held at every station measures them
 /// ([`ChamferDefinition::at_every_station`]): each foot from the line where the faces' tangent
 /// planes at the two feet meet. On a face that bends that line is not the edge: beside an arc of
 /// radius `R` the setback on the other face is about `d_2^2 / 2R` more or less than its distance.
-/// `None` where the section has no such chamfer.
+/// `None` where the section has no such chamfer, or one with an offset that is not positive, which
+/// no station holds.
 pub(crate) fn held_setbacks(wedge: f64, kappa: [f64; 2], d: [f64; 2]) -> Option<[f64; 2]> {
     let Ok(Section::Fits(r)) = offsets(wedge, kappa, ChamferSize::Distances(d)) else {
         return None;
     };
+    if !r.iter().all(|&r| r > 0.0) {
+        return None;
+    }
     let ([ka, kb], [da, db]) = (kappa, d);
     let at = wedge_at_feet(wedge, kappa, [arc_at(ka, da)?, arc_at(kb, db)?]);
     let held = ChamferDefinition::of_offsets(r, at).ok()?;
     Some(held.setbacks())
 }
 
-/// The distances of the chamfer held at the setbacks `held` ([`held_setbacks`] inverted): its feet
-/// are those of the offsets the setbacks have at the wedge between the tangent planes there, found
-/// by going from one to the other until they agree. `None` where they do not settle.
+/// The distances of the chamfer held at the setbacks `held` ([`held_setbacks`] inverted). The
+/// tangent planes at its feet meet at the point `q` from which each face's curve is touched `held`
+/// away: `|q - c|^2 = R^2 + held^2` about a circle's centre `c`, so `q . m = kappa (|q|^2 -
+/// held^2) / 2`, a straight face's `q . m = 0` ([`point_off_both`]). `None` where there is no such
+/// point, a foot is behind the edge, or an offset there is not positive.
 pub(crate) fn distances_held(wedge: f64, kappa: [f64; 2], held: [f64; 2]) -> Option<[f64; 2]> {
-    const TURNS: usize = 64;
-    let mut feet = held;
-    for _ in 0..TURNS {
-        let at = wedge_at_feet(wedge, kappa, feet);
-        let r = ChamferDefinition::new(ChamferSize::Distances(held), at)
-            .and_then(|c| c.offsets())
-            .ok()?;
-        let next = [
-            foot_of_offsets(wedge, kappa, r, 0)?,
-            foot_of_offsets(wedge, kappa, r, 1)?,
-        ];
-        let moved = (0.0_f64)
-            .max((next[0] - feet[0]).abs())
-            .max((next[1] - feet[1]).abs());
-        feet = next;
-        if moved <= 1e-12 * (held[0] + held[1]) {
-            let ([ka, kb], [fa, fb]) = (kappa, feet);
-            return Some([chord(ka, fa), chord(kb, fb)]);
-        }
+    let [a, b] = &supports(wedge, kappa);
+    let [ha, hb] = held;
+    let power = |f: &Support, h: f64| -0.5 * f.kappa * h * h;
+    let (q, square) = point_off_both([a, b], [power(a, ha), power(b, hb)])?;
+    if square < 0.0 {
+        return None;
     }
-    None
+    let feet = [a.touched_from(q, ha), b.touched_from(q, hb)];
+    let at = wedge_at_feet(wedge, kappa, feet);
+    if !(feet.iter().all(|&s| s > 0.0) && at > 0.0 && at < crate::math::PI) {
+        return None;
+    }
+    // the inward normals at the feet make the supplement of the wedge there
+    ChamferDefinition::station_offsets(held, -det::cos(at)).ok()?;
+    let ([ka, kb], [fa, fb]) = (kappa, feet);
+    Some([chord(ka, fa), chord(kb, fb)])
 }
 
 #[cfg(test)]
@@ -739,6 +769,40 @@ mod tests {
         let foot = |on| foot_of_offsets(0.5 * crate::math::PI, [0.0, -1.0 / 3.0], [5.0; 2], on);
         assert!(close(foot(0).unwrap(), 39.0_f64.sqrt() - 3.0));
         assert!(close(foot(1).unwrap(), 3.0 * det::asin(0.625)));
+    }
+
+    /// A distance on the flat face of more than half the radius beside it (SolidCraft #38782: going
+    /// from the setbacks to the feet and back again until they agree ran away there). Beside a side
+    /// of radius 5 square to the flat, 1 down it turns the tangent by `t = 2 asin(0.1)`: it meets
+    /// the flat `sin(t / 2) / cos(t) = 0.1 / 0.98` out from the edge and `cos(t / 2) / 0.98` from the
+    /// foot. Both ways, for sizes on either face and both faces bent; and where nothing bends the
+    /// setbacks are the distances.
+    #[test]
+    fn a_held_chamfer_s_distances_come_back_from_its_setbacks_at_any_size() {
+        let right = 0.5 * crate::math::PI;
+        let [a, b] = held_setbacks(right, [0.0, 0.2], [3.0, 1.0]).unwrap();
+        assert!(close(a, 3.0 + 0.1 / 0.98), "{a}");
+        assert!(close(b, 0.99_f64.sqrt() / 0.98), "{b}");
+        for (wedge, kappa, d) in [
+            (right, [0.0, 0.2], [3.0, 1.0]),
+            (right, [0.0, 0.2], [2.4, 1.0]),
+            (right, [0.0, 0.2], [3.0, 0.5]),
+            (right, [0.2, 0.0], [1.0, 3.0]),
+            (right, [0.0, 0.125], [4.0, 1.0]),
+            (1.8, [0.1, -0.05], [2.0, 3.0]),
+            (1.4, [-0.2, 0.0], [1.0, 1.5]),
+        ] {
+            let held = held_setbacks(wedge, kappa, d).unwrap();
+            let [a, b] = distances_held(wedge, kappa, held).unwrap();
+            assert!(
+                (a - d[0]).abs() < 1e-11 && (b - d[1]).abs() < 1e-11,
+                "{wedge} {kappa:?} {d:?}: {a} {b}"
+            );
+        }
+        let [a, b] = distances_held(1.8, [0.0; 2], [3.0, 1.0]).unwrap();
+        assert!(close(a, 3.0) && close(b, 1.0), "{a} {b}");
+        // 0.4 and 0.2 have no two positive offsets at a wedge under 60 degrees
+        assert_eq!(distances_held(1.0, [0.0; 2], [0.4, 0.2]), None);
     }
 
     /// A flat top and a side of radius 16.25 that bulges out 0.5 over 8 (SolidCraft #38782): they

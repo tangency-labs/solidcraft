@@ -256,7 +256,9 @@ enum Held {
 /// A chamfer's sizes and the wedge angle they were converted to offsets at.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChamferDefinition {
-    /// The sizes as asked.
+    /// The sizes as asked. Held at every station on a chain beside a curved face, the setbacks it is
+    /// held at instead: from where the faces' tangent planes at its feet meet, not from the edge
+    /// (`blend::chamfer_section::held_setbacks`).
     pub size: ChamferSize,
     /// The angle between the supports at the edge, inside the wedge the chamfer cuts
     /// across, `0 < wedge < pi`.

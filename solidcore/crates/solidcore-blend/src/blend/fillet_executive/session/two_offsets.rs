@@ -17,13 +17,13 @@
 //! section on the ball of radius the distance (#2793,
 //! `FilletSession::set_chamfers_as_before`). No recursion.
 
-use super::chain_sizes::{plan, Member, Plan};
+use super::chain_sizes::{plan, Hold, May, Member, Plan};
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
 use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::{
-    narrowest_wedge_station, sides_kept_along_chains, widest_wedge_at_points, widest_wedge_bound,
-    widest_wedge_station, MAX_WEDGE_PIECES,
+    narrowest_wedge_station, sides_kept_along_one_chain, widest_wedge_at_points,
+    widest_wedge_bound, widest_wedge_station, MAX_WEDGE_PIECES,
 };
 use crate::blend::fillet_executive::p2::FilletParametersAccess;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletErrorType};
@@ -116,6 +116,9 @@ enum Along {
 
 /// The tangency of a solver these prepare, radians: 10 degrees.
 const TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
+
+/// The most two edges of a chain turn, radians, that run on into each other with no kink.
+const NO_KINK: f64 = 1e-5;
 
 /// How many of a chain's edge tolerances the smallest setback keeps at its widest station: a
 /// bound that is open, as a refusal's fit size is (`docs/generic-blend.md`, §3.5).
@@ -1114,10 +1117,11 @@ fn first_size_on_second(
 }
 
 /// The edges `on_chain` of a chain (indices into `edges`) as [`plan`] takes them for a chamfer of
-/// two distances `size`, and for each whether the chain's first size is along its second edge
-/// use's face. `along` says so for sizes that differ. Equal sizes name no first face, so there the
-/// side is the first edge's, carried along the chain ([`sides_kept_along_chains`]). Empty where no
-/// edge has one section all along it.
+/// two distances `size`. `along` says which face the first is along for sizes that differ. Equal
+/// sizes name no first face, so there the side is the first edge's, carried along the chain
+/// wherever its edges run on into each other ([`sides_kept_along_one_chain`], by the [`TANGENCY`]
+/// that makes them one chain); where it cannot be, each edge has its own. No members where no edge
+/// has one wedge all along it.
 ///
 /// # Errors
 ///
@@ -1130,7 +1134,7 @@ fn chain_members(
     wedges: &[f64],
     size: ChamferSize,
     along: &[Along],
-) -> Result<(Vec<Member>, Vec<bool>)> {
+) -> Result<Members> {
     let mut members = Vec::new();
     let mut uses = Vec::new();
     for &index in on_chain {
@@ -1141,17 +1145,19 @@ fn chain_members(
             .ok_or_else(|| defect(OP_ALONG, "the edge's blend edge use was found above"))?;
         let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
         let steady = section_is_exact(k, b, id, u0, u1)? || one_offset_holds(k, b, id, size, own)?;
+        let (length, middle) = rough_length(k, b, id, u0)?;
         members.push(Member {
             index,
             wedges: vec![own],
             steady,
             bends: [0.0; 2],
-            length: rough_length(k, b, id, u0)?,
+            length,
+            middle: [middle.x, middle.y, middle.z],
         });
         uses.push((id, [u0, u1]));
     }
     if !members.iter().any(|m| m.steady) {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Members::default());
     }
     let mut on_second = Vec::new();
     let mut faces = Vec::new();
@@ -1164,10 +1170,17 @@ fn chain_members(
         }
     }
     let same = matches!(size, ChamferSize::Distances([d1, d2]) if d1 == d2);
-    if same && faces.len() == uses.len() {
-        let ids: Vec<EdgeId> = uses.iter().map(|&(id, _)| id).collect();
-        match sides_kept_along_chains(k, b, &ids, &faces) {
-            Ok(kept) => {
+    let ids: Vec<EdgeId> = uses.iter().map(|&(id, _)| id).collect();
+    // an edge use with no face leaves fewer pairs than edges, which is refused
+    let smooth = match sides_kept_along_one_chain(k, b, &ids, &faces, NO_KINK) {
+        Ok(kept) => kept.is_some(),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => false,
+    };
+    let mut one_side = true;
+    if same {
+        match sides_kept_along_one_chain(k, b, &ids, &faces, TANGENCY) {
+            Ok(Some(kept)) => {
                 for ((slot, kept), &[(first, _), _]) in on_second.iter_mut().zip(kept).zip(&faces) {
                     if kept != first {
                         *slot = !*slot;
@@ -1176,7 +1189,7 @@ fn chain_members(
             }
             Err(e) if e.is_cancelled() => return Err(e),
             // no side to follow: each edge's own
-            Err(_) => {}
+            Ok(None) | Err(_) => one_side = false,
         }
     }
     for ((member, &(id, [u0, u1])), &second) in members.iter_mut().zip(&uses).zip(&on_second) {
@@ -1190,21 +1203,44 @@ fn chain_members(
             member.wedges = wedge_samples(k, b, id, size, own)?;
         }
     }
-    Ok((members, on_second))
+    Ok(Members {
+        members,
+        on_second,
+        one_side,
+        smooth,
+    })
 }
 
-/// The length of edge `id`, whose edge use is `u`, by its ends and its middle.
+/// What [`chain_members`] finds of a chain.
+#[derive(Default)]
+struct Members {
+    members: Vec<Member>,
+    /// For each whether the chain's first size is along its second edge use's face.
+    on_second: Vec<bool>,
+    /// Whether those sides are one side all along the chain.
+    one_side: bool,
+    /// Whether its edges run on into each other within [`NO_KINK`].
+    smooth: bool,
+}
+
+/// The length of edge `id`, whose edge use is `u`, by its ends and its middle, and that middle.
 ///
 /// # Errors
 ///
 /// Those of the evaluations.
-fn rough_length(k: &Kernel, b: &mut crate::Brep, id: EdgeId, u: EdgeuseId) -> Result<f64> {
+fn rough_length(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    u: EdgeuseId,
+) -> Result<(f64, Point3)> {
     let interval = b.edge(id)?.interval;
     let o = BinormalOptions::default();
     let mut at = |t: f64| -> Result<Point3> { Ok(evaluate_binormal(k, b, u, t, false, &o)?.point) };
     let middle = at(interval.evaluate(0.5))?;
-    Ok((middle - at(interval.evaluate(0.0))?).length()
-        + (at(interval.evaluate(1.0))? - middle).length())
+    let length = (middle - at(interval.evaluate(0.0))?).length()
+        + (at(interval.evaluate(1.0))? - middle).length();
+    Ok((length, middle))
 }
 
 /// Whether an edge of `edges` off the chain `on_chain` (indices into `edges`) has a face one of
@@ -1246,25 +1282,54 @@ fn shares_a_face_with_another(
 ///
 /// Those of the topology reads.
 fn station_supports(b: &crate::Brep, id: EdgeId) -> Result<bool> {
-    use crate::surface::surface::SurfaceKind;
+    faces_all(b, id, station_support)
+}
+
+/// Whether `s` is of a kind [`station_supports`] names.
+fn station_support(s: &crate::surface::surface::Surface) -> bool {
+    matches!(
+        s.kind(),
+        SurfaceKind::Plane(_)
+            | SurfaceKind::BSpline(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_)
+    )
+}
+
+/// Whether each face of edge `id` has a surface, and one that is `so`.
+///
+/// # Errors
+///
+/// Those of the topology reads.
+fn faces_all(
+    b: &crate::Brep,
+    id: EdgeId,
+    so: impl Fn(&crate::surface::surface::Surface) -> bool,
+) -> Result<bool> {
     for face in edge::faces(b, id, None)? {
-        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
-            return Ok(false);
-        };
-        if !matches!(
-            surface.kind(),
-            SurfaceKind::Plane(_)
-                | SurfaceKind::BSpline(_)
-                | SurfaceKind::SurfOfRevolution(_)
-                | SurfaceKind::SurfOfExtrusion(_)
-                | SurfaceKind::Cone(_)
-                | SurfaceKind::Sphere(_)
-                | SurfaceKind::Torus(_)
-        ) {
+        if !crate::topology::face::p2::surface(b, face)?.is_some_and(&so) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether a held chamfer of edge `id` has a face to be built by: [`station_supports`], or a round's
+/// own net where that lies within the solver's approximation tolerance of the round, four times
+/// the edge's (`LinearCrossSectionFsg::definition_surface` takes that too).
+///
+/// # Errors
+///
+/// Those of the topology reads.
+fn can_be_held(b: &crate::Brep, id: EdgeId) -> Result<bool> {
+    let near = 4.0 * edge::tolerance(b, id)?;
+    faces_all(b, id, |s| match s.kind() {
+        SurfaceKind::ProceduralBlend(round) => round.def.bound <= near,
+        _ => station_support(s),
+    })
 }
 
 /// The wedge between the faces of edge uses `u0`, `u1` at parameter `t` of their edge.
@@ -2152,7 +2217,7 @@ impl FilletSession<'_> {
         let mut open_held: Vec<EdgeId> = Vec::new();
         let mut widest: Vec<Option<f64>> = vec![None; edges.len()];
         // the `Plan` of each chain asked, by its first edge, and the setbacks of its edges where
-        // they are held at others than the distances asked, in the order of their edge uses
+        // they are made at others than the distances asked, in the order of their edge uses
         let mut planned: Vec<(usize, Plan)> = Vec::new();
         let mut held_at: Vec<Option<[f64; 2]>> = vec![None; edges.len()];
         for index in 0..edges.len() {
@@ -2300,9 +2365,10 @@ impl FilletSession<'_> {
             // An open chain with no edge between planes took the offset at its narrowest wedge,
             // which makes its other edges another size: at an end 43 degrees off square, 0.11 of
             // it on a straight edge beside an arc (#38782). It is held at every station instead,
-            // or refused, where that would be an edge with one section (`chain_sizes`).
+            // or refused, where that would be an edge with one wedge all along (`chain_sizes`).
             let anchored = on_chain.iter().any(planes);
             let mut left_narrow = None;
+            let mut held_to_size = false;
             if let (false, ChamferSize::Distances(asked), Some(one)) = (
                 conic
                     || varying_chain
@@ -2315,18 +2381,47 @@ impl FilletSession<'_> {
                 // one answer for all the chain's edges of this size
                 let first = on_chain.first().copied().unwrap_or(index);
                 if !planned.iter().any(|&(of, _)| of == first) {
-                    let (members, on_second) =
-                        chain_members(k, target, edges, &on_chain, &wedges, size, along)?;
+                    let Members {
+                        members,
+                        on_second,
+                        one_side,
+                        smooth,
+                    } = chain_members(k, target, edges, &on_chain, &wedges, size, along)?;
                     let tol = 0.5 * target.tolerance();
-                    // not by choice beside another blend on a shared face: see T-7073 below
-                    let only_needed = super::open_chains_one_offset()
-                        || shares_a_face_with_another(target, edges, &on_chain)?;
-                    let made = plan(&members, asked, one, tol, uniform, only_needed);
-                    if let Plan::Held { at: [a, b], .. } = made {
-                        for (member, second) in members.iter().zip(on_second) {
-                            if let Some(slot) = held_at.get_mut(member.index) {
-                                *slot = Some(if second { [b, a] } else { [a, b] });
+                    // beside another blend on a shared face not by choice: see T-7073 below
+                    let mut hold = if super::open_chains_one_offset() {
+                        Hold::Never
+                    } else if shares_a_face_with_another(target, edges, &on_chain)? {
+                        Hold::AnotherSize
+                    } else {
+                        Hold::Nearer
+                    };
+                    for &other in &on_chain {
+                        if !can_be_held(target, value(OP_ALONG, edges, other)?)? {
+                            hold = Hold::Never;
+                        }
+                    }
+                    let may = May {
+                        one_chamfer: uniform,
+                        smooth,
+                        hold,
+                    };
+                    let made = if uniform && !one_side {
+                        // the held setbacks would change faces along the chain: as before
+                        Plan::OneOffset { narrow: None }
+                    } else {
+                        plan(&members, asked, one, tol, may)
+                    };
+                    for (member, second) in members.iter().zip(on_second) {
+                        let at = match (made, member.wedges.first()) {
+                            (Plan::Held { at, .. }, _) => Some(at),
+                            (Plan::EachItsOwn, Some(&w)) if member.steady => {
+                                chamfer_section::straight_setbacks(w, member.bends, asked)
                             }
+                            _ => None,
+                        };
+                        if let Some(slot) = held_at.get_mut(member.index) {
+                            *slot = at.map(|[a, b]| if second { [b, a] } else { [a, b] });
                         }
                     }
                     planned.push((first, made));
@@ -2356,6 +2451,10 @@ impl FilletSession<'_> {
                             super::note_open_chain_stationwise();
                         } else {
                             super::note_chain_held_to_its_size();
+                        }
+                        if matches!(made, Plan::Held { .. }) {
+                            held_to_size = true;
+                            open_held.push(value(OP_ALONG, edges, index)?);
                         }
                         varying_chain = true;
                         wedge = wedges
@@ -2495,7 +2594,9 @@ impl FilletSession<'_> {
             {
                 note_narrow_rim(k, target, edges, &on_chain, size, wedge)?;
             }
-            let stationwise = varying_chain && equal_chamfer && !planes(&index);
+            // `plan` has checked the setbacks a chain is held at, the distances asked need not have
+            // positive offsets on it
+            let stationwise = varying_chain && (equal_chamfer || held_to_size) && !planes(&index);
             if stationwise && matches!(size, ChamferSize::DistanceAngle { .. }) {
                 // refused, it is built as before
                 super::note_open_chain_stationwise();
@@ -2590,13 +2691,11 @@ impl FilletSession<'_> {
             } else {
                 asked
             };
-            // a chain held at setbacks of its own (`chain_sizes`)
+            // a chain held, or an edge made, at setbacks of its own (`chain_sizes`)
             let chamfer = match held_at.get(index).copied().flatten() {
-                Some(at) if stationwise => {
-                    ChamferDefinition::new(ChamferSize::Distances(at), wedge)
-                        .map_err(|_| size_invalid(id))?
-                }
-                _ => chamfer,
+                Some(at) => ChamferDefinition::new(ChamferSize::Distances(at), wedge)
+                    .map_err(|_| size_invalid(id))?,
+                None => chamfer,
             };
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);

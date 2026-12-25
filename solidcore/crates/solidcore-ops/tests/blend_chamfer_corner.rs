@@ -3545,6 +3545,224 @@ fn a_chamfer_beside_an_arc_side_has_its_size_into_a_rounded_end_or_is_refused() 
     }
 }
 
+/// What the chamfer from `before` to `after` takes in the box of `size` from `corner`.
+fn taken_in(before: &Body, after: &Body, corner: [f64; 3], size: [f64; 3]) -> f64 {
+    let within = |b: &Body| {
+        let slab = make_box(corner, size).unwrap();
+        let intersect = solidcore_ops::BooleanOp::Intersect;
+        let part = solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, intersect);
+        part.unwrap().unwrap().volume(1e-12).unwrap()
+    };
+    within(before) - within(after)
+}
+
+/// A bar along x from -40 to 20, its top flat at z = 8 from y = -8 to 8, and the side that starts at
+/// y = -8 an arc of radius `radius` about the line `below` under the top, `turn` radians round to its
+/// foot, whence the bottom is flat.
+fn round_sided_bar(radius: f64, below: f64, turn: f64) -> Body {
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [-40.0, a[0], a[1]],
+        end: [-40.0, b[0], b[1]],
+    };
+    let across = (radius * radius - below * below).sqrt();
+    let centre = [across - 8.0, 8.0 - below];
+    let from = det::asin(below / radius);
+    let foot = [
+        centre[0] - radius * det::cos(turn - from),
+        centre[1] - radius * det::sin(turn - from),
+    ];
+    let profile = [
+        Curve::Arc {
+            center: [-40.0, centre[0], centre[1]],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, -across / radius, below / radius],
+            radius,
+            start: 0.0,
+            end: turn,
+        },
+        line(foot, [8.0, foot[1]]),
+        line([8.0, foot[1]], [8.0, 8.0]),
+        line([8.0, 8.0], [-8.0, 8.0]),
+    ];
+    along_x(&profile, 60.0)
+}
+
+/// SolidCraft #38782: a chamfer wider on the flat top than half the radius of the side beside it,
+/// into a rounded square end. The side starts square to the top; `t = 2 asin(d2 / 2R)` is its arc to
+/// the foot, and the size takes the triangle and the sliver of
+/// [`a_chamfer_beside_an_arc_side_has_its_size_into_a_rounded_end_or_is_refused`]. On the end, a
+/// right angle, the setback along the top is `d2 sin(t / 2) / cos(t)` more than `d1`, 0.5 to 4.3 %:
+/// well held, but it was refused, its feet looked for in steps that ran away. (Beside the radius of 5
+/// the end takes no more than 2.69: past `5 - 2 / sin(60)`, where the round of 2 begins, the turn of
+/// 60 degrees leaves the end's face no line of the chamfer.)
+#[test]
+fn a_chamfer_wide_on_the_flat_beside_a_round_side_has_its_size_into_a_rounded_end() {
+    all_fixes();
+    for (radius, [d1, d2]) in [
+        (5.0_f64, [2.4_f64, 1.0_f64]),
+        (8.0, [3.0, 0.5]),
+        (8.0, [4.0, 1.0]),
+    ] {
+        let what = format!("radius {radius}, {d1} x {d2}");
+        let before = round_sided_bar(radius, 0.0, std::f64::consts::FRAC_PI_3);
+        let end = edge_at(&before, [20.0, 2.0, 8.0]);
+        blend(&before, Blend::Round, &[end], &[2.0], &[], Corners::Filled).unwrap();
+        let after = before.copy().unwrap();
+        let picked = edge_at(&after, [-30.0, -8.0, 8.0]);
+        let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+        assert_eq!(chain.members.len(), 3, "{what}: the chain");
+        let second = ChamferSecond::Distance(d2);
+        chamfer_sides_facing(&after, &chain.members, d1, second, [0.0, 0.0, 1.0])
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let t = 2.0 * det::asin(d2 / 2.0 / radius);
+        let want =
+            10.0 * (d1 * d2 * det::cos(t / 2.0) / 2.0 + radius * radius * (t - det::sin(t)) / 2.0);
+        let top = taken_in(&before, &after, [-35.0, -9.0, 2.0], [10.0, 12.0, 7.0]);
+        assert!((top - want).abs() < 1e-3 * want, "{what}: {top} vs {want}");
+    }
+}
+
+/// SolidCraft #38782: a chamfer that one offset for its chain makes within 10 % of its size on every
+/// edge is built so where holding the chain would be further off, never refused. A side of radius
+/// 11 about a line 0.4 under the top meets it at `w = 90 + asin(0.4 / 11)` = 92.08 degrees, into a
+/// square end by a round of 2. Halfway round that the side leans `s = 0.186 / 11` the other way, and
+/// the wedge is `90 - asin(s cos(45))` = 89.32 degrees, the narrowest at any edge's middle. For
+/// 0.8 x 1.5 its offsets are 1.491 off the top and 0.782 off the side. Beside the arc their point is
+/// 1.491 under the top and `11 - 0.782` from the arc's centre: its feet, one straight above it and
+/// one on the line from the centre, are within 6 % of the distances. Held on the arc, the end would
+/// have `1.5 sin(t / 2) / sin(w - t)` more than the 0.8 on the top, 13 %. The size is the triangle of
+/// the edge and the feet, and the sliver between the arc and its chord. It was refused.
+#[test]
+fn a_chamfer_one_offset_makes_near_its_size_is_not_refused() {
+    all_fixes();
+    let (radius, below, [d1, d2]) = (11.0_f64, 0.4_f64, [0.8_f64, 1.5_f64]);
+    let before = round_sided_bar(radius, below, 0.55);
+    let end = edge_at(&before, [20.0, 2.0, 8.0]);
+    blend(&before, Blend::Round, &[end], &[2.0], &[], Corners::Filled).unwrap();
+    let after = before.copy().unwrap();
+    let picked = edge_at(&after, [-30.0, -8.0, 8.0]);
+    let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+    assert_eq!(chain.members.len(), 3, "the chain");
+    let second = ChamferSecond::Distance(d2);
+    chamfer_sides_facing(&after, &chain.members, d1, second, [0.0, 0.0, 1.0]).unwrap();
+    assert!(after.check(CheckLevel::All).unwrap().is_valid());
+    // across from the edge and down from the top
+    let centre = [(radius * radius - below * below).sqrt(), below];
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    // the wedge halfway round the end is a right angle and the angle of the sine `more`
+    let more = half * (below - 2.0 * (1.0 - half)) / radius;
+    let square = (1.0 - more * more).sqrt();
+    let [r1, r2] = [(d2 + d1 * more) / square, (d1 + d2 * more) / square];
+    let point = [
+        centre[0] - ((radius - r2).powi(2) - (r1 - below).powi(2)).sqrt(),
+        r1,
+    ];
+    let out = radius / (radius - r2);
+    let foot = [0, 1].map(|i| centre[i] + out * (point[i] - centre[i]));
+    let chord = det::hypot(foot[0], foot[1]);
+    let t = 2.0 * det::asin(chord / 2.0 / radius);
+    let want = 10.0 * (point[0] * foot[1] / 2.0 + radius * radius * (t - det::sin(t)) / 2.0);
+    let near = |made: f64, asked: f64| (made / asked - 1.0).abs() < 0.1;
+    assert!(near(point[0], d1) && near(chord, d2), "{point:?} {chord}");
+    let top = taken_in(&before, &after, [-35.0, -9.0, 3.0], [10.0, 7.0, 6.0]);
+    assert!((top - want).abs() < 1e-3 * want, "{top} vs {want}");
+}
+
+/// SolidCraft #38782: the bar of [`arc_sided_bar`], bulging 0.5, whose square end's round starts at a
+/// turn of `turn` degrees, not tangent to the top. The chain's edges run on into each other there
+/// within 10 degrees, so they are one chamfer, and the unequal setbacks it is held at for equal
+/// distances ([`a_chamfer_beside_an_arc_side_has_its_size_into_a_rounded_end_or_is_refused`]:
+/// 0.2013 on the top and the end, 0.1997 on the side, for 0.2) stay on their faces past it. The
+/// straight edge takes its size; on the end's upright, past 0.18 from the edge along the end, a tip
+/// `0.2013 - 0.18` long is left of the chamfer's triangle: 1.17 times what it is with the two the
+/// other way round. Over the kink 0.8 does not close up held: it is built with one offset, as it
+/// was before chains were held, and not refused. That offset leaves `0.8 tan(45) / tan(104.25 / 2)`
+/// = 0.622 of it at the top's wedge, a little more over the kink, and it is told.
+#[test]
+fn a_chamfer_keeps_its_sides_where_its_edge_turns_a_little_into_the_end() {
+    all_fixes();
+    let d = 0.2;
+    for turn in [3.0_f64, 6.0] {
+        let line = |start, end| Curve::Line { start, end };
+        let (sin, cos) = (det::sin(turn.to_radians()), det::cos(turn.to_radians()));
+        let (x, y, z) = (10.0, -20.0, 8.0 - 2.0 * cos);
+        let from = [x + 2.0 * sin, y, 8.0];
+        let past = [
+            Curve::Arc {
+                center: [x, y, z],
+                axis: [0.0, 1.0, 0.0],
+                reference: [sin, 0.0, cos],
+                radius: 2.0,
+                start: 0.0,
+                end: std::f64::consts::FRAC_PI_2 - turn.to_radians(),
+            },
+            line([x + 2.0, y, z], [x + 2.0, y, -5.0]),
+            line([x + 2.0, y, -5.0], [40.0, y, -5.0]),
+            line([40.0, y, -5.0], [40.0, y, 15.0]),
+            line([40.0, y, 15.0], [from[0], y, 15.0]),
+            line([from[0], y, 15.0], from),
+        ];
+        let square = DraftCorner::Curvature;
+        let past = extrude(&past, [0.0, 1.0, 0.0], 60.0, 0.0, square, true).unwrap();
+        let subtract = solidcore_ops::BooleanOp::Subtract;
+        let before = solidcore_ops::boolean::boolean(arc_sided_bar(0.5), past, subtract)
+            .unwrap()
+            .unwrap();
+        let after = before.copy().unwrap();
+        let picked = edge_at(&after, [-30.0, -8.0, 8.0]);
+        let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+        assert_eq!(chain.members.len(), 3, "{turn} degrees: the chain");
+        blend(
+            &after,
+            Blend::Chamfer,
+            &chain.members,
+            &[d; 3],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{turn} degrees: {e:?}"));
+        assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{turn}");
+        let radius = 16.25;
+        let wedge = std::f64::consts::FRAC_PI_2 + det::asin(4.0 / radius);
+        let t = 2.0 * det::asin(d / 2.0 / radius);
+        let want = 10.0
+            * (d * d * det::sin(wedge - t / 2.0) / 2.0 + radius * radius * (t - det::sin(t)) / 2.0);
+        let top = taken_in(&before, &after, [-35.0, -11.0, 4.5], [10.0, 7.0, 5.0]);
+        assert!(
+            (top - want).abs() < 1e-3 * want,
+            "{turn} degrees: straight {top} vs {want}"
+        );
+        let there = det::sin(wedge - t);
+        let on_end = d + d * det::sin(t / 2.0) / there;
+        let on_side = d * det::sin(wedge - t / 2.0) / there;
+        let past = 0.9 * d;
+        let tip = 0.2 * (on_end - past) * (on_end - past) * on_side / on_end / 2.0;
+        let left = taken_in(&before, &after, [10.0, past - 8.5, 3.9], [3.0, 2.0, 0.2]);
+        assert!(
+            (left - tip).abs() < 0.05 * tip,
+            "{turn} degrees: the end's tip {left} vs {tip}"
+        );
+        let wide = before.copy().unwrap();
+        let _ = blend::take_narrow_rim_chamfer();
+        blend(
+            &wide,
+            Blend::Chamfer,
+            &chain.members,
+            &[0.8; 3],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{turn} degrees, 0.8: {e:?}"));
+        assert!(wide.check(CheckLevel::All).unwrap().is_valid(), "{turn}");
+        let [width, asked] = blend::take_narrow_rim_chamfer().unwrap();
+        assert!(
+            (width - 0.622).abs() < 2e-3 && (asked - 0.8).abs() < 1e-12,
+            "{width}"
+        );
+    }
+}
+
 /// SolidCraft #38782 beside a curved edge: a ring of 200 degrees about z, from radius 10 to 20 and 8
 /// high, whose outside bulges out 0.5, one end's top edge rounded 1 and the rim chamfered `d1` on the
 /// top and `d2` down the outside, on round that end. The rim's section is the same all round it, so

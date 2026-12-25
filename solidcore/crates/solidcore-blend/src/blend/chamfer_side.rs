@@ -192,6 +192,45 @@ pub fn sides_kept_along_chains_tied(
     edges: &[EdgeId],
     leans: &[[(FaceId, f64); 2]],
 ) -> Result<(Vec<FaceId>, Vec<bool>)> {
+    let kept = kept_along(k, b, edges, leans, SIDES_CHAIN_TURN)?;
+    Ok((kept.first, kept.tied))
+}
+
+/// [`sides_kept_along_chains`] for `edges` that are one chain whose edges run on into each other
+/// within `turn` radians, where [`SIDES_CHAIN_TURN`] may be less: `None` where a side cannot be
+/// carried from one of them to all the others.
+///
+/// # Errors
+/// As [`sides_kept_along_chains`].
+pub(crate) fn sides_kept_along_one_chain(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    leans: &[[(FaceId, f64); 2]],
+    turn: f64,
+) -> Result<Option<Vec<FaceId>>> {
+    let kept = kept_along(k, b, edges, leans, turn)?;
+    Ok((kept.starts <= 1).then_some(kept.first))
+}
+
+/// What [`kept_along`] finds.
+struct Kept {
+    /// The face of each edge its first size is along.
+    first: Vec<FaceId>,
+    /// Whether that was set by a tie.
+    tied: Vec<bool>,
+    /// From how many edges the sides were carried on: the chains the edges make.
+    starts: usize,
+}
+
+/// [`sides_kept_along_chains_tied`], an edge running on into the next within `turn` radians.
+fn kept_along(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    leans: &[[(FaceId, f64); 2]],
+    turn: f64,
+) -> Result<Kept> {
     if edges.len() != leans.len() {
         return Err(invalid("one pair of leaning faces per edge"));
     }
@@ -213,11 +252,13 @@ pub fn sides_kept_along_chains_tied(
         .chain((0..edges.len()).filter(|i| !apart(i)));
     let mut set = vec![false; edges.len()];
     let mut from_apart = vec![false; edges.len()];
+    let mut starts = 0;
     for root in roots {
         match set.get_mut(root) {
             Some(s) if !*s => *s = true,
             _ => continue,
         }
+        starts += 1;
         let rooted_apart = apart(&root);
         if let Some(slot) = from_apart.get_mut(root) {
             *slot = rooted_apart;
@@ -248,7 +289,7 @@ pub fn sides_kept_along_chains_tied(
                 } else {
                     continue;
                 };
-                if !runs_on(k, b, e, g, at, other)? {
+                if !runs_on(k, b, e, g, at, other, turn)? {
                     continue;
                 }
                 if let (Some(f), Some(s), Some(a)) =
@@ -311,11 +352,15 @@ pub fn sides_kept_along_chains_tied(
         }
     }
     let tied = from_apart.iter().map(|a| !a).collect();
-    Ok((first, tied))
+    Ok(Kept {
+        first,
+        tied,
+        starts,
+    })
 }
 
 /// Whether edge `g` (ends `other`) runs on from edge `e` (ends `at`) at a vertex they share,
-/// turning less than [`SIDES_CHAIN_TURN`] from straight on there.
+/// turning less than `turn` radians from straight on there.
 fn runs_on(
     k: &Kernel,
     b: &Brep,
@@ -323,10 +368,10 @@ fn runs_on(
     g: EdgeId,
     at: &[Option<VertexId>; 2],
     other: &[Option<VertexId>; 2],
+    turn: f64,
 ) -> Result<bool> {
     for &v in at.iter().flatten() {
-        if other.contains(&Some(v)) && turn_at(k, b, e, g, v)?.is_some_and(|t| t < SIDES_CHAIN_TURN)
-        {
+        if other.contains(&Some(v)) && turn_at(k, b, e, g, v)?.is_some_and(|t| t < turn) {
             return Ok(true);
         }
     }
@@ -876,6 +921,36 @@ mod tests {
                 .unwrap();
         assert_eq!(first, vec![top, front]);
         assert!(sides_kept_along_chains(&k, &b, &[top_front, upright], &[top_leans]).is_err());
+    }
+
+    /// [`sides_kept_along_one_chain`] on that corner, a turn of a right angle: within less the two
+    /// edges are no one chain, within more the upright takes its first size on its right face, the
+    /// top front edge's second being on the front.
+    #[test]
+    fn a_side_is_carried_over_the_turns_that_make_a_chain() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let near = |b: &Brep, p: Vec3| {
+            b.edge_list()
+                .iter()
+                .copied()
+                .find(|&e| edge_closest_point(&k, b, e, p).unwrap().closest.distance < 1e-12)
+                .unwrap()
+        };
+        let edges = [
+            near(&b, Vec3::new(0.5, 0.0, 1.0)),
+            near(&b, Vec3::new(1.0, 0.0, 0.5)),
+        ];
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let top_leans = faces_along(&k, &mut b, edges[0], up).unwrap();
+        let [(a, la), (c, lc)] = top_leans;
+        let (top, front) = if la > lc { (a, c) } else { (c, a) };
+        let [(u0, _), (u1, _)] = faces_along(&k, &mut b, edges[1], up).unwrap();
+        let right = if u0 == front { u1 } else { u0 };
+        let leans = [[(top, 1.0), (front, 0.0)], [(front, 1.0), (right, 0.0)]];
+        let kept = |turn| sides_kept_along_one_chain(&k, &b, &edges, &leans, turn).unwrap();
+        assert_eq!(kept(1.5), None);
+        assert_eq!(kept(1.6), Some(vec![top, right]));
     }
 
     /// (#25844) Vertical edges on either side of the same vertical face both have tied leans
