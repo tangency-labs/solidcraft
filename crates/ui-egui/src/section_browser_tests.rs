@@ -1508,7 +1508,14 @@ fn the_edges_and_corners_of_a_cut_are_clicked_and_measured() {
     assert!(matches!(h.app.session.selection[..], [Sel::CutEdge { .. }]), "{:?}", h.app.session.selection);
     wait(&mut h, "its length shows", |h| !h.app.quick_measure.lines(&h.app).is_empty());
     assert_eq!(h.app.quick_measure.lines(&h.app), vec![("Length".to_string(), crate::prefs::show_mm(&h.app, 25.0, 1))]);
+
+    // It is no edge of the body.
+    h.app.start("solid.fillet");
+    let d = h.app.dialog.as_ref().expect("Fillet");
+    assert_eq!((d.pick_refused, d.inputs[0].items.len()), (Some("cut_edge.no_model_edge"), 0));
+    crate::dialogs::cancel(&mut h.app);
     h.app.session.selection.clear();
+    h.frames(2);
 
     h.app.start("inspect.measure");
     h.frames(2);

@@ -1,6 +1,7 @@
 {
   "en": {
     "cut_edge.name": "Cut edge",
+    "cut_edge.no_model_edge": "This belongs to the section's cut, not to the body. Pick an edge or corner of the body itself.",
     "cut_edge.of_body": "Cut edge of {body}",
     "cut_vertex.name": "Cut corner",
     "cut_vertex.of_body": "Cut corner of {body}",
@@ -11,6 +12,7 @@
   },
   "ar": {
     "cut_edge.name": "حافة القطع",
+    "cut_edge.no_model_edge": "هذا جزء من القطع وليس من الجسم. اختر حافة أو ركنًا من الجسم نفسه.",
     "cut_edge.of_body": "حافة القطع في {body}",
     "cut_vertex.name": "ركن القطع",
     "cut_vertex.of_body": "ركن القطع في {body}",
@@ -21,6 +23,7 @@
   },
   "de": {
     "cut_edge.name": "Schnittkante",
+    "cut_edge.no_model_edge": "Das gehört zum Schnitt, nicht zum Körper. Wählen Sie eine Kante oder Ecke des Körpers selbst.",
     "cut_edge.of_body": "Schnittkante von {body}",
     "cut_vertex.name": "Schnittecke",
     "cut_vertex.of_body": "Schnittecke von {body}",
@@ -31,6 +34,7 @@
   },
   "he": {
     "cut_edge.name": "מקצוע חתך",
+    "cut_edge.no_model_edge": "זה שייך לחתך ולא לגוף. בחרו מקצוע או פינה של הגוף עצמו.",
     "cut_edge.of_body": "מקצוע חתך של {body}",
     "cut_vertex.name": "פינת חתך",
     "cut_vertex.of_body": "פינת חתך של {body}",
@@ -41,6 +45,7 @@
   },
   "ja": {
     "cut_edge.name": "切断エッジ",
+    "cut_edge.no_model_edge": "これは断面の切り口の一部で、ボディのものではありません。ボディ自体のエッジまたは頂点を選択してください。",
     "cut_edge.of_body": "{body} の切断エッジ",
     "cut_vertex.name": "切断面の頂点",
     "cut_vertex.of_body": "{body} の切断面の頂点",
@@ -51,6 +56,7 @@
   },
   "ko": {
     "cut_edge.name": "절단 모서리",
+    "cut_edge.no_model_edge": "이것은 단면의 절단에 속하며 바디의 일부가 아닙니다. 바디 자체의 모서리나 꼭짓점을 선택하세요.",
     "cut_edge.of_body": "{body}의 절단 모서리",
     "cut_vertex.name": "절단 꼭짓점",
     "cut_vertex.of_body": "{body}의 절단 꼭짓점",
@@ -61,6 +67,7 @@
   },
   "vi": {
     "cut_edge.name": "Cạnh mặt cắt",
+    "cut_edge.no_model_edge": "Đây là một phần của mặt cắt, không phải của khối. Hãy chọn một cạnh hoặc đỉnh của chính khối.",
     "cut_edge.of_body": "Cạnh mặt cắt của {body}",
     "cut_vertex.name": "Đỉnh mặt cắt",
     "cut_vertex.of_body": "Đỉnh mặt cắt của {body}",
@@ -71,6 +78,7 @@
   },
   "zh": {
     "cut_edge.name": "剖切边",
+    "cut_edge.no_model_edge": "这属于剖切面，而不是实体。请选择实体自身的边或顶点。",
     "cut_edge.of_body": "{body} 的剖切边",
     "cut_vertex.name": "剖切顶点",
     "cut_vertex.of_body": "{body} 的剖切顶点",

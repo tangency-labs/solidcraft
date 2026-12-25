@@ -17,11 +17,13 @@ use solidcraft_engine::{SectionPlane, Sel, Session};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::gpu::GpuScene;
-use crate::selection::{CUT_FACES, FACES, PLANAR_FACES};
+use crate::selection::{Accept, CUT_FACES, EDGES, FACES, PLANAR_FACES, VERTICES};
 use crate::viewport::{Hit, Proj, polyline_mid, ray_segment_closest, seg_dist};
 
 /// Why a tool that needs a face of the model doesn't take a cut face.
 const NO_MODEL_FACE: &str = "cut_face.no_model_face";
+/// Why a tool that needs an edge or a corner of the model doesn't take one of a cut.
+const NO_MODEL_EDGE: &str = "cut_edge.no_model_edge";
 
 /// Finding cut faces off the window thread, one body at a time.
 #[derive(Default)]
@@ -260,23 +262,33 @@ pub(crate) fn light(sc: &mut GpuScene, app: &SolveApp, sel: &Sel, fill: Color32,
     crate::viewport::mesh_faces(&mesh, |_| true, |p, _| sc.trans_tri(p, [0.0; 3], fill));
 }
 
-/// Whether an input takes faces of the model, and no cut face.
-fn wants_model_face(d: &Dialog) -> bool {
-    d.active_input().is_some_and(|i| i.accept & (FACES | PLANAR_FACES) != 0 && i.accept & CUT_FACES == 0)
-}
-
-/// A click that picked nothing on a cut face, in a window that waits for a face of the model: say
-/// why the cut face isn't one.
-pub(crate) fn refuse_click(app: &SolveApp, d: &mut Dialog, proj: &Proj, at: Pos2) {
-    if wants_model_face(d) && crate::view_pick::section_cap_point(app, proj, at).is_some() {
-        d.pick_refused = Some(NO_MODEL_FACE);
+/// Why the active input doesn't take what a section cuts: `None` when it does, or takes nothing of
+/// the model.
+fn refusal(d: &Dialog) -> Option<&'static str> {
+    let takes = |a: Accept| d.active_input().is_some_and(|i| i.accept & a != 0);
+    if takes(CUT_FACES) {
+        None
+    } else if takes(FACES | PLANAR_FACES) {
+        Some(NO_MODEL_FACE)
+    } else {
+        takes(EDGES | VERTICES).then_some(NO_MODEL_EDGE)
     }
 }
 
-/// A window opened with a cut face selected that it can't take says so.
+/// A click that picked nothing on a cut face, in a window that waits for a face or an edge of the
+/// model: say why the cut isn't one.
+pub(crate) fn refuse_click(app: &SolveApp, d: &mut Dialog, proj: &Proj, at: Pos2) {
+    if let Some(why) = refusal(d).filter(|_| crate::view_pick::section_cap_point(app, proj, at).is_some()) {
+        d.pick_refused = Some(why);
+    }
+}
+
+/// A window opened with something of a cut selected that it can't take says so.
 pub(crate) fn refuse_selected(d: &mut Dialog, selected: &[Sel]) {
-    let cut = |s: &Sel| matches!(s, Sel::CutFace { .. });
-    if selected.iter().any(cut) && wants_model_face(d) && !d.inputs.iter().any(|i| i.items.iter().any(cut)) {
-        d.pick_refused = Some(NO_MODEL_FACE);
+    let taken = |s: &Sel| d.inputs.iter().any(|i| i.items.contains(s));
+    let Some(cut) = selected.iter().find(|s| s.cut().is_some() && !taken(s)) else { return };
+    let face = matches!(cut, Sel::CutFace { .. });
+    if let Some(why) = refusal(d) {
+        d.pick_refused = Some(if face { why } else { NO_MODEL_EDGE });
     }
 }
