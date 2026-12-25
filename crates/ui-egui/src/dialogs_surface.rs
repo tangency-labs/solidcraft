@@ -626,6 +626,8 @@ fn extrude_tapers(direction: usize) -> bool {
 const RULED_MODES: [(&str, &str); 4] = [("Normal", "normal"), ("Tangent", "tangent"), ("Angle", "angle"), ("Direction", "direction")];
 
 fn inputs(k: &Surf) -> Vec<SelInput> {
+    // The points on the pieces to keep: several on one face count one by one.
+    let keep = |label| SelInput { accept: FACES, multi: true, ..SelInput::face_place(label) }.places();
     match k {
         Surf::Extrude { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true)],
         Surf::Revolve { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true), SelInput::axis("Axis")],
@@ -671,9 +673,9 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::Trim { .. } => vec![
             SelInput::new("Surface", BODIES, false),
             SelInput::new("ui.trim_tool", BODIES | PLANES | FACES | CURVES, true).tip("ui.trim_tool_tip"),
-            SelInput::new("Keep (points on it)", FACES, true).places(),
+            keep("Keep (points on it)"),
             SelInput::new("Other surface (mutual trim)", BODIES, false),
-            SelInput::new("Keep of the other surface", FACES, true).places(),
+            keep("Keep of the other surface"),
         ],
         Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
         Surf::SplitFace { .. } => vec![

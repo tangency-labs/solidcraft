@@ -94,7 +94,7 @@ pub fn inputs() -> Vec<SelInput> {
 
 /// A start or end point pick, drawn under its condition.
 fn point_input(label: &'static str) -> SelInput {
-    SelInput::new(label, FACES, false).places().tip("ui.helix_point_tip").follows_control()
+    SelInput { accept: FACES, ..SelInput::face_place(label) }.places().tip("ui.helix_point_tip").follows_control()
 }
 
 /// Show the point pick `label` while `on`, else hide it; a hidden pick is kept as a draft and

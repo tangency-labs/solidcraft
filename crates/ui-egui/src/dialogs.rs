@@ -828,11 +828,6 @@ crate::dialog_descriptor::dialog_descriptors! {
     }
 }
 
-/// The Single hole placement's input: places on planar faces. A pick on or near a sketch point
-/// that lies on the face (a circle's centre) is taken at that point, as Multiple picks it.
-/// Holes go on any face (flat or curved; the engine drills against the face's normal there).
-pub(crate) const HOLE_FACES: Accept = PLANAR_FACES | FACES | selection::POINTS;
-
 /// The Hole dialog's optional Target Bodies input (#25466): lets the user choose which bodies the
 /// hole cuts instead of leaving the choice to the command's automatic scope.
 fn hole_targets_input() -> SelInput {
@@ -840,9 +835,11 @@ fn hole_targets_input() -> SelInput {
 }
 
 /// The Single hole placement's inputs: the face, up to two reference edges (#37), and the optional
-/// bodies to cut (#25466).
+/// bodies to cut (#25466). Holes go on any face (flat or curved; the engine drills against the
+/// face's normal there). A pick on or near a sketch point that lies on the face (a circle's
+/// centre) is taken at that point, as Multiple picks it.
 fn single_hole_inputs() -> Vec<SelInput> {
-    let mut v = vec![SelInput::new("Face", HOLE_FACES, true)];
+    let mut v = vec![SelInput { multi: true, ..SelInput::face_place("Face") }];
     v.extend(crate::hole_refs::inputs());
     v.push(hole_targets_input());
     v
@@ -3287,7 +3284,7 @@ impl Dialog {
         // unresolved ID.
         if matches!(h, Hit::SketchPoint3d { .. })
             && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
-            && inp.accept != crate::dialogs_move::PLACEMENT_POINTS
+            && !inp.is_move_point()
         {
             return None;
         }
@@ -14465,6 +14462,8 @@ enum Takes {
     Plane,
     /// One direction ([`SelInput::direction`]), but from these kinds.
     Direction(Accept),
+    /// One round face ([`SelInput::round_face`]).
+    RoundFace,
     /// These kinds, for no shared purpose.
     Kinds(Accept),
 }
@@ -14474,6 +14473,7 @@ impl Takes {
         match self {
             Takes::Plane => SelInput { multi: many, ..SelInput::plane(label) },
             Takes::Direction(accept) => SelInput { accept: *accept, multi: many, ..SelInput::direction(label) },
+            Takes::RoundFace => SelInput { multi: many, ..SelInput::round_face(label) },
             Takes::Kinds(accept) => SelInput::new(label, *accept, many),
         }
     }
@@ -14486,7 +14486,7 @@ impl Takes {
 /// An input that takes any number of picks fills a list parameter: everything picked goes into
 /// it, in the order it was picked. Only the average of points does, and its order means nothing.
 fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&'static str, Takes, &'static str, bool)])> {
-    use Takes::{Direction, Kinds, Plane};
+    use Takes::{Direction, Kinds, Plane, RoundFace};
     const POINT: Takes =
         Kinds(selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS | selection::CLOUD_POINTS);
     // Where the line lies counts as well, so it is no direction.
@@ -14494,9 +14494,7 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
     const PATH: Takes = Kinds(EDGES | CURVES);
     const CURVE: Takes = Kinds(EDGES | CURVES | AXES);
     Some(match id {
-        "construct.axis.through_cylinder" => {
-            ("construct.axis.through_cylinder", "AXIS THROUGH CYLINDER", &[("Face", Kinds(FACES | EDGES), "face", false)])
-        }
+        "construct.axis.through_cylinder" => ("construct.axis.through_cylinder", "AXIS THROUGH CYLINDER", &[("Face", RoundFace, "face", false)]),
         "construct.axis.normal_to_face" => (
             "construct.axis.normal_to_face",
             "AXIS PERPENDICULAR TO FACE OR PLANE",
