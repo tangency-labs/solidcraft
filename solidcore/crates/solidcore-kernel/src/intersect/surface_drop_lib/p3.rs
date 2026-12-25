@@ -2323,7 +2323,8 @@ impl Surface {
         };
         let stands = match &as_before {
             Ok(d) => bends(d) == (0, 0),
-            Err(e) => e.is_unported_or_cancelled(),
+            // (a trace out of work may still fit with the proved fix-ups)
+            Err(e) => e.is_unported_or_cancelled() && !e.is_drop_work_limit(),
         };
         #[cfg(test)]
         let stands = stands || super::p2::REFUSE_RETRACE.get();
