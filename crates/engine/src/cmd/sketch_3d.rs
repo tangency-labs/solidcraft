@@ -1332,10 +1332,14 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
                 sk.angle_kind(a, b).ok_or_else(|| bad(cmd, "an angle needs two drawn 3D lines"))?
             }
             ([arc], None, None) if matches!(ty.as_str(), "auto" | "radius") => WireConstraintKind::Radius { arc: arc.clone(), value: 0.0 },
+            ([arc], None, None) if ty == "diameter" => WireConstraintKind::Diameter { arc: arc.clone(), value: 0.0 },
+            ([arc], None, None) if matches!(ty.as_str(), "arc_length" | "arclength") => {
+                WireConstraintKind::ArcLength { arc: arc.clone(), value: 0.0 }
+            }
             _ => {
                 return Err(bad(
                     cmd,
-                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), two drawn 3D lines (angle), a drawn 3D arc (radius), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
+                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), two drawn 3D lines (angle), a drawn 3D arc (radius, diameter or arc_length), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
                 ));
             }
         }
@@ -1421,9 +1425,9 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
         // A value the dimension cannot take, said of the value (the dimension has no id yet).
         if let Some(v) = vals.get(&pname) {
             let v = v.to_kind(unit_kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
-            let mut with = kind.clone();
-            with.set_value(v);
-            sk.validate_wire_constraint(&with).map_err(|e| bad(cmd, format!("value: {e}")))?;
+            // Added with the value asked for: the size it has now may be one no dimension takes.
+            kind.set_value(v);
+            sk.validate_wire_constraint(&kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
         }
         let cid = sk.add_wire_dimension(kind, Some(pname.clone()), false).map_err(|e| bad(cmd, e.to_string()))?;
         Ok((cid, Some(pname)))
@@ -1462,6 +1466,8 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
         _ if to_plane.is_some() => "plane_distance".into(),
         _ if is_angle => "angle".into(),
         _ if ents.len() == 1 && ents.first().is_some_and(|e| sk.is_drawn_line(e)) => "length".into(),
+        "diameter" => ty.clone(),
+        "arc_length" | "arclength" => "arc_length".into(),
         _ if ents.len() == 1 => "radius".into(),
         _ => "distance".into(),
     };

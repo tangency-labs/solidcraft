@@ -100,7 +100,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::consumed::{plane, Plane};
 use super::p1::OffsetExecutive;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::Result;
+use crate::error::offset::{LoopCrossing, OffsetFailure};
+use crate::error::{Failure, Result};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
@@ -704,6 +705,17 @@ pub(super) fn rails(
         {
             k.short_walls.note();
             return Ok(Some(Eliminated::Mated([e1, e2])));
+        }
+        // (solidcraft#37123) a piece of the hole's wall that no edge leads to
+        if let Some(side) = super::short_wall::cut_open(k, b, p, [ua, ub], d, parallel, unmoved)? {
+            return Err(Failure::new(
+                "offset::offset_executive::short_wall",
+                OffsetFailure::LoopsCross {
+                    face: Some(side),
+                    crossing: LoopCrossing::ComesApartAroundHole,
+                },
+            )
+            .into_error());
         }
         let (Some(strip), Some(n1), Some(n2)) = (plane(b, p)?, plane(b, f1)?, plane(b, f2)?) else {
             let Some(ridge) = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)? else {

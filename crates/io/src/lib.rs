@@ -320,6 +320,7 @@ pub use kicad_in::read_kicad;
 mod obj;
 pub use mjcf::{MjcfOptions, MjcfPackage, mjcf, mjcf_with};
 pub use obj::read_obj;
+pub use sdf::MeshUris;
 pub use sdf::SdfDecal;
 pub use sdf::SdfOptions;
 pub use sdf::SdfPackage;
@@ -351,6 +352,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
+use solidcraft_kernel::Ap242Edition;
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -607,6 +609,33 @@ pub struct StepFeature {
     /// The file as read. Hold it until the feature has been evaluated: the timeline then reuses
     /// it instead of reading the file again (it is freed with the last holder).
     pub import: std::sync::Arc<solidcraft_kernel::StepImport>,
+}
+
+/// Whether a text file's lines end in a carriage return alone, as classic Mac OS wrote them. The
+/// file's first line end decides, so a file with line feeds reads as it always has.
+pub(crate) fn carriage_return_ends_lines(bytes: &[u8]) -> bool {
+    let first = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
+    first.is_some_and(|at| bytes.get(at) == Some(&b'\r') && bytes.get(at + 1) != Some(&b'\n'))
+}
+
+/// The lines of `bytes` without their line ends, as [`str::lines`] splits them; in a classic Mac
+/// file a carriage return alone ends a line too. A carriage return and line feed is one line end.
+pub(crate) fn byte_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mac = carriage_return_ends_lines(bytes);
+    bytes.split_inclusive(|b| *b == b'\n').flat_map(move |piece| {
+        let line = match piece.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            // The file's last line, which may end in a carriage return and no line feed.
+            None if mac => piece.strip_suffix(b"\r").unwrap_or(piece),
+            None => piece,
+        };
+        line.split(move |b| mac && *b == b'\r')
+    })
+}
+
+/// [`byte_lines`] of a text. The cuts are at ASCII bytes, so every line is text too.
+pub(crate) fn text_lines(text: &str) -> impl Iterator<Item = &str> {
+    byte_lines(text.as_bytes()).map(|line| std::str::from_utf8(line).unwrap_or_default())
 }
 
 /// Bytes the encoding detector sees at most: the lines with 8-bit bytes in the strings that are
@@ -2022,7 +2051,13 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
-pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
+pub fn export_step_products(
+    state: &ModelState,
+    bodies: &[String],
+    name: &str,
+    meta: &Metadata,
+    edition: Ap242Edition,
+) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
@@ -2041,7 +2076,7 @@ pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, m
         bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
         children: Vec::new(),
     }));
-    let header = step_header(format!("{name}.step"), meta);
+    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
     Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
 }
 
@@ -2051,7 +2086,7 @@ pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BT
 /// Resolve face references on the exported bodies before writing anything. With `persistent`,
 /// every face that `names` leaves out is named by its persistent name
 /// ([`solidcraft_doc::naming::face_names`], what `model.faces` lists); `names` wins where it
-/// names a face.
+/// names a face. With neither, the faces are unnamed. The file declares `edition`.
 pub fn export_named_step(
     state: &ModelState,
     bodies: &[String],
@@ -2059,8 +2094,10 @@ pub fn export_named_step(
     persistent: bool,
     name: &str,
     meta: &Metadata,
+    edition: Ap242Edition,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_bodies(&selected(state, bodies)?, name, meta, Some((names, persistent)), None).map(|(bytes, notes, _)| (bytes, notes))
+    let names = (persistent || !names.is_empty()).then_some((names, persistent));
+    export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, None).map(|(bytes, notes, _)| (bytes, notes))
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
@@ -2075,6 +2112,7 @@ pub fn export_step_with_pmi(
     persistent: bool,
     name: &str,
     meta: &Metadata,
+    edition: Ap242Edition,
     annotations: &solidcraft_doc::annotations::Annotations,
     units: &str,
 ) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
@@ -2083,7 +2121,7 @@ pub fn export_step_with_pmi(
         Some(names) => Some((names, persistent)),
         None => persistent.then_some((&none, true)),
     };
-    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, names, Some((annotations, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, Some((annotations, units)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
@@ -2091,11 +2129,12 @@ fn export_step_bodies(
     selected: &[&solidcraft_doc::ModelBody],
     name: &str,
     meta: &Metadata,
+    edition: Ap242Edition,
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
-    let header = step_header(format!("{name}.step"), meta);
+    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     let exported: Vec<_> = bodies
@@ -2853,11 +2892,13 @@ pub struct StepAssemblyOptions {
     /// (default: `true`). `false` strips the trailing `:<n>` instance suffix to preserve clean base
     /// names for downstream CAE/EM tools (#31153).
     pub instance_suffix: bool,
+    /// The AP242 edition the file declares.
+    pub edition: Ap242Edition,
 }
 
 impl Default for StepAssemblyOptions {
     fn default() -> Self {
-        Self { instance_suffix: true }
+        Self { instance_suffix: true, edition: Ap242Edition::default() }
     }
 }
 
@@ -2984,7 +3025,8 @@ pub fn step_assembly_from(
             _ => return Err(IoError::Invalid("`structure: component` needs exactly one top-level occurrence".into())),
         },
     };
-    Ok((solidcraft_kernel::step_export_products(&products, start, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
+    let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    Ok((solidcraft_kernel::step_export_products(&products, start, &header)?.into_bytes(), notes))
 }
 
 /// An occurrence's placement as the STEP writer takes it: its rotation made exact
@@ -4198,11 +4240,11 @@ mod tests {
         let solid_body = st.bodies.iter().find(|b| b.name == solid).unwrap();
         let face = solidcraft_doc::naming::face_names(solid_body)[0].clone();
         let names = [(solid.clone(), [(face.clone(), "outer".to_string())].into())].into();
-        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default()).unwrap();
+        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
-        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default()).is_err());
+        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).is_err());
     }
 
     /// A refusal of an all-mesh STEP or IGES export names the first three meshes and counts the
@@ -4350,7 +4392,7 @@ mod tests {
 
         let flat = export(&st, &[], Format::STEP, "ball").unwrap();
         check_step("flat", &flat);
-        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata).unwrap();
+        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata, Ap242Edition::default()).unwrap();
         check_step("products", &prods);
         let (asm, _) = step_assembly_with_options(&doc, &st, "ball", StepAssemblyOptions::default()).unwrap();
         check_step("assembly", &asm);
