@@ -47,10 +47,11 @@ fn refused(why: StudyRefusal) -> EngineError {
 
 fn variable(index: usize, input: &StudyVariableInput) -> Result<Variable> {
     let name = input.name.trim();
+    let refused = |why: &str| bad(CMD, format!("{}: {why}", study::row("variables", index, name)));
     let limits = match (input.tolerance, input.plus, input.minus) {
         (Some(t), None, None) if t.is_finite() && t >= 0.0 => Limits::symmetric(t),
-        (Some(_), None, None) => return Err(bad(CMD, format!("variables[{index}] (`{name}`): `tolerance` must be finite and >= 0"))),
-        (Some(_), ..) => return Err(bad(CMD, format!("variables[{index}] (`{name}`): give `tolerance` or `plus`/`minus`, not both"))),
+        (Some(_), None, None) => return Err(refused("`tolerance` must be finite and >= 0")),
+        (Some(_), ..) => return Err(refused("give `tolerance` or `plus`/`minus`, not both")),
         (None, plus, minus) => Limits { lower: minus.unwrap_or(0.0), upper: plus.unwrap_or(0.0) },
     };
     Ok(Variable::new(name, input.nominal, limits))
@@ -67,7 +68,7 @@ fn equation(input: &StudyEquationInput, by_name: &BTreeMap<&str, usize>, row: &s
             for (i, term) in terms.iter().enumerate() {
                 let name = term.variable.trim();
                 let &variable =
-                    by_name.get(name).ok_or_else(|| bad(CMD, format!("{row}: terms[{i}]: the study has no variable `{}`", clipped(name))))?;
+                    by_name.get(name).ok_or_else(|| bad(CMD, format!("{row}: terms[{i}]: the study has no variable `{}`", study::shown(name))))?;
                 found.push(Term { variable, coefficient: term.coefficient.unwrap_or(1.0) });
             }
             Ok(Equation::Linear(Linear { terms: found }))
@@ -75,14 +76,9 @@ fn equation(input: &StudyEquationInput, by_name: &BTreeMap<&str, usize>, row: &s
     }
 }
 
-/// A name as a message shows it, however long the request made it.
-fn clipped(name: &str) -> String {
-    name.chars().take(study::MAX_NAME).collect()
-}
-
 fn closing_dimension(index: usize, input: &StudyClosingInput, by_name: &BTreeMap<&str, usize>) -> Result<ClosingDimension> {
     let name = input.name.trim();
-    let row = format!("closing_dimensions[{index}] (`{}`)", clipped(name));
+    let row = study::row("closing_dimensions", index, name);
     Ok(ClosingDimension {
         name: name.to_string(),
         equation: equation(&input.equation, by_name, &row)?,

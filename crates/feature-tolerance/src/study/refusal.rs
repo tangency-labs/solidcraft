@@ -16,9 +16,9 @@ pub enum StudyRefusal {
     NoClosingDimensions,
     #[error("`closing_dimensions` accepts at most {MAX_CLOSING_DIMENSIONS} items")]
     TooManyClosingDimensions,
-    #[error("variables[{index}]{}: {why}", quoted(.name))]
+    #[error("{}: {why}", row("variables", *.index, .name))]
     Variable { index: usize, name: String, why: VariableRefusal },
-    #[error("closing_dimensions[{index}]{}: {why}", quoted(.name))]
+    #[error("{}: {why}", row("closing_dimensions", *.index, .name))]
     Closing { index: usize, name: String, why: ClosingRefusal },
 }
 
@@ -76,15 +76,19 @@ pub(super) fn name_refusal(name: &str) -> Option<NameRefusal> {
     }
 }
 
-/// ` (`name`)`, cut short when it is too long and left out when it is blank.
-fn quoted(name: &str) -> String {
-    if name.trim().is_empty() {
-        return String::new();
-    }
+/// A row as messages name it: ``variables[1] (`Insert`)``. A blank name is left out.
+#[must_use]
+pub fn row(list: &str, index: usize, name: &str) -> String {
+    if name.trim().is_empty() { format!("{list}[{index}]") } else { format!("{list}[{index}] (`{}`)", shown(name)) }
+}
+
+/// A name as messages show it: cut short when it is longer than a name may be.
+#[must_use]
+pub fn shown(name: &str) -> String {
     let mut chars = name.chars();
     let mut shown: String = chars.by_ref().take(MAX_NAME).collect();
     if chars.next().is_some() {
         shown.push('…');
     }
-    format!(" (`{shown}`)")
+    shown
 }
