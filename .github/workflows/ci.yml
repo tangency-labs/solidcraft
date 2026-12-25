@@ -210,8 +210,9 @@ jobs:
       # alone), in Reference tests.
       python: ${{ steps.paths.outputs.python }}
       typescript: ${{ steps.paths.outputs.typescript }}
-      # A merge batch that changes an example design: Native Linux tests also runs the whole naming
-      # corpus, which other batches leave to the nightly run.
+      # The naming corpus test, otherwise nightly, in Native Linux tests: on every design
+      # (naming_corpus: a merge batch that changes an example design, or a change of the test), or on
+      # the designs a pull request changes (naming_designs).
       naming_corpus: ${{ steps.paths.outputs.naming_corpus }}
       naming_designs: ${{ steps.paths.outputs.naming_designs }}
       # A pull request that touches STEP code or STEP test files: Native Linux tests also runs the

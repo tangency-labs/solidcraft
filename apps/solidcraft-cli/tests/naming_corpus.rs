@@ -139,11 +139,6 @@ fn copies_dir() -> PathBuf {
     std::env::temp_dir().join(format!("naming-corpus-without-cache-{}", std::process::id()))
 }
 
-/// Where this run keeps its imports, and the models of the designs it opens.
-fn imports_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("naming-corpus-imports-{}", std::process::id()))
-}
-
 /// A copy of the design container at `path` without its model cache (its `cache/` parts), under
 /// [`copies_dir`] with the same file name, or `None` when it has no cache (also a design file
 /// that holds JSON, not a container).
@@ -883,8 +878,8 @@ fn a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_reference_is
 }
 
 /// The designs of `corpus` whose files `paths` lists (from the repository's root, separated by
-/// spaces). A listed file that is gone was deleted; one that is there but that the corpus does not
-/// read is an error, so a wrong list never passes for a check.
+/// spaces). A listed file that is not there is passed over: the change deleted it. One that is
+/// there but that the corpus does not read is an error.
 fn only_listed(corpus: Vec<(String, Source)>, paths: &str) -> Vec<(String, Source)> {
     let root = root();
     let mut listed: Vec<PathBuf> = paths.split_whitespace().map(|p| root.join(p)).filter(|p| p.exists()).collect();
@@ -904,7 +899,7 @@ fn only_listed(corpus: Vec<(String, Source)>, paths: &str) -> Vec<(String, Sourc
 fn a_list_of_files_picks_their_designs() {
     let names = |paths: &str| only_listed(designs(), paths).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
     assert_eq!(
-        names("tests/oracle/73-sm-hem/recipe.json examples/deleted.json examples/sensor_enclosure.json "),
+        names("tests/oracle/73-sm-hem/recipe.json examples/deleted.json examples/acceptance/sensor_enclosure.json "),
         ["examples/sensor_enclosure", "oracle/73-sm-hem"]
     );
     assert!(names("examples/deleted.json").is_empty());
@@ -935,9 +930,6 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
 /// name. With `whole` (the whole corpus) it also writes `NAMING_CORPUS_DUMP` and compares with
 /// `NAMING_CORPUS_KERNEL`.
 fn check(designs: Vec<(String, Source)>, whole: bool) {
-    // The models kept for the designs opened here stay out of the user's folder, where a test in
-    // another process that opens one of them would take the kept model (#39097).
-    solidcraft_engine::use_import_cache_dir(imports_dir());
     // Comparing with another kernel (`NAMING_CORPUS_KERNEL`), this run is the reference: solidcore.
     let asked = std::env::var("SOLIDCRAFT_KERNEL").unwrap_or_default();
     assert!(
@@ -966,7 +958,6 @@ fn check(designs: Vec<(String, Source)>, whole: bool) {
         }
     });
     let _ = std::fs::remove_dir_all(copies_dir());
-    let _ = std::fs::remove_dir_all(imports_dir());
     let mut builds = builds.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut results: Vec<(String, Result<(Build, Build), String>)> = designs
         .iter()
