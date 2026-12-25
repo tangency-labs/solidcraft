@@ -11,6 +11,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-# scatter: distributions, seeded samples and quantiles, the same bits on every platform (#13866).
+# scatter and process_spread: distributions, seeded samples and quantiles, the same bits on every platform (#13866).
 cad-geom = { workspace = true }
 thiserror = { workspace = true }
