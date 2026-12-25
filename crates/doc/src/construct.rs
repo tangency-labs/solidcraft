@@ -717,10 +717,10 @@ fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
 /// The corner that stands in for one whose sketch sides were deleted and drawn again: the faces
 /// beside them have new names, so no edge name finds them. It is the corner nearest `at` on every
 /// face of the reference that is still there (the extrude's top, say). The flag says it is
-/// clearly the nearest, the next one at least twice as far; otherwise the step says to check it.
-/// `None` when two are equally near, or when no face was lost to a deleted sketch curve: a corner
-/// that was rounded, bevelled or cut away keeps its faces, or loses them with the feature that
-/// made them.
+/// clearly the nearest, the next one at least twice as far; otherwise the step says to check it,
+/// also where two are equally near and the one with the greater x, then y, then z is taken.
+/// `None` when no face was lost to a deleted sketch curve: a corner that was rounded, bevelled or
+/// cut away keeps its faces, or loses them with the feature that made them.
 fn redrawn_corner(ctx: &Ctx, names: &[String], at: Vec3) -> Option<(Vec3, bool)> {
     let mut faces: Vec<&str> = names.iter().flat_map(|n| crate::name_lookup::split_top_level_bars(n)).collect();
     faces.sort_unstable();
@@ -757,14 +757,16 @@ fn redrawn_corner(ctx: &Ctx, names: &[String], at: Vec3) -> Option<(Vec3, bool)>
         corners.extend(first.iter().filter(|v| rest.iter().all(|k| k.contains(v))).filter_map(|&v| b.body.vertex_point(v as usize)));
     }
     corners.sort_by(|p, q| p.dist(at).total_cmp(&q.dist(at)));
-    let best = *corners.first()?;
-    let tol = point_tolerance(best);
+    let nearest = corners.first()?.dist(at);
+    // Among equally near corners the choice goes by place, not by the order the bodies list them.
+    let best = corners
+        .iter()
+        .copied()
+        .filter(|p| p.dist(at) - nearest <= point_tolerance(*p))
+        .max_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)).then(p.z.total_cmp(&q.z)))?;
     // The same corner of two bodies is one place.
-    let next = corners.iter().find(|p| p.dist(best) > tol);
-    if next.is_some_and(|p| p.dist(at) - best.dist(at) <= tol) {
-        return None;
-    }
-    Some((best, next.is_none_or(|p| p.dist(at) >= 2.0 * best.dist(at))))
+    let next = corners.iter().find(|p| p.dist(best) > point_tolerance(best));
+    Some((best, next.is_none_or(|p| p.dist(at) >= 2.0 * nearest)))
 }
 
 /// The edge of a vertex reference that no body has any more.

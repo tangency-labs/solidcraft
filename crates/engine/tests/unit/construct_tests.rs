@@ -1953,12 +1953,14 @@ fn a_vertex_that_is_still_there_is_found_after_its_edges_change() {
         run(&mut s, "timeline.edit", json!({"feature": "Box2", "set": {"corner": [62, 0, 0]}}));
         assert!(near(point(&s, "P"), Vec3::new(72.0, 10.0, 20.0)), "{tools:?}: {:?}", point(&s, "P"));
     }
-    // Three sides drawn again 15 further out, one side 1 further out, and three sides shorter:
-    // there another corner is less than twice as far, so the step says to check the one taken.
+    // Three sides drawn again 15 further out, one side 1 further out, three sides shorter and at
+    // twice the length: where another corner is less than twice as far, or just as near, the step
+    // says to check the one taken.
     let cases = [
         (json!(["a", "b", "c"]), json!([[0, 0], [55, 0], [55, 30], [0, 30]]), 55.0, false),
         (json!(["b"]), json!([[40, 0], [41, 0], [41, 30], [40, 30]]), 41.0, false),
         (json!(["a", "b", "c"]), json!([[0, 0], [15, 0], [15, 30], [0, 30]]), 15.0, true),
+        (json!(["a", "b", "c"]), json!([[0, 0], [80, 0], [80, 30], [0, 30]]), 80.0, true),
     ];
     for (gone, drawn, x, warned) in cases {
         let mut s = crate::session();
@@ -1973,15 +1975,28 @@ fn a_vertex_that_is_still_there_is_found_after_its_edges_change() {
         assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None, "{drawn}");
         assert!(near(point(&s, "P"), Vec3::new(x, 30.0, 10.0)), "{drawn}: {:?}", point(&s, "P"));
         let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
-        assert_eq!(warning.contains("took the one at (15, 30, 10) mm, check it"), warned, "{drawn}: {warning:?}");
+        assert_eq!(warning.contains(&format!("took the one at ({x}, 30, 10) mm, check it")), warned, "{drawn}: {warning:?}");
         assert_eq!(warning.is_empty(), !warned, "{drawn}: {warning:?}");
         let warning = s.model.result(plane).and_then(|r| r.warning.clone()).unwrap_or_default();
         assert_eq!(warning.contains("check it"), warned, "plane, {drawn}: {warning:?}");
     }
+    // The corner drawn again as an arc: its two ends are as near, so one is taken and named.
+    let mut s = crate::session();
+    drawn_block(&mut s);
+    let id = pin_corner(&mut s, [40, 30, 10]);
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["b", "c"]}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 25]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 25], "through": [38.5, 28.5], "end": [35, 30]}));
+    run(&mut s, "sketch.line", json!({"points": [[35, 30], [0, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(near(point(&s, "P"), Vec3::new(40.0, 25.0, 10.0)), "drawn round: {:?}", point(&s, "P"));
+    let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("took the one at (40, 25, 10) mm, check it"), "drawn round: {warning:?}");
 }
 
 /// A corner that is gone asks to be picked again: an edge of it rounded, a pocket that takes it,
-/// the bevel it was on turned off, and its sketch corner drawn again as an arc, with two corners as near.
+/// and the bevel it was on turned off.
 #[test]
 fn a_vertex_that_is_gone_from_its_own_body_still_asks() {
     // A corner of a joined body cut away with its whole top edge, its face merged into another body's.
@@ -2024,16 +2039,6 @@ fn a_vertex_that_is_gone_from_its_own_body_still_asks() {
     let id = pin_corner(&mut s, [36, 30, 10]);
     run(&mut s, "timeline.suppress", json!({"feature": "Chamfer1", "suppressed": true}));
     asks(&s, id, "bevel off");
-    let mut s = crate::session();
-    drawn_block(&mut s);
-    let id = pin_corner(&mut s, [40, 30, 10]);
-    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
-    run(&mut s, "sketch.delete", json!({"entities": ["b", "c"]}));
-    run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 25]]}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 25], "through": [38.5, 28.5], "end": [35, 30]}));
-    run(&mut s, "sketch.line", json!({"points": [[35, 30], [0, 30]]}));
-    run(&mut s, "sketch.finish", json!({}));
-    asks(&s, id, "drawn round");
 }
 
 /// In a component moved 50 mm along X, picks given in the world land on its geometry, and the
