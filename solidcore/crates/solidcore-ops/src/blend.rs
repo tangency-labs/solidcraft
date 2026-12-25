@@ -7524,14 +7524,15 @@ fn sides_turned_over_in_turns(
 }
 
 /// Whether a later turn in [`in_turns`] may share an edge between a non-planar round face it
-/// made and a non-planar round face made by an earlier turn (`TURN_MADE_ID`).
+/// made and a non-planar round face made by an earlier turn ([`TURN_MADE_ID`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LaterContact {
     /// Later rounds may roll onto or meet earlier rounds (e.g. convex-first on a low step).
     Allow,
     /// Refuse if a later round touches an earlier non-planar round face: used for
     /// `[Side::Concave, Side::Convex]` so a convex round never rolls onto a concave round built
-    /// first on a low step (#40031).
+    /// first on a low step (#40031). A later round that ends inside the material the earlier one
+    /// filled is refused too ([`ends_inside`]).
     KeepApart,
 }
 
@@ -7585,6 +7586,77 @@ enum TurnBuild<'a> {
         second: ChamferSecond,
         contract: Contract,
     },
+}
+
+/// Whether a round among the faces `made` of `out` shares an edge with a round an earlier turn
+/// made ([`TURN_MADE_ID`]). A flat face is no round.
+///
+/// # Errors
+/// The kernel's, reading the edges.
+fn touches_earlier_round(out: &Body, made: &[usize]) -> Result<bool> {
+    read_body("blend_in_turns_touch", out, |_, b| {
+        let faces = b.face_list();
+        let new: Vec<FaceId> = made.iter().filter_map(|&i| faces.get(i).copied()).collect();
+        let earlier = |f: FaceId| {
+            b.entity_attributes(EntityRef::Face(f))
+                .iter()
+                .any(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+        };
+        for &e in b.edge_list() {
+            let beside = edge::faces(b, e, None)?;
+            if beside.iter().any(|&f| is_round(b, f) && earlier(f))
+                && beside
+                    .iter()
+                    .any(|&f| is_round(b, f) && new.contains(&f) && !earlier(f))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+/// Whether a round among the faces `made` of `out` ends inside the material of `before`, the body
+/// it was built on: the middle of an edge it shares with a face that is not of `made`. A round
+/// ends on the surface that was there. One that runs past the end of its wall, into the round an
+/// earlier turn filled the wall's foot with, leaves a ledge between the two (#40031): they share
+/// no edge, so [`touches_earlier_round`] does not see it.
+///
+/// # Errors
+/// The kernel's, reading the edges.
+fn ends_inside(before: &Body, out: &Body, made: &[usize]) -> Result<bool> {
+    let ends = read_body("blend_in_turns_ends", out, |k, b| {
+        let faces = b.face_list();
+        let new: Vec<FaceId> = made.iter().filter_map(|&i| faces.get(i).copied()).collect();
+        let mut ends = Vec::new();
+        for &e in b.edge_list() {
+            let beside = edge::faces(b, e, None)?;
+            let mut of_a_round = false;
+            for &f in beside.iter().filter(|f| new.contains(f)) {
+                of_a_round = of_a_round || is_round(b, f);
+            }
+            if of_a_round && beside.iter().any(|f| !new.contains(f)) {
+                let (at, _) = middle_of(k, b, e)?;
+                ends.push([at.x, at.y, at.z]);
+            }
+        }
+        Ok(ends)
+    })?;
+    for at in ends {
+        // a point the kernel cannot place says nothing against the round
+        if matches!(before.classify_point(at), Ok(crate::PointClass::Inside)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether face `f` of `b` is on a surface that is not a plane.
+fn is_round(b: &Brep, f: FaceId) -> bool {
+    b.face(f)
+        .ok()
+        .and_then(|face| face.surface.as_ref())
+        .is_some_and(|s| !matches!(s.kind(), SurfaceKind::Plane(_)))
 }
 
 /// The attribute id of [`AlongOf`], below [`TURN_MADE_ID`].
@@ -7787,6 +7859,11 @@ fn in_turns(
             }
             _ => None,
         };
+        let before = if later_contact == LaterContact::KeepApart && later {
+            Some(out.copy()?)
+        } else {
+            None
+        };
         let turn = match build {
             TurnBuild::Sides {
                 distance,
@@ -7852,39 +7929,8 @@ fn in_turns(
                 return Ok(None);
             }
         }
-        if later_contact == LaterContact::KeepApart && later {
-            let touches = read_body("blend_in_turns_touch", &out, |_, b| {
-                let faces = b.face_list();
-                let mut turn1 = Vec::new();
-                for &i in &made {
-                    if let Some(&f) = faces.get(i) {
-                        turn1.push(f);
-                    }
-                }
-                let is_non_planar = |f: FaceId| {
-                    b.face(f)
-                        .ok()
-                        .and_then(|ff| ff.surface.as_ref())
-                        .is_some_and(|s| !matches!(s.kind(), SurfaceKind::Plane(_)))
-                };
-                let has_earlier = |f: FaceId| {
-                    b.entity_attributes(EntityRef::Face(f))
-                        .iter()
-                        .any(|(_, a)| a.attribute_id() == TURN_MADE_ID)
-                };
-                for &e in b.edge_list() {
-                    let adj = edge::faces(b, e, None)?;
-                    let touches_t0 = adj.iter().any(|&f| has_earlier(f) && is_non_planar(f));
-                    let touches_new_t1 = adj
-                        .iter()
-                        .any(|&f| turn1.contains(&f) && !has_earlier(f) && is_non_planar(f));
-                    if touches_t0 && touches_new_t1 {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            })?;
-            if touches {
+        if let Some(before) = &before {
+            if touches_earlier_round(&out, &made)? || ends_inside(before, &out, &made)? {
                 return Ok(None);
             }
         }
