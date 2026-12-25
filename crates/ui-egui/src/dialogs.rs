@@ -3361,12 +3361,15 @@ impl Dialog {
     /// input keeps the edge (its centre is found again as the model changes), a face place
     /// (a hole's) is taken at the centre when it lies on the face under the cursor, and any other
     /// point input takes the centre as a point. Inputs that take edges themselves keep the edge
-    /// (Move's points find its centre, `dialogs_move::sel_point`).
+    /// (Move's points find its centre, `dialogs_move::sel_point`), but the Box's, Sphere's, Torus's
+    /// and Wedge's Point takes an edge only for a place on it, so a round one is its centre there
+    /// too (#39319).
     fn circle_centre_pick(&self, s: &Session, inp: &SelInput, h: &Hit, snap: Option<&FaceSnap>) -> Option<Sel> {
         let Hit::Edge { body, index, mid, .. } = h else { return None };
         let a = inp.accept;
         let places = snaps_to_points(a);
-        if a & EDGES != 0 || (a & selection::VERTICES == 0 && !places) {
+        let keeps_edges = a & EDGES != 0 && !matches!(self.kind, Kind::Primitive { cmd, .. } if crate::primitive_placement::takes_point(cmd));
+        if keeps_edges || (a & selection::VERTICES == 0 && !places) {
             return None;
         }
         let (centre, ..) = edge_circle(s, body, *index)?;

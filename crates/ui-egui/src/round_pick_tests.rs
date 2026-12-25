@@ -408,6 +408,57 @@ fn every_point_field_takes_every_kind_of_model_point() {
     }
 }
 
+/// #39319: the field that places a primitive takes these points too, a round edge as its centre.
+/// The commands keep the place alone, as X, Y and Z, so the primitive follows nothing it was put
+/// on, and a field is not offered a point it did not take before: that waits for a command that
+/// keeps the point picked.
+#[test]
+fn primitives_go_to_the_points_their_fields_take() {
+    let mut h = shaft();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [60, 0, 0], "body_name": "Block"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Marks"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point": [12, 7], "id": "mark"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let pin = h.app.run("construct.point.vertex", json!({"point": {"vertex": [80, 10, 6]}, "name": "Pin"})).unwrap()["feature"].as_u64().unwrap();
+    h.frames(2);
+    let (_, rim, _) = picks(&h);
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(65.0, 0.0, 6.0)).unwrap();
+    let corner = Vec3::new(60.0, 10.0, 6.0);
+    let middle = Vec3::new(70.0, 0.0, 6.0);
+    // What it is, the edge the pointer comes over, the hit, and where it is.
+    let kinds: [(&str, Option<&Sel>, Hit, Vec3); 6] = [
+        ("vertex", None, Hit::Vertex { body: "Block".into(), point: corner }, corner),
+        ("sketch point", None, Hit::SketchPoint { sketch, id: "mark".into(), at: cad_values::Vec2::new(12.0, 7.0) }, Vec3::new(12.0, 7.0, 0.0)),
+        ("construction point", None, Hit::ConstructionPoint { name: "Pin".into(), feature: Some(pin) }, Vec3::new(80.0, 10.0, 6.0)),
+        ("circle centre", Some(&rim), hit(&rim), Vec3::new(40.0, 0.0, 10.0)),
+        ("edge middle", Some(&edge), Hit::Vertex { body: "Block".into(), point: middle }, middle),
+        ("origin", None, Hit::Vertex { body: String::new(), point: Vec3::ZERO }, Vec3::ZERO),
+    ];
+    // What each field leaves out. These lists only get shorter.
+    let point = &["construction point"][..];
+    // The Cylinder and Cone stand on a face, or on a point of a body.
+    let stands = &["sketch point", "construction point", "edge middle", "origin"][..];
+    for (cmd, label, left_out) in [
+        ("solid.box", "Point", point),
+        ("solid.sphere", "Point", point),
+        ("solid.torus", "Point", point),
+        ("solid.wedge", "Point", point),
+        ("solid.cylinder", "Face", stands),
+        ("solid.cone", "Face", stands),
+    ] {
+        for (kind, over, hit, at) in &kinds {
+            point_field(&mut h, cmd, label);
+            let sel = point_pick(&mut h, *over, hit);
+            assert_eq!(sel.is_none(), left_out.contains(kind), "{cmd}, {label}, {kind}: {sel:?}");
+            if let Some(sel) = sel {
+                let place = crate::primitive_placement::world_point(&h.app.session, &sel).unwrap();
+                assert!(place.dist(*at) < 1e-6, "{cmd}, {label}, {kind}: {place:?}, not {at:?}");
+            }
+            h.app.dialog = None;
+        }
+    }
+}
+
 /// #39319: a field for one point leaves a sketch point on another copy of its part, by a hover, a
 /// click and a selection made before the command: it has no reference to that copy, so OK failed.
 /// The point where the part is edited stays a pick, and so does the middle of an edge.
