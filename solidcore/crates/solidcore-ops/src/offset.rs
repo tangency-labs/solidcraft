@@ -26,6 +26,7 @@
 //! Each changes the body it is given, as the kernel does; a refused or failed one leaves it as
 //! it came in ([`crate::session`]'s edit wrapper).
 
+use solidcore::curve::curve::CurveKind;
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
@@ -59,12 +60,13 @@ use solidcore::topology::brep::local_events::{
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::sheet::turn_over_sheet;
-use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
+use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status as kernel_status;
 use crate::order::{self, Order};
 use crate::session::{read_body, with_body, with_body_proof};
+use crate::trim::{cut_edges, KernelCutAt};
 use crate::{EdgeCloses, Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
 use solidcore::offset::draft::drafted_through;
@@ -499,6 +501,8 @@ fn unsound(
         K::NotManifoldSolid => Unsoundness::NotManifoldSolid,
         K::VolumeNotPositive => Unsoundness::VolumeNotPositive,
         K::VolumeUndecided => Unsoundness::VolumeUndecided,
+        K::FaceWithoutArea { surface } => Unsoundness::FaceWithoutArea { surface },
+        K::EdgeWithoutInterval => Unsoundness::EdgeWithoutInterval,
         K::ToleranceBeyondBound {
             entity,
             tolerance,
@@ -861,8 +865,11 @@ pub fn shell_with_walls(
 /// [`Error::BlendsNotFollowed`] for either of the last two where the kernel says why;
 /// [`Error::NoEffect`] for a move that moved nothing; the kernel's other refusals.
 pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) -> Result<()> {
-    offset_faces_with(body, order, faces, distance, Contract::Proved)
+    offset_faces_with(body, order, faces, distance, Contract::Proved).map(|_| ())
 }
+
+/// The axis of a round: a point on it and its direction.
+pub type RoundAxis = ([f64; 3], [f64; 3]);
 
 /// [`offset_faces`] under `contract`. [`Contract::Proved`] is [`offset_faces`]'s own: the input
 /// proved a valid solid facing out before the move, and the result proved so too. Under
@@ -870,6 +877,10 @@ pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) 
 /// given (as [`shell_with`] and a boolean under Closed take theirs), and the result is given by
 /// the topology test alone ([`finish_closed`]), for a caller that checks the result itself
 /// (SolidCraft checks every feature's body once): no proof is made of either.
+///
+/// Returns the axes, each a point on it and its direction, of the cylinders, cones, spheres and
+/// tori beside the faces that the move extended and that are on their own surface again in the
+/// result.
 ///
 /// # Errors
 /// Those of [`offset_faces`], the result's under `contract`; under [`Contract::Closed`] a
@@ -880,10 +891,11 @@ pub fn offset_faces_with(
     faces: &[usize],
     distance: f64,
     contract: Contract,
-) -> Result<()> {
+) -> Result<Vec<RoundAxis>> {
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
+    let mut rounds_kept = Vec::new();
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
             Ok(f) => f,
@@ -1007,13 +1019,19 @@ pub fn offset_faces_with(
                     };
                 }
             }
+            rounds_kept.extend(
+                exec.rounds_kept()
+                    .iter()
+                    .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
+            );
         }
         let moved = std::mem::take(b);
         match contract {
             Contract::Proved => replace_keeping(k, b, moved, expect, kept),
             Contract::Closed => replace_closed(k, b, moved, expect),
         }
-    })?
+    })??;
+    Ok(rounds_kept)
 }
 
 /// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s
@@ -1525,12 +1543,78 @@ fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
 /// manifold solid; [`Error::NotSolid`] for a symmetric wall on a sheet with a cone's tip on its
 /// rim, or that half the thickness back folds onto one; the kernel's refusals; those of [`finish_closed`].
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
+    thicken_sheet(body, thickness, symmetric, false)
+}
+
+/// [`thicken`] with the sheet's rim edges first cut at their joints ([`has_rim_joints`]), so each
+/// stretch between two joints gets a side wall of its own: for a caller whose check refuses the
+/// one wall along the whole edge. That wall is ruled between the edge and its offset, which need
+/// not run at the same pace, and it can then turn sharply at a joint the edge itself passes
+/// smoothly.
+///
+/// # Errors
+/// Those of [`thicken`]; [`Error::NoEffect`] where no rim edge has a joint to cut at.
+pub fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
+    thicken_sheet(body, thickness, symmetric, true)
+}
+
+/// Whether a rim edge (one face only) of `body` is a B-spline of degree two or more with a
+/// joint inside it: a knot of multiplicity its degree or more, where one span's Bezier piece ends
+/// and the next begins.
+///
+/// # Errors
+/// The kernel's: edges or curves that cannot be read.
+pub fn has_rim_joints(body: &Body) -> Result<bool> {
+    read_body("has_rim_joints", body, |k, b| {
+        Ok(!rim_joints(k, b)?.is_empty())
+    })
+}
+
+/// The points of `b`'s rim edges at the joints [`has_rim_joints`] tells of, each with its edge.
+fn rim_joints(k: &Kernel, b: &Brep) -> solidcore::Result<Vec<(EdgeId, solidcore::math::Point3)>> {
+    let mut joints = Vec::new();
+    for e in solidcore::topology::brep::p1::edges(b, None)? {
+        if !solidcore::topology::edgeuse::p1::edge_is_lamina(b, e)? {
+            continue;
+        }
+        let Some(curve) = solidcore::topology::edge::curve(b, e)? else {
+            continue;
+        };
+        if !matches!(curve.kind(), CurveKind::BSpline(_)) {
+            continue;
+        }
+        let degree = curve.degree()?;
+        if degree < 2 {
+            continue;
+        }
+        let used = solidcore::topology::edge::interval(b, e)?;
+        let (knots, multiplicities) = curve.knots(k, None)?;
+        for (&t, &m) in knots.iter().zip(&multiplicities) {
+            if m >= degree && t > used.min() && t < used.max() {
+                joints.push((e, curve.evaluate_point(k, t)?));
+            }
+        }
+    }
+    Ok(joints)
+}
+
+/// [`thicken`], or (`by_joints`) [`thicken_by_joints`].
+fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
     with_body("SmApiShellBrepFull", body, |k, b| {
         if is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
+        }
+        if by_joints {
+            let joints: Vec<_> = rim_joints(k, b)?
+                .into_iter()
+                .map(|(e, p)| (e, KernelCutAt::Point(p)))
+                .collect();
+            if !cut_edges(k, b, &joints)?.made {
+                return Ok(Err(Error::NoEffect));
+            }
         }
         // a thickened sheet must be a closed solid, whatever the sheet
         let expect = Expect::SOLID;
@@ -1952,9 +2036,11 @@ fn moved_faces(b: &mut Brep) -> solidcore::Result<bool> {
 }
 
 /// A face the kernel cannot draft, as the operation's error: a pull in the neutral plane is
-/// the draft's own argument ([`Error::Argument`]); a cone that would close within the face or a
-/// neutral plane at or past its apex is a geometric refusal ([`Error::OffsetRefused`]); any other
-/// refusal names what the face is ([`Error::Unsupported`]).
+/// the draft's own argument ([`Error::Argument`]); a cone that would close within the face, a
+/// neutral plane at or past its apex, and a plane's draft angle past what its hinge or a right
+/// angle allows (naming the largest the face can turn by) are geometric refusals
+/// ([`Error::OffsetRefused`]); any other refusal names what the face is
+/// ([`Error::Unsupported`]).
 fn draft_refused(r: DraftRefusal) -> Error {
     match r {
         DraftRefusal::PullInNeutralPlane => Error::Argument,
@@ -1969,19 +2055,24 @@ fn draft_refused(r: DraftRefusal) -> Error {
         DraftRefusal::NotPlaneOrCone => {
             Error::Unsupported("a drafted face is neither a plane nor a cone or cylinder")
         }
-        DraftRefusal::PlaneAcrossPull => {
-            Error::Unsupported("a drafted plane is not parallel to the pull")
-        }
+        DraftRefusal::PlaneAcrossPull => Error::Unsupported(
+            "a drafted plane is square to the pull: a top or floor has no side to lean",
+        ),
         DraftRefusal::PlaneParallelToNeutral => Error::Unsupported(
             "a drafted plane is parallel, or too near parallel, to the neutral plane: it has no \
              line on it to turn about",
         ),
+        DraftRefusal::LeanPastSquare { largest } => Error::OffsetRefused {
+            face: None,
+            why: OffsetRefusal::DraftLeansPastSquare { largest },
+        },
         DraftRefusal::HingeAlongPull => {
             Error::Unsupported("a drafted plane meets the neutral plane along the pull")
         }
-        DraftRefusal::AngleBeyondHinge => Error::Unsupported(
-            "a drafted plane's line on the neutral plane is too near the pull for the draft angle",
-        ),
+        DraftRefusal::AngleBeyondHinge { largest } => Error::OffsetRefused {
+            face: None,
+            why: OffsetRefusal::DraftBeyondHinge { largest },
+        },
         DraftRefusal::AxisNotAlongPull => {
             Error::Unsupported("a drafted cone or cylinder's axis is not along the pull")
         }
@@ -2009,13 +2100,14 @@ fn draft_refused(r: DraftRefusal) -> Error {
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's
 /// [`Order`]) drafted by `angle` radians about the neutral plane through `neutral_origin` with
 /// normal `neutral_normal`, so that they lean in going along `pull` (a negative angle leans
-/// them out): a plane parallel to the pull turns about the line where it meets the neutral
-/// plane, a cone or cylinder about the pull about its circle on it ([`draft_surfaces`]), and the
-/// faces around them are extended or trimmed to meet them. The tangent blends on the drafted
-/// faces follow them, as they follow [`offset_faces`]: taken off, the faces drafted, put back at
-/// their sizes ([`OffsetFacesExecutive::move_onto`]). A round drafted with the two flat walls it
-/// is tangent to, whose radius reaches zero within the walls, ends in its cone's apex, and the
-/// walls meet in a sharp edge from there on (solidcraft#37939).
+/// them out): a plane not square to the pull turns about the line where it meets the neutral
+/// plane, the angle added to its own lean, a cone or cylinder about the pull about its circle
+/// on it ([`draft_surfaces`]), and the faces around them are extended or trimmed to meet them.
+/// The tangent blends on the drafted faces follow them, as they follow [`offset_faces`]: taken
+/// off, the faces drafted, put back at their sizes ([`OffsetFacesExecutive::move_onto`]). A
+/// round drafted with the two flat walls it is tangent to, whose radius reaches zero within the
+/// walls, ends in its cone's apex, and the walls meet in a sharp edge from there on
+/// (solidcraft#37939).
 ///
 /// # Errors
 /// [`Error::Argument`] for a neutral normal or pull not finite or not longer than 1e-12 (the

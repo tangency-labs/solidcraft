@@ -171,10 +171,10 @@ thread_local! {
     static ANCHOR: RefCell<Option<(u64, u64, Pos2)>> = const { RefCell::new(None) };
 }
 
-/// Whether the open window is under `p`: the wheel there steps its value, so the camera under it
-/// does not zoom (navigation asks).
+/// The window normally owns the wheel. In Focused only, the field registers its own
+/// rectangle with `value_step`, leaving the rest of the window to camera navigation.
 pub(crate) fn covers(ctx: &egui::Context, p: Pos2) -> bool {
-    super::editing() && ctx.memory(|m| m.area_rect(egui::Id::unique(AREA))).is_some_and(|r| r.contains(p))
+    super::editing() && !crate::value_step::focused_only(ctx) && ctx.memory(|m| m.area_rect(egui::Id::unique(AREA))).is_some_and(|r| r.contains(p))
 }
 
 /// Forget the worked-out value (the edit closed).
@@ -434,7 +434,14 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     by += ui.input(crate::value_step::key_tenths) as f64 / 10.0;
                 }
                 let wheel = id.with("dimwin_wheel");
-                if ui.rect_contains_pointer(row) {
+                // The dimension window also steps independently of the general stepping switch.
+                let wheel_over = if crate::value_step::focused_only(ctx) {
+                    crate::value_step::note_wheel_target(ctx, r.id, r.rect);
+                    r.has_focus() && r.hovered()
+                } else {
+                    ui.rect_contains_pointer(row)
+                };
+                if wheel_over {
                     by += crate::value_step::wheel_tenths(ui, wheel) as f64 / 10.0;
                     crate::navigation::claim_wheel(ui.ctx());
                 } else {

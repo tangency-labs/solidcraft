@@ -1733,10 +1733,12 @@ pub fn decode_retained(bytes: &[u8], registry: &PanelRegistry, workspace: &Works
 /// lossless quarantine. Metadata expansion can fail at the existing caps; the
 /// original record remains available for retry and no live state is published.
 pub fn project_retained_record(bytes: &[u8], registry: &PanelRegistry, workspace: &WorkspaceId) -> PanelResult<LayoutEnvelope> {
-    let envelope = decode_retained(bytes, registry, workspace)?;
+    let mut envelope = decode_retained(bytes, registry, workspace)?;
     if envelope.layout.instances.iter().any(|instance| registry.get(&instance.kind).is_err()) {
         decode_inner(bytes, registry, workspace, false)
     } else {
+        // An older build may have saved a size that now lies in a gap between the admitted ones.
+        normalize_column_widths(&mut envelope.layout, registry)?;
         Ok(envelope)
     }
 }
