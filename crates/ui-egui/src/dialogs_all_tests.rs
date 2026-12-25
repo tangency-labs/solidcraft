@@ -714,6 +714,55 @@ fn new_fillet_opens_at_the_last_applied_radius_without_remember_dialog_values() 
     assert_ne!(shipped, "5 mm");
 }
 
+/// Allow acceptance of failed features (#34504): with it on, OK in a fillet's Edit Feature window
+/// stays enabled while the preview fails, and keeps the edit with the fillet in its failed state,
+/// saying so; off, OK is refused and the design stays as it was.
+#[test]
+fn ok_keeps_a_failing_fillet_only_with_allow_acceptance_of_failed_features() {
+    for keep in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let id = h.app.run("solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2})).unwrap()["feature"].as_u64().unwrap();
+        h.app.preferences.accept_failed_features = keep;
+        h.app.edit_feature(id);
+        h.frames(2);
+        let Some(Kind::Fillet { radius, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a fillet window") };
+        *radius = "100 mm".into();
+        for _ in 0..500 {
+            if h.app.preview.error.is_some() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(h.app.preview.error.is_some(), "the preview fails");
+        let before = h.app.session.doc.clone();
+        // Off, OK is disabled: the click does nothing.
+        let _ = h.step(&json!({"widget": "OK"}));
+        for _ in 0..500 {
+            if h.app.dialog.is_none() && h.app.applying.is_none() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if keep {
+            assert!(h.app.dialog.is_none(), "OK applies: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            assert_ne!(h.app.session.doc, before, "the edit is kept");
+            assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_some()), "the fillet is kept failing");
+            assert!(
+                h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("Feature kept, though it fails: ")),
+                "{:?}",
+                h.app.status
+            );
+        } else {
+            assert!(h.app.dialog.is_some(), "off, OK applies nothing");
+            assert_eq!(h.app.session.doc, before, "off, the design stays as it was");
+        }
+    }
+}
+
 fn fixture() -> Harness {
     let mut h = Harness::new();
     for (name, x) in [("A", 0), ("B", 30), ("C", 60), ("D", 90)] {
@@ -3684,6 +3733,25 @@ fn offset_face_dialog_moves_the_body_clicked_where_two_bodies_touch_flush() {
     assert!((volume("Big") - 24000.0).abs() < 1e-6, "{}", volume("Big"));
 }
 
+/// #38788: a face picked before its body was hidden is not taken, and faces of two bodies are
+/// refused by naming the bodies.
+#[test]
+fn offset_face_dialog_leaves_hidden_picks_and_names_several_bodies() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "A"})).unwrap();
+    h.app
+        .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body", "body_name": "B"}))
+        .unwrap();
+    let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: Vec3::ZERO };
+    h.app.session.selection = vec![face("A"), face("B")];
+    let d = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), "The faces are on A, B. Pick faces of one body.");
+    h.app.run("browser.visibility", json!({"items": ["B"], "visible": false})).unwrap();
+    h.app.session.selection = vec![face("A"), face("B")];
+    let d = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["body"], "A");
+}
+
 /// Mouse hits on curved faces are triangle points. The dialog keeps their face identity so
 /// neither name capture nor evaluation asks the approximate point to pick another face.
 #[test]
@@ -6560,7 +6628,7 @@ fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
     let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
     let params_for = |h: &Harness, path: Vec<u64>| {
         let mut p = json!({});
-        crate::dialogs::pattern_objects(&h.app.session, &[Sel::Occurrence { path }], false, &mut p);
+        crate::dialogs::pattern_objects(&h.app.session, &[Sel::Occurrence { path }], None, &mut p);
         p
     };
     let p = params_for(&h, vec![first]);
@@ -6605,6 +6673,51 @@ fn the_placed_once_note_follows_the_active_components_frame() {
     assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &first_only), "a part's first placement is sent by name");
 }
 
+/// #34928: editing a pattern of two placements of one part, with the second placement taken out
+/// of its window, sends the placement left (`occurrences`), so the pattern then copies only it.
+/// Before, OK sent the part's name (`components: ["Peg"]`), the same as with both placements in,
+/// and the engine kept copying both. A pattern of a part's first placement, copied from no
+/// placement it names, is still sent by the part's name.
+#[test]
+fn editing_a_pattern_of_two_placements_sends_the_placements_left() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let second = h.app.run("occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let made = h
+        .app
+        .run("solid.pattern.rectangular", json!({"occurrences": [[first], [second]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"}))
+        .unwrap();
+    let id = made["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {made}"));
+    let copies = |h: &Harness| match h.app.session.doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
+        _ => Vec::new(),
+    };
+    let before = copies(&h);
+    assert_eq!(before.len(), 4, "{made}");
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![first] }, Sel::Occurrence { path: vec![second] }]);
+    d.inputs[0].items.truncate(1);
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_eq!(params["occurrences"], json!([[first]]), "{params}");
+    assert!(params.get("components").is_none(), "{params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(copies(&h), before[..2], "only the first placement's copies are left");
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == second), "the second placement itself stays");
+
+    // A pattern of the first placement alone, by the part's name, is still edited by name.
+    h.app.run("solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 30, "name": "Up"})).unwrap();
+    let up = h.app.session.doc.features.iter().find(|f| f.name == "Up").map(|f| f.id).unwrap();
+    let d = crate::dialogs::for_feature(&h.app, up, None).unwrap();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].1["params"]["components"], json!(["Peg"]), "{}", commands[0].1);
+}
+
 /// #35218: the Pattern window does not say a placement inside a subassembly's first placement is
 /// placed once, as the engine now keeps a pattern of it; in the subassembly's second placement it
 /// still is.
@@ -6624,7 +6737,7 @@ fn the_placed_once_note_is_not_shown_for_a_placement_in_a_subassembly() {
 }
 
 /// #35218: a pattern of a placement inside a subassembly, opened for editing, shows that placement
-/// by its whole path, so a Quantity change sends its component and places the copies again.
+/// by its whole path, so a Quantity change sends that placement (#34928) and keeps its component.
 /// Before, the window showed it by its own id alone, which names no placement from the root: OK
 /// sent `components: []`.
 #[test]

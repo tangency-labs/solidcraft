@@ -35830,6 +35830,73 @@ fn a_legs_foot_round_on_a_ball_is_trimmed_by_the_wall_past_the_balls_rim() {
     }
 }
 
+/// The same past the rim of a hole: the foot of a rod in a round bore, whose contact line on the
+/// bore's wall runs past the plate's top. The top carried on across the bore trims the round.
+/// Both ways round the rim run outside the top's face there, so the way that closes the round is
+/// told by the blended edge's side.
+///
+/// The plate is 60 x 60 x 20 with a bore of radius B = 15 about z through its middle, and the rod
+/// of radius a = 3 lies along y at x = 0, z = 16, so the plate's top is h = 4 above its axis. The
+/// contact line reaches the top at 3 + r = 4, r = 1.
+///
+/// The volume the round adds is an integral, worked out outside the kernel, with z from the rod's
+/// axis. A rolling ball touches the bore's wall from inside and the rod, so its centre is
+/// `G(p) = ((a + r) cos p, sqrt((B - r)^2 - (a + r)^2 cos^2 p), (a + r) sin p)`. Seen along the
+/// rod its contact with the wall is on the ellipse of half axes `(a + r) B / (B - r)` in x and
+/// `a + r` in z. Along y at (x, z), outside the rod and inside the ellipse, the round reaches
+/// from the wall, `sqrt(B^2 - x^2)`, in to the first ball, the largest over p of
+/// `G_y(p) + sqrt(r^2 - d(p)^2)` with d(p) the distance in x and z from (x, z) to G(p). The
+/// integral over the part below z = h, in polar coordinates about the rod's axis (24 Gauss points
+/// in t with rho = a + (its end - a) t^2, by 360 steps of the angle, and the same with 720, equal
+/// to six decimals): 14.654976, 28.102285 and 47.383362 for r = 1.5, 2.0 and 2.5. Without the top
+/// it is 14.684349, 28.372714 and 48.352438.
+#[test]
+fn a_rods_foot_round_in_a_bore_is_trimmed_by_the_top_past_the_bores_rim() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    for (radius, added) in [(1.5, 14.654_976), (2.0, 28.102_285), (2.5, 47.383_362)] {
+        let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 20.0]).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -1.0], 15.0, 22.0).unwrap();
+        let bored = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let rod = make_cylinder([0.0; 3], 3.0, 40.0).unwrap();
+        // z to +y, y to -z, then to (0, -20, 16): the rod's axis along +y
+        rod.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, -20.0, 16.0, 1.0],
+        ])
+        .unwrap();
+        let body = boolean(bored, rod, BooleanOp::Union).unwrap().unwrap();
+        let foot = edge_at(&body, [0.0, 15.0, 19.0]);
+        let before = volume(&body);
+        blend(
+            &body,
+            Blend::Round,
+            &[foot],
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("r = {radius}: the round does not build: {e:?}"));
+        assert_eq!(body.solid_count().unwrap(), 1, "r = {radius}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r = {radius}: {report}");
+        let (_, top) = body.bounds().unwrap();
+        assert!(
+            top[2] <= 20.0 + 1e-9,
+            "r = {radius}: the body rises to {top:?}"
+        );
+        let v = volume(&body) - before;
+        assert!(
+            (v - added).abs() <= 1e-3,
+            "r = {radius}: the round adds {v}, not {added}"
+        );
+    }
+}
+
 /// tangency-labs/solidcore#3314 (T-391): a block 100 x 100 x 50 with a slot cut from its top
 /// (x 40..60, 20 deep), whose front edge of the slot's floor has a 30 mm round down to the
 /// block's bottom, then a 5 mm round along the block's bottom front edge. That edge runs on
