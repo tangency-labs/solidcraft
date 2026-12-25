@@ -163,6 +163,26 @@ fn a_round_top_moved_far_up_stays_as_wide_as_its_wall() {
     }
 }
 
+/// A spline top that bulges out past both walls (18 wide on a wall 16 wide) and crosses their planes
+/// again higher up, moved down (#39008). Past half that height, the upper crossings of the moved top
+/// are nearer to the old edges than its own: the wall took those and lost the bulge, 117.56 mm³
+/// too little for 5 mm. Each move takes the wall's section times the step.
+#[test]
+fn a_round_top_wider_than_its_wall_keeps_its_bulge_when_moved_down() {
+    for down in [1.0, 5.0, 7.0] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Q"}));
+        run(&mut s, "sketch.line", json!({"points": [[-8, 60], [-8, 0], [8, 0], [8, 60]]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[8, 60], [9, 66], [0, 72], [-9, 66], [-8, 60]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 10, "body_name": "Wall"}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.transform_face", json!({"body": "Wall", "face": [0, 72, 5], "translate": [0, -down, 0]}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{down}: {:?}", s.model.results);
+        assert!(rel(volume(&mut s), before - 160.0 * down) < 1e-9, "{down}: {} not {}", volume(&mut s), before - 160.0 * down);
+    }
+}
+
 /// `transform-face-round-top-bulb-0.71.0.sc`, saved by SolidCraft 0.71.0 (`solidcraft-cli run
 /// --save`): that wall with its top moved up 5, which 0.71.0 made 111.232 mm³ too large, the two
 /// parts of the cylinder outside the walls (#39008). It opens as saved, the rebuild says the wall
