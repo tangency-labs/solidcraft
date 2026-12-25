@@ -697,6 +697,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             for said in notes.iter().filter_map(tangent_bends) {
                 append_warning(warning, said);
             }
+            // Nor a sheet that a side of this one lay on and no longer does (#37159).
+            for beside in sheets_beside(doc, st, &mb) {
+                if let Some(part) = kernel::side_parted(sheet, &edges, &out, &beside.body)? {
+                    append_warning(warning, side_comes_away(&part, body, &beside.name));
+                }
+            }
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };
             }
@@ -3452,6 +3458,34 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .into_iter()
         .map(|f| kernel::Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
         .collect())
+}
+
+/// The other sheets kept in the frame of the sheet `of` (in its component, moved as it is), which
+/// a side of it may lie on: they are read as they are. The feature's placement key reads the same
+/// ones ([`crate::eval`], `placement_digest`).
+pub(super) fn sheets_beside<'a>(doc: &Document, st: &'a ModelState, of: &ModelBody) -> Vec<&'a ModelBody> {
+    let component = doc.model_body_component(of);
+    st.bodies
+        .iter()
+        .filter(|b| b.name != of.name && doc.model_body_component(b) == component && b.body.is_surface())
+        .filter(|b| matches!(shown_from(doc, of, b, false), Ok(None)))
+        .collect()
+}
+
+/// What Surface Extend says where the extended sheet `sheet` has come away from the sheet
+/// `beside` that a side of it lay on ([`kernel::side_parted`], #37159): where, to a thousandth of a mm, and
+/// what to do if the two should stay together. The extension is built as asked.
+fn side_comes_away(part: &kernel::SidePart, sheet: &str, beside: &str) -> String {
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    let gap = if part.gap < 0.001 { "less than 0.001".to_string() } else { mm(part.gap) };
+    let at = part.at;
+    format!(
+        "`{sheet}` no longer meets `{beside}` along its extended side: at [{}, {}, {}] it is {gap} mm away. \
+         To keep them together, extend `{sheet}` before it is trimmed to `{beside}`",
+        mm(at.x),
+        mm(at.y),
+        mm(at.z)
+    )
 }
 
 /// What a Surface Extend says of a tangent extension that could not run off flat and follows
