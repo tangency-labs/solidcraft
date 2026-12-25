@@ -69,7 +69,12 @@ struct Row<'a> {
 impl Host<'_> {
     /// What is on the plane, in `annotation.list`'s order.
     fn records(&self) -> impl Iterator<Item = Record<'_>> {
-        self.dimensions().map(Record::Dimension).chain(self.plane.datums.iter().map(Record::Datum)).chain(self.plane.frames.iter().map(Record::Frame))
+        self.dimensions().map(Record::Dimension).chain(self.controlled())
+    }
+
+    /// The plane's datum features and frames: what is on something, a dimension too.
+    fn controlled(&self) -> impl Iterator<Item = Record<'_>> {
+        self.plane.datums.iter().map(Record::Datum).chain(self.plane.frames.iter().map(Record::Frame))
     }
 
     /// The dimensions the plane was saved with, also one on an edge that is gone from a projected face.
@@ -474,8 +479,8 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
                 content.notes.push("it runs between two places and one of them isn't found, so what it measured isn't known".to_owned());
             }
             dimension = Some(content);
-            used_by = (row.host.records())
-                .filter(|other| other.controls().is_some() && other.constraint() == Some(&c.id))
+            used_by = (row.host.controlled())
+                .filter(|other| other.constraint() == Some(&c.id))
                 .map(|record| Row { host: row.host, record, through: Vec::new() }.id())
                 .collect();
         }
