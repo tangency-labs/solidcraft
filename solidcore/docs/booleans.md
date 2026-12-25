@@ -1282,8 +1282,8 @@ What the port does today:
   off each other's sides, passed for crossing planes from 40 high (#38927). So where the radial
   sector reads the two planes as one surface (under 0.001° apart, their faces nowhere parting by
   the coincidence tolerance) and the strip lies on one side of the other plane, it is a strip
-  only if the planes cross through both faces, in an edge the intersection made between two
-  pieces of each. Where that line is an edge a body already had (the walls' common corner), the
+  only if the planes cross at a line that both bodies run on past in the same plane, as they do
+  at an edge the intersection made. Where a body ends or turns there (the walls' common corner), the
   pair is the coincident case of §5 (`two_walls_meeting_at_a_rounded_corner`). The two faces must
   also bound their bodies on the same side (outward normals within a quarter turn), so that each
   body runs on into the other past the strip, as

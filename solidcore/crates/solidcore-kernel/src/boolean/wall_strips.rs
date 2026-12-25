@@ -114,7 +114,7 @@
 //! tolerance across both faces' box (the sine of their angle times its diagonal): they part
 //! nowhere either face reaches (two ribs' sides drawn at one angle from rounded points, 1.3e-7
 //! rad apart, which taken for strips lost the ring's rib side from a union). So are two that the
-//! radial sector reads as one surface and that cross in no edge the intersection made
+//! radial sector reads as one surface and that cross at no line both bodies run on past
 //! ([`crosses_through`]): two walls sharing a corner, each one's end within the tolerance of the
 //! other's side at any height (#38927). And the two faces
 //! must bound their bodies on the same side (outward normals within a quarter turn): each body
@@ -731,8 +731,9 @@ fn plane_strip_witness(
         }
         // the radial sector reads both faces as one surface at the strip's edges (two planes
         // this near parallel whose faces nowhere part by the coincidence tolerance): a strip
-        // only where the planes cross through both faces, in an edge the intersection made.
-        // Where that line is an edge either body had, it made none and the pair is coincident
+        // only where the planes cross at a line both bodies run on past in the same plane, as at an
+        // edge the intersection made (a seam a body already had there passes too, and is taken
+        // as before). Where a body ends or turns at that line, the pair is coincident
         // (docs/booleans.md §5), which the sector decides for both faces alike (two walls' ends
         // 2.5e-6 off each other's sides, #38927). A face with corners past the plane on both
         // sides has no crossing among its edges, and is classified as before.
