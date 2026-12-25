@@ -2467,6 +2467,8 @@ fn join_of_two_overlapping_rings_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod leaning_walls_joined_saved;
+
 /// A disc with a lobe on its rim, patterned six times about its centre: every copy shares the
 /// whole disc with the target, and joining them was refused as too much contact work (#1029).
 #[test]
@@ -2563,6 +2565,7 @@ mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
 mod loft_spacing;
+mod loose_hole_rim_join_refused_saved;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
 mod midsurface_stepped_wall_saved;
@@ -15372,6 +15375,29 @@ fn fillet_edge_removed_by_a_larger_overflowing_round_is_noted() {
     let id = out["feature"].as_u64().unwrap();
     let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
     assert_eq!(warning, "the edge at (0, 0, 10) was removed by the larger round, so it is not rounded");
+}
+
+/// The same block and picks with the other sections (#37674). Each still meets the 20 mm front
+/// face above its top (a curvature-continuous or a corner-G2 round of 21 has the circular round's
+/// contact lines, 21 from the edge; a chord of 21 sqrt(2) across a right angle is 21 from the edge
+/// too), so the upright is gone in all of them, and the feature says so.
+#[test]
+fn fillet_edge_removed_by_a_larger_overflowing_round_is_noted_for_every_section() {
+    for options in [
+        json!({"type": "chord", "radius": 21.0 * std::f64::consts::SQRT_2}),
+        json!({"type": "curvature", "radius": 21}),
+        json!({"corner": "g2", "radius": 21}),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20}));
+        let mut params = options.clone();
+        params["edges"] = json!([[25, 0, 0], [0, 0, 10]]);
+        params["tangent_chain"] = json!(false);
+        let out = run(&mut s, "solid.fillet", params);
+        let id = out["feature"].as_u64().unwrap();
+        let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning, "the edge at (0, 0, 10) was removed by the larger round, so it is not rounded", "{options}");
+    }
 }
 
 /// #16768: a 50 x 35 x 5 plate with a boss 1 mm high, a circular segment (a chord on y = 5.5 and

@@ -284,7 +284,10 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   (`CLASSIFY_RAYS`). `bp2::ray_fire_with_bbox_and_solver` (`topology/brep/p2.rs`) solves the ray
   against the body's cache trees (`SolverOperation::Rayfire`), takes the closest hit and, among hits
   at the same distance, the one of lowest dimension (a vertex before an edge before a face), and
-  classifies the start point by stepping back from the hit along the ray (`local_curve_sector`). A hit
+  classifies the start point by stepping back from the hit along the ray (`local_curve_sector`). A face
+  hit within the body's tolerance of the face's boundary is taken for a hit on that edge or vertex:
+  the ray may pass the edge farther off than its own tolerance (1e-12 here), and near enough for the
+  solve to take it for meeting one of the edge's faces and not the other. A hit
   closer than `EFF_ZERO (1 + max |start|)` fails that ray, and the next direction is tried. So does a
   ray that grazes the curved edge it hits (`ray_grazes_edge`), and one that reaches the edge it hits
   in the surface of one of the edge's faces (`QueryFailure::RayAlongFace`): stepping back from the
@@ -976,6 +979,17 @@ lies in the vertex's ball (4.3e-5) or within 1.6e-5 of its half of the edge, and
 Read with the tolerance the vertex had when the circle was asked (1e-5), the two halves were
 second edges and the two slivers of the box face between them (5.5e-10 each) faces of the
 intersection and the difference, whose edges the face check takes for coincident.
+
+An edge stands for one edge of the other operand. A plate's hole rim can be a spline up to 2.3e-3
+off the hole's cylinder, within the rim's own tolerance, and a prism raised from the plate's top
+then has that same spline as its rim. The two rims are one edge. Where the spline runs inside the
+cylinder, the circle the cylinder cuts in the prism's end face also lies in that face. It is within
+the tolerance of the plate's rim, but not of the prism's, which is tighter, so it was imprinted
+beside the prism's rim, and the plate's rim was asked to stand for both. A curve that runs along an
+edge of one operand, in a face of the other that has an edge the first is defined as between the
+same two points, is now that edge, where the two are proved together within the face's or the
+curve's tolerance plus the larger of the two edges' (`mate_of_own_edge_in_face`,
+`proto_topology/p2.rs`). Both edges get that larger tolerance when they are related.
 
 **An edge in a face, off it by more than the zone tolerance.** An edge of one operand can lie in
 a face of the other within its own tolerance but further than the system zone tolerance from it:

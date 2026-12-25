@@ -12860,21 +12860,32 @@ mod drafts {
         .unwrap();
         let v = ABC - 2000.0 * TAN_OBLIQUE;
         assert!(rel(volume(&b), v) < 1e-9, "{} {v}", volume(&b));
-        // a draft steeper than the hinge allows (sin 10 degrees > 0.141) is a typed refusal
+        // a draft steeper than the hinge allows (sin 10 degrees > 0.141 / |N|) is a typed
+        // refusal naming the hinge's angle to the pull as the largest the face can turn by
         let b = block();
         let o = order(&b);
-        assert!(matches!(
-            draft(
-                &b,
-                &o,
-                &[side(&b, &o, 0, 30.0)],
-                [0.0; 3],
-                [0.0, 0.99, 0.141],
-                Z,
-                TEN
-            ),
-            Err(Error::Unsupported(_))
-        ));
+        let refused = draft(
+            &b,
+            &o,
+            &[side(&b, &o, 0, 30.0)],
+            [0.0; 3],
+            [0.0, 0.99, 0.141],
+            Z,
+            TEN,
+        );
+        let Err(Error::OffsetRefused {
+            why: crate::OffsetRefusal::DraftBeyondHinge { largest },
+            ..
+        }) = refused
+        else {
+            panic!("10 degrees is past the hinge: {refused:?}")
+        };
+        // asin(0.141 / |(0, 0.99, 0.141)|), the hinge's angle to the pull
+        let alpha = 0.141_472_786_492_157_6;
+        assert!(
+            largest < alpha && alpha - largest < 1e-13,
+            "{largest} {alpha}"
+        );
     }
 
     /// A cylinder along the pull, R 5, h 10, drafted 0.1 about its bottom, leaning in: the
