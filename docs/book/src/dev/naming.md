@@ -86,7 +86,7 @@ their face by place; Update Links warns about joints that do.
 
 A body made by an operation that does not report history yet (some kernel paths return none; see
 the kernel's handoff lists, and the doc features that do not compose it yet: sheet metal, plastic
-and surface features, emboss, rib, replace face, the faceted thread cut), or a face whose role
+and most surface features, emboss, rib, replace face, the faceted thread cut), or a face whose role
 is not known exactly (a loft's sides, a coil's or pipe's generated profile, a hole's tool), is
 named the old way, from geometry, and its names are marked **unverified** (`model.faces` reports
 `exact: false`). A reference that resolves through an unverified name while its stored point no
