@@ -1159,10 +1159,9 @@ pub enum ScaleAbout {
     /// (a flat face's middle, a hole's or shaft's round end), found by its reference.
     Pick {
         at: GeoRef,
-        /// The construction point or the middle of an edge `at` stands where its own part is placed,
-        /// and is taken from there into the bodies' part (#39319). A Scale saved without it reads the
-        /// point's coordinates as the bodies' own, which is another place when the two parts are
-        /// placed apart.
+        /// The point of `at` stands where its own part is placed, and is taken from there into the
+        /// bodies' part (#39319, #40625). A Scale saved without it reads the point's coordinates as
+        /// the bodies' own, which is another place when the two parts are placed apart.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         placed: bool,
     },

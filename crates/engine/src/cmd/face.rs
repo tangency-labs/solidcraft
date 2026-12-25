@@ -193,6 +193,17 @@ pub(super) fn faces_body(s: &Session, p: &Value, refs: &[Value], points: &[Vec3]
     FacesBody { body: found, tie: None }
 }
 
+/// The frame of the part whose faces a command works on, as the model shows it: the first face's,
+/// from the placement it was picked on, or from the body with the face when it is given by name.
+/// `None` when the command did not pick it on a placed model.
+pub(super) fn faces_frame(s: &Session, p: &Value, refs: &[Value], points: &[Vec3]) -> Option<solidcraft_doc::Mat> {
+    let Some(name) = refs.first()?.as_str() else { return crate::frames::picked_frame(*points.first()?) };
+    let st = s.model.state();
+    let hit = solidcraft_doc::naming::locate_one(&st, str_(p, "body"), name).ok()?;
+    let body = &st.bodies.get(hit.body)?.name;
+    s.body_frames().iter().find(|(world, own, _)| world == body || own == body).map(|(.., frame)| *frame)
+}
+
 /// The bodies whose exact boundary holds `p`, in model order. A pick of the running command
 /// that was resolved against the placed model names its bodies, as for [`face_at_in`] (#419).
 /// A body's exact box, grown by a micrometre, skips bodies away from the point before the

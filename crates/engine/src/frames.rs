@@ -223,7 +223,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
         }
         // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot; a
-        // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for.
+        // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for
+        // (the Scale takes it from there into its bodies' frame when it is made).
         "solid.scale" => &[("origin", Moved), ("about", Picks), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
         // A pattern of faces. Its directions and axes stay in the world for `to_active_frame`
@@ -1426,7 +1427,13 @@ pub(crate) fn picked_nth(point: Vec3, nth: usize) -> Option<Vec<String>> {
 /// The frame the running command's pick seen at `point` was taken into, when it was picked on a
 /// face: other world points that go with the pick (a hole's To Object point) go into it too.
 pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
-    PICKS.with(|picks| picks.borrow().iter().find(|p| p.local == point && !p.bodies.is_empty()).map(|p| p.frame))
+    picked_frame_nth(point, 0)
+}
+
+/// [`picked_frame`] for the running command's `nth` pick seen at `point` (counting from 0): two picks
+/// on parts placed apart can be the same point in their own frames.
+pub(crate) fn picked_frame_nth(point: Vec3, nth: usize) -> Option<Mat> {
+    PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).filter(|p| !p.bodies.is_empty()).map(|p| p.frame))
 }
 
 /// Where the running command's `nth` pick seen at `point` was picked (counting from 0: two picks
@@ -2549,6 +2556,12 @@ fn map_local_with_input(
                     Some(Value::Array(
                         faces.iter().zip(bodies).map(|(face, name)| m.picks(face, name.as_str()).unwrap_or_else(|| face.clone())).collect(),
                     ))
+                }
+                // A point to scale about given by its place alone is no pick on a part: it stays
+                // where it is, in the frame of the bodies, as `origin` does.
+                Picks if id == "solid.scale" && v.get("point").is_some() => {
+                    let frame = m.first.unwrap_or(m.f.active);
+                    m.limit_point(v, Some(frame), None)
                 }
                 Picks => m.picks(v, body.as_deref()),
                 ToolPicks => m.picks(v, obj.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str)),
