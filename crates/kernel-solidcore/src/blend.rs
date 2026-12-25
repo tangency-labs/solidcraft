@@ -16,6 +16,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
+use solidcraft_kernel_api::picks::{EdgeBeside, EdgeSought};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -2199,6 +2200,146 @@ fn face_singled_out(ops: &solidcore_ops::Body, order: &solidcore_ops::Order, e: 
 /// edge (a cylinder's seam at its rim), the sharp edge. Picks that find no edge are refused.
 pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     crate::blend_smlib::picked_edges(body, picks).map(|(edges, _)| edges)
+}
+
+/// The least cosine between the direction an edge runs in and the one sought for the two to run
+/// the same way ([`blend_edges_along`]): 30 degrees. An edge that crosses the one sought, as the
+/// arc at the end of a round crosses the corner it rounded, is far past it. A rim moved off its
+/// own hole's axis turns by less while it is moved by no more than half its radius.
+const SAME_WAY: f64 = 0.866_025_403_784_438_6;
+
+/// The same for an edge that lies beside the point sought and is the nearest one there: 60 degrees.
+/// A boss that stands turned has its edge there; the edges that end at the copied one's corner
+/// cross it at a right angle.
+const TURNED: f64 = 0.5;
+
+/// The least cosine for the two sides of a chamfer to run alike ([`left_by_a_chamfer`]): 10 degrees,
+/// as one that widens has them.
+const ALONG: f64 = 0.984_807_753_012_208;
+
+/// The edge a copied blend takes for each edge of `sought`, and the point to blend it at. That is
+/// the edge [`blend_edges`] takes at the point sought, blended there, where it runs through that
+/// point and the same way. Otherwise it is the edge nearest across it, its line or circle
+/// continued past its ends, of the edges that are no seam and no smooth join, are within a blend's
+/// reach of a pick, and either:
+/// - lie beside the point and are turned from the copied edge by no more than [`TURNED`];
+/// - run the same way ([`SAME_WAY`]) and lie beside some of the copied edge, not wholly past its
+///   end, where the next edge along one line begins.
+///
+/// An edge that lies past its end from the point and runs on smoothly into one that lies beside it is
+/// left out: the round end of a short slot, near its straight side, is not another edge to choose.
+///
+/// Of edges along one line it is the nearer, and it is blended at its middle. `None` where there is
+/// no such edge, where two are equally near, and where the nearest one is what a chamfer left of
+/// the edge sought ([`left_by_a_chamfer`]). Picks near no edge at all are refused, as
+/// [`blend_edges`] refuses them.
+pub fn blend_edges_along(body: &Body, sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
+    let at: Vec<Vec3> = sought.iter().map(|s| s.at).collect();
+    let mut found = Vec::with_capacity(sought.len());
+    for (s, e) in sought.iter().zip(blend_edges(body, &at)?) {
+        found.push(if edge_runs_through(body, e, s)? { Some((e, s.at)) } else { None });
+    }
+    let missing: Vec<Vec3> = sought.iter().zip(&found).filter(|(_, f)| f.is_none()).map(|(s, _)| s.at).collect();
+    if missing.is_empty() {
+        return Ok(found);
+    }
+    let mut near = crate::blend_smlib::sharp_edges_near(body, &missing)?.into_iter();
+    for (s, slot) in sought.iter().zip(&mut found) {
+        if slot.is_none() {
+            *slot = nearest_across(body, &near.next().unwrap_or_default(), s)?;
+        }
+    }
+    Ok(found)
+}
+
+/// Whether edge `e` runs through the point sought, within the body's and that edge's tolerance and
+/// the rounding of moving it there, and the way sought.
+fn edge_runs_through(body: &Body, e: usize, s: &EdgeSought) -> Result<bool> {
+    let allowed = body.tolerance() + body.edge_tolerance(e).unwrap_or(0.0) + 1e-12 * (1.0 + s.at.len());
+    if crate::curvature_comb::edge_distance(body, e, s.at)?.is_none_or(|d| d > allowed) {
+        return Ok(false);
+    }
+    Ok(crate::curvature_comb::edge_beside(body, e, s.at)?.is_none_or(|b| same_way(&b, s)))
+}
+
+fn same_way(b: &EdgeBeside, s: &EdgeSought) -> bool {
+    within(b, s, SAME_WAY)
+}
+
+/// Whether the edge runs within the angle of cosine `least` of the way sought.
+fn within(b: &EdgeBeside, s: &EdgeSought, least: f64) -> bool {
+    s.along.is_none_or(|a| solidcore_ops::measure::directions_aligned(a.direction.into(), b.direction.into(), least, true))
+}
+
+/// Whether edge `e`, one of `among`, is a side of a chamfer that took the edge sought away: another
+/// edge runs along the far side of one of its faces, and the faces beyond the two meet at an angle
+/// nearer the copied edge's own than the faces of `e` do.
+fn left_by_a_chamfer(body: &Body, among: &[usize], e: usize, s: &EdgeSought) -> Result<bool> {
+    let Some(want) = s.along.and_then(|a| a.faces_turn) else { return Ok(false) };
+    let Some(sides) = crate::curvature_comb::edge_normals(body, e, s.at)? else { return Ok(false) };
+    let Some(own) = crate::curvature_comb::edge_beside(body, e, s.at)? else { return Ok(false) };
+    let Some(own_turn) = own.faces_turn else { return Ok(false) };
+    for &other in among.iter().filter(|o| **o != e) {
+        let Some(far) = crate::curvature_comb::edge_beside(body, other, s.at)? else { continue };
+        if !solidcore_ops::measure::directions_aligned(own.direction.into(), far.direction.into(), ALONG, true) {
+            continue;
+        }
+        let Some(others) = crate::curvature_comb::edge_normals(body, other, s.at)? else { continue };
+        for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            // face i of the one edge is face j of the other: the chamfer; the faces beyond it
+            let (Some((a, _)), Some((b, _))) = (sides.get(i), others.get(j)) else { continue };
+            let (Some((_, m)), Some((_, n))) = (sides.get(1 - i), others.get(1 - j)) else { continue };
+            if a == b && (m.dot(*n) - want).abs() < (own_turn - want).abs() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Of the edges `among`, the one [`blend_edges_along`] takes for `s`, with its middle.
+fn nearest_across(body: &Body, among: &[usize], s: &EdgeSought) -> Result<Option<(usize, Vec3)>> {
+    let tie = (body.size() * 1e-6).max(1e-6);
+    let mut fit: Vec<(usize, EdgeBeside)> = Vec::new();
+    for &e in among {
+        let Some(b) = crate::curvature_comb::edge_beside(body, e, s.at)? else { continue };
+        let takes = if b.past <= tie {
+            within(&b, s, TURNED)
+        } else {
+            same_way(&b, s) && s.along.and_then(|a| a.to_end).is_none_or(|end| b.past + tie < end)
+        };
+        if takes {
+            fit.push((e, b));
+        }
+    }
+    // An edge past its end that runs on smoothly from one beside the point is that one's next piece.
+    if fit.len() > 1 {
+        let mut next: Vec<usize> = Vec::new();
+        for &(e, _) in fit.iter().filter(|(_, b)| b.past <= tie) {
+            next.extend(chain_of(body, &[e], &[])?);
+        }
+        fit.retain(|(e, b)| b.past <= tie || !next.contains(e));
+    }
+    let Some(&(nearest, near)) = fit.iter().min_by(|a, b| a.1.across.total_cmp(&b.1.across)) else { return Ok(None) };
+    let (mut taken, mut past) = (nearest, near.past);
+    for &(e, b) in fit.iter().filter(|(e, _)| *e != nearest) {
+        // another piece of the nearest edge's own line or circle, else an edge of its own
+        let on_its_line = match crate::curvature_comb::edge_middle(body, e)? {
+            Some(middle) => crate::curvature_comb::edge_beside(body, nearest, middle)?.is_some_and(|m| m.across <= tie),
+            None => false,
+        };
+        if on_its_line {
+            if b.past < past {
+                (taken, past) = (e, b.past);
+            }
+        } else if b.across <= near.across + tie {
+            return Ok(None);
+        }
+    }
+    if left_by_a_chamfer(body, among, taken, s)? {
+        return Ok(None);
+    }
+    Ok(crate::curvature_comb::edge_middle(body, taken)?.map(|middle| (taken, middle)))
 }
 
 /// Whether each pick takes a smooth edge, as a blend takes it ([`blend_edges`]): its faces meet
