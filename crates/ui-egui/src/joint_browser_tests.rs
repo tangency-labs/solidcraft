@@ -1816,20 +1816,60 @@ fn an_annotation_is_dimmed_only_while_the_body_in_front_of_it_is_drawn() {
 
 /// The facets a hollow face is drawn with lie in front of the exact face its leader ends on, and do not
 /// hide that end: seen square on, at the bottom of a groove, the annotation is not dimmed (#39544).
+/// So it is on each placement of the part.
 #[test]
 fn an_annotation_in_a_groove_is_not_dimmed_by_the_grooves_own_facets() {
     let mut h = no_timeline();
+    let part = h.app.run("component.create", json!({"name": "Part"})).unwrap();
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
     // A round groove 6 mm deep along Y in the middle of the top, its axis in the top face.
     let groove = json!({"radius": 6, "height": 22, "base": [20, -1, 30], "axis": "Y", "operation": "cut", "targets": ["Block"]});
     h.app.run("solid.cylinder", groove).unwrap();
-    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "top"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let copy = json!({"occurrence": part["occurrence"], "translate": [50, 0, 0]});
+    let second = h.app.run("occurrence.copy", copy).unwrap()["occurrence"].as_u64().unwrap();
+    let plane = json!({"component": part["component"], "on": {"view": "top"}});
+    let plane = h.app.run("annotation.plane.add", plane).unwrap()["plane"].as_u64().unwrap();
     // 3° up its side, off the corners between facets, which lie on the exact face.
     let (across, down) = cad_geom::det::sin_cos(3f64.to_radians());
     let at = [20.0 + 6.0 * across, 10.0, 30.0 - 6.0 * down];
-    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [60, 30]})).unwrap();
+    let on_second = [at[0] + 50.0, at[1], at[2]];
+    for (face, x) in [(json!(at), 0), (json!({"point": on_second, "path": [second]}), 90)] {
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": [x, 40]})).unwrap();
+    }
     look(&mut h, "top");
-    assert_eq!(leader_sign(&h, solidcraft_theme::Tokens::get().text, at.into()), Some("triangle"), "in the full ink");
+    for at in [at, on_second] {
+        assert_eq!(leader_sign(&h, solidcraft_theme::Tokens::get().text, at.into()), Some("triangle"), "in the full ink at {at:?}");
+    }
+}
+
+/// #39544: a face is hidden by the same face of another placement of its part, however near. A sheet of
+/// 80 x 40 mm without a thickness and its copy 1 mm behind it: a face's own facets may be 1.07 mm in front
+/// of it (four times 0.3% of the sheet's 89.4 mm diagonal), so only which placement it is tells them apart.
+#[test]
+fn an_annotation_is_dimmed_behind_another_placement_of_its_part() {
+    let mut h = no_timeline();
+    let part = h.app.run("component.create", json!({"name": "Part"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Line"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [80, 0]], "ids": ["l1"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "Line", "curves": ["l1"], "distance": 40, "body_name": "Sheet"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let copy = json!({"occurrence": part["occurrence"], "translate": [0, 1, 0]});
+    let second = h.app.run("occurrence.copy", copy).unwrap()["occurrence"].as_u64().unwrap();
+    let plane = json!({"component": part["component"], "on": {"view": "front"}});
+    let plane = h.app.run("annotation.plane.add", plane).unwrap()["plane"].as_u64().unwrap();
+    let (on_first, on_second) = ([20.0, 0.0, 20.0], [60.0, 1.0, 20.0]);
+    for (face, x) in [(json!(on_first), 20), (json!({"point": on_second, "path": [second]}), 60)] {
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": [x, 60]})).unwrap();
+    }
+    let full = solidcraft_theme::Tokens::get().text;
+    let (shown, dimmed) = ([Some("triangle"), None], [None, Some("triangle")]);
+    for (view, expected) in [("front", [shown, dimmed]), ("back", [dimmed, shown])] {
+        look(&mut h, view);
+        let signs = [on_first, on_second].map(|at| [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, at.into())));
+        assert_eq!(signs, expected, "from the {view}");
+    }
 }
 
 /// The size of a model annotation's paper mm on screen: a floor that follows the UI scale (it is in

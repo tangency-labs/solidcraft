@@ -16561,10 +16561,10 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
 }
 
 /// Whether the model hides the sign painted over the 3D scene at `at`, a point of face `on` (its
-/// body's name and its index there) or of an edge, that reaches `reach` points round it. A sign is hidden
-/// when a body is in front of all of it: one on a face or an edge at the model's outline, half over
-/// the body and half beside it, is seen. Wireframe draws no faces, so nothing is hidden. None while a
-/// large body's pick index is still being built.
+/// body's name in the scene and its index there) or of an edge, that reaches `reach` points round it.
+/// A sign is hidden when a body is in front of all of it: one on a face or an edge at the model's
+/// outline, half over the body and half beside it, is seen. Wireframe draws no faces, so nothing is
+/// hidden. None while a large body's pick index is still being built.
 pub(crate) fn sign_covered(
     app: &SolveApp,
     proj: &Proj,
@@ -16586,8 +16586,9 @@ pub(crate) fn sign_covered(
 
 /// Whether a body the frame draws covers the point `at` along the view ray `o + d·t`: a nearer kept
 /// face, more than `slack` in front of it. `on` is the face `at` lies on, whose facets lie off its
-/// exact surface by up to the mesh's tolerance: those that near do not cover it. None while a large
-/// body's pick index is still being built, when `feedback` is given to ask for another frame.
+/// exact surface by up to the mesh's tolerance: those that near do not cover it, but the same face of
+/// another placement of the body does. None while a large body's pick index is still being built, when
+/// `feedback` is given to ask for another frame.
 fn ray_covered(
     app: &SolveApp,
     (o, d): (Vec3, Vec3),
@@ -16651,7 +16652,7 @@ fn ray_covered(
             return None;
         }
         // The face the point lies on, when it is this body's, and how near its facets may be.
-        let own = on.filter(|(body, _)| *body == b.definition_name()).map(|(_, face)| {
+        let own = on.filter(|(body, _)| *body == b.name).map(|(_, face)| {
             let size = bounds.get(i).map_or(0.0, |(_, bb)| bb.diagonal());
             (face, pick_slack(size))
         });

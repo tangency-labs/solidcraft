@@ -31,6 +31,7 @@ use egui::{Pos2, Rect, Stroke, pos2, vec2};
 use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::model_ref::ModelFace;
 use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self, Style};
@@ -91,7 +92,8 @@ pub(crate) struct Placed {
     on_face: bool,
     /// On a face: its normal at the leader's end, when it is known.
     normal: Option<Vec3>,
-    /// On a face that is found: its body's name and its index there.
+    /// On a face that is found: its body in the scene, in the placement it was picked in
+    /// ([`scene_body`]), and its index there.
     face: Option<(String, usize)>,
     /// On a size dimension: its annotation plane and the dimension.
     dimension: Option<(u64, String)>,
@@ -238,7 +240,9 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
                 _ => None,
             };
             let face = match controls {
-                ModelControls::Face { face, .. } => found.and_then(|f| f.face).map(|index| (face.body.clone(), index)),
+                ModelControls::Face { face, .. } => {
+                    found.and_then(|f| f.face).and_then(|index| scene_body(doc, &state, face).map(|body| (body, index)))
+                }
                 _ => None,
             };
             let shown = !plane.hidden && frame.is_some();
@@ -261,6 +265,17 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes) });
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
     worked
+}
+
+/// The scene's name of the body `face` is on, in the placement it was picked in: each placement of a
+/// component has bodies of its own there. Without a path it is the component's first placement, whose
+/// bodies keep their names.
+fn scene_body(doc: &Document, state: &ModelState, face: &ModelFace) -> Option<String> {
+    let body = state.body(&face.body)?;
+    if face.path.is_empty() {
+        return Some(face.body.clone());
+    }
+    Some(doc.world_body_name(state, &face.body, doc.model_body_component(body), &face.path))
 }
 
 /// Plane `f` of an annotation plane of `component` on a construction plane or a view, which is in
