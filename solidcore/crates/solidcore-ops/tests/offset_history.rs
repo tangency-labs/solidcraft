@@ -4,6 +4,7 @@
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
+    clippy::panic,
     clippy::disallowed_methods // the closed form's oracle, not ops geometry
 )]
 
@@ -145,6 +146,46 @@ fn a_shelled_rounded_block_s_inner_walls_are_its_faces_offsets() {
     assert_eq!(origins(&hist, Change::Generated), closed, "{hist:?}");
     let kept: Vec<FaceOrigin> = (0..10).map(FaceOrigin::Face).collect();
     assert_eq!(origins(&hist, Change::Kept), kept, "{hist:?}");
+}
+
+/// solidcraft#37123: a 70 x 70 x 9 plate with a hole of radius 3 about (-1.8, 3.3) running into a
+/// rectangular one, x 0 to 7 and y 0 to 6, shelled 4.1 open at its top. The hole's inset, of
+/// radius 7.1, is in two pieces, one left of the slot and one past its side y = 6: each is the
+/// offset of the hole's wall, and every other inner wall that of the face it was moved from.
+#[test]
+fn a_shelled_hole_s_wall_past_the_next_side_is_the_holes_offset() {
+    all_fixes();
+    let plate = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, 9.0]).unwrap();
+    let hole = make_cylinder([-1.8, 3.3, -1.0], 3.0, 11.0).unwrap();
+    let slot = make_box([0.0, 0.0, -1.0], [7.0, 6.0, 11.0]).unwrap();
+    let cut = |b: Body, tool: Body| boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let b = cut(cut(plate, hole), slot);
+    let flat = |s: &solidcore_record::brep::Surface| {
+        matches!(s, solidcore_record::brep::Surface::Plane { .. })
+    };
+    let (before, o) = b.to_record().unwrap();
+    let top = (0..o.faces.len())
+        .find(|&f| b.face_centroid(&o, f, 1e-8).unwrap().centroid[2] > 8.99)
+        .unwrap();
+    let hist = recorded(&b, &o, Made::Offset, || shell(&b, &o, &[top], -4.1)).unwrap();
+    let (after, _) = b.to_record().unwrap();
+    assert_eq!(hist.faces.len(), after.faces.len());
+    let mut pieces = 0;
+    for (f, made) in after.faces.iter().zip(&hist.faces) {
+        if made.change != Change::Generated {
+            continue;
+        }
+        let [FaceOrigin::OffsetOf(from)] = made.origins[..] else {
+            panic!("{made:?}");
+        };
+        assert_eq!(
+            flat(&f.surface),
+            flat(&before.faces[from].surface),
+            "{made:?}"
+        );
+        pieces += usize::from(!flat(&f.surface));
+    }
+    assert_eq!(pieces, 2, "{hist:?}");
 }
 
 /// A 10 × 10 square sheet thickened 1: volume 100. The sheet stays, its copy is its offset,

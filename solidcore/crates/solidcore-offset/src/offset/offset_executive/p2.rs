@@ -4738,6 +4738,7 @@ impl OffsetExecutive {
                 self.tangency_tol_degrees(),
                 &unmoved,
                 self.merge_results(),
+                &self.cut_after,
             )? {
                 self.collapsed_faces.push(id);
                 match eliminated {
@@ -6609,6 +6610,26 @@ fn run_shell_offset_closing(
         // Edges of the cavity may close on an opening's rim only; a closed shell has none,
         // so its cavity is built as that of a body drawn with planes.
         let rim_triangles = triangles && !open.is_empty();
+        // (not upstream, solidcraft#37123) a hole whose inset comes back out past the side next
+        // to the one it runs into
+        let parallel = crate::math::det::sin(
+            crate::offset::offset_geometry_creation::OffsetGeometryCreation::default_tangency_tol_radians(),
+        );
+        let past = super::past_side::pieces(kernel, &source, &open, t, parallel)?;
+        if !past.is_empty() {
+            if let Some(cavity) = super::past_side::cavity(
+                kernel,
+                &source,
+                options,
+                &open,
+                rim_triangles,
+                gaps,
+                past,
+                t,
+            )? {
+                return super::isolated::adopt(cavity, notifications);
+            }
+        }
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
         (was_clipped || joined || sharpened || seams || triangles || again).then_some((

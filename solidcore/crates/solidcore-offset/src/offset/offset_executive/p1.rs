@@ -261,6 +261,8 @@ pub struct OffsetExecutive {
 
     /// (not upstream, solidcraft#37182) Which gaps in the offset faces' loops are closed.
     pub(super) loop_gaps: super::step_gaps::LoopGaps,
+    /// The walls past whose next side a hole's inset is taken out once the cavity is made.
+    pub(super) cut_after: Vec<FaceId>,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -464,6 +466,7 @@ impl OffsetExecutive {
             shell_cavity: false,
 
             loop_gaps: super::step_gaps::LoopGaps::default(),
+            cut_after: Vec::new(),
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),

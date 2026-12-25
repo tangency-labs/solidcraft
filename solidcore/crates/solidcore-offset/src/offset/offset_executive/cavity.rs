@@ -18,6 +18,7 @@
 //! Not in the fork (solidcraft#32440): `solid_where_hollow`, points that every correct shell
 //! hollows, tried against the regions an inset keeps.
 
+use super::consumed::{plane, Plane};
 use super::p1::{solve_original_brep_point, OriginalKeys};
 use crate::error::offset::OffsetFailure;
 use crate::error::{ignored, EntityRef, Failure, Result, SM_ERR_NULL_POINTER};
@@ -233,6 +234,45 @@ pub(super) fn solid_where_hollow(
     fit: f64,
     cavity: &Brep,
 ) -> Result<Option<Point3>> {
+    let mitres = Mitres::WholeCorner;
+    solid_at(
+        kernel,
+        body,
+        open,
+        wall,
+        fit,
+        cavity,
+        mitres,
+        stepped_points,
+    )
+}
+
+/// Which points at a corner of two walls [`solid_at`] takes as in the mitre a sharp corner leaves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mitres {
+    /// Every point whose nearest points on the two walls are one.
+    WholeCorner,
+    /// The same, but between two flat walls only those less than the wall behind both planes: the
+    /// cavity's two walls there lie in those planes moved in by it, so that is all of the mitre.
+    BehindBothPlanes,
+}
+
+/// [`solid_where_hollow`] with the points `points` gives, from a copy of the body, its walls and
+/// how far from the walls a point is to stand, and with `mitres`.
+///
+/// # Errors
+///
+/// Those of [`solid_where_hollow`] and of `points`.
+pub(super) fn solid_at(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    fit: f64,
+    cavity: &Brep,
+    mitres: Mitres,
+    points: impl FnOnce(&Kernel, &mut Brep, &[FaceId], f64) -> Result<Vec<Point3>>,
+) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
     let walls: Vec<FaceId> = bp1::faces(&body, None)?
         .into_iter()
@@ -245,13 +285,14 @@ pub(super) fn solid_where_hollow(
     if !(wall.is_finite() && wall > 0.0 && margin.is_finite()) {
         return Ok(None);
     }
-    let points = stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?;
+    let points = points(kernel, &mut body, &walls, wall + 2.0 * margin)?;
     let pairs = concave_pairs(kernel, &mut body, &walls)?;
     let points = clear_of_walls(
         kernel,
         &mut body,
         &walls,
         &pairs,
+        mitres,
         points,
         wall + margin,
         margin,
@@ -447,12 +488,14 @@ pub(super) fn has_ball_zone(body: &Brep) -> Result<bool> {
 
 /// The `points` whose nearest point on every one of `walls` is at least `clear` away, and whose
 /// nearest points on no two walls of `pairs` lie within `margin` of each other: each wall's nearest
-/// point solved on the exact trimmed face. A point whose solve fails is dropped.
+/// point solved on the exact trimmed face. A point whose solve fails is dropped. By `mitres`, two
+/// flat walls of a pair may share their nearest point where one's plane is `clear` away.
 fn clear_of_walls(
     kernel: &mut Kernel,
     body: &mut Brep,
     walls: &[FaceId],
     pairs: &[(FaceId, FaceId)],
+    mitres: Mitres,
     points: Vec<Point3>,
     clear: f64,
     margin: f64,
@@ -468,14 +511,27 @@ fn clear_of_walls(
         }
         let found = ignored(closest_to_points(kernel, body, id, &[g], &live))?.unwrap_or_default();
         let mut kept = Vec::new();
+        let flat = match mitres {
+            Mitres::WholeCorner => None,
+            Mitres::BehindBothPlanes => plane(body, g)?,
+        };
+        let behind = |p: Point3, wall: &Plane| (wall.origin - p).dot(wall.normal) >= clear;
         for ((p, mut feet), one) in tried.into_iter().zip(found) {
             let Some(near) = ignored(one)? else {
                 continue;
             };
-            let apart = |&(f, foot): &(FaceId, Point3)| {
-                !pairs.contains(&(f, g)) || foot.distance(near.on_members) > margin
-            };
-            if near.distance >= clear && feet.iter().all(apart) {
+            let mut apart = true;
+            for &(f, foot) in &feet {
+                if !pairs.contains(&(f, g)) || foot.distance(near.on_members) > margin {
+                    continue;
+                }
+                let past = match (&flat, flat.and(plane(body, f)?)) {
+                    (Some(here), Some(there)) => behind(p, here) || behind(p, &there),
+                    _ => false,
+                };
+                apart = apart && past;
+            }
+            if near.distance >= clear && apart {
                 feet.push((g, near.on_members));
                 kept.push((p, feet));
             }

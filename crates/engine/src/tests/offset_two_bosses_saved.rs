@@ -200,13 +200,17 @@ fn a_block_with_a_slot_turned_a_few_degrees_shells_to_its_closed_form() {
 /// `shell-past-the-next-side-0.69.0.sc`, saved by SolidCraft 0.69.0: a 70 x 70 x 9 plate with a
 /// hole of radius 3 about (-1.8, 3.3) running into a rectangular one, x 0 to 7 and y 0 to 6,
 /// shelled 4.1 with the top open. 0.69.0 left out the piece of the hole's wall that comes back out
-/// past the side y = 6, moved in, and built 4.020 mm³ too little wall (#37123). That piece is not
-/// made, so the shell is refused now: the design opens as saved, and a rebuild says why.
+/// past the side y = 6, moved in, and built 4.020 mm³ too little wall (#37123). The design opens
+/// as saved, and a rebuild makes the wall whole: the cavity is 4.9 high on the 61.8 square less
+/// the 15.2 x 14.2 rectangle and the parts of the disc of radius 7.1 past its left, 2.3 from the
+/// centre, and past its top, 6.8 from it.
 #[test]
-fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused() {
+fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_made_whole() {
     // the disc of radius 3 and the rectangle share the disc's part past x = 0, 1.8 from its axis
     let shared = 9.0 * 0.6_f64.det_acos() - 1.8 * 2.4;
     let plate = 9.0 * (4900.0 - PI * 9.0 - 42.0 + shared);
+    let past = |h: f64| 7.1 * 7.1 * (h / 7.1).det_acos() - h * (7.1 * 7.1 - h * h).sqrt();
+    let right = plate - 4.9 * (61.8 * 61.8 - 15.2 * 14.2 - past(2.3) - past(6.8));
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-past-the-next-side-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -217,6 +221,25 @@ fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused
     assert!(said.contains("came out differently"), "{said}");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().any(|r| r.error.is_some()), "{:?}", s.model.results);
-    assert!(rel(volume(&mut s), plate) < 1e-9, "unshelled: {} against {plate}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), right) < 1e-9, "rebuilt: {} against {right}", volume(&mut s));
+}
+
+/// #37123 beside another pocket: a 70 x 42.01 x 7.2 plate with a hole of radius 5.8 about
+/// (-2.52, -0.57) and two pockets, from (0, 0) to (13.124, 5.2) and from (-7.721, 2.996) to
+/// (5.965, 4.89), shelled 0.94 with the top open. Moved in, the hole's wall, the first pocket's side
+/// at x = -0.94 and the plate's at y = 6.07 leave a sliver of hollow between them, 0.42 x 0.09. The
+/// shell loses it: 0.71.0 left its 0.110 mm³ solid. It is refused, and the part stays as it was.
+#[test]
+fn a_shell_that_loses_a_sliver_of_hollow_beside_a_hole_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-35, -35, 0], "length": 70, "width": 42.01, "height": 7.2}));
+    run(&mut s, "solid.cylinder", json!({"base": [-2.52, -0.57, -1], "axis": [0, 0, 1], "radius": 5.8, "height": 9.2, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -1], "length": 13.124, "width": 5.2, "height": 9.2, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-7.721, 2.996, -1], "length": 13.686, "width": 1.894, "height": 9.2, "operation": "cut"}));
+    let before = volume(&mut s);
+    let made = s.execute("solid.shell", &json!({"faces": [[34.8, -34.8, 7.2]], "thickness": 0.94}));
+    let said = made.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(said.contains("the face comes apart around a hole"), "{said}");
+    assert!(rel(volume(&mut s), before) < 1e-12, "changed: {}", volume(&mut s));
 }
