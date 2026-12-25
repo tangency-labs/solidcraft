@@ -972,6 +972,42 @@ pub(super) fn follow_removed_placements(s: &mut Session, was: (&Document, &solid
     });
 }
 
+/// [`follow_placements`] once the bodies inside component `top` are in other components of it, or
+/// in itself, than they were (a linked design's, whose components `top` keeps, or no longer
+/// keeps, or whose history it has now): each is still at the same placement of `top`. One whose
+/// component is inside `top` more than once, and was not there before, has no place to follow to.
+pub(super) fn follow_inside(doc: &mut Document, st: &solidcraft_doc::ModelState, was: (&Document, &solidcraft_doc::ModelState), top: u64) {
+    let mut placed_in: std::collections::HashMap<u64, Vec<(u64, u64)>> = std::collections::HashMap::new();
+    for o in &doc.occurrences {
+        placed_in.entry(o.component).or_default().push((o.id, o.parent));
+    }
+    let shows = |id: &u64, component: u64| placed_in.get(&component).is_some_and(|list| list.iter().any(|(o, _)| o == id));
+    follow_placements(doc, st, was, |doc, own, component, path| {
+        let component = st.body(own).map_or(component, |b| doc.model_body_component(b));
+        let Some(at) = path.iter().position(|id| shows(id, top)) else {
+            return Some((own.to_string(), component, path.to_vec()));
+        };
+        let (to_top, inside) = path.split_at(at + 1);
+        let (mut below, mut c) = (Vec::new(), component);
+        while c != top {
+            let list = placed_in.get(&c)?;
+            let (id, parent) = match list.iter().find(|(id, _)| inside.contains(id)) {
+                Some(same) => *same,
+                None => {
+                    let mut within = list.iter().filter(|(_, parent)| doc.component_within(*parent, top));
+                    within.next().filter(|_| within.next().is_none()).copied()?
+                }
+            };
+            if below.contains(&id) {
+                return None;
+            }
+            below.push(id);
+            c = parent;
+        }
+        Some((own.to_string(), component, to_top.iter().chain(below.iter().rev()).copied().collect()))
+    });
+}
+
 fn collect_placed_renames<'r>(
     doc: &Document,
     st: &solidcraft_doc::ModelState,
