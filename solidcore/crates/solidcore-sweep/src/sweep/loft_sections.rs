@@ -46,7 +46,10 @@
 //! **Circles.** A full circle has no corners of its own: it is split at the directions of the
 //! section before it (the first section that is not a circle when it comes first, or the one
 //! with the most segments when every section is a circle) and started where its vertices line up
-//! best with that section's.
+//! best with that section's. Where those directions turn back on themselves (a comb, a U), only the
+//! vertices on the section's convex hull give a direction, and those in a pocket between two of
+//! them split the arc between by their shares of the length: from a point inside, the hull's
+//! vertices are always seen in order, and a pocket's pieces stay between its mouth's walls.
 //!
 //! **Runs of one curve.** A loft's result depends on the curves as they were drawn, not on how a
 //! curve is stored: the segments of one drawn curve (a spline's spans) are one curve for the
@@ -2901,39 +2904,138 @@ fn spaced(s: &Seg2, l: f64, ts: &[f64]) -> Vec<f64> {
 
 // --- Circles -------------------------------------------------------------------------------
 
-/// `n` increasing break angles of one turn round a circle (each step and the closing step back
-/// to the first, one turn on, positive) for a circle following a lead loop: `angles` (the lead's
-/// vertex directions) when they go round once in order in the lead's direction (counter-
-/// clockwise, or clockwise when `clockwise`), otherwise from the first of them at the lead's
-/// perimeter `fractions`, or evenly. A non-star-shaped lead's directions turn back on
-/// themselves: forcing them to increase wound the circle round many times.
-fn circle_breaks(n: usize, angles: &[f64], fractions: &[f64], clockwise: bool) -> Vec<f64> {
+/// The angles, increasing within one turn, at which a circle breaks for each vertex of the loop
+/// it follows, and whether each is that vertex's own (else they are only the perimeter's shares).
+/// `points` are the loop's vertices from its centroid, `along` their directions measured in the
+/// loop's direction of travel, and `fractions` the shares of its perimeter before them.
+///
+/// The directions themselves, where they go round once in order. Otherwise the loop is not
+/// star-shaped and its directions turn back: those of the vertices on its convex hull still go
+/// round in order, and the vertices in a pocket between two of them share the angle between by
+/// their shares of the length (#34009: the shares of the whole perimeter, taken from the first
+/// vertex on, turned a comb's teeth away from the side they stand on, and the walls folded
+/// through each other). Where not even the hull's go round (the centroid lies outside it, as
+/// curved pieces can put it), the shares of the perimeter from the first direction, or evenly.
+fn followed_turn(points: &[Vec2], along: &[f64], fractions: &[f64]) -> (Vec<f64>, bool) {
     use std::f64::consts::TAU;
-    let sign = if clockwise { -1.0 } else { 1.0 };
-    // Angles measured in the lead's direction of travel.
-    let along: Vec<f64> = angles.iter().map(|a| sign * a).collect();
-    let run = (along.len() == n)
-        .then(|| one_turn(&along))
-        .flatten()
-        .unwrap_or_else(|| {
-            let start = along
-                .first()
-                .copied()
-                .filter(|a| a.is_finite())
-                .unwrap_or(0.0);
-            let even = || (0..n).map(|i| i as f64 / n as f64).collect::<Vec<f64>>();
-            let f = if usable_fractions(n, fractions) {
-                fractions.to_vec()
-            } else {
-                even()
-            };
-            f.iter().map(|f| start + TAU * f).collect()
-        });
-    let mut breaks: Vec<f64> = run.into_iter().map(|a| sign * a).collect();
-    if clockwise {
-        breaks.reverse();
+    if let Some(run) = one_turn(along).or_else(|| hull_turn(points, along, fractions)) {
+        return (run, true);
     }
-    breaks
+    let n = along.len();
+    let start = along
+        .first()
+        .copied()
+        .filter(|a| a.is_finite())
+        .unwrap_or(0.0);
+    let run = if usable_fractions(n, fractions) {
+        fractions.iter().map(|f| start + TAU * f).collect()
+    } else {
+        (0..n)
+            .map(|i| start + TAU * (i as f64 / n as f64))
+            .collect()
+    };
+    (run, false)
+}
+
+/// [`followed_turn`] for a loop whose directions turn back: the hull's vertices at their
+/// directions, each other one at its share of the length between the two either side of it.
+/// `None` where that does not go round once in order.
+fn hull_turn(points: &[Vec2], along: &[f64], fractions: &[f64]) -> Option<Vec<f64>> {
+    use std::f64::consts::TAU;
+    let n = along.len();
+    if points.len() != n || !usable_fractions(n, fractions) {
+        return None;
+    }
+    let hull = on_hull(points)?;
+    let turned: Vec<f64> = hull
+        .iter()
+        .map(|&i| along.get(i).copied())
+        .collect::<Option<_>>()?;
+    let turned = one_turn(&turned)?;
+    let mut out = vec![0.0; n];
+    for (k, (&i, &a)) in hull.iter().zip(&turned).enumerate() {
+        let (j, b) = match (hull.get(k + 1), turned.get(k + 1)) {
+            (Some(&j), Some(&b)) => (j, b),
+            _ => (*hull.first()? + n, turned.first()? + TAU),
+        };
+        // The share before vertex `q`, counted on past the loop's start.
+        let share = |q: usize| -> Option<f64> {
+            let turns = if q >= n { 1.0 } else { 0.0 };
+            Some(fractions.get(wrap(q, n))? + turns)
+        };
+        let (from, to) = (share(i)?, share(j)?);
+        for q in i..j {
+            let at = a + (b - a) * (share(q)? - from) / (to - from);
+            // The vertices before the hull's first come round last, a turn on.
+            *out.get_mut(wrap(q, n))? = if q >= n { at - TAU } else { at };
+        }
+    }
+    let spread = out
+        .iter()
+        .zip(out.iter().skip(1))
+        .all(|(a, b)| b - a > MIN_SWEEP);
+    (spread && out.last()? - out.first()? < TAU - MIN_SWEEP).then_some(out)
+}
+
+/// One side of the convex hull of numbered points taken in `order` along an axis: only the
+/// corners it turns left at, without the last, where the other side starts.
+fn hull_side<'a>(order: impl Iterator<Item = &'a (usize, Vec2)>) -> Vec<(usize, Vec2)> {
+    let mut side: Vec<(usize, Vec2)> = Vec::new();
+    for &next in order {
+        while let [.., (_, a), (_, b)] = side.as_slice() {
+            if cross2(*b - *a, next.1 - *a) > 0.0 {
+                break;
+            }
+            side.pop();
+        }
+        side.push(next);
+    }
+    side.pop();
+    side
+}
+
+/// The numbers, increasing, of the vertices `points` of a simple loop that lie on their convex
+/// hull, those along one of its edges (within [`MIN_EDGE`]) with it. `None` for vertices that span
+/// no area.
+fn on_hull(points: &[Vec2]) -> Option<Vec<usize>> {
+    let mut order: Vec<(usize, Vec2)> = points.iter().copied().enumerate().collect();
+    order.sort_by(|(_, a), (_, b)| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    let mut corners = hull_side(order.iter());
+    corners.extend(hull_side(order.iter().rev()));
+    // A simple loop passes its hull's corners in order, so the vertices along the hull's edge
+    // from one corner are those between it and the next.
+    corners.sort_by_key(|(i, _)| *i);
+    corners.dedup_by_key(|(i, _)| *i);
+    if corners.len() < 3 {
+        return None;
+    }
+    let n = points.len();
+    let mut hull = Vec::new();
+    for (k, &(i, a)) in corners.iter().enumerate() {
+        let (j, b) = match corners.get(k + 1) {
+            Some(&next) => next,
+            None => corners.first().map(|&(j, b)| (j + n, b))?,
+        };
+        let edge = b - a;
+        for q in i..j {
+            let q = wrap(q, n);
+            if q == i || cross2(edge, *points.get(q)? - a).abs() <= MIN_EDGE * len(edge) {
+                hull.push(q);
+            }
+        }
+    }
+    hull.sort_unstable();
+    Some(hull)
+}
+
+/// The break angles of a circle in its own plane, increasing, for the angles `run` along the
+/// travel of the loop it follows ([`followed_turn`]), which goes `clockwise` in that plane.
+fn circle_breaks(run: &[f64], clockwise: bool) -> Vec<f64> {
+    if clockwise {
+        run.iter().rev().map(|a| -a).collect()
+    } else {
+        run.to_vec()
+    }
 }
 
 /// `along` unwrapped into one increasing turn (each step the shortest positive one), or `None`
@@ -3007,23 +3109,17 @@ fn arc_overlaps(pieces: &[Seg2], originals: &[Seg2]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// The full circle `l` re-split into `n` arcs to follow a loop of `n` vertices whose directions
-/// from its centre, seen in this loop's plane, are `angles` ([`circle_breaks`]), counter-
-/// clockwise; each piece runs over every given segment the arcs of `l` it overlaps ran over.
-fn circle_resampled(
-    l: &Traced,
-    n: usize,
-    angles: &[f64],
-    fractions: &[f64],
-    clockwise: bool,
-) -> Option<Traced> {
-    if !is_circle(&l.segs) || n == 0 {
+/// The full circle `l` re-split into arcs at the angles `run` of the vertices of the loop it follows
+/// ([`followed_turn`]), which goes `clockwise` in this circle's plane; the arcs run counter-
+/// clockwise, and each piece runs over every given segment the arcs of `l` it overlaps ran over.
+fn circle_resampled(l: &Traced, run: &[f64], clockwise: bool) -> Option<Traced> {
+    if !is_circle(&l.segs) || run.is_empty() {
         return None;
     }
     let Some(Seg2::Arc { center, radius, .. }) = l.segs.first().copied() else {
         return None;
     };
-    let a = circle_breaks(n, angles, fractions, clockwise);
+    let a = circle_breaks(run, clockwise);
     let segs: Vec<Seg2> = (0..a.len())
         .filter_map(|i| {
             let s = *a.get(i)?;
@@ -3666,16 +3762,14 @@ struct Pin {
 
 /// The full circle `circle` re-split at the `n` vertices of the loop `followed` it follows (in
 /// that loop's order: counter-clockwise in its plane, clockwise when `back`), keeping the
-/// `pins`. Vertex i lands where today's rule puts it ([`circle_breaks`]: at the followed
-/// directions `angles` when they go round once in order, else at the `fractions` of the
-/// perimeter), turned and spread so each pin's followed place lands at its angle: between two
+/// `pins`. Vertex i lands where the rule without pins puts it (`today`, the angles of
+/// [`followed_turn`]), turned and spread so each pin's followed place lands at its angle: between two
 /// pins in order, each break at the same share of today's angle between them.
 fn circle_pinned(
     circle: &Traced,
     back: bool,
     followed: &Traced,
-    angles: &[f64],
-    fractions: &[f64],
+    today: &[f64],
     pins: &[Pin],
     section: usize,
 ) -> Result<Traced> {
@@ -3684,30 +3778,11 @@ fn circle_pinned(
     let Some(Seg2::Arc { center, radius, .. }) = circle.segs.first().copied() else {
         return Err(unpaired());
     };
-    if n == 0 || pins.is_empty() {
+    if n == 0 || today.len() != n || pins.is_empty() {
         return Err(unpaired());
     }
     let sign = if back { -1.0 } else { 1.0 };
     let nf = n as f64;
-    // Today's break of each followed vertex, measured along the travel: increasing over one
-    // turn.
-    let along: Vec<f64> = angles.iter().map(|a| sign * a).collect();
-    let today: Vec<f64> = if let Some(run) = (along.len() == n).then(|| one_turn(&along)).flatten()
-    {
-        run
-    } else {
-        let start = along
-            .first()
-            .copied()
-            .filter(|a| a.is_finite())
-            .unwrap_or(0.0);
-        let f: Vec<f64> = if usable_fractions(n, fractions) {
-            fractions.to_vec()
-        } else {
-            (0..n).map(|i| i as f64 / nf).collect()
-        };
-        f.iter().map(|f| start + TAU * f).collect()
-    };
     // Today's angle of a place `x` round the followed loop (any number of turns on): between
     // the breaks of the segment it is on, by the segment's parameter.
     let first_today = today.first().copied().unwrap_or(0.0);
@@ -4307,7 +4382,9 @@ fn match_runs(
             .iter()
             .map(|s| w.frame.undir(followed.frame.dir(s.start() - fc)))
             .collect();
-        let angles: Vec<f64> = local.iter().map(|d| angle(*d)).collect();
+        let sign = if w.back { -1.0 } else { 1.0 };
+        let along: Vec<f64> = local.iter().map(|d| sign * angle(*d)).collect();
+        let (run, own) = followed_turn(&local, &along, &shares_of(&fl));
         let mut r = if pinned_circles {
             let Some(Seg2::Arc { center, .. }) = w.l.segs.first().copied() else {
                 return Err(unpaired());
@@ -4349,20 +4426,25 @@ fn match_runs(
             if pins.is_empty() {
                 return Err(unpaired());
             }
-            circle_pinned(&w.l, w.back, &fl, &angles, &shares_of(&fl), &pins, k)?
+            circle_pinned(&w.l, w.back, &fl, &run, &pins, k)?
         } else {
             // The followed loop winds counter-clockwise about the normal the sections share, so
             // clockwise in this plane's own axes when it faces back.
-            let mut r = circle_resampled(&w.l, fl.segs.len(), &angles, &shares_of(&fl), w.back)
+            let mut r = circle_resampled(&w.l, &run, w.back)
                 .ok_or_else(unpaired)?
                 .oriented(w.back);
-            // Start where every vertex lines up best with the followed one of the same number
-            // (the largest sum of dot products of their directions from the centroids).
+            // Start where every vertex lines up best with the break made for the followed one of
+            // the same number, or where the breaks are no vertex's own, with that vertex (the
+            // largest sum of dot products of their directions from the centroids).
+            let aims: Vec<Vec2> = if own {
+                run.iter().map(|a| from_angle(sign * a)).collect()
+            } else {
+                local
+            };
             let c = centroid(&r.segs);
             let m = r.segs.len();
             let fit = |k: usize| -> f64 {
-                local
-                    .iter()
+                aims.iter()
                     .enumerate()
                     .filter_map(|(i, d)| r.segs.get(wrap(i + k, m)).map(|s| dot(s.start() - c, *d)))
                     .sum()
@@ -5656,6 +5738,155 @@ mod tests {
                 let (da, db) = (unit(*a).unwrap(), unit(world).unwrap());
                 assert!(dist(da, db) < 1e-9, "flip {flip}: {a:?} runs to {world:?}");
             }
+        }
+    }
+
+    /// The 20-edge comb of #34009, counter-clockwise from (-18, 0): a 36 x 6 bar with five teeth 4
+    /// wide and 10 high on top.
+    const COMB: [(f64, f64); 20] = [
+        (-18.0, 0.0),
+        (18.0, 0.0),
+        (18.0, 16.0),
+        (14.0, 16.0),
+        (14.0, 6.0),
+        (10.0, 6.0),
+        (10.0, 16.0),
+        (6.0, 16.0),
+        (6.0, 6.0),
+        (2.0, 6.0),
+        (2.0, 16.0),
+        (-2.0, 16.0),
+        (-2.0, 6.0),
+        (-6.0, 6.0),
+        (-6.0, 16.0),
+        (-10.0, 16.0),
+        (-10.0, 6.0),
+        (-14.0, 6.0),
+        (-14.0, 16.0),
+        (-18.0, 16.0),
+    ];
+
+    /// The outline of the ruled walls between two matched sections in parallel planes with the
+    /// same axes, `share` of the way up, each piece as 16 chords.
+    fn slice(m: &[MatchedSection], share: f64) -> Vec<Vec2> {
+        m[0].segs
+            .iter()
+            .zip(&m[1].segs)
+            .flat_map(|(a, b)| {
+                (0..16).map(move |k| {
+                    let t = f64::from(k) / 16.0;
+                    a.point_at(t) * (1.0 - share) + b.point_at(t) * share
+                })
+            })
+            .collect()
+    }
+
+    /// Whether two chords of the closed outline `pts` cross inside both.
+    fn outline_crosses(pts: &[Vec2]) -> bool {
+        let n = pts.len();
+        let side = |a: Vec2, b: Vec2, c: Vec2| cross2(b - a, c - a);
+        (0..n).any(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            (i + 1..n).any(|j| {
+                let (c, d) = (pts[j], pts[(j + 1) % n]);
+                side(a, b, c) * side(a, b, d) < 0.0 && side(c, d, a) * side(c, d, b) < 0.0
+            })
+        })
+    }
+
+    /// #34009: a comb lofted to a circle. Seen from its centroid (0, 89/13) the comb's vertices
+    /// turn back between the teeth, so only those on its hull (its four corners and the tops of
+    /// the teeth) give a direction: the circle breaks there, and the two vertices at the foot of a
+    /// gap break the arc between its mouth's at their shares 10 : 4 : 10 of the way round it. The
+    /// walls between them never cross: up the loft, the comb's bottom stays below its top, and
+    /// along its top x only ever falls. Before, the circle broke at the shares of the whole
+    /// perimeter, and the outline crossed itself from 0.565 to 0.705 of the way up. The same with
+    /// the circle first, its plane facing back, and its size and place changed.
+    #[test]
+    fn a_comb_and_a_circle_pair_without_crossing_walls() {
+        let comb = poly(&COMB);
+        let centre = p(0.0, 89.0 / 13.0);
+        let direction = |q: (f64, f64)| angle(p(q.0, q.1) - centre);
+        for (c, radius) in [(p(0.0, 8.0), 10.0), (p(30.0, -5.0), 3.0)] {
+            let circle = vec![Seg2::Arc {
+                center: c,
+                radius,
+                start: 0.0,
+                sweep: 2.0 * PI,
+            }];
+            let m = match_loft_sections(&[at(0.0, comb.clone()), at(40.0, circle.clone())], 100)
+                .unwrap();
+            sound(&m);
+            assert_eq!(m[1].segs.len(), 20);
+            let break_of = |q: (f64, f64)| angle(partner(&m, q) - c);
+            for q in COMB.into_iter().filter(|q| q.1 != 6.0) {
+                assert!(apart(break_of(q), direction(q)) < 1e-9, "{q:?}");
+            }
+            // The gap from x = 14 to 10.
+            let (from, to) = (direction((14.0, 16.0)), direction((10.0, 16.0)));
+            for (q, share) in [((14.0, 6.0), 10.0 / 24.0), ((10.0, 6.0), 14.0 / 24.0)] {
+                assert!(
+                    apart(break_of(q), from + (to - from) * share) < 1e-9,
+                    "{q:?}"
+                );
+            }
+            let first =
+                match_loft_sections(&[at(0.0, circle.clone()), at(40.0, comb.clone())], 100)
+                    .unwrap();
+            for k in 1..64 {
+                let share = f64::from(k) / 64.0;
+                assert!(!outline_crosses(&slice(&m, share)), "{share} of the way up");
+                assert!(
+                    !outline_crosses(&slice(&first, share)),
+                    "circle first, {share} of the way up"
+                );
+            }
+            // The circle in a plane facing back, its y axis turned over.
+            let turned = LoftSection {
+                origin: Vec3::new(0.0, 0.0, 40.0),
+                x: Vec3::new(1.0, 0.0, 0.0),
+                y: Vec3::new(0.0, -1.0, 0.0),
+                segs: vec![Seg2::Arc {
+                    center: p(c.x, -c.y),
+                    radius,
+                    start: 0.0,
+                    sweep: 2.0 * PI,
+                }],
+            };
+            let back = match_loft_sections(&[at(0.0, comb.clone()), turned], 100).unwrap();
+            for (q, (a, b)) in starts(&m[0])
+                .iter()
+                .zip(starts(&m[1]).into_iter().zip(starts(&back[1])))
+            {
+                assert!(dist(a, p(b.x, -b.y)) < 1e-9, "{q:?}: {a:?} and {b:?}");
+            }
+        }
+    }
+
+    /// A connector on a comb and a circle turns the breaks the comb gives the circle, and nothing
+    /// else: from the comb's corner (18, 0) to the circle 10 degrees on from that corner's own break,
+    /// every break is 10 degrees on.
+    #[test]
+    fn a_connector_turns_the_breaks_a_comb_gives_a_circle() {
+        let circle = vec![Seg2::Arc {
+            center: p(0.0, 8.0),
+            radius: 10.0,
+            start: 0.0,
+            sweep: 2.0 * PI,
+        }];
+        let given = [at(0.0, poly(&COMB)), at(40.0, circle)];
+        let plain = match_loft_sections(&given, 100).unwrap();
+        let about = |q: Vec2| angle(q - p(0.0, 8.0));
+        let turn = 10f64.to_radians();
+        let on = (about(partner(&plain, (18.0, 0.0))) + turn).rem_euclid(2.0 * PI) / (2.0 * PI);
+        let point = |piece, fraction| SectionPoint { piece, fraction };
+        let connectors = [vec![point(1, 0.0), point(0, on)]];
+        let m = match_loft_section_runs(&given, &[], &connectors, &[], 100)
+            .unwrap()
+            .sections;
+        for q in COMB {
+            let (was, is) = (about(partner(&plain, q)), about(partner(&m, q)));
+            assert!(apart(is, was + turn) < 1e-9, "{q:?}: {was} to {is}");
         }
     }
 
