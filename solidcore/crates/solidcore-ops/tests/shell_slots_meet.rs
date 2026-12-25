@@ -564,6 +564,8 @@ fn a_wall_cut_square_at_a_split_is_not_too_thin_there() {
 fn an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides() {
     /// A slot's outline, floor and height, and whether its floor and its ceiling are open.
     type Slot = ([[f64; 2]; 4], f64, f64, bool, bool);
+    /// The slots, the wall, a point on each open face, and the volume left, by hand.
+    type Row<'a> = (&'a [Slot], f64, Vec<[f64; 3]>, f64);
     let three: &[Slot] = &[
         (
             [
@@ -705,30 +707,30 @@ fn an_open_slot_floor_or_ceiling_leaves_no_thin_wall_at_the_foot_of_its_sides() 
         ),
     ];
     let bottom = [2.0, 2.0, 0.0];
-    let rows: [(&[Slot], f64, Vec<[f64; 3]>, f64); 4] = [
+    let rows: [Row; 4] = [
         (
             three,
             2.0,
             vec![[29.003_667_7, 16.982_446_7, 9.0]],
-            6413.856_609_7,
+            6_413.856_609_7,
         ),
         (
             two,
             1.55,
             vec![[25.653_577_1, 6.803_876_1, 12.16], bottom],
-            4662.931_197_4,
+            4_662.931_197_4,
         ),
         (
             low,
             2.0,
             vec![[27.365_943_3, 20.856_651_9, 11.0], bottom],
-            5822.353_061_5,
+            5_822.353_061_5,
         ),
         (
             edge,
             2.816,
             vec![[27.872_632_3, 16.946_291, 9.0]],
-            8442.184_664_3,
+            8_442.184_664_3,
         ),
     ];
     let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
