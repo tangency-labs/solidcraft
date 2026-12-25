@@ -16953,43 +16953,67 @@ thread_local! {
     static IMPORT_READS: std::cell::RefCell<Option<ImportsRead>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The body the Combine `g` joins its tools into, and the names of those tools: the ones it lists
-/// and the bodies of the features it lists. `None` for any other feature, and for a cut or
-/// intersect, which consumes its tools: they are part of nothing.
-fn joined_tools<'a>(doc: &'a Document, state: &'a ModelState, g: &'a Feature) -> Option<(&'a str, Vec<&'a str>)> {
-    let FeatureKind::Combine { target, tools, tool_features, operation: Operation::Join | Operation::NewBody, keep_tools: false, .. } = &g.kind
-    else {
-        return None;
-    };
-    let mut names: Vec<&str> = tools.iter().map(|t| t.0.as_str()).collect();
-    if !tool_features.is_empty() {
-        for h in doc.features.iter().take_while(|h| h.id != g.id).filter(|h| !h.suppressed && tool_features.iter().any(|id| id.0 == h.id)) {
+/// The names of the bodies a feature before `g` that takes `bodies` and those of the features
+/// `of` can mean: the ones listed, and each body those features made or changed.
+fn listed_bodies<'a>(doc: &'a Document, state: &'a ModelState, g: &Feature, bodies: &'a [crate::BodyName], of: &[FeatureId]) -> Vec<&'a str> {
+    let mut names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    if !of.is_empty() {
+        for h in doc.features.iter().take_while(|h| h.id != g.id).filter(|h| !h.suppressed && of.iter().any(|id| id.0 == h.id)) {
             names.extend(state.feature_bodies.get(&h.id).into_iter().flatten().map(String::as_str));
             names.extend(h.body_names.iter().map(|n| n.trim()));
         }
     }
-    Some((target.0.as_str(), names))
+    names
 }
 
 /// Every body the Combines before `f` joined into another one, by its own name, with the body it
-/// is part of now ([`joined_into`]).
-pub(crate) fn joined_bodies<'a>(doc: &'a Document, state: &'a ModelState, f: &Feature) -> Vec<(&'a str, &'a str)> {
-    let joins = doc.features.iter().take_while(|g| g.id != f.id).filter(|g| !g.suppressed);
-    let mut lost: Vec<&str> = joins.filter_map(|g| joined_tools(doc, state, g)).flat_map(|(_, tools)| tools).collect();
-    lost.sort_unstable();
-    lost.dedup();
-    lost.into_iter().filter_map(|name| Some((name, joined_into(doc, state, f, name)?))).collect()
+/// is part of now. Unlike [`joined_into`], which goes by what a Combine lists, only a body that
+/// was there when it ran: one whose feature is suppressed or failed, or that an earlier step
+/// removed or cut with, is part of nothing.
+pub(crate) fn joined_bodies<'a>(doc: &'a Document, state: &'a ModelState, f: &Feature) -> BTreeMap<&'a str, &'a str> {
+    // Each body there so far, with the one it is part of: itself until it is joined.
+    let mut part_of: BTreeMap<&str, &str> = BTreeMap::new();
+    for g in doc.features.iter().take_while(|g| g.id != f.id).filter(|g| !g.suppressed) {
+        // The bodies it made or changed: a Combine that failed has none.
+        let made = state.feature_bodies.get(&g.id);
+        let (gone, into) = match &g.kind {
+            FeatureKind::Combine { target, tools, tool_features, operation, keep_tools: false, .. } if made.is_some() => {
+                let target = target.0.as_str();
+                let mut gone = listed_bodies(doc, state, g, tools, tool_features);
+                gone.retain(|name| *name != target);
+                (gone, matches!(operation, Operation::Join | Operation::NewBody).then_some(target))
+            }
+            FeatureKind::Remove { bodies, body_features }
+            | FeatureKind::BoundaryFill { tools: bodies, tool_features: body_features, remove_tools: true, .. } => {
+                (listed_bodies(doc, state, g, bodies, body_features), None)
+            }
+            _ => (Vec::new(), None),
+        };
+        if !gone.is_empty() {
+            part_of.retain(|_, now| {
+                let taken = gone.contains(now);
+                if let Some(target) = into.filter(|_| taken) {
+                    *now = target;
+                }
+                !taken || into.is_some()
+            });
+        }
+        part_of.extend(made.into_iter().flatten().map(|name| (name.as_str(), name.as_str())));
+    }
+    part_of.retain(|name, now| name != now && state.body(now).is_some());
+    part_of
 }
 
 /// The body that the target `name`, gone from the model, is part of now: a Combine before `f`
 /// joined it into its target, which a later Combine may have joined on in turn (#17807). `None`
 /// when no such Combine took it (a cut or intersect consumes its tools: they are part of
 /// nothing), or the body it went into is gone too.
-pub(crate) fn joined_into<'d>(doc: &'d Document, state: &ModelState, f: &Feature, name: &str) -> Option<&'d str> {
+fn joined_into<'d>(doc: &'d Document, state: &ModelState, f: &Feature, name: &str) -> Option<&'d str> {
     let mut now: Option<&'d str> = None;
     for g in doc.features.iter().take_while(|g| g.id != f.id).filter(|g| !g.suppressed) {
-        let FeatureKind::Combine { target, .. } = &g.kind else { continue };
-        if joined_tools(doc, state, g).is_some_and(|(_, tools)| tools.contains(&now.unwrap_or(name))) {
+        if let FeatureKind::Combine { target, tools, tool_features, operation: Operation::Join | Operation::NewBody, keep_tools: false, .. } = &g.kind
+            && listed_bodies(doc, state, g, tools, tool_features).contains(&now.unwrap_or(name))
+        {
             now = Some(target.0.as_str());
         }
     }

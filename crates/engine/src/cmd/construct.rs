@@ -557,17 +557,26 @@ fn axis_principal(s: &mut Session, p: &Value) -> Result<Value> {
         // one undo.
         let mut p = p.clone();
         let name = str_(&p, "name").map(str::to_string);
-        let (mut first, mut made) = (None, Vec::new());
+        let (mut first, mut made, mut warnings) = (None, Vec::new(), Vec::<String>::new());
         for number in 1..=3u8 {
             if let Some(name) = &name {
                 p["name"] = format!("{name} {number}").into();
             }
             let reply = axis(s, &p, AxisDef::Principal { bodies: bodies.clone(), number })?;
             made.extend(reply.get("feature").and_then(Value::as_u64));
+            // What a step says of its bodies, the others say too: once is enough.
+            for warning in reply.get("warning").and_then(Value::as_str).into_iter().flat_map(|w| w.split("; ")) {
+                if !warnings.iter().any(|w| w == warning) {
+                    warnings.push(warning.to_string());
+                }
+            }
             first.get_or_insert(reply);
         }
         let mut reply = first.unwrap_or_default();
         reply["features"] = made.into();
+        if !warnings.is_empty() {
+            reply["warning"] = warnings.join("; ").into();
+        }
         return Ok(reply);
     };
     axis(s, p, AxisDef::Principal { bodies, number })
