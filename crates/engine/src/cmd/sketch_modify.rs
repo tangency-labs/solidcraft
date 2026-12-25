@@ -5976,8 +5976,9 @@ struct OffsetOptions {
     distance2: Option<f64>,
 }
 
-/// The curves Offset was given, in pick order, and what the groups offset so far have taken of the
-/// sketch: the curves they offset, picked or not, and the strays they left alone.
+/// The curves Offset was given, in pick order, and the curves the groups so far have offset, picked
+/// or not. A stray pick a closed chain left alone (see [`chain`]) has no offset and is not among
+/// them, so a later chain may still go on along it.
 struct Picks {
     all: Vec<usize>,
     taken: std::collections::HashSet<usize>,
@@ -6150,8 +6151,8 @@ pub fn offset_leaves_out(sk: &Sketch, picks: &[String], id: &str, use_chain: boo
         if strays.contains(&next) {
             return true;
         }
-        selection.taken.extend(order.iter().map(|(c, _)| *c).chain(strays));
-        pending.retain(|c| *c != first && !selection.taken.contains(c));
+        selection.taken.extend(order.iter().map(|(c, _)| *c));
+        pending.retain(|c| *c != first && !strays.contains(c) && !selection.taken.contains(c));
     }
     false
 }
@@ -6207,8 +6208,8 @@ fn host_chain_forward(sk: &Sketch, host: usize, selection: &Picks, eligible: &st
             return Some(*forward);
         }
         let before = pending.len();
-        selection.taken.extend(order.iter().map(|(c, _)| *c).chain(strays));
-        pending.retain(|curve| *curve != first && !selection.taken.contains(curve));
+        selection.taken.extend(order.iter().map(|(c, _)| *c));
+        pending.retain(|curve| *curve != first && !strays.contains(curve) && !selection.taken.contains(curve));
         if pending.len() == before {
             return None;
         }
@@ -6465,8 +6466,8 @@ fn offset_group(
 /// One rung of an offset ladder: the offsets of `ids`, with the infinite flag carried over from
 /// infinite sources (#1359) and a driving dimension on each side that is linked to its source.
 /// `names` is the parameter each side is driven by, in side order, falling back to the first for
-/// a side the rung before it had none for. The sources the rung consumed come back with it, and with them the stray
-/// picks a closed chain left alone.
+/// a side the rung before it had none for. The sources the rung consumed come back with it, and after
+/// them the stray picks a closed chain left alone.
 fn offset_rung(
     sk: &mut Sketch,
     cmd: &str,
@@ -6475,7 +6476,7 @@ fn offset_rung(
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     names: &[String],
-) -> Result<(Vec<Side>, Vec<String>)> {
+) -> Result<(Vec<Side>, Vec<String>, Vec<String>)> {
     let (mut group, strays) = offset_group_or_along(sk, ids, selection, eligible, options)?;
     let output = group.first().and_then(|side| side.curves.first()).ok_or_else(|| bad(cmd, "offset produced no curves"))?;
     let sources = sk
@@ -6512,8 +6513,7 @@ fn offset_rung(
         )?);
         side.param = Some(name.clone());
     }
-    // Strays are used up with the sources, so the caller does not offset them on their own.
-    Ok((group, sources.into_iter().chain(strays).collect()))
+    Ok((group, sources, strays))
 }
 
 /// Where the next instance of an offset belongs: one more step the way the rung already went.
@@ -6563,8 +6563,8 @@ fn offset_leaves(side: &Side, fallback: &str) -> (Vec<String>, f64, String) {
 /// Every offset of one connected source group: the first rung at the distances asked for, then
 /// one more rung per extra instance, each offsetting the rung before it the same way and the
 /// same distance again, so instance n stands n distances from the curves picked. Each side comes
-/// back paired with the instance it belongs to, and the first rung's sources come with them, so
-/// the caller can take those out of the selection it is still working through.
+/// back paired with the instance it belongs to, and the first rung's sources and strays come with
+/// them, so the caller can take those out of the selection it is still working through.
 fn offset_ladder(
     sk: &mut Sketch,
     cmd: &str,
@@ -6574,9 +6574,9 @@ fn offset_ladder(
     options: OffsetOptions,
     instances: usize,
     names: &[String],
-) -> Result<(Vec<(usize, Side)>, Vec<String>)> {
+) -> Result<(Vec<(usize, Side)>, Vec<String>, Vec<String>)> {
     let primary = names.first().cloned().ok_or_else(|| bad(cmd, "offset has no driving dimension"))?;
-    let (first, sources) = offset_rung(sk, cmd, ids, selection, eligible, options, names)?;
+    let (first, sources, strays) = offset_rung(sk, cmd, ids, selection, eligible, options, names)?;
     let mut rung: Vec<(Vec<String>, f64, String)> = first.iter().map(|side| offset_leaves(side, &primary)).collect();
     let mut sides: Vec<(usize, Side)> = first.into_iter().map(|side| (1, side)).collect();
     for instance in 2..=instances {
@@ -6588,7 +6588,7 @@ fn offset_ladder(
             let step = OffsetOptions { side: beyond, side_of_chain: false, chain: false, distance: *distance, symmetric: false, distance2: None };
             // Which instance ran out of room is the whole of the answer, so the refusal names it
             // in front of the reason, rather than wrapping one "invalid parameters" in another.
-            let (made, _) = offset_rung(sk, cmd, curves, selection, eligible, step, std::slice::from_ref(name)).map_err(|error| {
+            let (made, _, _) = offset_rung(sk, cmd, curves, selection, eligible, step, std::slice::from_ref(name)).map_err(|error| {
                 let reason = match &error {
                     crate::EngineError::BadParams { msg, .. } => msg.clone(),
                     other => other.to_string(),
@@ -6600,7 +6600,7 @@ fn offset_ladder(
         }
         rung = next;
     }
-    Ok((sides, sources))
+    Ok((sides, sources, strays))
 }
 
 fn unknown_curve_error(doc: &solidcraft_doc::Document, cmd: &str, id: &str) -> crate::EngineError {
@@ -6705,9 +6705,10 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         let mut sides = Vec::new();
         while !pending.is_empty() {
             let options = OffsetOptions { side, side_of_chain: true, chain: use_chain, distance: d0, symmetric, distance2 };
-            let (group, sources) = offset_ladder(sk, cmd, &pending, &selection, &eligible, options, instances, &made)?;
+            let (group, sources, strays) = offset_ladder(sk, cmd, &pending, &selection, &eligible, options, instances, &made)?;
             let before = pending.len();
-            pending.retain(|id| !sources.contains(id));
+            // Strays are used up with the sources, so they are not offset on their own.
+            pending.retain(|id| !sources.contains(id) && !strays.contains(id));
             selection.taken.extend(sources.iter().filter_map(|id| sk.curve_index(id)));
             if pending.len() == before {
                 return Err(bad(cmd, "offset did not consume its source selection"));

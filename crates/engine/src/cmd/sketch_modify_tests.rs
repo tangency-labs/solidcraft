@@ -212,8 +212,8 @@ fn offset_joins_an_arc_and_a_picked_construction_line() {
 }
 
 /// #5569: how many curves each chain has, and whether it closes, is the same whichever curve is
-/// picked first, and no curve is offset twice. Drawn lines and construction lines, each by its own points, meet at equal
-/// coordinates.
+/// picked first. Every picked curve has an offset, and no curve has two. Drawn lines and
+/// construction lines, each by its own points, meet at equal coordinates.
 #[test]
 fn offset_of_drawn_and_construction_lines_does_not_depend_on_the_pick_order() {
     type Lines<'a> = &'a [(&'a str, [f64; 2], [f64; 2])];
@@ -225,11 +225,13 @@ fn offset_of_drawn_and_construction_lines_does_not_depend_on_the_pick_order() {
             }
         }
         let picks: Vec<String> = picks.iter().map(|p| p.to_string()).collect();
-        run(&mut s, "sketch.offset", json!({"curves": picks, "distance": 0.5}));
+        run(&mut s, "sketch.offset", json!({"curves": &picks, "distance": 0.5}));
         let sk = sketch(&s);
         let sources: Vec<&String> = sk.offsets.iter().flat_map(|o| &o.sources).map(|(id, _)| id).collect();
         let twice = sources.iter().find(|id| sources.iter().filter(|other| other == id).count() > 1);
         assert_eq!(twice, None, "a curve is offset twice: {picks:?} {sources:?}");
+        let left_out = picks.iter().find(|id| !sources.contains(id));
+        assert_eq!(left_out, None, "a picked curve has no offset: {picks:?} {sources:?}");
         let mut chains: Vec<_> = sk.offsets.iter().map(|o| (o.sources.len(), o.closed)).collect();
         chains.sort_unstable();
         chains
@@ -297,6 +299,12 @@ fn offset_of_drawn_and_construction_lines_does_not_depend_on_the_pick_order() {
     let dashed: Lines = &[("dashed", [13.079, -0.227], [36.3, 12.304])];
     assert_eq!(offset(fan, dashed, &["dashed", "b"]), [(3, false)]);
     assert_eq!(offset(fan, dashed, &["b", "dashed"]), [one_open, one_open]);
+    // `spur` ends on a corner of the triangle and is left alone while that is offset. The chain from
+    // `tail`, picked after it, still goes on along it.
+    let (left, right, top, foot) = ([1.056, 13.221], [23.066, 10.863], [23.84, 22.638], [11.233, 24.204]);
+    let triangle: Lines = &[("t1", left, top), ("t2", left, right), ("t3", right, top), ("spur", foot, right), ("tail", [12.489, -1.054], foot)];
+    let dashed: Lines = &[("dashed", foot, [34.53, 1.392])];
+    assert_eq!(offset(triangle, dashed, &["dashed", "t2", "spur", "tail"]), [one_open, (2, false), (3, true)]);
 }
 
 /// A construction line does not chain with drawn curves at a corner where two of them meet, so one
