@@ -65,6 +65,9 @@ const MAX_HALVINGS: u32 = 4;
 const MAX_SLIT_POINTS: usize = 12;
 /// A sphere face's rims tried for the one its sphere's upper pole is put in.
 const MAX_SEATS: usize = 12;
+/// Points tried inside each of those rims besides its middle, where every middle seats a pole or
+/// the one across from it close beside a rim.
+const SEATS_ASIDE: usize = 4;
 /// Edges split to place seams, per solid.
 const MAX_SPLITS: usize = 10_000;
 
@@ -2493,7 +2496,8 @@ impl Assembly<'_> {
     /// the loop's first vertex: the loop then runs once round the axis the way u falls, so the face
     /// covers the lower pole, and gets its seam to it as a cap bounded by one circle does, or to
     /// the loop round that pole, if there is one, as a band does ([`Self::add_seams`]). The loop
-    /// taken is the first that leaves the seam an angle clear of the others. Where none does (a
+    /// taken is the first that leaves the seam an angle clear of the others and has no rim running
+    /// close past either pole ([`Self::seat_sphere_outside`]). Where none leaves such an angle (a
     /// C-shaped loop's mean point may lie outside its patch), the axis stays: both its poles are on
     /// the face, which gets the sphere's whole seam as its outer bound, clear of the loops
     /// ([`Self::sphere_seam_clear_of`]).
@@ -2652,6 +2656,13 @@ impl Assembly<'_> {
     /// a pole in one of them, or else with its whole seam clear of them all, as
     /// [`Self::complete_sphere_outside`] says. Edges known to run `inside` the face prove it where
     /// every loop has one of them on its left. Returns whether it was seated.
+    ///
+    /// The pole across from a hole's middle can lie just inside another hole's rim: two holes side by
+    /// side right through a ball. That rim then turns by half a turn within a few hundredths of a
+    /// millimetre, which no (u, v) curve fitted to it follows, and the face was lost (#39482). So a
+    /// seat with a rim that close to a pole ([`Self::close_past`]) is passed over for the next
+    /// loop's, then for one off a loop's middle, halfway to its rim. It is taken only where there is
+    /// no other.
     #[allow(clippy::too_many_arguments)]
     fn seat_sphere_outside(
         &mut self,
@@ -2677,14 +2688,26 @@ impl Assembly<'_> {
             let about = Perpendicular::new(ax);
             loops.iter().map(|l| s.sweep(l, &about)).collect()
         };
-        for (li, (l, points)) in loops.iter().zip(patches).enumerate().take(MAX_SEATS) {
-            // The new axis, towards the loop's mean point, and the x axis through its first vertex. A
+        // Each loop's mean point from the centre, then points halfway from it to the loop's own.
+        let means: Vec<Vec3> =
+            patches.iter().take(MAX_SEATS).map(|points| points.iter().fold(Vec3::ZERO, |s, p| s + (*p - o)) * (1.0 / points.len() as f64)).collect();
+        let middles = means.iter().enumerate().map(|(li, mean)| (li, *mean, false));
+        let aside = means.iter().zip(patches).enumerate().flat_map(|(li, (mean, points))| {
+            let rim = (0..SEATS_ASIDE).filter_map(|k| points.get(k * points.len() / SEATS_ASIDE));
+            rim.map(|p| (li, (*mean + (*p - o)) * 0.5, true)).collect::<Vec<_>>()
+        });
+        let (mut seat, mut close) = (None, None);
+        for (li, towards, off_middle) in middles.chain(aside) {
+            if off_middle && close.is_none() {
+                break;
+            }
+            let Some(l) = loops.get(li) else { continue };
+            // The new axis, towards that point, and the x axis through the loop's first vertex. A
             // great circle's mean is the centre: it has no side that is the patch.
-            let mean = points.iter().fold(Vec3::ZERO, |s, p| s + (*p - o)) * (1.0 / points.len() as f64);
-            if !(mean.len() > tol) {
+            if !(towards.len() > tol) {
                 continue;
             }
-            let Some(up) = mean.normalized() else { continue };
+            let Some(up) = towards.normalized() else { continue };
             let start = self.vpoint(self.start(*l.first().ok_or("empty loop")?)?)? - o;
             let Some(ex) = (start - up * start.dot(up)).normalized() else { continue };
             let ey = up.cross(ex);
@@ -2703,9 +2726,17 @@ impl Assembly<'_> {
             if loops.len() > 1 && self.blocked_angles(fi, li, opposite, &ax)?.is_none_or(|b| b.widest_clear().is_none()) {
                 continue;
             }
-            if !proved(self) {
+            if close.is_none() && !proved(self) {
                 return Ok(false);
             }
+            if self.close_past(loops, &Perpendicular::new(&ax))? {
+                close.get_or_insert((surface, li));
+                continue;
+            }
+            seat = Some((surface, li));
+            break;
+        }
+        if let Some((surface, li)) = seat.or(close) {
             let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
             face.surface = surface;
             face.extent = None;
@@ -2723,6 +2754,21 @@ impl Assembly<'_> {
         face.surface = BSurface::Sphere { frame, radius };
         face.extent = None;
         Ok(true)
+    }
+
+    /// Whether an edge of `loops` runs so close past the axis `about` that it turns more than a
+    /// quarter turn round it over one of its [`parts`].
+    fn close_past(&self, loops: &[Vec<(u32, bool)>], about: &Perpendicular) -> R<bool> {
+        for &(e, _) in loops.iter().flatten() {
+            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+            for part in parts(edge.interval) {
+                let turned: f64 = about.pieces(&edge.curve, part, self.tol).iter().map(Piece::blocked).map(|[a, b]| b - a).sum();
+                if turned > FRAC_PI_2 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Complete face `fi`, a sphere's face with vertex loops among its bounds. One at a pole of the

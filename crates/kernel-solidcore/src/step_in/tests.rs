@@ -2182,6 +2182,70 @@ fn a_ball_with_one_hole_touching_its_seam_and_one_across_it_imports_whole() {
     assert_eq!(m.faces, 3);
 }
 
+/// #39482: the ball of the test above with its sphere's axis written at a slant to the seam, and with
+/// its sphere's face bounded by the holes' four rims alone. The pole across from the middle of the
+/// first rim lies 0.007 mm inside another hole's rim, and seated there, the sphere's face was lost: the
+/// ball came in as the two hole walls. It is the same ball however its sphere is placed.
+#[test]
+fn a_ball_with_two_holes_and_a_slanted_axis_imports_whole() {
+    let written = include_str!("../../../../tests/step-regressions/ball_two_holes_one_touching_the_seam.step");
+    let swapped = |text: &str, from: &str, to: &str| {
+        assert_eq!(text.matches(from).count(), 1, "{from}");
+        text.replace(from, to)
+    };
+    let axis =
+        swapped(written, "#449=DIRECTION('',(0.0,-0.0,1.0));", "#449=DIRECTION('',(0.39644712439619206,0.7662201557432639,0.5057038169628134));");
+    let slanted = swapped(
+        &axis,
+        "#448=DIRECTION('',(1.0,6.129543372433333E-16,0.0));",
+        "#448=DIRECTION('',(-0.8450305782826492,0.519854575955843,-0.12519800966893352));",
+    );
+    // The seam's uses are left out, and the two rims it joined are a bound each.
+    let rims = swapped(
+        written,
+        "#895=ADVANCED_FACE('',(#679,#682,#894),#451,.T.);",
+        "#90000=EDGE_LOOP('',(#567,#568));\n#90001=FACE_BOUND('',#90000,.T.);\n\
+         #90002=EDGE_LOOP('',(#555,#601,#672));\n#90003=FACE_BOUND('',#90002,.T.);\n\
+         #895=ADVANCED_FACE('',(#90001,#90003,#682,#894),#451,.T.);",
+    );
+    for (case, text) in [("a slanted axis", slanted), ("rims alone", rims)] {
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{case}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{case}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, 3739.897664) < 1e-6, "{case}: {}", m.volume);
+        assert_eq!(m.faces, 3, "{case}");
+    }
+}
+
+/// A ball of radius R cut flat twice, the point across from the first cut's middle just inside the
+/// second one's rim: their directions' cosine is 1e-4 past the −h/R at which it lies on the rim. With
+/// two cuts of one size that holds for each of them, so no rim's middle is a place for the sphere's
+/// pole. A cut at h = √(R² − r²) from the centre takes the cap π(R − h)²(2R + h)/3.
+#[test]
+fn a_ball_with_two_cuts_nearly_facing_each_other_imports_whole() {
+    use std::f64::consts::PI;
+    let radius = 10.5_f64;
+    let height = |r: f64| (radius * radius - r * r).sqrt();
+    let cap = |h: f64| PI * (radius - h) * (radius - h) * (2.0 * radius + h) / 3.0;
+    let (first, across) = ([0.6, 0.0, 0.8], [0.8, 0.0, -0.6]);
+    for [a, b] in [[3.0, 3.0], [1.5, 3.0], [3.0, 1.5]] {
+        let (ha, hb) = (height(a), height(b));
+        let c = hb / radius + 1e-4;
+        let s = (1.0 - c * c).sqrt();
+        let mut file = PoleLoopBall::bounded_by_rims([0.0; 3], radius);
+        file.cut(first, across, ha);
+        file.cut([-c * first[0], s, -c * first[2]], across, hb);
+        let imp = step_import(&file.file()).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{a} {b}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{a} {b}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        let volume = 4.0 / 3.0 * PI * radius * radius * radius - cap(ha) - cap(hb);
+        assert!(rel(m.volume, volume) < 1e-6, "{a} {b}: {} vs {volume}", m.volume);
+        assert_eq!(m.faces, 3, "{a} {b}");
+    }
+}
+
 /// Balls whose seams between rims are more than one edge each: one seam in two edges end to end and
 /// one in three (a hole of radius 8.863 through a ball of radius 12.5, cut flat too), and one running on
 /// from the second rim to a dead end at the pole the sphere was drawn about (two flats facing each
