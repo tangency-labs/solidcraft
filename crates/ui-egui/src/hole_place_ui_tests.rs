@@ -1096,7 +1096,7 @@ mod face_scan_boxes {
             let m = b.mesh();
             for (t, f) in m.triangles.iter().zip(&m.tri_face) {
                 let Some([a, bb, c]) = m.tri(t) else { continue };
-                let d = crate::preview::point_triangle_dist(p, a, bb, c);
+                let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
                 if best.as_ref().is_none_or(|(bd, _, _)| d < *bd) {
                     best = Some((d, b, *f as usize));
                 }

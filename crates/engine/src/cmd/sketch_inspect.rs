@@ -535,27 +535,6 @@ fn mesh_facet_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&soli
 }
 
 #[cfg(test)]
-fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    // Project onto the plane, then clamp to the edges if outside.
-    let n = (b - a).cross(c - a);
-    let nn = n.dot(n);
-    if nn < 1e-300 {
-        return a;
-    }
-    let q = p - n * ((p - a).dot(n) / nn);
-    let inside = |u: Vec3, v: Vec3| (v - u).cross(q - u).dot(n) >= 0.0;
-    if inside(a, b) && inside(b, c) && inside(c, a) {
-        return q;
-    }
-    let seg = |u: Vec3, v: Vec3| {
-        let d = v - u;
-        let t = if d.dot(d) > 1e-300 { ((p - u).dot(d) / d.dot(d)).clamp(0.0, 1.0) } else { 0.0 };
-        u + d * t
-    };
-    [seg(a, b), seg(b, c), seg(c, a)].into_iter().min_by(|x, y| x.dist(p).total_cmp(&y.dist(p))).unwrap_or(a)
-}
-
-#[cfg(test)]
 thread_local! {
     /// Triangles `face_min_radius` has read on this thread, so the tests can count its scans.
     static TRIANGLES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1621,7 +1600,7 @@ mod tests {
                     .zip(&mesh.tri_face)
                     .filter(|(_, f)| **f == spline)
                     .filter_map(|(t, _)| mesh.tri(t))
-                    .map(|[a, b, c]| super::closest_on_triangle(p, a, b, c).dist(p))
+                    .map(|[a, b, c]| cad_geom::simplify::closest_on_triangle(p, a, b, c).dist(p))
                     .fold(f64::INFINITY, f64::min);
                 assert!(d < 2.0 * tol, "on the spline face: {q:?} is {d} from it");
                 assert!((-1e-6..=30.0 + 1e-6).contains(&q[2]) && q[1] > -1e-6, "{q:?}");
