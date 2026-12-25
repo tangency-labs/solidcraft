@@ -12,15 +12,17 @@ use std::f64::consts::PI;
 use solidcore::math::det;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::history::{Change, FaceOrigin};
+use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCorner};
 use solidcore_ops::trim::split_sheet;
 use solidcore_ops::trim::{
     edge_cut_lands, remove_faces, split_edges, split_edges_at, split_face_by_curves,
-    trim_by_dropped_curves, trim_faces_by_curves, trim_sheet, CutAt, CutMade, EdgeCut, Lands,
-    Region, MAX_PICKS,
+    trim_by_dropped_curves, trim_faces_by_curves, trim_sheet, trim_sheet_by_solid, CutAt, CutMade,
+    EdgeCut, Lands, Region, SolidKeep, MAX_PICKS, SHEET_ON_THE_SOLID_BOUNDARY,
+    SOLID_PICK_ON_THE_BOUNDARY,
 };
 use solidcore_ops::{make_box, make_cylinder, Body, CheckLevel, Error, Order};
-use solidcore_record::brep::Brep as Record;
+use solidcore_record::brep::{Brep as Record, Surface};
 
 const DOWN: [f64; 3] = [0.0, 0.0, -1.0];
 const TOL: f64 = 1e-6;
@@ -475,6 +477,320 @@ fn whole_sheet_trim_refuses_non_cuts_and_ambiguous_or_hostile_picks() {
         assert_eq!(
             trim_sheet(a, b, &[[2.0, 1.0, 0.0]]).err(),
             Some(Error::Argument)
+        );
+    }
+}
+
+/// The flat sheet [-10, 30]^2 at z = 10 (40 * 40 = 1600) and the cube [0, 20]^3 (#34048). The
+/// cube's walls cut the sheet along the square [0, 20]^2: inside it 20 * 20 = 400, outside it
+/// 1600 - 400 = 1200, each one face (the outside one with the square as its hole). A point
+/// inside the cube keeps the inside wherever it is, on the sheet or not; one outside keeps the
+/// outside. Points pick regions as a cutting sheet's do: both regions keep all 1600, in two
+/// faces. The operands are unchanged.
+#[test]
+fn a_solid_trims_a_sheet_to_its_inside_or_outside() {
+    let target = planar_faces(&square(-10.0, 30.0, 10.0)).unwrap();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    for (keep, expected, faces) in [
+        (SolidKeep::Side([10.0, 10.0, 10.0]), 400.0, 1),
+        (SolidKeep::Side([5.0, 15.0, 2.0]), 400.0, 1),
+        (SolidKeep::Side([-5.0, -5.0, 10.0]), 1200.0, 1),
+        (SolidKeep::Side([100.0, 0.0, -50.0]), 1200.0, 1),
+        (SolidKeep::Regions(&[[10.0, 10.0, 10.0]]), 400.0, 1),
+        (SolidKeep::Regions(&[[-5.0, -5.0, 10.0]]), 1200.0, 1),
+        (
+            SolidKeep::Regions(&[[-5.0, -5.0, 10.0], [10.0, 10.0, 10.0]]),
+            1600.0,
+            2,
+        ),
+    ] {
+        let kept = trim_sheet_by_solid(&target, &cube, keep).unwrap();
+        assert!(
+            rel(area(&kept), expected) < 1e-9,
+            "{keep:?}: {} vs {expected}",
+            area(&kept)
+        );
+        assert_eq!(kept.counts().unwrap()[0], faces, "{keep:?}");
+    }
+    assert_eq!(target.counts().unwrap()[0], 1);
+    assert_eq!(cube.counts().unwrap()[0], 6);
+}
+
+/// A U-shaped solid, the outline (0, 0), (30, 0), (30, 20), (20, 20), (20, 5), (10, 5),
+/// (10, 20), (0, 20) extruded 20 up z, crossed by the wall y = 15 (x in [-10, 40], z in
+/// [-10, 30], 50 * 40 = 2000). At y = 15 the U is its two arms, x in [0, 10] and [20, 30], so
+/// the wall is cut into two rectangles inside, each 10 * 20 = 200, and the rest outside,
+/// 2000 - 400 = 1600, one face with two holes. A point inside one arm keeps both arms (400, two
+/// faces): the side, not the region. A point picking a region keeps that arm alone (200).
+#[test]
+fn a_solid_keeps_every_region_on_the_side_its_point_is_on() {
+    let outline = polygon(&[
+        [0.0, 0.0, 0.0],
+        [30.0, 0.0, 0.0],
+        [30.0, 20.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [20.0, 5.0, 0.0],
+        [10.0, 5.0, 0.0],
+        [10.0, 20.0, 0.0],
+        [0.0, 20.0, 0.0],
+    ]);
+    let u = extrude(
+        &outline,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::Tangent,
+        true,
+    )
+    .unwrap();
+    let wall = planar_faces(&polygon(&[
+        [-10.0, 15.0, -10.0],
+        [40.0, 15.0, -10.0],
+        [40.0, 15.0, 30.0],
+        [-10.0, 15.0, 30.0],
+    ]))
+    .unwrap();
+    for (keep, expected, faces) in [
+        (SolidKeep::Side([5.0, 15.0, 10.0]), 400.0, 2),
+        (SolidKeep::Side([25.0, 2.0, 1.0]), 400.0, 2),
+        (SolidKeep::Side([15.0, 15.0, 10.0]), 1600.0, 1),
+        (SolidKeep::Regions(&[[5.0, 15.0, 10.0]]), 200.0, 1),
+    ] {
+        let kept = trim_sheet_by_solid(&wall, &u, keep).unwrap();
+        assert!(
+            rel(area(&kept), expected) < 1e-9,
+            "{keep:?}: {} vs {expected}",
+            area(&kept)
+        );
+        assert_eq!(kept.counts().unwrap()[0], faces, "{keep:?}");
+    }
+}
+
+/// The line through the (x, z) points of `profile` run `width` along y from `y0`: an open sheet of
+/// one flat face a segment.
+fn folded(profile: &[[f64; 2]], y0: f64, width: f64) -> Body {
+    let lines: Vec<Curve> = profile
+        .windows(2)
+        .map(|w| line([w[0][0], y0, w[0][1]], [w[1][0], y0, w[1][1]]))
+        .collect();
+    extrude(
+        &lines,
+        [0.0, 1.0, 0.0],
+        width,
+        0.0,
+        DraftCorner::Tangent,
+        false,
+    )
+    .unwrap()
+}
+
+/// A sheet of several faces, trimmed by the cube [0, 20]^3: a region is what hangs together over
+/// the sheet's own joins, and its side is that of all its faces.
+///
+/// The fold at x = 10: the floor z = 10 from x = -10 to 10 and the wall x = 10 from z = 10 to 30,
+/// each 20 * 40 = 800, y in [-10, 30]. Inside the cube are the floor's x in [0, 10] and the wall's
+/// z in [10, 20], both y in [0, 20]: 200 + 200 = 400 in two faces still joined. Outside: the
+/// other 1600 - 400 = 1200, two faces.
+///
+/// The fold on the cube's wall x = 0: the floor z = 10 from x = -10 to 0 and the slope from
+/// (0, 10) to (12, 15), sqrt(144 + 25) = 13 long and inside the cube wherever y in [0, 20] is. The
+/// join lies on the cube's boundary and parts the two sides there. With y in [-10, 30]: inside is
+/// the slope's 13 * 20 = 260, one face; the outside is the floor's 10 * 40 = 400 and the slope's
+/// two margins 13 * 10 each, 660 in three faces. With y in [5, 15] the join is the only place the
+/// boundary meets the sheet: inside is the whole slope, 13 * 10 = 130, outside the floor, 100.
+#[test]
+fn a_solid_trims_a_sheet_of_several_faces() {
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let inside = SolidKeep::Side([10.0, 10.0, 5.0]);
+    let outside = SolidKeep::Side([-5.0, 0.0, 0.0]);
+    let bent = folded(&[[-10.0, 10.0], [10.0, 10.0], [10.0, 30.0]], -10.0, 40.0);
+    let on_the_wall = [[-10.0, 10.0], [0.0, 10.0], [12.0, 15.0]];
+    let wide = folded(&on_the_wall, -10.0, 40.0);
+    let narrow = folded(&on_the_wall, 5.0, 10.0);
+    for (name, sheet, keep, expected, faces) in [
+        ("bent", &bent, inside, 400.0, 2),
+        ("bent", &bent, outside, 1200.0, 2),
+        ("wide", &wide, inside, 260.0, 1),
+        ("wide", &wide, outside, 660.0, 3),
+        ("narrow", &narrow, inside, 130.0, 1),
+        ("narrow", &narrow, outside, 100.0, 1),
+    ] {
+        let kept = trim_sheet_by_solid(sheet, &cube, keep)
+            .unwrap_or_else(|e| panic!("{name}, {keep:?}: {e}"));
+        assert!(
+            rel(area(&kept), expected) < 1e-9,
+            "{name}, {keep:?}: {} vs {expected}",
+            area(&kept)
+        );
+        assert_eq!(kept.counts().unwrap()[0], faces, "{name}, {keep:?}");
+    }
+}
+
+/// A sheet that closes on itself, here the whole boundary of the cube [0, 20]^3, is cut by the
+/// block [5, 35] x [-5, 25]^2: across x = 5 only. Outside it is the face x = 0 and four walls
+/// 5 long, 400 + 4 * 5 * 20 = 800; inside, the face x = 20 and four walls 15 long,
+/// 400 + 4 * 15 * 20 = 1600. Five faces each, open where they were cut.
+///
+/// The block [5, 35] x [-5, 20]^2 ends flush with two of the cube's walls: their 15 * 20 past
+/// x = 5 lie on its boundary and are on neither side of it, so a side is refused. Picked by a
+/// point, the part it leaves out is the same 800.
+#[test]
+fn a_solid_trims_a_closed_sheet_open() {
+    let shell = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let block = make_box([5.0, -5.0, -5.0], [30.0; 3]).unwrap();
+    let flush = make_box([5.0, -5.0, -5.0], [30.0, 25.0, 25.0]).unwrap();
+    let (out, within) = ([0.0, 10.0, 10.0], [20.0, 10.0, 10.0]);
+    for (solid, keep, expected) in [
+        (&block, SolidKeep::Side(out), 800.0),
+        (&block, SolidKeep::Side(within), 1600.0),
+        (&flush, SolidKeep::Regions(&[out]), 800.0),
+    ] {
+        let kept = trim_sheet_by_solid(&shell, solid, keep).unwrap();
+        assert!(
+            rel(area(&kept), expected) < 1e-9,
+            "{keep:?}: {} vs {expected}",
+            area(&kept)
+        );
+        assert_eq!(kept.counts().unwrap()[0], 5, "{keep:?}");
+        assert!(!kept.is_manifold_solid().unwrap(), "{keep:?}: open");
+    }
+    for p in [out, within] {
+        assert_eq!(
+            trim_sheet_by_solid(&shell, &flush, SolidKeep::Side(p)).err(),
+            Some(Error::Unsupported(SHEET_ON_THE_SOLID_BOUNDARY)),
+            "{p:?}"
+        );
+    }
+}
+
+/// Where the solid's boundary runs along the seam of a face that closes on itself, the seam is
+/// a cut like any other: only a line of the sheet is on the boundary, no area of it.
+///
+/// The faces, all centred on the origin and closed about Z with their seam in the half plane
+/// y = 0, x > 0: the wall of a cylinder (radius 10, z in [-10, 10], 2 pi 10 * 20 = 400 pi), open
+/// at its ends or closed by them (2 * 100 pi more); a sphere of radius 10, 400 pi; and a torus of
+/// radii 10 and 4, 4 pi^2 * 10 * 4 = 160 pi^2, whose other seam is a circle in z = 0. The blocks
+/// reach past them all from planes through the origin. Each is mirror symmetric in the three
+/// coordinate planes, so a block over y > 0 (its wall along the seam) holds half, as does one
+/// over x > 0 (the seam inside what it keeps) or z > 0 (along the torus's other seam), and one
+/// over a quarter turn (two walls that meet on the axis, one along the seam), or over y > 0 and z > 0, a
+/// quarter. The rest is outside.
+///
+/// A block over x > 10 only touches the wall and the sphere, on the seam: it parts nothing.
+#[test]
+fn a_seam_on_the_solids_boundary_is_cut_like_any_line() {
+    let can = make_cylinder([0.0, 0.0, -10.0], 10.0, 20.0).unwrap();
+    let (_, order) = can.to_record().unwrap();
+    let ends: Vec<usize> = (0..3)
+        .filter(|&f| rel(can.face_area(&order, f, 1e-8).unwrap(), 100.0 * PI) < 1e-6)
+        .collect();
+    assert_eq!(ends.len(), 2, "two flat ends");
+    let wall = remove_faces(&can, &order, &ends).unwrap();
+    let sphere = solidcore_ops::make_sphere([0.0; 3], 10.0).unwrap();
+    let torus = solidcore_ops::make_torus([0.0; 3], 10.0, 4.0).unwrap();
+    let over = |lo: [f64; 3]| make_box(lo, lo.map(|x| if x < 0.0 { 60.0 } else { 30.0 })).unwrap();
+    let mut wrong = Vec::new();
+    for (name, sheet, whole) in [
+        ("wall", &wall, 400.0 * PI),
+        ("can", &can, 600.0 * PI),
+        ("sphere", &sphere, 400.0 * PI),
+        ("torus", &torus, 160.0 * PI * PI),
+    ] {
+        for (lo, part) in [
+            ([-30.0, 0.0, -30.0], 0.5),
+            ([0.0, -30.0, -30.0], 0.5),
+            ([-30.0, -30.0, 0.0], 0.5),
+            ([0.0, 0.0, -30.0], 0.25),
+            ([-30.0, 0.0, 0.0], 0.25),
+        ] {
+            let solid = over(lo);
+            for (p, share) in [([5.0; 3], part), ([-5.0; 3], 1.0 - part)] {
+                match trim_sheet_by_solid(sheet, &solid, SolidKeep::Side(p)) {
+                    Ok(kept) if rel(area(&kept), whole * share) < 1e-6 => {}
+                    Ok(kept) => wrong.push(format!(
+                        "{name}, block from {lo:?}, {p:?}: {} vs {}",
+                        area(&kept),
+                        whole * share
+                    )),
+                    Err(e) => wrong.push(format!("{name}, block from {lo:?}, {p:?}: {e}")),
+                }
+            }
+        }
+    }
+    let beside = make_box([10.0, -5.0, -5.0], [20.0, 10.0, 10.0]).unwrap();
+    for (name, sheet) in [("wall", &wall), ("sphere", &sphere)] {
+        for p in [[15.0, 0.0, 0.0], [0.0; 3]] {
+            let e = trim_sheet_by_solid(sheet, &beside, SolidKeep::Side(p)).err();
+            if e != Some(Error::CurveDoesNotCut) {
+                wrong.push(format!("{name}, touched at its seam, {p:?}: {e:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a trim by a solid refuses: a side picked on the solid's boundary; a sheet the solid
+/// does not part (wholly inside it, wholly outside it, or standing on it along a fold); a side asked of a sheet lying on the
+/// cube's top z = 20 (the square [0, 20]^2 of it is on the boundary and has no side, though
+/// points still pick the ring around it, 1600 - 400 = 1200); a cutter that is no closed solid
+/// (a sheet), the solid itself as the target, and bad picks.
+#[test]
+fn a_trim_by_a_solid_refuses_what_it_cannot_tell() {
+    let target = planar_faces(&square(-10.0, 30.0, 10.0)).unwrap();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    assert_eq!(
+        trim_sheet_by_solid(&target, &cube, SolidKeep::Side([0.0, 10.0, 10.0])).err(),
+        Some(Error::Unsupported(SOLID_PICK_ON_THE_BOUNDARY))
+    );
+    let within = planar_faces(&square(5.0, 15.0, 10.0)).unwrap();
+    let beside = planar_faces(&square(40.0, 50.0, 10.0)).unwrap();
+    for sheet in [&within, &beside] {
+        for keep in [
+            SolidKeep::Side([10.0, 10.0, 10.0]),
+            SolidKeep::Side([-5.0, -5.0, 10.0]),
+            SolidKeep::Regions(&[[10.0, 10.0, 10.0]]),
+        ] {
+            assert_eq!(
+                trim_sheet_by_solid(sheet, &cube, keep).err(),
+                Some(Error::CurveDoesNotCut),
+                "{keep:?}"
+            );
+        }
+    }
+    // A V standing on the cube's top, its fold on the line x = 10, z = 20, y in [5, 15]: the two
+    // only touch, both halves are outside, so neither side has anything to trim away.
+    let v = folded(&[[0.0, 30.0], [10.0, 20.0], [20.0, 30.0]], 5.0, 10.0);
+    for p in [[10.0, 10.0, 10.0], [10.0, 10.0, 40.0]] {
+        assert_eq!(
+            trim_sheet_by_solid(&v, &cube, SolidKeep::Side(p)).err(),
+            Some(Error::CurveDoesNotCut),
+            "{p:?}"
+        );
+    }
+    // The sheet z = 20 over the cube's top: the part on the top is on the boundary.
+    let lid = planar_faces(&square(-10.0, 30.0, 20.0)).unwrap();
+    assert_eq!(
+        trim_sheet_by_solid(&lid, &cube, SolidKeep::Side([10.0, 10.0, 10.0])).err(),
+        Some(Error::Unsupported(SHEET_ON_THE_SOLID_BOUNDARY))
+    );
+    // Picked by points, the regions need no side: the ring around the top, 1600 - 400.
+    let ring = trim_sheet_by_solid(&lid, &cube, SolidKeep::Regions(&[[-5.0, -5.0, 20.0]])).unwrap();
+    assert!(rel(area(&ring), 1200.0) < 1e-9, "{}", area(&ring));
+    for (a, b) in [(&target, &target), (&target, &within), (&cube, &cube)] {
+        assert_eq!(
+            trim_sheet_by_solid(a, b, SolidKeep::Side([10.0, 10.0, 10.0])).err(),
+            Some(Error::Argument)
+        );
+    }
+    for keep in [
+        SolidKeep::Regions(&[]),
+        SolidKeep::Side([f64::NAN, 0.0, 0.0]),
+        SolidKeep::Regions(&[[f64::INFINITY, 0.0, 0.0]]),
+    ] {
+        assert_eq!(
+            trim_sheet_by_solid(&target, &cube, keep).err(),
+            Some(Error::Argument),
+            "{keep:?}"
         );
     }
 }
@@ -940,6 +1256,82 @@ fn a_cut_that_splits_a_shared_edge_leaves_its_faces_joined() {
     }
 }
 
+/// A cylinder wall of radius `R` = 200 over 0 to 240 degrees, `H` = 230.5898 high, cut by the
+/// plane z = `Z0` - `NX` x - `NY` y, falls into three pieces: the wall under the plane, and above
+/// it a piece at each end. The one at the 240 degree end is a corner about 21 high and 55 wide,
+/// between two of the lines a point inside a face was looked for on, spread over the whole wall
+/// (solidcraft#36950). Every piece has a point inside it, on the wall and on its own side of the
+/// plane, and the areas are the closed forms: with `A` = |(NX, NY)|, `p` its angle and
+/// z(t) = Z0 - R A cos(t - p), the integral of R |H - z(t)| over the angles where z(t) < H.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_small_corner_a_slanted_plane_cuts_off_a_cylinder_wall_has_a_point_inside() {
+    const R: f64 = 200.0;
+    const H: f64 = 230.5898;
+    const Z0: f64 = 180.758_542_011_212_2;
+    const NX: f64 = 0.421_272_279_379_319_55;
+    const NY: f64 = -0.077_530_521_528_935_14;
+    let end = 240.0_f64.to_radians();
+    let arc = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: R,
+        start: 0.0,
+        end,
+    };
+    let up = [0.0, 0.0, 1.0];
+    let wall = extrude(&[arc], up, H, 0.0, DraftCorner::Round, false).unwrap();
+    // two unit directions of the plane, square to each other
+    let len = det::hypot(NX, NY);
+    let (cx, cy) = (NX / len, NY / len);
+    let slope = det::hypot(1.0, len);
+    let plane = Tool {
+        surface: Surface::Plane {
+            origin: [0.0, 0.0, Z0],
+            u_axis: [cx / slope, cy / slope, -len / slope],
+            v_axis: [-cy, cx, 0.0],
+        },
+        domain: [[-1000.0, 1000.0], [-1000.0, 1000.0]],
+    };
+    let (cut, _) = split_faces(&wall, &wall.own_order(), &[0], &[plane])
+        .unwrap()
+        .unwrap();
+    let order = cut.own_order();
+    let points = cut.face_internal_points(&order).unwrap();
+    assert_eq!(points.len(), 3, "the plane leaves three pieces");
+
+    let above = |p: [f64; 3]| p[2] - (Z0 - NX * p[0] - NY * p[1]);
+    let mut areas = [0.0; 3];
+    for (f, &p) in points.iter().enumerate() {
+        assert!((det::hypot(p[0], p[1]) - R).abs() < 1e-6, "{p:?}");
+        assert!(above(p).abs() > 1e-3, "{p:?} is on the cut");
+        assert!(cut.point_on_face(&order, f, p, 1e-9).unwrap().is_some());
+        let piece = if above(p) < 0.0 {
+            0
+        } else if p[1] > 0.0 {
+            1
+        } else {
+            2
+        };
+        assert_eq!(areas[piece], 0.0, "two points in one piece");
+        areas[piece] = cut.face_area(&order, f, 1e-8).unwrap();
+    }
+
+    // the plane meets the top edge at p + s and p + 2 pi - s
+    let phase = det::atan2(NY, NX);
+    let s = det::acos((Z0 - H) / (R * len));
+    let over = |a: f64, b: f64| {
+        R * ((H - Z0) * (b - a) + R * len * (det::sin(b - phase) - det::sin(a - phase)))
+    };
+    let first = over(0.0, phase + s);
+    let corner = over(phase + 2.0 * PI - s, end);
+    let below = R * end * H - first - corner;
+    for (got, want) in areas.into_iter().zip([below, first, corner]) {
+        assert!(rel(got, want) < 1e-7, "area {got}, by hand {want}");
+    }
+}
+
 /// The wall of a cylinder of radius 10 about z from z = 0 to 40 (its caps taken out): an open
 /// sheet of one face, with its seam and a closed circle at each end. Its record order, its
 /// record, and the record indices of its circle at z = 0 and of its seam.
@@ -962,6 +1354,83 @@ fn open_cylinder() -> (Body, Order, Record, usize, usize) {
         })
         .unwrap();
     (wall, o, r, circle, seam)
+}
+
+/// The closed cubic spline at height `z` through `n` points spaced evenly round the circle of
+/// radius `r` about z, the first at `first` steps of 2 pi / n.
+///
+/// With t = 2 pi / n, a uniform cubic B-spline is (P0 + 4 P1 + P2) / 6 at the knot of its control
+/// point P1, so control points t apart on a circle of radius 6 r / (4 + 2 cos t) meet the
+/// points. Clamped at its two ends, its control points are its start, (2 P0 + P1) / 3, P1 to
+/// P(n-1), (P(n-1) + 2 Pn) / 3 and its end.
+#[allow(clippy::disallowed_methods)] // the test's construction, not ops computing geometry
+fn spline_ring(r: f64, n: u32, first: f64, z: f64) -> Curve {
+    let step = 2.0 * PI / f64::from(n);
+    let c = 6.0 * r / (4.0 + 2.0 * det::cos(step));
+    let control = |i: u32| {
+        let a = (f64::from(i % n) + first) * step;
+        [c * det::cos(a), c * det::sin(a)]
+    };
+    let mix = |parts: &[(f64, u32)]| {
+        let mut p = [0.0, 0.0, z, 1.0];
+        for &(w, i) in parts {
+            let q = control(i);
+            p[0] += w * q[0];
+            p[1] += w * q[1];
+        }
+        p
+    };
+    let (third, sixth) = (1.0 / 3.0, 1.0 / 6.0);
+    let end = mix(&[(sixth, n - 1), (4.0 * sixth, 0), (sixth, 1)]);
+    let mut points = vec![end, mix(&[(2.0 * third, 0), (third, 1)])];
+    points.extend((1..n).map(|i| mix(&[(1.0, i)])));
+    points.push(mix(&[(third, n - 1), (2.0 * third, 0)]));
+    points.push(end);
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..n).map(f64::from));
+    knots.extend([f64::from(n); 4]);
+    Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    }
+}
+
+/// #36885: a spline ring through 17 or 33 points (the last on the first) at the height d on a
+/// tube of radius R = 20 and height h = 20 cuts it in two there, also at 0.035 R and 0.04 R from
+/// its edge, and from a start on the wall's seam or half a step beside it. The ring lies a little
+/// inside the wall between its points, but at the height d throughout, and drops along the
+/// wall's normals, which are level. So the areas are 2 pi R d and 2 pi R (h - d), each within
+/// the tolerance's band along the cut, 2 pi R times the tolerance, twice for the fit's two ends.
+#[test]
+fn a_spline_ring_close_to_a_tubes_edge_cuts_the_tube_in_two() {
+    let (r, h) = (20.0, 20.0);
+    let solid = make_cylinder([0.0; 3], r, h).unwrap();
+    let (_, order) = solid.to_record().unwrap();
+    let caps: Vec<usize> = (0..order.faces.len())
+        .filter(|&f| solid.face_plane_normal(&order, f).unwrap().is_some())
+        .collect();
+    let wall = remove_faces(&solid, &order, &caps).unwrap();
+    let round = 2.0 * PI * r;
+    let bound = 2.0 * round * TOL;
+    for n in [16, 32] {
+        for first in [0.0, 0.5] {
+            for d in [0.035 * r, 0.04 * r] {
+                let what = format!("{n} spans from {first} at {d}");
+                let chain = [vec![spline_ring(r, n, first, d)]];
+                // points of the wall opposite the seam, below and above the ring
+                let (below, above) = ([-r, 0.0, d / 2.0], [-r, 0.0, (d + h) / 2.0]);
+                let both = trim_by_dropped_curves(&wall, &chain, &[below, above], TOL).unwrap();
+                assert_eq!(both.counts().unwrap()[0], 2, "{what}: two faces");
+                for (point, want) in [(below, round * d), (above, round * (h - d))] {
+                    let kept = trim_by_dropped_curves(&wall, &chain, &[point], TOL).unwrap();
+                    assert_eq!(kept.counts().unwrap()[0], 1, "{what}: one face");
+                    let got = area(&kept);
+                    assert!((got - want).abs() < bound, "{what}: {got} against {want}");
+                }
+            }
+        }
+    }
 }
 
 /// Record edge `e`'s parameter at fraction `f` of its interval.

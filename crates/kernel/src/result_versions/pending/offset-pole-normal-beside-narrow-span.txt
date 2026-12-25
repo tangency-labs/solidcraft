@@ -1,0 +1,1 @@
+offset: the normal at and beside a spline face's collapsed side is the limit's where the face was extended by a hair, not the direction of rounding, so a round larger than the corner it passes shells at every wall (#31522)
