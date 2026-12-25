@@ -3914,3 +3914,18 @@ fn a_barrels_side_gives_no_construction_axis_or_centre_as_before_it_was_a_torus(
     assert!(centre.is_err(), "{centre:?}");
     eprintln!("barrel side: axis {:?}; centre {:?}", axis.err().map(|e| e.to_string()), centre.err().map(|e| e.to_string()));
 }
+
+/// A hole's outline with a gap too small to see is left out of the part: Extrude says so, with the
+/// gap and where it is, and says nothing when the outline closes (#40500).
+#[test]
+fn an_extrude_warns_of_a_hole_left_out_by_a_gap() {
+    for (end, warned) in [(10.0, false), (10.0002, true), (10.01, true)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 10], [20, 10], [20, 20], [10, 20], [10, end]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        let reply = run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5}));
+        assert_eq!(reply.to_string().contains("they make no hole"), warned, "{end}: {reply}");
+    }
+}

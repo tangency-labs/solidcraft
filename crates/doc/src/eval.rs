@@ -37996,11 +37996,50 @@ pub(crate) fn without_slow_cut_note(warning: Option<String>) -> Option<String> {
 /// `warning` with the retained-outline notes the feature has now (replacing any it held), read
 /// from `st`, the state after it: a saved model or a rename cannot leave an old one.
 pub(crate) fn with_retained_notes(doc: &Document, warning: Option<String>, f: &Feature, st: &ModelState) -> Option<String> {
-    let mut warning = without_retained_notes(warning);
-    for note in retained_outline_notes(doc, f, st) {
+    let mut warning = without_open_hole_note(without_retained_notes(warning));
+    for note in retained_outline_notes(doc, f, st).into_iter().chain(open_hole_note(f, st)) {
         append_warning(&mut warning, note);
     }
     warning
+}
+
+const OPEN_HOLE_NOTE: &str = "curves inside the picked area are left open, so they make no hole";
+
+/// The widest gap, in mm, between two loose ends that still reads as a broken outline.
+const OPEN_HOLE_GAP: f64 = 1.0;
+
+/// For an Extrude: two loose ends of its sketch a small gap apart inside the area it takes, which
+/// is a hole's outline that does not close and so is left out of the part (#40500).
+fn open_hole_note(f: &Feature, st: &ModelState) -> Option<String> {
+    let FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &f.kind else { return None };
+    let ss = st.sketch(sketch.0)?;
+    let open: Vec<Vec2> = ss.ends.open.iter().filter_map(|&p| ss.sketch.point(p)).collect();
+    if open.len() < 2 {
+        return None;
+    }
+    let taken = select_profiles(ss, profiles).ok()?;
+    // Sorted along x, so only ends within the gap of each other are compared.
+    let mut ends: Vec<Vec2> = open.into_iter().filter(|p| taken.iter().any(|r| r.contains(*p))).collect();
+    ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let (gap, at) = ends
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &a)| ends.iter().skip(i + 1).take_while(move |b| b.x - a.x <= OPEN_HOLE_GAP).map(move |&b| (a.dist(b), a)))
+        .filter(|(d, _)| *d <= OPEN_HOLE_GAP)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let round = |v: f64| (v * 1e5).round() / 1e5 + 0.0;
+    Some(format!(
+        "{OPEN_HOLE_NOTE}: a gap of {} mm at ({}, {}) in {} (sketch.loose_ends lists the open ends)",
+        round(gap),
+        round(at.x),
+        round(at.y),
+        ss.name
+    ))
+}
+
+fn without_open_hole_note(warning: Option<String>) -> Option<String> {
+    let kept = warning?.split("; ").filter(|part| !part.starts_with(OPEN_HOLE_NOTE)).collect::<Vec<_>>().join("; ");
+    (!kept.is_empty()).then_some(kept)
 }
 
 /// `warning` with missing-glyph warnings for any active text links in a sketch feature `f`
