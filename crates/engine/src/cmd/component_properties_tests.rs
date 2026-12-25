@@ -1842,6 +1842,101 @@ fn a_sketch_line_of_the_active_placement_stays_there_in_an_exploded_view() {
     }
 }
 
+/// #10998: a saved edge, face or vertex of a part placed twice is that of the placement its point
+/// lies on, however near the other one is and however far from the origin they are.
+#[test]
+fn a_saved_pick_is_the_exact_one_of_two_placements_that_nearly_touch() {
+    let mut s = Session::default();
+    let saved = |s: &Session, mut pick: solidcraft_doc::construct::GeoRef| {
+        pick.name_picks(&s.world_state().unwrap());
+        serde_json::to_value(&pick).unwrap()
+    };
+    let at = |pick: &Value, p: [f64; 3]| {
+        let mut pick = pick.clone();
+        pick["at"] = serde_json::to_value(Vec3::from(p)).unwrap();
+        pick.as_object_mut().unwrap().remove("body");
+        pick
+    };
+    // The second block turned a quarter and 0.02 mm higher: its edge that ran along X runs along Y.
+    let block = inertia_block(&mut s);
+    let component = s.doc.occurrences.iter().find(|o| o.id == block).unwrap().component;
+    let edge = saved(&s, solidcraft_doc::construct::GeoRef::Edge { at: Vec3::new(20.0, 0.0, 0.0), name: None });
+    assert!(edge["name"].is_string(), "{edge}");
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 0, 0.02]}))["occurrence"].clone();
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "axis": [0, 0, 1], "angle": "90 deg"}));
+    for (occurrence, p, along) in [(json!(block), [0.01, 0.0, 0.0], 0), (second, [0.0, 0.01, 0.02], 1)] {
+        let params = json!({"occurrence": occurrence, "about": {"axis": at(&edge, p)}});
+        let about = run(&mut s, "occurrence.properties", params)["total"]["inertia_about"].clone();
+        assert!((about["axis"]["direction"][along].as_f64().unwrap() - 1.0).abs() < 1e-12, "{p:?}: {about}");
+        near(about["moment_g_mm2"].as_f64().unwrap(), 1720.0);
+    }
+
+    // Two pins 0.005 mm apart.
+    let mut s = Session::default();
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let wall = saved(&s, solidcraft_doc::construct::GeoRef::Face { at: Vec3::new(5.0, 0.0, 10.0), name: None, body: None });
+    assert!(wall["name"].is_string(), "{wall}");
+    run(&mut s, "occurrence.copy", json!({"component": pin["component"], "translate": [10.005, 0, 0]}));
+    for (p, x) in [(5.0, 0.0), (5.005, 10.005)] {
+        let params = json!({"component": "root", "about": {"axis": at(&wall, [p, 0.0, 10.0])}});
+        let about = run(&mut s, "component.properties", params)["total"]["inertia_about"].clone();
+        assert!((about["axis"]["origin"][0].as_f64().unwrap() - x).abs() < 1e-9, "{p}: {about}");
+    }
+
+    // A corner of a 1 mm cube, here and a kilometre out.
+    let mut s = Session::default();
+    let cube = run(&mut s, "component.create", json!({"name": "Cube", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let corner = saved(&s, solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::new(1.0, 0.0, 0.0), edges: None });
+    assert!(corner["edges"].is_array(), "{corner}");
+    for out in [0.0, 1e6] {
+        if out > 0.0 {
+            run(&mut s, "occurrence.move", json!({"occurrence": cube["occurrence"], "translate": [out, 0, 0]}));
+        }
+        let params = json!({"occurrence": cube["occurrence"], "about": {"point": at(&corner, [out + 1.0, 0.0, 0.0])}});
+        let point = run(&mut s, "occurrence.properties", params)["total"]["inertia_about"]["point"].clone();
+        for (k, want) in [out + 1.0, 0.0, 0.0].into_iter().enumerate() {
+            assert!((point[k].as_f64().unwrap() - want).abs() < 1e-6, "{out}: {point}");
+        }
+    }
+}
+
+/// #10998: a sketch line and a construction axis of a part placed twice are those of the placement
+/// measured, whichever one is active. For the whole design they are where the view draws them.
+#[test]
+fn a_parts_own_sketch_line_and_axis_are_those_of_the_placement_measured() {
+    let mut s = Session::default();
+    let arm = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 20]], "ids": ["hinge"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 5, 0]}, "name": "Pivot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (component, first) = (arm["component"].clone(), arm["occurrence"].clone());
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [100, 0, 0]}))["occurrence"].clone();
+    let axes = [json!({"sketch": "Layout", "curve": "hinge"}), json!("Pivot")];
+    for active in [None, Some(&first), Some(&second)] {
+        let activate = match active {
+            Some(o) => json!({"component": component, "occurrence": o, "path": [o]}),
+            None => json!({"component": "root"}),
+        };
+        run(&mut s, "component.activate", activate);
+        for ((occurrence, x), axis) in [(&first, 0.0), (&second, 100.0)].into_iter().flat_map(|m| axes.iter().map(move |a| (m, a))) {
+            let r = run(&mut s, "occurrence.properties", json!({"occurrence": occurrence, "about": {"axis": axis}}));
+            let about = &r["total"]["inertia_about"];
+            assert!((about["axis"]["origin"][0].as_f64().unwrap() - x).abs() < 1e-9, "{active:?} {axis}: {about}");
+            near(about["moment_g_mm2"].as_f64().unwrap(), 10.32 * (40.0 * 40.0 + 10.0 * 10.0) / 3.0);
+        }
+        let whole = run(&mut s, "component.properties", json!({"component": "root", "about": {"axis": axes[0]}}));
+        let drawn = if active == Some(&second) { 100.0 } else { 0.0 };
+        close(&whole["total"]["inertia_about"]["axis"]["origin"][0], drawn);
+    }
+}
+
 /// #10998: `about` that finds nothing, or something with no axis, is refused with the reason and
 /// gives no value: never the one about a neighbour.
 #[test]

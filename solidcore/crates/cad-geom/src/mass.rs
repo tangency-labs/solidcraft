@@ -185,7 +185,13 @@ pub fn moment_about_line(
     origin: Vec3,
     direction: Vec3,
 ) -> Option<f64> {
-    let along = direction.normalized()?;
+    // By its largest component first: `normalized` alone refuses a direction shorter than 1e-9.
+    let largest = direction
+        .x
+        .abs()
+        .max(direction.y.abs())
+        .max(direction.z.abs());
+    let along = (direction / largest).normalized()?;
     let u = [along.x, along.y, along.z];
     let own: f64 = inertia
         .iter()
@@ -310,7 +316,12 @@ mod tests {
         assert!((edge - 1720.0).abs() < 1e-9, "{edge}");
         let radius = radius_of_gyration(edge, m).unwrap();
         assert!((radius * radius - 500.0 / 3.0).abs() < 1e-9, "{radius}");
-        for direction in [Vec3::new(40.0, 20.0, 0.0), Vec3::new(-2.0, -1.0, 0.0)] {
+        for direction in [
+            Vec3::new(40.0, 20.0, 0.0),
+            Vec3::new(-2.0, -1.0, 0.0),
+            Vec3::new(4e-10, 2e-10, 0.0),
+            Vec3::new(4e200, 2e200, 0.0),
+        ] {
             let diagonal = about(Vec3::ZERO, direction).unwrap();
             assert!((diagonal - 894.4).abs() < 1e-9, "{diagonal}");
         }
@@ -335,6 +346,7 @@ mod tests {
         let about = |direction| moment_about_line(&inertia, 1.0, centre, Vec3::ZERO, direction);
         assert_eq!(about(Vec3::ZERO), None);
         assert_eq!(about(Vec3::new(f64::NAN, 0.0, 1.0)), None);
+        assert_eq!(about(Vec3::new(f64::INFINITY, 0.0, 1.0)), None);
         assert_eq!(
             moment_about_line(&inertia, f64::INFINITY, centre, Vec3::ZERO, Vec3::X),
             None

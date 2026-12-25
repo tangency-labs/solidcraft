@@ -64,7 +64,7 @@ pub(super) fn component(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()).ok_or_else(|| bad(cmd, "no active component"))?
     };
-    let properties = measure(s, &doc, &path, descendants(p, cmd)?, About::read(s, p, cmd)?, cmd)?;
+    let properties = measure(s, &doc, &path, descendants(p, cmd)?, About::read(s, p, &path, cmd)?, cmd)?;
     let physical_override = doc.components.iter().find(|c| c.id == id).and_then(|c| c.physical_override).map(|o| PhysicalOverrideSaved {
         mass: o.mass,
         com: o.com,
@@ -89,7 +89,7 @@ pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let with = with_placements(s, p, &path, cmd)?;
-    let properties = measure_together(s, &doc, &path, &with, descendants(p, cmd)?, About::read(s, p, cmd)?, cmd)?;
+    let properties = measure_together(s, &doc, &path, &with, descendants(p, cmd)?, About::read(s, p, &path, cmd)?, cmd)?;
     let placements = if with.is_empty() { Vec::new() } else { placement_rows(&doc, &properties, std::iter::once(&path).chain(&with)) };
     let name = doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone());
     // Where the occurrence is shown and measured: pending moves, and inside a flexible occurrence

@@ -659,11 +659,11 @@ pub(crate) const MAX_VERTEX_EDGES: usize = 16;
 /// Where the edges named `names` meet: the end every one of them has, nearest `at` (two edges
 /// between the same two vertices share both). `None` when an edge is gone or they share no end.
 fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
-    named_vertex_of(bodies(st), at, names)
+    named_vertex_of(bodies(st), at, names, point_tolerance)
 }
 
-/// [`named_vertex`] among `bodies` alone.
-fn named_vertex_of<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, at: Vec3, names: &[String]) -> Option<Vec3> {
+/// [`named_vertex`] among `bodies` alone, two ends within `tol` of each other being one point.
+fn named_vertex_of<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, at: Vec3, names: &[String], tol: impl Fn(Vec3) -> f64) -> Option<Vec3> {
     if names.len() < 2 || names.len() > MAX_VERTEX_EDGES {
         return None;
     }
@@ -689,7 +689,7 @@ fn named_vertex_of<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, at: 
         return None;
     }
     let ends: Vec<[Vec3; 2]> = found.into_iter().map(|(_, _, ends)| ends).collect();
-    shared_ends(&ends).into_iter().min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)))
+    shared_ends_within(&ends, tol).into_iter().min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)))
 }
 
 /// How near two points of a body are the same point: a millionth of their distance from the
@@ -701,7 +701,11 @@ pub(crate) fn point_tolerance(p: Vec3) -> f64 {
 /// Where edges meet: the ends in `ends[0]` that every other list in `ends` has too (to
 /// [`point_tolerance`]), each once. Empty when they share none.
 pub(crate) fn shared_ends<E: AsRef<[Vec3]>>(ends: &[E]) -> Vec<Vec3> {
-    let tol = point_tolerance;
+    shared_ends_within(ends, point_tolerance)
+}
+
+/// [`shared_ends`] to `tol`, a function of the end.
+fn shared_ends_within<E: AsRef<[Vec3]>>(ends: &[E], tol: impl Fn(Vec3) -> f64) -> Vec<Vec3> {
     let Some((first, rest)) = ends.split_first() else { return Vec::new() };
     let mut shared: Vec<Vec3> = Vec::new();
     for p in first.as_ref().iter().copied() {
@@ -1266,11 +1270,17 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
 /// that a plain edge or face pick is the edge or face the point lies on (within
 /// [`crate::name_lookup::pick_reach`], on its exact curve or trimmed surface). A feature takes the
 /// edge nearest its pick; a measurement whose edge is gone says so, rather than give the value
-/// about a neighbour.
+/// about a neighbour. An edge or face kept by its name that several bodies have (a part placed
+/// twice) is the one the point is nearest to, on its exact curve or trimmed surface too.
 pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     let at = match g {
         GeoRef::Edge { at, name: None } => at,
+        GeoRef::Edge { at, name: Some(name) } => return measured_named_edge(st, *at, name),
         GeoRef::Face { at, name: None, .. } => return measured_face_axis(st, *at),
+        GeoRef::Face { at, name: Some(name), body: None } if crate::name_lookup::several_bodies_have_face(st, name) => {
+            let (body, face) = crate::name_lookup::named_face_at(st, name, *at).ok_or_else(|| DocError::reselect(name))?;
+            return oriented_axis(line_of_face(body, face)?);
+        }
         _ => return model_axis_in(Some(doc), st, g, 0),
     };
     let (body, edge) = bodies(st)
@@ -1282,6 +1292,20 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
         .min_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(body, edge, _)| (body, edge))
         .ok_or_else(|| bad(format!("no edge at {at}")))?;
+    oriented_axis(line_of_edge(body, edge)?)
+}
+
+/// [`measured_axis`] for an edge kept by its name. A feature's lookup reads every edge of the name
+/// within its reach as holding the point, so it can't tell two placements that near apart.
+fn measured_named_edge(st: &ModelState, at: Vec3, name: &str) -> Result<(Vec3, Vec3)> {
+    let (body, edge) = bodies(st)
+        .filter_map(|b| {
+            let edge = crate::name_lookup::locate_supporting_edge(b, name, at).ok()?.edge;
+            Some((b, edge, kernel::edge_distance(&b.body, edge, at).ok().flatten().unwrap_or(f64::INFINITY)))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(body, edge, _)| (body, edge))
+        .ok_or_else(|| DocError::reselect(name))?;
     oriented_axis(line_of_edge(body, edge)?)
 }
 
@@ -1302,10 +1326,11 @@ fn measured_face_axis(st: &ModelState, at: Vec3) -> Result<(Vec3, Vec3)> {
 /// part placed twice has them twice: the placement whose vertex is nearest `at`), or without names
 /// the vertex `at` lies on (within [`crate::name_lookup::pick_reach`]). Never another one
 /// near it, which a feature's vertex falls back to: a measurement whose vertex is gone says so.
+/// The edges meet to the body's own tolerance, however far from the origin the body is placed.
 pub fn measured_vertex(st: &ModelState, at: Vec3, edges: Option<&[String]>) -> Result<Vec3> {
     if let Some(names) = edges {
         return bodies(st)
-            .filter_map(|b| named_vertex_of(std::iter::once(b), at, names))
+            .filter_map(|b| named_vertex_of(std::iter::once(b), at, names, |_| crate::name_lookup::on_tolerance(b)))
             .min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)))
             .ok_or_else(|| DocError::reselect(names.join(", ")));
     }
