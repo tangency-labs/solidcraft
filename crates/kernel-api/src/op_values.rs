@@ -1585,6 +1585,18 @@ pub struct RoundSet {
     pub radii: [f64; 2],
     /// How many rounds; the corner patches are not counted.
     pub rounds: usize,
+    /// The sets that share a vertex with it, by index in the list it is in.
+    pub beside: Vec<usize>,
+}
+
+/// The rounds of a body up to a radius (`rounds_up_to`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoundsUpTo {
+    /// The sets to take off.
+    pub sets: Vec<RoundSet>,
+    /// The faces left out because they turn more than 150 degrees, as a tapered part's designed end
+    /// does, each a set of its own.
+    pub wide: Vec<RoundSet>,
 }
 
 /// Rounds up to a radius that could not be taken off ([`RoundsOff`]).
@@ -1608,6 +1620,8 @@ pub struct RoundsOff<B> {
     pub taken: Vec<RoundSet>,
     /// The rounds that could not be.
     pub kept: Vec<RoundsKept>,
+    /// The faces left as a designed end rather than a round ([`RoundsUpTo::wide`]).
+    pub wide: Vec<RoundsKept>,
 }
 
 /// A uniform prism along a plane's normal, read off a body's record: its levels above the plane

@@ -2456,6 +2456,8 @@ pub struct RoundsReport {
     pub taken: Vec<kernel::RoundSet>,
     /// The rounds left on, and why.
     pub kept: Vec<kernel::RoundsKept>,
+    /// The faces left on because they turn too far to be told from a designed end.
+    pub wide: Vec<kernel::RoundsKept>,
 }
 
 /// The most rounds left on that a message names; it counts the rest.
@@ -2470,21 +2472,29 @@ impl RoundsReport {
         format!("Delete Face: took {n} round{} ({faces} face{}) of {} mm or less off {}", s(n), s(faces), length_words(self.limit), self.body)
     }
 
-    /// The rounds that stayed, each by its radius, a point on it and why, or `None` where all came off;
-    /// where there was no round up to the limit at all, that.
+    /// What stayed, each by its radius, a point on it and why, or `None` where nothing did; where
+    /// there was no round up to the limit at all, that.
     fn left(&self) -> Option<String> {
-        if self.taken.is_empty() && self.kept.is_empty() {
-            return Some(format!("Delete Face: {} has no round of {} mm or less, so nothing was taken off", self.body, length_words(self.limit)));
+        let mut words: Vec<String> = Vec::new();
+        if self.taken.is_empty() && self.kept.is_empty() && self.wide.is_empty() {
+            words.push(format!("{} has no round of {} mm or less, so nothing was taken off", self.body, length_words(self.limit)));
         }
-        if self.kept.is_empty() {
-            return None;
-        }
-        let mut words: Vec<String> = self.kept.iter().take(MAX_ROUNDS_NAMED).map(round_words).collect();
-        if let Some(more) = self.kept.len().checked_sub(MAX_ROUNDS_NAMED).filter(|n| *n > 0) {
-            words.push(format!("and {more} more"));
-        }
-        Some(format!("Delete Face: could not take off {}", words.join("; ")))
+        words.extend(named_rounds("could not take off", &self.kept));
+        words.extend(named_rounds("left", &self.wide).map(|w| format!("{w}: to take one off, list it in `faces`")));
+        (!words.is_empty()).then(|| format!("Delete Face: {}", words.join("; ")))
     }
+}
+
+/// `what` and the rounds of `kept`, the first [`MAX_ROUNDS_NAMED`] by name and the rest counted.
+fn named_rounds(what: &str, kept: &[kernel::RoundsKept]) -> Option<String> {
+    if kept.is_empty() {
+        return None;
+    }
+    let mut words: Vec<String> = kept.iter().take(MAX_ROUNDS_NAMED).map(round_words).collect();
+    if let Some(more) = kept.len().checked_sub(MAX_ROUNDS_NAMED).filter(|n| *n > 0) {
+        words.push(format!("and {more} more"));
+    }
+    Some(format!("{what} {}", words.join("; ")))
 }
 
 /// A length to a thousandth, without trailing zeros.
@@ -2507,7 +2517,7 @@ fn round_words(kept: &kernel::RoundsKept) -> String {
 /// where nothing came off), and the report. Fails where there are such rounds and none came off.
 fn rounds_deleted(mb: &ModelBody, limit: f64, before: Vec<Option<(usize, Body)>>) -> Result<(Vec<Body>, RoundsReport)> {
     let off = kernel::delete_rounds(&mb.body, limit, before)?;
-    let (steps, report) = (off.steps, RoundsReport { body: mb.name.clone(), limit, taken: off.taken, kept: off.kept });
+    let (steps, report) = (off.steps, RoundsReport { body: mb.name.clone(), limit, taken: off.taken, kept: off.kept, wide: off.wide });
     match report.left() {
         Some(why) if report.taken.is_empty() && !report.kept.is_empty() => Err(DocError::Invalid(why)),
         _ => Ok((steps, report)),

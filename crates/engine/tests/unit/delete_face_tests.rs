@@ -710,3 +710,47 @@ fn rounds_up_to_refuses_what_it_cannot_mean() {
     let e = s.execute("solid.mirror", &mirror).unwrap_err().to_string();
     assert!(e.contains("every round of its body"), "{e}");
 }
+
+/// A lever 8 thick: an end of 10 about the origin, one of 3 about (40, 0), and straight sides
+/// tangent to both. The small end turns `180 - 2 asin(7 / 40)` = 159.8 degrees. Area: the two
+/// sectors, of `pi + 2 asin(7 / 40)` and `pi - 2 asin(7 / 40)`, and two trapezoids
+/// `(10 + 3) / 2 * sqrt(40^2 - 7^2)`; 5593.598 in all.
+fn lever() -> (Session, f64) {
+    let sin = 7.0 / 40.0;
+    let cos = f64::sqrt(1.0 - sin * sin);
+    let lean = sin.det_asin();
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "xy", "name": "Outline"}));
+    let (a, b) = ([10.0 * sin, 10.0 * cos], [40.0 + 3.0 * sin, 3.0 * cos]);
+    let (c, d) = ([b[0], -b[1]], [a[0], -a[1]]);
+    run(&mut s, "sketch.line", json!({"points": [a, b]}));
+    run(&mut s, "sketch.line", json!({"points": [c, d]}));
+    let half = std::f64::consts::PI;
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": a, "sweep": (half + 2.0 * lean).to_degrees()}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [40, 0], "start": c, "sweep": (half - 2.0 * lean).to_degrees()}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 8, "operation": "new", "body_name": "P"}));
+    let area = 50.0 * (half + 2.0 * lean) + 4.5 * (half - 2.0 * lean) + 13.0 * 40.0 * cos;
+    (s, 8.0 * area)
+}
+
+/// The small end of a lever has a round's shape but turns too far to be told from a designed end:
+/// it stays, and the warning names it. The rounds of 1 round the lever's top come off beside it.
+#[test]
+fn the_rounded_end_of_a_lever_stays_and_is_named() {
+    let (mut s, want) = lever();
+    let near = |s: &mut Session| {
+        let got = volume(s, "P");
+        assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+    };
+    near(&mut s);
+    let named = |r: &Value| r["warning"].as_str().is_some_and(|w| w.contains("left the round of 3 mm at (") && w.contains("150 degrees"));
+    let r = run(&mut s, "face.delete", json!({"rounds_up_to": 3}));
+    assert!(named(&r), "{r}");
+    near(&mut s);
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[43, 0, 8]], "radius": 1}));
+    assert!(volume(&mut s, "P") < want - 1.0);
+    let r = run(&mut s, "face.delete", json!({"rounds_up_to": 3}));
+    assert!(named(&r), "{r}");
+    assert_eq!(r["note"], json!("Delete Face: took 4 rounds (4 faces) of 3 mm or less off P"), "{r}");
+    near(&mut s);
+}

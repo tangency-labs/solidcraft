@@ -153,7 +153,7 @@ pub use resize::{
 };
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
-pub use rounds::{rounds_up_to, RoundSet};
+pub use rounds::{rounds_up_to, RoundSet, RoundsUpTo};
 pub use solidcore::blend::fit_search::{
     fit_step, largest_that_fits, largest_that_fits_near, FitRefusal, FitSearch, FIT_CANDIDATES,
 };

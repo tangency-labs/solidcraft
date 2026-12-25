@@ -445,7 +445,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "faces: [[x,y,z] points on the faces, or face names from model.faces]; ",
-            "rounds_up_to?: expr (instead of faces: every round of the body of this radius or less, inner and outer, with the corner patches between them; found again when the design updates. A round that cannot come off stays and is named in the warning); ",
+            "rounds_up_to?: expr (instead of faces: every round of the body of this radius or less, inner and outer, with the corner patches between them; found again when the design updates. A round that cannot come off stays and is named in the warning, and so is one that turns more than 150 degrees, as a tapered lever's end does); ",
             "body? (needed with rounds_up_to when the design has more than one); ",
             "heal?: bool (default true closes the gap. Select every round in a tangent chain to restore straight or circular sharp edges. An open chain must end on planar faces. With false, the gap stays open and the remaining faces form a surface body)",
         )),

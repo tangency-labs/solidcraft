@@ -30,7 +30,7 @@ fn cut(a: &Body, b: &Body) -> Body {
 /// Every set's faces, rounds and radii to a thousandth.
 fn found(b: &Body, limit: f64) -> Vec<(usize, usize, [f64; 2])> {
     let round = |r: f64| (r * 1000.0).round() / 1000.0;
-    rounds_up_to(b, limit).unwrap().iter().map(|s: &RoundSet| (s.faces.len(), s.rounds, s.radii.map(round))).collect()
+    rounds_up_to(b, limit).unwrap().sets.iter().map(|s: &RoundSet| (s.faces.len(), s.rounds, s.radii.map(round))).collect()
 }
 
 /// A 100 x 60 x 20 block, its upright edges rounded `upright`, then its top edge `rim`.
@@ -111,9 +111,24 @@ fn a_round_of_changing_radius_counts_by_its_largest() {
     let b = box_solid(Vec3::ZERO, v(40.0, 30.0, 20.0)).unwrap();
     let b = fillet_variable(&b, v(20.0, 30.0, 20.0), v(0.0, 30.0, 20.0), 2.0, 4.0).unwrap();
     assert_eq!(found(&b, 3.0), []);
-    let sets = rounds_up_to(&b, 4.0).unwrap();
+    let sets = rounds_up_to(&b, 4.0).unwrap().sets;
     assert_eq!((sets.len(), sets[0].rounds), (1, 1), "{sets:?}");
     assert!((sets[0].radii[1] - 4.0).abs() < 5e-3, "{sets:?}");
+}
+
+/// A round that runs straight from 2 to 6 along 60 mm, cut off 15 mm along, where it is 3: the
+/// face left counts by its own largest radius, not by the 6 of the edge it was made on.
+#[test]
+fn a_varying_round_cut_short_counts_by_what_is_left_of_it() {
+    let b = box_solid(Vec3::ZERO, v(60.0, 30.0, 20.0)).unwrap();
+    let b = fillet_variable(&b, v(30.0, 30.0, 20.0), v(0.0, 30.0, 20.0), 2.0, 6.0).unwrap();
+    assert_eq!(found(&b, 5.9), []);
+    let b = cut(&b, &box_solid(v(15.0, -1.0, -1.0), v(61.0, 31.0, 21.0)).unwrap());
+    assert_eq!(found(&b, 2.9), []);
+    let sets = rounds_up_to(&b, 3.1).unwrap().sets;
+    assert_eq!((sets.len(), sets[0].rounds), (1, 1), "{sets:?}");
+    assert!((sets[0].radii[1] - 3.0).abs() < 5e-3, "{sets:?}");
+    near(delete_rounds(&b, 3.1, Vec::new()).unwrap().steps.last().unwrap(), 15.0 * 30.0 * 20.0);
 }
 
 /// A block 60 x 60 x 20 with a post of radius 10 and an arm of radius 6 out of it: the round of 1

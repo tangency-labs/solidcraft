@@ -37,7 +37,8 @@ pub struct DeleteFaceParams {
     /// Instead of `faces`: take off every round of the body whose radius is this or less, with the
     /// corner patches between them. A round is a face that runs smoothly into the faces on both
     /// its sides and turns less than half a turn between them, inner or outer: not a hole, a
-    /// shaft or a slot's end. One whose radius varies counts by its largest. The rounds are found
+    /// shaft or a slot's end. One that turns more than 150 degrees is left, and `warning` names it:
+    /// the end of a tapered lever is such a face. One whose radius varies counts by its largest. The rounds are found
     /// again each time the design updates. One that cannot come off stays, and `warning` names it.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "LengthExpr")]
