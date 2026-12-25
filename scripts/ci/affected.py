@@ -79,6 +79,8 @@ EMBEDDED = {
 # server's tests read the in-app agent skills; xtask checks the dev skills and their link.
 EMBEDDED_PREFIXES = {
     "assets/locales/": ("solidcraft-ui-egui", "xtask"),
+    # The first match counts: the sheet metal crate embeds this one page, the UI's tests read it there.
+    "skills/solidcraft-sheetmetal/reference.md": ("solidcraft-feature-sheet-metal",),
     "skills/": ("solidcraft-mcp",),
     ".agents/skills/": ("xtask",),
     ".claude/skills": ("xtask",),
