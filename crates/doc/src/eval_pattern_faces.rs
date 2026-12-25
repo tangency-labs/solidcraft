@@ -119,6 +119,14 @@ pub(super) fn evaluate(
         let change = if mirror { "choose another mirror plane" } else { "change the spacing or count" };
         return Err(DocError::Invalid(format!("a copy of the picked shape only touches {} along an edge or at a point: {change}", mb.name)));
     }
+    // A boss that is its own mirror image adds nothing: said, as for a pocket.
+    if mirror && let Some(joined) = st.body(&mb.name) {
+        let (was, now) = (kernel::measure_mass(&mb.body)?.volume, kernel::measure_mass(&joined.body)?.volume);
+        // Less than this is the noise of measuring, as in `kernel::face_set_tool`.
+        if (now - was).abs() <= was.abs() * 1e-9 {
+            append_warning(warning, format!("the mirrored copy of the picked shape adds nothing to {}", mb.name));
+        }
+    }
     Ok(())
 }
 

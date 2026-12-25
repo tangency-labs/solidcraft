@@ -14306,6 +14306,21 @@ fn a_mirror_of_faces_across_a_plane_through_them_makes_one_longer_shape() {
     assert_solid(&mut s, None, 144000.0 + 800.0);
 }
 
+/// Across the shape's own middle, x = 40, the image is the shape itself: nothing changes, and the
+/// reply says so, for a pocket and for a boss.
+#[test]
+fn a_mirror_of_faces_that_are_their_own_image_warns() {
+    let plane = json!({"origin": [40, 0, 0], "normal": [1, 0, 0]});
+    for (mut s, faces, says, volume) in [
+        (a_plate_with_a_pocket(), pocket_faces(), "takes nothing more from Plate", 144000.0 - 800.0),
+        (a_plate_with_a_boss(), boss_faces(), "adds nothing to Plate", 144000.0 + 500.0),
+    ] {
+        let r = run(&mut s, "solid.mirror", json!({"faces": faces, "plane": plane}));
+        assert!(r["warning"].as_str().unwrap_or_default().contains(says), "{r}");
+        assert_solid(&mut s, Some(11), volume);
+    }
+}
+
 /// An L-shaped boss, 10 x 10 with a 5 x 5 foot at its low-y corner, 5 high (625 mm³), keeps its
 /// foot at low y in its image, as a half turn about Z would not: the first moment of the plate and
 /// the two bosses is 0 along x, and 2 x 125 x -2.5 = -625 mm⁴ along y.

@@ -261,10 +261,12 @@ fn schemas_and_the_key_check_agree() {
         &[
             "as",
             "bodies",
+            "body",
             "body_name",
             "body_names",
             "combine",
             "components",
+            "faces",
             "features",
             "follow",
             "name",
