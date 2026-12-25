@@ -2370,11 +2370,13 @@ impl SolveApp {
                         let chat_turn = job.req.chat_turn.as_ref();
                         let replies = crate::agent_chat::with_tool_request(self, chat_turn, |app| app.session.accept_commands(prepared));
                         // A read or a failed run leaves this design's document as it was, so the
-                        // Start page stays up. An edit that landed shows this design, as clicking
-                        // its tab does (`documents::switch`). The dialog only runs on the session
-                        // it was opened on, so the cover that closes is that design's.
+                        // Start page stays up. A dialog edit shows this design, as clicking
+                        // its tab does (`documents::switch`). A queued panel action preserves
+                        // the view chosen while it was waiting or computing.
                         if replies.is_ok() && !Arc::ptr_eq(&before, &self.session.doc) {
-                            self.home.open = false;
+                            if !crate::plugin_menu::is_panel_run(self, job.req.serial) {
+                                self.home.open = false;
+                            }
                         } else {
                             self.session.redo = redo;
                         }

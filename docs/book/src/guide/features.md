@@ -239,7 +239,11 @@ spline and conic sides the slope is approximate: the moved outline is a curve of
 within 2 % of the taper's offset (or 10 µm) of the true one, a curve that turns too much for
 that being cut into pieces first; where a curve bends tighter than the offset, the offset folds
 and is smoothed over. A taper steeper than the profile's details (a stroke, a curve or a gap
-narrower than it) is refused with that reason; a smaller taper or distance builds. A taper
+narrower than it) is refused. The refusal says as much as is known of how wide that part is, how
+far from the start it closes, a distance that builds and a taper that builds; with two sides,
+several profiles or a profile with holes it also says which part those are for. When an inward
+taper closes the whole profile before the far end, the body ends there and the feature's warning
+says how far it reached. A taper
 composes with a start offset (a drafted pocket that starts part way up a part): the offset moves
 the profile along the normal and the sides are drafted from there, so the profile is the section
 at the start whatever the offset. On a symmetric extrude the taper drafts both halves from the
@@ -514,6 +518,11 @@ curvature-continuous (G2) patch, so reflections run through it without a kink). 
 takes **Constant radius** and **Exact** fit. Its **Setback** is how far along each edge from the
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
+
+Draft leans the faces you pick by an angle to the direction of pull, about the line where each one
+crosses the neutral plane. The angle is added to the wall's own slope: a wall that already leans 5°,
+drafted 2° more, ends at 7°. To end at a known slope, give the difference. With **Tangent** on, the
+angle is measured from the direction of pull instead.
 
 In **Modify → Draft**, turn on **Tangent** to fill an undercut under a round. Pick the curved
 face and a neutral plane that touches or cuts the part. Draft finds the reflect lines where
