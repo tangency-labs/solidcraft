@@ -828,6 +828,7 @@ fn taking_off(
         if !took {
             continue;
         }
+        eprintln!("NEG taken off {}", taken.len());
         match shell_brep_simple(k, &current, options, &[]) {
             Ok(shelled) => {
                 let mut result = shelled;
@@ -916,7 +917,11 @@ pub fn shell_brep_with_walls(
         }
     }
     let closed_inward = options.offset.distance < 0.0 && open.is_empty();
-    let refused = match shell_brep_simple(k, b, options, open) {
+    let first = shell_brep_simple(k, b, options, open);
+    if let Err(e) = &first {
+        eprintln!("NEG first refusal {e:?}");
+    }
+    let refused = match first {
         Err(e) if closed_inward && refused_for_a_thin_feature(&e) => {
             match shell_taking_off_thin_features(k, b, options, Some(&e))? {
                 Some(made) => return Ok(made),

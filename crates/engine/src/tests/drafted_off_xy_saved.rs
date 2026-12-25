@@ -379,3 +379,29 @@ fn try_neg_pad_beside_rib() {
         eprintln!("NEG result {:?} volume {}", r.is_ok(), volume(&mut s));
     }
 }
+
+#[test]
+fn try_neg_pad_variants() {
+    // rib from, rib width, pad's y from and to, its height above the face, the wall
+    for (at, rib, y0, y1, out, wall) in [
+        (13.0, 1.0, 4.0, 9.0, 1.0, 1.0),
+        (20.0, 1.0, 4.0, 9.0, 1.0, 1.0),
+        (13.0, 1.0, 4.0, 9.0, 3.0, 1.0),
+        (13.0, 1.0, 4.0, 9.0, 3.0, 0.6),
+        (13.0, 1.0, 4.0, 9.0, 3.0, 0.4),
+        (13.0, 2.0, 4.0, 9.0, 3.0, 1.2),
+        (13.0, 1.5, 4.0, 9.0, 1.0, 1.0),
+    ] {
+        eprintln!("NEG ==== rib {at} {rib} pad {y0} {y1} {out} wall {wall}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":33,"width":28,"height":12,"operation":"new","body_name":"P"}));
+        run(&mut s, "solid.box", json!({"corner":[33,y0,4],"length":out,"width":y1-y0,"height":7,"operation":"join","targets":["P"]}));
+        run(&mut s, "solid.box", json!({"corner":[33,at,0],"length":4,"width":rib,"height":12,"operation":"join","targets":["P"]}));
+        let before = volume(&mut s);
+        let r = s.execute("solid.shell", &json!({"body":"P","faces":[],"thickness":wall}));
+        let pad = (out * (y1 - y0 - 2.0 * wall) * (7.0 - 2.0 * wall)).max(0.0);
+        let ribs = if rib > 2.0 * wall { 4.0 * (rib - 2.0 * wall) * (12.0 - 2.0 * wall) } else { 0.0 };
+        let hollow = (33.0 - 2.0 * wall) * (28.0 - 2.0 * wall) * (12.0 - 2.0 * wall) + pad + ribs;
+        eprintln!("NEG result {:?} volume {} by hand {}", r.is_ok(), volume(&mut s), before - hollow);
+    }
+}
