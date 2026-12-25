@@ -206,6 +206,29 @@ fn an_outside_shell_of_a_round_tangent_to_a_pocket_wall_builds() {
     sound(&s);
 }
 
+/// A 40 × 30 × 10 plate with a 3 mm hole, through or 6 deep, grown an
+/// outside shell of 2 with no face open: the wall fills the hole, so the shell is the 44 × 34 × 14
+/// block less the plate. The through hole's was refused; the blind hole came back with no wall in
+/// it, open to the outside, and no warning.
+#[test]
+fn an_outside_shell_thicker_than_a_holes_radius_fills_the_hole() {
+    for depth in [10.0, 6.0] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 10, 10.0 - depth], "radius": 1.5, "height": depth, "operation": "cut"}));
+        let want = 44.0 * 34.0 * 14.0 - volume(&s);
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": 2, "direction": "outside"}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{depth} deep: {errors:?}");
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "{depth} deep: one body");
+        assert_eq!(st.bodies[0].body.shell_count(), 2, "{depth} deep: an outer and an inner shell");
+        assert!(st.bodies[0].body.validity().is_empty(), "{depth} deep: {:?}", st.bodies[0].body.validity());
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "{depth} deep: volume {got}, want {want}");
+    }
+}
+
 /// #15640: a cup turned about a vertical axis: a flat base (radius 26.5 at z 6.5), a short
 /// upright wall, a 45° flare out to a 12.5 radius bulge, and a cone in to a flat top (radius 26.5
 /// at z 83). Shelling it 2 mm inward with the top open was refused, "not supported yet: SMLib
