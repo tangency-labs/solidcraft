@@ -4400,7 +4400,7 @@ fn fillet_mid(s: &Session, p: &Value, smooth: bool) -> Result<Vec<solidcraft_doc
     if rows.len() > max {
         return Err(bad(cmd, format!("`mid` takes at most {max} intermediate radii")));
     }
-    let mut mid = Vec::new();
+    let mut mid: Vec<FilletMid> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let (position, LengthExpr(radius)) = <(FilletPositionParam, LengthExpr)>::deserialize(row)
             .map_err(|_| bad(cmd, format!("`mid` entry {} needs [position, radius] with a fraction, {{distance}} or {{construct_point}}", i + 1)))?;
@@ -4411,7 +4411,12 @@ fn fillet_mid(s: &Session, p: &Value, smooth: bool) -> Result<Vec<solidcraft_doc
                 }
                 // RadiusSpline::of_points would coalesce two positions less than 1e-9 apart.
                 let same = |other: f64| (other - t).abs() < 1e-9;
-                if same(0.0) || same(1.0) || mid.iter().any(|FilletMid(pos, _)| matches!(pos, FilletPosition::Fraction(other) if same(*other))) {
+                let there = mid.iter().find(|FilletMid(pos, _)| matches!(pos, FilletPosition::Fraction(other) if same(*other)));
+                // The same entry given twice counts once. Two radii at one place are refused.
+                if there.is_some_and(|FilletMid(_, other)| *other == radius) {
+                    continue;
+                }
+                if same(0.0) || same(1.0) || there.is_some() {
                     return Err(bad(cmd, format!("fraction {t} in `mid` coincides with another radius position")));
                 }
                 FilletPosition::Fraction(t)

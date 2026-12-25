@@ -8913,6 +8913,24 @@ fn variable_fillet_rejects_bad_or_coincident_positions_without_changing_the_desi
     }
 }
 
+/// A radius entered twice at one fraction is one entry: the fillet 2 → 4 → 2 mm of
+/// `chord_and_variable_fillets`, with the removed volume derived there.
+#[test]
+fn variable_fillet_takes_a_doubled_position_once() {
+    use solidcraft_doc::{FeatureKind, FilletStyle};
+
+    for mid in [json!([[0.5, 4], [0.5, 4]]), json!([[0.5, 4], [0.5000000001, 4]])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "B"}));
+        let p = json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": mid, "name": "Round"});
+        run(&mut s, "solid.fillet", p);
+        let FeatureKind::Fillet { style: FilletStyle::Variable { mid, .. }, .. } = &s.doc.find_feature("Round").unwrap().kind else { panic!() };
+        assert_eq!(mid.len(), 1, "{mid:?}");
+        let removed = 6000.0 - volume(&mut s);
+        assert!(rel(removed, 39.541034) < 1e-4, "{removed}");
+    }
+}
+
 /// Both distance expressions and the side swap survive a design round trip.
 #[test]
 fn two_distance_fillet_reopens_and_rebuilds() {
