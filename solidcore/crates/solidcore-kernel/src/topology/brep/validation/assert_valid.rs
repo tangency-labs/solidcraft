@@ -1182,15 +1182,31 @@ fn uv_trim_reporter(edge_use: crate::topology::EdgeuseId) -> ObjectKey {
 }
 
 impl BrepCheck {
-    /// Locate a sole tight-but-nonzero UV spline radius refusal in the same B-rep
-    /// this check inspected. Return the edge of that trim, not an arena index
-    /// from the diagnostic text. Other findings are left unnamed.
+    /// Locate a tight-but-nonzero UV spline radius refusal in the same B-rep this
+    /// check inspected. Return the edge of that trim, not an arena index from the
+    /// diagnostic text. An edge's trims on its two faces draw one curve, so both may
+    /// be refused: they name their one edge. Other findings are left unnamed.
     #[must_use]
     pub fn tight_uv_trim_edge(&self, brep: &Brep) -> Option<crate::topology::EdgeId> {
-        if !self.pointers.is_passed() || self.assert_valid.is_none() || self.failure_count() != 1 {
+        // (a count past the reports: a check that failed without one)
+        if !self.pointers.is_passed()
+            || self.assert_valid.is_none()
+            || self.failure_count() != self.failures().count()
+        {
             return None;
         }
-        let failure = self.failures().next()?;
+        let mut edges = self
+            .failures()
+            .map(|failure| Self::tight_uv_trim_edge_of(failure, brep));
+        let edge = edges.next()??;
+        edges.all(|other| other == Some(edge)).then_some(edge)
+    }
+
+    /// The edge of the UV trim whose tight radius `failure` reports.
+    fn tight_uv_trim_edge_of(
+        failure: &AssertReport,
+        brep: &Brep,
+    ) -> Option<crate::topology::EdgeId> {
         if failure.test_index != 13
             || obj_type_string(failure.reporting_type) != "SmBSplineCurve"
             || failure.name != "Bad CurveCusp"

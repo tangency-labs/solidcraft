@@ -1,0 +1,138 @@
+//! A chain as a side reads it: a circle's and an ellipse's exact splines lie on them at the
+//! angle `conic_angle` gives, with its derivative, on the record's interval; the side's
+//! orientation by the smaller sum of distances; the split points by arc length; which places are
+//! one, on a curve and on a side.
+
+use super::*;
+use crate::nurbs::knots::Side;
+
+/// The Euclidean point of `c` at `s`.
+fn point(c: &Curve, s: f64) -> Vec3 {
+    let (_, hi) = c.param_bounds();
+    let side = if s >= hi { Side::Right } else { Side::Left };
+    let p = c.eval_pt(s, side).unwrap();
+    Vec3::new(p.x, p.y, p.z) / p.w
+}
+
+#[test]
+fn a_conics_spline_lies_on_it_at_the_angle_given() {
+    let origin = Vec3::new(1.0, -2.0, 3.0);
+    let (x, y) = (Vec3::new(0.6, 0.8, 0.0), Vec3::new(-0.8, 0.6, 0.0));
+    for (radii, interval, arcs) in [
+        ([5.0, 5.0], [0.3, 3.3], 2),
+        ([7.0, 2.0], [-1.0, 4.0], 4),
+        ([3.0, 3.0], [0.0, std::f64::consts::TAU], 4),
+        ([4.0, 1.0], [2.0, 2.5], 1),
+    ] {
+        let c = conic_nurbs(origin, x, y, radii, interval).unwrap();
+        assert_eq!(c.degree(), 2);
+        assert_eq!(c.param_bounds(), (interval[0], interval[1]));
+        assert_eq!(c.cpts().len(), 2 * arcs + 1, "{interval:?}");
+        assert!(c.cpts().iter().all(|p| p.w > 0.0));
+        let on = |t: f64| {
+            let (s, co) = det::sin_cos(t);
+            origin + x * (radii[0] * co) + y * (radii[1] * s)
+        };
+        let [a, b] = interval;
+        for i in 0..=40 {
+            let s = a + (b - a) * f64::from(i) / 40.0;
+            let [t, dt, _] = conic_angle(&c, s).unwrap();
+            assert!(t >= a && t <= b);
+            let p = point(&c, s);
+            assert!(
+                (p - on(t)).length() <= 1e-12 * radii[0],
+                "s = {s}: {p:?} {:?}",
+                on(t)
+            );
+            // the angle's derivative, against a central difference
+            if i > 0 && i < 40 {
+                let h = 1e-6;
+                let fd = (conic_angle(&c, s + h).unwrap()[0] - conic_angle(&c, s - h).unwrap()[0])
+                    / (2.0 * h);
+                assert!((fd - dt).abs() <= 1e-6 * dt.abs(), "s = {s}: {fd} {dt}");
+            }
+        }
+        assert_eq!(conic_angle(&c, a).unwrap()[0], a);
+        assert_eq!(conic_angle(&c, b).unwrap()[0], b);
+    }
+    assert!(conic_nurbs(origin, x, y, [1.0, 1.0], [0.0, 30.0]).is_err());
+    assert!(conic_nurbs(origin, x, y, [0.0, 1.0], [0.0, 1.0]).is_err());
+}
+
+#[test]
+fn a_side_runs_with_the_chain_whose_ends_are_nearer() {
+    let side = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)];
+    let near = [Vec3::new(0.0, -1.0, 0.0), Vec3::new(9.0, 0.0, 0.0)];
+    assert!(runs_with_chain(side, near));
+    assert!(!runs_with_chain(side, [near[1], near[0]]));
+}
+
+#[test]
+fn the_vertices_fall_on_the_side_by_arc_length() {
+    let line = |a: Vec3, b: Vec3| {
+        Curve::new(
+            vec![CPoint::from_point(a), CPoint::from_point(b)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap()
+    };
+    let a = line(Vec3::ZERO, Vec3::new(0.0, 2.0, 0.0));
+    let b = line(Vec3::new(0.0, 2.0, 0.0), Vec3::new(10.0, 2.0, 0.0));
+    let at = split_points(&[&a, &b], [0.0, 4.0]).unwrap();
+    assert_eq!(at.len(), 3);
+    assert_eq!((at[0], at[2]), (0.0, 4.0));
+    assert!((at[1] - 4.0 / 6.0).abs() <= 1e-9, "{at:?}");
+    assert!(split_points(&[], [0.0, 1.0]).is_err());
+}
+
+/// A place on a curve is one with a knot by the distance in space, whatever the parameter's scale:
+/// on a polyline of three sides `size` long, over spans `span` of parameter, a place `off` beside
+/// the first joint is the joint within the tolerance, and stays where it is past it; an interval
+/// inside one tolerance keeps both its ends.
+#[test]
+fn a_place_on_a_curve_is_its_knot_within_a_distance() {
+    for size in [1.0, 7.0, 500.0] {
+        for span in [1e-3, 1.0, 1e3] {
+            let pts = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [2.0, 1.0]]
+                .map(|[x, y]| CPoint::from_point(Vec3::new(x, y, 0.0) * size))
+                .to_vec();
+            let knots = [0.0, 0.0, 1.0, 2.0, 3.0, 3.0].map(|k| k * span).to_vec();
+            let c = Curve::new(pts, 1, knots).unwrap();
+            let beside = |off: f64| span + off / size * span;
+            let to = 1.5 * span;
+            for off in [-0.9e-6, 0.9e-6] {
+                let r = settled_range(&c, [beside(off), to], 1e-6).unwrap();
+                assert_eq!(r, [span, to], "size {size}, span {span}, off {off}");
+            }
+            for off in [-1.1e-6, 1.1e-6] {
+                let kept = [beside(off), to];
+                assert_eq!(settled_range(&c, kept, 1e-6).unwrap(), kept);
+            }
+            let short = [beside(-0.4e-6), beside(0.4e-6)];
+            assert_eq!(settled_range(&c, short, 1e-6).unwrap(), short);
+        }
+    }
+}
+
+/// A place on a side goes on the grid's line it lies beside, by the fraction of the span: a side
+/// and its scaled copy settle alike. The ends stay, a line takes the nearest of two places beside
+/// it, and a place further off than [`SETTLE`] of the shorter span beside the line stays.
+#[test]
+fn a_place_on_a_side_goes_on_the_line_beside_it() {
+    let lines = [0.0, 1.0, 2.0, 2.5, 4.0];
+    for k in [1e-3, 1.0, 1e3] {
+        let scaled = |x: &[f64]| x.iter().map(|x| x * k).collect::<Vec<_>>();
+        let lines = scaled(&lines);
+        for (places, want) in [
+            // within a 64th of 1, and 1/100 past 2.5, whose shorter span is a half
+            (vec![0.0, 1.01, 2.51, 4.0], vec![0.0, 1.0, 2.51, 4.0]),
+            (vec![0.0, 0.999, 1.002, 4.0], vec![0.0, 1.0, 1.002, 4.0]),
+            (vec![0.0, 1.0 + 1e-15, 3.0, 4.0], vec![0.0, 1.0, 3.0, 4.0]),
+            // the ends, though beside a line
+            (vec![0.999, 2.0 - 1e-9, 3.999], vec![0.999, 2.0, 3.999]),
+        ] {
+            assert_eq!(settled(&scaled(&places), &lines), scaled(&want));
+        }
+    }
+}
