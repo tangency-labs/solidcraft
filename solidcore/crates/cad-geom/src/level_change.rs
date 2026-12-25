@@ -409,9 +409,11 @@ mod tests {
             [[55.0, 60.0, 1.0], [55.0, 0.0, 1.0]],
         ] {
             let (plane, corners) = face_between(EDGE, b, 1e-4).unwrap();
-            assert!(corners
-                .iter()
-                .all(|c| height_over(&plane, *c).abs() < 1e-12));
+            assert!(
+                corners
+                    .iter()
+                    .all(|c| height_over(&plane, *c).abs() < 1e-12)
+            );
             let area = crate::vector::length(cross(
                 sub(corners[1], corners[0]),
                 sub(corners[3], corners[0]),
