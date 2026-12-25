@@ -19230,7 +19230,10 @@ fn a_hollow_solid_shrunk_past_its_middle_leaves_nothing() {
     .unwrap()
     .unwrap();
     assert_eq!(offset_solid(&x, -2.5, true), Err(Error::Empty));
-    assert!(rel(volume(&x), 760.0) < 1e-12, "a refused body is as it was");
+    assert!(
+        rel(volume(&x), 760.0) < 1e-12,
+        "a refused body is as it was"
+    );
 }
 
 /// solidcraft#39494: only what is turned inside out goes. A 20 x 20 x 10 block with a rib 2 thick
