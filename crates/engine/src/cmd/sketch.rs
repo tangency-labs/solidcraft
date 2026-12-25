@@ -3,7 +3,7 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
+use solidcraft_doc::{FeatureKind, PlaneRef, ProfileSel, expr::Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
     Analysis, Budget, ConstraintKind, CurveKind, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support,
@@ -6712,6 +6712,49 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ConstructionResult { changed: n.0, construction: n.1, sketch: info, param_warnings: Vec::new() })
 }
 
+/// The outer curves of the letters "every profile" takes from `sketch`, when a letter there has a
+/// hole of its own and every profile is the default pick; otherwise none. Read before a text is
+/// broken off, for [`keep_letter_holes`].
+fn letter_loops(s: &Session, sketch: u64) -> Vec<Vec<String>> {
+    let st = s.model.state();
+    let Some(ss) = st.sketch(sketch) else { return Vec::new() };
+    let counters = solidcraft_sketch::text_counters(&ss.sketch, &ss.profiles);
+    if !counters.contains(&true) || solidcraft_doc::default_profile_selection(ss) != ProfileSel::All {
+        return Vec::new();
+    }
+    ss.profiles.iter().zip(counters).filter(|(_, counter)| !counter).map(|(p, _)| p.outer_curves.clone()).collect()
+}
+
+/// A text of `sketch` becomes plain curves. "Every profile" leaves a letter's hole open only while
+/// the letter is a text, so a feature that takes every profile would fill the hole of an O. It
+/// takes the default pick instead, which leaves a loop inside another open whatever drew it; a
+/// feature that cannot hold that one takes the letters still whole, by their curves.
+fn keep_letter_holes(doc: &mut solidcraft_doc::Document, sk: &Sketch, sketch: u64, letters: &[Vec<String>], cmd: &str) {
+    let whole: Vec<Vec<String>> = letters.iter().filter(|l| l.iter().all(|id| sk.curve_index(id).is_some())).cloned().collect();
+    if letters.is_empty() {
+        return;
+    }
+    let with = |kind: &FeatureKind, new: &ProfileSel| {
+        let mut kind = kind.clone();
+        let mut changed = false;
+        for (_, sel) in kind.profile_sels_mut().into_iter().filter(|(of, sel)| *of == sketch && **sel == ProfileSel::All) {
+            *sel = new.clone();
+            changed = true;
+        }
+        changed.then_some(kind)
+    };
+    for f in &mut doc.features {
+        let Some(kind) = with(&f.kind, &ProfileSel::DrawnMaterial) else { continue };
+        if super::features::check_drawn_material(&kind, cmd).is_ok() {
+            f.kind = kind;
+        } else if !whole.is_empty()
+            && let Some(kind) = with(&f.kind, &ProfileSel::Curves { loops: whole.clone(), sides: Vec::new() })
+        {
+            f.kind = kind;
+        }
+    }
+}
+
 pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.delete";
     let ids = string_list(cmd, p, "entities")?;
@@ -6761,6 +6804,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
+    let letters = if model_edit { sketch_store::target(s, p, cmd).ok().map(|id| (id, letter_loops(s, id))) } else { None };
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
         let mut curves = Vec::new();
         let mut points = Vec::new();
@@ -6888,6 +6932,11 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             if sk.link(id).is_some() && !kept.contains(id) && size(sk, id) < *before {
                 if preserve && sk.link(id).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text) {
                     broken.push((id.clone(), "part of a text cannot be left out of it".to_string()));
+                }
+                if let Some((sketch, loops)) = &letters
+                    && sk.link(id).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text)
+                {
+                    keep_letter_holes(doc, sk, *sketch, loops, cmd);
                 }
                 sk.break_link(id)?;
             }
