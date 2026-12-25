@@ -1342,15 +1342,25 @@ impl PanelRuntime {
         Ok(())
     }
 
-    /// A design closed: its content controllers go, as with [`Self::destroy_owner`], so the
-    /// retained document owners count the open designs only. No tombstone is kept, as a closed
-    /// design's id never comes back (each opening gets a new one); without this every design
-    /// opened in a session kept its owner, and from the 32nd on a design had no panels (#25366).
-    pub fn release_document(&mut self, document: &DocumentId, local: &mut dyn PanelLocalServices) -> PanelResult<()> {
+    /// A design closed, or another took its place in its tab: the content controllers of every
+    /// design not in `open` go, as with [`Self::destroy_owner`], so the retained document owners
+    /// count the open designs only. No tombstone is kept: a design that comes back gets fresh
+    /// controllers. Without this every design opened in a session kept its owner, and from the
+    /// 32nd on a design had no panels (#25366). An owner that can't be released is left, the
+    /// others still go, and the first reason is returned.
+    pub fn release_closed_documents(&mut self, open: &BTreeSet<DocumentId>, local: &mut dyn PanelLocalServices) -> PanelResult<()> {
         self.require_live()?;
-        let owner = ContentOwner::Document(document.clone());
-        owner.validate()?;
-        self.drop_owner_controllers(&owner, local)
+        let closed: BTreeSet<ContentOwner> = self
+            .controllers
+            .keys()
+            .filter(|key| matches!(&key.owner, ContentOwner::Document(document) if !open.contains(document)))
+            .map(|key| key.owner.clone())
+            .collect();
+        let mut result = Ok(());
+        for owner in &closed {
+            result = result.and(self.drop_owner_controllers(owner, local));
+        }
+        result
     }
 
     fn drop_owner_controllers(&mut self, owner: &ContentOwner, local: &mut dyn PanelLocalServices) -> PanelResult<()> {
