@@ -6325,6 +6325,7 @@ fn a_new_extend_does_not_start_along_the_last_ones_direction() {
 /// 30° from the top reaches x = 30 - 10 cos 30°, z = 25. Edited, the window sends the same face.
 /// Set by Direction, the X axis turned round, it reaches x = 20 at z = 20, saved as the part's own
 /// +Y and opened again as -X.
+/// The part is active: a strip off a solid's edge is a new body, made in the solid's own component.
 #[test]
 fn extend_dialog_places_a_strip_in_a_moved_and_turned_part() {
     let mut h = crate::scenario::Harness::new();
@@ -6332,7 +6333,6 @@ fn extend_dialog_places_a_strip_in_a_moved_and_turned_part() {
     h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
     h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
     let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
-    h.app.run("component.activate", json!({"component": "root"})).unwrap();
     h.app.run("occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
     h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
     h.frames(4);
