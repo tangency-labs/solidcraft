@@ -261,8 +261,6 @@ fn a_piece_pasted_before_a_later_join_leaves_that_joins_piece_its_name() {
             run(&mut s, "timeline.paste", json!({"translate": [0, 90, 0]}));
         }
         run(&mut s, "timeline.rollback", json!({"position": 3}));
-        assert_eq!(run(&mut s, "component.copy_bodies", json!({"bodies": ["Body1 (1)"]}))["bodies"], json!(["Body1 (1)(3)"]));
-        run(&mut s, "edit.undo", json!({}));
         run(&mut s, "timeline.paste", json!({"translate": [0, 180, 0]}));
         run(&mut s, "timeline.rollback", json!({"position": "end"}));
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
@@ -270,6 +268,10 @@ fn a_piece_pasted_before_a_later_join_leaves_that_joins_piece_its_name() {
         let mut blocks = of_volume(&s, 800.0);
         blocks.sort_by(|a, b| a[1].total_cmp(&b[1]));
         assert_eq!(blocks, [[24.0, 15.0, 55.0], [24.0, 105.0, 55.0], [24.0, 195.0, 55.0]], "renamed {renamed}: {:?}", shown(&s));
+        // Nor does a copied body.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "component.copy_bodies", json!({"bodies": ["Body1 (1)"]}))["bodies"], json!(["Body1 (1)(3)"]));
     }
 }
 
