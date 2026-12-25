@@ -4578,25 +4578,20 @@ fn a_design_saved_with_every_shape_as_a_body_keeps_them() {
         assert_eq!(read(saved, None).tree, now.tree);
     }
     assert_eq!(read(&then.tree, Some(0)).bodies.len(), 1);
-    // The two reads are kept apart between runs, each with the shapes it lists. One a caller still
-    // holds is not read again, so not kept either.
+    // Kept between runs, the read of one shape comes back with the shapes it lists, and is not
+    // taken for the read of every shape. (One a caller still holds is not read again.)
     use std::sync::atomic::Ordering;
     let shapes = now.representations.clone();
     drop(now);
     let store = Arc::new(MemoryStore::default());
-    for hits in [0, 2] {
+    for hits in [0, 1] {
         super::forget_recent_step_imports();
-        let (one, every) = super::with_import_store(store.clone(), || {
-            let one = step_import_shared(&text).unwrap();
-            one.report.checks.wait();
-            (one, read(&then.tree, None))
-        });
-        every.report.checks.wait();
-        store.wait_for(2);
-        assert_eq!((one.bodies.len(), every.bodies.len(), store.hits.load(Ordering::SeqCst)), (1, 2, hits));
-        assert_eq!(one.representations, shapes);
-        assert!(every.representations.is_empty(), "every shape came in as a body of its own");
+        let one = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+        one.report.checks.wait();
+        store.wait_for(1);
+        assert_eq!((one.bodies.len(), &one.representations, store.hits.load(Ordering::SeqCst)), (1, &shapes, hits));
     }
+    assert_eq!(super::with_import_store(store.clone(), || read(&then.tree, None)).bodies.len(), 2);
 }
 
 #[test]

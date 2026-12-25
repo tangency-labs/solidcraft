@@ -7,6 +7,7 @@ use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_bodies, step_export_products};
 
 use super::run;
+use crate::schema::output_schema_for;
 use crate::*;
 
 /// A frame as a Y-up file has it, in a STEP file in a fresh temp directory: a plate 40 wide,
@@ -949,10 +950,12 @@ fn with_box_mesh(text: &str, [x, y, z]: [f64; 3], [u, v, w]: [f64; 3], named: bo
     let ids = |line: &str| -> Vec<u64> {
         line.split('#').skip(1).map(|t| t.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()).collect()
     };
-    let rep = ids(text.lines().find(|l| l.contains("=ADVANCED_BREP_SHAPE_REPRESENTATION(")).unwrap());
-    let given = text.lines().filter(|l| l.contains("SHAPE_DEFINITION_REPRESENTATION(") && !l.contains("CONTEXT_DEPENDENT")).map(ids);
-    let shape = given.into_iter().find(|i| i[2] == rep[0]).unwrap()[1];
-    let context = rep.last().unwrap();
+    let all = |start: &str| -> Vec<Vec<u64>> { text.lines().filter(|l| l.contains(start)).map(ids).collect() };
+    let exact = all("=ADVANCED_BREP_SHAPE_REPRESENTATION(").remove(0);
+    // The part's representation, which the exact one is linked to, and the shape it is given.
+    let part = all("=SHAPE_REPRESENTATION_RELATIONSHIP(").iter().find(|link| link[2] == exact[0]).unwrap()[1];
+    let shape = all("=SHAPE_DEFINITION_REPRESENTATION(").iter().find(|given| given[2] == part).unwrap()[1];
+    let context = exact.last().unwrap();
     let corners = [[x, y, z], [u, y, z], [u, v, z], [x, v, z], [x, y, w], [u, y, w], [u, v, w], [x, v, w]];
     let points = corners.map(|[a, b, c]| format!("({a:?},{b:?},{c:?})")).join(",");
     let triangles = "(1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)";
@@ -984,30 +987,35 @@ fn a_part_with_an_alternative_mesh_weighs_once() {
     std::fs::create_dir_all(&dir).unwrap();
     let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], &StepHeader::default()).unwrap();
-    let listed =
-        json!([{"part": "Cube", "kind": "exact", "status": "used"}, {"part": "Cube", "name": "LOD_1", "kind": "tessellated", "status": "left_out"}]);
+    let listed = json!([{"part": "Part", "name": "Part", "kind": "exact", "status": "used"}, {"part": "Part", "name": "LOD_1", "kind": "tessellated", "status": "left_out"}]);
     let path = dir.join("cube.step").to_string_lossy().to_string();
-    let mut alone = 0.0;
     for (text, bodies, representations) in
         [(exact.clone(), 1, Value::Null), (with_cube_mesh(&exact, true), 1, listed), (with_cube_mesh(&exact, false), 2, Value::Null)]
     {
         std::fs::write(&path, text).unwrap();
-        for command in ["file.insert_step", "doc.open"] {
+        let schemas = [
+            ("file.insert_step", output_schema_for::<crate::schema::insert_step::StepInserted>()),
+            ("doc.open", output_schema_for::<crate::schema::file::OpenResult>()),
+        ];
+        for (command, schema) in &schemas {
             let mut s = Session::default();
             let reply = run(&mut s, command, json!({"path": path}));
             assert_eq!(reply["representations"], representations, "{command}: {reply}");
+            assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &reply), "{command}: {reply}");
             let warned = reply["warnings"].to_string().contains("came in as an exact body and a mesh body, and both count towards its mass");
             assert_eq!(warned, bodies == 2, "{command}: {reply}");
             let (count, volume, mass) = weighed(&mut s);
-            if alone == 0.0 {
-                alone = mass;
-            }
-            println!("{command}: {count} bodies, {volume:.3} mm3, {mass:.4} g, {}", reply["warnings"]);
             assert_eq!(count, bodies, "{command}: {reply}");
             assert!(
-                (volume - 1000.0 * bodies as f64).abs() < 1e-6 && (mass - alone * bodies as f64).abs() < 1e-9,
+                (volume - 1000.0 * bodies as f64).abs() < 1e-6 && (mass - 1.29 * bodies as f64).abs() < 1e-9,
                 "{command}: {volume} mm3, {mass} g"
             );
+        }
+        // Split into files, which takes no mesh body, the reply says the same.
+        if bodies == 1 {
+            let split = json!({"path": path, "split_to_files": true, "split_folder": dir.to_string_lossy(), "overwrite": true});
+            let reply = run(&mut Session::default(), "file.insert_step", split);
+            assert_eq!(reply["representations"], representations, "{reply}");
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -1033,8 +1041,7 @@ fn a_part_with_an_alternative_mesh_is_placed_twice_and_listed_once() {
     std::fs::write(&path, with_box_mesh(&text, [-7.0, -7.0, 0.0], [7.0, 7.0, 30.0], true)).unwrap();
     let mut s = Session::default();
     let reply = run(&mut s, "file.insert_step", json!({"path": path}));
-    let shapes =
-        json!([{"part": "Pin", "kind": "exact", "status": "used"}, {"part": "Pin", "name": "LOD_1", "kind": "tessellated", "status": "left_out"}]);
+    let shapes = json!([{"part": "Pin", "name": "Pin", "kind": "exact", "status": "used"}, {"part": "Pin", "name": "LOD_1", "kind": "tessellated", "status": "left_out"}]);
     assert_eq!((&reply["representations"], &reply["warnings"]), (&shapes, &json!([])), "{reply}");
     assert_eq!(body_names(&s), ["Pin"]);
     let (min, max) = extent(&s);
@@ -1044,12 +1051,11 @@ fn a_part_with_an_alternative_mesh_is_placed_twice_and_listed_once() {
     let bom = run(&mut s, "assembly.bom", json!({}));
     let rows: Vec<_> = bom["rows"].as_array().unwrap().iter().map(|r| (r["definition"].to_string(), r["count"].as_u64())).collect();
     assert!(matches!(rows.as_slice(), [(name, Some(2))] if name.contains("Pin")), "{bom}");
-    println!("two pins: {volume:.3} mm3, {bom}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A design made of such a file when each shape came in as a body keeps both when it is opened and
-/// rebuilt; the file inserted again gives one.
+/// rebuilt; the file inserted again, or read again by Update Links once it changed, gives one.
 #[test]
 fn a_design_with_both_shapes_of_a_part_keeps_them() {
     let dir = std::env::temp_dir().join(format!("solidcraft-step-both-shapes-{}", std::process::id()));
@@ -1081,11 +1087,24 @@ fn a_design_with_both_shapes_of_a_part_keeps_them() {
     run(&mut opened, "edit.undo", json!({}));
     assert_eq!(weighed(&mut opened), before);
 
+    let warning = opened.model.results[0].warning.clone().unwrap_or_default();
+    assert!(warning.contains("both count towards its mass"), "{warning}");
+
     // The same file inserted into the open design is read by today's rule.
     std::fs::write(&path, named).unwrap();
     let reply = run(&mut opened, "file.insert_step", json!({"path": path.to_string_lossy()}));
     assert_eq!(reply["bodies"].as_array().map(Vec::len), Some(1), "{reply}");
     let after = weighed(&mut opened);
     assert!(after.0 == 3 && (after.1 - 3000.0).abs() < 1e-6, "{after:?}");
+
+    // So is a linked file that changed: one that names the mesh now leaves one body.
+    std::fs::write(&path, with_cube_mesh(&exact, false)).unwrap();
+    let mut linked = Session::default();
+    run(&mut linked, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!(weighed(&mut linked).0, 2);
+    std::fs::write(&path, with_cube_mesh(&exact, true)).unwrap();
+    let updated = run(&mut linked, "component.update_links", json!({}));
+    assert_eq!(updated["failed"], json!([]), "{updated}");
+    assert_eq!(weighed(&mut linked).0, 1, "{updated}");
     std::fs::remove_dir_all(dir).unwrap();
 }
