@@ -187,6 +187,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<TorusParams>(),
         &[
             "all_bodies_touched",
+            "axis",
             "body_name",
             "body_names",
             "center",
