@@ -4543,7 +4543,7 @@ impl Session {
     /// one's: a change made here while the save was written is not in the file, so it stays
     /// unsaved (#6003).
     pub fn adopt_save(&mut self, done: &Session) {
-        self.adopt_save_state(done, true);
+        self.adopt_save_state(done, done.scratch_doc.as_ref().is_none_or(|base| self.doc.name == base.name));
     }
 
     /// Apply a host save while allowing edits made after it began to stay unsaved.
@@ -4552,6 +4552,9 @@ impl Session {
     }
 
     fn adopt_save_state(&mut self, done: &Session, adopt_name: bool) {
+        // Rename can return to the same text while the copy is being written.
+        // The copy still uses the file's name, but the live design now owns it.
+        let adopt_name = adopt_name && self.user_named == done.user_named;
         let base_unmodified = done.scratch_doc.as_ref().is_some_and(|base| std::sync::Arc::ptr_eq(base, &self.doc));
         if adopt_name && done.doc.name != self.doc.name {
             let (from, to) = (self.doc.name.clone(), done.doc.name.clone());
@@ -13400,6 +13403,51 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("file.save_as", &json!({"path": dir.join("Another.sc")})).unwrap();
         assert_eq!(s.doc.name, "Lid");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_keeps_a_name_reentered_while_the_copy_is_being_written() {
+        for host in [true, false] {
+            let dir = name_dir(if host { "host-rename" } else { "worker-rename" });
+            let mut s = Session::default();
+            s.execute("file.save_as", &json!({"path": dir.join("Base.sc")})).unwrap();
+            let mut pending = s.scratch();
+            pending.path.clone_from(&s.path);
+            let copy = dir.join("Copy.sc");
+            let params = json!({"path": copy});
+            let bytes = if host {
+                pending.prepare_host_save("file.save_as", &params).unwrap().1
+            } else {
+                pending.execute("file.save_as", &params).unwrap();
+                std::fs::read(&copy).unwrap()
+            };
+            assert_eq!(solidcraft_io::read_design(&bytes).unwrap().name, "Copy");
+            for name in ["Lid", "Base"] {
+                s.execute("component.rename", &json!({"component": 0, "name": name})).unwrap();
+            }
+            if host {
+                s.adopt_host_save(&pending, "Base");
+            } else {
+                s.adopt_save(&pending);
+            }
+            assert_eq!(s.path.as_deref(), copy.to_str());
+            assert_eq!(s.doc.name, "Base", "the name now belongs to the design");
+            assert!(s.is_dirty(), "the newer name was not in the copy");
+            s.execute("file.save_as", &json!({"path": dir.join("Next.sc")})).unwrap();
+            assert_eq!(s.doc.name, "Base");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn moving_an_open_file_keeps_a_name_entered_with_rename() {
+        let mut s = Session::default();
+        s.doc_mut().name = "Base".into();
+        s.path = Some("opfs://Base.sc".into());
+        s.execute("component.rename", &json!({"component": 0, "name": "Lid"})).unwrap();
+        s.follow_file_rename("opfs://Base.sc", "opfs://Copy.sc");
+        assert_eq!(s.path.as_deref(), Some("opfs://Copy.sc"));
+        assert_eq!(s.doc.name, "Lid");
     }
 
     #[test]
