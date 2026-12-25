@@ -390,7 +390,7 @@ pub struct ParamChangeKeys {
     /// parameter's expression is its text, quotes round it optional, or a words expression it is
     /// built from (`'STRIP-' + number(k, 0)`). `name = value` renames
     /// the parameter to `name` and sets the value (or sets `name` when the value is just
-    /// `name`). Needed unless `new_name`, `favorite` or `comment` is given.
+    /// `name`). Needed unless `new_name`, `favorite`, `comment` or `tags` is given.
     #[serde(default, deserialize_with = "expression")]
     #[schemars(schema_with = "expression_schema")]
     pub expression: Option<Value>,
@@ -413,6 +413,9 @@ pub struct ParamChangeKeys {
     /// With an `expression` the new value is set too.
     #[serde(default, deserialize_with = "new_name_key")]
     pub new_name: Option<String>,
+    /// Replace the parameter's document-wide classification tags (an empty list removes all tags).
+    #[serde(default, deserialize_with = "tags_key")]
+    pub tags: Option<Vec<String>>,
 }
 
 fn changes_map<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Map<String, Value>>, D::Error> {
@@ -464,6 +467,23 @@ fn favorite_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Err
     }
 }
 
+fn tags_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(s) => out.push(s),
+                    _ => return Err(D::Error::custom(whole("`tags` must be a list of strings"))),
+                }
+            }
+            Ok(Some(out))
+        }
+        _ => Err(D::Error::custom(whole("`tags` must be a list of strings"))),
+    }
+}
+
 /// `name` of a single change, as `param_name` reads it: text that isn't blank, `null` included
 /// in what is refused.
 fn change_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -481,7 +501,8 @@ fn change_forms(schema: &mut Schema) {
             {"required": ["value"], "properties": {"value": {"type": ["number", "string"]}}},
             {"required": ["new_name"]},
             {"required": ["favorite"]},
-            {"required": ["comment"]}
+            {"required": ["comment"]},
+            {"required": ["tags"], "properties": {"tags": {"type": "array", "items": {"type": "string"}}}}
         ]
     });
     schema.insert(
@@ -527,7 +548,7 @@ impl<'de> Deserialize<'de> for ParamChangeParams {
     }
 }
 
-const CHANGE_KEYS: [&str; 9] = ["changes", "delete", "name", "expression", "value", "unit", "comment", "favorite", "new_name"];
+const CHANGE_KEYS: [&str; 10] = ["changes", "delete", "name", "expression", "value", "unit", "comment", "favorite", "new_name", "tags"];
 
 impl JsonSchema for ParamChangeParams {
     fn schema_name() -> Cow<'static, str> {
@@ -1130,7 +1151,8 @@ pub struct ParamExportParams {
     #[serde(default)]
     pub include_model: Option<bool>,
     /// Write Generation 3 structured output preserving groups, namespaces, empty groups and tags
-    /// (`solidcraft.parameters/v3` JSON, or CSV with `group` and `tags` columns). Default: false.
+    /// (`solidcraft.parameters/v3` JSON, or `# solidcraft.parameters/v3` marked CSV with `group`
+    /// and `tags` columns). Default: false.
     #[serde(default)]
     pub structured: Option<bool>,
     /// A file to write the text to. Default: none is written.

@@ -686,3 +686,34 @@ fn parameter_group_commands_reply_with_their_schemas() {
     matches(output_schema_for::<ParamGroupSaved>(), "parameters.group.rename", &moved);
     assert!(moved["group"].get("parent").is_none());
 }
+
+#[test]
+fn parameters_change_accepts_tags_in_warn_and_strict_modes() {
+    for mode in [ParamCheck::Warn, ParamCheck::Strict] {
+        let mut s = crate::schema::tests::session_at(mode);
+        s.execute("parameters.add", &json!({"name": "W", "expression": "10 mm"})).unwrap_or_else(|e| panic!("{e}"));
+
+        // Combined expression + tags call must pass without warnings in Warn and succeed in Strict.
+        let r = s
+            .execute("parameters.change", &json!({"name": "W", "expression": "12 mm", "tags": ["Critical"]}))
+            .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{mode:?} reported unexpected warnings: {r}");
+        matches(output_schema_for::<ParamChanged>(), "parameters.change", &r);
+        assert_eq!(s.doc.param("W").unwrap().expr, "12 mm");
+        assert_eq!(s.doc.parameter_tags.get("W"), &["Critical"]);
+
+        // Tags-only change call also conforms to the schema and updates tags cleanly.
+        let r2 = s.execute("parameters.change", &json!({"name": "W", "tags": ["Mechanical"]})).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        assert!(r2.get("param_warnings").is_none(), "{mode:?} reported unexpected warnings: {r2}");
+        matches(output_schema_for::<ParamChanged>(), "parameters.change", &r2);
+        assert_eq!(s.doc.parameter_tags.get("W"), &["Mechanical"]);
+    }
+
+    // Non-array or non-string `tags` values are rejected in Strict mode.
+    let mut strict = crate::schema::tests::session_at(ParamCheck::Strict);
+    strict.execute("parameters.add", &json!({"name": "W", "expression": "10 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    for bad in [json!({"name": "W", "tags": "Critical"}), json!({"name": "W", "tags": [42]})] {
+        let err = strict.execute("parameters.change", &bad).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("`tags` must be a list of strings"), "{bad}: {err}");
+    }
+}

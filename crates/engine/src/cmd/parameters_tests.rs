@@ -2915,8 +2915,42 @@ fn collapse_undo_to_checkpoint_consolidates_into_one_step_at_history_cap() {
     run(&mut s, "parameters.change", json!({"name": "base", "expression": "derived"}));
     s.collapse_undo_to_checkpoint(cp);
     assert_eq!(s.undo.len(), 200);
-    // One single Undo reverses BOTH `parameters.change` and `parameters.add`!
-    run(&mut s, "edit.undo", json!({}));
+    // One single Undo reverses BOTH `parameters.change` and `parameters.add` and preserves step counts.
+    let undone = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone["undone_steps"], json!(2), "undo should report collapsed command count: {undone}");
     assert!(s.doc.param("derived").is_none(), "single undo must remove newly added parameter even at history cap");
     assert_eq!(s.doc.param("base").unwrap().expr, "205 mm");
+    let redone = run(&mut s, "edit.redo", json!({}));
+    assert_eq!(redone["redone_steps"], json!(2), "redo should report collapsed command count: {redone}");
+    assert!(s.doc.param("derived").is_some());
+    assert_eq!(s.doc.param("base").unwrap().expr, "derived");
+}
+
+#[test]
+fn foreign_sketch_paste_copies_unreferenced_driven_dimension_tags_without_stored_param() {
+    let mut source = Session::default();
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "SourceSketch"}));
+    run(&mut source, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut source, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "measured"}));
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "parameters.tags.set", json!({"name": "measured", "tags": ["Critical"]}));
+    assert_eq!(source.doc.parameter_tags.get("measured"), &["Critical"]);
+
+    run(&mut source, "timeline.copy", json!({"features": ["SourceSketch"]}));
+
+    // Pasting into a clean target preserves `measured` and its tag without creating a stored Param.
+    let mut clean_target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+    run(&mut clean_target, "timeline.paste", json!({"from_design": true}));
+    assert_eq!(clean_target.doc.parameter_tags.get("measured"), &["Critical"]);
+    assert!(clean_target.doc.param("measured").is_none(), "driven dimension must not become a stored model parameter");
+    assert!(clean_target.doc.is_driven_param("measured"));
+
+    // Pasting into a target that already owns `measured` remaps the driven dimension and follows its tags.
+    let mut clashing_target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+    run(&mut clashing_target, "parameters.add", json!({"name": "measured", "expression": "5 mm"}));
+    run(&mut clashing_target, "timeline.paste", json!({"from_design": true}));
+    assert!(clashing_target.doc.parameter_tags.get("measured").is_empty());
+    assert_eq!(clashing_target.doc.parameter_tags.get("measured_2"), &["Critical"]);
+    assert!(clashing_target.doc.param("measured_2").is_none(), "remapped driven dimension must stay read-only");
+    assert!(clashing_target.doc.is_driven_param("measured_2"));
 }

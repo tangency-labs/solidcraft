@@ -327,6 +327,16 @@ They are listed together in the browser's *Construction* folder.
 - **Elsewhere:** construction plane, reference plane, datum plane (and axis, point).
 - **For translators:** not a sketch's construction entity.
 
+### contextual inspector
+
+The docked detail pane inside the Parameters dialog that inspects and edits the selected parameter.
+
+It docks on the right on wide windows or below the table on narrower windows, and can be shown or hidden with the header's **Inspector** toggle. It displays the parameter's full qualified path, expression editor with autocomplete, evaluated result, live numeric scrubber for literal values, clickable **Dependencies** and **Used by** chips, parameter tags, and comment.
+
+- **In SolidCraft:** the **Inspector** toggle in the Parameters dialog header.
+- **Don't use:** parameter sidebar, properties flyout.
+- **For translators:** a pane embedded inside the Parameters dialog rather than a separate floating window.
+
 ### continuous member
 
 One physical length of structural stock following a connected tangent path of straight lines
@@ -977,6 +987,16 @@ An ordinary parameter group only organizes rows in the Parameters table without 
 - **Don't use:** parameter prefix group, dot folder, scoped parameter folder.
 - **Elsewhere:** parameter namespace, hierarchical parameters, scoped parameters.
 - **For translators:** a parameter group whose name is part of each member's formula identifier, distinct from an ordinary parameter group that only folds rows visually.
+
+### parameter tag
+
+A document-wide classification label attached to a parameter for filtering and organization without changing its name, expression, or geometry.
+
+A parameter can carry multiple parameter tags across groups and namespaces; tags are matched case-insensitively while preserving the design's display casing, and can be edited per parameter, applied in bulk, or renamed and deleted document-wide.
+
+- **In SolidCraft:** `parameters.tags.set`, `parameters.tags.rename`, `parameters.tags.delete`, `parameters.list` (`include_tags: true`), and `parameters.change` (`tags`); the `parameter_tags` design-file key; **Tags** and **Manage tags…** in the Parameters dialog.
+- **Don't use:** revision tag (a separate history milestone label), parameter label.
+- **For translators:** a cross-cutting classification label on parameters, distinct from a *revision tag* on design history.
 
 ### part number
 

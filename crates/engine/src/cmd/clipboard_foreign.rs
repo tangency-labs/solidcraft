@@ -175,10 +175,6 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
         if let Some(comment) = source.param_comments.get(old) {
             target.param_comments.insert(new.clone(), comment.clone());
         }
-        let tags = source.parameter_tags.get(old);
-        if !tags.is_empty() {
-            target.set_param_tags(new, tags).map_err(|e| bad(CMD, e.to_string()))?;
-        }
     }
     Ok(())
 }
@@ -323,6 +319,9 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         transforms.insert(feature.id, transform);
     }
     let mut scratch = s.scratch();
+    // Snapshot names already taken in the target before installing placeholder sketches so
+    // copied driven-dimension names do not collide with themselves before remapping.
+    let mut driven_taken = copy_parameter_names(&scratch.doc);
     let mut mapped = BTreeMap::new();
     let mut ids = BTreeMap::new();
     let mut names = BTreeMap::new();
@@ -361,6 +360,24 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     parameters(scratch.doc_mut(), &copy.doc, &independent, &mut mapped)?;
+    // Map planar and wire driven-dimension identities (including unreferenced ones) without
+    // creating stored model parameters, preserving their source name when free in the target.
+    driven_taken.extend(mapped.values().cloned());
+    for feature in &copy.features {
+        if let FeatureKind::Sketch { sketch, .. } = &feature.kind {
+            for name in sketch.driven_dimension_params() {
+                if !mapped.contains_key(name) {
+                    let new = if !driven_taken.contains(name) && Document::param_name_problem(name).is_none() {
+                        driven_taken.insert(name.clone());
+                        name.clone()
+                    } else {
+                        free_parameter_name(name, &mut driven_taken)?
+                    };
+                    mapped.insert(name.clone(), new);
+                }
+            }
+        }
+    }
     let source_values = copy.doc.param_values().0;
     for original in &copy.features {
         let mut feature = original.clone();
@@ -393,6 +410,20 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         added.kind = feature.kind;
         added.component = component;
         added.suppressed = original.suppressed;
+    }
+    // Copy parameter comments and tags after remapped sketches (including driven dimensions) are
+    // installed on `scratch.doc`, matching `component_clone`.
+    for (old, new) in &mapped {
+        if !scratch.doc.has_parameter(new) {
+            continue;
+        }
+        if let Some(comment) = copy.doc.param_comments.get(old) {
+            scratch.doc_mut().param_comments.insert(new.clone(), comment.clone());
+        }
+        let tags = copy.doc.parameter_tags.get(old);
+        if !tags.is_empty() {
+            scratch.doc_mut().set_param_tags(new, tags).map_err(|e| bad(CMD, e.to_string()))?;
+        }
     }
     scratch.refresh();
     for id in ids.values() {

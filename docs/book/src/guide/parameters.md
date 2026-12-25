@@ -39,15 +39,15 @@ order. When **Select cell ranges** is on, dragging selects cells. Turn it off to
 
 The Parameters window switches between **Favorites**, **Groups**, and **Dimensions**. In **Groups**, choose **New Parameter Group** and enter a group name. Use **+ Add parameter** inside a group (or the group header's inline **+** button) to create and assign a parameter in one undo step, or use a numeric or text user parameter's row menu to assign it to a group, duplicate it, or remove its assignment. Starring a parameter keeps it inside its group on **Groups** and collects it on **Favorites**.
 
-Click a group heading to collapse or expand it, or use **Expand all** and **Collapse all**. Drag a group heading onto a sibling group—or choose **Move group up** / **Move group down** (`parameters.group.reorder`)—to reorder sibling groups without rebuilding geometry. Right-click a group heading or click its inline **…** button to add a parameter, create a subgroup, focus the table on that subtree, move the group, rename it, or delete it. Move child groups first. Deleting an ordinary group keeps its parameters and returns them to **Ungrouped**. Empty groups are saved with the design. Expressions continue to refer to parameters by name across groups.
+Click a group heading to collapse or expand it, or use **Expand all** and **Collapse all**. Drag a group heading onto the top or bottom edge of a sibling group—or choose **Move group up** / **Move group down** (`parameters.group.reorder`)—to reorder sibling groups without rebuilding geometry; drop it onto the center of a compatible sibling group to nest it as a child group. Right-click a group heading or click its inline **…** button to add a parameter, create a subgroup, focus the table on that subtree, move the group, rename it, or delete it. Move child groups first. Deleting an ordinary group keeps its parameters and returns them to **Ungrouped**. Empty groups are saved with the design. Expressions continue to refer to parameters by name across groups.
 
-Select a parameter row (or click its kind badge) to open the **Contextual Inspector**, which docks on the right on wide windows or below the table on narrower windows and can be toggled from the header. The inspector shows the full qualified path with one-click copy, editable expression with autocomplete, evaluated result, a live numeric slider for literal values, clickable **Dependencies** and **Used by** chips that navigate directly to related parameters or features (expanding collapsed groups automatically), **Tags**, and **Comment**.
+Select a parameter row (or click its kind badge) to inspect it in the **contextual inspector**, which docks on the right on wide windows or below the table on narrower windows. When the contextual inspector is hidden (such as on a narrow first opening or after toggling it off), enable **Inspector** from the header first; selecting a row updates the inspected parameter without reopening a hidden inspector. The contextual inspector shows the full qualified path with one-click copy, editable expression with autocomplete, evaluated result, a live numeric slider for literal values, clickable **Dependencies** and **Used by** chips that navigate directly to related parameters or features (expanding collapsed groups automatically), **Tags**, and **Comment**.
 
-## Classify parameters with global tags
+## Classify parameters with parameter tags
 
-Tags classify parameters across groups and namespaces without changing names, formulas, or geometry. Assign or remove tags from the inspector, apply them in bulk from the **…** header menu when multiple rows are selected, or manage tags document-wide with **Manage tags…** (rename or delete across every parameter in one undo step). Headless scripts and agents can use `parameters.tags.set`, `parameters.tags.rename`, and `parameters.tags.delete`, and request tags in `parameters.list` with `{"include_tags": true}`.
+**Parameter tags** classify parameters across groups and namespaces without changing names, formulas, or geometry. Assign or remove parameter tags from the contextual inspector, apply them in bulk from the **…** header menu when multiple rows are selected, or manage them document-wide with **Manage tags…** (rename or delete across every parameter in one undo step). Headless scripts and agents can use `parameters.tags.set`, `parameters.tags.rename`, and `parameters.tags.delete`, and request tags in `parameters.list` with `{"include_tags": true}`.
 
-When a design has tags, the **Tags** dropdown filters by one or more tags using **Match all** (AND) or **Match any** (OR) mode. Tag edits are saved with the design and recorded in undo history without triggering a geometry rebuild.
+When a design has parameter tags, the **Tags** dropdown filters by one or more tags using **Match all** (AND) or **Match any** (OR) mode. Parameter tag edits are saved with the design and recorded in undo history without triggering a geometry rebuild.
 
 ## Use a group name in expressions
 
@@ -67,7 +67,7 @@ existing namespace or choose that name from the row menu. Moving or renaming
 a namespace updates references in the design. Move its parameters out before
 deleting it. Update any external scripts separately.
 
-Save the design to keep the hierarchy. Structured JSON (`solidcraft.parameters/v3`) and structured CSV exports carry groups, namespaces, sibling order, empty groups, and tags across designs. Older versions cannot evaluate qualified namespace names.
+Save the design to keep the hierarchy. Structured JSON (`solidcraft.parameters/v3`) and marked structured CSV (`# solidcraft.parameters/v3`) exports carry groups, namespaces, sibling order, empty groups, and parameter tags across designs. Older versions cannot evaluate qualified namespace names.
 
 ## Naming a value as you type it
 
@@ -99,7 +99,7 @@ parameter editor. The **Configurations** button in CONFIGURATIONS opens the conf
 The **Search** box (`Ctrl+F`) lists parameters whose name, expression, comment, group, or tags contain what
 you type, in any case, and supports prefix qualifiers (`g:` group, `t:` or `tag:` tag, `fx:` formulas, `lit:` literals, `text:` text parameters, `fav:` favorites, `u:` unit, `unused:`, and `err:` errors) alongside the **Type** filter dropdown. It also finds a name by the starts of its words, in order: `toodia`,
 `toofla` and `outdia` all find `tooth_outward_flange_diameter`. Underscores, hyphens and
-camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way. With no sort active and a single user parameter selected, **Alt+Up** and **Alt+Down** reorder it within its band.
+camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way. With no sort active and a single numeric user parameter selected, **Alt+Up** and **Alt+Down** reorder it within its band.
 
 Press **Enter** in the new parameter's name, expression or comment field to add it. While the table is too narrow
 for its Unit and Comment columns, both fields sit below the new row.

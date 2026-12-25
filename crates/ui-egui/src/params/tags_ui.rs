@@ -15,6 +15,7 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
     if row.unnamed.is_some() {
         return;
     }
+    d.workbench.sync_tag_draft(&row.name);
     let t = Tokens::get();
     let doc_has_tags = !d.workbench.index.doc_tags().is_empty();
     let explicitly_shown = d.workbench.show_tag_editor_for.as_deref() == Some(row.name.as_str());
@@ -208,46 +209,49 @@ pub(in crate::params_dialog) fn manage_modal(app: &mut SolveApp, ctx: &egui::Con
                 ui_kit::text(ui, tr!("parameters.tags.empty"), ui_kit::Text::Hint("manage_tags_empty"));
                 return;
             }
-            for (tag, count) in &tags {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = t.space_6;
-                    let editing_this = d.workbench.manage_tags_rename.as_ref().is_some_and(|(old, _)| old == tag);
-                    if editing_this {
-                        if let Some((old, draft)) = d.workbench.manage_tags_rename.as_mut() {
-                            let ed = ui
-                                .allocate_ui(egui::vec2(200.0, t.control_height), |ui| {
-                                    ui_kit::cell_editor(ui, id.with(("rename", old.as_str())), draft, tr!("parameters.tags.rename"), false)
-                                })
-                                .inner;
-                            crate::scenario::publish_target(&format!("params:tags:rename_input:{old}"), ed.rect);
-                            let save = ui_kit::button(ui, tr!("ui.save"), ui_kit::Button::Enabled(!draft.trim().is_empty()));
-                            crate::scenario::publish_target(&format!("params:tags:rename_save:{old}"), save.rect);
-                            let pressed_enter = enter_for(ui, ed.has_focus());
-                            if pressed_enter {
-                                enter_handled_by_rename = true;
+            let max_list_h = (ui.ctx().content_rect().height() * 0.5).clamp(160.0, 320.0);
+            egui::ScrollArea::vertical().id_salt("manage_tags_list").max_height(max_list_h).auto_shrink([false, true]).show(ui, |ui| {
+                for (tag, count) in &tags {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = t.space_6;
+                        let editing_this = d.workbench.manage_tags_rename.as_ref().is_some_and(|(old, _)| old == tag);
+                        if editing_this {
+                            if let Some((old, draft)) = d.workbench.manage_tags_rename.as_mut() {
+                                let ed = ui
+                                    .allocate_ui(egui::vec2(200.0, t.control_height), |ui| {
+                                        ui_kit::cell_editor(ui, id.with(("rename", old.as_str())), draft, tr!("parameters.tags.rename"), false)
+                                    })
+                                    .inner;
+                                crate::scenario::publish_target(&format!("params:tags:rename_input:{old}"), ed.rect);
+                                let save = ui_kit::button(ui, tr!("ui.save"), ui_kit::Button::Enabled(!draft.trim().is_empty()));
+                                crate::scenario::publish_target(&format!("params:tags:rename_save:{old}"), save.rect);
+                                let pressed_enter = enter_for(ui, ed.has_focus());
+                                if pressed_enter {
+                                    enter_handled_by_rename = true;
+                                }
+                                if save.clicked() || pressed_enter {
+                                    rename_cmd = Some((old.clone(), draft.trim().to_owned()));
+                                }
                             }
-                            if save.clicked() || pressed_enter {
-                                rename_cmd = Some((old.clone(), draft.trim().to_owned()));
+                        } else {
+                            let _names = solidcraft_ui_text::resolved_labels();
+                            ui.allocate_ui_with_layout(egui::vec2(180.0, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui_kit::text(ui, &format!("{tag} ({count})"), ui_kit::Text::Inline);
+                            });
+                            let ren = ui_kit::button(ui, tr!("parameters.tags.rename"), ui_kit::Button::Normal);
+                            crate::scenario::publish_target(&format!("params:tags:rename:{tag}"), ren.rect);
+                            if ren.clicked() {
+                                d.workbench.manage_tags_rename = Some((tag.clone(), tag.clone()));
+                            }
+                            let del = ui_kit::button(ui, tr!("parameters.tags.delete"), ui_kit::Button::Normal);
+                            crate::scenario::publish_target(&format!("params:tags:delete:{tag}"), del.rect);
+                            if del.clicked() {
+                                delete_cmd = Some(tag.clone());
                             }
                         }
-                    } else {
-                        let _names = solidcraft_ui_text::resolved_labels();
-                        ui.allocate_ui_with_layout(egui::vec2(180.0, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui_kit::text(ui, &format!("{tag} ({count})"), ui_kit::Text::Inline);
-                        });
-                        let ren = ui_kit::button(ui, tr!("parameters.tags.rename"), ui_kit::Button::Normal);
-                        crate::scenario::publish_target(&format!("params:tags:rename:{tag}"), ren.rect);
-                        if ren.clicked() {
-                            d.workbench.manage_tags_rename = Some((tag.clone(), tag.clone()));
-                        }
-                        let del = ui_kit::button(ui, tr!("parameters.tags.delete"), ui_kit::Button::Normal);
-                        crate::scenario::publish_target(&format!("params:tags:delete:{tag}"), del.rect);
-                        if del.clicked() {
-                            delete_cmd = Some(tag.clone());
-                        }
-                    }
-                });
-            }
+                    });
+                }
+            });
             if let Some(err) = &d.error {
                 ui_kit::text(ui, err, ui_kit::Text::Error("manage_tags_error"));
             }

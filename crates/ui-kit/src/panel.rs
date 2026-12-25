@@ -316,6 +316,7 @@ pub struct Panel<'a> {
     pub ok: &'a str,
     pub cancel: &'a str,
     pub reset_scroll: bool,
+    pub scroll_y: Option<f32>,
     pub joined: Option<super::DockEdges>,
     pub grow_key: Option<egui::Id>,
 }
@@ -788,6 +789,7 @@ impl<'a> Panel<'a> {
             ok: "OK",
             cancel: "Cancel",
             reset_scroll: false,
+            scroll_y: None,
             joined: None,
             grow_key: None,
         }
@@ -814,6 +816,12 @@ impl<'a> Panel<'a> {
     /// A newly opened manager starts at its first section. Later frames retain user scrolling.
     pub fn reset_scroll(mut self, reset: bool) -> Self {
         self.reset_scroll = reset;
+        self
+    }
+
+    /// Apply a one-shot vertical scroll offset to the panel's scrolling body on this frame.
+    pub fn scroll_y(mut self, offset: Option<f32>) -> Self {
+        self.scroll_y = offset.filter(|y| y.is_finite() && *y >= 0.0);
         self
     }
 
@@ -881,6 +889,11 @@ impl<'a> Panel<'a> {
     /// The scrolling body's height on the last frame, for a card the user resizes.
     pub fn last_body_height(&self, ctx: &egui::Context) -> Option<f32> {
         ctx.data(|d| d.get_temp(self.id.with("body_height")))
+    }
+
+    /// The scrolling body's vertical scroll offset on the last frame.
+    pub fn last_body_scroll_y(&self, ctx: &egui::Context) -> f32 {
+        ctx.data(|d| d.get_temp::<f32>(self.id.with("body_scroll_y"))).filter(|y| y.is_finite()).unwrap_or(0.0)
     }
 
     /// The body's viewport on the last frame when its content overflowed it, i.e. when a
@@ -1121,21 +1134,25 @@ impl<'a> Panel<'a> {
                         .id_salt("feature_fields")
                         .min_scrolled_height(0.0)
                         .max_height(fields_height)
-                        .auto_shrink([true, self.body_height.is_none()])
-                        .show(ui, |ui| {
-                            if disabled {
-                                ui.disable();
-                            }
-                            egui::Frame::NONE
-                                .inner_margin(egui::Margin {
-                                    left: t.space_12 as i8,
-                                    right: t.space_12 as i8,
-                                    top: t.space_12 as i8,
-                                    bottom: t.space_12 as i8,
-                                })
-                                .show(ui, body)
-                                .inner
-                        });
+                        .auto_shrink([true, self.body_height.is_none()]);
+                    let scroll = match self.scroll_y {
+                        Some(offset) if !self.reset_scroll => scroll.vertical_scroll_offset(offset),
+                        _ => scroll,
+                    };
+                    let scroll = scroll.show(ui, |ui| {
+                        if disabled {
+                            ui.disable();
+                        }
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin {
+                                left: t.space_12 as i8,
+                                right: t.space_12 as i8,
+                                top: t.space_12 as i8,
+                                bottom: t.space_12 as i8,
+                            })
+                            .show(ui, body)
+                            .inner
+                    });
                     // egui's `inner_rect` is the room the body may take; a body that shrinks to
                     // short content is shown at its content's height (#23917).
                     let shown =
@@ -1151,6 +1168,7 @@ impl<'a> Panel<'a> {
                         d.insert_temp(self.id.with("body_wants"), (scroll.content_size.y.min(cap) - shown).max(0.0));
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
+                        d.insert_temp(self.id.with("body_scroll_y"), scroll.state.clamped_offset().y);
                     });
                     // Content running on past either end of the viewport fades out into the card, so a
                     // field cut by the header or the footer reads as "scroll for more" rather than as a

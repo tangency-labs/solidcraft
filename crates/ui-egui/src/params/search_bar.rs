@@ -168,21 +168,26 @@ pub(in crate::params_dialog) fn prepare_popup_input(ui: &egui::Ui, editor_id: eg
                     }
                 } else {
                     match key {
+                        egui::Key::ArrowDown | egui::Key::ArrowUp if popup.count == 0 => {
+                            // Reopened after a commit before `interactive_popup_list` populates
+                            // options: defer movement until the current count is known.
+                            popup.selected = 0;
+                        }
                         egui::Key::ArrowDown if !popup.armed => {
                             popup.armed = true;
                             popup.selected = 0;
                         }
                         egui::Key::ArrowUp if !popup.armed => {
                             popup.armed = true;
-                            popup.selected = popup.count.saturating_sub(1);
+                            popup.selected = popup.count - 1;
                         }
                         egui::Key::ArrowDown => {
-                            popup.selected = (popup.selected + 1) % popup.count;
+                            popup.selected = (popup.selected % popup.count + 1) % popup.count;
                         }
                         egui::Key::ArrowUp => {
-                            popup.selected = (popup.selected + popup.count - 1) % popup.count;
+                            popup.selected = (popup.selected % popup.count + popup.count - 1) % popup.count;
                         }
-                        egui::Key::Enter | egui::Key::Tab if popup.armed => {
+                        egui::Key::Enter | egui::Key::Tab if popup.armed && popup.count > 0 => {
                             popup.accept = true;
                         }
                         _ => continue,

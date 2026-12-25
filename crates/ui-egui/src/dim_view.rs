@@ -1556,8 +1556,11 @@ fn dimension_value_or_definition(
         return typed.to_string();
     }
     if let Some(p) = source.param(param) {
+        // Qualified variables created from an existing model dimension inherit `p.unit` directly,
+        // so keep `p.expr` verbatim instead of rewriting bare literals (e.g. `1` in) to `1 mm`.
+        let inherits_unit = name.contains('.') && doc.param(param).is_some_and(|existing| existing.model);
         let length = solidcraft_engine::doc::expr::unit_info(&p.unit).is_some_and(|(k, _)| k == solidcraft_engine::doc::expr::Kind::Length);
-        let expr = if length { crate::length_input::stored(source, &p.expr) } else { p.expr.clone() };
+        let expr = if length && !inherits_unit { crate::length_input::stored(source, &p.expr) } else { p.expr.clone() };
         format!("{name} = {expr}")
     } else {
         measured.map_or_else(|| typed.to_string(), |expr| format!("{name} = {expr}"))
@@ -1640,19 +1643,11 @@ fn create_qualified_variable(app: &mut SolveApp, e: &Edit, offer: &VariableOffer
                 .active_sketch
                 .and_then(|sketch| app.session.doc.sketch(sketch).ok()?.constraints.iter().find(|c| c.id == *constraint)?.param.clone())
                 .ok_or_else(|| "The dimension value is unavailable".to_string())?;
-            let rhs = app
-                .session
-                .doc
-                .param(&param)
-                .map(|p| {
-                    let length =
-                        solidcraft_engine::doc::expr::unit_info(&p.unit).is_some_and(|(k, _)| k == solidcraft_engine::doc::expr::Kind::Length);
-                    if length { crate::length_input::stored(&app.session.doc, &p.expr) } else { p.expr.clone() }
-                })
-                .unwrap_or_else(|| offered_rhs.to_string());
+            let rhs = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_else(|| offered_rhs.to_string());
             (param, rhs)
         } else {
-            (e.param.clone(), offered_rhs.to_string())
+            let rhs = app.session.doc.param(&e.param).map(|p| p.expr.clone()).unwrap_or_else(|| offered_rhs.to_string());
+            (e.param.clone(), rhs)
         };
         let unit = app.session.doc.param(&target_param).map(|p| p.unit.clone());
         let mut add = json!({"name": offer.name, "expression": rhs});
@@ -3529,6 +3524,57 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.doc.param("servo.depth").is_none());
         assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "30 mm");
+    }
+
+    #[test]
+    fn qualified_variable_preserves_bare_inch_expression_and_reports_collapsed_steps() {
+        cancel();
+        let mut inch_doc = solidcraft_engine::doc::Document::new("Inch");
+        inch_doc.units = "in".into();
+        inch_doc.create_parameter_group("servo", None, true).unwrap();
+        let bare_in = inch_doc.new_model_param("1", "in").unwrap();
+        assert_eq!(
+            dimension_value_or_definition(&inch_doc, &inch_doc, &bare_in, "servo.span", None),
+            "servo.span = 1",
+            "qualified variables inherit the dimension unit and keep bare expressions verbatim"
+        );
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.doc_mut().units = "in".into();
+        h.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[25.4,0]]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"1 in"})).unwrap();
+        // Store a bare expression (`1`) with unit `in` (25.4 mm), matching legacy/unit-bearing params.
+        h.app.run("parameters.change", json!({"name":"d1","expression":"1","unit":"in"})).unwrap();
+        let before_val = h.app.session.doc.param_values().0["d1"].v;
+        assert!((before_val - 25.4).abs() < 1e-6, "expected 1 in = 25.4 mm, got {before_val}");
+
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        edit_param(&h.app, "d1");
+        h.settle();
+        h.step(&json!({"text":"servo.span"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(editing());
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(!editing(), "{:?}", h.app.status);
+
+        let user = h.app.session.doc.param("servo.span").expect("qualified user parameter created");
+        assert_eq!(user.unit, "in");
+        assert_eq!(user.expr, "1", "bare inch expression must not be rewritten to `1 mm`");
+        let vals = h.app.session.doc.param_values().0;
+        assert!((vals["servo.span"].v - 25.4).abs() < 1e-6, "qualified parameter shrunk: {}", vals["servo.span"].v);
+        assert!((vals["d1"].v - 25.4).abs() < 1e-6, "dimension shrunk: {}", vals["d1"].v);
+
+        let undone = h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(undone["undone_steps"], json!(2), "undo must report both collapsed commands: {undone}");
+        assert!(h.app.session.doc.param("servo.span").is_none());
+        let redone = h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(redone["redone_steps"], json!(2), "redo must report both collapsed commands: {redone}");
+        assert!(h.app.session.doc.param("servo.span").is_some());
     }
 
     #[test]

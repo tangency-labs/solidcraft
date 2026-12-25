@@ -160,6 +160,8 @@ pub(super) fn column_order(d: &ParamsDialog) -> &'static [usize] {
         &[STAR, NAME, MEASURES, EXPRESSION, VALUE, ACTIONS]
     } else if d.redesign.narrow {
         &[STAR, NAME, EXPRESSION, VALUE, ACTIONS]
+    } else if d.workbench.compact_table && d.workbench.show_comments_col {
+        &[STAR, NAME, EXPRESSION, VALUE, UNIT, COMMENT, ACTIONS]
     } else if d.workbench.compact_table {
         &[STAR, NAME, EXPRESSION, VALUE, UNIT, ACTIONS]
     } else if d.workbench.wide || d.workbench.show_comments_col {
@@ -943,7 +945,7 @@ pub(super) fn select_row(ui: &egui::Ui, d: &mut ParamsDialog, rows: &[&Row], row
             }
         } else {
             if next_inspected != d.workbench.inspected {
-                d.workbench.tag_input.clear();
+                d.workbench.clear_tag_draft();
             }
             d.workbench.inspected = next_inspected;
             d.workbench.pending_inspect = None;

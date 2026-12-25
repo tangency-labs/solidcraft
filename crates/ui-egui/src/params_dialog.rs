@@ -634,6 +634,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let title = solidcraft_ui_text::tr_label("Parameters");
     let max_body_h = (drag_bounds.bottom() - anchor.y - t.form_header_height - t.control_height * 3.0).max(t.control_height * 6.0);
     let auto_rows = (max_body_h / t.control_height).clamp(10.0, 26.0);
+    let reset_scroll = std::mem::take(&mut d.reset_scroll);
+    if reset_scroll {
+        d.workbench.restore_scroll_y = None;
+    }
     let panel = ui_kit::Panel::new(
         title,
         egui::Id::unique("sc_params_dialog"),
@@ -645,7 +649,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     .wide()
     // A reset asked for while drawing (a view switch, a parameter chosen in a Used by list) is
     // kept for the next frame's panel; this frame's is used up here.
-    .reset_scroll(std::mem::take(&mut d.reset_scroll));
+    .reset_scroll(reset_scroll);
     // Expanded Key controls use the available body height; the shared body scrolls the rest.
     // A manually resized height still takes precedence below.
     let panel = if d.redesign.compact.is_some() { panel } else { panel.body_rows(auto_rows) };
@@ -662,7 +666,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             d.workbench.pending_inspect = None;
         } else if waited > delay {
             if d.workbench.inspected.as_deref() != Some(name.as_str()) {
-                d.workbench.tag_input.clear();
+                d.workbench.clear_tag_draft();
             }
             d.workbench.inspected = Some(name);
             d.workbench.pending_inspect = None;
@@ -682,7 +686,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && d.workbench.inspected.as_ref().is_some_and(|n| all.iter().any(|r| r.name == *n));
     let default_height = if inspector_showing { Some((auto_rows * t.control_height).max(t.control_height * 18.0).min(max_body_h)) } else { None };
     let clamped_height = chosen_height.map(|h| h.clamp(t.control_height * 5.0, max_body_h)).or(default_height);
-    let panel = panel.body_height(clamped_height);
+    let panel_scroll_y = (!inspector_showing).then(|| d.workbench.restore_scroll_y.take()).flatten();
+    let panel = panel.body_height(clamped_height).scroll_y(panel_scroll_y);
     let panel = panel.width(width);
     let mut outcome = (false, ui_kit::Action::None);
     let live = app.preferences.parameters_apply_live;
@@ -742,6 +747,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         );
         resize = SIZE.edges(ui, side, panel.last_body_scrollbar(ui.ctx()));
     });
+    if d.workbench.dock == params::layout::InspectorDock::Hidden {
+        d.workbench.last_scroll_y = panel.last_body_scroll_y(ctx);
+    }
     if live_choice != live {
         app.preferences.parameters_apply_live = live_choice;
         if live_choice {
@@ -7352,5 +7360,134 @@ mod tests {
         }
         h.frames(4);
         assert!(handle_at(&format!("params:user-group:{empty_group}")).is_some(), "explicitly filtered empty group band remains visible");
+    }
+
+    #[test]
+    fn gen3_1_1_coderabbit_remediation_ui_regressions() {
+        let mut h = gen3_sheet();
+
+        // Compact tables (520..684 pt) honor the explicit Show comments column opt-in.
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.compact_table = true;
+            d.workbench.show_comments_col = false;
+            assert_eq!(redesign::column_order(d), &[STAR, NAME, EXPRESSION, VALUE, UNIT, ACTIONS]);
+            d.workbench.show_comments_col = true;
+            assert_eq!(redesign::column_order(d), &[STAR, NAME, EXPRESSION, VALUE, UNIT, COMMENT, ACTIONS]);
+            d.workbench.compact_table = false;
+            d.workbench.show_comments_col = false;
+        }
+
+        // Tag drafts stay bound to their owning parameter across navigation, duplication, and ownership sync.
+        let all = rows(&mut h.app);
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.inspected = Some("span".into());
+            d.workbench.tag_input = "Unfinished".into();
+            d.workbench.tag_input_for = Some("span".into());
+            params::actions::navigate_to_parameter(d, &all, "wide");
+            assert_eq!(d.workbench.inspected.as_deref(), Some("wide"));
+            assert!(d.workbench.tag_input.is_empty(), "chip navigation must clear previous parameter's tag draft");
+            d.workbench.tag_input = "DupDraft".into();
+            d.workbench.tag_input_for = Some("wide".into());
+        }
+        let wide_row = all.iter().find(|r| r.name == "wide").unwrap();
+        let mut d = h.app.params.take().unwrap();
+        params::actions::duplicate_parameter(&mut h.app, &mut d, wide_row);
+        assert!(d.workbench.tag_input.is_empty(), "duplication must clear previous parameter's tag draft");
+        d.workbench.tag_input = "Stale".into();
+        d.workbench.tag_input_for = Some("other".into());
+        d.workbench.sync_tag_draft("wide");
+        assert!(d.workbench.tag_input.is_empty());
+        assert_eq!(d.workbench.tag_input_for.as_deref(), Some("wide"));
+        d.workbench.focus_created = None;
+        h.app.params = Some(d);
+
+        // Plain Enter committing an Inspector comment consumes Enter and keeps the Parameters dialog open.
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "params:inspect:wide"}})).unwrap();
+        h.frames(4);
+        h.run(&json!([{"click": {"handle": "params:wb:comment"}}, {"text": "keep open"}, {"key": "Enter"}])).unwrap();
+        h.frames(3);
+        assert!(h.app.params.is_some(), "Enter committing Inspector comment must not submit/close Parameters dialog");
+        assert_eq!(h.app.session.doc.param("wide").unwrap().comment, "keep open");
+
+        // Rapid duplicate ArrowDown / ArrowUp / Enter after dismiss_popup_after_commit (count == 0) must not panic.
+        let editor_id = egui::Id::new("zero_count_popup_test_editor");
+        let popup_id = editor_id.with("suggest");
+        h.ctx.memory_mut(|m| m.request_focus(editor_id));
+        let key_event = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        params::search_bar::dismiss_popup_after_commit(&h.ctx, editor_id, popup_id, "");
+        let raw_down = egui::RawInput {
+            screen_rect: Some(h.ctx.content_rect()),
+            focused: true,
+            events: vec![key_event(egui::Key::ArrowDown), key_event(egui::Key::ArrowDown), key_event(egui::Key::Enter)],
+            ..Default::default()
+        };
+        let _ = h.ctx.run_ui(raw_down, |ui| {
+            params::search_bar::prepare_popup_input(ui, editor_id);
+        });
+        params::search_bar::dismiss_popup_after_commit(&h.ctx, editor_id, popup_id, "");
+        let raw_up = egui::RawInput {
+            screen_rect: Some(h.ctx.content_rect()),
+            focused: true,
+            events: vec![key_event(egui::Key::ArrowUp), key_event(egui::Key::ArrowUp)],
+            ..Default::default()
+        };
+        let _ = h.ctx.run_ui(raw_up, |ui| {
+            params::search_bar::prepare_popup_input(ui, editor_id);
+        });
+
+        // Tag Manager renders a bounded vertical ScrollArea so large tag lists fit within the viewport.
+        for i in 0..30 {
+            let p = format!("tp_{i:02}");
+            h.app.run("parameters.add", json!({"name": p, "expression": "5 mm"})).unwrap();
+            h.app.run("parameters.tags.set", json!({"name": p, "tags": [format!("Tag_{i:02}")]})).unwrap();
+        }
+        h.app.params.as_mut().unwrap().workbench.manage_tags_open = true;
+        h.frames(4);
+        assert!(h.app.params.as_ref().unwrap().workbench.manage_tags_open);
+        if let Some(modal) = crate::scenario::rect_of("dialog:confirm") {
+            assert!(
+                modal.height() <= h.ctx.content_rect().height(),
+                "scrollable Tag Manager modal must stay within viewport: {modal:?} vs {:?}",
+                h.ctx.content_rect()
+            );
+        }
+        h.app.params.as_mut().unwrap().workbench.manage_tags_open = false;
+    }
+
+    #[test]
+    fn gen3_1_1_hidden_inspector_restores_scroll_after_search() {
+        let mut h = gen3_sheet();
+        for i in 0..30 {
+            h.app.run("parameters.add", json!({"name": format!("row_{i:02}"), "expression": format!("{} mm", i + 1)})).unwrap();
+        }
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.inspector_enabled = false;
+            d.workbench.inspected = None;
+        }
+        h.ctx.data_mut(|data| {
+            data.insert_persisted(egui::Id::unique("sc_params_height"), 240.0_f32);
+        });
+        h.frames(6);
+        let viewport = crate::scenario::rect_of("dialog:body:viewport").unwrap();
+        h.call("ui.scroll", json!({"x": viewport.center().x, "y": viewport.center().y, "delta": -400}));
+        h.frames(20);
+        let scrolled = crate::scenario::count_of("dialog:body:scroll_y").unwrap_or(0.0);
+        assert!(scrolled > 0.0, "expected Hidden-inspector panel body to scroll, got {scrolled}");
+        assert!((h.app.params.as_ref().unwrap().workbench.last_scroll_y - scrolled as f32).abs() < 1.0);
+
+        // Filter down to a single row, then clear search: Panel scroll offset must restore.
+        h.app.params.as_mut().unwrap().filter = "row_01".into();
+        h.frames(4);
+        h.app.params.as_mut().unwrap().filter.clear();
+        h.frames(6);
+        let restored = crate::scenario::count_of("dialog:body:scroll_y").unwrap_or(0.0);
+        assert!(
+            restored > 0.0 && (restored - scrolled).abs() < 2.0,
+            "clearing search with Hidden inspector must restore scroll offset: before={scrolled}, after={restored}"
+        );
     }
 }

@@ -371,7 +371,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut e = if has_expr {
         Some(expr_arg(p, "expression").or_else(|| expr_arg(p, "value")).ok_or_else(|| bad(cmd, "`expression` must be a number or text"))?)
-    } else if renamed.is_some() || p.get("favorite").is_some() || p.get("comment").is_some() {
+    } else if renamed.is_some() || p.get("favorite").is_some() || p.get("comment").is_some() || p.get("tags").is_some_and(|v| !v.is_null()) {
         None
     } else {
         return Err(bad(cmd, "`expression` must be a number or text"));
@@ -425,7 +425,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(f) = bool_(p, "favorite") {
         s.doc_mut().set_favorite(&name, f)?;
     }
-    if let Some(raw_tags) = p.get("tags").and_then(Value::as_array) {
+    if let Some(raw_tags_val) = p.get("tags").filter(|v| !v.is_null()) {
+        let raw_tags = raw_tags_val.as_array().ok_or_else(|| bad(cmd, "`tags` must be a list of strings"))?;
         let tags: std::result::Result<Vec<String>, _> =
             raw_tags.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`tags` must be a list of strings"))).collect();
         s.doc_mut().set_param_tags(&name, &tags?)?;
@@ -855,7 +856,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(f) = bool_(p, "favorite") {
         s.doc_mut().set_favorite(&name, f)?;
     }
-    if let Some(raw_tags) = p.get("tags").and_then(Value::as_array) {
+    if let Some(raw_tags_val) = p.get("tags").filter(|v| !v.is_null()) {
+        let raw_tags = raw_tags_val.as_array().ok_or_else(|| bad(cmd, "`tags` must be a list of strings"))?;
         let tags: std::result::Result<Vec<String>, _> =
             raw_tags.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`tags` must be a list of strings"))).collect();
         s.doc_mut().set_param_tags(&name, &tags?)?;

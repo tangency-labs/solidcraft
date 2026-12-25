@@ -107,6 +107,7 @@ pub(in crate::params_dialog) fn quick_add(app: &mut SolveApp, d: &mut ParamsDial
     }
     reveal_group(d, group);
     d.redesign.selected.clear();
+    d.workbench.clear_tag_draft();
     d.workbench.inspected = None;
     d.workbench.focus_created = Some(name);
 }
@@ -187,6 +188,7 @@ pub(in crate::params_dialog) fn duplicate_parameter(app: &mut SolveApp, d: &mut 
     reveal_group(d, row.user_group);
     d.redesign.selected.clear();
     d.redesign.selected.insert(new_name.clone());
+    d.workbench.clear_tag_draft();
     d.workbench.inspected = Some(new_name.clone());
     d.workbench.focus_created = Some(new_name);
 }
@@ -227,6 +229,9 @@ pub(in crate::params_dialog) fn navigate_to_parameter(d: &mut ParamsDialog, all:
     d.redesign.selected.clear();
     d.redesign.selected.insert(row.name.clone());
     d.redesign.anchor = Some(row.name.clone());
+    if d.workbench.inspected.as_deref() != Some(row.name.as_str()) {
+        d.workbench.clear_tag_draft();
+    }
     d.workbench.inspected = Some(row.name.clone());
     d.workbench.inspector_enabled = true;
     d.workbench.scroll_to_param = Some(row.name.clone());

@@ -232,7 +232,10 @@ pub(in crate::params_dialog) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d
         d.workbench.naming_created = None;
         d.renaming = None;
         d.redesign.selected.clear();
+        d.workbench.clear_tag_draft();
         d.workbench.inspected = None;
+        d.workbench.pre_filter_scroll = None;
+        d.workbench.restore_scroll_y = None;
         d.forget_grids(ui.ctx());
     }
     redesign::remember_view(ui.ctx(), d.redesign.view);
@@ -328,7 +331,10 @@ fn show_inspector_toggle(ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row]) {
     if btn.clicked() {
         d.workbench.inspector_enabled = !d.workbench.inspector_enabled;
         layout::remember_inspector_pref(ui.ctx(), d.workbench.inspector_enabled);
-        if d.workbench.inspector_enabled && d.workbench.inspected.is_none() {
+        if !d.workbench.inspector_enabled {
+            d.workbench.clear_tag_draft();
+        } else if d.workbench.inspected.is_none() {
+            d.workbench.clear_tag_draft();
             d.workbench.inspected =
                 d.redesign.selected.iter().next().cloned().or_else(|| all.iter().find(|r| redesign::named(r)).map(|r| r.name.clone()));
             if let Some(name) = &d.workbench.inspected {
@@ -551,6 +557,7 @@ pub(in crate::params_dialog) fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &
         };
         d.redesign.selected.retain(|s| visible_names.contains(s.as_str()));
         if d.workbench.inspected.as_ref().is_some_and(|n| !d.redesign.selected.contains(n)) {
+            d.workbench.clear_tag_draft();
             d.workbench.inspected = None;
         }
     }
@@ -610,6 +617,11 @@ pub(in crate::params_dialog) fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &
         InspectorDock::Hidden => {
             d.workbench.slider = None;
             // Render directly inside the Panel's single vertical ScrollArea (zero nested scrollbars).
+            // When search just cleared and queued `restore_scroll_y`, request one follow-up frame so
+            // `Panel` applies the saved offset against the restored unfiltered content height.
+            if d.workbench.restore_scroll_y.is_some() {
+                ui.ctx().request_repaint();
+            }
             table(app, ui, d, sections, floor, all);
             if let Some(rect) = crate::scenario::rect_of("dialog:table:parameters:viewport") {
                 crate::scenario::publish_rect("params:wb:sheet", rect);
@@ -844,7 +856,9 @@ fn draw_header_add_button(ui: &mut egui::Ui, style: HeaderAddStyle, width: f32, 
 fn group_stats_tooltip(title: &str, total_count: usize, direct_count: usize, formulas: usize, subgroup_count: usize) -> String {
     let mut parts = vec![title.to_owned()];
     if subgroup_count > 0 && direct_count > 0 && direct_count < total_count {
-        parts.push(format!("{total_count} {} ({direct_count} direct)", tr!("parameters.sheet.all").to_lowercase()));
+        let total = total_count.to_string();
+        let direct = direct_count.to_string();
+        parts.push(tr!("parameters.sheet.group_count_direct", total = &total, direct = &direct));
     } else {
         parts.push(format!("{total_count} {}", tr!("parameters.sheet.all").to_lowercase()));
     }

@@ -6591,7 +6591,9 @@ impl Session {
         };
         let c = self.checkpoints.remove(pos);
         if let Some(first_after) = self.undo.iter().rposition(|step| Arc::ptr_eq(&step.doc, &c.doc)) {
-            let entry = self.undo.swap_remove(first_after);
+            let collapsed_steps = self.undo[first_after..].iter().fold(0usize, |acc, step| acc.saturating_add(step.steps));
+            let mut entry = self.undo.swap_remove(first_after);
+            entry.steps = collapsed_steps.max(1);
             self.undo = c.undo;
             self.undo.push(entry);
             self.trim_undo_history();

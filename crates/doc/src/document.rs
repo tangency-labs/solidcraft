@@ -10187,7 +10187,24 @@ impl Document {
             keep
         });
         if !self.parameter_tags.is_empty() {
-            let stale: Vec<String> = self.parameter_tags.entries().keys().filter(|name| !self.has_parameter(name)).cloned().collect();
+            let live: std::collections::HashSet<&str> = self
+                .params
+                .iter()
+                .map(|p| p.name.as_str())
+                .chain(self.text_params.iter().map(|p| p.name.as_str()))
+                .chain(self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)))
+                .chain(
+                    self.features
+                        .iter()
+                        .filter_map(|f| match &f.kind {
+                            FeatureKind::Sketch { sketch, .. } => Some(sketch.driven_dimension_params()),
+                            _ => None,
+                        })
+                        .flatten()
+                        .map(String::as_str),
+                )
+                .collect();
+            let stale: Vec<String> = self.parameter_tags.entries().keys().filter(|name| !live.contains(name.as_str())).cloned().collect();
             for name in stale {
                 self.parameter_tags.remove_param(&name);
             }

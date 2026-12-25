@@ -168,20 +168,20 @@ impl Document {
         if !self.has_parameter(name) {
             return Err(DocError::Unknown(format!("parameter `{name}`")));
         }
-        let existing_cases = self.parameter_tags.canonical_cases(Some(name));
+        let all_cases = self.parameter_tags.canonical_cases(None);
         let mut dedup: BTreeMap<String, String> = BTreeMap::new();
         for raw in tags {
             let cleaned = normalize_tag(raw)?;
             let key = tag_key(&cleaned);
             if let std::collections::btree_map::Entry::Vacant(slot) = dedup.entry(key) {
-                let display = existing_cases.get(slot.key()).cloned().unwrap_or(cleaned);
+                let display = all_cases.get(slot.key()).cloned().unwrap_or(cleaned);
                 slot.insert(display);
             }
         }
         if dedup.len() > MAX_TAGS_PER_PARAM {
             return Err(DocError::Invalid(format!("a parameter allows at most {MAX_TAGS_PER_PARAM} tags")));
         }
-        let mut unique: HashSet<String> = existing_cases.into_keys().collect();
+        let mut unique: HashSet<String> = self.parameter_tags.canonical_cases(Some(name)).into_keys().collect();
         unique.extend(dedup.keys().cloned());
         if unique.len() > MAX_UNIQUE_TAGS_PER_DOC {
             return Err(DocError::Invalid(format!("a design allows at most {MAX_UNIQUE_TAGS_PER_DOC} unique parameter tags")));
@@ -194,6 +194,54 @@ impl Document {
             self.parameter_tags.entries.insert(name.to_string(), out.clone());
         }
         Ok(out)
+    }
+
+    /// Apply a batch of staged per-parameter tag replacements atomically: validates every
+    /// parameter's tags individually, preserves existing document display casing, and checks
+    /// `MAX_UNIQUE_TAGS_PER_DOC` once against the completed tag map so imports do not depend on
+    /// row order.
+    pub(crate) fn apply_staged_param_tags(&mut self, staged: &BTreeMap<String, Vec<String>>) -> Result<()> {
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let mut canonical_cases = self.parameter_tags.canonical_cases(None);
+        let mut next_entries = self.parameter_tags.entries.clone();
+        for (raw_name, raw_tags) in staged {
+            let name = raw_name.trim();
+            if !self.has_parameter(name) {
+                return Err(DocError::Unknown(format!("parameter `{name}`")));
+            }
+            let mut dedup: BTreeMap<String, String> = BTreeMap::new();
+            for raw in raw_tags {
+                let cleaned = normalize_tag(raw)?;
+                let key = tag_key(&cleaned);
+                if let std::collections::btree_map::Entry::Vacant(slot) = dedup.entry(key) {
+                    let display = canonical_cases.entry(slot.key().clone()).or_insert(cleaned).clone();
+                    slot.insert(display);
+                }
+            }
+            if dedup.len() > MAX_TAGS_PER_PARAM {
+                return Err(DocError::Invalid(format!("a parameter allows at most {MAX_TAGS_PER_PARAM} tags")));
+            }
+            let mut out: Vec<String> = dedup.into_values().collect();
+            sort_tags(&mut out);
+            if out.is_empty() {
+                next_entries.remove(name);
+            } else {
+                next_entries.insert(name.to_string(), out);
+            }
+        }
+        let mut unique: HashSet<String> = HashSet::new();
+        for tags in next_entries.values() {
+            for tag in tags {
+                unique.insert(tag_key(tag));
+            }
+        }
+        if unique.len() > MAX_UNIQUE_TAGS_PER_DOC {
+            return Err(DocError::Invalid(format!("a design allows at most {MAX_UNIQUE_TAGS_PER_DOC} unique parameter tags")));
+        }
+        self.parameter_tags.entries = next_entries;
+        Ok(())
     }
 
     /// Rename `old_tag` to `new_tag` across every tagged parameter in the document. If `new_tag`
@@ -483,5 +531,37 @@ mod tests {
         assert!(doc.parameter_tags.get("span_ref").is_empty());
         doc.add_user_param("span_ref", "5 mm", Some("mm"), None).unwrap();
         assert!(doc.parameter_tags.get("span_ref").is_empty());
+    }
+
+    #[test]
+    fn replacing_sole_owner_tag_preserves_display_casing_and_respects_document_cap() {
+        let mut doc = Document::new("casing-and-cap");
+        doc.add_user_param("width", "25 mm", Some("mm"), None).unwrap();
+        doc.set_param_tags("width", &["Critical".into()]).unwrap();
+
+        // Replacing tags on the sole carrier of `Critical` still preserves existing display casing.
+        let saved = doc.set_param_tags("width", &["critical".into(), "Mechanical".into()]).unwrap();
+        assert_eq!(saved, vec!["Critical", "Mechanical"]);
+        assert_eq!(doc.parameter_tags.get("width"), &["Critical", "Mechanical"]);
+
+        // Fill document to MAX_UNIQUE_TAGS_PER_DOC (16 params x 16 unique tags = 256).
+        let mut cap_doc = Document::new("cap");
+        for i in 0..16 {
+            let pname = format!("p{i}");
+            cap_doc.add_user_param(&pname, "1 mm", Some("mm"), None).unwrap();
+            let tags: Vec<String> = (0..MAX_TAGS_PER_PARAM).map(|j| format!("Tag_{i}_{j}")).collect();
+            cap_doc.set_param_tags(&pname, &tags).unwrap();
+        }
+        assert_eq!(cap_doc.parameter_tags.all_tags_with_counts().len(), MAX_UNIQUE_TAGS_PER_DOC);
+
+        // Replacing p0's own 16 tags with 16 brand-new tags remains valid at the 256-tag cap.
+        let replacement: Vec<String> = (0..MAX_TAGS_PER_PARAM).map(|j| format!("Fresh_{j}")).collect();
+        cap_doc.set_param_tags("p0", &replacement).unwrap();
+        assert_eq!(cap_doc.parameter_tags.all_tags_with_counts().len(), MAX_UNIQUE_TAGS_PER_DOC);
+
+        // Adding a 257th unique tag on another parameter is still rejected atomically.
+        cap_doc.add_user_param("extra", "1 mm", Some("mm"), None).unwrap();
+        assert!(cap_doc.set_param_tags("extra", &["OverflowTag".into()]).is_err());
+        assert!(cap_doc.parameter_tags.get("extra").is_empty());
     }
 }

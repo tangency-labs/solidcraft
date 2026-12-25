@@ -17,6 +17,11 @@ use crate::{DocError, Document, MAX_PARAMS, Result};
 /// Schema identifier written on Generation 3 structured parameter JSON exports.
 pub const STRUCTURED_SCHEMA_V3: &str = "solidcraft.parameters/v3";
 
+/// Leading marker line written on Generation 3 structured parameter CSV exports. Plain legacy
+/// CSVs without this marker keep merge-base column semantics and ignore `group`, `tags`, `kind`,
+/// and `namespace` headers so existing document organization is never altered unintentionally.
+pub const STRUCTURED_CSV_MARKER_V3: &str = "# solidcraft.parameters/v3";
+
 /// Maximum nested parameter group depth allowed by SolidCraft (matches `MAX_GROUP_DEPTH` in `params.rs`).
 const MAX_GROUP_DEPTH: usize = 8;
 
@@ -379,20 +384,51 @@ fn decode_csv_group_path(raw: &str, max_segments: usize) -> Result<Vec<String>> 
     Ok(out)
 }
 
+fn csv_schema_marker(line: &str) -> Result<bool> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('#') && !trimmed.starts_with("\"#") {
+        return Ok(false);
+    }
+    let sep = crate::csv::separator(trimmed);
+    let fields = crate::params::csv_fields(trimmed, sep)?;
+    let first = fields.first().map(|s| s.trim()).unwrap_or_default();
+    if fields.iter().skip(1).any(|s| !s.trim().is_empty()) {
+        return Ok(false);
+    }
+    let Some(schema) = first.strip_prefix('#').map(str::trim) else {
+        return Ok(false);
+    };
+    if schema == STRUCTURED_SCHEMA_V3 {
+        return Ok(true);
+    }
+    if schema.starts_with("solidcraft.parameters/") {
+        return Err(DocError::Invalid(format!("unsupported parameters schema `{schema}` (expected `{STRUCTURED_SCHEMA_V3}`)")));
+    }
+    Ok(false)
+}
+
 fn parse_csv_import(text: &str) -> Result<CanonicalParameterImport> {
     let mut records = crate::params::split_csv(text, '\n');
-    let header_line = records.next().unwrap_or_default();
+    let first_line = records.next().unwrap_or_default();
+    let (structured, header_line) = if csv_schema_marker(first_line)? { (true, records.next().unwrap_or_default()) } else { (false, first_line) };
     let separator = crate::csv::separator(header_line);
     let header = crate::params::csv_fields(header_line, separator)?;
     let col = |n: &str| header.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
     let (Some(ni), Some(ei)) = (col("name"), col("expression").or_else(|| col("value"))) else {
         return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
     };
-    let (ui, ci, fi, gi, ti, ki, nsi) = (col("unit"), col("comment"), col("favorite"), col("group"), col("tags"), col("kind"), col("namespace"));
+    let (ui, ci, fi) = (col("unit"), col("comment"), col("favorite"));
+    let (gi, ti, ki, nsi) = if structured { (col("group"), col("tags"), col("kind"), col("namespace")) } else { (None, None, None, None) };
     let mut parameters = Vec::new();
     let mut explicit_groups = Vec::new();
     let mut seen_groups = BTreeSet::<Vec<String>>::new();
-    for record in records.filter(|r| !r.trim().is_empty()).take(MAX_PARAMS * 2 + 1) {
+    let max_records = MAX_PARAMS * 2;
+    let mut non_empty_records = 0usize;
+    for record in records.filter(|r| !r.trim().is_empty()) {
+        non_empty_records += 1;
+        if non_empty_records > max_records {
+            return Err(DocError::Invalid("too many CSV records".into()));
+        }
         let c = crate::params::csv_fields(record, separator)?;
         let get = |i: Option<usize>| i.and_then(|idx| c.get(idx)).map(|s| s.trim().to_string());
         let kind = get(ki).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
@@ -763,7 +799,10 @@ impl Document {
             );
         next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
 
-        // 6. Apply favorite and organizational group metadata in input order (last duplicate wins).
+        // 6. Apply favorite and organizational group metadata in input order (last duplicate wins),
+        // staging per-parameter tag replacements so the document-wide unique-tag limit is checked
+        // once against the completed tag map rather than depending on row order.
+        let mut staged_tags: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for row in rows {
             let name = row.name.trim();
             if let Some(fav) = row.favorite {
@@ -785,11 +824,12 @@ impl Document {
                 next.assign_user_parameter_group(name, None)?;
             }
             if !row.tags.is_empty() {
-                next.set_param_tags(name, &row.tags)?;
+                staged_tags.insert(name.to_string(), row.tags.clone());
             } else if row.tags_present {
-                next.set_param_tags(name, &[])?;
+                staged_tags.insert(name.to_string(), Vec::new());
             }
         }
+        next.apply_staged_param_tags(&staged_tags)?;
 
         // 7. Re-evaluate all parameters and enforce text/timeline/group invariants atomically.
         let names = rows.iter().map(|r| r.name.clone()).collect();
@@ -848,12 +888,13 @@ impl Document {
         serde_json::to_string_pretty(&payload).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))
     }
 
-    /// Export user parameters as lossless structured CSV carrying explicit group records
-    /// (preserving empty groups, `namespace` flags, and sibling order), reversible list encoding
-    /// for `group` paths and `tags`, and full formula-injection safety via [`crate::csv::field`].
+    /// Export user parameters as lossless structured CSV carrying a `# solidcraft.parameters/v3`
+    /// marker line, explicit group records (preserving empty groups, `namespace` flags, and sibling
+    /// order), reversible list encoding for `group` paths and `tags`, and full formula-injection
+    /// safety via [`crate::csv::field`].
     pub fn export_params_structured_csv(&self) -> String {
         let q = crate::csv::field;
-        let mut out = String::from("name,unit,expression,value,comment,favorite,group,tags,kind,namespace\n");
+        let mut out = format!("{STRUCTURED_CSV_MARKER_V3}\nname,unit,expression,value,comment,favorite,group,tags,kind,namespace\n");
         let tree = self.user_parameter_groups.tree().unwrap_or_default();
         let mut paths_by_id: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         for (group, _, _) in tree {
@@ -1085,7 +1126,7 @@ mod tests {
         doc.add_user_param("servo.mounting.hole", "3.8 mm", Some("mm"), None).unwrap();
 
         let csv = doc.export_params_structured_csv();
-        assert!(csv.starts_with("name,unit,expression,value,comment,favorite,group,tags,kind,namespace\n"));
+        assert!(csv.starts_with(&format!("{STRUCTURED_CSV_MARKER_V3}\nname,unit,expression,value,comment,favorite,group,tags,kind,namespace\n")));
 
         let mut fresh = Document::new("csv");
         let preview = inspect_import(&fresh, &csv).unwrap();
@@ -1107,7 +1148,7 @@ mod tests {
     fn csv_rejects_excessive_group_depth_and_honors_explicitly_empty_group_and_tags_cells() {
         let mut doc = Document::new("csv-guards");
         let deep = vec!["A"; 2000].join(" / ");
-        let hostile = format!("name,expression,group\nw,10 mm,\"{deep}\"\n");
+        let hostile = format!("{STRUCTURED_CSV_MARKER_V3}\nname,expression,group\nw,10 mm,\"{deep}\"\n");
         let err = inspect_import(&doc, &hostile).unwrap_err().to_string();
         assert!(err.contains("eight groups"), "{err}");
 
@@ -1123,11 +1164,107 @@ mod tests {
         assert_eq!(doc.user_parameter_groups.membership("w"), Some(enc));
         assert_eq!(doc.parameter_tags.get("w"), &["Critical"]);
 
-        // Structured CSV with explicitly empty group & tags cells clears both.
-        let clear_csv = "name,expression,group,tags\nw,14 mm,,\n";
-        doc.import_params_with_options(clear_csv, ImportOptions::default()).unwrap();
+        // Structured CSV (with v3 marker) carrying explicitly empty group & tags cells clears both.
+        let clear_csv = format!("{STRUCTURED_CSV_MARKER_V3}\nname,expression,group,tags\nw,14 mm,,\n");
+        doc.import_params_with_options(&clear_csv, ImportOptions::default()).unwrap();
         assert_eq!(doc.user_parameter_groups.membership("w"), None);
         assert!(doc.parameter_tags.get("w").is_empty());
+    }
+
+    #[test]
+    fn plain_csv_without_structured_marker_ignores_organization_columns() {
+        let mut doc = Document::new("plain-csv-compat");
+        let enc = doc.create_parameter_group("Enclosure", None, false).unwrap().id;
+        doc.add_user_param("w", "10 mm", Some("mm"), None).unwrap();
+        doc.assign_user_parameter_group("w", Some(enc)).unwrap();
+        doc.set_param_tags("w", &["Critical".into()]).unwrap();
+
+        // Plain legacy CSV containing incidental `group`, `tags`, `kind`, and `namespace` headers
+        // must update values without clearing existing groups/tags or failing on unknown `kind`.
+        let plain = "name,expression,group,tags,kind,namespace\nw,15 mm,,,hardware,not_a_bool\n";
+        doc.import_params_with_options(plain, ImportOptions::default()).unwrap();
+        assert_eq!(doc.param("w").unwrap().expr, "15 mm");
+        assert_eq!(doc.user_parameter_groups.membership("w"), Some(enc));
+        assert_eq!(doc.parameter_tags.get("w"), &["Critical"]);
+
+        // Spreadsheet-resaved structured marker with trailing empty cells still activates structured mode.
+        let resaved = "\"# solidcraft.parameters/v3\",,,,,\nname,expression,group,tags\nw,16 mm,,\n";
+        doc.import_params_with_options(resaved, ImportOptions::default()).unwrap();
+        assert_eq!(doc.param("w").unwrap().expr, "16 mm");
+        assert_eq!(doc.user_parameter_groups.membership("w"), None);
+        assert!(doc.parameter_tags.get("w").is_empty());
+
+        // Unsupported structured CSV schema versions fail clearly.
+        let bad_ver = "# solidcraft.parameters/v99\nname,expression\nw,17 mm\n";
+        let err = doc.import_params_with_options(bad_ver, ImportOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("unsupported parameters schema"), "{err}");
+    }
+
+    #[test]
+    fn csv_import_rejects_excess_records_atomically() {
+        let mut doc = Document::new("csv-limit");
+        let mut csv = String::with_capacity((MAX_PARAMS * 2 + 2) * 18);
+        csv.push_str(STRUCTURED_CSV_MARKER_V3);
+        csv.push_str("\nname,expression,kind,namespace\n");
+        for _ in 0..(MAX_PARAMS * 2) {
+            csv.push_str("G,,group,false\n");
+        }
+        csv.push_str("w,1 mm,param,\n");
+
+        let before = doc.clone();
+        let err = doc.import_params_with_options(&csv, ImportOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("too many CSV records"), "{err}");
+        assert_eq!(doc, before, "oversized CSV must fail atomically without partial prefix import");
+    }
+
+    #[test]
+    fn import_validates_document_tag_limit_once_regardless_of_row_order() {
+        let mut base = Document::new("tag-order");
+        for i in 0..16 {
+            let pname = format!("p{i}");
+            base.add_user_param(&pname, "1 mm", Some("mm"), None).unwrap();
+            let tags: Vec<String> = (0..16).map(|j| format!("Orig_{i}_{j}")).collect();
+            base.set_param_tags(&pname, &tags).unwrap();
+        }
+        base.add_user_param("a0", "1 mm", Some("mm"), None).unwrap();
+        let new_tags: Vec<String> = (0..16).map(|j| format!("New_{j}")).collect();
+
+        // Adding 16 new tags to `a0` BEFORE clearing `p15` ends at 256 unique tags and must succeed.
+        let mut doc_add_first = base.clone();
+        let add_first = json!({
+            "schema": STRUCTURED_SCHEMA_V3,
+            "parameters": [
+                {"name": "a0", "expression": "1 mm", "tags": new_tags},
+                {"name": "p15", "expression": "1 mm", "tags": []}
+            ]
+        })
+        .to_string();
+        doc_add_first.import_params_with_options(&add_first, ImportOptions::default()).unwrap();
+
+        // Reversed row order (clear `p15` first, then tag `a0`) produces identical final tags.
+        let mut doc_clear_first = base.clone();
+        let clear_first = json!({
+            "schema": STRUCTURED_SCHEMA_V3,
+            "parameters": [
+                {"name": "p15", "expression": "1 mm", "tags": []},
+                {"name": "a0", "expression": "1 mm", "tags": new_tags}
+            ]
+        })
+        .to_string();
+        doc_clear_first.import_params_with_options(&clear_first, ImportOptions::default()).unwrap();
+        assert_eq!(doc_add_first.parameter_tags, doc_clear_first.parameter_tags);
+        assert_eq!(doc_add_first.parameter_tags.get("a0").len(), 16);
+        assert!(doc_add_first.parameter_tags.get("p15").is_empty());
+
+        // Exceeding 256 unique tags in the final map still fails atomically.
+        let mut doc_overflow = base.clone();
+        let overflow = json!({
+            "schema": STRUCTURED_SCHEMA_V3,
+            "parameters": [{"name": "a0", "expression": "1 mm", "tags": new_tags}]
+        })
+        .to_string();
+        assert!(doc_overflow.import_params_with_options(&overflow, ImportOptions::default()).is_err());
+        assert_eq!(doc_overflow, base);
     }
 
     #[test]

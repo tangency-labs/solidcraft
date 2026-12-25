@@ -89,6 +89,7 @@ pub(in crate::params_dialog) fn show(
                         let close = ui_kit::compact_button(ui, "×", tr!("ui.close"), true, false);
                         crate::scenario::publish_target("params:wb:close", close.rect);
                         if close.clicked() {
+                            d.workbench.clear_tag_draft();
                             d.workbench.inspected = None;
                             d.redesign.selected.clear();
                         }
@@ -375,7 +376,12 @@ fn comment_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
         if field.changed() {
             d.comments.insert(row.name.clone(), comment.clone());
         }
-        let enter_commit = plain_enter_commit || enter_for(ui, field.has_focus() || field.lost_focus());
+        let enter_commit = if plain_enter_commit {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            true
+        } else {
+            enter_for(ui, field.has_focus() || field.lost_focus())
+        };
         if (field.lost_focus() || enter_commit) && comment != row.comment {
             redesign::edit_cell(app, ui.ctx(), d, row, "inspector", COMMENT, comment);
         }

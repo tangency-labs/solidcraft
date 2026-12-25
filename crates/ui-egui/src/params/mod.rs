@@ -74,6 +74,8 @@ pub(super) struct State {
     pub pending_import: Option<import_flow::PendingImport>,
     /// Inline `+ Add tag…` input text inside the inspector.
     pub tag_input: String,
+    /// Parameter name that owns `tag_input`, ensuring drafts never transfer across rows.
+    pub tag_input_for: Option<String>,
     /// Parameter for which the unobtrusive `+ Add tag` disclosure in the inspector was explicitly opened.
     pub show_tag_editor_for: Option<String>,
     /// Request focus for `params:wb:tag_input` on the next frame after opening `+ Add tag`.
@@ -128,6 +130,7 @@ impl Default for State {
             slider: None,
             pending_import: None,
             tag_input: String::new(),
+            tag_input_for: None,
             show_tag_editor_for: None,
             focus_tag_input: false,
             manage_tags_open: false,
@@ -179,6 +182,23 @@ impl State {
         self.search_filters.clear();
         self.chip = FilterChip::All;
         self.tag_filters.clear();
+    }
+
+    /// Clear any in-progress inspector tag draft and disclosure state.
+    pub fn clear_tag_draft(&mut self) {
+        self.tag_input.clear();
+        self.tag_input_for = None;
+        self.show_tag_editor_for = None;
+        self.focus_tag_input = false;
+    }
+
+    /// Enforce that `tag_input` belongs exclusively to `param`, discarding any stale draft from
+    /// another parameter (or from before the inspector closed).
+    pub fn sync_tag_draft(&mut self, param: &str) {
+        if self.tag_input_for.as_deref() != Some(param) {
+            self.tag_input.clear();
+            self.tag_input_for = Some(param.to_owned());
+        }
     }
 
     pub fn has_modal(&self) -> bool {
