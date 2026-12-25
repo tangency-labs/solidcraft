@@ -6411,6 +6411,130 @@ mod tests {
         }
     }
 
+    /// A law extension along `v` with the reference face at `face`.
+    fn along_from(v: Vec3, limit: ExtendLimit, face: Vec3) -> ExtendOptions {
+        ExtendOptions { face: Some(face), ..law_along(v, limit) }
+    }
+
+    /// The same smooth bends along a fixed direction, whichever face beside the edge is named: the
+    /// reported box straight on from its top (+x) where its round starts, and straight up from the
+    /// side where the round ends (34.58 × 15.16 = 524.23 both), and a wall going over into an arc
+    /// straight up (its width times the length). By a distance, 0.1 long too, and up to a plane.
+    #[test]
+    fn a_strip_along_a_direction_off_a_smooth_bend_is_built() {
+        let (x, y, z, r) = (37.89, 34.58, 24.36, 20.14);
+        let b = rounded_box(Vec3::new(x, y, z), r);
+        let on_round = Vec3::new(x - r + r * FRAC_PI_4.det_sin(), y / 2.0, z - r + r * FRAC_PI_4.det_cos());
+        let (top, side) = (Vec3::new(5.0, y / 2.0, z), Vec3::new(x, y / 2.0, 2.0));
+        let (width, radius) = (20.0, 25.0);
+        let wall = wall_into_arc(width, radius);
+        let on_arc = Vec3::new(width / 2.0, radius * (1.0 - FRAC_PI_4.det_cos()), 12.0 + radius * FRAC_PI_4.det_sin());
+        for (b, at, v, faces, w) in [
+            (&b, Vec3::new(x - r, y / 2.0, z), Vec3::X, [top, on_round], y),
+            (&b, Vec3::new(x, y / 2.0, z - r), Vec3::Z, [side, on_round], y),
+            (&wall, Vec3::new(width / 2.0, 0.0, 12.0), Vec3::Z, [Vec3::new(width / 2.0, 0.0, 6.0), on_arc], width),
+        ] {
+            for (face, d) in faces.into_iter().flat_map(|f| [15.16, 3.0, 0.1].map(|d| (f, d))) {
+                let to = SplitTool::Plane(Plane::from_normal(at + v * d, v).unwrap());
+                for limit in [ExtendLimit::Distance(d), ExtendLimit::UpTo(&to)] {
+                    let (out, _) = extend_surface_noted(b, &[at], &along_from(v, limit, face)).unwrap_or_else(|e| panic!("{at} along {v}, {d}: {e}"));
+                    assert!(rel(area(&out), w * d) < 1e-9, "{at} along {v}, {d}: {} not {}", area(&out), w * d);
+                }
+            }
+        }
+    }
+
+    /// Along a direction a strip may be a copy of either face beside its edge, the one it leaves as
+    /// well as the one across, whichever of them is named or none: back along a box's top, down its
+    /// side, down a cylinder's wall, back along the top a round starts from and down the wall an arc
+    /// starts from. Refused, also longer than that face, and up to a plane 5 on.
+    #[test]
+    fn a_strip_along_a_direction_back_along_a_face_beside_it_is_refused() {
+        let cube = cube20();
+        let can = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let round = rounded_box(Vec3::new(40.0, 30.0, 24.0), 20.0);
+        let wall = wall_into_arc(20.0, 25.0);
+        let (edge, top, back) = (Vec3::new(10.0, 20.0, 20.0), Vec3::new(10.0, 10.0, 20.0), Vec3::new(10.0, 20.0, 10.0));
+        let sin = FRAC_PI_4.det_sin();
+        for (b, at, v, faces) in [
+            (&cube, edge, -Vec3::Y, [top, back]),
+            (&cube, edge, -Vec3::Z, [top, back]),
+            (&can, Vec3::new(10.0, 0.0, 20.0), -Vec3::Z, [Vec3::new(0.0, 0.0, 20.0), Vec3::new(10.0 * sin, 10.0 * sin, 10.0)]),
+            (&round, Vec3::new(20.0, 15.0, 24.0), -Vec3::X, [Vec3::new(10.0, 15.0, 24.0), Vec3::new(20.0 + 20.0 * sin, 15.0, 4.0 + 20.0 * sin)]),
+            (&wall, Vec3::new(10.0, 0.0, 12.0), -Vec3::Z, [Vec3::new(10.0, 0.0, 6.0), Vec3::new(10.0, 25.0 * (1.0 - sin), 12.0 + 25.0 * sin)]),
+        ] {
+            let to = SplitTool::Plane(Plane::from_normal(at + v * 5.0, v).unwrap());
+            let limits = [ExtendLimit::Distance(0.5), ExtendLimit::Distance(5.0), ExtendLimit::Distance(30.0), ExtendLimit::UpTo(&to)];
+            for (face, limit) in [Some(faces[0]), Some(faces[1]), None].into_iter().flat_map(|f| limits.map(|l| (f, l))) {
+                let opts = ExtendOptions { face, ..law_along(v, limit) };
+                assert!(on_the_body(extend_surface_noted(b, &[at], &opts)), "{at} along {v}, face {face:?}, {limit:?}");
+            }
+        }
+    }
+
+    /// Off a sheet's own edge, sewn to it. A quarter round (radius 25, 20 wide) from its lower edge
+    /// straight up its tangent: the round bends away from the strip, which is built,
+    /// 20 · (25π/2 + d). The same way up the flat wall below such a round it is a copy of the wall
+    /// (12 tall), also where it runs on past it.
+    #[test]
+    fn a_strip_along_a_direction_off_a_sheets_edge_beside_its_own_face() {
+        let arc = Seg2::Arc { center: Vec2::new(25.0, 12.0), radius: 25.0, start: PI, sweep: -FRAC_PI_2 };
+        let round = crate::extrude_sheet(&Plane::YZ, &[vec![arc]], 0.0, 20.0).unwrap();
+        for d in [1.0, 10.0, 30.0] {
+            let out = extend_surface(&round, &[Vec3::new(10.0, 0.0, 12.0)], &law_along(Vec3::Z, ExtendLimit::Distance(d))).unwrap();
+            let want = 20.0 * (12.5 * PI + d);
+            assert!(rel(area(&out), want) < 1e-4, "{d}: {} not {want}", area(&out)); // (measured on meshes)
+            assert_eq!(out.face_count(), 2);
+        }
+        for d in [0.5, 5.0, 30.0] {
+            let up = law_along(Vec3::Z, ExtendLimit::Distance(d));
+            assert!(on_the_body(extend_surface_noted(&wall_into_arc(20.0, 25.0), &[Vec3::new(10.0, 0.0, 0.0)], &up)), "{d}");
+        }
+    }
+
+    /// Strips much shorter than the probe, which clears the bend itself: off a round of radius 5
+    /// one 0.05 long is 0.05² / 10 = 2.5e-4 off it at its far edge, 0.03 long 9e-5, both more than
+    /// the box's tolerance (2e-5). At an angle and along a direction: 20 × d.
+    #[test]
+    fn a_strip_much_shorter_than_the_probe_off_a_round_is_built() {
+        let b = rounded_box(Vec3::new(20.0, 20.0, 20.0), 5.0);
+        let (at, top) = ([Vec3::new(15.0, 10.0, 20.0)], Vec3::new(7.0, 10.0, 20.0));
+        for d in [0.05, 0.03] {
+            let by = ExtendLimit::Distance(d);
+            for opts in [law_from(0.0, by, Some(top)), along_from(Vec3::X, by, top)] {
+                let (out, _) = extend_surface_noted(&b, &at, &opts).unwrap_or_else(|e| panic!("{d}: {e}"));
+                assert!(rel(area(&out), 20.0 * d) < 1e-6, "{d}: {} not {}", area(&out), 20.0 * d);
+            }
+        }
+    }
+
+    /// The reported box, one smooth bend among the picks, the top the reference, 0°. Two edges at a
+    /// corner with a round corner between: the end edge 17.75 long, the one at the round 34.58, and
+    /// a quarter disc, (17.75 + 34.58) d + π d² / 4. Two chains, the box's square edge x = 0 and the
+    /// one at the round: 2 · 34.58 d, two faces. At −90° the strip off the square edge is a copy of
+    /// the side below it, and the refusal names it by its pick.
+    #[test]
+    fn several_law_strips_with_one_at_a_smooth_bend() {
+        let (x, y, z, r) = (37.89, 34.58, 24.36, 20.14);
+        let b = rounded_box(Vec3::new(x, y, z), r);
+        let top = Some(Vec3::new(5.0, y / 2.0, z));
+        let bend = Vec3::new(x - r, y / 2.0, z);
+        for d in [15.16, 4.0] {
+            let by = ExtendLimit::Distance(d);
+            let corner = [bend, Vec3::new((x - r) / 2.0, y, z)];
+            let (out, _) = extend_surface_noted(&b, &corner, &ExtendOptions { corners: RuledCorners::Round, ..law_from(0.0, by, top) }).unwrap();
+            let want = (x - r + y) * d + PI * d * d / 4.0;
+            assert_eq!(out.face_count(), 3);
+            assert!(rel(area(&out), want) < 1e-6, "{d}: {} not {want}", area(&out));
+            let chains = [Vec3::new(0.0, y / 2.0, z), bend];
+            let (out, _) = extend_surface_noted(&b, &chains, &law_from(0.0, by, top)).unwrap();
+            assert_eq!(out.face_count(), 2);
+            assert!(rel(area(&out), 2.0 * y * d) < 1e-9, "{d}: {} not {}", area(&out), 2.0 * y * d);
+            let e = extend_surface_noted(&b, &chains, &law_from(-90.0, by, top)).unwrap_err().to_string();
+            assert!(e.contains("would lie on a face of the body") && e.contains("the strip off the edges at"), "{e}");
+        }
+    }
+
     /// A tall thin cylinder (radius 1, 1000 tall), its top rim, the wall the reference, -60°: the
     /// strip leaves the rim up the wall's line (+z) turned 60° away from the wall's normal (in,
     /// toward the axis), so its rulings meet on the axis 1 / sin 60° = 1.155 from the rim and a
