@@ -877,6 +877,28 @@ fn a_stopped_script_cannot_forget_another_tabs_checkpoint() {
     }
 }
 
+/// Each tab with its own conversation: the steps a stopped script made in another tab's design stay
+/// there, and the chat says so, once.
+#[test]
+fn a_stopped_script_says_that_its_steps_stay_in_another_tab() {
+    let (mut app, tx, ctx, _, second) = app_with_two_tabs_in_a_call(false);
+    let there = |mut request: Value| {
+        request["document"] = json!(second);
+        request
+    };
+    let taken = chat_tool(&mut app, &tx, &ctx, "engine.execute", there(json!({"command": "edit.checkpoint", "params": {}})));
+    let taken = taken["result"]["checkpoint"].clone();
+    assert!(taken.is_u64(), "{taken}");
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", there(boxed(20.0)))["ok"], true);
+    cancel(&mut app);
+    for _ in 0..2 {
+        assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", there(restore(&taken)))["ok"], false);
+    }
+    assert_eq!(app.docs.slot_mut(1).unwrap().session.doc.features.len(), 2, "its step stays");
+    end_turn(&mut app);
+    assert_eq!(notices(&app), ["Stopped. Any steps already done in the other tab's design stay in it."]);
+}
+
 /// A new design started by the script takes its checkpoint along: Stop goes back to the design
 /// before it.
 #[test]
