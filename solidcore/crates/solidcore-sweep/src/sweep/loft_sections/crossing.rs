@@ -31,11 +31,11 @@
 //!
 //! **Tangent joints.** Where two pieces of the outline meet tangent (a rounded tooth's tip), the
 //! skin gives the pieces beside the joint a parameter of their own, lines too ([`super::runs`],
-//! "Tangent joints"), which is not taken into account: up to 0.025 of the piece has been measured.
-//! There the answer is close, not proved, and a pairing that only just stays apart can be read as
-//! crossed.
+//! "Tangent joints"). It is not followed here, only bounded ([`Piece::beside_a_tangent`]): two walls
+//! that cross by the pieces' own parameters, but by less than that bound, are [`Walls::Near`], which
+//! is no proof. Walls are called apart by the pieces' own parameters.
 
-use super::{cross2, det, dot, len, Seg2, Vec2, MIN_EDGE};
+use super::{cross2, det, dot, len, runs, tangent, wrap, Seg2, Vec2, Vec3, MIN_EDGE};
 
 /// What [`walls_cross`] finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,9 @@ pub(super) enum Walls {
     Apart,
     /// Two walls pass through each other: proved.
     Cross,
+    /// Two walls would pass through each other if the skin left the pieces beside a tangent joint
+    /// their own parameters: not proved.
+    Near,
     /// Neither is proved.
     Unsure,
 }
@@ -97,6 +100,9 @@ struct Piece {
     /// How far the skin's point may be from [`Piece::at`], for each unit of the parameter from the
     /// nearer end.
     loose: f64,
+    /// As `loose`, up to the middle, for the parameter the skin gives a piece beside a tangent
+    /// joint ([`Piece::beside_a_tangent`]).
+    shift: f64,
 }
 
 impl Piece {
@@ -157,7 +163,36 @@ impl Piece {
             axes,
             bend,
             loose,
+            shift: 0.0,
         })
+    }
+
+    /// How fast the piece's own parameter leaves and reaches its ends, before `axes`; `None` for one
+    /// of several spans.
+    fn end_speed(&self) -> Option<f64> {
+        match self.kind {
+            Kind::Line { a, b } => Some(len(b - a)),
+            Kind::Narrow { radius, half, .. } => Some(2.0 * (radius * det::sin(half)).abs()),
+            Kind::Wide { .. } => None,
+        }
+    }
+
+    /// Marks the piece as beside a joint tangent in both sections. The skin brings the sections'
+    /// speed ratios at the joint to one between them, so it slows a piece's end there to `slope` of
+    /// its speed or more, `slope` the lesser ratio over the greater ([`super::runs`]). The new
+    /// parameter is a quotient of quadratics that rises from end to end: over 200,000 of them (any
+    /// slopes and cuts, up to a quarter turn) it was never further from the old than
+    /// `1 - slope cos h` of the way to the nearer end, `h` half the sweep.
+    fn beside_a_tangent(&mut self, slope: f64) {
+        let shift = match self.kind {
+            Kind::Line { a, b } => len(b - a) * (1.0 - slope),
+            Kind::Narrow { radius, half, .. } => {
+                let (sin, cos) = (det::sin(half).abs(), det::cos(half));
+                radius.abs() * 4.0 * sin / (1.0 + cos) * (1.0 - slope * cos)
+            }
+            Kind::Wide { .. } => f64::INFINITY,
+        };
+        self.shift = self.shift.max(shift);
     }
 
     /// The point at the parameter `t`.
@@ -190,6 +225,11 @@ impl Piece {
     fn off(&self, (u0, u1): (f64, f64)) -> f64 {
         let from_end = u1.min(1.0 - u0).min(WIDE_ARC_REACH);
         self.bend * (u1 - u0) * (u1 - u0) / 8.0 + self.loose * from_end
+    }
+
+    /// How much further it may be, over the parameters `u`, beside a tangent joint.
+    fn shifted(&self, (u0, u1): (f64, f64)) -> f64 {
+        self.shift * u1.min(1.0 - u0).min(0.5)
     }
 }
 
@@ -262,8 +302,15 @@ fn pair(a: [&Piece; 2], b: [&Piece; 2], shared: &[(f64, f64)], left: &mut usize)
                     [p0 * (1.0 - v) + q0 * v, p1 * (1.0 - v) + q1 * v]
                 };
                 let off = a_off * (1.0 - v) + b_off * v + MIN_EDGE;
-                if chords_cross(up(ai_on, bi_on), up(aj_on, bj_on), off) {
-                    return Walls::Cross;
+                let (on_i, on_j) = (up(ai_on, bi_on), up(aj_on, bj_on));
+                if chords_cross(on_i, on_j, off) {
+                    let shift = (ai.shifted(s) + aj.shifted(t)) * (1.0 - v)
+                        + (bi.shifted(s) + bj.shifted(t)) * v;
+                    return if chords_cross(on_i, on_j, off + shift) {
+                        Walls::Cross
+                    } else {
+                        Walls::Near
+                    };
                 }
             }
         }
@@ -303,9 +350,34 @@ pub(super) fn walls_cross(a: &[Seg2], about: Vec2, axes: [Vec2; 2], b: &[Seg2]) 
     };
     let outline: Option<Vec<Piece>> = a.iter().map(|s| Piece::new(s, about, axes)).collect();
     let circle: Option<Vec<Piece>> = b.iter().map(|s| Piece::new(s, *center, own)).collect();
-    let (Some(outline), Some(circle)) = (outline, circle) else {
+    let (Some(mut outline), Some(mut circle)) = (outline, circle) else {
         return Walls::Unsure;
     };
+    // The joints where the outline is tangent, as the circle is at every one.
+    for (i, s) in a.iter().enumerate() {
+        let j = wrap(i + 1, n);
+        let Some(next) = a.get(j) else {
+            continue;
+        };
+        let (d, e) = (tangent(s, 1.0), tangent(next, 0.0));
+        if !runs::smooth(Vec3::new(d.x, d.y, 0.0), Vec3::new(e.x, e.y, 0.0)) {
+            continue;
+        }
+        let ratio = |pieces: &[Piece]| -> Option<f64> {
+            Some(pieces.get(j)?.end_speed()? / pieces.get(i)?.end_speed()?)
+        };
+        let slope = match (ratio(&outline), ratio(&circle)) {
+            (Some(x), Some(y)) if x > 0.0 && y > 0.0 => x.min(y) / x.max(y),
+            _ => 0.0,
+        };
+        for pieces in [&mut outline, &mut circle] {
+            for k in [i, j] {
+                if let Some(piece) = pieces.get_mut(k) {
+                    piece.beside_a_tangent(slope);
+                }
+            }
+        }
+    }
     let walls: Vec<(&Piece, &Piece)> = outline.iter().zip(&circle).collect();
     let mut left = ALL_BOXES;
     let mut found = Walls::Apart;
@@ -321,8 +393,9 @@ pub(super) fn walls_cross(a: &[Seg2], about: Vec2, axes: [Vec2; 2], b: &[Seg2]) 
             }
             match pair([ai, aj], [bi, bj], &shared, &mut left) {
                 Walls::Cross => return Walls::Cross,
-                Walls::Unsure => found = Walls::Unsure,
-                Walls::Apart => {}
+                Walls::Near => found = Walls::Near,
+                Walls::Unsure if found == Walls::Apart => found = Walls::Unsure,
+                Walls::Unsure | Walls::Apart => {}
             }
         }
     }
@@ -370,5 +443,69 @@ mod tests {
         }
         // More than half a turn is not judged.
         assert!(Piece::new(&arc(0.0, 3.2), Vec2::new(0.0, 0.0), OWN).is_none());
+    }
+
+    /// A comb of three teeth with pointed tips, each of two arcs that leave the tooth's sides
+    /// tangent, and the angles its corners have on a circle of radius 17.5 about (13.5, 9.1) by the
+    /// shares of the comb's perimeter. By the pieces' own parameters the right tooth's first arc
+    /// crosses its inner side, by less than the parameter the skin gives them beside the tip's joints
+    /// may take back: no proof. The surfaces 0.72.0 made of this loft, 40 high, cross at none of 301
+    /// heights round that one.
+    #[test]
+    fn walls_beside_a_rounded_tip_that_only_seem_to_cross_are_no_proof() {
+        // Each tooth's left side and width, and the height its sides end at.
+        let teeth: [(f64, f64, f64); 3] = [
+            (0.0, 3.38, 17.61),
+            (10.43, 4.21, 17.466),
+            (21.11, 3.36, 17.61),
+        ];
+        let (floor, right) = (3.21, 24.47);
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+        };
+        let mut comb = vec![line((0.0, 0.0), (right, 0.0))];
+        let mut from = (right, 0.0);
+        for (k, &(x, wide, high)) in teeth.iter().enumerate().rev() {
+            comb.push(line(from, (x + wide, high)));
+            // Two arcs of 0.7 of the width, about points level with the sides' ends.
+            let radius = 0.7 * wide;
+            let sweep = det::acos((radius - 0.5 * wide) / radius);
+            for (centre, start) in [
+                (x + wide - radius, 0.0),
+                (x + radius, std::f64::consts::PI - sweep),
+            ] {
+                comb.push(Seg2::Arc {
+                    center: Vec2::new(centre, high),
+                    radius,
+                    start,
+                    sweep,
+                });
+            }
+            if k == 0 {
+                comb.push(line((x, high), (0.0, 0.0)));
+            } else {
+                let (before, width, _) = teeth[k - 1];
+                from = (before + width, floor);
+                comb.push(line((x, high), (x, floor)));
+                comb.push(line((x, floor), from));
+            }
+        }
+        let angles = [
+            4.7603, 5.4971, 5.6232, 5.7493, 0.0686, 0.3394, 0.9359, 1.0938, 1.2518, 1.8483, 2.1433,
+            2.7459, 2.8727, 2.9995, 3.7364,
+        ];
+        assert_eq!(comb.len(), angles.len());
+        let circle: Vec<Seg2> = (0..angles.len())
+            .map(|i| Seg2::Arc {
+                center: Vec2::new(13.5, 9.1),
+                radius: 17.5,
+                start: angles[i],
+                sweep: (angles[(i + 1) % angles.len()] - angles[i])
+                    .rem_euclid(2.0 * std::f64::consts::PI),
+            })
+            .collect();
+        let found = walls_cross(&comb, Vec2::new(0.0, 0.0), OWN, &circle);
+        assert_eq!(found, Walls::Near);
     }
 }

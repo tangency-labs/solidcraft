@@ -51,7 +51,8 @@
 //! in parallel planes and without rails, those walls are judged before they are made: where they
 //! fold ([`folds`]) or two of them are proved to cross ([`crossing`]), the circle is split by the
 //! section's convex hull ([`hull_turn`]) if the walls are then proved apart, and otherwise the loft
-//! is refused.
+//! is refused. Where they only seem to cross ([`crossing::Walls::Near`]), the split by the hull is
+//! taken if it is apart, and otherwise the loft is made as it was.
 //!
 //! **Runs of one curve.** A loft's result depends on the curves as they were drawn, not on how a
 //! curve is stored: the segments of one drawn curve (a spline's spans) are one curve for the
@@ -4476,18 +4477,28 @@ fn match_runs(
                     crossing::walls_cross(&fl.segs, fc, axes, &c.segs)
                 }
             };
-            if corners && judged(&r) == crossing::Walls::Cross {
+            let found = if corners {
+                judged(&r)
+            } else {
+                crossing::Walls::Unsure
+            };
+            if matches!(found, crossing::Walls::Cross | crossing::Walls::Near) {
                 // A break by the hull that cannot be made (a connector leaves it no room) is no
                 // way out either.
-                r = hull_turn(&local, &along, &shares)
+                let by_hull = hull_turn(&local, &along, &shares)
                     .and_then(|run| {
                         let aims: Vec<Vec2> = run.iter().map(|a| from_angle(sign * a)).collect();
                         broken(&run, &aims).ok()
                     })
-                    .filter(|c| judged(c) == crossing::Walls::Apart)
-                    .ok_or_else(|| {
-                        SolidError::sweep(OP, SweepFailure::LoftWallsFold { section: fi.min(k) })
-                    })?;
+                    .filter(|c| judged(c) == crossing::Walls::Apart);
+                if let Some(c) = by_hull {
+                    r = c;
+                } else if found == crossing::Walls::Cross {
+                    return Err(SolidError::sweep(
+                        OP,
+                        SweepFailure::LoftWallsFold { section: fi.min(k) },
+                    ));
+                }
             }
         }
         if r.segs.len() > max_segments {
