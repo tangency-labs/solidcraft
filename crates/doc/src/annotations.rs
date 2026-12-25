@@ -229,7 +229,7 @@ impl Annotations {
                 })
                 .collect()
         };
-        let before = refused(self, units);
+        let before: BTreeSet<u64> = refused(self, units).into_iter().collect();
         refused(after, units_after).into_iter().filter(|id| !before.contains(id)).collect()
     }
 
