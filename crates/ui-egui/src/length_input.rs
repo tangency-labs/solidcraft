@@ -354,9 +354,11 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
         D::Surface(k) => match k {
             Surf::Extrude { distance, to_offset, .. } => vec![distance, to_offset],
+            // The tolerance once one is typed: its box is folded away, empty for the default.
+            Surf::Offset { distance, tolerance, .. } if !tolerance.trim().is_empty() => vec![distance, tolerance],
             Surf::Offset { distance, .. } | Surf::Ruled { distance, .. } | Surf::Extend { distance, .. } => vec![distance],
             Surf::Thicken { thickness, .. } => vec![thickness],
-            Surf::Stitch { tolerance } | Surf::Fair { tolerance, .. } => vec![tolerance],
+            Surf::Stitch { tolerance, .. } | Surf::Fair { tolerance, .. } => vec![tolerance],
             Surf::Fillet { radius, .. } => vec![radius],
             // The chamfer's angle is not a length.
             Surf::Chamfer { distance, distance2, .. } => vec![distance, distance2],

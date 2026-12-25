@@ -14426,6 +14426,13 @@ pub(crate) fn face_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel
     face_sel_on(s, Some(body), p0)
 }
 
+/// [`edge_sel_on`] of a point already where the model shows it, on the body called `body` only:
+/// `None` when no body has that very name.
+pub(crate) fn edge_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    edge_sel_on(s, Some(body), p0).filter(|pick| matches!(pick, Sel::Edge { body: on, .. } if on == body))
+}
+
 /// [`face_sel`], searching only the body called `only` when given (a pick saved on that body).
 pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<Sel> {
     use solidcraft_engine::kernel::{self, FaceSurface};
