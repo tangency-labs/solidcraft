@@ -198,8 +198,9 @@ const MAX_TRIALS: usize = 2000;
 /// one of them can't be added or they don't solve together.
 fn solved_with<'a>(sk: &Sketch, ks: impl IntoIterator<Item = &'a ConstraintKind>) -> Option<(Sketch, usize)> {
     let mut trial = sk.clone();
+    let mut batch = trial.batch();
     for k in ks {
-        trial.add_constraint(k.clone(), None).ok()?;
+        batch.add_constraint(k.clone(), None).ok()?;
     }
     let rep = solidcraft_sketch::solve_with(&mut trial, &solidcraft_sketch::Hold::default(), None, solidcraft_sketch::Analysis::Freedom, None);
     rep.ok().then_some((trial, rep.dof))
@@ -241,8 +242,9 @@ impl MeasuredDims {
             return;
         }
         if removes == Some(group.len()) {
+            let mut batch = self.sk.batch();
             for (at, k) in group {
-                if self.sk.add_constraint(k.clone(), None).is_ok() {
+                if batch.add_constraint(k.clone(), None).is_ok() {
                     self.dof = self.dof.saturating_sub(1);
                     self.kept.push((*at, k.clone()));
                 }
@@ -417,11 +419,12 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
         }
         dof = measured.dof;
         measured.kept.sort_by_key(|(at, _)| *at);
+        let mut batch = sk.batch();
         for (_, k) in measured.kept {
             let Some(v) = k.value() else { continue };
             let (unit, e) = doc.measured_length(v);
             let param = doc.new_model_param(&e, &unit)?;
-            sk.add_constraint(k, Some(param)).map_err(|e| bad("sketch.auto_constrain", e.to_string()))?;
+            batch.add_constraint(k, Some(param)).map_err(|e| bad("sketch.auto_constrain", e.to_string()))?;
         }
     }
     let added = sk.constraints.iter().skip(n0).map(|c| c.id.clone()).collect();

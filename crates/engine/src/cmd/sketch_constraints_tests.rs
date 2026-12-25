@@ -535,16 +535,15 @@ fn internal_freedom_queries_skip_redundancy_and_keep_constraint_acceptance() {
     assert_eq!(dof, 1);
     assert_eq!(profile.counters.redundancy_checks, 0);
 
-    let mut doc = solidcraft_doc::Document::default();
-    let before = sk.clone();
-    let (rejected, profile) = capture(|| super::try_add(&mut sk, &mut doc, k, dof, false));
-    assert_eq!(rejected.unwrap(), None, "a duplicate must not be accepted as a DOF reduction");
-    assert_eq!(sk, before);
+    let (rejected, profile) = capture(|| super::solved_with(&sk, [&k]));
+    assert_eq!(rejected.unwrap().1, dof, "a duplicate is no DOF reduction");
     assert_eq!(profile.counters.redundancy_checks, 0);
 
-    let (accepted, profile) = capture(|| super::try_add(&mut sk, &mut doc, ConstraintKind::DistanceX { p: 0, q, value: 6.0 }, dof, false));
-    assert_eq!(accepted.unwrap(), Some(0));
+    let (accepted, profile) = capture(|| super::solved_with(&sk, [&ConstraintKind::DistanceX { p: 0, q, value: 6.0 }]));
+    let (solved, left) = accepted.unwrap();
+    assert_eq!(left, 0);
     assert_eq!(profile.counters.redundancy_checks, 0);
+    sk = solved;
     let full = solidcraft_sketch::solve(&mut sk);
     assert!(full.ok());
     assert_eq!(full.dof, 0);

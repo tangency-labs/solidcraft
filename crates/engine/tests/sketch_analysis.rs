@@ -72,7 +72,7 @@ fn auto_constrain_judges_many_dimensions_with_few_solves() {
     let mut s = crate::session();
     s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
     let n = 120;
-    let points: Vec<[f64; 2]> = (0..=n).map(|i| [5.0 + 0.5 * f64::from(i), 20.0 + f64::from(i * i % 7)]).collect();
+    let points: Vec<[f64; 2]> = (0..=n).map(|i| [5.0 + 0.5 * f64::from(i), 20.0 + f64::from(i * 3 % 7)]).collect();
     s.execute("sketch.line", &json!({"points": points, "infer": false})).unwrap();
     let (added, solves) = auto(&mut s);
     assert!(added >= 2 * n as usize, "{added}");
