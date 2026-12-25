@@ -162,7 +162,8 @@ pub struct Foot {
 /// For each of `feet` (an index into them) the one that leads its group. Two feet on opposite
 /// sides of the plane are in one group when they lie over each other or touch, within
 /// `tolerance`: nothing between them is seen from both sides. So are feet joined through others.
-/// The longest leads, the first of those as long within `tolerance`; a foot alone leads itself.
+/// The longest leads; of those as long within `tolerance` the widest (a narrower one may lie wholly
+/// over it), then the first. A foot alone leads itself.
 #[must_use]
 pub fn leading_feet(feet: &[Foot], tolerance: f64) -> Vec<usize> {
     let met = |a: &Foot, b: &Foot| {
@@ -171,6 +172,7 @@ pub fn leading_feet(feet: &[Foot], tolerance: f64) -> Vec<usize> {
             && spans_overlap(a.across, b.across, -tolerance)
     };
     let length = |i: usize| feet.get(i).map_or(0.0, |f| f.along[1] - f.along[0]);
+    let width = |i: usize| feet.get(i).map_or(0.0, |f| f.across[1] - f.across[0]);
     let mut leads: Vec<Option<usize>> = vec![None; feet.len()];
     for first in 0..feet.len() {
         if leads.get(first).is_some_and(Option::is_some) {
@@ -189,7 +191,8 @@ pub fn leading_feet(feet: &[Foot], tolerance: f64) -> Vec<usize> {
         group.sort_unstable();
         let mut lead = first;
         for i in &group {
-            if length(*i) > length(lead) + tolerance {
+            let longer = length(*i) - length(lead);
+            if longer > tolerance || (longer >= -tolerance && width(*i) > width(lead) + tolerance) {
                 lead = *i;
             }
         }
@@ -266,6 +269,9 @@ mod tests {
         let pair = |h| [foot(true, -1.0, 2.0, 12.0), foot(false, 0.0, 2.0, h)];
         assert_eq!(leading_feet(&pair(16.0), 1e-4), vec![1, 1]);
         assert_eq!(leading_feet(&pair(12.0), 1e-4), vec![0, 0]);
+        // As high, a foot wholly over a wider one follows it, whichever comes first.
+        let within = [foot(true, 0.5, 1.0, 12.0), foot(false, 0.0, 3.0, 12.0)];
+        assert_eq!(leading_feet(&within, 1e-4), vec![1, 1]);
         // Touching at x = 1 they follow one, a tenth apart each its own.
         let beside = |x| [foot(true, -1.0, 2.0, 12.0), foot(false, x, 2.0, 16.0)];
         assert_eq!(leading_feet(&beside(1.0), 1e-4), vec![1, 1]);

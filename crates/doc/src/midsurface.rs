@@ -4571,8 +4571,8 @@ type OutOfLine = HashMap<(usize, usize), (usize, Line)>;
 /// them has both its faces. Were each side of the wall's sheet moved onto the halfway plane of the
 /// wall beside it, the strip between two halfway planes would be in no sheet, though the wall runs
 /// through there. Every side is moved onto one of them instead, that of the wall whose foot is
-/// longest ([`leading_feet`]): the wall is covered whole, and runs on under the others. Walls in
-/// line with it are not listed: their own line is the same.
+/// longest, the thickest of those as long ([`leading_feet`]): the wall is covered whole, and runs on
+/// under the others. Walls in line with it are not listed: their own line is the same.
 ///
 /// A wall stands on a face when both its own faces end on that face, or on others level with it
 /// (the parts a wall right across cuts the face into). The flat walls in one plane are read
