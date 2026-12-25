@@ -1753,7 +1753,10 @@ fn a_query_by_step_finds_a_diameter_on_the_outline_and_on_the_section_of_a_whole
         let pin = json!({"radius": 10, "height": 40, "base": [120, -20, 15], "axis": "Y", "operation": "new", "body_name": "Pin", "name": "Post"});
         run(&mut s, "solid.cylinder", pin);
         let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        // A section can be asked for only while a sketch is edited, which an annotation plane never is.
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
         run(&mut s, command, json!({"sketch": plane, "refs": [{"body": body}]}));
+        run(&mut s, "sketch.finish", json!({}));
         let curves = &s.doc.annotations.planes[0].sketch.curves;
         let circle = curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. }));
         let circle = circle.unwrap_or_else(|| panic!("{command}: {curves:?}")).id.clone();
@@ -1801,7 +1804,10 @@ fn a_query_finds_a_dimension_on_a_section_by_the_faces_it_is_taken_from() {
     let end = json!({"corner": [-1, -21, -1], "length": 11, "width": 42, "height": 32, "operation": "cut", "targets": ["Box"], "name": "End"});
     run(&mut s, "solid.box", end);
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    // A section can be asked for only while a sketch is edited, which an annotation plane never is.
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
     run(&mut s, "sketch.intersect", json!({"sketch": plane, "refs": [{"body": "Box"}]}));
+    run(&mut s, "sketch.finish", json!({}));
     // The section's line whose middle is at `at` on the plane, or its circle there.
     let curve = |at: Vec2| {
         let sketch = &s.doc.annotations.planes[0].sketch;
@@ -3179,7 +3185,7 @@ fn choices_find_a_point_where_its_part_is_shown_after_a_move_that_is_not_capture
     let path = json!([part["occurrence"]]);
     let asked = |x: i32| {
         [json!({"face": {"point": [x, 25, 30], "path": path}}), json!({"edge": {"edge": {"point": [x, 0, 30], "path": path}}})]
-            .map(|on| json!({"plane": plane, "controls": on}))
+            .map(|on| json!({"plane": plane, "controls": on, "characteristic": "straightness"}))
     };
     let made = asked(40).map(|on| run(&mut s, "annotation.choices", on));
     assert_eq!([&made[0]["shape"], &made[1]["shape"]], ["flat_face", "straight_edge"]);
@@ -3257,7 +3263,8 @@ fn a_height_between_two_upright_edges_is_told_from_the_ends_it_is_measured_to() 
             let end = |s: &Session, x: i32, z: f64| {
                 let points = &s.doc.annotations.planes[0].sketch.points;
                 let there = |p: Vec2| (p.x - f64::from(x)).abs() < 1e-6 && (p.y - z).abs() < 1e-6;
-                points.iter().find(|p| there(p.pos)).unwrap_or_else(|| panic!("{row}: no point at {x}, {z}")).id.clone()
+                // The projected corner, not the sketch's own origin, which is at the same place on the first cube.
+                points.iter().find(|p| p.link.is_some() && there(p.pos)).unwrap_or_else(|| panic!("{row}: no point at {x}, {z}")).id.clone()
             };
             let ends = json!([end(&s, moved, left), end(&s, moved + 30, right)]);
             let height = run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "type": "vertical", "text_at": [moved - 20, 15]}));
