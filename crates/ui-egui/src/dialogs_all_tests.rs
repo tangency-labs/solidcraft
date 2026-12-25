@@ -6013,6 +6013,33 @@ fn extrude_two_sides_tab_moves_directly_from_distance_to_distance_2() {
     );
 }
 
+/// Some value boxes in the view have a shorter label than the form's row for the same value. The row is
+/// found all the same, so that a message under the form leaves it in view (#39149).
+#[test]
+fn the_form_has_the_row_of_the_value_box_in_the_view() {
+    for (command, chamfer_type) in [
+        ("solid.extrude", 0),
+        ("solid.revolve", 0),
+        ("solid.fillet", 0),
+        ("solid.chamfer", 0),
+        ("solid.chamfer", 2),
+        ("solid.pattern.rectangular", 0),
+        ("solid.pattern.circular", 0),
+        ("solid.scale", 0),
+        ("solid.dogbone", 0),
+    ] {
+        let mut h = Harness::new();
+        let mut d = Dialog::for_command(&h.app, command).unwrap();
+        if let Kind::Fillet { ctype, .. } = &mut d.kind {
+            *ctype = chamfer_type;
+        }
+        draw_form(&mut h, &mut d, command);
+        let label = d.primary().map(|(label, ..)| label).expect("a value box");
+        let row = crate::dialogs::row_of_box(&d.kind, label);
+        assert!(scenario::rect_of(&format!("dialog:widget:{row}")).is_some(), "{command}: no row {row} for the box {label}");
+    }
+}
+
 #[test]
 fn extrude_two_sides_canvas_tab_moves_directly_from_distance_to_distance_2() {
     let mut h = extrude_focus_fixture();

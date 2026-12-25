@@ -7145,7 +7145,7 @@ fn value_field_to_keep(ctx: &egui::Context, d: &mut Dialog, fields: &[(egui::Id,
     let drawn = |id: Option<egui::Id>| id.filter(|id| fields.iter().any(|(field, _)| field == id));
     let boxed = match crate::dialogs_move::value_editor(d, fields.len()) {
         Some(at) => fields.get(at).map(|(id, _)| *id),
-        None => value_field_of_box(ctx, fields),
+        None => value_field_of_box(ctx, &d.kind, fields),
     };
     if let Some(id) = drawn(d.value_focus).or(boxed) {
         d.value_in_use = Some(id);
@@ -7153,12 +7153,28 @@ fn value_field_to_keep(ctx: &egui::Context, d: &mut Dialog, fields: &[(egui::Id,
     drawn(d.value_in_use).or_else(|| fields.first().map(|(id, _)| *id))
 }
 
-/// The form's field for the value box in the view that has the keyboard, by the label both have:
-/// Distance 2 of an Extrude to two sides has a box of its own.
-fn value_field_of_box(ctx: &egui::Context, fields: &[(egui::Id, usize)]) -> Option<egui::Id> {
+/// The form's field for the value box in the view that has the keyboard, by its row's label
+/// ([`row_of_box`]): Distance 2 of an Extrude to two sides has a box of its own.
+fn value_field_of_box(ctx: &egui::Context, kind: &Kind, fields: &[(egui::Id, usize)]) -> Option<egui::Id> {
     let label = crate::canvas::typed_box(ctx)?;
-    let row = crate::scenario::rect_of(&format!("dialog:widget:{label}"))?;
+    let row = crate::scenario::rect_of(&format!("dialog:widget:{}", row_of_box(kind, &label)))?;
     fields.iter().map(|(id, _)| *id).find(|id| ctx.read_response(*id).is_some_and(|field| row.contains(field.rect.center())))
+}
+
+/// The label of the form's row for the value a box in the view shows as `label`. Most have one label
+/// for both; these boxes have a shorter one.
+fn row_of_box<'a>(kind: &Kind, label: &'a str) -> &'a str {
+    use crate::sketch_modify_ui::Mod;
+    match (kind, label) {
+        (Kind::PatternCirc { .. } | Kind::SketchModify(Mod::PatternCirc { .. }), "Angle") => "Total angle",
+        (Kind::SketchModify(Mod::PatternRect { .. }), "Spacing") => "ui.spacing",
+        (Kind::Fillet { chamfer: true, ctype: 2, .. } | Kind::SketchModify(Mod::Corner { chamfer: true, ctype: 1 | 2, .. }), "Distance") => {
+            "Distance 1"
+        }
+        (Kind::Scale { .. }, "Scale") => "Scale factor",
+        (Kind::Dogbone(_), "Diameter") => solidcraft_ui_text::tr_by_id("ui.dogbone.diameter"),
+        _ => label,
+    }
 }
 
 fn refusal_shown_id() -> egui::Id {
@@ -7167,10 +7183,17 @@ fn refusal_shown_id() -> egui::Id {
 
 /// What helps with the refusal `error` where it sits by a field of the form, and how the form
 /// scrolls to it. An unknown name's is by its editor; Edit Joint says what to pick again beside its
-/// picks, above or below (#32614).
+/// picks, above or below (#32614). A setback that is too small is said at its field alone.
 fn remedy_in_form(d: &Dialog, error: &str) -> Option<(egui::Rect, Option<egui::Align>)> {
     if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
         return Some((offer, Some(egui::Align::Center)));
+    }
+    if matches!(d.kind, Kind::Fillet { chamfer: false, .. })
+        && fillet_plain_error(error, d.extra.get("setbacks").is_none()) == Some(FilletRefusal::InField)
+        && let Some(warning) = crate::scenario::rect_of("dialog:caption:ui.fillet_setback")
+    {
+        let field = crate::scenario::rect_of("dialog:widget:ui.fillet_setback");
+        return Some((field.map_or(warning, |field| field.union(warning)), None));
     }
     let line = crate::dialogs_assembly::names_lost_pick(d, error).then(|| crate::scenario::rect_of("dialog:joint_error_0")).flatten()?;
     Some((line, None))

@@ -2248,8 +2248,8 @@ fn typed_box_id() -> egui::Id {
     egui::Id::unique("sc_canvas_typed_box")
 }
 
-/// The label of the value box in the view that has the keyboard. The form's row for the same value
-/// has it too.
+/// The label of the value box in the view that has the keyboard, untranslated. The form's row for the
+/// same value mostly has it too (`dialogs::row_of_box`).
 pub(crate) fn typed_box(ctx: &egui::Context) -> Option<String> {
     let (id, label) = ctx.data(|d| d.get_temp::<(egui::Id, String)>(typed_box_id()))?;
     ctx.memory(|m| m.has_focus(id)).then_some(label)
@@ -4649,7 +4649,7 @@ fn draw_revolve(
     } else if let Kind::Revolve { angle, .. } = &mut d.kind {
         let dragging = *angle != angle_before;
         let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
-        value_box(ui, solidcraft_ui_text::tr_label("Angle"), angle, box_at, focus || dragging, place);
+        value_box(ui, "Angle", angle, box_at, focus || dragging, place);
     }
 }
 
