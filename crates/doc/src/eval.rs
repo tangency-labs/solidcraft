@@ -11114,9 +11114,16 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
         // Tab and slot refuses a plate with a body offset at evaluation, so each plate's offset
         // is read: one added after the feature evaluates it again instead of serving the cache.
-        FeatureKind::TabSlot { tab_plates, slot_plates, .. } => {
+        FeatureKind::TabSlot { tab_plates, tab_plate_features, slot_plates, slot_plate_features, .. } => {
             for p in tab_plates.iter().chain(slot_plates) {
                 reads.placed_body(st, p.body.as_ref());
+            }
+            if let Some(st) = st {
+                for id in tab_plate_features.iter().chain(slot_plate_features) {
+                    for name in st.feature_body_names(id.0) {
+                        reads.placed_body(Some(st), name);
+                    }
+                }
             }
         }
         FeatureKind::FingerJoint { bodies, .. } => {
@@ -38251,22 +38258,31 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::TabSlot { tab_plates, slot_plates, .. } => {
-            if let Some(p) = tab_plates.iter().chain(slot_plates).find(|p| doc.body_offsets.contains_key(p.body.as_ref())) {
+        FeatureKind::TabSlot { tab_plates, tab_plate_features, slot_plates, slot_plate_features, .. } => {
+            let resolved_kind_owned;
+            let (tabs, slots, eval_kind): (&[crate::PlatePick], &[crate::PlatePick], &FeatureKind) = if tab_plate_features.is_empty()
+                && slot_plate_features.is_empty()
+            {
+                (tab_plates, slot_plates, &f.kind)
+            } else {
+                let (tabs, slots) = tab_slot::resolve_plates(doc, st, f, tab_plates, tab_plate_features, slot_plates, slot_plate_features, warning)?;
+                let mut cloned = f.kind.clone();
+                if let FeatureKind::TabSlot { tab_plates: tp, slot_plates: sp, .. } = &mut cloned {
+                    *tp = tabs;
+                    *sp = slots;
+                }
+                resolved_kind_owned = cloned;
+                let FeatureKind::TabSlot { tab_plates: tp, slot_plates: sp, .. } = &resolved_kind_owned else {
+                    return Err(DocError::Invalid("not a tab and slot".into()));
+                };
+                (tp.as_slice(), sp.as_slice(), &resolved_kind_owned)
+            };
+            if let Some(p) = tabs.iter().chain(slots).find(|p| doc.body_offsets.contains_key(p.body.as_ref())) {
                 return Err(DocError::Invalid(tab_slot::offset_plate_text(p.body.as_ref())));
             }
-            let frames = tab_slot::plate_frames(doc, st, tab_plates, slot_plates)?;
-            // The joints are judged where the assembly shows the plates (#33756), and again in
-            // the parts' own frames, as before, when the plates are placed differently and the
-            // placed try is refused or skips a pair (a part moved aside after the joint was
-            // made): the unplaced try is kept when it cuts strictly more pairs than the placed
-            // one, or when the placed one was refused; otherwise the placed try is kept. Whole
-            // feature, not per pair: with equal counts the placed try is kept and its skipped
-            // pairs are named. A stop in either try is passed on; when both are refused, the
-            // placed error is the one the user sees. Neither try writes; only the kept one is
-            // committed.
-            let unplaced = || tab_slot::apply(vals, &f.kind, f.plate_face_history, &BTreeMap::new(), st, warning);
-            let made = match tab_slot::apply(vals, &f.kind, f.plate_face_history, &frames, st, warning) {
+            let frames = tab_slot::plate_frames(doc, st, tabs, slots)?;
+            let unplaced = || tab_slot::apply(vals, eval_kind, f.plate_face_history, &BTreeMap::new(), st, warning);
+            let made = match tab_slot::apply(vals, eval_kind, f.plate_face_history, &frames, st, warning) {
                 Ok(placed) if !frames.is_empty() && placed.pairs().1 > 0 => match unplaced() {
                     Ok(own) if own.pairs().0 > placed.pairs().0 => own,
                     Err(e) if tab_slot_stopped(&e) => return Err(e),

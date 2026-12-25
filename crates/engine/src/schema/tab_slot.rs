@@ -36,10 +36,22 @@ pub enum PlateParam {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TabSlotParams {
-    /// The plates that get tabs, 1 to 64, each once and not a slot plate.
+    /// The plates that get tabs, 1 to 64, each once and not a slot plate. May be omitted when
+    /// `tab_plate_features` is given.
+    #[serde(default)]
     pub tab_plates: Vec<PlateParam>,
-    /// The plates that get slots, 1 to 64, each once.
+    /// Upstream features whose live created bodies are resolved as tab plates alongside
+    /// `tab_plates`, tracked across rebuilds as their body counts change.
+    #[serde(default)]
+    pub tab_plate_features: Option<super::types::FeatureRefList>,
+    /// The plates that get slots, 1 to 64, each once. May be omitted when `slot_plate_features`
+    /// is given.
+    #[serde(default)]
     pub slot_plates: Vec<PlateParam>,
+    /// Upstream features whose live created bodies are resolved as slot plates alongside
+    /// `slot_plates`, tracked across rebuilds as their body counts change.
+    #[serde(default)]
+    pub slot_plate_features: Option<super::types::FeatureRefList>,
     /// Tabs per stretch, a whole number 1 to 100. Not with `spacing`. Default: as many as fit.
     #[serde(default)]
     pub count: Option<NumberExpr>,
