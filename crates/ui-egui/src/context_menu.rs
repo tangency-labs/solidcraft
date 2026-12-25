@@ -381,6 +381,8 @@ pub struct MenuState {
     /// The model line under the cursor when the sheet's menu opened: its view and the body that
     /// drew it, which Hide in This View leaves out of that view (#22107).
     pub drawing_line: Option<(u64, solidcraft_engine::drawing_view::Shown)>,
+    /// The automatic centre mark or line a right-click on the sheet landed on (#34859).
+    pub auto_mark: Option<solidcraft_engine::drawing_scene::AutoMarkState>,
     /// The parts list under the cursor when the sheet's menu opened. A table is not one of the
     /// selection's objects, so the menu is the list's, and Renumber numbers that list (#22861).
     pub(crate) parts_list: Option<u64>,
@@ -813,7 +815,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             let selected = sel_bodies(app);
             if selected.len() > 1 && selected.contains(name) {
                 let all_hidden = selected.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
-                let all_edgeless = selected.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
+                let all_edgeless = all_edgeless(app, &selected);
                 let all_locked = selected.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
                 for item in &mut v {
                     match item.id.as_str() {
@@ -1252,7 +1254,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if let Some(f) = feature.filter(|_| !rule.many) {
         items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
-        items.extend(crate::timeline::kept_items(&app.session.doc, id));
+        items.extend(crate::timeline::kept_items(&app.session, id));
     }
     // With the history in the browser its rows put features in timeline folders, as the
     // History's feature menu does (#7221).
@@ -1295,6 +1297,13 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
         }
     }
     let drawing = app.session.drawing("drawing.inspect").ok();
+    // An automatic centre mark or line under the right-click is hidden from its view (#34859).
+    if let Some(mark) = &app.menu.auto_mark {
+        let label = if mark.line { tr!(app, "ui.drawing_auto_mark.hide_line") } else { tr!(app, "ui.drawing_auto_mark.hide_mark") };
+        let at = json!({"view": encode(mark.view), "reference": crate::drawing_sheet_page::auto_marks::reference(mark)});
+        v.push(act(HIDE_AUTO_MARK, label, "eye").with(at).key("Del"));
+        v.push(Item::sep());
+    }
     // On a parts list the menu is the list's: Renumber numbers it, and the selection's rows stay out.
     let list = app.menu.parts_list.filter(|_| drawing.is_some());
     if let Some(table) = list {
@@ -1320,6 +1329,10 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                     act("ui.drawingHideBody", "Hide in This View", "eye")
                         .with(json!({"view": encode(*view), "path": shown.path, "body": shown.body})),
                 );
+            }
+            // The automatic centre marks and lines hidden from the view come back together.
+            if drawing.view(*one).and_then(|view| view.centre_marks.as_ref()).is_some_and(|rule| !rule.exclude.is_empty()) {
+                v.push(act(SHOW_HIDDEN_AUTO_MARKS, tr!(app, "ui.drawing_auto_mark.show_hidden"), "eye").with(json!({"view": encode(*one)})));
             }
             for (copy, id, label) in [(false, MOVE_TO_SHEET, "Move View to Sheet"), (true, COPY_TO_SHEET, "Copy View to Sheet")] {
                 let mut flyout = cmd(app, id, label);
@@ -1371,6 +1384,10 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
 }
 
 pub(crate) const MOVE_TO_SHEET: &str = "drawing.view.move_to_sheet";
+/// The sheet menu's Hide Center Mark (or Line) for an automatic one (#34859).
+pub(crate) const HIDE_AUTO_MARK: &str = "ui.drawingHideAutoMark";
+/// A view's menu's Show Hidden Center Marks.
+pub(crate) const SHOW_HIDDEN_AUTO_MARKS: &str = "ui.drawingShowHiddenAutoMarks";
 pub(crate) const TITLE_LOGO: &str = "ui.drawingTitleLogo";
 pub(crate) const TITLE_LOGO_REMOVE: &str = "ui.drawingTitleLogoRemove";
 
@@ -1749,6 +1766,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // Swap Shown and Hidden can leave only Origin items or joints hidden; Show All shows them.
         let anything_hidden = can_unisolate
             || !vis.hidden_sketches.is_empty()
+            || !vis.hidden_sketch_copies.is_empty()
             || !vis.hidden_folders.is_empty()
             || !vis.hidden_origin.is_empty()
             || !vis.hidden_joints.is_empty();
@@ -1820,14 +1838,29 @@ fn delete_selected(app: &SolveApp, menu: &mut [Item]) {
     }
 }
 
+/// Whether every one of `bodies`, as the view names them, is set to draw no edge lines: a body
+/// on another placement of its part is set as the part's own.
+fn all_edgeless(app: &SolveApp, bodies: &[String]) -> bool {
+    let edgeless = &app.session.doc.edgeless_bodies;
+    if edgeless.is_empty() {
+        return bodies.is_empty();
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let shown = world.bodies_by_name();
+    bodies.iter().all(|b| edgeless.contains(shown.get(b.as_str()).map_or(b.as_str(), |m| m.definition_name())))
+}
+
 fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     let names = json!(bodies);
     let all_hidden = bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
     // Hide Edge Lines draws the bodies without their outlines in every visual style (#21975);
     // once every one of them is set so, the item puts them back.
-    let all_edgeless = bodies.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
+    let all_edgeless = all_edgeless(app, bodies);
     let one = bodies.len() == 1;
     let locked = bodies.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
+    // Delete takes a body from every placement of its part, so one locked on any of them stays.
+    let kept = app.session.locked_on_any_placement(bodies.iter().map(String::as_str));
+    let kept = bodies.iter().all(|b| kept.contains(b));
     let items = json!(bodies.iter().map(|b| json!({"type": "body", "name": b})).collect::<Vec<_>>());
     let several = rename_selected(app, bodies);
     let mut v = vec![
@@ -1846,7 +1879,7 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(crate::edit_clipboard::can_cut(app)),
         act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(crate::edit_clipboard::something_to_copy(app)),
         act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")).on(crate::edit_clipboard::can_paste(app)),
-        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "items": items })).on(!locked),
+        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "items": items })).on(!kept),
         cmd(app, "solid.remove", "Remove").with(json!({ "bodies": names })).on(!locked),
         // F2 renames the selection: with several bodies selected, it is Rename Selected Bodies.
         act("ui.rename", "Rename", "rename").key(if several.is_some() { "" } else { "F2" }).with(json!({ "body": bodies.first() })).on(one),
@@ -1875,10 +1908,12 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     // Under Edge Lines, a mesh body's triangle edges: each side of its triangles as a faint line,
     // to inspect how it is triangulated.
     if let [b] = bodies
-        && crate::open_meshing::session_world(&app.session).body(b).is_some_and(|m| m.body.is_mesh())
+        && let Some(shown) = crate::open_meshing::session_world(&app.session)
+            .body(b)
+            .filter(|m| m.body.is_mesh())
+            .map(|m| app.session.doc.triangle_edge_bodies.contains(m.definition_name()))
         && let Some(at) = v.iter().position(|i| i.id == "body.edge_lines")
     {
-        let shown = app.session.doc.triangle_edge_bodies.contains(b);
         v.insert(
             at + 1,
             cmd(app, "body.triangle_edges", if shown { "Hide Triangle Edges" } else { "Show Triangle Edges" })
@@ -2418,7 +2453,11 @@ fn sketches_hidden(app: &SolveApp) -> bool {
     let s = &app.session;
     let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == "sketches").map(|g| format!("/g{}", g.id)).collect();
     let held: std::collections::BTreeSet<u64> = s.model.state().sketches.iter().map(|x| x.feature).collect();
-    s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Sketch { .. }) && held.contains(&f.id) && !crate::browser::sketch_visible(app, f.id))
+    s.visibility.hidden_sketch_copies.iter().any(|(id, paths)| held.contains(id) && !paths.is_empty())
+        || s.doc
+            .features
+            .iter()
+            .any(|f| matches!(f.kind, FeatureKind::Sketch { .. }) && held.contains(&f.id) && !crate::browser::sketch_visible(app, f.id))
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/sketches") || groups.iter().any(|g| k.ends_with(g.as_str())))
 }
 
@@ -2787,6 +2826,35 @@ fn alignment_items(selection: &[Sel]) -> Vec<Item> {
     ]
 }
 
+/// Selected letters can span several text links in one group. A crossing line
+/// splits a letter into profiles but never determines which group owns it.
+fn selected_letter_group<'a>(app: &SolveApp, ss: &'a solidcraft_engine::doc::SolvedSketch) -> Option<&'a str> {
+    let mut group = None;
+    let mut letters = std::collections::HashSet::new();
+    for selection in &app.session.selection {
+        let Sel::Profile { sketch, index } = selection else { return None };
+        if *sketch != ss.feature {
+            return None;
+        }
+        if letters.contains(index) {
+            continue;
+        }
+        let owner = ss
+            .profiles
+            .get(*index)?
+            .curve_ids()
+            .iter()
+            .filter(|id| ss.sketch.curve_index(id).is_some_and(|ci| ss.sketch.is_text_curve(ci)))
+            .find_map(|id| ss.sketch.group_of(id))?;
+        if group.is_some_and(|id| id != owner.id.as_str()) {
+            return None;
+        }
+        group = Some(owner.id.as_str());
+        letters.extend(crate::sketch_text::text_profiles(&app.session, *sketch, *index)?);
+    }
+    group
+}
+
 /// Sketch entity items: construction, fix, delete, dimension and the constraints the selection
 /// can take.
 fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
@@ -2881,9 +2949,18 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.delete", "Delete", "delete").key("Del"));
             v.push(Item::sep());
         }
-        if crate::sketch_text::selected_entity(app).is_some() {
-            v.push(cmd(app, "sketch.edit_text", "Edit Text"));
-            v.extend(explode_text(app));
+        if let Some(group) = selected_letter_group(app, ss) {
+            v.extend(group_items(app, sid, group, true));
+        }
+        if let Some(entity) = crate::sketch_text::selected_entity(app) {
+            let in_group = ss.sketch.group_of(&entity);
+            if !in_group.is_some_and(|g| !g.is_open()) {
+                v.push(cmd(app, "sketch.edit_text", "Edit Text"));
+                v.extend(explode_text(app));
+            }
+            if in_group.is_none() {
+                v.push(cmd(app, "sketch.group.make", "Make Group"));
+            }
         }
         v.push(cmd(app, "sketch.line", "Line"));
         v.push(cmd(app, "sketch.rectangle.two_point", "Rectangle"));
@@ -2906,12 +2983,13 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", "sketch_circ_pattern").with(json!({"pattern":pattern.id})));
         }
     }
-    // The group of the first selected member or axis line.
-    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c));
+    // The group of the first selected member, axis line, or selected text entity (including text points).
+    let text_entity = crate::sketch_text::selected_entity(app);
+    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c)).or_else(|| text_entity.as_deref().and_then(|e| ss.sketch.group_of(e)));
     if let Some(group) = in_group {
         v.extend(group_items(app, sid, &group.id, true));
     }
-    if crate::sketch_text::selected_entity(app).is_some() {
+    if !in_group.is_some_and(|g| !g.is_open()) && text_entity.is_some() {
         v.push(cmd(app, "sketch.edit_text", "Edit Text"));
         v.extend(explode_text(app));
     }
@@ -2963,8 +3041,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": lines })));
         v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": lines })));
     }
-    // Curves in no group can make one: Make Group as the ribbon starts it, with the selection.
-    if in_group.is_none() && curves.len() >= 2 {
+    // Curves in no group (or any curve of a text) can make one: Make Group as the ribbon starts
+    // it, with the selection.
+    if in_group.is_none() && (curves.len() >= 2 || curves.iter().any(|c| ss.sketch.curve_index(c).is_some_and(|i| ss.sketch.is_text_curve(i)))) {
         v.push(cmd(app, "sketch.group.make", "Make Group"));
     }
     // #20317: lines joined end to end on one straight line become one. The whole selection goes,
@@ -3362,6 +3441,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "solid.convert_blend" => {
             let _ = app.run_heavy("solid.convert_blend", p);
         }
+        crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {
+            crate::break_links::start(app, p.get("component").and_then(Value::as_u64).into_iter().collect(), true);
+        }
         id if item.params.is_some() => {
             let _ = app.run(id, p);
         }
@@ -3744,11 +3826,19 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             Some(Sel::Drawing { object, .. }) => app.session.drawing("drawing.inspect").is_ok_and(|drawing| drawing.view(*object).is_some()),
             _ => false,
         };
-        let line = if over_view { crate::drawing_sheet_page::line_under(app, at) } else { None };
+        // A parts list lies over the marks: the menu is the list's there.
         let list = crate::drawing_sheet_page::parts_list_under(app);
+        // An automatic centre mark or line under the pointer is picked on its own: the menu is its.
+        // Its ends reach past the view, so it is looked for off the view too, as a click does.
+        let mark = if list.is_none() { crate::drawing_sheet_page::auto_mark_under(app, at) } else { None };
+        let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
-        open_on_sheet(app, at, held, under);
+        if let Some(mark) = &mark {
+            crate::drawing_sheet_page::auto_marks::pick(app, mark.clone());
+        }
+        open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
         app.menu.drawing_line = line;
+        app.menu.auto_mark = mark;
         app.menu.parts_list = list;
         app.menu.title_cell = cell;
         return;
@@ -3820,6 +3910,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             matches!(sel, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. })
                 || app.menu.ink_sketch.is_some()
                 || crate::sketch_text::entity_for_selection(app, &sel).is_some()
+                || matches!(sel, Sel::Profile { sketch, index } if Some(sketch) == app.session.active_sketch && crate::sketch_text::is_letter(&app.session, sketch, index))
         };
         if takes {
             select_under(app, at, before, sel);
@@ -3870,6 +3961,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.profile_sketch = None;
     app.menu.plane = None;
     app.menu.drawing_line = None;
+    app.menu.auto_mark = None;
     app.menu.parts_list = None;
     app.menu.title_cell = None;
     crate::select_other::close(app);
@@ -6411,6 +6503,60 @@ mod tests {
         let other =
             items(&h.app, &Target::Body { name: "BoxC".into() }).into_iter().find(|i| i.label == "Isolate").expect("other body menu offers Isolate");
         assert_eq!(other.params, Some(json!({ "bodies": ["BoxC"] })));
+    }
+
+    /// Edge lines hidden from one placement of a part are hidden on every placement, and each
+    /// placement's menu then offers to show them again.
+    #[test]
+    fn edge_lines_hidden_on_a_copy_are_offered_again_on_every_placement() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "K"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Lid"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]})).unwrap();
+        let item = |h: &Harness, name: &str| {
+            items(&h.app, &Target::Body { name: name.into() }).into_iter().find(|i| i.id == "body.edge_lines").expect("body menu offers Edge Lines")
+        };
+        let hide = item(&h, "Lid (K:2)");
+        assert_eq!(hide.label, "Hide Edge Lines");
+        run_item(&mut h.app, &hide, Pos2::ZERO);
+        for name in ["Lid", "Lid (K:2)"] {
+            assert_eq!(item(&h, name).label, "Show Edge Lines", "{name}");
+        }
+        let show = item(&h, "Lid (K:2)");
+        run_item(&mut h.app, &show, Pos2::ZERO);
+        assert!(h.app.session.doc.edgeless_bodies.is_empty(), "shown again");
+    }
+
+    /// A body locked on one placement of its part is deleted from no other: Delete is off in the
+    /// other's menu too, and a picked copy, or a face of a locked mesh, is left out of what the
+    /// Delete key takes.
+    #[test]
+    fn a_body_locked_on_one_placement_is_not_deleted_from_another() {
+        let mut h = crate::preselect_tests::mesh_conversion_harness();
+        h.app.run("component.create", json!({"name": "K"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "Lid"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": "K", "translate": [20, 0, 0]})).unwrap();
+        let picks = [json!({"type": "body", "name": "Lid (K:2)"}), json!({"type": "face", "body": "Mesh", "index": 0, "point": [0, 0, 0]})];
+        for (pick, name) in picks.iter().zip(["Lid", "Mesh"]) {
+            h.app.run("select.set", json!({"items": [pick]})).unwrap();
+            let taken = |h: &Harness| crate::delete::selection_params(&h.app)["items"].as_array().map(Vec::len);
+            assert_eq!(taken(&h), Some(1), "{name} unlocked");
+            h.app.session.visibility.locked_bodies = vec![name.into()];
+            assert_eq!(taken(&h), Some(0), "{name} locked");
+            h.app.session.visibility.locked_bodies.clear();
+        }
+        let delete = |h: &Harness| {
+            items(&h.app, &Target::Body { name: "Lid (K:2)".into() })
+                .into_iter()
+                .find(|i| i.id == "ui.delete")
+                .expect("body menu offers Delete")
+                .enabled
+        };
+        assert!(delete(&h));
+        h.app.session.visibility.locked_bodies = vec!["Lid".into()];
+        assert!(!delete(&h), "locked on the first placement");
     }
 
     /// A mesh body's menu turns its triangle edges on and off (`body.triangle_edges`); a solid's

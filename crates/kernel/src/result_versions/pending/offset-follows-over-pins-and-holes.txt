@@ -1,1 +1,0 @@
-offset: a fillet that follows a moved face (Offset Face, Press Pull, a draft) over a pin or a hole is built round it, where it dropped the pin or filled the hole; where it can't be, the move is refused, naming the pin or hole (#36960)
