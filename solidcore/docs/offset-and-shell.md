@@ -1207,6 +1207,11 @@ footprint touching the face's outer edge pinched the face, and the offset refuse
 With faces left open, only a feature clear of the opening comes off (`clear_of`): none of its faces
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
+A rib as high as the part is no such feature: its ends lie on the part's faces. Where another
+feature stands beside it on its shoulder, the shell is first tried with each such rib cut off the
+inset's source on its own (`shell_with_ribs_apart`), and that result is kept only when it has the
+hollow behind each opening and no wall thinner than asked. Taken off first, a pad beside
+the rib stayed solid (`a_pad_beside_a_full_height_rib_is_hollowed`, solidcraft#39186).
 
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
