@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use super::profile::{simple_loops_with_data, to_local, to_world, Loop2, Region2, Seg2};
 use super::read::{planar_pieces, principal, short_line, Run};
+use crate::curve::curve::CurveKind;
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
 use crate::geom::vector3d::Vec3;
@@ -926,7 +927,6 @@ fn full_circle_loop(
     frame: &Frame,
     axis: [f64; 3],
     segs: &[Seg2],
-    tol: f64,
 ) -> Result<Option<OutlineSegment>> {
     let Some(
         first @ Seg2::Arc {
@@ -939,9 +939,10 @@ fn full_circle_loop(
     else {
         return Ok(None);
     };
-    if !(*r0 > tol && r0.is_finite() && s0.is_finite() && *s0 != 0.0) {
+    if !(*r0 > 0.0 && r0.is_finite() && s0.is_finite() && *s0 != 0.0) {
         return Ok(None);
     }
+    let same_circle_tol = 1e-12 * (1.0 + *r0 + c0.x.abs().max(c0.y.abs()));
     let sign = s0.signum();
     let mut total_sweep = 0.0;
     for seg in segs {
@@ -958,14 +959,14 @@ fn full_circle_loop(
             && sweep.is_finite()
             && sweep != 0.0
             && sweep.signum() == sign
-            && center.distance(*c0) <= tol
-            && (radius - *r0).abs() <= tol)
+            && center.distance(*c0) <= same_circle_tol
+            && (radius - *r0).abs() <= same_circle_tol)
         {
             return Ok(None);
         }
         total_sweep += sweep;
     }
-    let angular_tol = (tol / *r0).max(1e-9);
+    let angular_tol = 1e-9;
     if (total_sweep.abs() - std::f64::consts::TAU).abs() > angular_tol {
         return Ok(None);
     }
@@ -980,16 +981,39 @@ fn full_circle_loop(
     }))
 }
 
+fn check_analytic_source(b: &Brep, edge_id: EdgeId, seg: &Seg2) -> Result<()> {
+    let curve = b
+        .edge(edge_id)?
+        .curve
+        .as_ref()
+        .ok_or_else(|| outline_refused("an edge without a curve"))?;
+    match (seg, curve.kind()) {
+        (Seg2::Line { .. }, CurveKind::Line(_)) => Ok(()),
+        (Seg2::Arc { .. }, CurveKind::Ellipse(e)) if e.circle && e.radius_x == e.radius_y => Ok(()),
+        (Seg2::Arc { .. }, CurveKind::BSpline(bs)) if bs.is_rational()? => Ok(()),
+        _ => Err(outline_refused(
+            "free-form curve; only lines, arcs and circles are supported",
+        )),
+    }
+}
+
 fn loop_to_outline(
+    b: &Brep,
     frame: &Frame,
     axis: [f64; 3],
     lp: &Loop2,
-    tol: f64,
+    sources: &[EdgeId],
 ) -> Result<Vec<OutlineSegment>> {
     if lp.segs.is_empty() {
         return Err(outline_refused("an empty boundary loop"));
     }
-    if let Some(circle) = full_circle_loop(frame, axis, &lp.segs, tol)? {
+    if lp.segs.len() != sources.len() {
+        return Err(outline_refused("unaligned planar boundary data"));
+    }
+    for (seg, &edge_id) in lp.segs.iter().zip(sources) {
+        check_analytic_source(b, edge_id, seg)?;
+    }
+    if let Some(circle) = full_circle_loop(frame, axis, &lp.segs)? {
         return Ok(vec![circle]);
     }
     let mut out = Vec::with_capacity(lp.segs.len());
@@ -1012,7 +1036,7 @@ fn loop_to_outline(
                 }
                 let center_3d = clean_point(to_world(frame, center, 0.0))?;
                 let start_3d = clean_point(to_world(frame, seg.start(), 0.0))?;
-                let angular_tol = (tol / radius).max(1e-9);
+                let angular_tol = 1e-9;
                 if (sweep.abs() - std::f64::consts::TAU).abs() <= angular_tol {
                     out.push(OutlineSegment::Circle {
                         center: center_3d,
@@ -1086,16 +1110,19 @@ pub fn planar_face_outline(
         .ok_or_else(|| outline_refused("face has no usable plane frame"))?;
     let axis = clean_vec(outward)?;
     let origin_arr = clean_point(origin)?;
-    let read = planar_face_regions(k, b, &frame, tol, |f, _| Ok(f == face))?;
+    let read = planar_face_regions_with_data(k, b, &frame, tol, |f, _| Ok(f == face), |e, _| e)?;
     if read.regions.is_empty() {
         return Err(outline_refused("face has no outer loop"));
     }
     let mut regions = Vec::with_capacity(read.regions.len());
     for r in &read.regions {
-        let outer = loop_to_outline(&frame, axis, &r.outer, tol)?;
-        let mut holes = Vec::with_capacity(r.holes.len());
-        for h in &r.holes {
-            holes.push(loop_to_outline(&frame, axis, h, tol)?);
+        let outer = loop_to_outline(b, &frame, axis, &r.region.outer, &r.outer)?;
+        if r.region.holes.len() != r.holes.len() {
+            return Err(outline_refused("unaligned planar boundary data"));
+        }
+        let mut holes = Vec::with_capacity(r.region.holes.len());
+        for (h, h_sources) in r.region.holes.iter().zip(&r.holes) {
+            holes.push(loop_to_outline(b, &frame, axis, h, h_sources)?);
         }
         regions.push(OutlineRegion { outer, holes });
     }
@@ -1104,4 +1131,38 @@ pub fn planar_face_outline(
         normal: axis,
         regions,
     })
+}
+
+#[cfg(test)]
+mod outline_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use std::f64::consts::PI;
+
+    use super::*;
+
+    #[test]
+    fn full_circle_loop_does_not_coalesce_offset_centres() {
+        let frame = Frame {
+            origin: [0.0, 0.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let axis = [0.0, 0.0, 1.0];
+        let segs = [
+            Seg2::Arc {
+                center: Point2::new(0.0, 0.0),
+                radius: 1000.0,
+                start: 0.0,
+                sweep: PI,
+            },
+            Seg2::Arc {
+                center: Point2::new(0.001, 0.0),
+                radius: 1000.0,
+                start: PI,
+                sweep: PI,
+            },
+        ];
+        assert_eq!(full_circle_loop(&frame, axis, &segs).unwrap(), None);
+    }
 }

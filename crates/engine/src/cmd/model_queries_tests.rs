@@ -162,6 +162,15 @@ fn face_outlines_byte_budget_pages_without_skipping_faces() {
 
     let err = face_outlines_with_budget(&mut s, &params, budget - 1).unwrap_err();
     assert!(err.to_string().contains("one face exceeds"), "{err}");
+
+    // In Warn mode, room for `param_warnings` is reserved so the final reply stays within budget.
+    s.param_check = ParamCheck::Warn;
+    let warned_params = json!({"body": "Part", "extra": true});
+    let warned_final = run(&mut s, "model.face_outlines", warned_params.clone());
+    let warned_len = serde_json::to_vec(&warned_final).unwrap().len();
+    let base_with_warn_reserve = face_outlines_with_budget(&mut s, &warned_params, warned_len - 1).unwrap();
+    assert_eq!(base_with_warn_reserve["faces"].as_array().unwrap().len(), 5);
+    assert_eq!(base_with_warn_reserve["next"], 5);
 }
 
 #[test]
@@ -216,13 +225,24 @@ fn face_outlines_refuses_invalid_inputs_curved_faces_splines_and_meshes() {
     let curved = faces["faces"].as_array().unwrap().iter().find(|f| f["cylinder"].is_object()).unwrap();
     assert!(s.execute("model.face_outlines", &json!({"body": "Cylinder", "faces": [{"index": curved["index"]}]})).is_err());
 
-    // Planar face bounded by a free-form spline is refused (never flattened to a polyline).
+    // Planar face bounded by a free-form spline is refused (never flattened to a polyline),
+    // including a nearly-straight spline within tolerance of its chord.
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SplineSketch"}));
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0], [10, -5]], "periodic": true}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new", "body_name": "Blob"}));
     let spline_err = s.execute("model.face_outlines", &json!({"body": "Blob"})).unwrap_err().to_string();
     assert!(spline_err.contains("free-form"), "{spline_err}");
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "NearFlatSpline"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [5, 1e-6], [10, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 10]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [0, 10]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new", "body_name": "NearFlat"}));
+    let near_flat_err = s.execute("model.face_outlines", &json!({"body": "NearFlat"})).unwrap_err().to_string();
+    assert!(near_flat_err.contains("free-form"), "{near_flat_err}");
 
     // Mesh bodies are refused.
     let mut mesh_session = crate::tests::mesh_convert::imported_box();

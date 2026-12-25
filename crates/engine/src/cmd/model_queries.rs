@@ -82,6 +82,19 @@ fn face_outlines_with_budget(s: &mut Session, p: &Value, max_reply: usize) -> Re
     if args.offset > indices.len() {
         return Err(bad(CMD, "offset is past the selected face list"));
     }
+    let warnings_reserve = if s.param_check == crate::schema::ParamCheck::Warn {
+        let issues = crate::schema::issues(CMD, p);
+        if issues.is_empty() {
+            0
+        } else {
+            let messages: Vec<String> = issues.into_iter().map(|i| i.message).collect();
+            // `,"param_warnings":` (18 bytes) plus the serialized array added by `checked!`.
+            serde_json::to_vec(&messages).map_err(|e| bad(CMD, e.to_string()))?.len() + 18
+        }
+    } else {
+        0
+    };
+    let page_budget = max_reply.saturating_sub(warnings_reserve);
     let names = solidcraft_doc::naming::face_names(body);
     let mut result = FaceOutlines { body: body.name.clone(), faces: Vec::new(), next: None, param_warnings: Vec::new() };
     let mut position = args.offset;
@@ -107,7 +120,7 @@ fn face_outlines_with_budget(s: &mut Session, p: &Value, max_reply: usize) -> Re
         });
         result.next = (position + 1 < indices.len()).then_some(position + 1);
         let bytes = serde_json::to_vec(&result).map_err(|e| bad(CMD, e.to_string()))?;
-        if bytes.len() > max_reply {
+        if bytes.len() > page_budget {
             result.faces.pop();
             if result.faces.is_empty() {
                 return Err(bad(CMD, "one face exceeds the 900 KiB reply budget"));
@@ -118,7 +131,7 @@ fn face_outlines_with_budget(s: &mut Session, p: &Value, max_reply: usize) -> Re
     }
     result.next = (position < indices.len()).then_some(position);
     let value = serde_json::to_value(&result).map_err(|e| bad(CMD, e.to_string()))?;
-    if serde_json::to_vec(&value).map_err(|e| bad(CMD, e.to_string()))?.len() > max_reply {
+    if serde_json::to_vec(&value).map_err(|e| bad(CMD, e.to_string()))?.len() > page_budget {
         return Err(bad(CMD, "reply exceeds the 900 KiB budget"));
     }
     Ok(value)
