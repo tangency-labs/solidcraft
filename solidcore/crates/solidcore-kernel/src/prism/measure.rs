@@ -16,7 +16,8 @@
 //!   straight segments along the direction (lines, or degree-one two-point splines).
 //! - **The section:** the caps' loops matched one to one; a convex straight outline or a circle
 //!   with separated round holes, or a convex outline of lines and arcs with no holes (the
-//!   profiles the separation proof covers). The paired-riser query separately admits simple line/arc outlines.
+//!   profiles the separation proof covers). The paired-riser query separately admits simple line/arc
+//!   outlines, and [`section_simple`] simple line/arc outlines and holes.
 //! - **The volume:** the section's area interval, widened by the strip the corridor allows,
 //!   times the height's interval.
 //!
@@ -937,6 +938,54 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
     Some(())
 }
 
+/// One simple loop of lines and arcs that turns once counter-clockwise, its corners of any sense:
+/// it does not meet itself but at its joints, which are more than `clearance` apart.
+fn simple_outline(segments: &[Seg2], clearance: f64, work: &mut usize) -> Option<()> {
+    *work = work.checked_sub(segments.len().checked_mul(segments.len())?)?;
+    if super::profile::loop_crosses(segments, &[], clearance) {
+        return None;
+    }
+    let direction = |s: &Seg2, end: bool| -> Option<Vec2> {
+        match *s {
+            Seg2::Line { a, b } => Some(b - a),
+            Seg2::Arc { start, sweep, .. } => {
+                let angle = start + if end { sweep } else { 0.0 };
+                Some(Vec2::new(-det::sin(angle), det::cos(angle)) * sweep.signum())
+            }
+            _ => None,
+        }
+    };
+    let mut turn = 0.0;
+    let mut angular_error = 0.0;
+    let next = segments.iter().cycle().skip(1);
+    for (i, (s, nx)) in segments.iter().zip(next).enumerate() {
+        let length = match *s {
+            Seg2::Line { a, b } => a.distance(b),
+            Seg2::Arc { radius, sweep, .. } => {
+                turn += sweep;
+                radius * sweep.abs()
+            }
+            _ => return None,
+        };
+        if length <= clearance {
+            return None;
+        }
+        let x = direction(s, true)?;
+        let y = direction(nx, false)?;
+        turn += det::atan2(cross2(x, y), x.dot(y));
+        angular_error += clearance * 8.0 / length + 256.0 * f64::EPSILON;
+        for (j, t) in segments.iter().enumerate() {
+            if i != j && s.start().distance(t.start()) <= clearance {
+                return None;
+            }
+        }
+    }
+    if angular_error > 1e-3 || (turn - TAU).abs() > angular_error {
+        return None;
+    }
+    Some(())
+}
+
 /// One simple line/arc outer loop of winding one, with separated circular holes inside it.
 fn paired_riser_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Option<()> {
     let mut outers = loops.iter().filter(|l| l.area.lo > 0.0);
@@ -946,48 +995,7 @@ fn paired_riser_material(loops: &[CapLoop], clearance: f64, work: &mut usize) ->
     }
     let outer_circle = circle(&outer.segments, clearance);
     if outer_circle.is_none() {
-        *work = work.checked_sub(outer.segments.len().checked_mul(outer.segments.len())?)?;
-        if super::profile::loop_crosses(&outer.segments, &[], clearance) {
-            return None;
-        }
-        let direction = |s: &Seg2, end: bool| -> Option<Vec2> {
-            match *s {
-                Seg2::Line { a, b } => Some(b - a),
-                Seg2::Arc { start, sweep, .. } => {
-                    let angle = start + if end { sweep } else { 0.0 };
-                    Some(Vec2::new(-det::sin(angle), det::cos(angle)) * sweep.signum())
-                }
-                _ => None,
-            }
-        };
-        let mut turn = 0.0;
-        let mut angular_error = 0.0;
-        let next = outer.segments.iter().cycle().skip(1);
-        for (i, (s, nx)) in outer.segments.iter().zip(next).enumerate() {
-            let length = match *s {
-                Seg2::Line { a, b } => a.distance(b),
-                Seg2::Arc { radius, sweep, .. } => {
-                    turn += sweep;
-                    radius * sweep.abs()
-                }
-                _ => return None,
-            };
-            if length <= clearance {
-                return None;
-            }
-            let x = direction(s, true)?;
-            let y = direction(nx, false)?;
-            turn += det::atan2(cross2(x, y), x.dot(y));
-            angular_error += clearance * 8.0 / length + 256.0 * f64::EPSILON;
-            for (j, t) in outer.segments.iter().enumerate() {
-                if i != j && s.start().distance(t.start()) <= clearance {
-                    return None;
-                }
-            }
-        }
-        if angular_error > 1e-3 || (turn - TAU).abs() > angular_error {
-            return None;
-        }
+        simple_outline(&outer.segments, clearance, work)?;
     }
     let mut holes: Vec<(Point2, f64)> = Vec::new();
     for lp in loops {
@@ -1033,6 +1041,90 @@ fn paired_riser_material(loops: &[CapLoop], clearance: f64, work: &mut usize) ->
         holes.push((center, radius));
     }
     Some(())
+}
+
+/// The material [`separated_material`] covers, and one outline of lines and arcs with holes of
+/// lines and arcs, each loop simple, the holes inside the outline and outside each other, any two
+/// loops more than `clearance` apart. A convex loop is proved by its turning, which does not ask
+/// where neighbouring arcs of nearly one circle cross ([`convex_outline`]).
+fn simple_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Option<()> {
+    if separated_material(loops, clearance, work).is_some() {
+        return Some(());
+    }
+    let simple = |segments: &[Seg2], work: &mut usize| {
+        if circle(segments, clearance).is_some() {
+            return Some(());
+        }
+        convex_outline(segments, clearance, work)
+            .or_else(|| simple_outline(segments, clearance, work))
+    };
+    let mut outers = loops.iter().filter(|l| l.area.lo > 0.0);
+    let outer = Loop2 {
+        segs: outers.next()?.segments.clone(),
+    };
+    if outers.next().is_some() {
+        return None;
+    }
+    simple(&outer.segs, work)?;
+    let mut holes: Vec<Loop2> = Vec::new();
+    for lp in loops.iter().filter(|l| !(l.area.lo > 0.0)) {
+        if lp.area.hi >= 0.0 {
+            return None;
+        }
+        let hole = Loop2 {
+            segs: lp.segments.clone(),
+        }
+        .reversed();
+        simple(&hole.segs, work)?;
+        let at = hole.segs.first()?.start();
+        // loops that do not meet: one point of each tells whether it is inside the other
+        apart(&outer.segs, &hole.segs, clearance, work)?;
+        if !outer.holds(at)? {
+            return None;
+        }
+        for other in &holes {
+            apart(&other.segs, &hole.segs, clearance, work)?;
+            if other.holds(at)? || hole.holds(other.segs.first()?.start())? {
+                return None;
+            }
+        }
+        holes.push(hole);
+    }
+    Some(())
+}
+
+/// Two loops of lines and arcs that keep more than `clearance` from each other. Two segments that
+/// do not cross are closest at an end of one, which [`super::profile::loops_meet`] looks at, or
+/// at a point inside an arc. There the other segment enters the band `clearance` wide on both
+/// sides of the arc: it crosses one of the band's two edges, or ends in it.
+fn apart(a: &[Seg2], b: &[Seg2], clearance: f64, work: &mut usize) -> Option<()> {
+    let bands = |segments: &[Seg2]| -> Vec<Seg2> {
+        let edge = |s: &Seg2, by: f64| match *s {
+            Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } if radius + by > 0.0 => Some(Seg2::Arc {
+                center,
+                radius: radius + by,
+                start,
+                sweep,
+            }),
+            _ => None,
+        };
+        segments
+            .iter()
+            .flat_map(|s| [Some(*s), edge(s, clearance), edge(s, -clearance)])
+            .flatten()
+            .collect()
+    };
+    let (wide_a, wide_b) = (bands(a), bands(b));
+    let pairs = |a: &[Seg2], b: &[Seg2]| a.len().checked_mul(b.len());
+    *work = work.checked_sub(pairs(&wide_a, b)?.checked_add(pairs(a, &wide_b)?)?)?;
+    let meet = super::profile::loops_meet(&wide_a, b, clearance)
+        || super::profile::loops_meet(a, &wide_b, clearance);
+    (!meet).then_some(())
 }
 
 /// Whether `run`'s curve is a straight segment exactly: a line, or a B-spline of degree one with
@@ -1843,6 +1935,14 @@ pub fn section_for_paired_riser(k: &Kernel, b: &Brep, frame: &Frame) -> Option<P
     section_with_material(k, b, frame, paired_riser_material, false)
 }
 
+/// [`section`] for any outline and holes of lines and arcs whose loops are simple and apart, for a
+/// construction that needs no more of the section than its boundary (an end moved along the walls).
+/// This does not widen the shared section or equivalence certificate.
+#[must_use]
+pub fn section_simple(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
+    section_with_material(k, b, frame, simple_material, false)
+}
+
 /// [`section`], its curved walls read as extrusions too, as a drawn profile's arcs are extruded:
 /// [`section`] proves none of those a prism, and what is built from its answer (a shell's walls,
 /// a sheet's) is built another way where it does, so it goes on answering as it did.
@@ -2069,6 +2169,123 @@ mod tests {
             area: Interval::enclosing(800.0, 1e-8).unwrap(),
         };
         assert!(separated_material(&[doubled], 1e-6, &mut 16_000_000).is_none());
+    }
+
+    /// Holes of any simple outline are material only where they are inside the outline and outside
+    /// each other, farther apart than the clearance. The outline is a square of side 20, its right
+    /// side an arc of radius 26 that reaches x = 22 at y = 10 (centre x = 20 - 24).
+    #[test]
+    fn holes_of_lines_and_arcs_are_material_where_they_are_apart() {
+        const CLEARANCE: f64 = 1e-6;
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let looped = |segments: Vec<Seg2>, positive: bool| CapLoop {
+            segments,
+            area: Interval::enclosing(if positive { 1.0 } else { -1.0 }, 1e-8).unwrap(),
+        };
+        let line = |a, b| Seg2::Line { a, b };
+        let half = det::atan2(10.0, 24.0);
+        let outline = looped(
+            vec![
+                line(p(0.0, 0.0), p(20.0, 0.0)),
+                Seg2::Arc {
+                    center: p(-4.0, 10.0),
+                    radius: 26.0,
+                    start: -half,
+                    sweep: 2.0 * half,
+                },
+                line(p(20.0, 20.0), p(0.0, 20.0)),
+                line(p(0.0, 20.0), p(0.0, 0.0)),
+            ],
+            true,
+        );
+        // a block with a flat side to the right at `x`, and one rounded there by a half circle
+        let block = |x: f64, y: f64| {
+            let c = [
+                p(x - 4.0, y - 2.0),
+                p(x - 4.0, y + 2.0),
+                p(x, y + 2.0),
+                p(x, y - 2.0),
+            ];
+            let sides = c.iter().zip(c.iter().cycle().skip(1));
+            looped(sides.map(|(a, b)| line(*a, *b)).collect(), false)
+        };
+        let bullet = |x: f64, y: f64| {
+            let c = [
+                p(x - 2.0, y - 2.0),
+                p(x - 4.0, y - 2.0),
+                p(x - 4.0, y + 2.0),
+                p(x - 2.0, y + 2.0),
+            ];
+            let mut segments: Vec<Seg2> = c
+                .iter()
+                .zip(c.iter().skip(1))
+                .map(|(a, b)| line(*a, *b))
+                .collect();
+            segments.push(Seg2::Arc {
+                center: p(x - 2.0, y),
+                radius: 2.0,
+                start: PI / 2.0,
+                sweep: -PI,
+            });
+            looped(segments, false)
+        };
+        let round = |x: f64, y: f64, radius: f64| {
+            let arc = Seg2::Arc {
+                center: p(x, y),
+                radius,
+                start: 0.0,
+                sweep: -TAU,
+            };
+            looped(vec![arc], false)
+        };
+        let is_material = |holes: Vec<CapLoop>| {
+            let mut loops = vec![outline.clone()];
+            loops.extend(holes);
+            simple_material(&loops, CLEARANCE, &mut 16_000_000).is_some()
+        };
+        for (what, holes, accepted) in [
+            ("none", vec![], true),
+            (
+                "one of each",
+                vec![block(6.0, 5.0), bullet(18.0, 10.0), round(5.0, 14.0, 3.0)],
+                true,
+            ),
+            // the arc's nearest point is inside both arcs, at no end of either
+            ("beside the arc", vec![bullet(22.0 - 1e-5, 10.0)], true),
+            (
+                "within the clearance of the arc",
+                vec![bullet(22.0 - 1e-7, 10.0)],
+                false,
+            ),
+            ("through the arc", vec![bullet(22.5, 10.0)], false),
+            ("outside", vec![block(40.0, 10.0)], false),
+            (
+                "round beside a flat side",
+                vec![block(6.0, 10.0), round(9.0, 10.0, 3.0 - 1e-5)],
+                true,
+            ),
+            (
+                "round at a flat side",
+                vec![block(6.0, 10.0), round(9.0, 10.0, 3.0 - 1e-7)],
+                false,
+            ),
+            ("crossing", vec![block(8.0, 10.0), block(9.0, 11.0)], false),
+            (
+                "one in the other",
+                vec![block(8.0, 10.0), round(6.0, 10.0, 1.0)],
+                false,
+            ),
+            (
+                "the other in the one",
+                vec![round(6.0, 10.0, 1.0), block(8.0, 10.0)],
+                false,
+            ),
+        ] {
+            assert_eq!(is_material(holes), accepted, "{what}");
+        }
+        // the shared proof goes on refusing the outline with any hole
+        let loops = [outline.clone(), round(5.0, 14.0, 3.0)];
+        assert!(separated_material(&loops, CLEARANCE, &mut 16_000_000).is_none());
     }
 
     #[test]

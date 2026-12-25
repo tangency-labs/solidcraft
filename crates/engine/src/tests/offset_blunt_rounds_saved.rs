@@ -208,6 +208,48 @@ fn an_end_of_a_prism_of_bluntly_meeting_arcs_is_offset_both_ways() {
     }
 }
 
+/// Those arcs with holes: the end was refused in 30 of 100 such moves with a round hole of radius 2
+/// through the middle. The holes' walls keep their names.
+#[test]
+fn an_end_of_a_prism_of_bluntly_meeting_arcs_is_offset_with_holes() {
+    let names = |s: &mut Session| {
+        let faces = run(s, "model.faces", json!({"body": "Body1"}));
+        let mut names: Vec<String> = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        names
+    };
+    for slot in [false, true] {
+        for turn in [0.0, 10.0, 90.0, 180.0] {
+            for (z, distance) in [(12.0, 1.0), (12.0, -1.0), (12.0, 0.1), (0.0, 1.0), (0.0, -0.1)] {
+                let mut s = Session::default();
+                blunt_arcs(&mut s, turn);
+                run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "axis": [0, 0, 1], "radius": 2, "height": 14, "operation": "cut"}));
+                let mut area = BLUNT_AREA - 4.0 * PI;
+                if slot {
+                    // 4 between the centres of its ends of radius 0.5
+                    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                    run(&mut s, "sketch.line", json!({"points": [[-2, 4], [2, 4]]}));
+                    run(&mut s, "sketch.arc.three_point", json!({"start": [2, 4], "through": [2.5, 4.5], "end": [2, 5]}));
+                    run(&mut s, "sketch.line", json!({"points": [[2, 5], [-2, 5]]}));
+                    run(&mut s, "sketch.arc.three_point", json!({"start": [-2, 5], "through": [-2.5, 4.5], "end": [-2, 4]}));
+                    run(&mut s, "solid.extrude", json!({"distance": 12, "operation": "cut"}));
+                    area -= 4.0 + 0.25 * PI;
+                }
+                let before = names(&mut s);
+                run(&mut s, "solid.offset_face", json!({"faces": [[4, 0, z]], "distance": distance}));
+                let (volume, faces) = prism(&mut s);
+                let want = area * (12.0 + distance);
+                let count = if slot { 10 } else { 6 };
+                assert!(
+                    rel(volume, want) < 1e-6 && faces == count,
+                    "turned {turn}, {z} moved {distance}: {volume} with {faces} faces, against {want}"
+                );
+                assert_eq!(names(&mut s), before, "turned {turn}, {z} moved {distance}");
+            }
+        }
+    }
+}
+
 /// `offset-prism-blunt-arcs-0.69.0.sc`, saved by SolidCraft 0.69.0: that prism with its end moved
 /// out 1, which 0.69.0 refused, so the file holds the prism 12 high and the step's error. Opened, it
 /// is shown as saved, the rebuild says the body came out differently and keeps it, and Undo shows
