@@ -367,7 +367,7 @@ mod tests {
                 start,
                 sweep,
             } => {
-                let (sin, cos) = (start + sweep * t).sin_cos();
+                let (sin, cos) = crate::det::sin_cos(start + sweep * t);
                 Vec2::new(center.x + radius * cos, center.y + radius * sin)
             }
             _ => unreachable!("an arc stays an arc"),
