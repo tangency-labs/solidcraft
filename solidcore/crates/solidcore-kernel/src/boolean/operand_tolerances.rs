@@ -168,6 +168,69 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
     Ok(smallest)
 }
 
+/// The plane of a planar face, with what [`parallel_separation`] reads of it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PlaneSupport {
+    origin: Point3,
+    /// How far `origin` is from the world's, which bounds the rounding of its coordinates.
+    size: f64,
+    normal: Point3,
+    tolerance: f64,
+}
+
+/// The planes of `body`'s planar faces.
+pub(super) fn plane_supports(body: &Brep) -> Result<Vec<PlaneSupport>> {
+    let mut supports = Vec::new();
+    for f in body.faces().ids() {
+        let face = body.face(f)?;
+        let Some(SurfaceKind::Plane(plane)) = face.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let position = plane.position();
+        supports.push(PlaneSupport {
+            origin: position.origin(),
+            size: position.origin().length(),
+            normal: position.z_axis(),
+            tolerance: face.tolerance,
+        });
+    }
+    Ok(supports)
+}
+
+/// A lower bound on the distance between two parallel planes, when it is under `within` and
+/// past the reach at which their tolerances make them one place already.
+pub(super) fn parallel_separation(
+    k: &Kernel,
+    a: &PlaneSupport,
+    b: &PlaneSupport,
+    within: f64,
+) -> Option<f64> {
+    // Only exactly parallel stored normals: near-parallel planes can
+    // intersect, so their origin offset is not a separation bound.
+    if a.normal.cross(b.normal).length() != 0.0 {
+        return None;
+    }
+    let len = a.normal.length();
+    if !(len.is_finite() && len > 0.0) {
+        return None;
+    }
+    let delta = b.origin - a.origin;
+    let gap = delta.dot(a.normal).abs() / len;
+    // Three subtractions, three products, two additions and division;
+    // gamma(12) also covers normal length and the final subtraction.
+    let round = gamma(12) * (a.size + b.size) + UNDERFLOW_ROOT;
+    let separation = gap - round;
+    if separation >= within {
+        return None;
+    }
+    // An offset inside either face's declared coincidence reach is
+    // already one place, not a feature to resolve more finely. In
+    // particular, tightening to a fraction of such an offset would
+    // invalidate the absorbed vertex balls used at curved seams.
+    let coincidence = coincidence_reach_3d(k, a.tolerance, b.tolerance, a.size.max(b.size));
+    (separation > coincidence).then_some(separation)
+}
+
 /// Distinct parallel analytic supports introduce a feature even when neither
 /// operand has a short edge (a plane just inside a block is the simplest case).
 /// Use a lower bound on their separation, excluding supports already coincident
@@ -175,43 +238,12 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
 /// offsets at a curved seam into artificial sliver features.
 fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
-    for fa in a.faces().ids() {
+    let others = plane_supports(b)?;
+    for plane in plane_supports(a)? {
         k.check_cancelled("boolean::operand_tolerances::distinct_parallel_planes")?;
-        let Some(SurfaceKind::Plane(pa)) = a.face(fa)?.surface.as_ref().map(Surface::kind) else {
-            continue;
-        };
-        let ap = pa.position();
-        let n = ap.z_axis();
-        let len = n.length();
-        if !(len.is_finite() && len > 0.0) {
-            continue;
-        }
-        for fb in b.faces().ids() {
-            let Some(SurfaceKind::Plane(pb)) = b.face(fb)?.surface.as_ref().map(Surface::kind)
-            else {
-                continue;
-            };
-            let bp = pb.position();
-            // Only exactly parallel stored normals: near-parallel planes can
-            // intersect, so their origin offset is not a separation bound.
-            if n.cross(bp.z_axis()).length() != 0.0 {
-                continue;
-            }
-            let delta = bp.origin() - ap.origin();
-            let gap = delta.dot(n).abs() / len;
-            // Three subtractions, three products, two additions and division;
-            // gamma(12) also covers normal length and the final subtraction.
-            let round = gamma(12) * (ap.origin().length() + bp.origin().length()) + UNDERFLOW_ROOT;
-            let separation = gap - round;
-            // An offset inside either face's declared coincidence reach is
-            // already one place, not a feature to resolve more finely. In
-            // particular, tightening to a fraction of such an offset would
-            // invalidate the absorbed vertex balls used at curved seams.
-            let size = ap.origin().length().max(bp.origin().length());
-            let coincidence =
-                coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
-            if separation > coincidence {
-                smallest = smallest.min(separation);
+        for other in &others {
+            if let Some(separation) = parallel_separation(k, &plane, other, smallest) {
+                smallest = separation;
             }
         }
     }
@@ -338,6 +370,12 @@ fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> R
     tighten_for_clearance(k, a, b, first.min(second).min(planes))
 }
 
+/// Whether features `clearance` apart are resolved at the zone tolerance `zone` already, so
+/// that [`tighten_for_clearance`] leaves an operand of that tolerance alone.
+pub(super) fn clearance_is_enough(clearance: f64, zone: f64) -> bool {
+    zone_tolerance(FEATURE_MARGIN * clearance) >= zone
+}
+
 /// Both operands must validate at their resulting zones before either is changed.
 /// An operand already within the clearance budget keeps its tolerances.
 fn tighten_for_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep, clearance: f64) -> Result<()> {
@@ -374,7 +412,7 @@ fn valid_at_zone(k: &mut Kernel, body: &Brep, zone: f64) -> Result<bool> {
 /// The share of a body's shortest edge its tolerance may reach: solidcore-step reads a part
 /// at this share of its shortest edge where the file's stated tolerance cannot tell its
 /// features apart (`FEATURE_MARGIN` there), and the same holds for a boolean's result.
-const FEATURE_MARGIN: f64 = 0.25;
+pub(super) const FEATURE_MARGIN: f64 = 0.25;
 
 /// The shortest distance between the two vertices of an edge of `b` (a closed edge aside);
 /// infinite for a body with none.
@@ -399,6 +437,10 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), where
 /// distinct boundaries require a finer imprint ([`tighten_for_clearance`]), then at a vertex
 /// whose tolerance holds a whole edge of the other body ([`squeezed_into_balls`]).
+///
+/// A group of separate bodies is gathered without this where [`super::gathered`] shows that it
+/// would change nothing. A rule added here that looks past the reach of the tolerances must be
+/// added there too; test builds check each skipped call.
 ///
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
