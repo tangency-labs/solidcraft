@@ -483,6 +483,11 @@ pub enum SplitTool<'a, F> {
         curves: Vec<Vec<Seg2>>,
         /// The direction they are swept along.
         along: Option<Vec3>,
+        /// For each chain, for each of its segments, whether it is a span of the same spline or
+        /// ellipse as the segment before it (a closed chain's last comes before its first): such
+        /// a run cuts flat faces as one curve, where it does not meet itself. A chain or segment
+        /// with no entry is its own.
+        one_curve: Vec<Vec<bool>>,
     },
     /// Curves in space (3D sketch curves), each its exact segments end to end swept along its
     /// own direction; each splits on its own, an open one extended past its ends along its end
@@ -533,6 +538,10 @@ pub struct SweptCurve {
     pub segs: Vec<SpaceSeg>,
     /// The unit direction the sheet is swept along.
     pub along: Vec3,
+    /// The heights along `along`, below and above the curve, that its sheet spans: a closed curve
+    /// lying on the faces cuts them there only, not where its sweep meets them again (the far
+    /// side of a cylinder). `None`: the sheet runs on without end.
+    pub span: Option<[f64; 2]>,
 }
 
 impl<F> Clone for SplitTool<'_, F> {
@@ -540,7 +549,9 @@ impl<F> Clone for SplitTool<'_, F> {
         match self {
             SplitTool::Plane(p) => SplitTool::Plane(*p),
             SplitTool::Face { body, face } => SplitTool::Face { body, face: *face },
-            SplitTool::Curves { plane, curves, along } => SplitTool::Curves { plane: *plane, curves: curves.clone(), along: *along },
+            SplitTool::Curves { plane, curves, along, one_curve } => {
+                SplitTool::Curves { plane: *plane, curves: curves.clone(), along: *along, one_curve: one_curve.clone() }
+            }
             SplitTool::Curves3d { wires } => SplitTool::Curves3d { wires: wires.clone() },
         }
     }
@@ -551,8 +562,8 @@ impl<F: std::fmt::Debug> std::fmt::Debug for SplitTool<'_, F> {
         match self {
             SplitTool::Plane(p) => f.debug_tuple("Plane").field(p).finish(),
             SplitTool::Face { body, face } => f.debug_struct("Face").field("body", body).field("face", face).finish(),
-            SplitTool::Curves { plane, curves, along } => {
-                f.debug_struct("Curves").field("plane", plane).field("curves", curves).field("along", along).finish()
+            SplitTool::Curves { plane, curves, along, one_curve } => {
+                f.debug_struct("Curves").field("plane", plane).field("curves", curves).field("along", along).field("one_curve", one_curve).finish()
             }
             SplitTool::Curves3d { wires } => f.debug_struct("Curves3d").field("wires", wires).finish(),
         }
