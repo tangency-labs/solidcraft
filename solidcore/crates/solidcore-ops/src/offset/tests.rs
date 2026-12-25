@@ -19144,6 +19144,8 @@ fn a_cavity_offsets_the_other_way() {
 /// through each other, by 1.0001 as one 0.0002 thick, and by 2, where each has reached the other's
 /// place, as one of 16 x 6 x 2; so for the plate standing on either edge, and for a disc. Just
 /// under half the plate shrinks to what is left, (20 - 2d)(10 - 2d)(2 - 2d), down to 0.00002 thick.
+/// A 20 x 2 x 2 rod's faces pass each other across two of its sizes, a 2 mm cube's across all
+/// three: by 1.1 they came back as 17.8 x 0.2 x 0.2 and 0.2 x 0.2 x 0.2.
 #[test]
 fn a_solid_shrunk_past_its_middle_leaves_nothing() {
     all_fixes();
@@ -19185,6 +19187,15 @@ fn a_solid_shrunk_past_its_middle_leaves_nothing() {
     assert!(rel(volume(&x), want) < 1e-9, "{} vs {want}", volume(&x));
     for d in [1.1, 1.5] {
         assert_eq!(offset_solid(&disc(), -d, true), Err(Error::Empty), "{d}");
+    }
+    for size in [[20.0, 2.0, 2.0], [2.0; 3]] {
+        let x = make_box([0.0; 3], size).unwrap();
+        assert_eq!(offset_solid(&x, -1.1, true), Err(Error::Empty), "{size:?}");
+        let whole: f64 = size.iter().product();
+        assert!(
+            rel(volume(&x), whole) < 1e-12,
+            "a refused body is as it was"
+        );
     }
 }
 
@@ -19255,6 +19266,52 @@ fn a_thick_block_under_a_thin_rib_keeps_its_inset() {
     let under = 1.5 - (0.5 * 1.25_f64.sqrt() + 1.125 * (2.0_f64 / 3.0).asin());
     let want = 17.0 * 17.0 * 7.0 + 2.0 * 17.0 * under;
     assert!(rel(volume(&x), want) < 1e-6, "{} vs {want}", volume(&x));
+    assert!(x.check(crate::CheckLevel::All).unwrap().is_valid());
+}
+
+/// solidcraft#39494 (from sadgit's fix of it): a 40 x 40 x 2 plate with a 20 x 20 boss through it
+/// to z = 20, shrunk 1.5 rounded: the plate goes all round and the boss stays. At `s` below the
+/// plate's top the boss's inset is a square of half width 10 - sqrt(1.5^2 - s^2), 1.5 from the
+/// edges at the boss's foot, for s from 0 to 0.5 (its floor, z = 1.5); above it is 17 x 17 to
+/// z = 18.5. 4913.9637 in all, as 0.72.0 makes it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_thick_boss_stays_when_the_thin_plate_round_it_goes() {
+    all_fixes();
+    let x = crate::boolean::boolean(
+        make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 2.0]).unwrap(),
+        make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 20.0]).unwrap(),
+        crate::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    offset_solid(&x, -1.5, true).unwrap();
+    // the integral of sqrt(1.5^2 - s^2) from 0 to 0.5
+    let root = 0.5 * (0.5 * 2.0_f64.sqrt() + 2.25 * (1.0_f64 / 3.0).asin());
+    // and of the square's area, 4 (10 - sqrt(1.5^2 - s^2))^2
+    let foot = 4.0 * (102.25 * 0.5 - 20.0 * root - 0.125 / 3.0);
+    let want = foot + 17.0 * 17.0 * 16.5;
+    assert!(rel(volume(&x), want) < 1e-9, "{} vs {want}", volume(&x));
+    x.check_solid().unwrap();
+}
+
+/// solidcraft#39494 (sadgit's check): two 20 mm cubes joined by a neck 2 x 2 across and 10 long,
+/// shrunk 1.5 with sharp edges: the neck, thinner than two insets both ways, leaves nothing, and
+/// the cubes their 17 mm cubes, 2 x 17^3 = 9826, as 0.72.0 makes it.
+#[test]
+fn two_cubes_shrunk_past_the_thin_neck_between_them_stay() {
+    all_fixes();
+    let union = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let cube = |x: f64| make_box([x, 0.0, 0.0], [20.0; 3]).unwrap();
+    let neck = make_box([20.0, 9.0, 9.0], [10.0, 2.0, 2.0]).unwrap();
+    let x = union(union(cube(0.0), neck), cube(30.0));
+    assert!(rel(volume(&x), 16_040.0) < 1e-9, "{}", volume(&x));
+    offset_solid(&x, -1.5, false).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(rel(volume(&x), 9826.0) < 1e-9, "{} vs 9826", volume(&x));
     assert!(x.check(crate::CheckLevel::All).unwrap().is_valid());
 }
 
