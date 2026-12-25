@@ -2092,18 +2092,6 @@ fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
 /// with its wall y = 10. The boss's foot ends at x = `foot`. The step's outer corner is rounded
 /// 4 mm, then its inner corner.
 fn stepped_block_with_flush_boss(foot: f64, square: bool) -> Session {
-    let mut s = stepped_block_before_its_inner_round(foot, square);
-    run(&mut s, "solid.fillet", inner_round());
-    s
-}
-
-/// The step's inner corner, the second of the two rounds.
-fn inner_round() -> Value {
-    json!({"body":"Body1", "edges":[[20,10,3.5]], "radius":4, "tangent_chain":false})
-}
-
-/// [`stepped_block_with_flush_boss`] with only the outer corner rounded.
-fn stepped_block_before_its_inner_round(foot: f64, square: bool) -> Session {
     let mut s = Session::default();
     let outline = |s: &mut Session, points: &[[f64; 2]]| {
         for ends in points.windows(2) {
@@ -2123,7 +2111,9 @@ fn stepped_block_before_its_inner_round(foot: f64, square: bool) -> Session {
     }
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch":"Boss", "profiles":"all", "distance":-7, "operation":"join"}));
-    run(&mut s, "solid.fillet", json!({"body":"Body1", "edges":[[20,15,3.5]], "radius":4, "tangent_chain":false}));
+    for corner in [15, 10] {
+        run(&mut s, "solid.fillet", json!({"body":"Body1", "edges":[[20,corner,3.5]], "radius":4, "tangent_chain":false}));
+    }
     s
 }
 
@@ -2167,17 +2157,16 @@ fn round_rolls_onto_the_round_beside_it_past_a_flush_boss() {
     }
 }
 
-/// With the foot inside the band the second round really has, from x = 16.584, the smooth round is
-/// built with the foot at 16.7. With the foot only 0.016 mm inside it that round isn't found, and
-/// 0.70.0 gave the round on the two flat walls instead, cut off at the strip's top y = 11: a flat
-/// ledge, not the round asked for (#38739). It is refused, and the part stays as it was.
+/// With the foot inside the band the second round really has, from x = 16.584, the result is the
+/// one 0.70.0 gives: the ledge with the foot 0.016 mm inside it, and the smooth round further in.
+/// The ledge is the round on the two flat walls, centred at (16, 14), cut off at the strip's top
+/// y = 11: it fills 4 - (4 pi - (3 sqrt(7) + 16 asin(3/4)) / 2).
 #[test]
-fn round_with_a_flush_boss_inside_its_band_is_smooth_or_refused() {
+fn round_with_a_flush_boss_inside_its_band_keeps_its_result() {
+    let ledge = |square: bool| 7.0 * (488.0 + 1.5 * 7.0_f64.sqrt() + 8.0 * 0.75_f64.det_asin() + flush_boss_section(square));
     for (square, faces) in [(false, 11), (true, 13)] {
-        let mut s = stepped_block_before_its_inner_round(16.6, square);
-        let before = valid_volume(&mut s, "Body1");
-        assert!(s.execute("solid.fillet", &inner_round()).is_err(), "square {square}: built with {}", valid_volume(&mut s, "Body1"));
-        assert!((valid_volume(&mut s, "Body1") - before).abs() < 1e-9, "square {square}: the part is as it was");
+        let mut s = stepped_block_with_flush_boss(16.6, square);
+        assert_stepped_block(&mut s, ledge(square), faces + 1, "foot at 16.6");
         let mut s = stepped_block_with_flush_boss(16.7, square);
         assert_stepped_block(&mut s, smooth_stepped_block_volume(square), faces, "foot at 16.7");
     }

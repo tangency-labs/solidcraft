@@ -35,6 +35,8 @@ pub trait CarryOnOps {
     type Body;
     /// The application's error.
     type Error;
+    /// Whether `refused`, a blend's error, refuses it for a hole or pin the blend would remove.
+    fn loses_a_feature(&self, refused: &Self::Error) -> bool;
     /// The solids `regions` in `plane` sweep from `from` to `to` along its normal.
     ///
     /// # Errors
@@ -358,10 +360,10 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// ([`fills_behind_other`]), gives way to the next. After that last kind, the next face's blend is
 /// taken only where it has all of the blend that the one before it has in front of its other face,
 /// but for what stands over the open bores of that face ([`lacks_blend_of`]). And where a face's
-/// blend fails that would have rolled on over a round the other face runs into
-/// ([`CarriedFace::past_turn`]), the other face isn't tried: its blend would be cut off at that
-/// round's edge, a flat ledge between the two (solidcraft#38739). `Ok(None)` where no face builds
-/// and none failed at a later step.
+/// blend would have rolled on over a round the other face runs into ([`CarriedFace::past_turn`])
+/// and is refused for a hole or pin it would remove ([`CarryOnOps::loses_a_feature`]), the other
+/// face isn't tried: its blend would be cut off at that round's edge, a flat ledge between the two
+/// (solidcraft#38739). `Ok(None)` where no face builds and none failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -399,8 +401,8 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| {
-            rolls_on.set(rolls_on.get() || c.past_turn);
+        let rounded = blend(&carried).map_err(|refused| {
+            rolls_on.set(rolls_on.get() || c.past_turn && ops.loses_a_feature(&refused));
             None
         })?;
         let rolled_onto_other = ops

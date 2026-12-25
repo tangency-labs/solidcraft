@@ -912,6 +912,10 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     type Body = Body;
     type Error = KernelError;
 
+    fn loses_a_feature(&self, refused: &KernelError) -> bool {
+        crate::failure::code_for(refused).as_ref().is_some_and(crate::failure::round_loses_a_feature)
+    }
+
     fn extrude(&self, plane: &solidcore_record::Plane, regions: &[solidcore_record::Region2], from: f64, to: f64) -> Result<Vec<Body>> {
         crate::build::extrude(plane, regions, from, to)
     }
