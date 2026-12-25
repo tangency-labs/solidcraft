@@ -327,11 +327,11 @@ fn a_distance_from_a_construction_line_toggles_to_a_diameter() {
     assert!(s.execute("sketch.toggle_diameter", &json!({"constraint": id2})).is_err());
 }
 
-/// #22916: a dimension to a construction line or an axis becomes a diameter when its text is
-/// placed across that line from what it measures, and stays a distance on the near side or
-/// without text; an ordinary line never does.
+/// #22916: a dimension to a construction line becomes a diameter when its text is placed across
+/// that line from what it measures, and stays a distance on the near side or without text. To an
+/// ordinary line or an axis it is a distance wherever the text goes.
 #[test]
-fn text_placed_across_a_construction_line_or_axis_makes_a_diameter() {
+fn text_placed_across_a_construction_line_makes_a_diameter() {
     let kind = |s: &Session, entities: serde_json::Value, at: Option<[f64; 2]>| {
         let mut p = json!({"entities": entities});
         if let Some(at) = at {
@@ -352,7 +352,11 @@ fn text_placed_across_a_construction_line_or_axis_makes_a_diameter() {
         (json!([cons, "rim"]), across, true),
         (json!(["rim", cons]), None, false),
         (json!(["rim", {"axis": "Y"}]), near, false),
-        (json!(["rim", {"axis": "Y"}]), across, true),
+        (json!(["rim", {"axis": "Y"}]), across, false),
+        (json!(["rim", "y"]), across, false),
+        (json!([edge, {"axis": "Y"}]), Some([-6.0, 60.0]), false),
+        (json!([edge, "y"]), Some([-6.0, 60.0]), false),
+        (json!(["y", edge]), Some([-6.0, 60.0]), false),
         (json!([cons, edge]), Some([-6.0, 60.0]), true),
         (json!([edge, cons]), Some([-6.0, 60.0]), true),
         (json!([cons, edge]), Some([9.0, 60.0]), false),
@@ -364,6 +368,14 @@ fn text_placed_across_a_construction_line_or_axis_makes_a_diameter() {
     // Asked for plainly, it stays a distance wherever the text goes.
     let d = run(&mut s, "sketch.dimension", json!({"entities": ["rim", cons], "type": "distance", "text_at": [-6, 20]}));
     assert_ne!(d["type"], "LinearDiameterDimension", "{d}");
+    // A line dimensioned to an axis with the text across it is still held parallel to the axis.
+    let parallels = |s: &Session| sketch(s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Parallel { .. })).count();
+    for axis in [json!({"axis": "Y"}), json!("y")] {
+        let mut scratch = s.scratch();
+        let before = parallels(&scratch);
+        run(&mut scratch, "sketch.dimension", json!({"entities": [edge, axis], "text_at": [-6, 60]}));
+        assert_eq!(parallels(&scratch), before + 1, "{axis}");
+    }
 }
 
 #[test]
