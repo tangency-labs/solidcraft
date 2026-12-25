@@ -15871,8 +15871,7 @@ fn absorb_sheet_cuts(
         _ => None,
     };
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref(), sides.as_ref())? {
-        // The body of a sheet whose side was moved stays as its features leave it, the moved end one
-        // face: the sheet follows for the flat pattern alone, where it is the same solid. A cut it
+        // A sheet whose side was moved follows its body only where it is the same solid. A cut it
         // would hold as another shape (a leaning hole, which a sheet has square to it) it doesn't take.
         let stays = after.surface_sheets.get(i).is_some_and(|sk| sk.side_moved)
             || matches!(&absorbed, crate::sheet_surface_cuts::Absorbed::Read(read) if read.0.side_moved);
@@ -15909,7 +15908,13 @@ fn absorb_sheet_cuts(
         if let Some(flat) = letters.as_ref().and_then(|(plane, regions)| sk.flat_of(plane, regions)) {
             sk.labels.extend(flat);
         }
-        if stays {
+        // Built from the sheet, the end of a bend that was moved is in pieces, one per panel and bend:
+        // there the body stays as its features leave it, the end one face, and the sheet follows for
+        // the flat pattern alone. Where the build has the body's faces and names each (a side of one
+        // panel was moved), it is the body, as after a cut.
+        let faces = |st: &ModelState| st.body(&sk.body).map(|b| b.body.face_count());
+        let named = before.surface_sheets.iter().find(|s| s.body == sk.body).map(|s| s.parts.len());
+        if stays && (faces(after) != Some(built.face_count()) || named != faces(before)) {
             // What the sheet says of the faces of a body built from it is not this body's.
             sk.parts.clear();
             after.surface_sheets.set(i, sk);
