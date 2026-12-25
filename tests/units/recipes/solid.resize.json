@@ -1,0 +1,81 @@
+[
+  {
+    "after": [
+      {
+        "command": "solid.move",
+        "params": {
+          "angle": "45 deg",
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "bodies": [
+            "A"
+          ],
+          "origin": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "call": {
+      "command": "solid.resize",
+      "params": {
+        "face": [
+          100.856051,
+          0.743949,
+          12.7
+        ],
+        "value": "$V"
+      }
+    },
+    "field": ".value",
+    "note": "sets a 0.1 in round on the vertical corner edge from a point on it, then reads the x max of the body turned 45 deg about Z, as the solid.fillet .radius recipe does",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 69.211793,
+        "text": 69.211793,
+        "unit": 69.211793
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "2 in"
+        }
+      },
+      {
+        "command": "solid.fillet",
+        "params": {
+          "edges": [
+            [
+              101.6,
+              0,
+              12.7
+            ]
+          ],
+          "radius": "0.1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

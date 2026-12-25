@@ -1,0 +1,58 @@
+{
+  "en": {
+    "cmd.solid_resize": "Resize",
+    "help.solid.resize": "Sets the size of a fillet, chamfer, hole or pattern from one of its faces: its radius, distance, diameter or count. Use it to change a feature's size without finding it in the timeline.",
+    "ui.resize_title": "RESIZE",
+    "ui.resize_size": "Size",
+    "ui.resize_no_size": "This face has no size Resize changes. Pick a face of a fillet, chamfer, hole or pattern."
+  },
+  "ar": {
+    "cmd.solid_resize": "تغيير المقاس",
+    "help.solid.resize": "يضبط مقاس التقويس أو الشطف أو الثقب أو النمط من أحد أوجهه: نصف القطر أو المسافة أو القطر أو العدد. استخدمه لتغيير مقاس ميزة دون البحث عنها في الخط الزمني.",
+    "ui.resize_title": "تغيير المقاس",
+    "ui.resize_size": "المقاس",
+    "ui.resize_no_size": "لا يملك هذا الوجه مقاسًا يغيّره تغيير المقاس. اختر وجهًا لتقويس أو شطف أو ثقب أو نمط."
+  },
+  "de": {
+    "cmd.solid_resize": "Größe ändern",
+    "help.solid.resize": "Legt die Größe einer Verrundung, einer Fase, einer Bohrung oder eines Musters über eine ihrer Flächen fest: Radius, Abstand, Durchmesser oder Anzahl. So ändern Sie die Größe eines Features, ohne es in der Zeitleiste zu suchen.",
+    "ui.resize_title": "GRÖSSE ÄNDERN",
+    "ui.resize_size": "Größe",
+    "ui.resize_no_size": "Diese Fläche hat keine Größe, die „Größe ändern“ setzt. Wählen Sie eine Fläche einer Verrundung, Fase, Bohrung oder eines Musters."
+  },
+  "he": {
+    "cmd.solid_resize": "שינוי גודל",
+    "help.solid.resize": "קובע את הגודל של עיגול פינה, פאזה, חור או מערך מאחת הפאות שלו: רדיוס, מרחק, קוטר או מספר עותקים. השתמשו בו כדי לשנות גודל של תכונה בלי לחפש אותה בציר הזמן.",
+    "ui.resize_title": "שינוי גודל",
+    "ui.resize_size": "גודל",
+    "ui.resize_no_size": "לפאה הזו אין גודל ששינוי גודל משנה. בחרו פאה של עיגול פינה, פאזה, חור או מערך."
+  },
+  "ja": {
+    "cmd.solid_resize": "サイズ変更",
+    "help.solid.resize": "フィレット、面取り、穴、パターンの面から、その半径、距離、直径、個数を設定します。タイムラインでフィーチャーを探さずにサイズを変えるときに使います。",
+    "ui.resize_title": "サイズ変更",
+    "ui.resize_size": "サイズ",
+    "ui.resize_no_size": "この面には、サイズ変更で変えられるサイズがありません。フィレット、面取り、穴、パターンの面を選んでください。"
+  },
+  "ko": {
+    "cmd.solid_resize": "크기 변경",
+    "help.solid.resize": "필렛, 모따기, 구멍 또는 패턴의 면에서 반지름, 거리, 지름 또는 개수를 설정합니다. 타임라인에서 피처를 찾지 않고 크기를 바꿀 때 사용합니다.",
+    "ui.resize_title": "크기 변경",
+    "ui.resize_size": "크기",
+    "ui.resize_no_size": "이 면에는 크기 변경으로 바꿀 크기가 없습니다. 필렛, 모따기, 구멍 또는 패턴의 면을 선택하세요."
+  },
+  "vi": {
+    "cmd.solid_resize": "Đổi kích thước",
+    "help.solid.resize": "Đặt kích thước của bo tròn mép, vát mép, lỗ hoặc mảng từ một mặt của nó: bán kính, khoảng cách, đường kính hoặc số lượng. Dùng để đổi kích thước một tính năng mà không cần tìm nó trên dòng thời gian.",
+    "ui.resize_title": "ĐỔI KÍCH THƯỚC",
+    "ui.resize_size": "Kích thước",
+    "ui.resize_no_size": "Mặt này không có kích thước để Đổi kích thước thay đổi. Hãy chọn một mặt của bo tròn mép, vát mép, lỗ hoặc mảng."
+  },
+  "zh": {
+    "cmd.solid_resize": "调整尺寸",
+    "help.solid.resize": "从圆角、倒角、孔或阵列的一个面设置其半径、距离、直径或数量。用它更改特征的尺寸，无需在时间线中查找该特征。",
+    "ui.resize_title": "调整尺寸",
+    "ui.resize_size": "尺寸",
+    "ui.resize_no_size": "此面没有可由“调整尺寸”更改的尺寸。请选择圆角、倒角、孔或阵列的面。"
+  }
+}

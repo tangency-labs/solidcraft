@@ -665,6 +665,7 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
                 label: "Faces",
                 ids: &[
                     "solid.press_pull",
+                    "solid.resize",
                     "solid.draft",
                     "solid.offset_face",
                     "solid.transform_face",
@@ -1904,6 +1905,7 @@ mod tests {
                 "solid.chamfer",
                 "solid.vertex_chamfer",
                 "solid.press_pull",
+                "solid.resize",
                 "solid.draft",
                 "solid.offset_face",
                 "solid.transform_face",

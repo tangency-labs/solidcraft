@@ -330,6 +330,7 @@ render_pick_up	false
 render_scene	false
 reorder	false
 replace_face	false
+resize	false
 rest	false
 restore	false
 revert	false

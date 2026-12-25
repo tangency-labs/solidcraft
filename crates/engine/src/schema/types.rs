@@ -108,6 +108,13 @@ expr_type!(
     "NumberExpr",
     "A number with no unit, or an expression such as \"k / 2\"."
 );
+expr_type!(
+    /// A size Resize sets: a length for a fillet, chamfer or hole (a number in the design's length
+    /// unit, or an expression such as `"6 mm"`), or a whole number for a pattern's count.
+    SizeExpr,
+    "SizeExpr",
+    "A length (a number in the design's length unit, or an expression such as \"6 mm\"), or a pattern's count."
+);
 
 /// Scale's `factors`: three factors, along X, Y and Z, each a [`NumberExpr`]. The handler takes
 /// any three values, reading an item that isn't text as its JSON text (`true`, `null`), and

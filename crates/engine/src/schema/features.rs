@@ -21,7 +21,7 @@ use super::types::{
     DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
     FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
     OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
-    SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    SizeExpr, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -1609,6 +1609,49 @@ pub enum PressPullResult {
     Feature(Box<FilletResult>),
     /// An existing fillet or chamfer changed size.
     Edited(PressPullEdit),
+}
+
+/// Resize the feature behind a face: a fillet's radius, a chamfer's distance or a hole's diameter
+/// is set to `value`. A face of a pattern's copy, or of a feature a pattern copies, sets that
+/// pattern's count when `what` asks for it. Any other face is refused, naming what made it. One
+/// undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ResizeParams {
+    /// A point on the face.
+    pub face: Point3,
+    /// The value to set (not a change): a length, or a whole number for a count.
+    pub value: SizeExpr,
+    /// The size to set: `radius`, `distance`, `diameter`, `count`, `count1` or `count2`. Default:
+    /// the size of the face's own feature.
+    #[serde(default)]
+    pub what: Option<String>,
+    /// The body the face is on. Default: found from the point.
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// What `solid.resize` returns: the feature it edited and the size before and after.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ResizeResult {
+    /// The edited feature's id.
+    pub feature: u64,
+    /// The edited feature's name.
+    pub edited: String,
+    /// The size that changed: `radius`, `distance`, `diameter`, `count`, `count1` or `count2`.
+    pub field: String,
+    /// The size before, as an expression.
+    pub old: String,
+    /// The size after, as an expression.
+    pub new: String,
+    /// How many features were evaluated again.
+    pub recomputed: Option<usize>,
+    /// How many features were restored from earlier results.
+    pub restored: Option<usize>,
+    /// Features that worked before the change and now fail, as Edit Feature names them. Empty
+    /// when there are none.
+    #[serde(default)]
+    pub failing: Vec<super::edit::FailingFeature>,
 }
 
 /// A fillet corner set back.
