@@ -9034,12 +9034,21 @@ pub(super) struct AffineCurveEndpoints {
 /// parameter satisfies `|s(t)| <= (m + 2 d_m) / (1 - alpha)` where `m = max(|s(lo)|, |s(hi)|)`,
 /// `d_m = max(ds(lo), ds(hi))`, and `alpha = gamma_8 * (1 + gamma_2)`. Hence every coordinate's
 /// evaluation error over `[lo, hi]` is bounded by `(1 + 32 * EPSILON) * max(e_lo[k], e_hi[k])`.
-fn affine_line_endpoints(
+fn affine_line_endpoints(l: &Line, range: [f64; 2], is_2d: bool) -> Option<AffineCurveEndpoints> {
+    if !l.is_bounded() {
+        return None;
+    }
+    affine_any_line_endpoints(l, range, is_2d)
+}
+
+/// [`affine_line_endpoints`] of any line, an unbounded one too (an imported straight edge's):
+/// its STEP parameter is `t` or `-t`, exactly, so the bound holds with `d_m = 0`.
+fn affine_any_line_endpoints(
     l: &Line,
     [lo, hi]: [f64; 2],
     is_2d: bool,
 ) -> Option<AffineCurveEndpoints> {
-    if !(lo.is_finite() && hi.is_finite() && lo < hi && l.is_bounded()) {
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
         return None;
     }
     let dom = l.natural_interval();
@@ -9242,6 +9251,45 @@ fn affine_curve_endpoints(
     }
 }
 
+/// A gap `sup |C(t) - S(W(t))|` known from its closed form: no less than `least`, the distance
+/// at an end of the range, and proved at most `most`.
+///
+/// Every bound [`trim_image_gap_bound_within`] can give for the same pair is at least `least`
+/// too: it bounds `|C(ψ(s)) - S(W(s))|` for a `ψ` that keeps the range's ends
+/// ([`reparametrisation`]), so it counts the distance there whatever `ψ` does between them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GapEnclosure {
+    pub(crate) least: f64,
+    pub(crate) most: f64,
+}
+
+impl GapEnclosure {
+    /// The length of a difference enclosed by `v`.
+    fn of(v: V3<Ivl>) -> Option<Self> {
+        let (least, most) = (norm_lower(v)?, norm_upper(v)?);
+        most.is_finite().then_some(Self { least, most })
+    }
+
+    /// The larger of the gaps at a range's two ends; `None` where either is not enclosed.
+    fn larger(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        let (a, b) = (a?, b?);
+        Some(Self {
+            least: a.least.max(b.least),
+            most: a.most.max(b.most),
+        })
+    }
+
+    /// Whether an edge's raise to `2 * distance` stands whatever a bisection asked for a bound at
+    /// most `enough` gives: the raise covers the gap, no bound is within `enough`, and none is
+    /// below `distance` by more than a piece's closing ([`CLOSE_RELATIVE`]), which is no
+    /// smaller distance.
+    pub(crate) fn keeps_raise(&self, distance: f64, enough: f64) -> bool {
+        self.least > enough
+            && self.most <= 2.0 * distance
+            && distance <= (1.0 + CLOSE_RELATIVE) * self.least
+    }
+}
+
 /// Certified same-parameter (and therefore Hausdorff) gap bound `sup_{t in [lo, hi]}
 /// |C_comp(t) - S_exact(W_comp(t))|` for a [`SurfaceKind::Plane`] and affine `C`, `W`.
 ///
@@ -9256,7 +9304,7 @@ fn plane_affine_gap_from_endpoints(
     c: AffineCurveEndpoints,
     w: AffineCurveEndpoints,
     target: f64,
-) -> Option<f64> {
+) -> Option<GapEnclosure> {
     use crate::nurbs::b_spline_surface::BSplineSurfaceForm;
     use crate::surface::surface::SurfaceKind;
 
@@ -9368,24 +9416,18 @@ fn plane_affine_gap_from_endpoints(
     };
 
     // Fast zero-allocation interval pass.
-    let fast_end = |c_ex: V3<Ivl>, u: Ivl, v: Ivl| -> Option<f64> {
+    let fast_end = |c_ex: V3<Ivl>, u: Ivl, v: Ivl| -> Option<GapEnclosure> {
         let c_comp = plus(c_ex, c_err_box);
         let on_plane = plus(o, plus(scaled(x, u * sx), scaled(y, v * sy)));
-        norm_upper(minus(c_comp, on_plane))
+        GapEnclosure::of(minus(c_comp, on_plane))
     };
-    let fast_bound = match (
+    let fast = GapEnclosure::larger(
         fast_end(c.exact[0], u_comp[0], v_comp[0]),
         fast_end(c.exact[1], u_comp[1], v_comp[1]),
-    ) {
-        (Some(d0), Some(d1)) => {
-            let b = d0.max(d1);
-            b.is_finite().then_some(b)
-        }
-        _ => None,
-    };
-    if let Some(b) = fast_bound {
-        if b <= target {
-            return Some(b);
+    );
+    if let Some(g) = fast {
+        if g.most <= target {
+            return Some(g);
         }
     }
 
@@ -9402,7 +9444,7 @@ fn plane_affine_gap_from_endpoints(
             }
         }
     };
-    let exact_end = |c_ex: V3<Ivl>, w_ex: V3<Ivl>| -> Option<f64> {
+    let exact_end = |c_ex: V3<Ivl>, w_ex: V3<Ivl>| -> Option<GapEnclosure> {
         let cm = [mid(c_ex.x), mid(c_ex.y), mid(c_ex.z)];
         let wm = [mid(w_ex.x), mid(w_ex.y)];
         let base = exact_corner_offset([cm[0], cm[1], cm[2], 1.0], pos, wm, [scale.x, scale.y])?;
@@ -9420,23 +9462,18 @@ fn plane_affine_gap_from_endpoints(
         let du = (w_ex.x - Ivl::from(wm[0])) + wu_err;
         let dv = (w_ex.y - Ivl::from(wm[1])) + wv_err;
         let diff = minus(plus(base, dc), plus(scaled(x, du * sx), scaled(y, dv * sy)));
-        norm_upper(diff)
+        GapEnclosure::of(diff)
     };
-    let exact_bound = match (
+    let exact = GapEnclosure::larger(
         exact_end(c.exact[0], w.exact[0]),
         exact_end(c.exact[1], w.exact[1]),
-    ) {
-        (Some(d0), Some(d1)) => {
-            let b = d0.max(d1);
-            b.is_finite().then_some(b)
-        }
-        _ => None,
-    };
-    match (fast_bound, exact_bound) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+    );
+    match (fast, exact) {
+        (Some(a), Some(b)) => Some(GapEnclosure {
+            least: a.least.max(b.least),
+            most: a.most.min(b.most),
+        }),
+        (a, b) => a.or(b),
     }
 }
 
@@ -9455,7 +9492,7 @@ pub(crate) fn analytic_affine_trim_gap_bound(
         SurfaceKind::Plane(_) => {
             let c = affine_curve_endpoints(curve, range, false)?;
             let w = affine_curve_endpoints(uv, range, true)?;
-            plane_affine_gap_from_endpoints(surface, c, w, target)
+            plane_affine_gap_from_endpoints(surface, c, w, target).map(|g| g.most)
         }
         SurfaceKind::Cone(_) => {
             let c = affine_curve_endpoints(curve, range, false)?;
@@ -9485,7 +9522,76 @@ pub(crate) fn plane_affine_trim_gap_bound(
     }
     let c = affine_curve_endpoints(curve, range, false)?;
     let w = affine_curve_endpoints(uv, range, true)?;
-    plane_affine_gap_from_endpoints(surface, c, w, target)
+    plane_affine_gap_from_endpoints(surface, c, w, target).map(|g| g.most)
+}
+
+/// The gap of a trim pair whose closed form also gives where it is largest, an end of `range`:
+///
+/// - a straight `curve` and a straight trim on a plane: the difference of the two is affine in
+///   their parameter, so its length is convex ([`plane_affine_gap_from_endpoints`]);
+/// - a trim whose image has the curve's own structure ([`structured_pair_bound`]), where the
+///   gap at an end reaches that bound: a circle parallel to its plane.
+///
+/// `None` for any other pair.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+pub(crate) fn closed_trim_gap(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv: &Curve,
+    range: [f64; 2],
+) -> Result<Option<GapEnclosure>> {
+    if !matches!(
+        surface.kind(),
+        crate::surface::surface::SurfaceKind::Plane(_)
+    ) {
+        return Ok(None);
+    }
+    k.check_cancelled(OP)?;
+    let c = match curve.kind() {
+        crate::curve::curve::CurveKind::Line(l) => affine_any_line_endpoints(l, range, false),
+        _ => affine_curve_endpoints(curve, range, false),
+    };
+    if let (Some(c), Some(w)) = (c, affine_curve_endpoints(uv, range, true)) {
+        return Ok(plane_affine_gap_from_endpoints(surface, c, w, 0.0));
+    }
+    let Some(p) = TrimPair::of(k, surface, curve, uv, range)? else {
+        return Ok(None);
+    };
+    let Some(off) = net_to_surface_bound_within(k, surface, &p.net.net, nurbs_uv_box(&p.wn))?
+    else {
+        return Ok(None);
+    };
+    let bound = structured_pair_bound(k, &p.cn, p.c_slack, &p.wn, &p.net, range, false, || {
+        Ok(Some(off))
+    })?;
+    let Some(most) = bound else {
+        return Ok(None);
+    };
+    let end = |t: f64| -> Result<Option<GapEnclosure>> {
+        let c = curve_derivs_over(&p.cn, Ivl::from(t), 0, None)?;
+        let w = curve_derivs_over(&p.wn, Ivl::from(t), 0, None)?;
+        let Some(&c0) = c.first() else {
+            return Ok(None);
+        };
+        Ok(GapEnclosure::of(minus(
+            c0,
+            p.net.partials(&w, 0, 0)?.0.at(0, 0),
+        )))
+    };
+    let ends = (
+        crate::error::ignored(end(range[0]))?.flatten(),
+        crate::error::ignored(end(range[1]))?.flatten(),
+    );
+    Ok(GapEnclosure::larger(ends.0, ends.1).map(|g| GapEnclosure {
+        least: (Ivl::from(g.least) - Ivl::from(p.c_slack) - Ivl::from(off))
+            .lo
+            .max(0.0),
+        most,
+    }))
 }
 
 /// [`plane_affine_trim_gap_bound`] specialised for a UV [`Line`] trim (`line_trim_bound` /
@@ -9506,7 +9612,7 @@ pub(crate) fn plane_affine_line_trim_gap_bound(
     }
     let c = affine_curve_endpoints(curve, range, false)?;
     let w = affine_line_endpoints(uv, range, true)?;
-    plane_affine_gap_from_endpoints(surface, c, w, target)
+    plane_affine_gap_from_endpoints(surface, c, w, target).map(|g| g.most)
 }
 
 /// [`trim_image_gap_bound_within`] for `cover_moved_edge`'s structure-changed fallback so its

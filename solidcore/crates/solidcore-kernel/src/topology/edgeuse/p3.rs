@@ -3046,9 +3046,19 @@ pub fn trim_raise_distance(
         .close_trim_proofs_at_largest_gap
         .get()
         .then_some(crate::query::curve_surface_gap::MAX_PIECES);
-    let bound_at = |enough| match trim.kind() {
-        CurveKind::Line(line) => line_trim_bound(k, b, eu, line, fit, [enough, over]),
-        _ => trim_deviation_bound(k, b, eu, trim, fit, [enough, over], budget),
+    // An edge off its plane (#39019): the largest distance lies at an end of a straight edge, or
+    // all along a circle parallel to the plane, so no correspondence and no cut brings a bound
+    // under it. Where upstream's raise covers that distance and is no more than it calls for,
+    // no bound changes the raise, and none is worked out.
+    let closed = closed_trim_gap(k, b, eu, trim)?;
+    let bound_at = |enough| {
+        if closed.is_some_and(|gap| gap.keeps_raise(upstream, enough)) {
+            return Ok(None);
+        }
+        match trim.kind() {
+            CurveKind::Line(line) => line_trim_bound(k, b, eu, line, fit, [enough, over]),
+            _ => trim_deviation_bound(k, b, eu, trim, fit, [enough, over], budget),
+        }
     };
     // Reduce a raise only when the zone it leaves covers the new trim, its rounding,
     // and other trims or untrimmed faces that may rely on the larger zone.
@@ -5619,6 +5629,36 @@ fn plane_affine_line_bound_ref(
             [ivl.min(), ivl.max()],
             target,
         ),
+    )
+}
+
+/// The distance of the trim `trim` of `eu` from its edge where a closed form gives it and
+/// where it is largest ([`crate::query::curve_surface_gap::closed_trim_gap`]: a straight edge
+/// on a plane, or a circle parallel to one); `None` for any other trim.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; the kernel's unported and cancelled statuses.
+fn closed_trim_gap(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+) -> Result<Option<crate::query::curve_surface_gap::GapEnclosure>> {
+    let Some((e, surface)) = trim_pair_surface_ref(b, eu)? else {
+        return Ok(None);
+    };
+    let edge_rec = b.edge(e)?;
+    let Some(curve) = edge_rec.curve.as_ref() else {
+        return Ok(None);
+    };
+    let ivl = edge_rec.interval;
+    crate::query::curve_surface_gap::closed_trim_gap(
+        k,
+        surface,
+        curve,
+        trim,
+        [ivl.min(), ivl.max()],
     )
 }
 
@@ -8977,5 +9017,218 @@ mod tests {
             (0.9e-4..=1.2e-4).contains(&moved_bound),
             "moved trim bound must reflect 1e-4 offset, got {moved_bound:e}"
         );
+    }
+
+    /// A copy of the plane of `f`, its frame moved `lift` along its normal and turned by `turn`
+    /// about its y axis, its parameters scaled by `scale`, over a range past the whole body.
+    fn plane_off(b: &Brep, f: FaceId, lift: f64, turn: f64, scale: Vec2) -> Surface {
+        use crate::geom::extent2d::Extent2d;
+        use crate::surface::surface::SurfaceKind;
+        let SurfaceKind::Plane(plane) = b.face(f).unwrap().surface.as_ref().unwrap().kind() else {
+            panic!("a flat face");
+        };
+        let (at, x, y) = (
+            plane.position().origin(),
+            plane.position().x_axis(),
+            plane.position().y_axis(),
+        );
+        let normal = x.cross(y);
+        Surface::from(crate::surface::plane::Plane::new(
+            at + normal * lift,
+            x * det::cos(turn) + normal * det::sin(turn),
+            y,
+            scale,
+            &Extent2d::from_bounds(-100.0, -100.0, 100.0, 100.0),
+        ))
+    }
+
+    /// The UV line a drop makes of the straight edge of `eu` on its plane, and the larger of
+    /// its ends' distances; `None` for an edge normal to the plane.
+    fn dropped_line(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Option<(Curve, f64)> {
+        use crate::curve::line::{BoundedLineOptions, Line};
+        use crate::surface::surface::SurfaceKind;
+        let rec = b.edge(edge(b, eu).unwrap().unwrap()).unwrap();
+        let f = crate::topology::edgeuse::p1::face(b, eu).unwrap().unwrap();
+        let SurfaceKind::Plane(plane) = b.face(f).unwrap().surface.as_ref().unwrap().kind() else {
+            panic!("a flat face");
+        };
+        let curve = rec.curve.as_ref().unwrap();
+        let ends = [rec.interval.min(), rec.interval.max()].map(|t| {
+            let p = curve.evaluate_point(k, t).unwrap();
+            let uv = plane.project_point_to_uv_domain(p);
+            (uv, plane.evaluate_point(uv).distance(p))
+        });
+        let [(p, dp), (q, dq)] = ends;
+        let along = Vec3::new(q.x - p.x, q.y - p.y, 0.0);
+        if along.length() < 1e-6 {
+            return None;
+        }
+        let mut line = Line::bounded(
+            Point3::new(p.x, p.y, 0.0),
+            along,
+            &Extent1d::from_min_max(0.0, 1.0),
+            &BoundedLineOptions {
+                scale: along.length(),
+                dim: 2,
+                ..BoundedLineOptions::default()
+            },
+        );
+        line.edit_parameterization(&rec.interval).unwrap();
+        Some((Curve::from(line), dp.max(dq)))
+    }
+
+    /// Checks one trim whose drop reported `upstream`: its raise is the one the bisection's
+    /// bound decides, to the last digit (`upstream` where it proves none), and one that keeps
+    /// `upstream` cuts no piece (`k` remembers no bound, so the bisection made here is not what
+    /// spares them). Whether the bisection proved a bound.
+    fn raises_as_bisected(
+        k: &Kernel,
+        b: &mut Brep,
+        eu: EdgeuseId,
+        trim: &Curve,
+        upstream: f64,
+    ) -> bool {
+        assert!(!k.memoize_curve_caches);
+        let e = edge(b, eu).unwrap().unwrap();
+        let tol = b.edge(e).unwrap().tolerance;
+        let fit = fit_tolerance(k, b, e).unwrap();
+        let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+        let within = [0.5 * tol, limit.max(2.0 * upstream)];
+        let bisected = match trim.kind() {
+            CurveKind::Line(l) => line_trim_bound(k, b, eu, l, fit, within),
+            _ => trim_deviation_bound(k, b, eu, trim, fit, within, None),
+        }
+        .unwrap();
+        let gap = closed_trim_gap(k, b, eu, trim).unwrap().expect("a gap");
+        let cut = k.work_counters.trim_bisection_pieces();
+        let raise = trim_raise_distance(k, b, eu, trim, upstream).unwrap();
+        let cut = k.work_counters.trim_bisection_pieces() - cut;
+        if let Some(bound) = bisected {
+            assert!(gap.least <= bound, "{gap:?} {bound:e}");
+            if bound > 2.0 * upstream && within_edge_tolerance_limit(b, bound) {
+                assert_eq!(raise, 0.5 * bound);
+                return true;
+            }
+            assert!(bound >= upstream, "{bound:e} {upstream:e}");
+        }
+        assert_eq!(raise, upstream);
+        assert!(cut == 0 || gap.most > 2.0 * upstream, "{cut} pieces");
+        bisected.is_some()
+    }
+
+    /// #39019: straight edges off their plane, by the same or by different amounts at their
+    /// ends, some nearly normal to it, on planes of plain and scaled parameters, with bounded
+    /// lines and the unbounded ones of an imported file, both ways round, at the body's
+    /// tolerance and at one raised before: each raises its edge as the bisection decides, and
+    /// no piece is cut for it. An upstream distance that says too little is still replaced by
+    /// the bisection's bound.
+    #[test]
+    fn a_straight_edge_off_its_plane_is_raised_as_bisected() {
+        use crate::curve::line::Line;
+        let (mut raised, mut unbounded, mut replaced, mut proved) = (0, 0, 0, 0);
+        for (lift, turn) in [(5e-4, 0.0), (0.0, 1e-4), (-2e-5, 3e-6), (1e-3, 1.5)] {
+            for scale in [Vec2::new(1.0, 1.0), Vec2::new(2.0, 0.25)] {
+                for infinite in [false, true] {
+                    let (mut k, mut b, _, _) = box_with_moved_trim(0.0);
+                    k.memoize_curve_caches = false;
+                    if infinite {
+                        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                            let rec = b.edge_mut(e).unwrap();
+                            let (lo, hi) = (rec.interval.min(), rec.interval.max());
+                            let [p, q] = [lo, hi].map(|t| {
+                                rec.curve.as_ref().unwrap().evaluate_point(&k, t).unwrap()
+                            });
+                            let v = (q - p) / (hi - lo);
+                            // (every other line runs against its parameter)
+                            let line = if i % 2 == 0 {
+                                Line::infinite(p - v * lo, v, 3, false)
+                            } else {
+                                Line::infinite(p - v * lo, v * -1.0, 3, true)
+                            };
+                            assert!(!line.is_bounded());
+                            rec.curve = Some(Curve::from(line));
+                        }
+                    }
+                    let faces: Vec<FaceId> = b.face_list().to_vec();
+                    for f in faces {
+                        let moved = plane_off(&b, f, lift, turn, scale);
+                        b.face_mut(f).unwrap().surface = Some(moved);
+                    }
+                    let uses: Vec<EdgeuseId> = b.edgeuses().ids().collect();
+                    for eu in uses {
+                        if crate::topology::edgeuse::p1::face(&b, eu)
+                            .unwrap()
+                            .is_none()
+                        {
+                            continue;
+                        }
+                        let Some((trim, upstream)) = dropped_line(&k, &b, eu) else {
+                            continue;
+                        };
+                        let e = edge(&b, eu).unwrap().unwrap();
+                        let own = b.edge(e).unwrap().tolerance;
+                        for tol in [own, 1.5 * upstream] {
+                            // (an edge that near its plane raises nothing)
+                            if tol >= 2.0 * upstream {
+                                continue;
+                            }
+                            b.edge_mut(e).unwrap().tolerance = tol;
+                            let bound = raises_as_bisected(&k, &mut b, eu, &trim, upstream);
+                            proved += usize::from(bound);
+                            raised += 1;
+                            unbounded += usize::from(infinite);
+                        }
+                        let small = 0.3 * upstream;
+                        if own < 2.0 * small {
+                            b.edge_mut(e).unwrap().tolerance = own;
+                            raises_as_bisected(&k, &mut b, eu, &trim, small);
+                            replaced += 1;
+                        }
+                        b.edge_mut(e).unwrap().tolerance = own;
+                    }
+                }
+            }
+        }
+        println!("raised {raised}, proved {proved}, unbounded {unbounded}, replaced {replaced}");
+        assert!(proved > 100 && unbounded > 100 && replaced > 100);
+    }
+
+    /// #39019: a cylinder's rims, each shared with the curved wall, their caps' planes moved
+    /// along the axis: a circle parallel to its plane is as far from it all along, so its raise
+    /// needs no piece cut either.
+    #[test]
+    fn a_circle_parallel_to_its_plane_is_raised_as_bisected() {
+        use crate::surface::surface::SurfaceKind;
+        let mut raised = 0;
+        for lift in [5e-4, -2e-5] {
+            let mut k = Kernel::default();
+            let mut b = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                Point3::new(1.0, -2.0, 0.5),
+                3.0,
+                4.0,
+            )
+            .unwrap();
+            k.memoize_curve_caches = false;
+            let uses: Vec<EdgeuseId> = b.edgeuses().ids().collect();
+            for eu in uses {
+                let Some(f) = crate::topology::edgeuse::p1::face(&b, eu).unwrap() else {
+                    continue;
+                };
+                let whole = b.face(f).unwrap().surface.clone().unwrap();
+                let SurfaceKind::Plane(plane) = whole.kind() else {
+                    continue;
+                };
+                let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.clone() else {
+                    continue;
+                };
+                b.face_mut(f).unwrap().surface =
+                    Some(plane_off(&b, f, lift, 0.0, plane.uv_scale()));
+                assert!(raises_as_bisected(&k, &mut b, eu, &trim, lift.abs()));
+                b.face_mut(f).unwrap().surface = Some(whole);
+                raised += 1;
+            }
+        }
+        assert!(raised >= 4, "{raised}");
     }
 }
