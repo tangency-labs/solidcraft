@@ -3001,7 +3001,7 @@ mod tests {
         ];
         assert_eq!(faces[0].kind, QuadricKind::Plane);
         assert_eq!(faces[1].kind, QuadricKind::Cone, "lean {lean:e}");
-        let (sin, cos) = crate::math::det::sin_cos(lean);
+        let (sin, cos) = det::sin_cos(lean);
         let major = foot + height * sin / cos - ball * (1.0 + sin) / cos;
         let middle = axis * (height - ball);
         let inputs = ClassInputs {
