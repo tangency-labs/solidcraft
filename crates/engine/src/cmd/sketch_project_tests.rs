@@ -9828,6 +9828,32 @@ fn a_sketch_from_a_section_lies_on_a_tilted_cut_of_a_moved_part() {
     }
 }
 
+/// #40164: bodies with the same cut share its curves, which follow only the first of them: the
+/// other is told as left out, not as followed. At z = 55, `Twin` is cut in the 30 × 20 mm
+/// rectangle of the part's second placement; its third stands aside and is followed too.
+#[test]
+fn a_sketch_from_a_section_tells_which_of_two_equal_cuts_it_follows() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 50]}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 50]}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 50], "length": 30, "width": 20, "height": 25, "operation": "new", "body_name": "Twin"}));
+    let made = run(&mut s, "sketch.from_section", json!({"plane": {"origin": [0, 0, 55], "normal": [0, 0, 1]}}));
+    assert_areas(&profile_areas(&s, made["sketch"].as_u64().unwrap()), &[600.0, 600.0]);
+    let followed = ids(&made["bodies"]);
+    let [left_out] = &made["skipped"].as_array().unwrap()[..] else { panic!("one body is left out: {made}") };
+    assert_eq!((followed.len(), made["links"].as_array().map(Vec::len)), (2, Some(2)), "{made}");
+    assert!(followed.contains(&"Body1 (Part:3)".to_string()), "{made}");
+    let left_out_name = left_out["body"].as_str().unwrap();
+    assert!(["Body1 (Part:2)", "Twin"].contains(&left_out_name) && !followed.iter().any(|b| b == left_out_name), "{made}");
+    assert!(left_out["reason"].as_str().unwrap().contains("the same as another body's"), "{made}");
+
+    let alone = run(&mut s, "sketch.from_section", json!({"plane": {"origin": [0, 0, 55], "normal": [0, 0, 1]}, "bodies": [left_out_name]}));
+    assert_eq!((ids(&alone["bodies"]), &alone["skipped"]), (vec![left_out_name.to_string()], &json!([])), "it is followed on its own");
+}
+
 /// #17996: a slice is sketched on the plane it is about, a plane needs no section on show, and a
 /// request that names no one plane, or nothing it cuts, is refused and leaves the design alone.
 #[test]
@@ -9845,6 +9871,12 @@ fn a_sketch_from_a_section_needs_one_plane_and_something_to_cut() {
     refused(&mut s, json!({"plane": {"origin": [0, 0, 50], "normal": [0, 0, 1]}, "bodies": ["Bar"]}), "Bar (the plane does not cut it)");
     refused(&mut s, json!({"plane": "XY", "bodies": ["Nobody"]}), "unknown body name");
 
+    // A plane's normal is an axis by its name too, as the schema says.
+    for normal in [json!("Z"), json!([0, 0, 1])] {
+        let made = run(&mut s, "sketch.from_section", json!({"plane": {"origin": [0, 0, 2], "normal": normal}}));
+        assert_areas(&profile_areas(&s, made["sketch"].as_u64().unwrap()), &[200.0]);
+        run(&mut s, "edit.undo", json!({}));
+    }
     run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 8, "slice": 2}));
     let sketch = run(&mut s, "sketch.from_section", json!({}))["sketch"].as_u64().unwrap();
     assert_areas(&profile_areas(&s, sketch), &[50.0]);

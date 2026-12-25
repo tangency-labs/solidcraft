@@ -28,11 +28,12 @@ pub struct SectionSketch {
     /// The new sketch, finished.
     pub sketch: u64,
     pub name: String,
-    /// The bodies whose cut it holds.
+    /// The bodies whose cut it holds and follows.
     pub bodies: Vec<String>,
     /// The links that keep its curves on the bodies, as `sketch.intersect` gives them.
     pub links: Vec<String>,
-    /// The bodies left out, with why. A visible body the plane misses is not one of them.
+    /// The bodies left out, with why: also one whose cut is the same as another's, which the
+    /// sketch follows instead. A visible body the plane misses is not one of them.
     pub skipped: Vec<SectionSketchSkipped>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

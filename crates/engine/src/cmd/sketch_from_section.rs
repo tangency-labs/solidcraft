@@ -17,6 +17,8 @@ const FROM_SECTION: TypedContract<contract::SketchFromSectionParams> = TypedCont
 
 /// How many references one Intersect takes (`sketch_project::run_links`).
 const REFS: usize = 1000;
+/// Why a body is not linked though its cut is in the sketch.
+const SAME_CUT: &str = "its cut is the same as another body's, which the sketch follows";
 /// How far a unit normal may be from an axis to be an origin plane moved along it.
 const SQUARE: f64 = 1e-12;
 
@@ -56,7 +58,7 @@ fn from_section(s: &mut Session, p: &Value) -> Result<Value> {
     if !bodies.is_empty() {
         let sketch = open_sketch(s, &cut, name)?;
         for chunk in bodies.chunks(REFS) {
-            intersect(s, chunk, &mut made, &mut links, &mut skipped)?;
+            intersect(s, sketch, chunk, &mut made, &mut links, &mut skipped)?;
         }
         if !made.is_empty() {
             run(s, "sketch.finish", &json!({}))?;
@@ -175,10 +177,12 @@ fn open_sketch(s: &mut Session, cut: &Plane, name: Option<String>) -> Result<u64
     made.get("sketch").and_then(Value::as_u64).ok_or_else(|| EngineError::Other("the section's sketch was not made".into()))
 }
 
-/// Intersects `bodies` into the open sketch. All at once, else one by one: a body Intersect
-/// refuses is left out with its reason, and the others are drawn.
+/// Intersects `bodies` into the open `sketch`. All at once, else one by one: a body Intersect
+/// refuses is left out with its reason, and the others are drawn. So is one whose cut lies on
+/// another's: Intersect draws those curves once, and they follow the first body only.
 fn intersect(
     s: &mut Session,
+    sketch: u64,
     bodies: &[String],
     made: &mut Vec<String>,
     links: &mut Vec<String>,
@@ -189,8 +193,17 @@ fn intersect(
     let params = json!({"refs": refs, "projection_link": true, "construction": false, "strict_occurrence_references": true});
     match run(s, "sketch.intersect", &params) {
         Ok(reply) => {
-            made.extend(bodies.iter().cloned());
-            links.extend(reply["links"].as_array().into_iter().flatten().filter_map(|l| l["link"].as_str()).map(str::to_string));
+            let new: Vec<String> = reply["links"].as_array().into_iter().flatten().filter_map(|l| l["link"].as_str()).map(str::to_string).collect();
+            let all = new.len() == bodies.len();
+            links.extend(new);
+            let sk = super::sketch_store::read(&s.doc, sketch)?;
+            for body in bodies {
+                if all || super::sketch_project::links_body(s, sk, body) {
+                    made.push(body.clone());
+                } else {
+                    skipped.push(contract::SectionSketchSkipped { body: body.clone(), reason: SAME_CUT.into() });
+                }
+            }
         }
         Err(_) if stopped() => return Err(EngineError::Cancelled(CMD.into())),
         Err(e) if bodies.len() == 1 => {
@@ -198,7 +211,7 @@ fn intersect(
         }
         Err(_) => {
             for body in bodies.chunks(1) {
-                intersect(s, body, made, links, skipped)?;
+                intersect(s, sketch, body, made, links, skipped)?;
             }
         }
     }

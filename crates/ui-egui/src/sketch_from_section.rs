@@ -1,6 +1,7 @@
 //! Create Sketch from Section (#17996) in the window: a button in the Section Analysis dialog and
 //! an entry in the menu of a cut face. Both run `sketch.from_section`, on the plane on show there
-//! and with the selected bodies, or every visible one when none is selected.
+//! and with the selected bodies, or every visible one when none is selected. It is computed beside
+//! the window ([`crate::deferred`]): cutting every body of a large design takes a while.
 
 use serde_json::{Value, json};
 use solidcraft_engine::SectionPlane;
@@ -11,7 +12,7 @@ use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::Field;
 use crate::ui_kit::Item;
 
-const CMD: &str = "sketch.from_section";
+pub(crate) const CMD: &str = "sketch.from_section";
 const LABEL: &str = "Create Sketch from Section";
 
 /// The entry of a cut face's menu: a sketch on the cut `on`, the one under the pointer (of a
@@ -40,11 +41,27 @@ fn params(on: SectionPlane, bodies: Vec<String>) -> Value {
     p
 }
 
-/// Makes the sketch and says what it holds, and which bodies were left out.
+/// Whether a sketch asked for is still computing, or waits its turn.
+fn computing(app: &SolveApp) -> bool {
+    app.deferred.as_ref().is_some_and(|job| job.command.0 == CMD) || app.deferred_queue.iter().any(|(id, _, _)| id == CMD)
+}
+
+/// Makes the sketch. Asked for again while it computes, it is made once.
 pub(crate) fn run(app: &mut SolveApp, params: Value) {
-    let reply = match app.run(CMD, params) {
+    if computing(app) {
+        return;
+    }
+    let made = app.run_heavy(CMD, params);
+    if !computing(app) {
+        finished(app, &made);
+    }
+}
+
+/// Says what the sketch made holds, and which bodies were left out, or why there is none.
+pub(crate) fn finished(app: &mut SolveApp, made: &Result<Value, String>) {
+    let reply = match made {
         Ok(reply) => reply,
-        Err(why) => return app.set_status(why, true),
+        Err(why) => return app.set_status(why.clone(), true),
     };
     let name = reply["name"].as_str().unwrap_or_default();
     let mut text = match reply["bodies"].as_array().map_or(0, Vec::len) {
