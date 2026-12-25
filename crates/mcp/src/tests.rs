@@ -2378,7 +2378,7 @@ fn an_app_without_internal_checkpoints_is_asked_for_an_ordinary_one() {
         calls: Vec::new(),
         answer: Box::new(|method, p| match (method, p["command"].as_str()) {
             ("engine.execute", Some("edit.checkpoint")) if p["params"].get("internal").is_some() => {
-                Err("edit.checkpoint: unknown field `internal`, there are no fields".into())
+                Err("invalid parameters for `edit.checkpoint`: unknown key `internal`".into())
             }
             ("engine.execute", Some("edit.checkpoint")) => Ok(json!({"checkpoint": 7})),
             ("engine.batch", _) => Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})),
