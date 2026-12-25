@@ -129,17 +129,22 @@ fn a_first_contact_that_cannot_be_refined_is_not_certain() {
 }
 
 /// The cube of edge `size` with its least corner at `lo`, as a body of its triangles; the corner is
-/// the first one of the first triangle.
-fn mesh_cube(lo: [f64; 3], size: f64) -> solidcraft_kernel::Body {
+/// the first one of the first triangle. `sides` of its six sides are there, the last one the top.
+fn mesh_sides(lo: [f64; 3], size: f64, sides: usize) -> solidcraft_kernel::Body {
     // Corner `i` is on the far side in x, y and z where bit 0, 1 and 2 of it is set.
     let side = |i: u32, bit: u32| if i & bit == 0 { 0.0 } else { size };
     let corners: Vec<Vec3> = (0..8).map(|i| Vec3::new(lo[0] + side(i, 1), lo[1] + side(i, 2), lo[2] + side(i, 4))).collect();
     #[rustfmt::skip]
     let triangles = [
-        [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4],
-        [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5],
+        [0, 2, 3], [0, 3, 1], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3],
+        [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5], [4, 5, 7], [4, 7, 6],
     ];
-    solidcraft_kernel::mesh_body(&corners, &triangles).unwrap()
+    solidcraft_kernel::mesh_body(&corners, &triangles[..2 * sides]).unwrap()
+}
+
+/// [`mesh_sides`] with all six.
+fn mesh_cube(lo: [f64; 3], size: f64) -> solidcraft_kernel::Body {
+    mesh_sides(lo, size, 6)
 }
 
 /// `Block`, a cube of 10 mm with a hole of 4 by 4 mm through it (x and y 3 to 7), known to 0.01 mm
@@ -149,7 +154,7 @@ fn loose_frame() -> solidcraft_doc::ModelBody {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
     run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [3, 3, 0], "operation": "cut", "targets": ["Block"]}));
     let mut frame = s.world_state().unwrap().body("Block").unwrap().clone();
-    let mut record = frame.body.record().clone();
+    let mut record = frame.body.try_record().unwrap().clone();
     record.tolerance = 0.01;
     record.edges.iter_mut().for_each(|e| e.tolerance = 0.01);
     record.vertices.iter_mut().for_each(|v| v.tolerance = 0.01);
@@ -171,7 +176,7 @@ fn a_mesh_that_starts_at_a_loose_face_is_told_by_its_other_corners() {
         assert_eq!(first, OnBoundary, "{lo:?}");
         let mut mesh = frame.clone();
         (mesh.name, mesh.body) = ("Scan".into(), mesh_cube(lo, size));
-        [between::seen_on_triangles(&frame, &mesh, 0.1), between::seen_on_triangles(&mesh, &frame, 0.1)]
+        [between::seen_on_triangles(&frame, &mesh, 0.1, None), between::seen_on_triangles(&mesh, &frame, 0.1, None)]
     };
     for inside in seen([0.005, 4.0, 4.0], 2.0) {
         assert!(matches!(inside, Seen::MeshOverlap { .. }));
@@ -198,6 +203,65 @@ fn a_part_near_the_triangles_is_not_told_by_one_corner_outside() {
     let held = |part: TrianglePart, far: bool| between::holds_part(&frame, [part].iter(), far);
     assert_eq!([held(through, false), held(through, true)], [Some(true), Some(false)]);
     assert_eq!([held(beside, false), held(beside, true)], [Some(false), Some(false)]);
+}
+
+/// Two sheets of 10 000 triangles, each through all of the other's, make 100 million crossings. A
+/// limited number of the pairs is looked at, and the longest eight crossings are kept. The floors
+/// lie at z = 0, the walls stand on x = 2 from z = -3 to 3 and cut each floor from y = 1 to
+/// 3: 2 mm. All in one place they are one leaf of their set; 0.0000001 mm apart they are many.
+#[test]
+fn many_triangles_through_each_other_are_looked_at_in_part() {
+    use solidcraft_geom::mesh_distance::TriangleSet;
+    let sheet = |corners: [[f64; 3]; 3], apart: Vec3| {
+        let mut mesh = solidcraft_geom::Mesh::default();
+        for i in 0..10_000_u32 {
+            mesh.positions.extend(corners.map(|[x, y, z]| Vec3::new(x, y, z) + apart * f64::from(i)));
+            mesh.triangles.push([3 * i, 3 * i + 1, 3 * i + 2]);
+        }
+        TriangleSet::new(&mesh)
+    };
+    for apart in [0.0, 1e-7] {
+        let floors = sheet([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]], Vec3::Z * apart);
+        let walls = sheet([[2.0, 1.0, -3.0], [2.0, 5.0, -3.0], [2.0, 1.0, 3.0]], Vec3::X * apart);
+        let found = |looks: usize| {
+            let mut looked = 0;
+            let crossings = between::longest_crossings(&floors, &walls, || {
+                looked += 1;
+                looked > looks
+            });
+            assert!(crossings.windows(2).all(|two| two[0].length >= two[1].length));
+            assert!(crossings.iter().all(|c| (c.length - 2.0).abs() < 0.01), "{crossings:?}");
+            (looked, crossings.len())
+        };
+        // Told to end at the first look, it has none; at the second, those of the pairs before.
+        assert_eq!((found(0), found(1)), ((1, 0), (2, 8)));
+        // Never told, it ends by itself after a million pairs: one look each 4096.
+        assert_eq!(found(usize::MAX), (between::TRIANGLE_PAIRS_TRIED / between::PAIRS_BETWEEN_LOOKS, 8));
+    }
+}
+
+/// Two mesh cubes of 10 mm, one 5 mm along x, y and z from the other, overlap for sure: a point
+/// inside both is found where their triangles cross. With the time over before it is looked for,
+/// that they meet is all that is known. Without its top the second has no inside to look in.
+#[test]
+fn meshes_that_meet_overlap_for_sure_only_where_a_shared_point_is_found() {
+    let mut s = Session::default();
+    block(&mut s, "Scans", "Block", 0.0);
+    let block = s.world_state().unwrap().body("Block").unwrap().clone();
+    let named = |name: &str, body: solidcraft_kernel::Body| {
+        let mut b = block.clone();
+        (b.name, b.body) = (name.into(), body);
+        b
+    };
+    let (a, b) = (named("A", mesh_cube([0.0; 3], 10.0)), named("B", mesh_cube([5.0; 3], 10.0)));
+    let sure = |b: &solidcraft_doc::ModelBody, deadline| match between::seen_on_triangles(&a, b, 0.1, deadline) {
+        Seen::MeshOverlap { sure, .. } => Some(sure),
+        _ => None,
+    };
+    assert_eq!(sure(&b, None), Some(true));
+    assert_eq!(sure(&b, Some(web_time::Instant::now())), Some(false));
+    let open = named("Open", mesh_sides([5.0; 3], 10.0, 5));
+    assert_eq!(sure(&open, None), Some(false));
 }
 
 /// How far triangles asked for 0.01 mm stand off the faces is what the mesher reports: that, or

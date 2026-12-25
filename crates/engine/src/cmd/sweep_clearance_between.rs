@@ -22,6 +22,7 @@
 //! measured at the positions tried alone, and its reply is not certain.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use cad_geom::shared_part::{SharedPart, SharedPiece, shared_part};
@@ -69,6 +70,12 @@ const MAX_WINDOWS: usize = 32;
 /// The places where the triangles of a pair cross, the longest crossings first, that are looked at
 /// for a point inside both bodies.
 const CROSSINGS_TRIED: usize = 8;
+/// The pairs of triangles of two bodies that are looked at for where they cross. Two meshes that
+/// lie on each other, or hold the same triangle many times, have far more that may.
+pub(super) const TRIANGLE_PAIRS_TRIED: usize = 1 << 20;
+/// How many of those are looked at between two looks at the time and at whether the call was
+/// cancelled.
+pub(super) const PAIRS_BETWEEN_LOOKS: usize = 1 << 12;
 /// Where the probe that tells the moving parts from the others is taken, as a share of the sweep:
 /// not a simple fraction, so that it falls on no position of an even step.
 const PROBE: f64 = 0.381_966_011_250_105;
@@ -753,8 +760,7 @@ fn on_faces(seen: Seen) -> Seen {
 pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried> {
     let aim = Aim { threshold: sweep.threshold, tolerance };
     let (course, kept) = Course::of(s, sweep)?;
-    let mut search =
-        Search { s, sweep, course, kept, meshes: MeshSides { aim, kept: HashMap::new(), parts: HashMap::new() }, measurements: 0, left: false };
+    let mut search = Search { s, sweep, course, kept, meshes: MeshSides::new(aim), measurements: 0, left: false };
     let (from, to) = (search.course.from, sweep.positions.last().copied().unwrap_or(search.course.from));
 
     // The least gap may be of a pair farther apart than the clearance, so the pairs tested are
@@ -823,6 +829,7 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
 
     // Halve what is open, the most pressing first, all the pairs with the same middle on one pose.
     let deadline = web_time::Instant::now() + std::time::Duration::from_secs_f64(SEARCH_S);
+    search.meshes.deadline = Some(deadline);
     'search: loop {
         let mut wanted: Vec<(Halve, f64, usize)> = Vec::new();
         for (i, track) in tracks.iter_mut().enumerate() {
@@ -925,6 +932,8 @@ fn nearest<'a>(s: &Session, sweep: &'a Sweep, course: &Course, from: f64, to: f6
 /// it is.
 struct MeshSides {
     aim: Aim,
+    /// When the search is to end, once it is known.
+    deadline: Option<web_time::Instant>,
     /// By name, with the body they are of. `None`: it cannot be measured on triangles.
     kept: HashMap<String, (Body, Option<Arc<Side>>)>,
     /// The meshes of the parts that placed copies show, by the part and the chord asked for: a
@@ -951,6 +960,10 @@ impl Side {
 }
 
 impl MeshSides {
+    fn new(aim: Aim) -> Self {
+        MeshSides { aim, deadline: None, kept: HashMap::new(), parts: HashMap::new() }
+    }
+
     /// The gap of a pair with a mesh body, on the triangles of both: a mesh body's own, and a
     /// solid's within a quarter of the tolerance of its faces, though never more than twenty times
     /// finer than the ones it is shown with. A pair that passes through the clearance is undecided
@@ -963,7 +976,7 @@ impl MeshSides {
         let off = gap_error(of_a.off, of_b.off);
         if d.distance <= SLACK {
             // Bodies `off` apart are too close all the same with a larger clearance.
-            let sure = self.aim.threshold <= gap_error(off, SLACK) && share_room([a, b], [&of_a, &of_b]);
+            let sure = self.aim.threshold <= gap_error(off, SLACK) && share_room([a, b], [&of_a, &of_b], self.deadline);
             return Seen::MeshOverlap { off, sure };
         }
         for (outer, bounds, inner) in [(a, &of_a, &of_b), (b, &of_b, &of_a)] {
@@ -1079,24 +1092,50 @@ pub(super) fn holds_part<'a>(outer: &ModelBody, parts: impl Iterator<Item = &'a 
     told.then_some(false)
 }
 
-/// A pair measured on the triangles of both, as a sweep followed to `tolerance` measures it.
+/// A pair measured on the triangles of both, as a sweep followed to `tolerance` measures it whose
+/// search is to end at `deadline`.
 #[cfg(test)]
-pub(super) fn seen_on_triangles(a: &ModelBody, b: &ModelBody, tolerance: f64) -> Seen {
-    MeshSides { aim: Aim { threshold: 0.0, tolerance }, kept: HashMap::new(), parts: HashMap::new() }.measure(a, b)
+pub(super) fn seen_on_triangles(a: &ModelBody, b: &ModelBody, tolerance: f64, deadline: Option<web_time::Instant>) -> Seen {
+    let mut meshes = MeshSides::new(Aim { threshold: 0.0, tolerance });
+    meshes.deadline = deadline;
+    meshes.measure(a, b)
 }
 
 /// Whether two bodies whose triangles meet overlap, however far the triangles stand off the faces:
 /// a point inside both is found, just behind the faces of both where the triangles cross. False
-/// also where none is found, as for bodies that only touch.
-fn share_room(bodies: [&ModelBody; 2], [a, b]: [&Side; 2]) -> bool {
-    let mut crossings: Vec<TriangleCrossing> = Vec::new();
-    a.set.within(&b.set, 0.0, |met| {
-        crossings.extend(a.set.triangle(met.tri_a).zip(b.set.triangle(met.tri_b)).and_then(|(x, y)| triangle_crossing(x, y)));
-    });
-    crossings.sort_by(|x, y| y.length.total_cmp(&x.length));
+/// also where none is found, as for bodies that only touch, for one that is open and so has no
+/// inside, and where the pairs of triangles looked at up to `deadline` showed none.
+fn share_room(bodies: [&ModelBody; 2], [a, b]: [&Side; 2], deadline: Option<web_time::Instant>) -> bool {
+    if !bodies.iter().all(|b| b.is_closed()) {
+        return false;
+    }
     let known = bodies.map(|b| known(&b.body));
-    crossings.iter().take(CROSSINGS_TRIED).any(|crossing| {
+    let ended = || solidcraft_kernel::watch::cancelled() || deadline.is_some_and(|end| web_time::Instant::now() >= end);
+    longest_crossings(&a.set, &b.set, ended).iter().any(|crossing| {
         let p = crossing.behind_faces([a.off, b.off], known);
         !solidcraft_kernel::watch::cancelled() && bodies.iter().all(|b| matches!(b.body.classify_point(p), Ok(PointClass::Inside)))
     })
+}
+
+/// The [`CROSSINGS_TRIED`] longest crossings of the triangles of `a` and `b`, the longest first,
+/// among the first [`TRIANGLE_PAIRS_TRIED`] pairs that may meet; fewer pairs where `ended` says so.
+pub(super) fn longest_crossings(a: &TriangleSet, b: &TriangleSet, mut ended: impl FnMut() -> bool) -> Vec<TriangleCrossing> {
+    let mut longest: Vec<TriangleCrossing> = Vec::with_capacity(CROSSINGS_TRIED);
+    let mut tried = 0;
+    // Broken off or not, the ones found are what there is to look at.
+    let _whole = a.may_meet(b, |x, y| {
+        if tried == TRIANGLE_PAIRS_TRIED || (tried % PAIRS_BETWEEN_LOOKS == 0 && ended()) {
+            return ControlFlow::Break(());
+        }
+        tried += 1;
+        if let Some(crossing) = triangle_crossing(x, y) {
+            let at = longest.partition_point(|c| c.length >= crossing.length);
+            if at < CROSSINGS_TRIED {
+                longest.truncate(CROSSINGS_TRIED - 1);
+                longest.insert(at, crossing);
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    longest
 }

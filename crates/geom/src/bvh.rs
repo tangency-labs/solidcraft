@@ -5,6 +5,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::ops::ControlFlow;
 
 use crate::mesh_distance::box_gap;
 use crate::prelude::*;
@@ -272,9 +273,24 @@ impl Bvh {
     /// again for a pair of boxes when it is taken up, so a bound that tightens while items are
     /// visited (the nearest pair so far) prunes what is still waiting. Of two children, the pair
     /// whose box centres are nearer is taken up first.
-    pub fn visit_pairs(&self, other: &Bvh, mut enter: impl FnMut(&Aabb3, &Aabb3) -> bool, mut item: impl FnMut(u32, u32)) {
+    pub fn visit_pairs(&self, other: &Bvh, enter: impl FnMut(&Aabb3, &Aabb3) -> bool, mut item: impl FnMut(u32, u32)) {
+        // Nothing breaks it.
+        let _whole = self.visit_pairs_until(other, enter, |i, j| {
+            item(i, j);
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// [`Bvh::visit_pairs`] until `item` breaks, which ends the walk there, inside a leaf too: one
+    /// leaf holds all the items whose boxes have the same centre, however many.
+    pub fn visit_pairs_until(
+        &self,
+        other: &Bvh,
+        mut enter: impl FnMut(&Aabb3, &Aabb3) -> bool,
+        mut item: impl FnMut(u32, u32) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         if self.nodes.is_empty() || other.nodes.is_empty() {
-            return;
+            return ControlFlow::Continue(());
         }
         let mut stack = vec![(0usize, 0usize)];
         while let Some((i, j)) = stack.pop() {
@@ -289,7 +305,7 @@ impl Bvh {
                     let right = other.order.get(ib..ib + b.count as usize).unwrap_or(&[]);
                     for &x in left {
                         for &y in right {
-                            item(x, y);
+                            item(x, y)?;
                         }
                     }
                 }
@@ -312,6 +328,7 @@ impl Bvh {
                 }
             }
         }
+        ControlFlow::Continue(())
     }
 
     /// The items one at a time, nearest first by the [`box_gap`] between `target` and their boxes

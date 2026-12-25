@@ -7,6 +7,7 @@ use crate::compare::closest_on_triangle;
 use crate::prelude::*;
 use crate::{Aabb3, Bvh, Mesh};
 use cad_values::Vec3;
+use std::ops::ControlFlow;
 
 /// A mesh's triangles with their B-rep faces, indexed for distance queries.
 #[derive(Clone, Debug, Default)]
@@ -139,6 +140,19 @@ impl TriangleSet {
                 }
             },
         );
+    }
+
+    /// Calls `f` with the pairs of triangles, one from this set and one from `other`, that may meet:
+    /// those whose parts of the two hierarchies have boxes that do. It ends where `f` breaks.
+    pub fn may_meet(&self, other: &TriangleSet, mut f: impl FnMut([Vec3; 3], [Vec3; 3]) -> ControlFlow<()>) -> ControlFlow<()> {
+        self.bvh.visit_pairs_until(
+            &other.bvh,
+            |x, y| box_gap(x, y) <= 0.0,
+            |i, j| match (self.triangle(i), other.triangle(j)) {
+                (Some(x), Some(y)) => f(x, y),
+                _ => ControlFlow::Continue(()),
+            },
+        )
     }
 
     /// The distance from `p` to the nearest of the triangles `tris` (indices into this set).
@@ -298,6 +312,34 @@ mod tests {
         assert!(n > 0);
         let far = TriangleSet::new(&cube(Vec3::new(5.0, 5.0, 5.0), 10.0));
         assert_eq!(a.closest(&far, f64::INFINITY).map(|c| c.distance), Some(0.0), "overlapping cubes cross");
+    }
+
+    /// The walk over the pairs that may meet gives every pair that does, and ends at the pair it is
+    /// told to, among triangles that all lie in one place too: 300 of them, crossing 300 others.
+    #[test]
+    fn the_walk_over_pairs_that_may_meet_ends_where_told() {
+        let cubes = [cube(Vec3::ZERO, 10.0), cube(Vec3::new(5.0, 5.0, 5.0), 10.0)].map(|m| TriangleSet::new(&m));
+        let mut same = [Mesh::default(), Mesh::default()];
+        same[0].positions = tri([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]).to_vec();
+        same[1].positions = tri([2.0, 2.0, -1.0], [2.0, 2.0, 1.0], [3.0, 2.0, 1.0]).to_vec();
+        for m in &mut same {
+            m.triangles = vec![[0, 1, 2]; 300];
+        }
+        let same = same.map(|m| TriangleSet::new(&m));
+        for ([a, b], least) in [(&cubes, 1), (&same, 300 * 300)] {
+            let (mut meeting, mut all, mut some) = (0, 0, 0);
+            a.within(b, 0.0, |_| meeting += 1);
+            let whole = a.may_meet(b, |x, y| {
+                all += usize::from(triangle_distance(&x, &y).0 <= 0.0);
+                ControlFlow::Continue(())
+            });
+            assert!(whole.is_continue() && all == meeting && all >= least, "{all} of {meeting}");
+            let cut = a.may_meet(b, |_, _| {
+                some += 1;
+                if some == 7 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            });
+            assert!(cut.is_break() && some == 7, "{some}");
+        }
     }
 
     #[test]
