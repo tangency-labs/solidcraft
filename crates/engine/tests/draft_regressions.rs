@@ -37,6 +37,100 @@ fn a_drafted_notch_saved_by_0_67_1_says_it_came_out_differently() {
     assert!(near(rebuilt, 22.495725), "rebuilt: {rebuilt}");
 }
 
+/// `draft-rib-creases-rounded-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI from
+/// bherbruck's review of tangency-labs/solidcraft#34515: a 60 × 40 × 10 plate and a rib 10 wide
+/// with a half-round top (r 5 about z = 25), its sides drafted `a` = 2° about XY, then the two
+/// creases where the drafted sides meet the round rounded by `w` = 0.5 mm. 0.69.0 kept the round
+/// as it was, so a crease was left on each side, at 34551.94264414226 mm³. Its Draft has no mark
+/// (`rounds_follow`): opened now, it drafts as 0.69.0 did, the Fillet finds its creases, nothing
+/// came out differently, and a changed angle rebuilds without an error. A Draft made now has the
+/// mark, so its round follows.
+#[test]
+fn a_rib_with_its_creases_rounded_saved_by_0_69_0_opens_and_takes_a_new_angle() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/draft-rib-creases-rounded-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 34551.94264414226), "as 0.69.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let marked = |s: &Session| {
+        s.doc
+            .features
+            .iter()
+            .filter_map(|f| match f.kind {
+                solidcraft_doc::FeatureKind::Draft { rounds_follow, .. } => Some(rounds_follow),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(marked(&opened), [false], "saved before the mark");
+    let all_built = |s: &Session| s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none()));
+    assert!(all_built(&opened));
+    assert!(near(volume(&opened), 34551.94264414226), "rebuilt as saved");
+    run(&mut opened, "parameters.change", json!({"name": "a", "expression": "3 deg"}));
+    assert!(all_built(&opened), "the creases are still there to round at 3°");
+    assert!(volume(&opened) < saved, "a steeper draft takes more off");
+    // a Draft made now has the mark
+    let mut fresh = crate::session();
+    run(&mut fresh, "solid.box", json!({"corner": [-30, -20, -10], "length": 60, "width": 40, "height": 10, "operation": "new", "body_name": "A"}));
+    run(&mut fresh, "solid.draft", json!({"faces": [[0, 20, -5]], "neutral": "XY", "angle": 2}));
+    assert_eq!(marked(&fresh), [true]);
+}
+
+/// A Draft changed in its window keeps the mark it was saved with: the window sends
+/// `timeline.redefine`, which runs `solid.draft` again (bherbruck's review of
+/// tangency-labs/solidcraft#34515, 12-25).
+///
+/// - `draft-rib-fillet-redefined-0.72.0.sc`, saved by the SolidCraft 0.72.0 release CLI from that
+///   review: a rib 17.8 wide and 40.4 long, its sides straight to z = 23.3 under an arc through
+///   z = 32.2, drafted 5° about XY, then the two creases where the drafted sides meet the arc
+///   rounded by 0.4. Redefined to 5.5°, its Fillet still finds the creases, and 0.72.0 rebuilds it
+///   at 18,784.832 mm³.
+/// - `draft-rib-creases-rounded-0.69.0.sc` (above), redefined to 3°: 0.69.0 and 0.72.0 rebuild it
+///   at 33,992.190 mm³.
+///
+/// Both Drafts stay unmarked. Before the fix, each Fillet failed: "the edge at … is smooth: its
+/// faces meet tangentially, so there is nothing to round".
+#[test]
+fn an_older_draft_redefined_in_its_window_keeps_its_rounds_as_they_were() {
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    for (file, faces, angle, want) in [
+        ("draft-rib-fillet-redefined-0.72.0.sc", json!([[12.12, 8.9, 9.32], [12.12, -8.9, 9.32]]), "5.5 deg", 18784.831880810383),
+        ("draft-rib-creases-rounded-0.69.0.sc", json!([[1, 5, 12.8], [1, -5, 12.8]]), "3 deg", 33992.18961870045),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file}: {said}");
+        let params = json!({"faces": faces, "angle": angle, "neutral": "XY"});
+        run(&mut opened, "timeline.redefine", json!({"feature": "Draft1", "command": "solid.draft", "params": params}));
+        let marked: Vec<bool> = opened
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match f.kind {
+                solidcraft_doc::FeatureKind::Draft { rounds_follow, .. } => Some(rounds_follow),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marked, [false], "{file}: still unmarked");
+        let failed: Vec<String> = opened
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| opened.model.result(f.id).and_then(|r| r.error.clone()).map(|e| format!("{}: {e}", f.name)))
+            .collect();
+        assert!(failed.is_empty(), "{file}: {failed:?}");
+        let got = volume(&opened);
+        assert!(near(got, want), "{file} at {angle}: {got} against {want}");
+    }
+}
+
 /// A session with one tapered extrude of the closed polygon `pts`, or the refusal.
 fn tapered(pts: serde_json::Value, extent: serde_json::Value) -> Result<Session, String> {
     let mut s = Session::default();
@@ -153,6 +247,38 @@ fn a_refused_taper_of_a_profile_with_a_hole_names_the_outline() {
     let p = json!({"sketch": "S", "profiles": [{"point": [1, 1]}], "distance": 10, "taper": "-3 deg"});
     let e = s.execute("solid.extrude", &p).unwrap_err().to_string();
     assert!(e.contains("a distance of 1.9042 mm builds") && e.ends_with("(for one outline of the profile only)"), "{e}");
+}
+
+/// bherbruck's lost-hole rib (review of tangency-labs/solidcraft#34515, 12-25, his
+/// lost-hole.json): a box 8 × 44 × 30 (x −4 to 4, y 0 to 44) with a cylinder r 4 along y joined
+/// on its top (a full round about z = 30), a hole 5.62 along x through both walls about y = 22,
+/// z = 28.839, then its walls drafted 5° about XY. The hole crosses the line where the walls met
+/// the round (z = 30) and lies wholly below the line where the drafted walls meet the round that
+/// follows them (z = 32.98). The draft built a closed body without the hole, at the drafted rib's
+/// 7,498.741 mm³, and said nothing; 0.72.0 refuses it. Now the hole is kept, at the volume of the
+/// rib drafted first and cut after (his lost-hole-drafted-first.json, 7,425.466), or the draft is
+/// refused.
+#[test]
+fn a_hole_beside_a_round_that_follows_is_kept_or_the_draft_refused() {
+    let rib = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [-4, 0, 0], "length": 8, "width": 44, "height": 30, "operation": "new"}));
+        run(s, "solid.cylinder", json!({"base": [0, 0, 30], "radius": 4, "height": 44, "axis": [0, 1, 0], "operation": "join"}));
+    };
+    let hole = json!({"base": [-9, 22.0, 28.838700477890015], "radius": 2.81, "height": 18, "axis": [1, 0, 0], "operation": "cut"});
+    let draft = json!({"faces": [[4, 5.5, 0.4], [-4, 5.5, 0.4]], "neutral": "XY", "angle": 5});
+    let mut first = crate::session();
+    rib(&mut first);
+    run(&mut first, "solid.draft", draft.clone());
+    run(&mut first, "solid.cylinder", hole.clone());
+    let want = volume(&first);
+    assert!((want - 7425.466).abs() < 1e-2, "drafted first, then cut: {want}");
+    let mut s = crate::session();
+    rib(&mut s);
+    run(&mut s, "solid.cylinder", hole);
+    if s.execute("solid.draft", &draft).is_ok() {
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-2, "the hole kept: {got} against {want} (7,498.741 is the rib without it)");
+    }
 }
 
 /// Two tapered extrudes saved by the SolidCraft 0.71.0 release CLI, each a wrong body it gave

@@ -2125,6 +2125,47 @@ fn moved_faces(b: &mut Brep) -> solidcore::Result<bool> {
     Ok(moved)
 }
 
+/// Marks each face of `b` not in `picked` with its place among `b`'s faces, with the kernel's
+/// kept-face mark ([`ids::DRAFT_KEPT`]), and gives the places marked: read after the local
+/// operation by [`kept_faces_whole`].
+fn mark_kept(b: &mut Brep, picked: &[FaceId]) -> solidcore::Result<Vec<i64>> {
+    let mut marked = Vec::new();
+    for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+        let Ok(place) = i64::try_from(i) else {
+            continue;
+        };
+        if picked.contains(&f) {
+            continue;
+        }
+        b.add_attribute(
+            EntityRef::Face(f),
+            Attribute::long(ids::DRAFT_KEPT, place, Behavior::Copy),
+        )?;
+        marked.push(place);
+    }
+    Ok(marked)
+}
+
+/// Whether every face [`mark_kept`] marked (`marked`) is still a face of `b`, or some piece of
+/// it is; the marks are removed either way.
+fn kept_faces_whole(b: &mut Brep, marked: &[i64]) -> solidcore::Result<bool> {
+    let mut found = std::collections::BTreeSet::new();
+    for f in b.face_list().to_vec() {
+        let e = EntityRef::Face(f);
+        let marks: Vec<_> = b
+            .entity_attributes(e)
+            .into_iter()
+            .filter(|(_, a)| a.attribute_id() == ids::DRAFT_KEPT)
+            .map(|(h, a)| (h, a.long_value()))
+            .collect();
+        for (h, place) in marks {
+            found.extend(place);
+            b.remove_attribute(e, h)?;
+        }
+    }
+    Ok(marked.iter().all(|m| found.contains(m)))
+}
+
 /// A face the kernel cannot draft, as the operation's error: a pull in the neutral plane is
 /// the draft's own argument ([`Error::Argument`]); a cone that would close within the face, a
 /// neutral plane at or past its apex, and a plane's draft angle past what its hinge or a right
@@ -2237,9 +2278,35 @@ pub fn draft(
     )
 }
 
+/// [`draft`], with the full rounds between the drafted walls following them where `rounds`, or
+/// kept as they are ([`draft_with_rounds`]).
+///
+/// # Errors
+/// Those of [`draft_with_rounds`] under [`Contract::Closed`].
+pub fn draft_rounds(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    (neutral_origin, neutral_normal, pull, angle): ([f64; 3], [f64; 3], [f64; 3], f64),
+    rounds: bool,
+) -> Result<()> {
+    draft_with_rounds(
+        body,
+        order,
+        faces,
+        neutral_origin,
+        neutral_normal,
+        pull,
+        angle,
+        Contract::Closed,
+        rounds,
+    )
+}
+
 /// [`draft`] under `contract`: [`Contract::Proved`] takes only a body proved valid and facing
 /// out ([`Error::Argument`] otherwise) and proves the result
-/// ([`Error::NotSolidBecause`] naming the test it fails).
+/// ([`Error::NotSolidBecause`] naming the test it fails). The full rounds between the drafted
+/// walls follow them ([`draft_with_rounds`] with `rounds` true).
 ///
 /// # Errors
 /// Those of [`draft`], the result's under `contract`.
@@ -2256,6 +2323,99 @@ pub fn draft_with(
     pull: [f64; 3],
     angle: f64,
     contract: Contract,
+) -> Result<()> {
+    draft_with_rounds(
+        body,
+        order,
+        faces,
+        neutral_origin,
+        neutral_normal,
+        pull,
+        angle,
+        contract,
+        true,
+    )
+}
+
+/// [`draft_with`], with the full rounds between the drafted walls following them where `rounds`
+/// (tangency-labs/solidcore#3754), or kept as they are, as a draft did before they followed (a
+/// design saved before then keeps its result). Where the draft with the rounds fails for any
+/// reason but a stop ([`stops_the_fallback`]: a cancel, or a spent work budget), finding the
+/// rounds included, it runs once more without them, from the body as it came in: a draft that
+/// builds with the rounds kept, as it did before they followed, still builds. A draft with the
+/// rounds that loses a face it doesn't move (a hole through a wall beside the round) has failed
+/// too ([`kept_faces_whole`]).
+///
+/// # Errors
+/// Those of [`draft_with`]. Where the fallback runs and fails too, the first run's error, or
+/// the second's where that is a stop (a cancel, a spent budget) or where the first run lost a
+/// face: the draft is then refused as it was before the rounds followed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the draft's own arguments, the contract every operation's _with call takes, and the rounds' switch"
+)]
+pub fn draft_with_rounds(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    neutral_origin: [f64; 3],
+    neutral_normal: [f64; 3],
+    pull: [f64; 3],
+    angle: f64,
+    contract: Contract,
+    rounds: bool,
+) -> Result<()> {
+    let tries = FollowTries::default();
+    let once = |rounds: bool| {
+        draft_once(
+            body,
+            order,
+            faces,
+            (neutral_origin, neutral_normal, pull, angle),
+            contract,
+            rounds.then_some(&tries),
+        )
+    };
+    match once(rounds) {
+        Err(e) if tries.tried.get() && !stops_the_fallback(&e) => match once(false) {
+            // a face lost with the rounds following: the draft with them kept decides, a
+            // refusal of its own included, as before the rounds followed
+            again if tries.lost.get() => again,
+            // a stop in the second run is passed on; any other failure there says less than
+            // the first, which is what the draft asked for
+            Err(again) if !stops_the_fallback(&again) => Err(e),
+            again => again,
+        },
+        done => done,
+    }
+}
+
+/// Whether a draft that failed with the full rounds following stops there, without the
+/// fallback that drafts again without them ([`draft_with_rounds`]): a cancel, and a spent work
+/// budget ([`crate::fuel`]), whose second run would spend as much again. Any other failure (a
+/// refusal, the kernel's own fault) runs the fallback.
+pub fn stops_the_fallback(e: &Error) -> bool {
+    matches!(e, Error::Cancelled | Error::OutOfFuel { .. })
+}
+
+/// What one run of [`draft_with_rounds`] with the full rounds following found: `tried`, that
+/// they were looked for and found, or the looking failed; `lost`, that the draft with them lost
+/// a face it doesn't move ([`kept_faces_whole`]).
+#[derive(Default)]
+struct FollowTries {
+    tried: std::cell::Cell<bool>,
+    lost: std::cell::Cell<bool>,
+}
+
+/// One run of [`draft_with_rounds`]: the full rounds follow where `rounds` is given, which
+/// records what the run found ([`FollowTries`]).
+fn draft_once(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    (neutral_origin, neutral_normal, pull, angle): ([f64; 3], [f64; 3], [f64; 3], f64),
+    contract: Contract,
+    rounds: Option<&FollowTries>,
 ) -> Result<()> {
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     let Ok(the_draft) = Draft::new(v(neutral_origin), v(neutral_normal), v(pull), angle) else {
@@ -2293,6 +2453,42 @@ pub fn draft_with(
         // effort: a check that fails itself leaves the kernel's own refusal, and never refuses
         // a draft the kernel builds
         let through = drafted_through(k, b, &picked, &surfaces).ok().flatten();
+        // the full rounds between drafted walls follow them (tangency-labs/solidcore#3754): each
+        // given its new cylinder by the kernel and moved with the walls in the same call; found
+        // (or failing to be looked for), the caller drafts again without them if this fails
+        let (picked, surfaces, following) = {
+            let (mut picked, mut surfaces, mut following) = (picked, surfaces, false);
+            if let Some(tries) = rounds {
+                match solidcore::offset::draft::full_round_followers(
+                    k, b, &picked, &surfaces, &the_draft,
+                ) {
+                    Ok(more) => {
+                        if !more.is_empty() {
+                            tries.tried.set(true);
+                            following = true;
+                        }
+                        for (f, s) in more {
+                            picked.push(f);
+                            surfaces.push(s);
+                        }
+                    }
+                    Err(e) => {
+                        tries.tried.set(true);
+                        return Ok(Err(status(e, &in_order(order))));
+                    }
+                }
+            }
+            (picked, surfaces, following)
+        };
+        // with full rounds following, the faces the draft doesn't move are marked, so one the
+        // local operation loses (a hole through a wall beside the round, crossing the line where
+        // the wall met it: bherbruck's rib, #34515's review of 12-25) is found after it, and the
+        // draft runs again with the rounds kept
+        let kept_marks = if following {
+            mark_kept(b, &picked)?
+        } else {
+            Vec::new()
+        };
         mark_moved(b, &picked)?;
         // the tangent blends on the drafted faces follow them: taken off, the faces drafted,
         // put back (the kernel's face move whose blends follow; with none, the local operation)
@@ -2345,6 +2541,15 @@ pub fn draft_with(
         }
         if !moved_faces(b)? {
             return Ok(Err(Error::NoEffect));
+        }
+        if following && !kept_faces_whole(b, &kept_marks)? {
+            if let Some(tries) = rounds {
+                tries.lost.set(true);
+            }
+            return Ok(Err(Error::Refused {
+                operation: "draft",
+                reason: "the draft with its full rounds following lost a face it does not move",
+            }));
         }
         let mut drafted = std::mem::take(b);
         if let Some(rest) = rest {
