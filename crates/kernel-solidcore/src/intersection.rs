@@ -85,18 +85,19 @@ pub(crate) fn imprinted_both_ways(piece: &Body, body: &Body, face: usize) -> [Im
 /// a caller that stops at a refusal gives. In turn where the kernel counts its work
 /// ([`solidcraft_smlib::stop::within_polls`]), so that the count stays the same.
 pub(crate) fn beside<R: Send>(of: impl Fn(bool) -> Result<R> + Sync) -> [Result<R>; 2] {
-    if solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls()) {
-        return [of(true), of(false)];
-    }
     let coded = |first: bool| {
         of(first).map_err(|e| {
             let code = crate::failure::code_for(&e);
             Box::new((e, code))
         })
     };
-    let mut made = crate::par::map_on_threads(&[true, false], 2, |&first| coded(first)).into_iter();
-    // (`None` where the item panicked: made again here, where the panic is this caller's)
-    let [first, second] = [true, false].map(|first| made.next().flatten().unwrap_or_else(|| coded(first)));
+    let [first, second] = if solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls()) {
+        [true, false].map(coded)
+    } else {
+        let mut made = crate::par::map_on_threads(&[true, false], 2, |&first| coded(first)).into_iter();
+        // (`None` where the item panicked: made again here, where the panic is this caller's)
+        [true, false].map(|first| made.next().flatten().unwrap_or_else(|| coded(first)))
+    };
     let keep = |refusal: Box<(KernelError, Option<crate::ErrorCode>)>| crate::failure::remember(refusal.0, refusal.1);
     let second = second.map_err(keep);
     [first.map_err(keep), second]
