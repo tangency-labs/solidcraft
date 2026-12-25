@@ -1053,6 +1053,132 @@ impl ProceduralBlend {
         Ok(out)
     }
 
+    /// Not the fork's (tangency-labs/solidcraft#39433): this chamfer with its net carried straight on
+    /// from its crease at `knot` to the end of the net beyond it: the last end of `along` with
+    /// `toward_end`, else the first. For a crease so close to the face's end that no edge fits
+    /// between the two: the face keeps its trims and its surface no longer turns before them.
+    ///
+    /// Only the net's rows past the crease move. They take the points of the polynomial of the span
+    /// on the crease's other side, continued (its blossoms), so the two spans are one polynomial and
+    /// the net does not turn there. The definition still does: the bound grows by the farthest a
+    /// control point moves, which no point of the net moves farther than (both nets have the same
+    /// knots and one weight), so it holds as the old one did. Where that passes `within`, the net's
+    /// distance from the definition is proved again, as for a net a join edits (#17015).
+    ///
+    /// `None` where neither bound is within `within`, for a blend that is no chamfer, where another
+    /// knot lies between the crease and that end or the crease's row or the one before it is not a
+    /// station's (a knot of full multiplicity), and for a net that is not clamped there or whose
+    /// weights differ.
+    ///
+    /// # Errors
+    ///
+    /// Those of the net's knots and control points; a cancel and an empty fuel tank in the proof.
+    pub fn carried_past_crease(
+        &self,
+        k: &Kernel,
+        along: SurfParamType,
+        knot: f64,
+        toward_end: bool,
+        within: f64,
+    ) -> Result<Option<Self>> {
+        use crate::nurbs::math::{CPoint, NOW};
+        if self.def.order != 0 || self.def.chamfer.is_none() {
+            return Ok(None);
+        }
+        let p = self.net.degree(along);
+        let (mut knots, mut mults) = self.net.knots(along, None)?;
+        // from the end past the crease inwards: that end, the crease, the station before it
+        if toward_end {
+            knots.reverse();
+            mults.reverse();
+        }
+        let (Some(&[end, crease, before]), Some(&[at_end, at_crease, at_before])) =
+            (knots.first_chunk::<3>(), mults.first_chunk::<3>())
+        else {
+            return Ok(None);
+        };
+        if crease != knot || p == 0 || at_end != p + 1 || at_crease < p || at_before < p {
+            return Ok(None);
+        }
+        let mut carried = self.clone();
+        let nurb = carried.net.get_or_create_gw_nurb()?;
+        let along_u = along == SurfParamType::U;
+        let (last_row, last_column) = if along_u {
+            (nurb.n(), nurb.m())
+        } else {
+            (nurb.m(), nurb.n())
+        };
+        if last_row < 2 * p {
+            return Ok(None);
+        }
+        // the row `i` rows from that end, and its place in the net
+        let place = |i: usize, column: usize| {
+            let row = if toward_end { last_row - i } else { i };
+            if along_u {
+                (row, column)
+            } else {
+                (column, row)
+            }
+        };
+        let weight = nurb.cpt(0, 0)?.w;
+        // the end's place on the span before the crease, that span from 0 to the crease at 1
+        let beyond = (end - before) / (crease - before);
+        let mut moved = 0.0_f64;
+        for column in 0..=last_column {
+            let mut span = Vec::with_capacity(p + 1);
+            for i in (p..=2 * p).rev() {
+                let (u, v) = place(i, column);
+                let point = nurb.cpt(u, v)?;
+                if point.w != weight {
+                    return Ok(None);
+                }
+                span.push(point);
+            }
+            // (the crease's row stays: it is the first of the rows past it)
+            for i in 0..p {
+                let mut points = span.clone();
+                for step in 0..p {
+                    let t = if step < i { 1.0 } else { beyond };
+                    points = points
+                        .iter()
+                        .zip(points.iter().skip(1))
+                        .map(|(a, b)| {
+                            let at = |a: f64, b: f64| (1.0 - t) * a + t * b;
+                            CPoint::new(at(a.x, b.x), at(a.y, b.y), at(a.z, b.z), weight)
+                        })
+                        .collect();
+                }
+                let (u, v) = place(i, column);
+                let old = nurb.cpt(u, v)?;
+                let Some(&new) = points.first() else {
+                    return Ok(None);
+                };
+                if old.w != weight {
+                    return Ok(None);
+                }
+                let off = Vec3::new(new.x - old.x, new.y - old.y, new.z - old.z).length();
+                moved = moved.max(if weight == NOW { off } else { off / weight });
+                *nurb.cpt_mut(u, v)? = new;
+            }
+        }
+        // (the sums above are each rounded a few times)
+        let bound = (self.def.bound + moved) * (1.0 + 16.0 * f64::EPSILON);
+        carried.def.bound = if bound <= within {
+            bound
+        } else {
+            // the two at their largest are seldom on one span: the net's distance proved again
+            match crate::blend::fillet_section::recertify::rebound(k, &carried, within) {
+                Ok(Some(proved)) if proved.max(self.def.bound) <= within => {
+                    proved.max(self.def.bound)
+                }
+                Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+                Ok(_) | Err(_) => return Ok(None),
+            }
+        };
+        carried.renew();
+        Ok(Some(carried))
+    }
+
     /// Not the fork's: the knots of a round's net (order 1 and up, not a chamfer) at which
     /// one of its rails turns, as `(u, v)`, the one of them along its rails holding them.
     /// A Hermite net's stations are knots of full multiplicity, so the net is only C0
@@ -3500,6 +3626,104 @@ mod tests {
         ] {
             let low = segment_distance_lower(p, q);
             assert!(low <= d && low > d * (1.0 - 1e-14), "{p:?} {q:?} {low} {d}");
+        }
+    }
+
+    /// How high the second rail of [`creased_chord`] runs up to its crease, and on from it where
+    /// the crease is taken out.
+    fn rise(s: f64) -> f64 {
+        0.01 * s * s + 0.001 * s * s * s
+    }
+
+    /// A chamfer's net on three stations, 0, 2 and 2.001, cubic along its rails: the points
+    /// `(s, t, t * rise(s))` up to the second station, where the second rail turns by 0.05 (#39433).
+    /// `reversed` runs it the other way, its short span first.
+    fn creased_chord(k: &Kernel, reversed: bool) -> ProceduralBlend {
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let (at, end) = (2.0, 2.001);
+        let slope = |s: f64| 0.02 * s + 0.003 * s * s;
+        let mut rows: Vec<Vec<CPoint>> = (0..7_i32)
+            .map(|i| {
+                // the cubic Hermite rows of each span: its ends, and a third of its length in
+                // from each along the rail there
+                let (first, last) = (at / 3.0, (end - at) / 3.0);
+                let (s, height) = match i {
+                    0 => (0.0, 0.0),
+                    1 => (first, 0.0),
+                    2 => (at - first, rise(at) - slope(at) * first),
+                    _ => {
+                        let on = last * f64::from(i - 3);
+                        (at + on, rise(at) + (slope(at) - 0.05) * on)
+                    }
+                };
+                [0.0, 1.0]
+                    .map(|side| CPoint::new(s, side, side * height, NOW))
+                    .to_vec()
+            })
+            .collect();
+        let mut knots = vec![0.0, 0.0, 0.0, 0.0, at, at, at, end, end, end, end];
+        if reversed {
+            rows.reverse();
+            knots.reverse();
+            for t in &mut knots {
+                *t = end - *t;
+            }
+        }
+        let net = NlSurface::new(rows, 3, 1, knots, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let sizes = ChamferSize::Distances([1.0, 1.0]);
+        let sizes = ChamferDefinition::new(sizes, std::f64::consts::FRAC_PI_2).unwrap();
+        let mut blend = chord(k, 0, sizes.offsets().unwrap(), Some(sizes)).unwrap();
+        blend.net = BSplineSurface::from_gw_nurb(&net);
+        blend
+    }
+
+    /// #39433: a chamfer that turns at a station 0.001 before its end, from either end, is carried
+    /// straight on: every point past the crease is on the cubic before it, none before it moves,
+    /// and the bound grows by what the end moved, 0.05 x 0.001 less what the cubic bends there. Not
+    /// where that passes what is allowed, nor from a knot that is no crease next to an end.
+    #[test]
+    fn a_chamfer_is_carried_past_a_crease_just_before_its_end() {
+        let k = Kernel::default();
+        for reversed in [false, true] {
+            let blend = creased_chord(&k, reversed);
+            let (creases, _) = blend.chord_creases().unwrap();
+            let &[crease] = creases.as_slice() else {
+                panic!("{creases:?}");
+            };
+            let place = |s: f64| if reversed { 2.001 - s } else { s };
+            assert!((crease - place(2.0)).abs() < 1e-15, "{crease}");
+            let carry = |knot: f64, toward_end: bool, within: f64| {
+                blend
+                    .carried_past_crease(&k, SurfParamType::U, knot, toward_end, within)
+                    .unwrap()
+            };
+            let carried = carry(crease, !reversed, 1e-4).unwrap();
+            assert_eq!(carried.chord_creases().unwrap().0, Vec::<f64>::new());
+            for s in [0.0, 0.7, 1.9, 2.0, 2.0003, 2.0009, 2.001] {
+                for t in [0.0, 0.4, 1.0] {
+                    let p = carried
+                        .net()
+                        .evaluate_point(Point2::new(place(s), t))
+                        .unwrap();
+                    let want = Point3::new(s, t, t * rise(s));
+                    assert!(p.distance(want) < 1e-12, "{s} {t}: {p:?} for {want:?}");
+                }
+            }
+            let grown = carried.bound() - blend.bound();
+            assert!((grown - 5e-5).abs() < 1e-7, "{grown}");
+            assert!(
+                carry(crease, !reversed, 4e-5).is_none(),
+                "past what is allowed"
+            );
+            assert!(
+                carry(crease, reversed, 1e-4).is_none(),
+                "the long span from the short one"
+            );
+            assert!(
+                carry(place(1.0), !reversed, 1e-4).is_none(),
+                "no knot there"
+            );
         }
     }
 
