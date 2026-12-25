@@ -21,6 +21,10 @@
 //! the later round off with it, and the later round goes back on round the new sharp edge
 //! ([`later_round`]).
 //!
+//! Ball corners and straight rounds between them that do not touch each other (the four corners of
+//! a rounded box's top) leave one gap each, which close one after another as if each had been
+//! picked alone.
+//!
 //! A cone beside the gap (a countersink's end, when one of its flat strips goes) stretches as a
 //! cylinder does: its corners slide round it to where the planes across the gap meet it, and
 //! where it closes along one of those planes it meets it in that plane's section of it, an exact
@@ -157,6 +161,11 @@ fn round_junction_faces(
         }
     }
     has_corner.then_some(removed)
+}
+
+/// The faces across the edges of `face`, by `efaces`, the faces along each edge.
+fn faces_beside(rec: &Brep, efaces: &HashMap<u32, Vec<usize>>, face: usize) -> BTreeSet<usize> {
+    crate::offset::face_edges(rec, face).into_iter().filter_map(|edge| efaces.get(&edge)).flatten().copied().filter(|&f| f != face).collect()
 }
 
 type Key = (i64, i64, i64);
@@ -1036,10 +1045,87 @@ fn heal_selection_with(body: &Body, faces: &[usize], cone: bool) -> Result<Body>
         {
             Ok(Some(healed)) => Ok(healed),
             Err(e) if stopped() || matches!(e, KernelError::Internal(_)) => Err(e),
-            Ok(None) | Err(_) => Err(refused),
+            Ok(None) | Err(_) => match guard("delete face", || heal_separate_rounds(body, faces)) {
+                Ok(Some(healed)) => Ok(healed),
+                Err(e) if stopped() || matches!(e, KernelError::Internal(_)) => Err(e),
+                Ok(None) | Err(_) => Err(refused),
+            },
         },
         outcome => outcome,
     }
+}
+
+/// Ball corners and straight rounds ([`round_junction_faces`]) picked in several places that do
+/// not touch (#39203): each place is a gap of its own, and the extension heal closes one gap. They
+/// are healed one after another, each with the ball corners that go with it, found on `body`: a
+/// round stretched to its first closed end may no longer read as a cylinder, and the ball at its
+/// other end not as one. `None` for one place, where one of them does not heal, where a face that
+/// was not picked is gone, or where a round was capped flat instead of running on to the others.
+fn heal_separate_rounds(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
+    let rec = crate::native::brep_record(body)?;
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    if del.iter().any(|&f| f >= rec.faces.len()) || !round_chain(&rec, &del) {
+        return Ok(None);
+    }
+    let mut efaces: HashMap<u32, Vec<usize>> = HashMap::new();
+    for f in 0..rec.faces.len() {
+        for e in crate::offset::face_edges(&rec, f) {
+            efaces.entry(e).or_default().push(f);
+        }
+    }
+    let adjacent = |face: usize| faces_beside(&rec, &efaces, face);
+    let Some(gone) = round_junction_faces(&rec, &del, &adjacent) else { return Ok(None) };
+    // Faces with a corner in common are in one place.
+    let edges_of = |f: usize| crate::offset::face_edges(&rec, f).into_iter().map(|e| e as usize);
+    let edges: Vec<usize> = gone.iter().flat_map(|&f| edges_of(f)).collect();
+    let mut places: Vec<BTreeSet<usize>> = loops_of(&rec, &edges)
+        .iter()
+        .map(|corners| {
+            let here = |f: usize| edges_of(f).filter_map(|e| rec.edges.get(e)).any(|edge| edge.vertices.iter().any(|v| corners.contains(v)));
+            gone.iter().copied().filter(|&f| here(f)).collect()
+        })
+        .collect();
+    if places.len() < 2 {
+        return Ok(None);
+    }
+    places.sort();
+    let counts = crate::record::counts(&[body]);
+    // What the timeline knows of `body`'s faces does not hold for the bodies in between.
+    let healed = later_round::with_earlier(Vec::new(), || -> Result<Option<Body>> {
+        let mut current = crate::boolean_record::operand(body, 0, &counts);
+        for place in &places {
+            let Some(history) = current.history() else { return Ok(None) };
+            let from_place = |o: &FaceOrigin| matches!(o, FaceOrigin::Face { operand: 0, face } if place.contains(face));
+            let picked: Vec<usize> = history.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(from_place)).map(|(i, _)| i).collect();
+            if picked.len() != place.len() {
+                return Ok(None);
+            }
+            let step = match heal_selection(&current, &picked) {
+                Ok(step) => step.inherit_split_lines(&[&current]),
+                Err(e) if stopped() || matches!(e, KernelError::Internal(_)) => return Err(e),
+                Err(e) => {
+                    log::debug!("delete_faces: one of several separate rounds did not heal: {e}");
+                    return Ok(None);
+                }
+            };
+            current = crate::record::after(step, &current, &counts);
+        }
+        Ok(Some(current))
+    })?;
+    let Some(healed) = healed else { return Ok(None) };
+    let Some(history) = healed.history() else { return Ok(None) };
+    let kept: BTreeSet<usize> = history
+        .faces
+        .iter()
+        .flat_map(|f| &f.origins)
+        .filter_map(|o| match *o {
+            FaceOrigin::Face { operand: 0, face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    let flat = |r: &Brep| (0..r.faces.len()).filter(|&f| matches!(surf_of(r, f), Some(Surf::Plane { .. }))).count();
+    let whole = (0..rec.faces.len()).all(|f| gone.contains(&f) || kept.contains(&f)) && flat(healed.record()) <= flat(&rec);
+    Ok(whole.then_some(healed))
 }
 
 /// The rounds all the way round a pocket's floor or a wall's foot, one of whose neighbours is
@@ -2154,15 +2240,7 @@ fn heal_features(body: &Body, rec: &Brep, del: &BTreeSet<usize>, gap: &Gap) -> R
     {
         return Ok(Some(groove));
     }
-    let adjacent = |face| {
-        crate::offset::face_edges(rec, face)
-            .into_iter()
-            .filter_map(|edge| gap.efaces.get(&edge))
-            .flatten()
-            .copied()
-            .filter(|&f| f != face)
-            .collect::<BTreeSet<_>>()
-    };
+    let adjacent = |face: usize| faces_beside(rec, &gap.efaces, face);
     if let Some(removed) = round_junction_faces(rec, del, &adjacent) {
         let supports = removed.iter().flat_map(|&face| adjacent(face)).filter(|f| !removed.contains(f)).collect();
         if let Some(healed) = heal_from_extensions(body, &removed, &supports, Closing::OneLoop)? {
@@ -3476,6 +3554,49 @@ mod tests {
         // The corner gains an octant of three intersecting cylinders less the ball octant.
         let gained = radius.det_powi(3) * (2.0 - 2.0_f64.sqrt() - std::f64::consts::PI / 6.0);
         assert!((healed.volume_at(1e-8).unwrap() - input.volume_at(1e-8).unwrap() - gained).abs() < 1e-4);
+    }
+
+    /// #39203: a 40 x 30 x 20 block, its uprights and its top's edges rounded 4. Ball corners that
+    /// do not touch come off together as each does alone: three rounds run on to meet in each, which
+    /// adds an octant of three crossing cylinders, (2 - sqrt 2) r^3, less the ball's, pi r^3 / 6.
+    /// So do upright rounds with their balls. Each upright sharp adds (1 - pi / 4) r^2 along the
+    /// 16 under its ball, and there, where the two top rounds meet in a mitre, the integral of
+    /// r^2 - z^2 over z from 0 to r, 2 r^3 / 3, less the ball's.
+    #[test]
+    fn deleting_ball_corners_and_rounds_that_do_not_touch() {
+        use std::f64::consts::{FRAC_1_SQRT_2, PI};
+
+        let (size, r) = (Vec3::new(40.0, 30.0, 20.0), 4.0_f64);
+        let block = box_solid(Vec3::ZERO, size).unwrap();
+        let corners = [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)];
+        let mut edges: Vec<Vec3> = corners.iter().map(|(x, y)| Vec3::new(x * size.x, y * size.y, 10.0)).collect();
+        edges.extend([Vec3::new(20.0, 0.0, 20.0), Vec3::new(20.0, 30.0, 20.0), Vec3::new(0.0, 15.0, 20.0), Vec3::new(40.0, 15.0, 20.0)]);
+        let input = fillet(&block, &edges, r).unwrap();
+        // `d` in from both sides at a corner.
+        let at = |(x, y): (f64, f64), d: f64, z: f64| Vec3::new(d + x * (size.x - 2.0 * d), d + y * (size.y - 2.0 * d), z);
+        let (on_ball, on_round) = (r * (1.0 - 1.0 / 3.0_f64.sqrt()), r * (1.0 - FRAC_1_SQRT_2));
+        let ball = |c: (f64, f64)| at(c, on_ball, size.z - on_ball);
+        let upright = |c: (f64, f64)| at(c, on_round, 8.0);
+        let mitred = r * r * r * (2.0 - 2.0_f64.sqrt() - PI / 6.0);
+        let sharp = r * r * (1.0 - PI / 4.0) * (size.z - r) + r * r * r * (2.0 / 3.0 - PI / 6.0);
+        let [near, left, right, far] = corners;
+        let cases = [
+            ("two balls across the top", vec![ball(near), ball(far)], 2.0 * mitred),
+            ("two balls at the ends of one round", vec![ball(near), ball(left)], 2.0 * mitred),
+            ("all four balls", vec![ball(near), ball(left), ball(right), ball(far)], 4.0 * mitred),
+            ("two uprights at the ends of one round", vec![upright(near), upright(left)], 2.0 * sharp),
+            ("all four uprights", vec![upright(near), upright(left), upright(right), upright(far)], 4.0 * sharp),
+            ("an upright and a ball", vec![upright(near), ball(far)], sharp + mitred),
+        ];
+        let before = input.volume_at(1e-8).unwrap();
+        for (name, at, gained) in cases {
+            let picks = picked_faces(&input, &at);
+            let healed = delete_faces(&input, &picks).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let got = healed.volume_at(1e-8).unwrap() - before;
+            assert!((got - gained).abs() < 1e-4, "{name}: {got} vs {gained}");
+            sound(&healed);
+            crate::history::BodyHistory::check(healed.history().unwrap(), &healed, &[&input]).unwrap();
+        }
     }
 
     #[test]

@@ -80,6 +80,27 @@ fn delete_a_hole_through_the_selection() {
     assert!((volume(&mut s, "Plate") - 15000.0).abs() < 1e-3 * 15000.0, "{}", volume(&mut s, "Plate"));
 }
 
+/// #39203: the four ball corners round the top of a rounded box, picked together, were refused,
+/// though each came off alone. A box 40 x 30 x 20, its uprights and its top's edges rounded 4. In
+/// each corner the three rounds run on until they meet: an octant of three crossing cylinders,
+/// (2 - sqrt 2) r^3, where the ball's was pi r^3 / 6.
+#[test]
+fn the_ball_corners_of_a_rounded_box_come_off_together() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "B"}));
+    let edges = [[0, 0, 10], [40, 0, 10], [0, 30, 10], [40, 30, 10], [20, 0, 20], [20, 30, 20], [0, 15, 20], [40, 15, 20]];
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 4, "body": "B"}));
+    let before = volume(&mut s, "B");
+    let d = 4.0 - 4.0 / 3f64.sqrt();
+    let picks = [[d, d, 20.0 - d], [40.0 - d, d, 20.0 - d], [d, 30.0 - d, 20.0 - d], [40.0 - d, 30.0 - d, 20.0 - d]];
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "B"}));
+    let want = before + 4.0 * 64.0 * (2.0 - 2f64.sqrt() - std::f64::consts::PI / 6.0);
+    let v = volume(&mut s, "B");
+    assert!((v - want).abs() < 1e-7 * want, "{v}, want {want}");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["B"]}));
+    assert_eq!(measured["bodies"][0]["closed"], json!(true), "{measured}");
+}
+
 /// #38594: a block 92 x 20 x 56 with a pocket 16 deep, three of its walls flat and the fourth a
 /// cylinder, and a round of 2 all the way round its floor. The four faces of the round come off
 /// together: the pocket is 80 x 30 and the segment under an arc of chord 80 and rise 6. They were
