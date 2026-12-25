@@ -279,9 +279,8 @@ fn set_measure(m: &mut StudyMeasure, StudyMeasureSet { name, equation, requireme
 }
 
 fn check_unused(t: &ToleranceStudy, variable: &str, cmd: &str) -> Result<()> {
-    match t.measures.iter().find(|m| m.equation.linear.iter().any(|term| term.variable == variable)) {
-        Some(m) => return Err(bad(cmd, format!("variable `{variable}` is in the equation of measure `{}`: change that first", m.shown_name()))),
-        None => {}
+    if let Some(m) = t.measures.iter().find(|m| m.equation.linear.iter().any(|term| term.variable == variable)) {
+        return Err(bad(cmd, format!("variable `{variable}` is in the equation of measure `{}`: change that first", m.shown_name())));
     }
     match t.cases.iter().find(|c| c.changes.iter().any(|change| change.variable == variable)) {
         Some(c) => Err(bad(cmd, format!("case `{}` changes variable `{variable}`: change that first", c.shown_name()))),
