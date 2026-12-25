@@ -415,19 +415,19 @@ mod tests {
             let body = |hit: &Hit| if let Hit::Face { body, .. } = hit { Some(body.clone()) } else { None };
             hits.iter().filter_map(body).collect::<std::collections::BTreeSet<_>>()
         };
-        assert!(picked(&mut h).contains("Old"), "without colours it lies there to pick");
-        h.app.run("inspect.compare", json!({"a": "New", "b": "Old", "map": {"only": true}})).unwrap();
+        assert!(picked(&mut h).contains("New"), "without colours it lies on top");
+        h.app.run("inspect.compare", json!({"a": "Old", "b": "New", "map": {"only": true}})).unwrap();
         super::settle(&mut h);
-        let first = |h: &mut Harness| (h.app.body_drawn("New"), h.app.body_drawn("Old"), picked(h).into_iter().collect::<Vec<_>>());
-        assert_eq!(first(&mut h), (true, false, vec!["New".to_owned()]));
+        let first = |h: &mut Harness| (h.app.body_drawn("Old"), h.app.body_drawn("New"), picked(h).into_iter().collect::<Vec<_>>());
+        assert_eq!(first(&mut h), (true, false, vec!["Old".to_owned()]));
         for (hide, hidden, show, shown) in [
-            ("browser.opacity", json!({"percent": 0, "bodies": ["New"]}), "browser.opacity", json!({"percent": 100, "bodies": ["New"]})),
-            ("browser.visibility", json!({"items": ["New"], "visible": false}), "browser.visibility", json!({"items": ["New"], "visible": true})),
+            ("browser.opacity", json!({"percent": 0, "bodies": ["Old"]}), "browser.opacity", json!({"percent": 100, "bodies": ["Old"]})),
+            ("browser.visibility", json!({"items": ["Old"], "visible": false}), "browser.visibility", json!({"items": ["Old"], "visible": true})),
         ] {
             h.app.run(hide, hidden).unwrap();
-            assert_eq!(first(&mut h), (false, true, vec!["Old".to_owned()]), "{hide}");
+            assert_eq!(first(&mut h), (false, true, vec!["New".to_owned()]), "{hide}");
             h.app.run(show, shown).unwrap();
-            assert_eq!(first(&mut h), (true, false, vec!["New".to_owned()]), "{hide} back");
+            assert_eq!(first(&mut h), (true, false, vec!["Old".to_owned()]), "{hide} back");
         }
     }
 
