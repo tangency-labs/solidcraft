@@ -750,7 +750,10 @@ pub(crate) fn exact_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Resul
 /// The record curves of curve `curve` of `ss`, each with its interval, in drawing order, and why
 /// they are not its exact form when they are not ([`NotExact`]): one reading of a sketch curve,
 /// which [`sketch_curves`] takes as it is and [`exact_sketch_curve`] only where it is exact.
-fn read_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<(Vec<(Curve, [f64; 2])>, Option<NotExact>)> {
+///
+/// # Errors
+/// No curve of that id, one with no length, or one with numbers that are not finite.
+pub fn read_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<(Vec<(Curve, [f64; 2])>, Option<NotExact>)> {
     if let Some(wire) = ss.sketch.wires.iter().find(|wire| wire.id == curve) {
         // A brush stroke is ink, never a curve to follow exactly, whatever it is drawn through.
         let brush = wire.ink_diameter.is_some().then_some(NotExact::Brush);

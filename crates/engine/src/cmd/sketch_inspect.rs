@@ -1,22 +1,27 @@
-//! Inspection: curvature combs and minimum radius on sketch curves, model edges and faces;
+//! Inspection: curvature combs and minimum radius on sketch curves (flat and 3D), model edges and faces;
 //! centre of mass of bodies.
 
 use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::Value;
-use solidcraft_doc::{ModelBody, ModelState, naming};
+use solidcraft_doc::construct::{NotExact, read_sketch_curve};
+use solidcraft_doc::{ModelBody, ModelState, SolvedSketch, naming};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::PATH_JOIN;
+use solidcraft_sketch::WireEnd;
 
 use super::CommandSpec;
 use crate::occurrences::PlacedNames;
 use crate::params::{bad, bool_, num, num_any, string_list, vec3};
 use crate::schema::sketch_inspect::{
-    AnalysisCleared, BodyCenter, CenterOfMassParams, CentersOfMass, Comb, CurvatureCombParams, CurvatureCombReply, CurvatureCombs, IsoFace,
-    IsocurveParams, IsocurveReply, Isocurves, MAX_ISO_FACES, MinimumRadii, MinimumRadiusParams, RadiusItem, SkippedBody,
+    AnalysisCleared, BodyCenter, CenterOfMassParams, CentersOfMass, Comb, CurvatureCombParams, CurvatureCombReply, CurvatureCombs, CurveJoin,
+    IsoFace, IsocurveParams, IsocurveReply, Isocurves, MAX_ISO_FACES, MinimumRadii, MinimumRadiusParams, RadiusItem, SkippedBody,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use std::sync::{Arc, atomic::Ordering};
 
+use crate::kernel::api::record::brep::Curve;
+use crate::kernel::curves::{CurveAt, CurveOrder, curve_at};
 use crate::{CombBodyPick, CombCache, CombIssue, CombPick, CombReading, CombView, EngineError, Result, Session};
 
 const COMB_CONTRACT: TypedContract<CurvatureCombParams> = TypedContract::new();
@@ -32,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COMB_CONTRACT)
         .output(output_schema_for::<CurvatureCombReply>)
         .params(
-            "curves?: [sketch curve ids] (sketch?: id|name, default active) | edges?: [[x,y,z] points on body edges: the edge whose \
+            "curves?: [sketch curve ids, flat or 3D] (sketch?: id|name, default active) | edges?: [[x,y,z] points on body edges: the edge whose \
              exact curve passes nearest] | faces?: [[x,y,z] points on faces] with count?: isoparametric curves each way (default 4; \
              combs along the face's iso grid); density?: teeth per curve, 2…2000 (default 40; on an edge or an iso curve exactly \
              that many, evenly spaced along its parameter); scale?: comb length per unit curvature (default auto: the longest \
@@ -40,10 +45,12 @@ pub static COMMANDS: &[CommandSpec] = &[
              `scale`); add?: true keeps the combs shown and adds these, every comb again at one scale (with nothing picked it \
              draws those shown again with this call's options, or turns the analysis on with none); clear?: true turns the \
              analysis off. Every comb of a call shares one scale, so tooth lengths compare across curves; the viewport draws \
-             them. The curvature is exact: from each sketch curve, edge curve (line, circle, ellipse, B-spline, NURBS, \
+             them. The curvature is exact: from each sketch curve (a 3D one drawn or linked), edge curve (line, circle, ellipse, B-spline, NURBS, \
              intersection curve) or face surface's own derivatives, never from the display mesh; a face's teeth are the \
              surface's normal curvature along each iso curve, along the surface normal. → combs: [{curve, teeth: [[foot, tip]], \
-             envelope: [tip], max_curvature, min_radius}] (those shown, with `add`), scale, missing?: [English messages naming each missing \
+             envelope: [tip], max_curvature, min_radius}] (those shown, with `add`), scale, joins?: [{curves: [a, b], at, angle_deg, \
+             curvature_jump_per_mm}] (where two of the curves and edges meet end to end: 0 degrees is tangent, no jump as well is \
+             curvature-continuous; omitted when none meet), missing?: [English messages naming each missing \
              saved pick and why it could not be drawn] (with `add`, omitted when empty)",
         ),
     CommandSpec::new("inspect.minimum_radius", "Minimum Radius Analysis", crate::checked!("inspect.minimum_radius", minimum_radius))
@@ -52,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&RADIUS_CONTRACT)
         .output(output_schema_for::<MinimumRadii>)
-        .params("curves?: [sketch curve ids] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every shown body; hidden bodies are left out, and no pick finds them); the smallest radius of curvature of each and where it is; unmeasured: how many faces could not be read and are left out of min_radius"),
+        .params("curves?: [sketch curve ids, flat or 3D] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every shown body; hidden bodies are left out, and no pick finds them); the smallest radius of curvature of each and where it is; unmeasured: how many faces could not be read and are left out of min_radius; joins: where two of the curves and edges meet end to end, as inspect.curvature_comb gives them"),
     CommandSpec::new("inspect.isocurve", "Isocurve Analysis", crate::checked!("inspect.isocurve", isocurves))
         .at("SKETCH", "INSPECT")
         .icon("iso_analysis")
@@ -125,15 +132,111 @@ fn nearest_edge(st: &ModelState, at: Vec3) -> Result<Option<(&ModelBody, usize)>
     Ok(best.map(|(_, body, edge)| (body, edge)))
 }
 
-fn edge_teeth(body: &ModelBody, edge: usize, density: usize) -> Result<Vec<Tooth>> {
-    Ok(teeth_exact(&crate::kernel::edge_comb(&body.body, edge, density)?))
+fn edge_teeth(body: &ModelBody, edge: usize, density: usize) -> Result<PickRead> {
+    let teeth = teeth_exact(&crate::kernel::edge_comb(&body.body, edge, density)?);
+    let ends = body.body.edge_exact(edge).map_or_else(Vec::new, |e| curve_ends(piece_ends(&[(e.form.unwrap_or(e.curve), e.interval)])));
+    Ok((teeth, ends))
+}
+
+/// The teeth and ends of sketch curve `curve` of `ss`, flat or 3D; `None` when the sketch has no
+/// curve of that id. A 3D curve is read as a body edge is: from the exact curve in space, its teeth
+/// on the same side.
+fn sketch_curve_teeth(ss: &SolvedSketch, curve: &str, density: usize) -> Result<Option<PickRead>> {
+    if let Some(ci) = ss.sketch.curve_index(curve) {
+        let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
+        let teeth = teeth_2d(&segs, density).into_iter().map(|(q, k, n)| (ss.plane.to_world(q), k, ss.plane.dir_to_world(n))).collect();
+        let ends = match read_sketch_curve(ss, curve) {
+            Ok((pieces, None)) => curve_ends(piece_ends(&pieces)),
+            _ => Vec::new(),
+        };
+        return Ok(Some((teeth, ends)));
+    }
+    let Some(wire) = ss.sketch.wire_index(curve).and_then(|i| ss.sketch.wires.get(i)) else { return Ok(None) };
+    let (pieces, why) = read_sketch_curve(ss, curve)?;
+    // Points joined by straight lines would read as straight, whatever the curve they stand for.
+    match why {
+        Some(NotExact::Points) => return Err(EngineError::Other(format!("curve `{curve}` is known only as points, so its curvature can't be read"))),
+        Some(NotExact::Brush) => return Err(EngineError::Other(format!("`{curve}` is a brush stroke, not a curve"))),
+        _ => {}
+    }
+    let mut teeth = Vec::new();
+    // Both ends of each piece: a spline through points can bend differently on the two sides of one.
+    let steps = density.div_ceil(pieces.len().max(1)).saturating_sub(1).max(if pieces.len() > 1 { 2 } else { 1 });
+    for (piece, [t0, t1]) in &pieces {
+        for t in cad_geom::chain::even_steps(*t0, *t1, steps) {
+            if let Some(CurveAt::Jet { point, curvature, .. }) =
+                curve_at(piece, t, CurveOrder::Jet).map_err(|e| EngineError::Other(format!("curve `{curve}`: {e}")))?
+            {
+                teeth.push(crate::kernel::CombTooth { at: point, curvature });
+            }
+        }
+    }
+    let ends = [WireEnd::Start, WireEnd::End].into_iter().filter_map(|end| wire.end_piece(end));
+    Ok(Some((teeth_exact(&teeth), curve_ends(ends))))
+}
+
+/// An end of a picked curve: where it is, the unit direction in which the curve would run on past
+/// it, and the curvature vector there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CurveEnd {
+    at: Vec3,
+    onward: Vec3,
+    curvature: Vec3,
+}
+
+/// The first and the last of a curve's exact `pieces`, each with the parameter of the curve's end
+/// on it and whether the parameter rises towards that end ([`solidcraft_sketch::Wire::end_piece`]).
+fn piece_ends(pieces: &[(Curve, [f64; 2])]) -> impl Iterator<Item = (Curve, f64, bool)> {
+    let first = pieces.first().map(|(curve, [t0, _])| (curve.clone(), *t0, false));
+    let last = pieces.last().map(|(curve, [_, t1])| (curve.clone(), *t1, true));
+    first.into_iter().chain(last)
+}
+
+/// A curve's ends from the exact curve at each. A closed curve has none, and one with no tangent
+/// there is left out.
+fn curve_ends(ends: impl IntoIterator<Item = (Curve, f64, bool)>) -> Vec<CurveEnd> {
+    let ends: Vec<CurveEnd> = ends
+        .into_iter()
+        .filter_map(|(curve, t, rising)| match curve_at(&curve, t, CurveOrder::Jet) {
+            Ok(Some(CurveAt::Jet { point, tangent, curvature })) => {
+                Some(CurveEnd { at: point, onward: if rising { tangent } else { -tangent }, curvature })
+            }
+            _ => None,
+        })
+        .collect();
+    match ends.as_slice() {
+        [start, end] if start.at.dist(end.at) <= PATH_JOIN => Vec::new(),
+        _ => ends,
+    }
+}
+
+/// Where two of the picked `curves` (each its name and ends) meet end to end, as near as a sweep
+/// takes them for one path: the angle one turns from the other running on, and the jump of the
+/// curvature vector. At most [`MAX_COMB_PICKS`] joins, so that many lines from one point stay a
+/// short reply. The same curve picked twice does not meet itself.
+fn curve_joins(curves: &[(&str, &[CurveEnd])]) -> Vec<CurveJoin> {
+    let pairs = curves.iter().enumerate().flat_map(|(i, a)| curves.iter().skip(i + 1).map(move |b| (a, b)));
+    pairs
+        .filter(|((_, a), (_, b))| a != b)
+        .flat_map(|(a, b)| a.1.iter().flat_map(move |x| b.1.iter().map(move |y| (a.0, x, b.0, y))))
+        .filter(|(_, x, _, y)| x.at.dist(y.at) <= PATH_JOIN)
+        .map(|(a, x, b, y)| CurveJoin {
+            curves: [a.to_string(), b.to_string()],
+            at: x.at.into(),
+            angle_deg: crate::kernel::angle_between_deg(x.onward.into(), (-y.onward).into()),
+            curvature_jump_per_mm: x.curvature.dist(y.curvature),
+        })
+        .take(MAX_COMB_PICKS)
+        .collect()
 }
 
 /// Most curves Curvature Comb Analysis shows at once.
 const MAX_COMB_PICKS: usize = 1000;
 
 type Tooth = (Vec3, f64, Vec3);
-type PickCombs = Vec<(String, Vec<Tooth>)>;
+/// A curve's teeth, and its ends where it has them.
+type PickRead = (Vec<Tooth>, Vec<CurveEnd>);
+type PickCombs = Vec<(String, PickRead)>;
 
 impl CombBodyPick {
     /// What is picked at `at`; `on` is the point of the picked edge or face itself nearest to it.
@@ -222,10 +325,7 @@ fn pick_teeth(world: &ModelState, pick: &CombPick, body: Option<&ModelBody>, den
     match pick {
         CombPick::Curve { sketch, curve } => {
             let Some(ss) = world.sketch(*sketch) else { return Ok(None) };
-            let Some(ci) = ss.sketch.curve_index(curve) else { return Ok(None) };
-            let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-            let teeth = teeth_2d(&segs, density).into_iter().map(|(q, k, n)| (ss.plane.to_world(q), k, ss.plane.dir_to_world(n))).collect();
-            Ok(Some(vec![(curve.clone(), teeth)]))
+            Ok(sketch_curve_teeth(ss, curve, density)?.map(|read| vec![(curve.clone(), read)]))
         }
         CombPick::Edge { target } => {
             let Some(body) = body.filter(|b| !b.body.is_mesh()) else { return Ok(None) };
@@ -250,7 +350,8 @@ fn pick_teeth(world: &ModelState, pick: &CombPick, body: Option<&ModelBody>, den
             let mut out = Vec::new();
             let point = target.coordinates();
             for (k, line) in body.iso_lines(face, *count, solidcraft_doc::display_quality::current())?.iter().enumerate() {
-                out.push((format!("face@{point}#{k}"), teeth_exact(&crate::kernel::iso_comb(&body.body, face, line, density)?)));
+                let teeth = teeth_exact(&crate::kernel::iso_comb(&body.body, face, line, density)?);
+                out.push((format!("face@{point}#{k}"), (teeth, Vec::new())));
             }
             Ok(Some(out))
         }
@@ -442,15 +543,16 @@ fn sample_combs(s: &Session, view: &CombView, world: &Option<Result<Arc<ModelSta
             }
         }
     }
+    let joins = curve_joins(&combs.iter().map(|(id, (_, ends))| (id.as_str(), ends.as_slice())).collect::<Vec<_>>());
     // One scale for all combs: the longest tooth is a fifth of the largest curve's size.
-    let kmax = combs.iter().flat_map(|c| c.1.iter().map(|t| t.1.abs())).fold(0.0_f64, f64::max);
-    let bounds: Aabb3 = combs.iter().flat_map(|c| c.1.iter().map(|t| t.0)).collect();
+    let kmax = combs.iter().flat_map(|(_, (teeth, _))| teeth.iter().map(|t| t.1.abs())).fold(0.0_f64, f64::max);
+    let bounds: Aabb3 = combs.iter().flat_map(|(_, (teeth, _))| teeth.iter().map(|t| t.0)).collect();
     let diag = bounds.diagonal();
     let auto = if kmax > 1e-12 && !bounds.is_empty() && diag.is_finite() { 0.2 * diag / kmax } else { 1.0 };
     let scale = view.fixed_scale.unwrap_or(auto * view.length);
     let (curves, teeth) = combs
         .into_iter()
-        .map(|(id, teeth)| {
+        .map(|(id, (teeth, _))| {
             let kmax = teeth.iter().map(|t| t.1.abs()).fold(0.0_f64, f64::max);
             let lines = teeth.into_iter().map(|(q, k, n)| [q, q - n * (k * scale)]).collect();
             ((id, kmax), lines)
@@ -459,7 +561,7 @@ fn sample_combs(s: &Session, view: &CombView, world: &Option<Result<Arc<ModelSta
     Ok(CombCache {
         world: world.as_ref().and_then(|w| w.as_ref().ok()).map(Arc::downgrade),
         face_visibility,
-        reading: Arc::new(CombReading { scale, teeth, curves, notice: (!issues.is_empty()).into(), issues }),
+        reading: Arc::new(CombReading { scale, teeth, curves, joins, notice: (!issues.is_empty()).into(), issues }),
     })
 }
 
@@ -480,7 +582,9 @@ fn comb_reply(reading: &CombReading) -> Result<Value> {
         })
         .collect();
     let missing = reading.issues.iter().map(CombIssue::english).collect();
-    reply("inspect.curvature_comb", CurvatureCombReply::Combs(CurvatureCombs { combs, scale: reading.scale, missing, param_warnings: Vec::new() }))
+    let joins = reading.joins.clone();
+    let shown = CurvatureCombs { combs, scale: reading.scale, joins, missing, param_warnings: Vec::new() };
+    reply("inspect.curvature_comb", CurvatureCombReply::Combs(shown))
 }
 
 impl Session {
@@ -593,24 +697,25 @@ fn minimum_radius_with(
     // and faces are neither picked nor listed, as the other analyses leave hidden bodies out.
     let world = s.world_state()?;
     let mut items: Vec<(String, Option<(f64, Vec3)>)> = Vec::new();
+    // The ends of the curves and edges, the first items.
+    let mut ends: Vec<Vec<CurveEnd>> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
     if !curves.is_empty() {
         let id = super::sketch_store::target(s, p, cmd)?;
         let ss = world.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
         for c in curves.iter().take(1000) {
-            let ci = ss.sketch.curve_index(c).ok_or_else(|| bad(cmd, format!("unknown curve `{c}`")))?;
-            let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-            let teeth: Vec<(Vec3, f64, Vec3)> =
-                teeth_2d(&segs, 400).into_iter().map(|(q, k, n)| (ss.plane.to_world(q), k, ss.plane.dir_to_world(n))).collect();
+            let (teeth, at) = sketch_curve_teeth(ss, c, 400)?.ok_or_else(|| bad(cmd, format!("unknown curve `{c}`")))?;
             items.push((c.clone(), min_of(&teeth)));
+            ends.push(at);
         }
     }
     if let Some(edges) = p.get("edges").and_then(Value::as_array) {
         for e in edges.iter().take(1000) {
             let at = vec3(e).ok_or_else(|| bad(cmd, "`edges` must be points [x,y,z]"))?;
             let (body, edge) = nearest_edge(&world, at)?.filter(|(b, _)| s.body_visible(&b.name)).ok_or_else(|| bad(cmd, "no edge there"))?;
-            let teeth = edge_teeth(body, edge, 400)?;
+            let (teeth, edge_ends) = edge_teeth(body, edge, 400)?;
             items.push((format!("edge@{},{},{}", at.x, at.y, at.z), min_of(&teeth)));
+            ends.push(edge_ends);
         }
     }
     let faces: Vec<Vec3> = match p.get("faces").and_then(Value::as_array) {
@@ -674,12 +779,14 @@ fn minimum_radius_with(
     }
     let overall = items.iter().filter_map(|i| i.1).min_by(|a, b| a.0.total_cmp(&b.0));
     let unmeasured = notes.len();
+    let joins = curve_joins(&items.iter().zip(&ends).map(|((id, _), ends)| (id.as_str(), ends.as_slice())).collect::<Vec<_>>());
     let items = items
         .into_iter()
         .enumerate()
         .map(|(i, (item, x))| RadiusItem { note: notes.remove(&i), item, min_radius: x.map(|x| x.0), at: x.map(|x| x.1.into()) })
         .collect();
-    reply(cmd, MinimumRadii { items, min_radius: overall.map(|o| o.0), at: overall.map(|o| o.1.into()), unmeasured, param_warnings: Vec::new() })
+    let (min_radius, at) = (overall.map(|o| o.0), overall.map(|o| o.1.into()));
+    reply(cmd, MinimumRadii { items, min_radius, at, joins, unmeasured, param_warnings: Vec::new() })
 }
 
 /// Each face's exact smallest radius for the listing, in face order. A face whose exact reading
