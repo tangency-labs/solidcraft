@@ -3864,20 +3864,23 @@ fn split_pieces(s: &Session, fid: u64) -> Vec<String> {
     after.bodies.iter().filter(|b| b.split_from.is_some() && !had(&b.name)).map(|b| b.name.clone()).collect()
 }
 
-/// The names now of the pieces that the joins at `from` and after it split off, by join, for each
-/// with a piece whose name starts as one of `derived` does (`A (` for the pieces of body `A`). A join
-/// that is suppressed or past the history marker has no pieces now. Where something in the design
-/// already names such a body, its pieces are read from the design built with every feature.
-fn derived_piece_names(s: &Session, from: usize, derived: &[String]) -> Vec<(u64, Vec<String>)> {
-    let after_one = |names: &[String]| names.iter().any(|n| derived.iter().any(|d| n.starts_with(d.as_str())));
-    let mut found: Vec<(u64, Vec<String>)> = Vec::new();
+/// The names that the pieces joins at `from` and after it split off are to keep through a rename: by
+/// join, each with its place in the join's `split_names`.
+///
+/// A piece with no name of its own is named after its target, and follows a rename of it. But then
+/// what names the piece would lose it: a later feature on it would fail, and its material would be
+/// gone. So where something in the design names a body as the pieces of a body to rename are
+/// (`derived`: `A (` for body `A`), they keep their names (#40814). One whose number a rename frees or
+/// takes (`numbered`: `A (` for body `A (1)`) keeps its name too: `A (2)` would become `A (1)`.
+///
+/// A join that is suppressed or past the history marker has no pieces now. Where something names
+/// one, they are read from the design built with every feature.
+fn kept_piece_names(s: &Session, from: usize, derived: &[String], numbered: &[String]) -> Vec<(u64, Vec<(usize, String)>)> {
+    let mut built: Vec<(u64, Vec<String>)> = Vec::new();
     let mut unbuilt: Vec<&solidcraft_doc::Feature> = Vec::new();
     for f in s.doc.features.iter().skip(from) {
         if s.model.result(f.id).is_some_and(|r| !r.skipped && r.error.is_none()) {
-            let pieces = split_pieces(s, f.id);
-            if after_one(&pieces) {
-                found.push((f.id, pieces));
-            }
+            built.push((f.id, split_pieces(s, f.id)));
         } else if f.touching == solidcraft_doc::Touching::Separate
             && solidcraft_doc::records_kept_piece(f)
             && !solidcraft_doc::names_pieces_by_size(f)
@@ -3885,47 +3888,58 @@ fn derived_piece_names(s: &Session, from: usize, derived: &[String]) -> Vec<(u64
             unbuilt.push(f);
         }
     }
-    if unbuilt.is_empty() || !names_a_derived_body(s, derived) {
-        return found;
+    built.retain(|(_, pieces)| !pieces.is_empty());
+    if built.is_empty() && unbuilt.is_empty() {
+        return Vec::new();
     }
-    // As the design is once the marker is at its end, then with the suppressed features too.
-    let mut doc = (*s.doc).clone();
-    let mut model = s.model.clone();
-    for unsuppress in [false, true] {
-        if unsuppress && !unbuilt.iter().any(|f| f.suppressed) {
-            break;
-        }
-        doc.marker = None;
-        doc.features.iter_mut().filter(|_| unsuppress).for_each(|f| f.suppressed = false);
-        model.evaluate(&doc);
-        unbuilt.retain(|f| {
-            let Some(result) = model.result(f.id).filter(|r| !r.skipped && r.error.is_none()) else { return true };
-            let pieces = result.state.split_off(f.id).to_vec();
-            if after_one(&pieces) {
-                found.push((f.id, pieces));
+    let mut prefixes = numbered.to_vec();
+    if names_a_body_like(s, derived) {
+        prefixes.extend_from_slice(derived);
+    }
+    if !unbuilt.is_empty() && !prefixes.is_empty() && names_a_body_like(s, &prefixes) {
+        // As the design is once the marker is at its end, then with the suppressed features too.
+        let mut doc = (*s.doc).clone();
+        let mut model = s.model.clone();
+        for unsuppress in [false, true] {
+            if unsuppress && !unbuilt.iter().any(|f| f.suppressed) {
+                break;
             }
-            false
-        });
+            doc.marker = None;
+            doc.features.iter_mut().filter(|_| unsuppress).for_each(|f| f.suppressed = false);
+            model.evaluate(&doc);
+            unbuilt.retain(|f| {
+                let Some(result) = model.result(f.id).filter(|r| !r.skipped && r.error.is_none()) else { return true };
+                built.push((f.id, result.state.split_off(f.id).to_vec()));
+                false
+            });
+        }
     }
-    found
+    let kept = |pieces: Vec<String>| pieces.into_iter().enumerate().filter(|(_, n)| prefixes.iter().any(|p| n.starts_with(p.as_str()))).collect();
+    built.into_iter().map(|(id, pieces)| (id, kept(pieces))).collect()
 }
 
-/// Whether a feature, a setting or the display of the design names a body whose name starts as one
-/// of `derived` does.
-fn names_a_derived_body(s: &Session, derived: &[String]) -> bool {
+/// Whether a feature, a setting or the display of the design names a body whose name starts with one
+/// of `prefixes`.
+fn names_a_body_like(s: &Session, prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
     // As JSON writes the name: a quote or a backslash in it is escaped there.
-    let quoted: Vec<String> = derived
+    let quoted: Vec<String> = prefixes
         .iter()
-        .map(|d| serde_json::to_string(d).map(|json| json.trim_end_matches('"').to_string()).unwrap_or_else(|_| format!("\"{d}")))
+        .map(|p| serde_json::to_string(p).map(|json| json.trim_end_matches('"').to_string()).unwrap_or_else(|_| format!("\"{p}")))
         .collect();
     let named = |json: serde_json::Result<String>| json.is_ok_and(|json| quoted.iter().any(|q| json.contains(q)));
     let in_feature = |f: &solidcraft_doc::Feature| {
-        f.participants.iter().any(|b| derived.iter().any(|d| b.starts_with(d.as_str())))
+        f.participants.iter().any(|b| prefixes.iter().any(|p| b.starts_with(p.as_str())))
             || !matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) && named(serde_json::to_string(&f.kind))
     };
+    if s.doc.features.iter().any(in_feature) || named(serde_json::to_string(&s.visibility)) {
+        return true;
+    }
     let mut settings = (*s.doc).clone();
     settings.features.clear();
-    s.doc.features.iter().any(in_feature) || named(serde_json::to_string(&settings)) || named(serde_json::to_string(&s.visibility))
+    named(serde_json::to_string(&settings))
 }
 
 /// Apply one or more validated `(old, target)` body renames on producer feature `fid` in a
@@ -3997,16 +4011,14 @@ fn apply_feature_body_renames(
             .collect(),
         None => Vec::new(),
     };
-    // So do the pieces joins split off. Otherwise a later feature on one would fail, and
-    // what is set for one, its material for example, would be lost (#40814). The number of a piece
-    // depends on the other names too: with `A (1)` renamed, `A (2)` of a later join would become
-    // `A (1)`, and it would move up for a body given such a name.
-    let mut split_prefixes = derived_prefixes.clone();
-    for name in pairs.iter().flat_map(|(old, target)| [old, target]) {
-        let numbered = name.strip_suffix(')').and_then(|n| n.rsplit_once(" (")).filter(|(_, n)| n.parse::<usize>().is_ok());
-        split_prefixes.extend(numbered.map(|(base, _)| format!("{base} (")));
-    }
-    let split_pins = at.map(|at| derived_piece_names(s, at, &split_prefixes)).unwrap_or_default();
+    // So may the pieces joins split off ([`kept_piece_names`]).
+    let numbered: Vec<String> = pairs
+        .iter()
+        .flat_map(|(old, target)| [old, target])
+        .filter_map(|name| name.strip_suffix(')')?.rsplit_once(" (").filter(|(_, n)| n.parse::<usize>().is_ok()))
+        .map(|(base, _)| format!("{base} ("))
+        .collect();
+    let kept_pieces = at.map(|at| kept_piece_names(s, at, &derived_prefixes, &numbered)).unwrap_or_default();
     // Frame members are named by their lines (#4003): each keeps the name it has now on its
     // line, whichever lines come and go later, and each renamed one takes its new name.
     let later_pins: Vec<Option<BTreeMap<String, String>>> = later.iter().map(|(id, ..)| member_pins(s, *id)).collect();
@@ -4101,10 +4113,9 @@ fn apply_feature_body_renames(
             }
         }
     }
-    for (id, pieces) in &split_pins {
-        let Some(f) = d.feature_mut(*id) else { continue };
-        for (k, name) in pieces.iter().enumerate().filter(|(_, name)| split_prefixes.iter().any(|d| name.starts_with(d.as_str()))) {
-            store_split_name(f, k, name, false);
+    for (id, pieces) in &kept_pieces {
+        if let Some(f) = d.feature_mut(*id) {
+            pieces.iter().for_each(|(k, name)| store_split_name(f, *k, name, false));
         }
     }
     let f = d.feature_mut(fid).ok_or_else(|| bad(cmd, "the body's feature is gone"))?;
@@ -4119,8 +4130,8 @@ fn apply_feature_body_renames(
             f.set_requested_kept_name(k, target);
         }
     }
-    // Only the renamed pieces take a name of their own here: the others stay named after their
-    // targets until one of those is renamed.
+    // Only the renamed pieces take a name of their own here: the others keep the one they were
+    // given, or stay named after their targets, and follow a rename of one.
     for &(k, target) in &split_renames {
         store_split_name(f, k, target, true);
     }

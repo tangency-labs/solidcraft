@@ -89,16 +89,10 @@ fn later_features(on: &str) -> Vec<(&'static str, &'static str, Value)> {
 /// Either body is renamed, twice and back to its old name, and the two names are swapped.
 #[test]
 fn either_body_a_join_left_apart_is_renamed_after_a_later_feature() {
-    for later in [None].into_iter().chain((0..6).map(Some)) {
+    for (what, command, params) in later_features("Body1 (1)") {
         let mut s = Session::default();
         bar_and_block(&mut s);
-        let what = match later.map(|k| later_features("Body1 (1)").swap_remove(k)) {
-            Some((what, command, params)) => {
-                run(&mut s, command, params);
-                what
-            }
-            None => "no later feature",
-        };
+        run(&mut s, command, params);
         let first = shown(&s);
         assert!(first.contains_key("Body1") && first.contains_key("Body1 (1)"), "{what}: {first:?}");
         for (old, new) in [("Body1 (1)", "Stopper"), ("Stopper", "Lug"), ("Lug", "Body1 (1)"), ("Body1", "Rail"), ("Rail", "Bed"), ("Bed", "Body1")] {
@@ -285,4 +279,20 @@ fn a_piece_renamed_and_moved_in_0_72_0_is_renamed_again() {
             rename(&mut s, old, new, "saved by 0.72.0");
         }
     }
+}
+
+/// With nothing on the block or set for it, it is numbered after the bar's new name, as before #40814.
+/// The blocks of other joins keep their numbers when one gives up its own.
+#[test]
+fn a_piece_nothing_names_follows_the_body_it_is_numbered_after() {
+    let mut s = Session::default();
+    bar_and_block(&mut s);
+    block(&mut s, "Body1", "Block2", [-8, -10, 0]);
+    let first = shown(&s);
+    run(&mut s, "body.rename", json!({"body": "Body1", "name": "Rail"}));
+    let followed = [("Body1", "Rail"), ("Body1 (1)", "Rail (1)"), ("Body1 (2)", "Rail (2)")];
+    holds(&s, &followed.iter().fold(first.clone(), |bodies, (old, new)| with_name(bodies, old, new)), "the bar");
+    run(&mut s, "edit.undo", json!({}));
+    holds(&s, &first, "undone");
+    rename(&mut s, "Body1 (1)", "Stopper", "a block");
 }
