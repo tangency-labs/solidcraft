@@ -1,0 +1,65 @@
+{
+  "en": {
+    "ui.properties.create_axes": "Create Axes",
+    "ui.properties.create_axes_tip": "Adds construction axes along the three principal axes of the bodies shown. They are found again on every rebuild.",
+    "ui.properties.create_point": "Create Point",
+    "ui.properties.create_point_tip": "Adds a construction point at the center of mass of the bodies shown. It is found again on every rebuild."
+  },
+  "ar": {
+    "ui.properties.create_axes": "إنشاء محاور",
+    "ui.properties.create_axes_tip": "يضيف محاور إنشاء على امتداد المحاور الرئيسية الثلاثة للأجسام المعروضة. تُحسب من جديد عند كل إعادة بناء.",
+    "ui.properties.create_point": "إنشاء نقطة",
+    "ui.properties.create_point_tip": "يضيف نقطة إنشاء عند مركز كتلة الأجسام المعروضة. تُحسب من جديد عند كل إعادة بناء."
+  },
+  "de": {
+    "ui.properties.create_axes": "Achsen erstellen",
+    "ui.properties.create_axes_tip": "Fügt Konstruktionsachsen entlang der drei Hauptachsen der angezeigten Körper ein. Sie werden bei jeder Neuberechnung neu bestimmt.",
+    "ui.properties.create_point": "Punkt erstellen",
+    "ui.properties.create_point_tip": "Fügt einen Konstruktionspunkt im Massenschwerpunkt der angezeigten Körper ein. Er wird bei jeder Neuberechnung neu bestimmt."
+  },
+  "en-GB": {
+    "ui.properties.create_point_tip": "Adds a construction point at the centre of mass of the bodies shown. It is found again on every rebuild."
+  },
+  "es": {
+    "ui.properties.create_axes": "Crear ejes",
+    "ui.properties.create_axes_tip": "Añade ejes de construcción según los tres ejes principales de los cuerpos mostrados. Se vuelven a calcular en cada reconstrucción.",
+    "ui.properties.create_point": "Crear punto",
+    "ui.properties.create_point_tip": "Añade un punto de construcción en el centro de masas de los cuerpos mostrados. Se vuelve a calcular en cada reconstrucción."
+  },
+  "fr": {
+    "ui.properties.create_axes": "Créer des axes",
+    "ui.properties.create_axes_tip": "Ajoute des axes de construction suivant les trois axes principaux des corps affichés. Ils sont recalculés à chaque reconstruction.",
+    "ui.properties.create_point": "Créer un point",
+    "ui.properties.create_point_tip": "Ajoute un point de construction au centre de gravité des corps affichés. Il est recalculé à chaque reconstruction."
+  },
+  "he": {
+    "ui.properties.create_axes": "יצירת צירים",
+    "ui.properties.create_axes_tip": "מוסיף צירי בנייה לאורך שלושת הצירים הראשיים של הגופים המוצגים. הם מחושבים מחדש בכל בנייה מחדש.",
+    "ui.properties.create_point": "יצירת נקודה",
+    "ui.properties.create_point_tip": "מוסיף נקודת בנייה במרכז המסה של הגופים המוצגים. היא מחושבת מחדש בכל בנייה מחדש."
+  },
+  "ja": {
+    "ui.properties.create_axes": "軸を作成",
+    "ui.properties.create_axes_tip": "表示中のボディの3本の主軸に沿って構築軸を追加します。再構築のたびに計算し直します。",
+    "ui.properties.create_point": "点を作成",
+    "ui.properties.create_point_tip": "表示中のボディの重心に構築点を追加します。再構築のたびに計算し直します。"
+  },
+  "ko": {
+    "ui.properties.create_axes": "축 만들기",
+    "ui.properties.create_axes_tip": "표시된 바디의 세 주축을 따라 구성축을 추가합니다. 재구성할 때마다 다시 계산합니다.",
+    "ui.properties.create_point": "점 만들기",
+    "ui.properties.create_point_tip": "표시된 바디의 질량 중심에 구성점을 추가합니다. 재구성할 때마다 다시 계산합니다."
+  },
+  "vi": {
+    "ui.properties.create_axes": "Tạo trục",
+    "ui.properties.create_axes_tip": "Thêm các trục dựng dọc theo ba trục chính của các thân khối đang hiển thị. Chúng được tính lại ở mỗi lần dựng lại.",
+    "ui.properties.create_point": "Tạo điểm",
+    "ui.properties.create_point_tip": "Thêm một điểm dựng tại trọng tâm của các thân khối đang hiển thị. Điểm được tính lại ở mỗi lần dựng lại."
+  },
+  "zh": {
+    "ui.properties.create_axes": "创建轴",
+    "ui.properties.create_axes_tip": "沿所显示实体的三个主轴添加构造轴。每次重建时都会重新计算。",
+    "ui.properties.create_point": "创建点",
+    "ui.properties.create_point_tip": "在所显示实体的质心处添加一个构造点。每次重建时都会重新计算。"
+  }
+}
