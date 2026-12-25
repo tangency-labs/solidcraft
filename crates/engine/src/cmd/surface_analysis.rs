@@ -661,7 +661,9 @@ thread_local! {
 /// closed form cannot answer for (the second time only up to the wall found), else once.
 fn closed_form_queries(b: &solidcraft_doc::ModelBody) -> usize {
     use solidcraft_kernel::FaceKind;
-    let known = |k: &FaceKind| matches!(k, FaceKind::Plane | FaceKind::PlaneThrough | FaceKind::Cylinder | FaceKind::Cone | FaceKind::Sphere);
+    let known = |k: &FaceKind| {
+        matches!(k, FaceKind::Plane | FaceKind::PlaneThrough | FaceKind::Cylinder | FaceKind::Cone | FaceKind::Sphere | FaceKind::BallPatch)
+    };
     if solidcraft_kernel::face_kinds(&b.body).iter().all(known) { 1 } else { 2 }
 }
 
@@ -3429,7 +3431,9 @@ mod tests {
                 };
                 if same(low, high) {
                     ends += 1;
-                    assert!(same(*t, 30.0), "{pieces}: from end to end at {p:?}: {t}");
+                    // Down the pocket's own wall the ray meets the floor's rim first.
+                    let through = if *own == pocket { 29.5 } else { 30.0 };
+                    assert!(same(*t, through), "{pieces}: from end to end at {p:?}: {t}");
                     continue;
                 }
                 if !(same(p.z, 0.0) || same(p.z, 30.0)) {
