@@ -5977,13 +5977,36 @@ struct OffsetOptions {
 }
 
 /// The curves a chain from `first` may walk: every eligible curve of its kind (drawn or
-/// construction) when the chain follows, else only the picks.
+/// construction) when the chain follows, else only the picks. A picked curve of the other kind is
+/// walked too, so an arc and the construction line it meets offset joined (#5569), but not where it
+/// ends at a corner of two curves of the first kind, such as a diagonal of a rectangle: there it
+/// would be a second way on and break their chain open. An infinite line, which has no end to meet, is not walked either.
 fn offset_pool(sk: &Sketch, first: usize, sel: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Vec<usize> {
     if !use_chain {
         return sel.to_vec();
     }
     let construction = sk.curves.get(first).is_some_and(|f| f.construction);
-    (0..sk.curves.len()).filter(|i| sk.curves.get(*i).is_some_and(|c| eligible.contains(&c.id) && c.construction == construction)).collect()
+    let of_kind = |i: &usize, kind: bool| sk.curves.get(*i).is_some_and(|c| eligible.contains(&c.id) && c.construction == kind);
+    let mut pool: Vec<usize> = (0..sk.curves.len()).filter(|i| of_kind(i, construction)).collect();
+    let mut others: Vec<usize> =
+        sel.iter().copied().filter(|i| of_kind(i, !construction) && sk.curves.get(*i).is_some_and(|c| !c.infinite)).collect();
+    if others.is_empty() {
+        return pool;
+    }
+    let groups = coincident_points(sk);
+    let joint = |p: usize| groups.get(p).copied().unwrap_or(p);
+    let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends());
+    let index = EndIndex::new(sk, &pool, ends, joint);
+    let same = |a: usize, b: usize| joint(a) == joint(b) || sk.point(a).zip(sk.point(b)).is_some_and(|(p, q)| p.dist(q) <= ENDPOINT_JOIN);
+    let corner = |at: usize| {
+        let near = index.candidates(joint(at), sk.point(at)).into_iter().filter_map(|i| pool.get(i));
+        near.filter(|c| ends(**c).is_some_and(|(a, b)| same(a, at) || same(b, at))).count() > 1
+    };
+    others.retain(|c| ends(*c).is_some_and(|(a, b)| !corner(a) && !corner(b)));
+    pool.extend(others);
+    pool.sort_unstable();
+    pool.dedup();
+    pool
 }
 
 /// Whether Offset would leave the curve `id` out if it were picked next, after `picks` (curve

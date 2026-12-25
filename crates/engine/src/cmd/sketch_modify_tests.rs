@@ -174,8 +174,44 @@ fn offset_chain_through_a_corner_of_three_curves_follows_the_picked_one_and_clos
     assert_eq!(arch_offset(&[&arc, &left, &top]), (outline, true));
 }
 
-/// A construction line never chains with drawn curves, so one that ends on a closed shape's corner
-/// cannot break that chain open: it keeps an offset of its own.
+/// #5569: an arc and the construction line it meets, both picked, offset as one chain, joined where
+/// the two offsets cross, whichever is picked first. The line left unpicked stays out, and an
+/// infinite line keeps an offset of its own.
+#[test]
+fn offset_joins_an_arc_and_a_picked_construction_line() {
+    // Each chain's number of sources, and the points its offset curves share.
+    let offset = |infinite: bool, picks: &[&str]| -> Vec<(usize, Vec<Vec2>)> {
+        let mut s = new_sketch();
+        let arc = ids(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": [0, 20]}))["curves"])[0].clone();
+        run(&mut s, "sketch.line", json!({"points": [[0, 20], [-30, 25]], "construction": true, "ids": ["line"]}));
+        if infinite {
+            run(&mut s, "sketch.infinite", json!({"curves": ["line"]}));
+        }
+        let picks: Vec<&str> = picks.iter().map(|p| if *p == "arc" { arc.as_str() } else { p }).collect();
+        run(&mut s, "sketch.offset", json!({"curves": picks, "distance": 3, "side": [0, 0]}));
+        let sk = sketch(&s);
+        let shared = |outputs: &[String]| {
+            let mut ends: Vec<usize> =
+                outputs.iter().filter_map(|id| sk.curves[sk.curve_index(id).unwrap()].kind.ends()).flat_map(|(a, b)| [a, b]).collect();
+            ends.sort_unstable();
+            ends.windows(2).filter(|w| w[0] == w[1]).map(|w| sk.points[w[0]].pos).collect()
+        };
+        sk.offsets.iter().map(|o| (o.sources.len(), shared(&o.outputs))).collect()
+    };
+    for picks in [["arc", "line"], ["line", "arc"]] {
+        let made = offset(false, &picks);
+        assert_eq!(made.iter().map(|(n, at)| (*n, at.len())).collect::<Vec<_>>(), [(2, 1)], "one joined chain: {picks:?}: {made:?}");
+        // 17 from the arc's centre, and 3 from the line through (0, 20) along (-30, 5).
+        let p = made[0].1[0];
+        let from_line = (5.0 * p.x + 30.0 * (p.y - 20.0)).abs() / 925f64.sqrt();
+        assert!((p.len() - 17.0).abs() < 1e-6 && (from_line - 3.0).abs() < 1e-6 && p.y > 0.0, "{p:?}");
+    }
+    assert_eq!(offset(false, &["arc"]), [(1, vec![])]);
+    assert_eq!(offset(true, &["arc", "line"]), [(1, vec![]), (1, vec![])]);
+}
+
+/// A construction line does not chain with drawn curves at a corner where two of them meet, so one
+/// that ends on a closed shape's corner cannot break that chain open: it keeps an offset of its own.
 #[test]
 fn offset_keeps_a_picked_construction_line_that_ends_on_a_corner_of_a_closed_shape() {
     let mut s = new_sketch();
