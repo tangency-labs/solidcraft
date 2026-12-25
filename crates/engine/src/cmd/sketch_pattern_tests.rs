@@ -1383,3 +1383,49 @@ fn trimming_or_breaking_a_patterned_circle_releases_the_pattern() {
         assert_eq!(sketch(&s).patterns.len(), 1);
     }
 }
+
+/// #39672: a pattern that makes fewer copies names the constraint and the dimension that were on the
+/// ones it no longer makes, whether its count follows a parameter or is edited. What is on a copy
+/// that stays is not named, and more copies lose nothing.
+#[test]
+fn fewer_copies_name_what_was_on_the_removed_ones() {
+    let drawn = |count: Value| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "6", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "other", "expression": "1 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Holes"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3, "id": "seed"}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["seed"], "count": count, "spacing": 10}));
+        let copies = ids(&made["curves"]);
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 30]], "ids": ["near"]}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 30]], "ids": ["far"]}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "near.start", "b": format!("{}.center", copies[0])}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "far.start", "b": format!("{}.center", copies[3])}));
+        let ends = json!([format!("{}.center", copies[4]), "near.end"]);
+        run(&mut s, "sketch.dimension", json!({"entities": ends, "type": "distance", "driven": true}));
+        (s, made["pattern"].as_str().unwrap().to_string())
+    };
+    let kinds = |reply: &Value| -> Vec<String> {
+        let lost = reply["lost_with_copies"].as_array().cloned().unwrap_or_default();
+        lost.iter().map(|l| l["type"].as_str().unwrap().to_string()).collect()
+    };
+    let gone = ["Coincident", "LinearDimension"];
+
+    let (mut s, _) = drawn(json!("n"));
+    run(&mut s, "sketch.finish", json!({}));
+    let before: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+    assert_eq!(kinds(&run(&mut s, "parameters.change", json!({"name": "other", "expression": "2 mm"}))), [""; 0]);
+    assert_eq!(kinds(&run(&mut s, "parameters.change", json!({"name": "n", "expression": "8"}))), [""; 0]);
+    let fewer = run(&mut s, "parameters.change", json!({"name": "n", "expression": "3"}));
+    assert_eq!(kinds(&fewer), gone, "{fewer}");
+    assert_eq!(fewer["lost_with_copies"][0]["sketch"], json!(before[0]), "{fewer}");
+    run(&mut s, "edit.undo", json!({}));
+    let many = run(&mut s, "parameters.change", json!({"changes": {"n": "3", "other": "3 mm"}}));
+    assert_eq!(kinds(&many), gone, "{many}");
+
+    let (mut s, pattern) = drawn(json!(6));
+    let fewer = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "count": 3}));
+    assert_eq!(kinds(&fewer), gone, "{fewer}");
+    let more = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "count": 6}));
+    assert_eq!(kinds(&more), [""; 0], "{more}");
+}

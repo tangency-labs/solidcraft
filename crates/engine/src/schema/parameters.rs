@@ -628,6 +628,10 @@ pub struct ParamChanged {
     /// The change itself is kept. Left out when every joint still holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mate_warnings: Vec<String>,
+    /// The sketch constraints and dimensions that were on copies a sketch pattern no longer makes
+    /// after the change: they went with those copies. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_with_copies: Vec<super::sketch_modify::LostWithCopy>,
 }
 
 /// The shapes of a `parameters.change` reply.

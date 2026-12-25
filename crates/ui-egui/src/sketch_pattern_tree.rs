@@ -199,6 +199,20 @@ mod tests {
         assert!(h.app.session.doc.sketch(sketch).unwrap().patterns.contains(&pattern), "Undo brings the pattern back");
     }
 
+    /// #39672: a pattern with fewer copies says how many constraints and dimensions went with them.
+    #[test]
+    fn fewer_copies_say_what_went_with_them() {
+        let (mut h, sketch, rectangular, _) = harness(false);
+        h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
+        let pattern = h.app.session.doc.sketch(sketch).unwrap().patterns.iter().find(|p| p.id == rectangular).unwrap().clone();
+        let copy = pattern.instances.iter().max_by_key(|i| i.index).unwrap().curves[0].clone();
+        h.app.run("sketch.line", json!({"points":[[0,30],[5,40]],"ids":["tied"]})).unwrap();
+        h.app.run("sketch.constraint.parallel", json!({"a":"tied","b":copy})).unwrap();
+        h.app.run("sketch.pattern.rectangular", json!({"pattern":rectangular,"count":2})).unwrap();
+        let (said, _, error) = h.app.status.clone().expect("a status message");
+        assert!(said.contains("fewer copies") && said.ends_with('1') && !error && h.app.status_undo, "{said}");
+    }
+
     #[test]
     fn deleting_a_pattern_row_preserves_sources_and_other_patterns() {
         for left_history in [false, true] {
