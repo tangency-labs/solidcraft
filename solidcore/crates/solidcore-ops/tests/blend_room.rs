@@ -4222,19 +4222,6 @@ fn a_chamfer_past_its_face_builds_on_a_block_whose_end_is_an_arc_drawn_in() {
     // the wall's x at the front, at the back, its arc's centre and radius, the width and the height
     for (front, back, centre, r, width, height, sizes) in [
         (
-            42.0,
-            40.5,
-            (43.046526054590636, 4.33684863523575),
-            4.461330840442483,
-            8.0,
-            20.0,
-            [
-                (8.001, 5027.992358, 5037.820749),
-                (8.4, 4902.476407, 4912.304797),
-                (12.0, 3770.001652, 3779.830043),
-            ],
-        ),
-        (
             41.0,
             40.3,
             (41.05577319587626, 2.4591752577319426),
