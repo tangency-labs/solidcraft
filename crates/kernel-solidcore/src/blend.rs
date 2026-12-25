@@ -5021,7 +5021,7 @@ mod tests {
 
     /// #38749: a post of radius 2.06 whose top slants 45 degrees, a flat top cutting the slant's rim
     /// short, the rim chamfered 0.882. The chamfer measures from `2.06 / tan(67.5 deg)` = 0.85328 at
-    /// most, and 0.98 of that is made: 0.836 of the sizes asked for by thousandths. The search finds
+    /// most, and 0.98 of that, 0.83621, is made: 0.8362 in the search's steps of 0.0001. The search finds
     /// it in two chamfers, where it took 20, most of them next to the bound and minutes in all.
     #[test]
     fn the_largest_chamfer_round_a_slanted_post_s_rim_is_found_in_a_few_chamfers() {
@@ -5037,7 +5037,7 @@ mod tests {
         assert!((estimate - 0.98 * bound).abs() < 1e-6, "{estimate}");
         let search = chamfer_max_why(&body, &rim, 0.882, None).unwrap();
         let (size, made) = search.found.unwrap();
-        assert!((size - 0.836).abs() < 1e-9, "{size}");
+        assert!((size - 0.8362).abs() < 1e-9, "{size}");
         assert_eq!(search.tried, 2);
         crate::validation::check_kept(&made).unwrap();
     }
