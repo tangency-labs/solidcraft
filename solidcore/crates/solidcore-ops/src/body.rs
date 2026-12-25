@@ -1747,7 +1747,8 @@ fn failing_edge_point(k: &Kernel, b: &Brep, c: &BrepCheck) -> Option<[f64; 3]> {
     let edge = b.edge(e).ok()?;
     let middle = 0.5 * (edge.interval.min() + edge.interval.max());
     let p = edge.curve.as_ref()?.evaluate_point(k, middle).ok()?;
-    p.is_finite().then_some([p.x, p.y, p.z])
+    let at = [p.x, p.y, p.z];
+    at.iter().all(|x| x.is_finite()).then_some(at)
 }
 
 /// [`Contract::Closed`]: a result has faces ([`Error::Empty`] if not), and a solid input gives
