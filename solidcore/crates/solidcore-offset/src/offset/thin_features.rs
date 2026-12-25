@@ -661,17 +661,29 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
 /// through that vertex twice. That hole is no outline of either: closed as it is, it covers
 /// both. It is cut at the vertex into the feature's own loop and the rest, and the vertex
 /// split in two, where one side of the touch is bounded by the feature's faces alone and the
-/// other by none of them. The body is the same point set. Whether there was such a touch.
+/// other by none of them. The body is the same point set. Whether the hole was cut or a vertex
+/// split.
 fn part_from_neighbours(k: &Kernel, b: &mut Brep, on: FaceId, faces: &[FaceId]) -> Result<bool> {
     let own = |side: &[FaceId]| side.iter().filter(|f| faces.contains(f)).count();
-    let parted = split_kept_face_pinches(k, b, &[on], &mut |_, _, _, [one, other]| {
+    let loops = face_loop_count(b, on)?;
+    let split = split_kept_face_pinches(k, b, &[on], &mut |_, _, _, [one, other]| {
         Ok((own(one) == one.len() && own(other) == 0)
             || (own(other) == other.len() && own(one) == 0))
     })?;
-    if !parted.is_empty() {
+    // a loop may be cut and its vertex still be left whole
+    let parted = !split.is_empty() || face_loop_count(b, on)? != loops;
+    if parted {
         b.refresh_cached_topology();
     }
-    Ok(!parted.is_empty())
+    Ok(parted)
+}
+
+/// How many loops bound the face `f` of `b`.
+fn face_loop_count(b: &Brep, f: FaceId) -> Result<usize> {
+    match b.face(f)?.faceuse {
+        Some(fu) => Ok(eu1::faceuse_loopuses(b, fu, false, None)?.len()),
+        None => Ok(0),
+    }
 }
 
 /// A feature [`take_off`] took off a body.
