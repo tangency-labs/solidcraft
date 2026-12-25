@@ -787,6 +787,28 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
 }
 
+/// For each of `points`, its distance to every face of `b`, in face order, as [`point_closest`]
+/// measures them one by one. All of it is one kernel call, so the body is copied once and not for
+/// each face and point (#38879). `None` for a mesh body.
+///
+/// # Errors
+///
+/// As [`point_closest`]'s, for any of the faces.
+pub(crate) fn points_to_every_face(points: &[Vec3], b: &Body) -> Result<Option<Vec<Vec<f64>>>> {
+    if b.held_body().is_some() {
+        // Another kernel answers face by face, and copies no record to do it.
+        let to = |p: &Vec3, face: usize| point_closest(*p, b, Members::Faces(&[face])).map(|found| found.map(|c| c.distance));
+        return points.iter().map(|p| (0..b.face_count()).map(|face| to(p, face)).collect()).collect();
+    }
+    let Some(form) = exact_body(b)? else { return Ok(None) };
+    let (ops, order) = &*form;
+    let at: Vec<_> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    // The reach only leaves out faces further than it: none here.
+    let rows = ops.face_distances_within(order, &at, f64::MAX).map_err(|e| failed(&e))?;
+    let none = || KernelError::Failed("measure: the kernel found no closest point".into());
+    (0..points.len()).map(|j| rows.iter().map(|row| row.get(j).copied().flatten().ok_or_else(none)).collect()).collect::<Result<_>>().map(Some)
+}
+
 /// The closest points of a bounded line segment and the selected faces or edges of a body.
 /// `from` lies on the segment, including its ends. A mesh body gives `None`.
 ///

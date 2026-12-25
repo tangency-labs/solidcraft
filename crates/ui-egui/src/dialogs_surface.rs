@@ -1800,7 +1800,16 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             need(0, "a body or some of its faces")?;
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             let cmd = if matches!(k, Surf::Unstitch) { "surface.unstitch" } else { "surface.reverse_normal" };
-            (cmd, json!({"body": body, "faces": faces}))
+            let mut p = json!({"body": body, "faces": faces});
+            // Edges an Unstitch opens, kept from the feature (Edit Feature): on the body they were
+            // picked on, while no faces are picked instead.
+            if let (Surf::Unstitch, Some(edges)) = (k, extra.get("edges"))
+                && p["faces"].as_array().is_none_or(Vec::is_empty)
+                && extra.get("edges_body") == Some(&p["body"])
+            {
+                p["edges"] = edges.clone();
+            }
+            (cmd, p)
         }
         Surf::Stitch { tolerance } => {
             need(0, "the surfaces to stitch")?;
@@ -2056,7 +2065,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         // A ruled surface's kept direction is used above, or dropped with its mode.
         // The Component name goes with New Component only (`dialogs_new_component::apply`).
         // A kept plane is sent above, and only while nothing else is picked in its place.
-        let replaced = |k: &str| k == "plane" && matches!(cmd, "solid.split_face" | "surface.trim");
+        // An Unstitch's kept edges are sent above, and only on their body with no faces picked.
+        let replaced = |k: &str| {
+            (k == "plane" && matches!(cmd, "solid.split_face" | "surface.trim")) || (matches!(k, "edges" | "edges_body") && cmd == "surface.unstitch")
+        };
         for (k, v) in extra.iter().filter(|(k, _)| {
             !(cmd == "surface.ruled" && k.as_str() == "direction") && k.as_str() != crate::dialogs_new_component::NAME && !replaced(k)
         }) {
@@ -2092,11 +2104,11 @@ fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>) -> Option<S
     }
 }
 
-/// The frame body `name`'s own points are kept in, to where it is shown; `frame` (the feature's
-/// component's) when no body has that name.
+/// The frame body `name`'s own points are kept in, to where it is shown (with moves not captured
+/// yet, as `frame` has them); `frame` (the feature's component's) when no body has that name.
 fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     let st = s.model.state();
-    s.doc.body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
+    s.placed_document().body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
 }
 
 /// The dialog for editing a surface feature.
@@ -2472,7 +2484,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::Unstitch { body, faces } | FeatureKind::ReverseNormal { body, faces } => {
+        FeatureKind::Unstitch { body, faces, .. } | FeatureKind::ReverseNormal { body, faces } => {
+            // Edges an Unstitch opens have no box: they are kept where they are shown on their
+            // body (kept in its frame, as its faces are) and sent back unchanged while the body
+            // stays the one picked and no faces are picked in their place.
+            if let FeatureKind::Unstitch { edges, .. } = kind
+                && !edges.is_empty()
+            {
+                let on_body = body_frame(s, body.as_ref(), frame);
+                kept.insert("edges".into(), edges.iter().map(|p| pt(solidcraft_engine::doc::apply_point(&on_body, p.0))).collect());
+                kept.insert("edges_body".into(), json!(body.to_string()));
+            }
             let sels: Vec<Sel> = if faces.is_empty() {
                 vec![Sel::Body { name: body.to_string() }]
             } else {
