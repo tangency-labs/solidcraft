@@ -2337,6 +2337,59 @@ fn a_checkpoint_taken_by_a_batch_step_outlives_the_batch() {
     assert!(rel(volume(&mut s), 1000.0) < 1e-9);
 }
 
+/// #40374: what `batch`, `run_script` and `check_parameters` go back to takes none of the 16 places
+/// for checkpoints: the caller's 16 are all there afterwards, and a batch with 16 checkpoint steps
+/// still goes back to its start.
+#[test]
+fn a_tool_s_own_checkpoint_takes_no_place_of_the_callers() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "width", "value": "10 mm"}));
+    let block =
+        |x: i32| json!({"command": "solid.box", "params": {"length": "width", "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}});
+    tool(&mut s, "batch", json!({"commands": [block(0)]}));
+    let kept: Vec<Value> =
+        (0..16).map(|_| tool(&mut s, "call_command", json!({"id": "edit.checkpoint", "params": {}}))["checkpoint"].clone()).collect();
+    tool(&mut s, "batch", json!({"commands": [block(20)]}));
+    tool(&mut s, "batch", json!({"commands": [block(40)], "dry_run": true}));
+    tool(&mut s, "check_parameters", json!({"set": {"width": 12}}));
+    tool(&mut s, "run_script", json!({"source": "solid.box({length: 5, width: 5, height: 5, corner: [60, 0, 0], operation: \"new\"});"}));
+    for id in &kept {
+        let back = tool(&mut s, "execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": id, "keep": true}}));
+        assert_eq!(back["restored"], true, "checkpoint {id}: {back}");
+    }
+    assert!(rel(volume(&mut s), 1000.0) < 1e-9);
+
+    let mut steps = vec![block(20)];
+    steps.extend((0..16).map(|_| json!({"command": "edit.checkpoint", "params": {}})));
+    steps.push(json!({"command": "solid.extrude", "params": {"distance": "bogus +"}}));
+    let r = raw_tool(&mut s, "batch", json!({"commands": steps}));
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["failed"]["index"], 17, "{body}");
+    assert_eq!(body["rolled_back"], true, "{body}");
+    assert!(rel(volume(&mut s), 1000.0) < 1e-9);
+}
+
+/// #40374: an app from before internal checkpoints that checks parameters strictly refuses the key:
+/// it is asked for an ordinary checkpoint, as before.
+#[test]
+fn an_app_without_internal_checkpoints_is_asked_for_an_ordinary_one() {
+    solidcraft_engine_app::install();
+    let mut old = Answers {
+        calls: Vec::new(),
+        answer: Box::new(|method, p| match (method, p["command"].as_str()) {
+            ("engine.execute", Some("edit.checkpoint")) if p["params"].get("internal").is_some() => {
+                Err("edit.checkpoint: unknown field `internal`, there are no fields".into())
+            }
+            ("engine.execute", Some("edit.checkpoint")) => Ok(json!({"checkpoint": 7})),
+            ("engine.batch", _) => Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})),
+            _ => Ok(json!({})),
+        }),
+    };
+    let r = crate::tools::call_tool(&mut old, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
+    assert_ne!(r["isError"], true, "{r}");
+    assert_eq!(old.calls.last().unwrap().1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 7}}));
+}
+
 /// #5853: a misspelled command, however late in the batch, refuses the batch before its first
 /// step: nothing runs, nothing is undone, and the error names the closest command.
 #[test]

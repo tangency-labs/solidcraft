@@ -8901,7 +8901,8 @@ impl Session {
         let mut ahead = self.ahead_for(commands);
         ahead.0.next_checkpoint = self.next_checkpoint;
         if rollback {
-            ahead.1 = Some(ahead.0.checkpoint());
+            // An internal one, as the batch's own: it pushes out none of those `commands` go back to.
+            ahead.1 = Some(ahead.0.internal_checkpoint());
         }
         for _ in 0..taken {
             ahead.0.checkpoint();

@@ -1129,8 +1129,9 @@ will apply when it finishes.
 
 `batch` rollback goes back to an engine checkpoint (`edit.checkpoint`) taken before the first
 step. It restores the design (including drawings), the active sketch, the open drawing and the
-undo history. A checkpoint that a step takes stays after a successful batch. A rollback uses it
-up. An older app without checkpoints undoes as many steps as the batch added to its undo history.
+undo history. It takes none of the 16 places for the checkpoints you take yourself. A checkpoint
+that a step takes stays after a successful batch. A rollback uses it up. An older app without
+checkpoints undoes as many steps as the batch added to its undo history.
 
 Connected to the desktop app, rollback applies within one design tab. With rollback enabled,
 the server refuses `open` (`doc.open`), `file.import`, `document.activate`, `view.next_tab`,

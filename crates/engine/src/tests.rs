@@ -7481,6 +7481,20 @@ fn a_used_up_or_dropped_checkpoint_says_why() {
     run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": first + 1}));
 }
 
+/// #40374: the copy a batch is evaluated ahead on takes the batch's own checkpoint beside the kept
+/// ones its steps go back to, however many those are.
+#[test]
+fn a_batch_evaluated_ahead_keeps_every_checkpoint_it_goes_back_to() {
+    let mut s = Session::default();
+    let kept: Vec<u64> = (0..MAX_CHECKPOINTS).map(|_| s.checkpoint()).collect();
+    let commands: Vec<(String, Value)> = kept.iter().map(|id| ("edit.restore_checkpoint".to_string(), json!({"checkpoint": id}))).collect();
+    let ahead = s.ahead_for_batch(&commands, true, 0);
+    let taken: Vec<u64> = ahead.0.checkpoints.iter().map(|c| c.id).collect();
+    assert_eq!(taken[..kept.len()], kept[..]);
+    assert_eq!(taken.last().copied(), ahead.1, "and its own");
+    assert_eq!(taken.len(), kept.len() + 1);
+}
+
 /// Regression (#15865): forgetting a checkpoint dropped every later one too, so a batch that
 /// forgot its own rollback checkpoint took the checkpoint one of its steps had returned with it.
 #[test]

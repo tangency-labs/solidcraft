@@ -3353,6 +3353,16 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
     b.call("document.inspect", json!({})).ok().and_then(|d| d["undo"].as_u64())
 }
 
+/// Take the checkpoint a tool itself goes back to: an internal one, so it takes no place of the 16
+/// checkpoints the caller can keep and pushes none of them out (#40374). `edit.checkpoint`'s reply.
+fn own_checkpoint(b: &mut dyn Backend) -> Result<Value, String> {
+    match exec(b, "edit.checkpoint", json!({"internal": true})) {
+        // An older app that checks parameters strictly does not know the key and took none.
+        Err(e) if e.contains("`internal`") => exec(b, "edit.checkpoint", json!({})),
+        taken => taken,
+    }
+}
+
 /// How a failed batch goes back to where it started.
 pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
@@ -3365,7 +3375,7 @@ pub(crate) enum Undo {
 
 impl Undo {
     pub(crate) fn begin(b: &mut dyn Backend) -> Undo {
-        match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+        match own_checkpoint(b).ok().and_then(|v| v["checkpoint"].as_u64()) {
             Some(id) => Undo::Checkpoint(id),
             None => undo_depth(b).map_or(Undo::None, Undo::Depth),
         }
@@ -3955,7 +3965,7 @@ fn batch_run(
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
     let dry_checkpoint = if dry_run {
-        match exec(b, "edit.checkpoint", json!({})) {
+        match own_checkpoint(b) {
             Ok(v) => match v["checkpoint"].as_u64() {
                 Some(id) => Some(id),
                 None => {
@@ -4655,7 +4665,7 @@ fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) 
     if let Err(e) = known_parameters(b, &changes) {
         return text_result(&Value::String(e), true, opts);
     }
-    let Some(id) = exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) else {
+    let Some(id) = own_checkpoint(b).ok().and_then(|v| v["checkpoint"].as_u64()) else {
         let e = "check_parameters: this app has no edit.checkpoint to put the design back with; use set_parameter and measure, and set the values back yourself";
         return text_result(&json!(e), true, opts);
     };
