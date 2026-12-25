@@ -10156,7 +10156,7 @@ mod tests {
                 CornerMeeting::Within(r) => assert!(corner <= r && r < corner + 1e-6, "{r}"),
                 other => panic!("{axis:?}: {other:?}"),
             }
-            match radical_plane_piece(edge, edge, Ivl::from(0.0), &radical, 1e-6) {
+            match radical_plane_piece(edge, edge, Ivl::from(0.0), (&radical, None), 1e-6) {
                 PieceBound::Value { upper, .. } => {
                     assert!(along <= upper && upper < along + 1e-6, "{axis:?}: {upper}");
                 }
@@ -10455,7 +10455,7 @@ mod tests {
                 assert!(radical.is_skewed());
                 let half = radical.allowance(edge.0, 2.0 * far).unwrap();
                 assert!(0.0 < half && half < 1e-12, "{half}");
-                match radical_plane_piece(edge, edge, Ivl::from(0.0), &radical, 1e-6) {
+                match radical_plane_piece(edge, edge, Ivl::from(0.0), (&radical, None), 1e-6) {
                     PieceBound::Value { upper, .. } => {
                         assert!(far - 1e-12 <= upper && upper < far + 1e-6, "{upper}");
                     }
