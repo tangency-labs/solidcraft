@@ -8,6 +8,8 @@
 //! not know the mark and projects every such link its own way, the way the mark asks for.
 use serde_json::Value;
 
+pub const EACH_FEATURE: &[&str] = &["on_surface"];
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(Value::Array(features)) = v.get_mut("features") else {
         return Ok(());

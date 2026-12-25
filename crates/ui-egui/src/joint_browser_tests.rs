@@ -417,6 +417,34 @@ fn a_hidden_joint_still_drives_and_shows_while_picked() {
     assert!(!drawn(&h).iter().any(|(j, _)| *j == hinge));
 }
 
+/// Shift-click picks the rows from the last one clicked instead of what was picked before, a joint
+/// included, so Delete can't take the joint with them. With Ctrl as well the rows are added to it.
+#[test]
+fn a_range_of_other_rows_lets_go_of_a_picked_joint_unless_it_is_added() {
+    for add in [false, true] {
+        let mut h = harness();
+        let hinge = id(&h, "Hinge");
+        click(&mut h, "row:Hinge");
+        h.step(&json!({"click": {"handle": "row:A:1"}, "ctrl": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [hinge], "Ctrl-click adds to the joint");
+        h.step(&json!({"click": {"handle": "row:C:1"}, "shift": true, "ctrl": add})).unwrap();
+        h.frames(3);
+        let picked: Vec<u64> = h
+            .app
+            .session
+            .selection
+            .iter()
+            .filter_map(|sel| match sel {
+                solidcraft_engine::Sel::Occurrence { path } => path.last().copied(),
+                _ => None,
+            })
+            .collect();
+        assert!(["A:1", "B:1", "C:1"].iter().all(|name| picked.contains(&occurrence(&h, name))), "add={add}: {picked:?}");
+        assert_eq!(h.app.tree.picked_joints, if add { vec![hinge] } else { Vec::new() }, "add={add}");
+    }
+}
+
 #[test]
 fn hovering_a_joint_row_lights_its_glyph_until_the_pointer_leaves() {
     let mut h = harness();
@@ -1999,6 +2027,58 @@ fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(places(&h), first, "back where it was");
     assert!(crate::model_weld_symbols::tie_calls() <= calls + 2, "the undone weld alone is found again");
+}
+
+/// A configuration row that turns a weld off leaves no symbol for it on the model, and turning it
+/// back on brings the symbol back where it was (#24180 W36).
+#[test]
+fn a_weld_a_configuration_suppresses_shows_no_symbol() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    let first = places(&h);
+    assert_eq!(first.iter().map(|p| p.0).collect::<Vec<_>>(), ids, "both symbols");
+    h.app.run("config.configure", json!({"welds": [ids[0]]})).unwrap();
+    h.app.run("config.row", json!({"name": "Without W1", "values": {"suppress_weld:W1": true}})).unwrap();
+
+    // (a suppressed weld is listed with its place, but not drawn)
+    let drawn = |h: &Harness| crate::model_weld_symbols::worked(&h.app).iter().filter(|w| !w.suppressed).map(|w| w.id).collect::<Vec<_>>();
+    h.app.run("config.activate", json!({"row": "Without W1"})).unwrap();
+    assert_eq!(drawn(&h), [ids[1]], "W1 is off: no symbol");
+    h.app.run("config.activate", json!({"row": "Default"})).unwrap();
+    assert_eq!((drawn(&h), places(&h)), (ids, first), "W1 is on again: its symbol is back");
+}
+
+/// A weld column in the configurations panel works like the other suppression columns: its heading
+/// says what it does, its cells are check boxes, and × takes it out with its cells.
+#[test]
+fn a_weld_column_in_the_configurations_panel_has_boxes_and_can_be_removed() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    h.app.run("config.configure", json!({"welds": ids})).unwrap();
+    h.app.run("config.row", json!({"name": "Bare"})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+
+    h.step(&json!({"click": {"handle": "config:cell:Bare:suppress_weld:W1"}})).unwrap();
+    h.frames(2);
+    let suppressed = |h: &Harness| h.app.session.doc.welds.iter().map(|w| w.suppressed).collect::<Vec<_>>();
+    h.step(&json!({"click": {"handle": "config:activate:Bare"}})).unwrap();
+    h.frames(4);
+    assert_eq!(suppressed(&h), [true, false], "the box ticked for W1 alone");
+    h.step(&json!({"click": {"handle": "config:activate:Default"}})).unwrap();
+    h.frames(4);
+
+    let heading = crate::scenario::rect_of("dialog:column:configuration_table:Suppress Weld: W1").unwrap();
+    h.step(&json!({"move": [heading.center().x, heading.center().y]})).unwrap();
+    h.frames(2);
+    let remove = crate::scenario::rect_of("dialog:button:Suppress Weld: W1:×").unwrap();
+    h.step(&json!({"click": [remove.center().x, remove.center().y]})).unwrap();
+    h.frames(4);
+    let configs = &h.app.session.doc.configs;
+    assert_eq!(configs.columns, [solidcraft_engine::doc::config::Column::SuppressWeld(ids[1])]);
+    assert!(configs.rows.iter().all(|row| row.cells.len() == 1), "its cells went with it");
 }
 
 /// Moving a symbol by `weld.symbol.place` asks the kernel for nothing: the joint is where it was.
