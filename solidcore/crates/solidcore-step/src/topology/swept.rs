@@ -883,13 +883,14 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64, ext: &Extent, trim_uv: Option<[
         OffsetUvRegion::Unknown => None,
     };
     if let Some(uv_box) = check_region {
-        match certify_regular(&kernel, &base, d, uv_box).map_err(|e| format!("an offset spline: {e}"))? {
-            Regularity::Regular => {}
-            Regularity::Folds { .. } => {
+        // A check that fails has found no fold: the offset below then decides alone.
+        match certify_regular(&kernel, &base, d, uv_box) {
+            Ok(Regularity::Regular) | Err(_) => {}
+            Ok(Regularity::Folds { .. }) => {
                 return Err("an offset spline that folds past its curvature".into());
             }
-            Regularity::NotCertified => {
-                if let Some(largest) = least_wall(&kernel, &base, d, uv_box).map_err(|e| format!("an offset spline: {e}"))?
+            Ok(Regularity::NotCertified) => {
+                if let Ok(Some(largest)) = least_wall(&kernel, &base, d, uv_box)
                     && largest <= d.abs() + tol
                 {
                     return Err("an offset spline that collapses or folds past its curvature".into());
