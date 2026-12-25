@@ -669,6 +669,8 @@ pub struct BezierPatches {
     /// The bound of a piece's weights alone, 0 for a net without any: all are one then, exactly.
     /// `form_err` counts a weight as if it were as large as a coordinate (#34749).
     weight_err: f64,
+    /// Whether a piece counts its weights' error by `weight_err` ([`Self::weights_apart`]).
+    apart: bool,
     /// The slack every distance from the pieces is to lose.
     slack: f64,
     /// The patches' knot range: `[ulo, uhi, vlo, vhi]`.
@@ -801,6 +803,7 @@ impl BezierPatches {
             patches,
             form_err,
             weight_err,
+            apart: false,
             slack,
             range: [ulo, uhi, vlo, vhi],
         })
@@ -961,6 +964,17 @@ impl BezierPatches {
         self.piece(patch, knots_of(patch)?, WHOLE, p)
     }
 
+    /// The same patches, whose pieces count the point times the error of the weights alone
+    /// ([`Self::weight_err`]) where that is less than the form's: nothing for a net without
+    /// weights. Only the proof of a wall asks for it (`query::contact::clearance`). Another error
+    /// moves a bound's last digits, so every other caller keeps the one it had, to the bit
+    /// (#39522: `goldens`' `wr56_stitched_rows_are_covered_and_checked`).
+    #[must_use]
+    pub(crate) const fn weights_apart(mut self) -> Self {
+        self.apart = true;
+        self
+    }
+
     /// The bound of a piece's weights alone, before it is halved; 0 where all of them are one.
     #[must_use]
     pub(crate) const fn weight_err(&self) -> f64 {
@@ -1011,8 +1025,13 @@ impl BezierPatches {
                 }
             }
         }
-        // the form's error in H and, `p` times, in W: none where all weights are one (#39522)
-        err += (self.form_err + p_size * self.weight_err) * (1.0 + gamma(2));
+        // the form's error in H and, `p` times, in W: as if W had the form's too, or its own
+        let form = if self.apart {
+            self.form_err + p_size * self.weight_err.min(self.form_err)
+        } else {
+            self.form_err * (1.0 + p_size)
+        };
+        err += form * (1.0 + gamma(2));
         let [cx, cy, cz, cw] = c;
         let h = [
             Bernstein2::new(pu, pv, cx)?,
@@ -1398,7 +1417,7 @@ mod tests {
     /// #39522: a net without weights is off by no more about a point 91 from the origin than about the
     /// origin itself, but for the rounding of the difference: all its weights are one exactly, so the
     /// point times one is not off. Counted as if they were off as much as a coordinate, the error was
-    /// 92 times the form's.
+    /// 92 times the form's; the patches of every other caller still count it so.
     #[test]
     fn the_error_of_a_net_without_weights_does_not_grow_with_the_point() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -1416,13 +1435,17 @@ mod tests {
         let net = crate::nurbs::srf_basic::Surface::new(net, 3, 3, u, v).unwrap();
         let net = Surface::from(BSplineSurface::from_nurb(net, false));
         let patches = BezierPatches::of(&Kernel::default(), &net).unwrap();
-        let most = |p: Point3| {
+        let most = |patches: &BezierPatches, p: Point3| {
             let (pieces, _) = patches.pieces_about(None, p).unwrap();
             assert_eq!(pieces.len(), 2);
             pieces.iter().fold(0.0_f64, |m, p| m.max(p.err))
         };
-        let (here, there) = (most(Point3::ZERO), most(Point3::new(91.0, 0.0, 0.0)));
+        let out = Point3::new(91.0, 0.0, 0.0);
+        let shared = most(&patches, out);
+        let patches = patches.weights_apart();
+        let (here, there) = (most(&patches, Point3::ZERO), most(&patches, out));
         assert!(here > 0.0 && there < 2.0 * here, "{here} {there}");
+        assert!(shared > 50.0 * here, "{here} {shared}");
     }
 
     /// Each quarter's coefficient error encloses exact midpoint de Casteljau,
@@ -1787,7 +1810,8 @@ mod tests {
         assert_eq!(stored, weights);
         let about = |s: &Surface, out: i32| {
             let p = Point3::new(det::powi(2.0_f64, out), 1.0, 0.0);
-            surface_distance_lower_bound(&k, s, None, p, 0.0)
+            let patches = BezierPatches::of(&k, s).unwrap().weights_apart();
+            patches.distance_lower_bound(None, p, 0.0)
         };
         assert!(about(&weighted, 29).is_ok() && about(&plain, 30).is_ok());
         let refused = about(&weighted, 30);

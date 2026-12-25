@@ -63,7 +63,8 @@
 use super::own_inset::{apart_at_most, keeps_off, Lines};
 use super::parts::{cos_of_sum, Cone, Hull, Leaf, Part};
 use super::{
-    boxes_apart, gap_along, surface_of, trim_segments, uv_classified, FacePieces, MAX_PAIRS,
+    boxes_apart, gap_along, surface_of, trim_segments, uv_classified, FacePieces, PiecesFor,
+    MAX_PAIRS,
 };
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::Curve;
@@ -181,7 +182,7 @@ struct Grouped {
 impl Grouped {
     /// Face `f` of `b`, its pieces those of `surface` about `origin`.
     fn of(k: &Kernel, b: &Brep, f: FaceId, surface: Surface, origin: Point3) -> Result<Self> {
-        let face = FacePieces::of(k, b, f, surface, origin, false)?;
+        let face = FacePieces::of(k, b, f, surface, origin, PiecesFor::Wall)?;
         Ok(Self {
             trims: Trims::of(b, f)?,
             all: Part::of(&face.pieces, face.weight_err)?,
@@ -1437,7 +1438,7 @@ mod tests {
             let net = (0..4).map(row).collect();
             let net = crate::nurbs::srf_basic::Surface::new(net, 3, 3, u, v.to_vec()).unwrap();
             let net = Surface::from(BSplineSurface::from_nurb(net, false));
-            let patches = BezierPatches::of(&k, &net).unwrap();
+            let patches = BezierPatches::of(&k, &net).unwrap().weights_apart();
             let within = Extent2d::from_bounds(0.0, 1.0, to_u, 2.0);
             let (pieces, _) = patches.pieces_about(Some(&within), Point3::ZERO).unwrap();
             Part::of(&pieces, patches.weight_err()).unwrap().unwrap()

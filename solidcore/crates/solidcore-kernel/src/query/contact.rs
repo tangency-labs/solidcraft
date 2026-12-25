@@ -535,18 +535,30 @@ fn surface_of(b: &Brep, f: FaceId) -> Result<Surface> {
     surface.ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))
 }
 
+/// What a face's pieces are made for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PiecesFor {
+    /// Whether two bodies meet.
+    Meeting,
+    /// A depth query: it keeps the patches and polls the kernel's work limit.
+    Depth,
+    /// The proof of a wall ([`clearance`]): the weights' error apart
+    /// ([`BezierPatches::weights_apart`]).
+    Wall,
+}
+
 impl FacePieces {
     /// Face `f` of `b`, with the pieces about `origin` of `surface`: its own, or one with the same
-    /// parameters. With `keep_patches` they are those of a depth query, which polls the kernel's
-    /// work limit.
+    /// parameters.
     fn of(
         k: &Kernel,
         b: &Brep,
         f: FaceId,
         surface: Surface,
         origin: Point3,
-        keep_patches: bool,
+        purpose: PiecesFor,
     ) -> Result<Self> {
+        let keep_patches = purpose == PiecesFor::Depth;
         let poll = || {
             if keep_patches {
                 k.check_cancelled("query::contact::penetration")?;
@@ -554,7 +566,10 @@ impl FacePieces {
             Ok(())
         };
         poll()?;
-        let patches = BezierPatches::of_with_poll(k, &surface, poll)?;
+        let mut patches = BezierPatches::of_with_poll(k, &surface, poll)?;
+        if purpose == PiecesFor::Wall {
+            patches = patches.weights_apart();
+        }
         let (pieces, slack) =
             patches.pieces_about_with_poll(Some(&b.face(f)?.uv_domain), origin, poll)?;
         let trims = trim_parts(k, b, f, keep_patches, poll)?;
@@ -596,18 +611,18 @@ impl Prepared {
     /// `InvalidInput` for a body without faces or a face without a surface; those of the
     /// pieces ([`crate::query::distance_bound`]) and the trim curves' boxes.
     pub fn new(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
-        Self::prepare(k, b, origin, false)
+        Self::prepare(k, b, origin, PiecesFor::Meeting)
     }
 
     fn for_depth(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
-        Self::prepare(k, b, origin, true)
+        Self::prepare(k, b, origin, PiecesFor::Depth)
     }
 
-    fn prepare(k: &Kernel, b: &Brep, origin: Point3, keep_patches: bool) -> Result<Self> {
+    fn prepare(k: &Kernel, b: &Brep, origin: Point3, purpose: PiecesFor) -> Result<Self> {
         let mut faces = Vec::new();
         for &f in b.face_list() {
             let surface = surface_of(b, f)?;
-            faces.push(FacePieces::of(k, b, f, surface, origin, keep_patches)?);
+            faces.push(FacePieces::of(k, b, f, surface, origin, purpose)?);
         }
         if faces.is_empty() {
             return Err(SolidError::invalid_input(OP, "a body without faces"));
