@@ -11063,6 +11063,7 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         return;
     };
     let edit = Some(plane.id);
+    crate::viewport::section_show::follow_section(d);
     if let Some(name) = saved_section_of(app, &plane) {
         d.extra.insert("saved".into(), json!(name));
     }
@@ -11305,6 +11306,7 @@ pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog) {
     let Some(plane) = planes.max_by_key(|plane| plane.id) else { return };
     let edit = (app.session.section.len() + app.session.section_hidden.len() > 1).then_some(plane.id);
     section_from_geometry(d, *plane, app.session.section_hatch, edit);
+    crate::viewport::section_show::follow_section(d);
 }
 
 fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
@@ -11388,6 +11390,7 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
     let Some(mut d) = app.dialog.take() else { return };
     if matches!(d.kind, Kind::Section { .. }) {
         section_from_geometry(&mut d, solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal }, saved.hatch, None);
+        crate::viewport::section_show::choose(&mut d, &saved);
         if let Some(t) = p.slice {
             set_section_slice(&mut d, t);
         }
@@ -13149,6 +13152,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 Some(id) => p["replace"] = json!(id),
                 None => p["add"] = json!(true),
             }
+            crate::viewport::section_show::ask(d, &mut p);
             ("inspect.section", p)
         }
         Kind::Move { .. } => return crate::dialogs_move::commands(app, d),

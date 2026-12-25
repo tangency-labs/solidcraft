@@ -1516,6 +1516,10 @@ impl GpuScene {
         push_tri(&mut self.glass, p, n, c, value);
         push_tri(&mut self.cut_glass, p, n, c, value);
     }
+    /// A vertex of a closed body a section shows only the cut face of: into `cut_glass` alone.
+    pub fn cut_tri(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex) {
+        push_tri(&mut self.cut_glass, p, n, c, NO_VALUE);
+    }
     pub fn glass_tri(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex) {
         for v in p.iter().chain(&n) {
             self.glass.extend_from_slice(&v.to_le_bytes());

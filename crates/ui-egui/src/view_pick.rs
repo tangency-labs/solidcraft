@@ -173,6 +173,7 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     }
     let replaced: &[String] = &skipped;
     let section = crate::viewport::section_planes(app);
+    let in_view = crate::viewport::section_show::kept(app, &section);
     let wireframe = app.ui.visual_style == 2;
     let slack = crate::viewport::scene_pick_slack(app);
     let occ = occurrence_map(app);
@@ -186,7 +187,7 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         sort_enabled_first(app, &mut cands);
         // A section hides the material on the side any plane's normal points at: faces there do
         // not stop a pick, and the cut cap answers where the cut crosses material.
-        let mut kept: Vec<&Cand> = cands.iter().filter(|c| section_keeps(&section, c.point)).collect();
+        let mut kept: Vec<&Cand> = cands.iter().filter(|c| in_view(c.point)).collect();
         let cap = section_cap(app, &st, &bounds, input, &section, kept.first().map(|c| c.t), include_ghosted, replaced, &active_bodies);
         // Only an enabled face hides edges and vertices: a disabled placement is see-through.
         let off = app.session.disabled_bodies();
@@ -520,7 +521,8 @@ fn cap_at(app: &SolveApp, proj: &crate::viewport::Proj, pos: Pos2, include_ghost
     let replaced = app.preview.effective_replaced();
     let mut cands = face_candidates(app, &st, &bounds, &input, &active_bodies, replaced, include_ghosted, None)?;
     sort_enabled_first(app, &mut cands);
-    let first_kept = cands.iter().find(|c| section_keeps(&section, c.point)).map(|c| c.t);
+    let kept = crate::viewport::section_show::kept(app, &section);
+    let first_kept = cands.iter().find(|c| kept(c.point)).map(|c| c.t);
     let cap = section_cap(app, &st, &bounds, &input, &section, first_kept, include_ghosted, replaced, &active_bodies)?;
     let point = cap.point(&input);
     Some((cap, point))
@@ -613,7 +615,7 @@ fn near_edges(
     // Nothing the section hides is drawn, so the mouse picker skips edges and vertices there; a
     // pick must not answer with what the user cannot see (#10704, the same `kept` test
     // `viewport::pick` applies).
-    let kept = |p: Vec3| section_keeps(section, p);
+    let kept = crate::viewport::section_show::kept(app, section);
     // `slack` is the body's own: what counts as lying on the face in front depends on how
     // coarsely that body is meshed, never on where the camera stands.
     let visible = |p: Vec3, slack: f64| kept(p) && (wireframe || cover.is_none_or(|c| !c.hides(p, slack)));

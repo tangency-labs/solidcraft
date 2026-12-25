@@ -1,0 +1,58 @@
+{
+  "en": {
+    "section.show_as": "Show",
+    "section.show_as_tip": "Cut model: the model cut open, with its cut faces.\nCut face: only the cut faces and their outlines; the model is hidden.\nOutline: the whole model, uncut, with the outlines drawn over it.",
+    "section.show_face": "Cut face",
+    "section.show_model": "Cut model",
+    "section.show_outline": "Outline"
+  },
+  "ar": {
+    "section.show_as": "عرض",
+    "section.show_as_tip": "النموذج المقطوع: النموذج مفتوح عند القطع مع أوجه القطع.\nوجه القطع: أوجه القطع وحدودها فقط، والنموذج مخفي.\nالحدود: النموذج كاملًا دون قطع، وتُرسم الحدود فوقه.",
+    "section.show_face": "وجه القطع",
+    "section.show_model": "النموذج المقطوع",
+    "section.show_outline": "الحدود"
+  },
+  "de": {
+    "section.show_as": "Anzeigen",
+    "section.show_as_tip": "Geschnittenes Modell: das aufgeschnittene Modell mit seinen Schnittflächen.\nSchnittfläche: nur die Schnittflächen und ihre Umrisse; das Modell ist ausgeblendet.\nUmriss: das ganze, ungeschnittene Modell mit den Umrissen darüber.",
+    "section.show_face": "Schnittfläche",
+    "section.show_model": "Geschnittenes Modell",
+    "section.show_outline": "Umriss"
+  },
+  "he": {
+    "section.show_as": "הצגה",
+    "section.show_as_tip": "מודל חתוך: המודל פתוח בחתך, עם פאות החתך.\nפאת חתך: רק פאות החתך וקווי המתאר שלהן; המודל מוסתר.\nקו מתאר: המודל השלם, ללא חיתוך, וקווי המתאר מצוירים מעליו.",
+    "section.show_face": "פאת חתך",
+    "section.show_model": "מודל חתוך",
+    "section.show_outline": "קו מתאר"
+  },
+  "ja": {
+    "section.show_as": "表示",
+    "section.show_as_tip": "切断モデル: 切り開いたモデルと切断面を表示します。\n切断面: 切断面とその輪郭だけを表示し、モデルは隠します。\n輪郭: 切断していないモデル全体の上に輪郭を描きます。",
+    "section.show_face": "切断面",
+    "section.show_model": "切断モデル",
+    "section.show_outline": "輪郭"
+  },
+  "ko": {
+    "section.show_as": "표시",
+    "section.show_as_tip": "잘린 모델: 잘라 연 모델과 절단면을 표시합니다.\n절단면: 절단면과 그 윤곽선만 표시하고 모델은 숨깁니다.\n윤곽선: 자르지 않은 전체 모델 위에 윤곽선을 그립니다.",
+    "section.show_face": "절단면",
+    "section.show_model": "잘린 모델",
+    "section.show_outline": "윤곽선"
+  },
+  "vi": {
+    "section.show_as": "Hiển thị",
+    "section.show_as_tip": "Mô hình đã cắt: mô hình được cắt mở, cùng các mặt cắt.\nMặt cắt: chỉ các mặt cắt và đường bao của chúng; mô hình được ẩn.\nĐường bao: toàn bộ mô hình, không cắt, với các đường bao vẽ đè lên.",
+    "section.show_face": "Mặt cắt",
+    "section.show_model": "Mô hình đã cắt",
+    "section.show_outline": "Đường bao"
+  },
+  "zh": {
+    "section.show_as": "显示",
+    "section.show_as_tip": "剖切模型：显示切开的模型及其剖切面。\n剖切面：仅显示剖切面及其轮廓，模型隐藏。\n轮廓：显示未剖切的完整模型，并在其上绘制轮廓。",
+    "section.show_face": "剖切面",
+    "section.show_model": "剖切模型",
+    "section.show_outline": "轮廓"
+  }
+}

@@ -14,6 +14,25 @@ fn yes() -> bool {
     true
 }
 
+/// What a Section Analysis draws of the model it cuts (#40154).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionShow {
+    /// The model cut open, with its cut faces and their outlines.
+    #[default]
+    Model,
+    /// The cut faces and their outlines alone; the model is hidden.
+    Face,
+    /// The whole model, uncut, with the outlines of its cut drawn over it.
+    Outline,
+}
+
+impl SectionShow {
+    fn is_model(&self) -> bool {
+        *self == SectionShow::Model
+    }
+}
+
 /// One cutting plane of a saved section: what lies on the side its normal points to is hidden.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedSectionPlane {
@@ -42,6 +61,9 @@ pub struct SavedSection {
     /// Whether the cut faces are hatched.
     #[serde(default = "yes")]
     pub hatch: bool,
+    /// What it draws of the model (a design without it: the model cut open).
+    #[serde(default, skip_serializing_if = "SectionShow::is_model")]
+    pub show_as: SectionShow,
 }
 
 impl SavedSection {

@@ -111,7 +111,7 @@ fn plain(app: &SolveApp) -> bool {
         && app.session.continuity.is_empty()
         && app.session.isocurves.is_empty()
         && app.session.control_nets.is_empty()
-        && super::section_planes(app).is_empty()
+        && super::section_show::drawn(app).is_empty()
 }
 
 /// Whether a preview may have the renderer's one moving layer for the bodies it moves: the

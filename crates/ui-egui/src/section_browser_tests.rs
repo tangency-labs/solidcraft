@@ -271,6 +271,84 @@ fn the_hatch_option_carries_through_the_section() {
     assert!(matches!(d, Some(crate::dialogs::Kind::Section { hatch: false, .. })), "{d:?}");
 }
 
+/// Picks `option` of the open Section Analysis dialog's Show choice, as a person does.
+fn choose_show(h: &mut Harness, option: &str) {
+    h.step(&json!({"click": {"handle": "dialog:section_show"}})).unwrap();
+    h.step(&json!({"click": {"handle": format!("dialog:section_show:{option}")}})).unwrap();
+    h.frames(2);
+}
+
+/// Show in the dialog (#40154): each choice previews at once, in the view and in its picture,
+/// Save keeps it with the section and its saved one, and the saved section opens on it.
+#[test]
+fn the_dialogs_show_choice_previews_and_is_saved() {
+    use crate::viewport::{build_scene, section_planes, section_show};
+    use solidcraft_engine::SectionShow;
+    let mut h = box_in_view();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }];
+    h.app.start("inspect.section");
+    set_offset(&mut h, "-15 mm");
+    h.frames(2);
+    assert_eq!((section_show::show(&h.app), section_planes(&h.app).len()), (SectionShow::Model, 1));
+    let bodies = |h: &Harness| {
+        let sc = build_scene(&h.app);
+        sc.blocks.len() + sc.planned.len() + sc.instanced.len()
+    };
+    let overlaid = |h: &Harness| build_scene(&h.app).overlay.len();
+    let picture = |h: &Harness| crate::control::view_scene(&h.app, solidcraft_engine::view::Guides::default()).unwrap();
+    let (model, over) = (bodies(&h), overlaid(&h));
+    assert!(model > 0 && build_scene(&h.app).cut_glass.is_empty());
+
+    choose_show(&mut h, "Cut face");
+    assert_eq!(section_show::show(&h.app), SectionShow::Face);
+    assert_eq!(bodies(&h), 0, "the model is hidden");
+    assert!(!build_scene(&h.app).cut_glass.is_empty(), "its cut face is not");
+    assert_eq!(picture(&h).meshes[0].shown, 0.0, "nor in a picture");
+
+    choose_show(&mut h, "Outline");
+    assert!(section_planes(&h.app).is_empty() && section_show::drawn(&h.app).len() == 1, "nothing is cut away");
+    assert_eq!(bodies(&h), model, "the whole model");
+    assert!(overlaid(&h) > over, "with the outline over it");
+    let drawn = picture(&h);
+    assert!(drawn.clip.is_empty() && drawn.lines.iter().any(|l| l.on_top && l.width == 1.6), "in a picture too");
+    assert!(h.app.session.section.is_empty(), "all of it a preview");
+
+    ok(&mut h);
+    assert_eq!((h.app.session.section.len(), h.app.session.section_show), (1, SectionShow::Outline));
+    let saved = h.app.session.doc.saved_sections[0].clone();
+    assert_eq!(saved.show_as, SectionShow::Outline);
+
+    // A new section starts with the model cut open; the saved one opens as it was.
+    h.app.run("inspect.section", json!({"clear": true})).unwrap();
+    h.app.dialog = None;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }];
+    h.app.start("inspect.section");
+    h.frames(2);
+    assert_eq!(section_show::show(&h.app), SectionShow::Model);
+    h.app.dialog = None;
+    crate::dialogs::edit_saved_section(&mut h.app, &saved.name);
+    h.frames(2);
+    assert_eq!(section_show::show(&h.app), SectionShow::Outline);
+}
+
+/// A click goes to what the Show choice shows (#40154): the cut face where there is one, and
+/// under an outline the model, as if there were no section.
+#[test]
+fn a_click_picks_what_the_show_choice_shows() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}})).unwrap();
+    h.frames(2);
+    let off = "Turn Off Section View".to_string();
+    assert!(menu_at(&mut h, [10.0, 15.0, 10.0]).contains(&off), "the cut face");
+    h.app.run("inspect.section", json!({"show_as": "face"})).unwrap();
+    h.frames(2);
+    assert!(menu_at(&mut h, [10.0, 15.0, 10.0]).contains(&off), "the cut face alone");
+    h.app.run("inspect.section", json!({"show_as": "outline"})).unwrap();
+    h.frames(2);
+    let labels = menu_at(&mut h, [10.0, 0.0, 10.0]);
+    assert!(labels.iter().any(|l| l == "Section View") && !labels.contains(&off), "the front face: {labels:?}");
+}
+
 /// One section per dialog: Save keeps a new one beside the sections on show, as a saved section
 /// of the design; Done throws it away. Save waits for a plane (#2410).
 #[test]
