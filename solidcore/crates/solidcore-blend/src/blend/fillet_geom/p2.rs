@@ -1704,7 +1704,9 @@ fn corner_section_on_side_edge(
         let wrapped = corner_section_contact(k, ops, target, vertex, rail_index);
         // the solver's own flag back, whatever the solve did
         ops.solver_mut().seam_domain = saved;
-        // (a failure of this second look leaves what the first found)
+        // On purpose, any failure of this second look but a stop leaves what the first found, one not
+        // certified or not ported too: it only proposes where the rail's end is looked for first, and
+        // without it the end is looked for as before.
         let wrapped = match wrapped {
             Err(e) if e.is_cancelled() => return Err(e),
             found => found.unwrap_or(None),
