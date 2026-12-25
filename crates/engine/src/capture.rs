@@ -423,10 +423,10 @@ mod tests {
         assert_eq!(scene.meshes.len(), 3, "the two plates and the bead are drawn");
         install_test_renderer();
         let (_, labels) = png_with_body_labels(&session, &mut scene, &cam, 320, 200, false).unwrap();
-        let mut named: Vec<&str> =
-            labels.labelled.iter().map(|l| &l.body).chain(&labels.unlabelled).chain(&labels.hidden).map(|b| b.body.as_str()).collect();
+        let mut named: Vec<&str> = labels.labelled.iter().map(|l| l.body.body.as_str()).collect();
         named.sort_unstable();
         assert_eq!(named, ["Plate", "Stem"]);
+        assert_eq!((labels.unlabelled, labels.hidden), (Vec::new(), Vec::new()));
     }
 
     /// The desktop app shows its start page while its renderer is still being set up: a picture
