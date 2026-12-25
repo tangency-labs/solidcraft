@@ -493,20 +493,7 @@ impl Builder<'_, '_> {
         {
             self.chord_points += controls;
         }
-        let height = |p: P3| (v3(p) - origin).dot(axis);
-        let conic = |p: &Placement, [a, b]: [f64; 2]| {
-            let (h, x, y) = (height(p.origin), a * v3(p.ref_direction).dot(axis), b * v3(p.y()).dot(axis));
-            let half = (x * x + y * y).sqrt();
-            [h - half, h + half]
-        };
-        match &curve {
-            Curve::Circle { position, radius } => conic(position, [*radius; 2]),
-            Curve::Ellipse { position, semi_axis_1, semi_axis_2 } => conic(position, [*semi_axis_1, *semi_axis_2]),
-            Curve::BSpline(b) if b.weights.iter().flatten().all(|w| *w > 0.0) => {
-                b.points.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], p| [low.min(height(*p)), high.max(height(*p))])
-            }
-            _ => UNBOUNDED,
-        }
+        heights_of(&curve, origin, axis)
     }
 
     /// Whether an EDGE_CURVE's geometry is a LINE, written bare, as a surface curve's 3D curve or
@@ -528,6 +515,32 @@ impl Builder<'_, '_> {
     }
 }
 
+/// The heights along the unit `axis` from `origin` between which `curve` lies, as [`Builder::span`]
+/// says, with the rounding of working them out: each is moved outward by 8 units in the last place
+/// of the terms it is summed from, more than the subtractions, products, sums and the root lose.
+/// Pinned by `the_heights_of_a_curve_hold_their_own_rounding`.
+fn heights_of(curve: &Curve, origin: Vec3, axis: Vec3) -> [f64; 2] {
+    let terms = |v: Vec3| (v.x * axis.x).abs() + (v.y * axis.y).abs() + (v.z * axis.z).abs();
+    // the height of a point, `half` of the curve to each side of it, and what is lost in both
+    let about = |p: P3, half: f64, reach: f64| {
+        let h = (v3(p) - origin).dot(axis);
+        let out = half + 8.0 * f64::EPSILON * (terms(v3(p)) + terms(origin) + reach);
+        [h - out, h + out]
+    };
+    let conic = |p: &Placement, [a, b]: [f64; 2]| {
+        let (x, y) = (a * v3(p.ref_direction).dot(axis), b * v3(p.y()).dot(axis));
+        about(p.origin, (x * x + y * y).sqrt(), a.abs() + b.abs())
+    };
+    match curve {
+        Curve::Circle { position, radius } => conic(position, [*radius; 2]),
+        Curve::Ellipse { position, semi_axis_1, semi_axis_2 } => conic(position, [*semi_axis_1, *semi_axis_2]),
+        Curve::BSpline(b) if b.weights.iter().flatten().all(|w| *w > 0.0) => {
+            b.points.iter().map(|p| about(*p, 0.0, 0.0)).fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], [l, h]| [low.min(l), high.max(h)])
+        }
+        _ => UNBOUNDED,
+    }
+}
+
 /// The surface under RECTANGULAR_TRIMMED_SURFACEs, and whether their senses turn its normal round:
 /// each does where its two differ. `None` for one nested deeper than a reader goes.
 fn untrimmed(surface: &Surface) -> Option<(&Surface, bool)> {
@@ -543,6 +556,31 @@ fn untrimmed(surface: &Surface) -> Option<(&Surface, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heights hold the curve though each is worked out in rounded numbers. Along (0.6, 0.8, 0)
+    /// the point (1, 1, 0) is at 1.4000000000000000222 in the numbers as stored, and the sum of its
+    /// rounded products is 1.4 as stored, which lies below that; so also for a circle about it.
+    #[test]
+    fn the_heights_of_a_curve_hold_their_own_rounding() {
+        let (origin, axis) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.6, 0.8, 0.0));
+        let line = Curve::BSpline(Box::new(crate::geom::BSplineCurve {
+            degree: 1,
+            points: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+            weights: None,
+            knots: vec![0.0, 1.0],
+            multiplicities: vec![2, 2],
+            form: crate::geom::CurveForm::Unspecified,
+            closed: crate::geom::Logical::False,
+            self_intersect: crate::geom::Logical::False,
+            knot_spec: crate::geom::KnotSpec::Unspecified,
+        }));
+        let position = Placement { origin: [1.0, 1.0, 0.0], axis: [0.0, 0.0, 1.0], ref_direction: [1.0, 0.0, 0.0] };
+        for (curve, [low, high]) in [(line, [0.0, 1.4]), (Curve::Circle { position, radius: 1.0 }, [0.4, 2.4])] {
+            let [from, to] = heights_of(&curve, origin, axis);
+            assert!(from <= low && to > high, "{from:e} to {to:e} holds {low} to {high}");
+            assert!(low - from < 1e-13 && to - high < 1e-13, "and no more than rounding: {from:e} to {to:e}");
+        }
+    }
 
     /// A line is an arc's chord where its ends lie ten times nearer the arc than its middle does, and
     /// no farther than the most it is given: over a quarter turn of radius 10 (2.93 mm off in the
