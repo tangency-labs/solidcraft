@@ -457,8 +457,8 @@ fn normalized_evaluate(
 pub(super) enum DeletionMarks<'a> {
     /// A table of marks: the deletion's working state, read for its own questions only.
     Indexed(&'a mut Marks),
-    /// The caller's notification records, which keep every mark after the call (upstream
-    /// keeps them in the objects).
+    /// The caller's notification records, which keep every mark a walk makes after the call
+    /// (upstream keeps them in the objects).
     Retained,
 }
 
@@ -1722,6 +1722,24 @@ pub fn with_kernel_callbacks<R>(
     edit: impl FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<R>,
 ) -> Result<R> {
     with_lent_context(k, |k, ctx| kernel_named_edit(k, ctx, b, edit))?
+}
+
+/// Readies `env`, the environment [`with_kernel_callbacks`] lent for `b`, for another edit
+/// of `b` in the same scope: its records are the default ones of `b`'s objects as they now
+/// are, as a scope of its own would start with ([`reseed_records`], so only what changed is
+/// visited). A run of small edits of a large B-rep takes one scope and calls this before
+/// each: opening a scope renames every attribute of the B-rep, and so does closing it.
+pub(crate) fn ready_for_next_edit(b: &mut Brep, env: &mut NotifyEnv<'_>) {
+    let Some(serial) = b.notify_serial() else {
+        return;
+    };
+    let scheme = KeyScheme {
+        key_of: &move |e| topology_ref(serial, e),
+        entity_of: &move |key| topology_entity(serial, key),
+        brep_key: p2::brep_ref(b).key,
+        serial: Some(serial),
+    };
+    reseed_records(&mut *env.records, b, &scheme);
 }
 
 /// What [`edit_brep`] lends its edit: the notification environment and the traversal
