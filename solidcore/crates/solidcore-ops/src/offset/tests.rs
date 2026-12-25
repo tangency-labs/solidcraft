@@ -25735,3 +25735,114 @@ fn a_small_clipped_sphere_ignores_an_unrelated_short_chord_outside_its_trims() {
         );
     }
 }
+
+/// For a ball clipped by a box the cavity is the intersection of the inset
+/// ball and box, leaving the lid plane fixed for an opening. The reference
+/// volumes integrate the area of the clipped disc between the two z limits.
+fn check_shell_of_ball(
+    radius: f64,
+    corner: [f64; 3],
+    size: [f64; 3],
+    wall: f64,
+    open: bool,
+    expected: f64,
+) {
+    all_fixes();
+    let block = make_box(corner, size).unwrap();
+    let ball = make_sphere([0.0; 3], radius).unwrap();
+    let b = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let opening = open.then(|| through(&b, &o, [0.0, 0.0, corner[2] + size[2]]));
+    shell_with(&b, &o, opening.as_slice(), -wall, Contract::Closed).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "R={radius}: {report}");
+    b.check_solid().unwrap();
+    let v = b.volume(1e-10).unwrap();
+    assert!(
+        (v - expected).abs() < 1e-9 * expected,
+        "R={radius}: {v} vs {expected}"
+    );
+}
+
+#[test]
+fn open_shell_of_ball_at_a_narrow_corner() {
+    check_shell_of_ball(
+        16.04582187030565,
+        [-12.500699344583262, -10.326472354275808, -3.942580884505372],
+        [20.22804967416294, 25.303112546617893, 10.553147416712862],
+        2.440628841354051,
+        true,
+        2_744.264_264,
+    );
+}
+
+#[test]
+fn open_shell_of_ball_at_a_wide_corner() {
+    check_shell_of_ball(
+        47.71850830419933,
+        [
+            -28.910586634094376,
+            -36.406104699399656,
+            -14.637652457791136,
+        ],
+        [66.36670230261542, 67.79578697673391, 27.17601811429838],
+        2.820335667270352,
+        true,
+        29_875.188_579,
+    );
+}
+
+#[test]
+fn closed_shell_of_ball_at_large_scale() {
+    check_shell_of_ball(
+        2410.5082781520036,
+        [-1893.0418779257495, -2116.467750780661, -757.4199074107249],
+        [2975.059852995001, 4289.25299997716, 1836.8515199769586],
+        49.76109898738206,
+        false,
+        2_325_999_385.8,
+    );
+}
+
+#[test]
+fn closed_shell_of_ball_at_a_loop_vertex() {
+    check_shell_of_ball(
+        22.774405467721,
+        [-16.941543, -16.490343, -6.151664],
+        [33.883086, 32.980686, 12.303328],
+        2.095463,
+        false,
+        6_745.821_247,
+    );
+}
+
+/// Choose the radius so the inset vertical corner cuts a chord of length
+/// `2h`. Between -h and h the disc covers the entire inset rectangle.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_small_shell_of_ball_keeps_its_cavity_at_grazing_corners() {
+    let half = [0.3_f64, 0.4, 0.12];
+    let wall = 0.02;
+    let [a, b, c] = half.map(|d| d - wall);
+    for chord in [1e-6, 3e-6, 1e-5, 3e-5, 1e-4] {
+        let h = chord / 2.0;
+        let r = (a * a + b * b + h * h).sqrt();
+        let radius = r + wall;
+        let outer = 2.0
+            * integral(0.0, half[2], |z| {
+                rectangle_in_disc((radius * radius - z * z).sqrt(), half[0], half[1])
+            });
+        let cavity = 8.0 * a * b * h
+            + 2.0 * integral(h, c, |z| rectangle_in_disc((r * r - z * z).sqrt(), a, b));
+        check_shell_of_ball(
+            radius,
+            half.map(|d| -d),
+            half.map(|d| 2.0 * d),
+            wall,
+            false,
+            outer - cavity,
+        );
+    }
+}

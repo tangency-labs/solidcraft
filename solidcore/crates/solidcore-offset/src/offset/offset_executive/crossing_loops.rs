@@ -219,7 +219,7 @@ struct LoopContact {
 /// bounded trims. The fitted trims can differ from the point by their fit.
 struct SphericalCrossing {
     point: Point3,
-    chord: f64,
+    clearance: f64,
     contact: LoopContact,
 }
 
@@ -2058,6 +2058,8 @@ impl OffsetExecutive {
         // lose a part of the cavity.
         let inverted_edge = self.inverted_faces.contains(&f);
         let with_seam = one_loop && !inverted_edge && self.inset() && self.merge_results();
+        let tol = self.approximation_tol_3d();
+        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
         let mut spherical = Vec::new();
         if one_loop && !inverted_edge {
             if self.merge_results() {
@@ -2073,8 +2075,6 @@ impl OffsetExecutive {
                     }
                 }
             }
-            let tol = self.approximation_tol_3d();
-            let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
             if with_seam {
                 spherical = self.shallow_spherical_crossings(
                     kernel,
@@ -2117,10 +2117,13 @@ impl OffsetExecutive {
         }
         first_of_loop.push(edgeuses.len());
         tol_3d *= 10.0;
-        // Building a UV trim can raise its edge's tolerance. Test the chord
-        // against the final clearance used for vertices and stretches.
-        if spherical.iter().any(|c| c.chord <= tol_3d) {
-            return Err(walls_touch(WallContact::Touch));
+        // A UV trim can raise an edge's tolerance. If the cuts no longer
+        // clear one another or a vertex, leave the loop to the usual test.
+        if spherical.iter().any(|c| c.clearance <= tol_3d) {
+            spherical.clear();
+            if !loop_crosses_itself(kernel, b, &loop_edgeuses, tol, sine)? {
+                return Ok(());
+            }
         }
 
         // (not upstream, solidcraft#18301, #32230) where loops cross, the walls their edges bound
@@ -2859,7 +2862,9 @@ impl OffsetExecutive {
                 )?
                 .unwrap_or(false);
                 if passing {
-                    if !opens {
+                    // The opening can be elsewhere on the body. Both walls
+                    // still need the same chord across this discarded lens.
+                    if !spherical.is_empty() {
                         self.cut_spherical_lens(
                             kernel,
                             original,
@@ -3094,8 +3099,10 @@ impl OffsetExecutive {
     /// A sphere's sections by planes meet where the planes' common line cuts
     /// the sphere. Use those points on both trims. Near tangency a small error
     /// across either trim moves their UV crossing a long way along the line.
-    /// Only interior hits on both bounded edges count. A seam can divide a
-    /// section into several edges, each carrying its own parameter interval.
+    /// If one crossing is shallow, resolve all the section crossings on this
+    /// loop together. Two lenses can share a wall, and cutting only one leaves
+    /// the merge to intersect the other against an already split boundary.
+    /// Only interior hits on both bounded edges count.
     fn shallow_spherical_crossings(
         &self,
         kernel: &Kernel,
@@ -3132,6 +3139,7 @@ impl OffsetExecutive {
             ));
         }
         let mut contacts = Vec::new();
+        let mut shallow = false;
         let tol = b.tolerance().max(self.approximation_tol_3d());
         let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
         for (a, &(ea, pa, na)) in sections.iter().enumerate() {
@@ -3174,9 +3182,6 @@ impl OffsetExecutive {
                         }
                         Err(e) => return Err(e),
                     };
-                if hi - lo > 2.0 * sphere.radius() * sine {
-                    continue;
-                }
                 let near = tol.max(b.edge(ea)?.tolerance).max(b.edge(eb)?.tolerance);
                 let tol_3d = 10.0 * near;
                 for t in [lo, hi] {
@@ -3189,31 +3194,49 @@ impl OffsetExecutive {
                     };
                     let Some(t_a) = parameter(ea)? else { continue };
                     let Some(t_b) = parameter(eb)? else { continue };
-                    // A shared corner belongs to the loop. A contact away
-                    // from it must either yield distinct cuts or refuse.
+                    // A shared corner already belongs to the loop.
                     if shared_vertex_points(b, *at(list, a)?, *at(list, bb)?)?
                         .iter()
                         .any(|p| hit.distance(*p) <= tol_3d)
                     {
                         continue;
                     }
-                    if hi - lo <= tol_3d {
-                        return Err(walls_touch(WallContact::Touch));
-                    }
-                    for e in [ea, eb] {
-                        if hit.distance(vertex_point(b, edge::start_vertex(b, e)?)?) <= tol_3d
-                            || hit.distance(vertex_point(b, edge::end_vertex(b, e)?)?) <= tol_3d
-                        {
-                            return Err(unresolved(LoopCrossing::AtLoopVertex));
+                    // Each end needs room up to the chord midpoint, which
+                    // can itself be a seam vertex. The merge can resolve
+                    // shorter secants without inserting two vertices.
+                    let half = 0.5 * (hi - lo);
+                    if half <= tol_3d {
+                        // Touch also covers a line strictly outside the
+                        // sphere. There the bounded walls pinch within the
+                        // model tolerance without a chord to join them.
+                        let distance = hit.distance(centre);
+                        if distance > sphere.radius() && !are_same(distance, sphere.radius()) {
+                            return Err(walls_touch(WallContact::Touch));
                         }
+                        continue;
                     }
+                    let mut clearance = half;
+                    for e in [ea, eb] {
+                        clearance = clearance
+                            .min(hit.distance(vertex_point(b, edge::start_vertex(b, e)?)?))
+                            .min(hit.distance(vertex_point(b, edge::end_vertex(b, e)?)?));
+                    }
+                    if clearance <= tol_3d {
+                        // A seam can split the two ends across edge pairs.
+                        // Never submit only one end of the cut.
+                        return Ok(Vec::new());
+                    }
+                    shallow |= half <= sphere.radius() * sine;
                     contacts.push(SphericalCrossing {
                         point: hit,
-                        chord: hi - lo,
+                        clearance,
                         contact: LoopContact { a, b: bb, t_a, t_b },
                     });
                 }
             }
+        }
+        if !shallow {
+            contacts.clear();
         }
         Ok(contacts)
     }
