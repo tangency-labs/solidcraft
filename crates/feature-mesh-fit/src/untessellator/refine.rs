@@ -10,7 +10,7 @@
 
 use super::fit::fit_region_as;
 use super::geom::*;
-use super::mesh::Mesh;
+use super::mesh::{Mesh, exact_key};
 use super::paint::Group;
 use super::par::par_map;
 use super::supergroup::{faces_along_coarse, fit_on, holds, worst_distance};
@@ -740,6 +740,30 @@ fn parted_at_sharpest(tris: &[usize], mesh: &Mesh) -> Vec<Vec<usize>> {
     parts
 }
 
+/// The line through the middle of one of the rims of `tris`, square to it. None where a rim meets itself, or runs round
+/// nothing.
+fn rim_line(tris: &[usize], mesh: &Mesh) -> Option<(V3, V3)> {
+    let sides = || tris.iter().flat_map(|&t| [0, 1, 2].map(|k| (mesh.corner(t, k), mesh.corner(t, (k + 1) % 3))));
+    let inside: BTreeSet<_> = sides().map(|(p, q)| (exact_key(q), exact_key(p))).collect();
+    let mut from: BTreeMap<[u64; 3], (V3, V3)> = BTreeMap::new();
+    for (p, q) in sides().filter(|&(p, q)| !inside.contains(&(exact_key(p), exact_key(q)))) {
+        if from.insert(exact_key(p), (p, q)).is_some() {
+            return None;
+        }
+    }
+    let (_, (start, mut next)) = from.pop_first()?;
+    let mut rim = vec![start];
+    while exact_key(next) != exact_key(start) {
+        rim.push(next);
+        next = from.remove(&exact_key(next))?.1;
+    }
+    let middle = scale(rim.iter().fold([0.0; 3], |sum, &p| add(sum, p)), 1.0 / rim.len() as f64);
+    let on = rim.iter().skip(1).chain([&start]);
+    let square = rim.iter().zip(on).fold([0.0; 3], |sum, (&p, &q)| add(sum, cross(sub(p, middle), sub(q, middle))));
+    let length = norm(square);
+    (length > 0.0).then(|| (middle, scale(square, 1.0 / length)))
+}
+
 /// A band of facets between two circles round one axis, and the cylinder or cone it lies along.
 type Band = (Vec<usize>, Surface);
 
@@ -824,9 +848,10 @@ fn rows_on_round(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<Rows> {
         return None;
     }
     // on a mesh with few steps round, the steps bend more than the rim between the rows, so the sharpest edges are not
-    // the rim's: there the circles round the torus's axis tell the rows
+    // the rim's: there the circles round the torus's axis tell the rows, and on a sphere those round its rim's
     let at_sharpest = <[Vec<usize>; 2]>::try_from(parted_at_sharpest(tris, mesh)).ok();
     let by_circles = ring
+        .or_else(|| at_sharpest.is_none().then(|| rim_line(tris, mesh)).flatten())
         .and_then(|(center, axis)| bands::two_rows(facets(tris, mesh), center, axis, tol))
         .map(|rows| rows.map(|row| row.into_iter().filter_map(|i| tris.get(i).copied()).collect::<Vec<usize>>()));
     [at_sharpest, by_circles].into_iter().flatten().find_map(|[a, b]| {
@@ -3579,7 +3604,8 @@ mod tests {
 
     /// Two rows of 25° on a ball, 24 round (15° a step), may as well be two equally long cones, so the ball is marked for
     /// the conversion to say. One in rows of 30°, 12 round, has nothing to say, nor has one whose second row ends at its
-    /// pole, nor one in a row of 15° and the 5.4° left of the next, 24 round.
+    /// pole, nor one in a row of 15° and the 5.4° left of the next, 24 round. Where the
+    /// steps round bend more than the rim between the rows, as 12 round, the rows are told by the ball's rims.
     #[test]
     fn a_ball_that_may_be_two_bands_is_marked() {
         let told = |mesh: &Mesh, ball: Surface| {
@@ -3593,6 +3619,7 @@ mod tests {
         assert!(!told(&rows_on(0.0, 14.71, 12, [0.0, 30.0, 60.0]), ball));
         assert!(!told(&rows_on(0.0, 14.71, 24, [40.0, 65.0, 90.0]), ball));
         assert!(!told(&rows_on(0.0, 14.71, 24, [45.0, 60.0, 65.4]), ball));
+        assert!(told(&rows_on(0.0, 14.71, 12, [11.5, 28.6, 64.0]), ball));
     }
 
     /// A row between circles of radius 4.7586 and 3.3832, one on from there and the flat end past it, 64 round (128 facets
