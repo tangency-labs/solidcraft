@@ -279,6 +279,34 @@ fn a_variable_that_cancels_changes_no_prediction() {
     assert_eq!(with(Process::LimitsOnly, &cancelling[..2], None).spread, None);
 }
 
+/// What never varies takes no ends away: with a normal `x`, `x - x + y` reaches no further than the
+/// bounded `y`, and a part of exactly 30.1 less `y` is 0.1 to 0.9.
+#[test]
+fn a_part_that_never_varies_leaves_the_ends_of_the_others() {
+    let with = |process: Process, terms: &[(usize, f64)], [min, max]: [f64; 2]| {
+        let mut variables = housing_and_insert(0.3, 0.4);
+        variables[0].process = process;
+        variables[1].process = Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 };
+        let mut study = study(variables, &[1.0], Some(Requirement { min: Some(min), max: Some(max) }));
+        let terms = terms.iter().map(|&(variable, coefficient)| Term { variable, coefficient }).collect();
+        study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+        only(&study).spread.unwrap()
+    };
+    let alone = with(Process::default(), &[(1, 1.0)], [29.2, 30.0]);
+    near(alone.range.min, 29.2);
+    near(alone.range.max, 30.0);
+    assert_eq!(alone.failures.unwrap().outside, 0.0);
+    let cancelling = with(Process::default(), &[(0, 1.0), (0, -1.0), (1, 1.0)], [29.2, 30.0]);
+    assert_eq!((cancelling.mean, cancelling.sigma), (alone.mean, alone.sigma));
+    assert_eq!((cancelling.range, cancelling.failures), (alone.range, alone.failures));
+
+    let fixed = Process::Normal { mean_offset: 0.1, width: NormalWidth::StdDev(0.0) };
+    let gap = with(fixed, &[(0, 1.0), (1, -1.0)], [0.1, 0.9]);
+    near(gap.range.min, 0.1);
+    near(gap.range.max, 0.9);
+    assert_eq!(gap.failures.unwrap().outside, 0.0);
+}
+
 /// Sorted to 29.9..30.2: mean 30.05, half width 0.15. The gap's range cannot leave the ends, which
 /// three standard deviations of one uniform value would.
 #[test]

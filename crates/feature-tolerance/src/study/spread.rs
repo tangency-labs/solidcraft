@@ -95,21 +95,18 @@ impl ClosingSpread {
             let moved = |size: f64| influence.sensitivity * (size - variable.nominal);
             all_normal &= cancels || spread.kind == ProcessKind::Normal;
             varying.push((parts.len(), influence.variable));
-            parts.push(Part::Varying {
-                shift: moved(spread.mean),
-                sigma: influence.sensitivity * shared.own(influence.variable, spread.sigma),
-                ends: spread.ends.map(|ends| {
-                    let (a, b) = (moved(ends.min), moved(ends.max));
-                    (a.min(b), a.max(b))
-                }),
+            let ends = spread.ends.map(|ends| {
+                let (a, b) = (moved(ends.min), moved(ends.max));
+                (a.min(b), a.max(b))
             });
+            parts.push(part(moved(spread.mean), influence.sensitivity * shared.own(influence.variable, spread.sigma), ends));
         }
         if varying.is_empty() {
             return Ok(None);
         }
         let effects = shared.parts(&closing.influences);
         let first_effect = parts.len();
-        parts.extend(effects.iter().map(|&(_, sigma)| Part::Varying { shift: 0.0, sigma, ends: None }));
+        parts.extend(effects.iter().map(|&(_, sigma)| part(0.0, sigma, None)));
         let sum = spread_sum(closing.nominal, &parts, RANGE_SIGMAS).ok_or(ClosingRefusal::Overflow)?;
         let failures = requirement.map(|requirement| {
             // Reaching a limit meets it, as in the worst case.
@@ -134,4 +131,10 @@ impl ClosingSpread {
             failures,
         }))
     }
+}
+
+/// What a variable's own spread or a shared effect adds. Without any spread it stays at `shift`, so it
+/// ends there and leaves the sum the ends of its other parts.
+fn part(shift: f64, sigma: f64, ends: Option<(f64, f64)>) -> Part {
+    Part::Varying { shift, sigma, ends: ends.or((sigma == 0.0).then_some((shift, shift))) }
 }
