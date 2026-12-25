@@ -117,6 +117,7 @@ use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::topology::{NamingScheme, Snapshot};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
+use solidcore_convert::brep::{to_kernel_unchecked, to_record, Unsupported};
 
 use crate::body::{
     finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
@@ -13087,35 +13088,47 @@ impl SmoothRound {
 }
 
 /// Whether the round's `faces` in `b` and their edges pass the tests [`Body::check`] runs of them
-/// ([`check_brep_local`]), the gaps between them included. Run on a copy. True for a body the
-/// check cannot read.
+/// ([`check_brep_local`]), the gaps between them included, once `b` is written to its record and
+/// read back. A gap within the tolerance the round's build gave an edge is none to `b`'s own check,
+/// but the record does not keep every such tolerance, and a body is checked as its record gives it.
+/// Run on a copy. True for a body that has no record or that the check cannot read.
 fn smooth_round_sound(k: &mut Kernel, b: &Brep, faces: &[FaceId]) -> solidcore::Result<bool> {
-    if b.naming() == NamingScheme::Unknown {
+    let (mut copy, map) = brep_copy_mapped(k, b)?;
+    let on_copy = |f: &FaceId| match map.get_at(Some(EntityRef::Face(*f))) {
+        Ok(Some(EntityRef::Face(f))) => Some(f),
+        _ => None,
+    };
+    let faces: HashSet<FaceId> = faces.iter().filter_map(on_copy).collect();
+    let (record, order) = match to_record(k, &mut copy) {
+        Ok(made) => made,
+        Err(Unsupported::Kernel(e)) => return Err(e),
+        Err(_) => return Ok(true),
+    };
+    let (mut read, now) = match to_kernel_unchecked(k, &record, true, &[]) {
+        Ok(made) => made,
+        Err(Unsupported::Kernel(e)) => return Err(e),
+        // (the record itself is refused, as for a tolerance past its limit)
+        Err(_) => return Ok(false),
+    };
+    if read.naming() == NamingScheme::Unknown {
         return Ok(true);
     }
-    let list = face_set(b);
-    let faces: Vec<FaceId> = faces.iter().copied().filter(|f| list.contains(f)).collect();
+    let faces: Vec<FaceId> = order
+        .faces
+        .iter()
+        .zip(&now.faces)
+        .filter(|(f, _)| faces.contains(f))
+        .map(|(_, f)| *f)
+        .collect();
     let mut edges: Vec<EdgeId> = Vec::new();
     for &f in &faces {
-        for e in face4::edges(b, f, None, false, None)? {
+        for e in face4::edges(&read, f, None, false, None)? {
             if !edges.contains(&e) {
                 edges.push(e);
             }
         }
     }
-    let (mut copy, map) = brep_copy_mapped(k, b)?;
-    let faces = crate::split::copies_of(&map, &faces, EntityRef::Face, |e| match e {
-        EntityRef::Face(f) => Some(f),
-        _ => None,
-    });
-    let edges = crate::split::copies_of(&map, &edges, EntityRef::Edge, |e| match e {
-        EntityRef::Edge(e) => Some(e),
-        _ => None,
-    });
-    let (Some(faces), Some(edges)) = (faces, edges) else {
-        return Ok(true);
-    };
-    Ok(check_brep_local(k, &mut copy, KernelCheckLevel::Level2, &faces, &edges)?.is_valid())
+    Ok(check_brep_local(k, &mut read, KernelCheckLevel::Level2, &faces, &edges)?.is_valid())
 }
 
 /// [`fillet_variable_impl`]'s one attempt.

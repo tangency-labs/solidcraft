@@ -20922,8 +20922,8 @@ fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_before(
 /// (solidcraft#39228). The law fitted along the rim's arc length is halved to pieces a
 /// hundred-thousandth of the rim long next to the middle point, and there rounding makes the slopes
 /// at its knots differ by more than the corner test allows. The round is split at those knots. The
-/// first six rims then left their edges by up to 0.0027 mm, and are built in one piece; the last
-/// three are sound as they are split.
+/// first six rims then left their edges by up to 0.0027 mm, more than the body's record allows, and
+/// are built in one piece; the last three are sound as they are split.
 ///
 /// The volume is the cylinder's less, round the rim, the corner between the two faces and the
 /// circle of the radius `r` there: its area is (1 - pi/4) r^2 and its centroid lies
@@ -20966,7 +20966,11 @@ fn a_smooth_variable_round_of_a_cylinder_rim_is_whole_only_where_its_pieces_leav
         if (b.counts().unwrap()[0] > 4) != is_split {
             failures.push(format!("{case}: split is not {is_split}"));
         }
-        let report = b.check(CheckLevel::All).unwrap();
+        // as an application keeps the body: the record drops the tolerances the round was built with
+        let kept = Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0;
+        let report = kept.check(CheckLevel::All).unwrap();
         if !report.is_valid() {
             failures.push(format!("{case}: {}", report.text));
         }
@@ -20987,7 +20991,10 @@ fn a_smooth_variable_round_of_a_cylinder_rim_is_whole_only_where_its_pieces_leav
             .sum();
         let want = PI * radius * radius * height - cut * 2.0 * PI / f64::from(steps);
         let got = volume(&b);
-        if (got - want).abs() > 5e-4 {
+        // the kernel's tolerance, 1e-5 mm, over the round's area: the rim's length times a quarter
+        // turn of the round's widest section
+        let near = 1e-5 * PI * PI * radius * r0.max(r1);
+        if (got - want).abs() > near.max(5e-4) {
             failures.push(format!("{case}: volume {got}, want {want}"));
         }
     }
