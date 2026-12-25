@@ -692,6 +692,7 @@ pub fn read(s: &str) -> Result<Document> {
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
@@ -708,6 +709,7 @@ pub fn read(s: &str) -> Result<Document> {
     let (version, applied) = DESIGN.take_version(&mut v)?;
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     mark_piece_names(&mut d, version, applied.as_deref());
+    keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     keep_mesh_centres(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
@@ -1039,6 +1041,24 @@ const FACE_CENTRES_EXACT: &str = "import-closed-surface-models";
 fn keep_mesh_centres(d: &mut Document, version: u32, applied: Option<&[String]>) {
     if DESIGN.predates_change(version, applied, FACE_CENTRES_EXACT) {
         d.assembly.keep_mesh_centres();
+    }
+}
+
+/// The last format change of 0.72.0, the release that began to unite parts of a mesh that run
+/// through each other in Convert Mesh (#37394). That changed no format of its own: a design without
+/// this change was converted the old way.
+const MESH_PARTS_UNITED: &str = "joins-saved-as-one";
+
+/// Have each Convert Mesh of `d`, just read from a design from before parts were united, keep them
+/// apart: its later features name the body's faces by the facets they were (#40036).
+fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, MESH_PARTS_UNITED) {
+        return;
+    }
+    for f in &mut d.features {
+        if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
+            *parts_apart = true;
+        }
     }
 }
 
