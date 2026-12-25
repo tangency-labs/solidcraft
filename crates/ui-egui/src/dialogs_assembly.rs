@@ -4777,17 +4777,19 @@ fn saved_joint_side_snap(app: &SolveApp, f: &JointForm, row: usize, input: &SelI
         return None;
     }
     let selected = input.items.first()?;
-    if Some(selected) != f.sides[row].as_ref() || input.from_face.iter().any(|(sel, ..)| sel == selected) {
+    if Some(selected) != f.sides[row].as_ref() {
         return None;
     }
     let joint = app.session.doc.assembly.joints.iter().find(|j| j.id == id)?;
     let origin = if row == 0 { &joint.a } else { &joint.b };
-    let doc = app
-        .preview
-        .interaction
-        .as_ref()
-        .filter(|_| app.preview.active && !app.preview.rolled_back)
-        .map_or(&*app.session.doc, |interaction| &*interaction.document);
+    let placed;
+    let doc = match app.preview.interaction.as_ref().filter(|_| app.preview.active && !app.preview.rolled_back) {
+        Some(interaction) => &*interaction.document,
+        None => {
+            placed = app.session.placed_document();
+            &*placed
+        }
+    };
     let state = app.session.model.state();
     let frame = doc.origin_world(&state, origin).ok()?;
     let at = Vec3::new(frame[3][0], frame[3][1], frame[3][2]);

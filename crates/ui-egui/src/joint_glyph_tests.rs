@@ -595,6 +595,25 @@ fn edit_joint_gizmo_keeps_saved_corner_origin_and_axis() {
     assert!((saved_b.at.x - 20.0).abs() < 1e-6 && saved_b.at.y.abs() < 1e-6 && (saved_b.at.z - 10.0).abs() < 1e-6, "b.at={:?}", saved_b.at);
     assert!(saved_b.z.x.abs() > 0.999 && saved_b.z.z.abs() < 1e-6, "b.z={:?}", saved_b.z);
     assert_eq!(saved_b.kind, crate::dialogs_assembly::SnapKind::Vertex);
+    // A same-selection re-pick that carries `from_face` still matches `apply_commands` and keeps
+    // the saved origin gizmo.
+    let same = d.inputs[0].items[0].clone();
+    d.inputs[0].from_face.push((same, solidcraft_engine::snap::SnapKind::End, solidcraft_engine::snap::SnapSource::default()));
+    let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(ref f)) = d.kind else { panic!("expected Joint form") };
+    let re_picked = super::saved_joint_side_snap(&h.app, f, 0, &d.inputs[0]).expect("same pick with from_face keeps saved snap");
+    assert!((re_picked.at.x - 20.0).abs() < 1e-6 && (re_picked.at.z - 10.0).abs() < 1e-6, "re_picked.at={:?}", re_picked.at);
+    // An uncaptured occurrence move is reflected via `placed_document()` when no preview is active.
+    let occ_a = h.app.session.doc.assembly.joints.iter().find(|j| j.id == jid).unwrap().a.occurrence;
+    let mut moved = solidcraft_engine::doc::IDENTITY;
+    moved[3][0] = 10.0;
+    h.app.session.pending_moves.insert(occ_a, moved);
+    let shifted_a = super::saved_joint_side_snap(&h.app, f, 0, &d.inputs[0]).expect("pending move updates saved snap");
+    assert!(
+        (shifted_a.at.x - 30.0).abs() < 1e-6 && shifted_a.at.y.abs() < 1e-6 && (shifted_a.at.z - 10.0).abs() < 1e-6,
+        "shifted_a.at={:?}",
+        shifted_a.at
+    );
+    h.app.session.pending_moves.clear();
     // Changing the input drops back to `snap_in` instead of keeping the saved origin.
     d.inputs[0].items.clear();
     let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(ref f)) = d.kind else { panic!("expected Joint form") };
