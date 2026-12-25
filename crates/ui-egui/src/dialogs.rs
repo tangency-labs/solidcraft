@@ -5123,8 +5123,42 @@ mod face_snap_tests {
             put_path(&h.app, &[edge, line("l1")], &mut p).unwrap();
             assert_eq!((p["path_body"].as_str(), p["path_edges"].as_array().map(Vec::len)), (Some(body), Some(2)), "{p}");
         }
-        let refused = put_path(&h.app, &[edge, line("l2")], &mut json!({})).unwrap_err();
+        let refused = put_path(&h.app, &[edge.clone(), line("l2")], &mut json!({})).unwrap_err();
         assert!(refused.contains("either the curves of a sketch"), "{refused}");
+        // Only close to the edge: 0.2 mm beside it, or meeting it at its ends and middle and
+        // bulging away in between. Either is meant as itself.
+        h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0.2], [60, 0.2]]})).unwrap();
+        h.app.run("sketch.spline.fit_point", json!({"points": [[0, 0], [15, 3], [30, 0], [45, -3], [60, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        for id in ["l3", "s1"] {
+            let refused = put_path(&h.app, &[edge.clone(), line(id)], &mut json!({})).unwrap_err();
+            assert!(refused.contains("either the curves of a sketch"), "{id}: {refused}");
+        }
+    }
+
+    /// An arc drawn on a round edge is still taken as that edge (#39616).
+    #[test]
+    fn a_path_takes_an_arc_on_a_round_edge_as_that_edge() {
+        let mut h = crate::scenario::Harness::new();
+        // A half disc of radius 20, and a second sketch with the same arc on its bottom rim.
+        let half = json!({"center": [0, 0], "start": [20, 0], "end": [-20, 0]});
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.arc.center_point", half.clone()).unwrap();
+        h.app.run("sketch.line", json!({"points": [[-20, 0], [20, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10, "body_name": "Half"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.arc.center_point", half).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        // The top rim's straight side, picked, and the arc drawn on the bottom rim.
+        let side = Sel::Edge { body: "Half".into(), index: 0, point: Vec3::new(0.0, 0.0, 10.0) };
+        let arc = Sel::SketchCurve { id: "a1".into(), sketch: Some(sketch) };
+        let mut p = json!({});
+        put_path(&h.app, &[side, arc], &mut p).unwrap();
+        assert_eq!((p["path_body"].as_str(), p["path_edges"].as_array().map(Vec::len)), (Some("Half"), Some(2)), "{p}");
     }
 
     #[test]
@@ -5196,6 +5230,27 @@ fn sketch_curve_edge(s: &Session, sel: &Sel, of: Option<&str>) -> Option<Sel> {
     best.map(|(_, e)| e)
 }
 
+/// Whether the whole of a sketch curve runs along one exact edge of `body`, to rounding. A path
+/// may mean a curve that only comes close to an edge, which [`sketch_curve_edge`] allows.
+fn runs_along_edge(s: &Session, sel: &Sel, body: &str) -> bool {
+    let (sketch, id) = match sel {
+        Sel::SketchCurve { id, sketch } => ((*sketch).or(s.active_sketch), id),
+        Sel::ExternalSketchCurve { sketch, id } => (Some(*sketch), id),
+        _ => return false,
+    };
+    let st = crate::open_meshing::session_world(s);
+    let Some((ss, b)) = sketch.and_then(|sketch| st.sketch(sketch)).zip(st.body(body)) else { return false };
+    let Some(curve) = ss.sketch.curve_index(id) else { return false };
+    let segs = ss.sketch.segs(curve);
+    let world = |p| ss.plane.to_world(p);
+    let Some(middle) = segs.get(segs.len() / 2).map(|seg| world(seg.mid())) else { return false };
+    let Ok(Some((_, edge))) = solidcraft_kernel::comb_edge_near(&b.body, middle) else { return false };
+    let slack = 1e-6 * b.body.size().max(1.0);
+    segs.iter()
+        .flat_map(|seg| (0..=8).map(move |i| seg.point_at(f64::from(i) / 8.0)))
+        .all(|p| solidcraft_kernel::edge_distance(&b.body, edge, world(p)).ok().flatten().is_some_and(|d| d <= slack))
+}
+
 /// A path's picks with each sketch curve that lies on an edge of the picked edges' body taken as
 /// that edge: a click on a body edge a shown sketch's line lies on picks the line, and the two
 /// look the same (#39616). Any other pick is kept, as is a path without edges.
@@ -5205,7 +5260,7 @@ pub(crate) fn path_picks<'a>(s: &Session, picks: &'a [Sel]) -> std::borrow::Cow<
     };
     let mut out: Vec<Sel> = Vec::with_capacity(picks.len());
     for pick in picks {
-        let edge = sketch_curve_edge(s, pick, Some(of.as_str()));
+        let edge = sketch_curve_edge(s, pick, Some(of.as_str())).filter(|_| runs_along_edge(s, pick, of));
         let pick = edge.unwrap_or_else(|| pick.clone());
         // The edge may be picked itself too: it goes into the path once.
         let held = |x: &Sel| matches!((x, &pick), (Sel::Edge { body: a, index: i, .. }, Sel::Edge { body: b, index: j, .. }) if a == b && i == j);
