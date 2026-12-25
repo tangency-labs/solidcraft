@@ -2351,7 +2351,7 @@ impl Surface {
         };
         let again = match &first {
             Err(refused) => super::boundary_moves::unproved_move(refused),
-            Ok(d) => bends(d) != (0, 0) || (d.refined && !options.combined_error),
+            Ok(d) => bends(d) != (0, 0) || d.refined,
         };
         #[cfg(test)]
         let again = again && !super::p2::REFUSE_RETRACE.get();
@@ -2381,7 +2381,14 @@ impl Surface {
             (Ok(a), Ok(b)) if a.uv_curves.len() != b.uv_curves.len() => false,
             (Ok(a), Ok(b)) => match bends(b).cmp(&bends(a)) {
                 Ordering::Less => true,
-                Ordering::Equal if a.refined && !options.combined_error => {
+                // One tolerance for both errors: the refinement is only for a trace that
+                // passes it. Where the trace from before already fits, its spans are kept
+                // whole, and so are the directions in which its faces leave the edge.
+                Ordering::Equal if a.refined && options.combined_error => {
+                    projection_gap(b.max_drop_to_surf, b.max_approx_dev)
+                        .is_some_and(|g| g <= approx_tol_3d)
+                }
+                Ordering::Equal if a.refined => {
                     // (a gap that cannot be measured leaves the first answer)
                     let gap = |d: &DropCurveOut| match largest_gap(k, self, curve, &d.uv_curves) {
                         Err(e) if !e.is_cancelled() => Ok(f64::INFINITY),
@@ -3787,9 +3794,16 @@ impl Surface {
                                 }
                                 // (not upstream: a span whose image is proved off the curve fails,
                                 // however short, see `span_proved_off`)
+                                // (the search is long, and only a proved miss counts: where the
+                                // measured gap is at most half the tolerance it is not made)
+                                let room = || {
+                                    projection_gap(normal, acc.max_approx_dev)
+                                        .is_some_and(|g| g <= 0.5 * approx_tol_3d)
+                                };
                                 if span_passes
                                     && combined_error
                                     && normal <= approx_tol_3d
+                                    && !room()
                                     && span_exceeds_budget(
                                         k,
                                         this,

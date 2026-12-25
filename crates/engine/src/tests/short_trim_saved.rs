@@ -125,7 +125,7 @@ fn a_tool_turned_almost_through_its_axis_is_joined() {
 /// Turned tools with a wall whose short trims are proved by no trace, so that the base tracer makes them.
 /// At height z the tool reaches the radius r over the angle `2 acos(x / r)`, x the least of its section
 /// with that radius, and the sweep over the turn's angle more: the volumes are that integrated over r and z
-/// (to 1e-5), and for the box `h (l w + θ (x₁² + y₁² − x₀² − y₀²) / 2)`.
+/// (its error falls as the step; extrapolated to 1e-6), and for the box `h (l w + θ (x₁² + y₁² − x₀² − y₀²) / 2)`.
 #[test]
 fn a_turned_tool_with_unproved_trims_is_joined() {
     let cone = |base: Value, axis: Value, radius: f64, top: f64, height: f64| {
@@ -136,10 +136,10 @@ fn a_turned_tool_with_unproved_trims_is_joined() {
     };
     let tilted = cone(json!([19.1613, -1e-10, 0]), json!([0.982082923, 0, 0.188449284]), 3.1594, 2.3237387, 5.3052);
     let got = swept(tilted, "51.9334 deg", json!([0, 0, 1e6]));
-    assert!(rel(got, 704.956) < 3e-4, "the tilted cone: {got}");
+    assert!(rel(got, 705.025) < 1e-5, "the tilted cone: {got}");
     let level = cone(json!([5.2683, 1e-7, 0]), json!([1, 0, 0]), 3.0, 1.4373, 2.8553);
     let got = swept(level, "-73.2712 deg", json!([0, 0, 1000]));
-    assert!(rel(got, 154.6766) < 3e-4, "the level cone: {got}");
+    assert!(rel(got, 154.6978) < 1e-5, "the level cone: {got}");
     let long = cone(
         json!([13.100110795490599, 9.900787537538938e-11, 1.507599648469375]),
         json!([0.9711140843097019, 0, 0.23861566431256992]),
@@ -148,13 +148,26 @@ fn a_turned_tool_with_unproved_trims_is_joined() {
         8.16879374787558,
     );
     let got = swept(long, "126.42 deg", json!([0, 0, 0]));
-    assert!(rel(got, 948.1638) < 3e-4, "the long cone: {got}");
+    assert!(rel(got, 948.572) < 1e-5, "the long cone: {got}");
     let block = (
         "solid.box",
         json!({"corner": [15.772479398299465, 7.630778127093308e-9, 0], "length": 7.730037942845403, "width": 3.041070919025058, "height": 3.6653459764470417, "operation": "new_body", "body_name": "T"}),
     );
     let got = swept(block, "-194.02 deg", json!([0, 0, 1e6]));
     assert!(rel(got, 2027.6684910) < 1e-6, "the box: {got}");
+}
+
+/// A box across the plane through the axis, turned by 92°. Its far side bulges over
+/// `r₂² acos(x₁ / r₂) − x₁ d`, `r₂² = x₁² + d²`, d the nearer of its two sides: the volume is
+/// `h (l w + that + θ (x₁² + y₁² − x₀²) / 2)`.
+#[test]
+fn a_box_turned_across_its_axis_plane_keeps_its_faces_in_order() {
+    let block = (
+        "solid.box",
+        json!({"corner": [19.627, -1.1774, -1.3683], "length": 2.8002, "width": 2.7366, "height": 2.7366, "operation": "new_body", "body_name": "T"}),
+    );
+    let got = swept(block, "-92.2109 deg", json!([0, 0, 1e6]));
+    assert!(rel(got, 285.7789385) < 1e-6, "{got}");
 }
 
 /// `shell-of-block-lofted-to-circle-0.70.0.sc`, saved by SolidCraft 0.70.0: the part of
