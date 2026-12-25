@@ -1193,7 +1193,7 @@ const TRIM_OTHER_KEEPS: usize = 4;
 
 /// What Trim projects sketch curves along: `curves.direction` left out, `face_normal`, or the axis
 /// or edge picked in the Direction box.
-const TRIM_PROJECT: [&str; 3] = ["ui.trim_project_sketch", "ui.trim_project_surface", "Direction"];
+const TRIM_PROJECT: [&str; 3] = ["ui.trim_project_sketch", "ui.trim_project_surface", "ui.direction"];
 const TRIM_ALONG_DIRECTION: usize = 2;
 /// The pick box Project along: Direction shows.
 pub(crate) const TRIM_DIRECTION: &str = "Direction";

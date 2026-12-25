@@ -4974,7 +4974,7 @@ fn trim_dialog_chooses_what_its_curves_are_projected_along() {
     assert_eq!(trim_direction_sent(&h), Ok(Some(json!("face_normal"))));
     assert!(!shown("dialog:field:Direction"));
 
-    choose(&mut h, "Direction");
+    choose(&mut h, "ui.direction");
     assert!(shown("dialog:field:Direction"));
     assert_eq!(crate::scenario::count_of("dialog:unplaced_picks"), Some(0.0));
     assert_eq!(trim_direction_sent(&h), Err(solidcraft_ui_text::tr_by_id("ui.split_face_direction_pick").to_string()));
@@ -4992,7 +4992,7 @@ fn trim_dialog_chooses_what_its_curves_are_projected_along() {
     choose(&mut h, "ui.trim_project_sketch");
     assert!(!shown("dialog:field:Direction"));
     assert_eq!(trim_direction_sent(&h), Ok(None));
-    choose(&mut h, "Direction");
+    choose(&mut h, "ui.direction");
     assert_eq!(trim_direction_sent(&h), Ok(Some(json!([0.0, 0.0, 1.0]))));
 
     let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
