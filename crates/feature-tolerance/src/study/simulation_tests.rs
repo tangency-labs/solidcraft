@@ -336,6 +336,19 @@ fn a_drifting_mean_is_not_simulated() {
     assert!(said.starts_with("row 2 `Insert`: nobody knows how often its mean is where in its drift"), "{said}");
 }
 
+/// `x - x + y` never draws `x`, so its drift is in nobody's way.
+#[test]
+fn a_drift_that_cancels_is_simulated() {
+    let with = |drift| {
+        let mut study = gap(Requirement { min: Some(29.4), max: Some(29.8) });
+        study.variables[0].drift = drift;
+        let terms = [(0, 1.0), (0, -1.0), (1, 1.0)].map(|(variable, coefficient)| Term { variable, coefficient }).to_vec();
+        study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+        simulate(&study, &Plan { trials: 2_000, ..Plan::new(7) }, NEVER)
+    };
+    assert_eq!(with(Drift::Limit(0.1)).unwrap(), with(Drift::None).unwrap());
+}
+
 /// An effect draws by its name: its place changes nothing, and a variable of the same name has
 /// other values. Were both the same, the effect and the housing's own part would add up straight.
 #[test]
