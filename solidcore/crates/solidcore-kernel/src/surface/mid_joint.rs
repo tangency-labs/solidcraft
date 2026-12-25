@@ -1656,17 +1656,22 @@ fn read_sheet(
     for i in 0..count {
         let (a, b) = (corner(i)?, corner(i + 1)?);
         // A curved side is never an edge on the line; where it crosses the line is read along it,
-        // by the same rule as below: a place within the zone counts with the side below.
+        // by the same rule as below: an end within the zone counts with the side below, and the
+        // curve crosses there. Between its ends it crosses midway from where it was last clear of
+        // the line to where it next is on the other side, the same place read from either side.
         if let Some(curved) = s.curves.iter().find(|c| c.side == i) {
             let run = stretches(curved, point, along, across, zone).ok_or(UNREAD_CURVE)?;
             let above = |p: Point3| p.distance_along(point, across) > zone;
             let mut was = above(a);
-            for r in run {
+            let start = a.distance_along(point, along);
+            let mut left = (off_line(a) > zone).then_some(start);
+            for r in run.iter().filter(|r| r.band != Band::On) {
                 let now = r.band == Band::Above;
                 if now != was {
-                    crossings.push(r.from);
+                    crossings.push(left.map_or(start, |l| 0.5 * (l + r.from)));
                 }
                 was = now;
+                left = Some(r.to);
             }
             if above(b) != was {
                 crossings.push(b.distance_along(point, along));
@@ -2761,6 +2766,61 @@ mod tests {
                 (got[0].ends[0] - v(0.0, y, 0.0)).length() < 1e-4
                     && (got[0].ends[1] - v(to, y, 0.0)).length() < 1e-4,
                 "{y}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_round_that_touches_a_joint_line_leaves_it_where_it_touches() {
+        // A floor in z = 0 whose edge from (0, 0) to (10, 0) lies on the line y = 0 and runs on into
+        // a round of radius 5 about (10, -5), down to (15, -5): the two touch at x = 10, and the
+        // floor lies on both sides of the line from there to x = 20. A rib stands on that length: a
+        // T from x = 10 to 20, whichever way the floor faces.
+        let k = kernel();
+        let quarter = TAU / 4.0;
+        let floor = [
+            v(0.0, 0.0, 0.0),
+            v(10.0, 0.0, 0.0),
+            v(15.0, -5.0, 0.0),
+            v(15.0, -10.0, 0.0),
+            v(20.0, -10.0, 0.0),
+            v(20.0, 10.0, 0.0),
+            v(0.0, 10.0, 0.0),
+        ];
+        let bend = [round(1, (10.0, -5.0), 5.0, quarter, -quarter)];
+        let rib = quad(
+            v(10.0, 0.0, 0.0),
+            v(20.0, 0.0, 0.0),
+            v(20.0, 0.0, 8.0),
+            v(10.0, 0.0, 8.0),
+        );
+        for up in [1.0, -1.0] {
+            let sheets = [
+                SheetOnPlane {
+                    corners: &floor,
+                    curves: &bend,
+                    plane: plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, up)),
+                },
+                SheetOnPlane {
+                    corners: &rib,
+                    curves: &[],
+                    plane: plane(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0)),
+                },
+            ];
+            let line = Line3 {
+                point: v(0.0, 0.0, 0.0),
+                direction: v(1.0, 0.0, 0.0),
+            };
+            let meeting = Meeting {
+                line,
+                sheets: vec![0, 1],
+            };
+            let got = joint_lines(&k, &sheets, &[meeting]).unwrap();
+            assert_eq!(got.len(), 1, "{up}: {got:?}");
+            assert_eq!(got[0].meet, WallsMeet::Tee, "{up}");
+            assert!(
+                ends_are(&got[0], v(10.0, 0.0, 0.0), v(20.0, 0.0, 0.0)),
+                "{up}: {got:?}"
             );
         }
     }
