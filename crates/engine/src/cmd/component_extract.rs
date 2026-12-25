@@ -452,8 +452,8 @@ fn linked_rename(old: &ModelState, old_bodies: &[&ModelBody], new: &[&ModelBody]
 }
 
 /// The features of the design that pick faces and edges of the linked bodies, and its named
-/// selections and kept measurements of them, name them as the history that now builds the bodies does: the Import
-/// feature's face names (`F<import>:link:...`) do not exist once it is gone.
+/// selections and kept measurements of them, name them as the history that now builds the bodies
+/// does: the Import feature's face names (`F<import>:link:...`) do not exist once it is gone.
 fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodies: &[&ModelBody], ids: &BTreeSet<u64>) {
     let state = next.model.state();
     let now: Vec<&ModelBody> = state.bodies.iter().filter(|b| ids.contains(&b.feature)).collect();
