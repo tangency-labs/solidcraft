@@ -1,0 +1,64 @@
+use super::*;
+use solidcraft_derive::json;
+
+/// The area between a circle of radius `r` and a straight line of length `d` across it.
+fn sliver(r: f64, d: f64) -> f64 {
+    let t = 2.0 * (d / (2.0 * r)).det_asin();
+    r * r * (t - t.det_sin()) / 2.0
+}
+
+/// #40686: chamfers on the edge of a flat on a shaft that fit, and which were refused or built at
+/// another size with no message. The chamfer is one flat between its two ends, so it takes off the
+/// triangle between those and the edge, and the shaft's bulge past the line from the edge to the end
+/// on it. The shaft has radius `r` and its middle `c` past the flat; the flat has the first distance.
+#[test]
+fn a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked() {
+    // where the line at `angle` to the flat, from `d` along it, comes out of the shaft
+    let meets = |r: f64, c: f64, d: f64, angle: f64| {
+        let x = (r * r - c * c).sqrt();
+        let (from, dir) = ((x - d, -c), (angle.det_cos(), -angle.det_sin()));
+        let half = from.0 * dir.0 + from.1 * dir.1;
+        let l = -half + (half * half - from.0 * from.0 - from.1 * from.1 + r * r).sqrt();
+        (from.0 + l * dir.0 - x).det_hypot(l * dir.1)
+    };
+    let half_right = 45f64.to_radians();
+    let cases: [(f64, f64, Value, f64, f64); 4] = [
+        (2.182, 0.973, json!({"distance": 0.359, "distance2": 1.124}), 0.359, 1.124),
+        (7.883, 0.258, json!({"distance": 8.027, "distance2": 13.801}), 8.027, 13.801),
+        (4.229, -2.356, json!({"distance": 4.761, "distance2": 1.843}), 4.761, 1.843),
+        (4.229, -2.356, json!({"distance": 4.761, "angle": "45 deg"}), 4.761, meets(4.229, -2.356, 4.761, half_right)),
+    ];
+    for (r, c, sizes, flat, round) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, c, 0], "axis": [0, 0, 1], "radius": r, "height": 10, "operation": "new"}));
+        run(&mut s, "solid.box", json!({"corner": [-25, 0, -1], "length": 50, "width": 25, "height": 12, "operation": "cut"}));
+        let before = volume(&mut s);
+        let mut asked = sizes.clone();
+        asked["edges"] = json!([[(r * r - c * c).sqrt(), 0, 5]]);
+        run(&mut s, "solid.chamfer", asked);
+        let cut = before - volume(&mut s);
+        let between = (c / r).det_acos() - (round / (2.0 * r)).det_asin();
+        let want = 10.0 * (flat * round * between.det_sin() / 2.0 + sliver(r, round));
+        assert!((cut - want).abs() < 1e-4, "{r}, {c}, {sizes}: {cut} against {want}");
+    }
+}
+
+/// The same on the edge of a round bite of radius `q`, `d` from the middle of a bar of radius `r`:
+/// there the bite's hollow is missing from the triangle. The bar's wall is in two faces, split
+/// beside the edge.
+#[test]
+fn a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked() {
+    for (r, q, d, first, second) in [(7.54f64, 5.737, 6.63, 5.008f64, 0.78f64), (4.859, 2.823, 3.054, 3.617, 0.515)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 10, "operation": "new"}));
+        run(&mut s, "solid.cylinder", json!({"base": [d, 0, -1], "axis": [0, 0, 1], "radius": q, "height": 12, "operation": "cut"}));
+        let x: f64 = (d * d + r * r - q * q) / (2.0 * d);
+        let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges": [[x, (r * r - x * x).sqrt(), 5]], "distance": first, "distance2": second}));
+        let cut = before - volume(&mut s);
+        let wedge = ((r * r + q * q - d * d) / (2.0 * r * q)).det_acos();
+        let between = wedge - (first / (2.0 * r)).det_asin() + (second / (2.0 * q)).det_asin();
+        let want = 10.0 * (first * second * between.det_sin() / 2.0 + sliver(r, first) - sliver(q, second));
+        assert!((cut - want).abs() < 1e-4, "{r}, {q}, {d}: {cut} against {want}");
+    }
+}

@@ -370,7 +370,7 @@ pub(crate) struct Cut {
 /// `kappa` (as [`offsets`]), as the line between its two ends. A chamfer can have its ends on both
 /// faces and still have no offsets: the normals at its ends meet past the centre of a face, or
 /// where the straight section has no setbacks. `None` where the size has no ends on the faces'
-/// curves, or where the line between them runs through a face.
+/// curves, where the line between them runs through a face, or where it passes outside the edge.
 ///
 /// # Errors
 ///
@@ -393,6 +393,11 @@ pub(crate) fn cut(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<Opti
     let line = sub(q, p);
     let length = dot(line, line).sqrt();
     if !(length > 0.0 && length.is_finite() && clear(&a, p, fa, q) && clear(&b, q, fb, p)) {
+        return Ok(None);
+    }
+    // The edge is off the line, on the side of what is cut: beside a thin wedge the line can pass
+    // outside the edge and leave the corner standing.
+    if !(cross(p, q) > 1e-9 * length * length) {
         return Ok(None);
     }
     let middle = scale(add(p, q), 0.5);
@@ -969,5 +974,60 @@ mod tests {
             let got = beside_a_cone(at, inward, down, &narrowing(), size);
             assert_eq!(got, None, "{size:?}");
         }
+    }
+
+    /// A chamfer has its ends at the asked distances whether or not it has offsets.
+    #[test]
+    fn a_chamfer_with_no_offsets_still_has_its_ends_where_asked() {
+        // a flat 0.973 from the middle of a shaft of radius 2.182
+        let (radius, off) = (2.182_f64, 0.973_f64);
+        let wedge = det::acos(off / radius);
+        let size = ChamferSize::Distances([0.359, 1.124]);
+        let kappa = [0.0, 1.0 / radius];
+        assert!(matches!(
+            offsets(wedge, kappa, size).unwrap(),
+            Section::NoChamfer(_)
+        ));
+        let made = cut(wedge, kappa, size).unwrap().unwrap();
+        assert!(!made.held);
+        for (foot, d) in made.feet.into_iter().zip([0.359, 1.124]) {
+            assert!(
+                close(det::hypot(foot[0], foot[1]), d),
+                "{foot:?} against {d}"
+            );
+        }
+        // the shaft's end is on its circle
+        let [x, y] = made.feet[1];
+        let m = [det::sin(wedge), -det::cos(wedge)];
+        assert!(close(
+            det::hypot(x - radius * m[0], y - radius * m[1]),
+            radius
+        ));
+        // the point inside is between the flat and the chamfer's line
+        assert!(made.inside[1] > 0.0);
+    }
+
+    /// No cut where there is no such chamfer: a distance wider than the circle, a line that misses
+    /// the other face, one that runs through a face, and one that passes outside the edge (a thin
+    /// crescent, radii 7.618 and 6.81, 4.391 apart, chamfered 9.522 by 0.857).
+    #[test]
+    fn a_size_that_does_not_exist_has_no_cut() {
+        let right = 0.5 * crate::math::PI;
+        let none = |wedge, kappa, size| cut(wedge, kappa, size).unwrap().is_none();
+        assert!(none(right, [1.0, 0.0], ChamferSize::Distances([2.1, 1.0])));
+        assert!(none(
+            101.54_f64.to_radians(),
+            [-0.5, -0.2],
+            ChamferSize::DistanceAngle {
+                distance: 3.0,
+                angle: 45.0_f64.to_radians(),
+            }
+        ));
+        assert!(none(right, [-1.0, 0.0], ChamferSize::Distances([1.0, 0.1])));
+        assert!(none(
+            34.868_607_f64.to_radians(),
+            [1.0 / 7.618, -1.0 / 6.81],
+            ChamferSize::Distances([9.522, 0.857])
+        ));
     }
 }
