@@ -859,6 +859,7 @@ where
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
         let trying = k.trying_size;
+        let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
@@ -908,6 +909,7 @@ where
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
                     wk.trying_size = trying;
+                    wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
@@ -1458,6 +1460,7 @@ fn run_work(
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
     k.trying_size = TRYING_SIZES.with(Cell::get);
+    k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.

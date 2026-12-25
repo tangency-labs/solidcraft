@@ -122,6 +122,25 @@ pub(crate) fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::Mod
         .map(|(_, b)| b)
 }
 
+/// Why no face of `bodies` was found at `at` ([`face_near`]): a mesh body is there, which has no
+/// faces and is named with the way on (#38985), or there is nothing.
+pub(super) fn no_face_near<'a>(cmd: &str, bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>, at: Vec3) -> crate::EngineError {
+    use solidcraft_doc::appearance::{nearest_face, pick_tolerance};
+    let mesh = bodies
+        .filter(|b| b.body.is_mesh())
+        .filter_map(|b| nearest_face(b, at).filter(|(d, _)| *d <= pick_tolerance(b)).map(|(d, _)| (d, b)))
+        .min_by(|x, y| x.0.total_cmp(&y.0));
+    match mesh {
+        Some((_, b)) => mesh_has_no_faces(cmd, &b.name),
+        None => bad(cmd, format!("no face of a shown body at [{}, {}, {}]", at.x, at.y, at.z)),
+    }
+}
+
+/// The refusal of a face picked on the mesh body `name`.
+pub(super) fn mesh_has_no_faces(cmd: &str, name: &str) -> crate::EngineError {
+    bad(cmd, format!("`{name}` is a mesh body, which has no faces to edit; use Convert Mesh on it first"))
+}
+
 /// `surface.rebuild`: the picked faces of one body rebuilt to `degree` and `spans` within
 /// `tolerance`.
 fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
@@ -158,8 +177,8 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
                 let nth = faces.iter().take(i).filter(|f| matches!(f, RebuildFace::Point(p) if p == at)).count();
                 let picked = crate::frames::picked_world(*at, nth);
                 let seen = picked.unwrap_or(*at);
-                let b = face_near(world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name)), seen)
-                    .ok_or_else(|| bad(cmd, format!("no face of a shown body at [{}, {}, {}]", seen.x, seen.y, seen.z)))?;
+                let shown = || world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name));
+                let b = face_near(shown(), seen).ok_or_else(|| no_face_near(cmd, shown(), seen))?;
                 let own = match picked {
                     Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
                     None => *at,
