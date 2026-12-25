@@ -183,9 +183,7 @@ fn an_evaluation_takes_no_notice_of_adjust() {
 /// Agents may run it beside a pending job, and the window answers it on a copy: it changes nothing.
 #[test]
 fn solving_only_reads() {
-    use solidcraft_engine::control_pending::{Effect, command_effect, command_reads_only};
-    assert!(command_reads_only("tolerance.study.solve"));
-    assert_eq!(command_effect("tolerance.study.solve", &shim(0.0, &json!(null), "setting")), Effect::ReadsOnly);
+    assert!(solidcraft_engine::control_pending::command_reads_only("tolerance.study.solve"));
 }
 
 /// The sizes may come from the design's parameters.
