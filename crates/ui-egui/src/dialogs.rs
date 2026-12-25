@@ -1051,6 +1051,8 @@ pub struct Dialog {
     revolve_second_angle: Option<String>,
     mode_drafts: ModeDrafts,
     saved_section_draft: dense::SavedSectionDraft,
+    /// The list of kept measurements in the Measure window.
+    pub(crate) kept_measurements: crate::kept_measurements::Draft,
     pub(crate) boundary_groups: crate::boundary_curves::Groups,
     pub(crate) personal_presets: Option<Box<crate::tool_form::presets::PersonalState>>,
     pub(crate) standard_sheet_rules: Option<Box<crate::sheet_rule_library::PanelState>>,
@@ -1584,6 +1586,7 @@ impl Dialog {
             revolve_second_angle: None,
             mode_drafts: ModeDrafts::default(),
             saved_section_draft: Default::default(),
+            kept_measurements: Default::default(),
             boundary_groups: Default::default(),
             personal_presets: None,
             standard_sheet_rules: None,
