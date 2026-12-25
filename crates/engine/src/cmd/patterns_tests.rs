@@ -12999,6 +12999,93 @@ fn align_before_a_fold_pattern_in_z_keeps_the_copy_on_the_sheet() {
     pattern_aligned_fold(0.0, 50.0);
 }
 
+fn copy_on_translated_part(s: &mut Session, align_first: bool, command: &str, params: Value) {
+    let align = |s: &mut Session| run(s, "solid.align", json!({"bodies": ["Part"], "from": [0, 0, 0], "to": [10, 0, 0]}));
+    if align_first {
+        align(s);
+    }
+    let copy = run(s, command, params);
+    assert!(copy["warning"].is_null(), "{copy}");
+    if !align_first {
+        align(s);
+    }
+}
+
+/// Compare the same part with Align before and after the feature copy. A misplaced
+/// bend or through cut can leave the volume unchanged.
+fn check_copy_after_align(build: impl Fn(bool) -> Session) -> solidcraft_kernel::BodyMeasure {
+    let measure = |align_first| {
+        let s = build(align_first);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let part = state.body("Part").unwrap();
+        assert!(part.is_closed());
+        part.measure().unwrap()
+    };
+    let control = measure(false);
+    let aligned = measure(true);
+    assert!((aligned.volume - control.volume).abs() < 1e-6, "{} vs {}", aligned.volume, control.volume);
+    for (got, want) in [(aligned.bbox.min, control.bbox.min), (aligned.bbox.max, control.bbox.max), (aligned.centroid, control.centroid)] {
+        assert!(got.dist(want) < 1e-6, "{got:?} vs {want:?}");
+    }
+    aligned
+}
+
+/// #40529. Mirror the fold at x=30 across YZ, or translate both the fold and
+/// the mirror plane by 10 mm first. Either way the bends end up at x=-20 and 40.
+#[test]
+fn align_before_a_fold_mirror_keeps_the_bends_symmetric() {
+    let m = check_copy_after_align(|align_first| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -30], "p1": [50, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Part"}));
+        run(
+            &mut s,
+            "sheet.fold",
+            json!({"points": [[30, -30, 0], [30, 30, 0]], "angle": 90, "position": "centerline", "fixed": [0, 0, 0], "name": "Fold1"}),
+        );
+        let plane = if align_first { json!({"origin": [10, 0, 0], "normal": [1, 0, 0]}) } else { json!("YZ") };
+        copy_on_translated_part(&mut s, align_first, "solid.mirror", json!({"features": ["Fold1"], "plane": plane}));
+        let flat = run(&mut s, "sheet.flat_pattern", json!({}));
+        assert_eq!(flat["bends"].as_array().unwrap().len(), 2, "{flat}");
+        s
+    });
+    assert!((m.centroid.x - 10.0).abs() < 1e-6, "{:?}", m.centroid);
+}
+
+/// Adapted from #40601. The translated cuts belong at x=30 and 50. Drill a
+/// separate hole at x=95 after both operations in either order.
+#[test]
+fn align_before_a_cylinder_cut_pattern_keeps_the_copy_in_place_after_drilling() {
+    let m = check_copy_after_align(|align_first| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Blank", "distance": 10, "body_name": "Part"}));
+        let cut = run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 6, "height": 10, "base": [20, 20, 0], "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Source"}),
+        );
+        assert!(cut["warning"].is_null(), "{cut}");
+        let pattern = json!({"features": ["Source"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20});
+        copy_on_translated_part(&mut s, align_first, "solid.pattern.rectangular", pattern);
+        let drill = run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 5, "height": 30, "base": [95, 30, -10], "axis": "Z", "operation": "cut", "targets": ["Part"]}),
+        );
+        assert!(drill["warning"].is_null(), "{drill}");
+        s
+    });
+    // Two R3 cuts and one R2.5 drill through 10 mm of stock.
+    let expected = 60_000.0 - PI * 10.0 * (2.0 * 3.0 * 3.0 + 2.5 * 2.5);
+    assert!((m.volume - expected).abs() < 1e-6, "{} vs {expected}", m.volume);
+}
+
 /// The 0.72.0 CLI left the copy at x=55 while the seed moved to x=45. Both parts have
 /// the same volume, so the opening comparison must notice their different shapes.
 #[test]
