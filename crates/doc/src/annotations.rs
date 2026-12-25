@@ -174,6 +174,8 @@ pub struct LeaderEnd {
     /// On a face: its unit normal there, out of the material (a surface body's: to the side the face
     /// faces). None on an edge, on a face not found, and where a face has none, as at a cone's tip.
     pub normal: Option<Vec3>,
+    /// On a face that is found: its index in its body.
+    pub face: Option<usize>,
 }
 
 /// A datum feature on the model: the drawing datum's content, hosted on a plane.
@@ -444,11 +446,13 @@ impl Document {
         match controls {
             ModelControls::Edge { edge, along } => {
                 let (status, at) = self.edge_along(model, edge, *along);
-                (status, at.map(|at| LeaderEnd { at, normal: None }))
+                (status, at.map(|at| LeaderEnd { at, normal: None, face: None }))
             }
             ModelControls::Face { face, at } => match self.point_on_face(model, face, *at) {
                 Some(end) => (Status::Ok, Some(end)),
-                None => (Status::lost(format!("face `{}` is not found as one face", face.name)), Some(LeaderEnd { at: *at, normal: None })),
+                None => {
+                    (Status::lost(format!("face `{}` is not found as one face", face.name)), Some(LeaderEnd { at: *at, normal: None, face: None }))
+                }
             },
             ModelControls::Dimension { constraint } => {
                 if plane.sketch.constraints.iter().any(|c| &c.id == constraint) {
