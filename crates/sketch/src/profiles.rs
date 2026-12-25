@@ -4101,7 +4101,10 @@ fn partial_overlap(a: Seg2, b: Seg2, end_tol: f64, carrier_tol: f64) -> Option<(
         (a, b),
         (Seg2::Line { .. }, Seg2::Line { .. })
             | (Seg2::Arc { .. }, Seg2::Arc { .. })
-            | (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }, Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. })
+            | (
+                Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. },
+                Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. }
+            )
     );
     if !same_family {
         return None;
@@ -5806,6 +5809,36 @@ mod tests {
         let wavy = solidcraft_geom::bezier(&pts).unwrap();
         assert!(wavy.point_at(0.125).y.abs() > 5.0 * MERGE_TOL, "bulge at 0.125: {:?}", wavy.point_at(0.125));
         assert!(partial_overlap(straight, wavy.reversed(), ENDPOINT_JOIN_TOL, MERGE_TOL).is_none());
+    }
+
+    /// #34064: two regions side by side along one weighted cubic (the issue's: weights 1, 2, 2, 1),
+    /// the upper one from its start to t = 0.7 and the lower one from its end back to t = 0.3, merge
+    /// into one: the stretch they share cancels, as on a plain cubic, and the areas add up.
+    #[test]
+    fn merging_regions_cancels_a_staggered_overlap_of_a_rational_piece() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        let given = [((0.0, 0.0), 1.0), ((10.0, 10.0), 2.0), ((20.0, 10.0), 2.0), ((30.0, 0.0), 1.0)];
+        for ((slot, weight), ((x, y), k)) in p.iter_mut().zip(w.iter_mut()).zip(given) {
+            (*slot, *weight) = (Vec2::new(x, y), k);
+        }
+        let c = Seg2::Rational { n: 3, p, w };
+        // Beside `along`, from its end out to the level `y` and back to its start.
+        let beside = |along: Seg2, y: f64| {
+            let (a, b) = (along.start(), along.end());
+            let corners = [b, Vec2::new(b.x, y), Vec2::new(a.x, y), a];
+            let lines = corners.windows(2).map(|q| Seg2::Line { a: q[0], b: q[1] });
+            Region2 { outer: Loop2 { segs: std::iter::once(along).chain(lines).collect() }, holes: Vec::new() }
+        };
+        let above = beside(exact_part(c, 0.0, 0.7), 20.0);
+        let below = beside(exact_part(c, 0.3, 1.0).reversed(), -10.0);
+        let want = above.area() + below.area();
+        let merged = merge_regions(&[above, below]);
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert!((merged[0].area() - want).abs() < 1e-6, "got {}, want {want}", merged[0].area());
+        assert!(merged[0].outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-6));
+        let left = merged[0].outer.segs.iter().filter(|s| matches!(s, Seg2::Rational { .. })).count();
+        assert_eq!(left, 2, "the two ends of the curve, not the stretch between: {merged:?}");
     }
 
     /// #11924: the reporter's sketch: a circle and an arc drawn almost on it (its centre 1.4 micron

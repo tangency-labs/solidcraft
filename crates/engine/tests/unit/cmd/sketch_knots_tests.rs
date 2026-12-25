@@ -523,6 +523,11 @@ fn breaking_a_weighted_cubic_beside_a_conic_keeps_its_weight_ratio() {
 /// A closed drop as a DXF SPLINE of degree 3 on XY, in the finished sketch "S": from (0, 0) back to
 /// it over `knots`, with `weights` (none: a plain spline).
 fn insert_drop(s: &mut Session, knots: &[f64], points: &[[f64; 2]], weights: &[f64]) {
+    insert_drop_on(s, "XY", knots, points, weights);
+}
+
+/// [`insert_drop`] on another plane.
+fn insert_drop_on(s: &mut Session, plane: &str, knots: &[f64], points: &[[f64; 2]], weights: &[f64]) {
     let flags = if weights.is_empty() { 0 } else { 4 };
     let mut dxf = format!("0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n{flags}\n71\n3\n72\n{}\n73\n{}\n", knots.len(), points.len());
     for knot in knots {
@@ -535,7 +540,7 @@ fn insert_drop(s: &mut Session, knots: &[f64], points: &[[f64; 2]], weights: &[f
         dxf += &format!("10\n{x}\n20\n{y}\n30\n0\n");
     }
     dxf += "0\nENDSEC\n0\nEOF\n";
-    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.create", json!({"plane": plane, "name": "S"}));
     run(s, "sketch.insert_dxf", json!({"text": dxf}));
     run(s, "sketch.finish", json!({}));
 }
@@ -546,37 +551,101 @@ fn insert_weighted_drop(s: &mut Session) {
     insert_drop(s, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &points, &[1.0, 2.0, 2.0, 1.0]);
 }
 
-/// #34064 (review): a weighted spline of one knot span that ends where it starts is two pieces of
-/// the profile, so it cuts a sheet, where a loop of one segment is refused: 2 mm deep into a
-/// 60 × 60 one. As 24 chords it cut one too. A converted body takes the default rule's 2.5 mm, from
-/// z = 2 down, so the cut from z = 0 to 2 is a pocket with a floor. The drop's area is
-/// `(4800/7)(3 − 4J)`, `J = (2/√21) ln((5 + √21)/2)`, derived at the sketch's
-/// `a_closed_weighted_span_is_two_pieces`.
+/// The weighted drop's area, `(4800/7)(3 − 4J)`, `J = (2/√21) ln((5 + √21)/2)`, derived at the
+/// sketch's `a_closed_weighted_span_is_two_pieces`.
+fn weighted_drop_area() -> f64 {
+    let r = 21f64.sqrt();
+    4800.0 / 7.0 * (3.0 - 8.0 / r * ((5.0 + r) / 2.0).det_ln())
+}
+
+/// The drop of the same controls without weights. With `u = t(1 − t)` it is `x = 60 u u'`, `y = 60 u`,
+/// so `x dy − y dx = 7200 u² dt`, and its area is `3600 ∫ t²(1 − t)² dt = 3600/30 = 120`.
+fn insert_plain_drop(s: &mut Session) {
+    let points = [[0.0, 0.0], [20.0, 20.0], [-20.0, 20.0], [0.0, 0.0]];
+    insert_drop(s, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &points, &[]);
+}
+
+/// #34064 (review): a closed spline of one knot span cuts a sheet, weighted or plain: 2 mm deep
+/// into a 60 × 60 one. The cut's floor is bounded by one closed edge, read back as two pieces of a
+/// profile, no segment of which ends where it starts. As 24 chords the weighted one cut too; the
+/// plain one was refused. A converted body takes the default rule's 2.5 mm, from z = 2 down, so the
+/// cut from z = 0 to 2 is a pocket with a floor: 9 faces with the two walls.
 #[test]
 fn a_closed_weighted_span_cuts_a_sheet() {
-    let r = 21f64.sqrt();
-    let area = 4800.0 / 7.0 * (3.0 - 8.0 / r * ((5.0 + r) / 2.0).det_ln());
-    let mut s = crate::session();
-    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 2, "body_name": "Plate"}));
-    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [0, -15, 2]}));
-    insert_weighted_drop(&mut s);
-    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 2, "operation": "cut"}));
-    let state = s.model.state();
-    assert_eq!(state.bodies.len(), 1);
-    let body = &state.bodies[0].body;
-    let volume = solidcraft_kernel::measure(body).unwrap().volume;
-    let want = 2.5 * 3600.0 - 2.0 * area;
-    assert!((volume - want).abs() < 1e-6 * want, "volume {volume}, closed form {want}");
-    assert_eq!(body.face_count(), 9);
+    let drops: [(fn(&mut Session), f64); 2] = [(insert_weighted_drop, weighted_drop_area()), (insert_plain_drop, 120.0)];
+    for (insert, area) in drops {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [0, -15, 2]}));
+        insert(&mut s);
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 2, "operation": "cut"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        let want = 2.5 * 3600.0 - 2.0 * area;
+        assert!((volume - want).abs() < 1e-6 * want, "volume {volume}, closed form {want}");
+        assert_eq!(body.face_count(), 9);
+    }
+}
+
+/// #34064: a half pipe (radii 20 and 22, 60 long) with a closed spline cut through it square to its
+/// axis keeps the hole when it is converted to sheet metal, weighted or plain. The hole's edge on
+/// the pipe is one closed edge that no plane holds, read as a curve through its points; for a
+/// closed edge that was no curve at all, and the plain hole was lost without a word (0.72.0: 9778.207
+/// mm³, the pipe without it). The weighted one kept its hole as 24 chords (9731.034).
+///
+/// By hand: converted, the pipe is 2.5 thick inward from 22, `(π/2)(22² − 19.5²) 60`. The hole goes
+/// through square to the pipe, so it takes `(22² − 19.5²)/2` times its area in angle and length,
+/// `|∮ asin(y/22) dz|` over the drawn curve (a third of the drop, at y = X/3, z = 20 + Y/3), summed
+/// here in 20000 steps: 47.645 and 31.468 mm³. The hole is a cubic spline through points of its edge
+/// 6 µm of sag apart; through as few as 16 of them it would hold 0.08 mm³ less.
+#[test]
+fn a_closed_spline_hole_in_a_roll_is_kept_when_it_converts() {
+    let controls = [[0.0, 0.0], [20.0, 20.0], [-20.0, 20.0], [0.0, 0.0]].map(|[x, y]: [f64; 2]| [x / 3.0, y / 3.0 + 20.0]);
+    for given in [&[1.0, 2.0, 2.0, 1.0][..], &[]] {
+        let weights: [f64; 4] = given.try_into().unwrap_or([1.0; 4]);
+        let at = |t: f64| {
+            let u = 1.0 - t;
+            let b = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            let sum = |f: &dyn Fn(usize) -> f64| (0..4).map(|i| b[i] * weights[i] * f(i)).sum::<f64>();
+            let w = sum(&|_| 1.0);
+            ((sum(&|i| controls[i][0]) / w / 22.0).det_asin(), sum(&|i| controls[i][1]) / w)
+        };
+        let n = 20000;
+        let hole: f64 = (0..n)
+            .map(|k| (at(f64::from(k) / f64::from(n)), at(f64::from(k + 1) / f64::from(n))))
+            .map(|((a, z), (b, y))| 0.5 * (a + b) * (y - z))
+            .sum();
+        let ring = 22.0 * 22.0 - 19.5 * 19.5;
+        let want = 30.0 * std::f64::consts::PI * ring - 0.5 * ring * hole.abs();
+
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+        for r in [22, 20] {
+            run(&mut s, "sketch.arc.three_point", json!({"start": [0, -r], "through": [r, 0], "end": [0, r]}));
+        }
+        for e in [-1, 1] {
+            run(&mut s, "sketch.line", json!({"points": [[0, 22 * e], [0, 20 * e]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": 60, "body_name": "Pipe"}));
+        insert_drop_on(&mut s, "YZ", &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &controls, given);
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "cut"}));
+        run(&mut s, "sheet.convert", json!({"body": "Pipe", "face": [22, 0, 5]}));
+        let body = &s.model.state().bodies[0].body;
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - want).abs() < 0.1, "weights {given:?}: volume {volume}, by hand {want}");
+    }
 }
 
 /// #34064: a plate whose outline is one closed spline with a corner where it closes converts to
 /// sheet metal, weighted or plain. The conversion folds each smooth run of an outline as one edge,
 /// and here that run is the whole outline: one wall and two caps, one face fewer than a sewn solid
 /// needs, so 0.72.0 refused the plain one (it had the weighted one as 24 chords). That wall is two
-/// now. A converted body takes the default rule's 2.5 mm. The weighted drop's area is
-/// [`a_closed_weighted_span_cuts_a_sheet`]'s; the plain one's is 390, half the integral of
-/// x dy - y dx over its two cubic pieces.
+/// now. A converted body takes the default rule's 2.5 mm. The drops of one knot span are
+/// [`a_closed_weighted_span_cuts_a_sheet`]'s; the plain one of two spans has the area 390, half the
+/// integral of x dy - y dx over its two cubic pieces.
 #[test]
 fn a_plate_of_one_closed_spline_converts_weighted_or_plain() {
     let converted = |insert: &dyn Fn(&mut Session), area: f64| {
@@ -589,9 +658,8 @@ fn a_plate_of_one_closed_spline_converts_weighted_or_plain() {
         assert!((volume - 2.5 * area).abs() < 1e-6 * area, "volume {volume}, by hand {}", 2.5 * area);
         assert_eq!(body.face_count(), 4);
     };
-    let r = 21f64.sqrt();
-    converted(&insert_weighted_drop, 4800.0 / 7.0 * (3.0 - 8.0 / r * ((5.0 + r) / 2.0).det_ln()));
-    // Two knot spans, so two pieces, as the weighted one is.
+    converted(&insert_weighted_drop, weighted_drop_area());
+    converted(&insert_plain_drop, 120.0);
     let plain = |s: &mut Session| {
         let points = [[0.0, 0.0], [20.0, 20.0], [0.0, 30.0], [-20.0, 20.0], [0.0, 0.0]];
         insert_drop(s, &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], &points, &[]);

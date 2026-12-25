@@ -1331,16 +1331,17 @@ fn apart(qa: &[Vec2], qb: &[Vec2], margin: f64) -> bool {
 }
 
 /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline
-/// through every one of them, joined with no change of curvature.
+/// through every one of them, joined with no change of curvature. Points that end where they start
+/// (a closed edge's) have the spline too, with the corner they close in; empty only for points
+/// that are all in one place.
 pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
     let (Some(&a), Some(&b)) = (points.first(), points.last()) else {
         return Vec::new();
     };
-    let Some(d) = (b - a).normalized() else {
-        return Vec::new();
-    };
-    if points.iter().all(|p| (*p - a).cross(d).abs() <= RIP_TOL) {
-        return vec![Seg2::Line { a, b }];
+    match (b - a).normalized() {
+        Some(d) if points.iter().all(|p| (*p - a).cross(d).abs() <= RIP_TOL) => return vec![Seg2::Line { a, b }],
+        None if points.iter().all(|p| p.dist(a) <= RIP_TOL) => return Vec::new(),
+        _ => {}
     }
     let n = points.len();
     // Its way at its ends to second order: (-3 p0 + 4 p1 - p2) / 2, and the same from the end.

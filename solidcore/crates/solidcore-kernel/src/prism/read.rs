@@ -854,9 +854,9 @@ fn off_chord(pts: &[Point2]) -> f64 {
 }
 
 /// One Bézier span that is neither a line nor an arc, as the exact free-form segment it is (a
-/// polynomial Bézier, a polynomial quadratic as the conic of weight 1, a conic), its ends `a` and
-/// `b`. `None` for several spans, degrees past [`MAX_BEZIER_DEGREE`], rational spans other than
-/// conics, and control polygons within `bend_tol` of their chord.
+/// polynomial Bézier, a polynomial quadratic as the conic of weight 1, a conic, a rational Bézier),
+/// its ends `a` and `b`. `None` for several spans, degrees past [`MAX_BEZIER_DEGREE`], and control
+/// polygons within `bend_tol` of their chord.
 fn free_form(
     spans: &[Vec<H2>],
     a: Point2,
@@ -913,6 +913,38 @@ fn free_form(
                 a,
                 apex: *pts.get(1)?,
                 b,
+                w,
+            }
+        }
+        // A weighted span above degree 2: the rational piece of its points and weights, as a
+        // profile writes one (SolidCraft #34064). Read, the weights are over the largest; where
+        // the least leaves the 1e-9 a profile takes, a common factor (which leaves the curve and
+        // its parameter as they are) makes the least and the largest reciprocal.
+        (n, true) if (4..=MAX_BEZIER_DEGREE + 1).contains(&n) => {
+            let (low, top) = span.iter().fold((f64::INFINITY, 0.0f64), |(l, t), q| {
+                (l.min(q[2]), t.max(q[2]))
+            });
+            let held = |low: f64, top: f64| low > 1e-9 && top < 1e9;
+            let scale = if held(low, top) {
+                1.0
+            } else {
+                1.0 / (low * top).sqrt()
+            };
+            if !held(low * scale, top * scale) {
+                return None;
+            }
+            let mut p = [Vec2::ZERO; super::profile::MAX_BEZIER_CTRL];
+            let mut w = [0.0; super::profile::MAX_BEZIER_CTRL];
+            for ((slot, weight), (q, h)) in p.iter_mut().zip(w.iter_mut()).zip(pts.iter().zip(span))
+            {
+                *slot = *q;
+                *weight = h[2] * scale;
+            }
+            *p.first_mut()? = a;
+            *p.get_mut(n - 1)? = b;
+            Seg2::Rational {
+                n: u8::try_from(n - 1).ok()?,
+                p,
                 w,
             }
         }
