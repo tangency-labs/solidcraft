@@ -716,6 +716,45 @@ fn sheet_sided_loop<'a>(
         .collect())
 }
 
+/// Whether `pcurve`, on the side `side` of its face's box, runs up that side (towards the
+/// larger parameter); `None` for a pcurve that is no spline or runs nowhere along it.
+fn rises(pcurve: &Curve2, side: Boundary) -> Option<bool> {
+    let Curve2::Spline { points, .. } = pcurve else {
+        return None;
+    };
+    let k = match side {
+        Boundary::Left | Boundary::Right => 1,
+        Boundary::Bottom | Boundary::Top => 0,
+    };
+    let (a, b) = (points.first()?.get(k)?, points.last()?.get(k)?);
+    if a < b {
+        Some(true)
+    } else if a > b {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether each use of `face`'s loop, in the order [`sheet_sided_loop`] lists them, ends at the
+/// larger parameter of the side it runs along, as the loop runs; `None` where its pcurve does not
+/// say ([`rises`]). Read off the loop the side is read off: the face's own, or its sheet's.
+///
+/// # Errors
+/// As [`sided_loop`].
+fn uses_end_high(face: &Face, sheet: &Face, in_order: bool) -> Result<Vec<Option<bool>>> {
+    let read = if in_order || planar(face) {
+        sheet
+    } else {
+        face
+    };
+    Ok(sided_loop(read)?
+        .into_iter()
+        // a pcurve runs as its edge does, whichever way the loop runs along it
+        .map(|(u, side)| rises(&u.pcurve, side).map(|up| up == u.forward))
+        .collect())
+}
+
 /// Whether control point `(i, j)` of a `rows` by `cols` net lies on the box side `side`'s
 /// boundary row (the row its side's edge is the curve of).
 fn on_side(side: Boundary, (i, j): (usize, usize), rows: usize, cols: usize) -> bool {
@@ -1130,9 +1169,12 @@ impl Edit {
         }
     }
 
-    /// Whether the corner of the face's box where sides `a` and `b` meet moved (its net's corner
-    /// point did); `false` for two sides that do not meet.
-    fn corner_moved(&self, a: Boundary, b: Boundary) -> bool {
+    /// Whether the vertex between a use on side `a` of the face's box and the loop's next, on
+    /// another side `b`, moved: its net's corner point where the two sides meet did. Two opposite
+    /// sides meet across a side collapsed to a point, which has no edge (the third side of a flat
+    /// triangle's net): the corner is then the one `a`'s use ends at, `a_ends_high` saying
+    /// whether that is the larger parameter ([`uses_end_high`]).
+    fn corner_moved(&self, a: Boundary, b: Boundary, a_ends_high: Option<bool>) -> bool {
         let (rows, cols) = self.dims;
         let (last_i, last_j) = (rows.saturating_sub(1), cols.saturating_sub(1));
         let i = |s: Boundary| match s {
@@ -1145,7 +1187,10 @@ impl Edit {
             Boundary::Top => Some(last_j),
             Boundary::Left | Boundary::Right => None,
         };
-        let corner = i(a).or_else(|| i(b)).zip(j(a).or_else(|| j(b)));
+        let end = |last: usize| a_ends_high.map(|high| if high { last } else { 0 });
+        let row = i(a).or_else(|| i(b)).or_else(|| end(last_i));
+        let column = j(a).or_else(|| j(b)).or_else(|| end(last_j));
+        let corner = row.zip(column);
         corner.is_some_and(|c| self.corners.contains(&c))
     }
 }
@@ -1373,9 +1418,9 @@ fn splice_judged(
     }
     let edited: Vec<usize> = edits.iter().map(|e| e.face).collect();
     let mut moved_set: Vec<usize> = moved_edges.iter().map(|&(e, _, _)| e).collect();
-    // the vertices that moved: each where two sides of an edited face's box meet at a corner
-    // point of its net that moved (decided from the net, not from the vertices' coordinates,
-    // which the moved sheets give again to rounding)
+    // the vertices that moved: each where two sides of an edited face's box meet, at a corner or
+    // across a side collapsed to a point, at a corner point of its net that moved (decided from
+    // the net, not from the vertices' coordinates, which the moved sheets give again to rounding)
     let mut shifted: Vec<u32> = Vec::new();
     for edit in edits {
         let [new_face] = edit.moved.faces.as_slice() else {
@@ -1383,8 +1428,10 @@ fn splice_judged(
         };
         let old_face = body.faces.get(edit.face).ok_or(Error::Argument)?;
         let old_loop = sheet_sided_loop(old_face, new_face, edit.in_order)?;
-        for ((u, a), (_, b)) in old_loop.iter().zip(old_loop.iter().cycle().skip(1)) {
-            if a == b || !edit.corner_moved(*a, *b) {
+        let ends_high = uses_end_high(old_face, new_face, edit.in_order)?;
+        let next = old_loop.iter().cycle().skip(1);
+        for (((u, a), (_, b)), high) in old_loop.iter().zip(next).zip(ends_high) {
+            if a == b || !edit.corner_moved(*a, *b, high) {
                 continue;
             }
             let e = usize::try_from(u.edge)
