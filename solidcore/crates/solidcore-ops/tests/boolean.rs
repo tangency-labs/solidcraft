@@ -11780,18 +11780,93 @@ fn a_cone_just_touching_a_prisms_flats_cuts_every_corner() {
     }
 }
 
-/// #37653, with a flat across the direction the cone's rim starts and ends in, within the
-/// coincidence rule: the vertex there is no corner of the material, and the rim and the flat meet
-/// as they do anywhere else on the rim. A little farther off (1.05e-5 to 2.5e-5) the cone's own
-/// seam meets the flat beside that vertex as well, and the boolean is still refused.
+/// #37653, with a flat across the direction the cone's rim starts and ends in: the vertex there
+/// is no corner of the material, and the rim and the flat meet, or miss, as they do anywhere else
+/// on the rim. Past the coincidence rule (1.05e-5 to 2.5e-5) the cone's own seam also meets the
+/// flat, e / slope above the flat's edge and a hair from the vertex, and the boolean was refused:
+/// the seam is no feature of the cone either, and is turned out of the way. By hand at every gap,
+/// with all three flats e outside the rim, and with one of the others on it.
 #[test]
 #[allow(clippy::disallowed_methods)] // the angle's tangent, for the test's operand
 fn a_cone_just_touching_a_flat_at_its_rims_start_cuts_every_corner() {
     all_fixes();
     let third = TAU / 3.0;
     let slope = det::tan(PI / 3.0);
-    let flats = [0.0, 1.0, 2.0].map(|i| (i * third, 3.25 + 0.9e-5));
-    check_prism_and_cone(&flats, 3.039, 3.25, slope, "the rim's start, e = 0.9e-5");
+    for e in [0.9e-5, 1.05e-5, 1.25e-5, 1.5e-5, 1.9e-5, 2.5e-5] {
+        let all = [0.0, 1.0, 2.0].map(|i| (i * third, 3.25 + e));
+        let label = format!("the rim's start, every flat at e = {e:e}");
+        check_prism_and_cone(&all, 3.039, 3.25, slope, &label);
+        let one_on = [(0.0, 3.25 + e), (third, 3.25 + e), (2.0 * third, 3.25)];
+        let label = format!("the rim's start, one flat on the rim, e = {e:e}");
+        check_prism_and_cone(&one_on, 3.039, 3.25, slope, &label);
+    }
+    // at 45 degrees the seam meets the flat as far above its edge as the rim stands off it, and at
+    // 75 degrees 0.27 of that
+    for (degrees, slope) in [(45, 1.0), (75, det::tan(PI / 2.4))] {
+        for e in [1.05e-5, 1.99e-5] {
+            let flats = [0.0, 1.0, 2.0].map(|i| (i * third, 3.25 + e));
+            let label = format!("the rim's start, {degrees} degrees, e = {e:e}");
+            check_prism_and_cone(&flats, 3.039, 3.25, slope, &label);
+        }
+    }
+}
+
+/// #37653 at both ends, as a nut is chamfered: a blank turned down to a cone at its top as well
+/// as its foot, both rims starting beside the same flat. The two cones and the cylinder between
+/// them have one seam line, which is turned as one: a rim between two of them left with a vertex
+/// of each seam would be cut in two there. The upper cone widens downwards.
+///
+/// By hand, the plane halfway up cuts it into two halves of the height 3.039, each with one rim
+/// at its end, so what is inside the blank and what is outside it are twice those of one half.
+/// The corners reach out to 6.5, inside the cylinder of 6.825, so the cut leaves two rings.
+#[test]
+#[allow(clippy::disallowed_methods, clippy::panic)] // the angle's tangent; the failure names its case
+fn a_cone_at_each_end_just_touching_a_flat_at_its_rims_start_cuts_every_corner() {
+    all_fixes();
+    let third = TAU / 3.0;
+    let slope = det::tan(PI / 3.0);
+    let (r, half) = (3.25, 3.039);
+    let foot = 1.1 * r / slope;
+    let height = 2.0 * half;
+    let points = [
+        [0.0, 0.0, 0.0],
+        [r, 0.0, 0.0],
+        [2.1 * r, 0.0, foot],
+        [2.1 * r, 0.0, height - foot],
+        [r, 0.0, height],
+        [0.0, 0.0, height],
+    ];
+    let profile = [0, 1, 2, 3, 4, 5].map(|i| Curve::Line {
+        start: points[i],
+        end: points[(i + 1) % 6],
+    });
+    // the two frustums from r to 2.1 r, and the cylinder between them
+    let whole = PI * r * r * (2.0 * foot * (1.0 + 2.1 + 4.41) / 3.0 + 4.41 * (height - 2.0 * foot));
+    for e in [1.25e-5, 2.5e-5] {
+        let flats = [0.0, 1.0, 2.0].map(|i| (i * third, r + e));
+        let (outside, inside) = outside_and_inside_the_cone(&flats, half, r, slope);
+        let prism = prism_of_flats(&flats, height);
+        let blank = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+        // the blank as the first operand and as the second
+        for (a, b, op, want, solids) in [
+            (&prism, &blank, BooleanOp::Intersect, 2.0 * inside, 1),
+            (&blank, &prism, BooleanOp::Intersect, 2.0 * inside, 1),
+            (&prism, &blank, BooleanOp::Subtract, 2.0 * outside, 2),
+            (&blank, &prism, BooleanOp::Union, whole + 2.0 * outside, 1),
+        ] {
+            let body = boolean(a.copy().unwrap(), b.copy().unwrap(), op)
+                .unwrap_or_else(|error| panic!("e = {e:e} {op:?}: {error:?}"))
+                .unwrap();
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "e = {e:e} {op:?}: {}", report.text);
+            let got = body.volume(1e-9).unwrap();
+            assert!(
+                (got - want).abs() <= 1e-6 * want,
+                "e = {e:e} {op:?}: volume {got}, by hand {want}"
+            );
+            assert_eq!(body.solid_count().unwrap(), solids, "e = {e:e} {op:?}");
+        }
+    }
 }
 
 /// [`a_cone_just_touching_a_flat_at_its_rims_start_cuts_every_corner`] at the gaps from 0.00000125
