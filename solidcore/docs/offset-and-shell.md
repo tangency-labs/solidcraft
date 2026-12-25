@@ -483,13 +483,18 @@ curved top) closes by the same event, but not everywhere at one distance. It is 
 edge (`curved_strip::closes`): across the chamfer the depth below N1 grows from one rail to the
 other and the depth below N2 falls, so at the inset P' the lesser of the two is greatest where
 they are equal, and no point of P' is left there where that depth is d or less. Each station's
-place of equal depth is found by halving on the faces' own surfaces. 17 stations from end to end
-are asked, which is a sampled check, not a certificate. All must have closed. Then the strip is
+place of equal depth is found on the faces' own surfaces. Stations from end to end are asked, some
+in every span of the rails and of the three faces, and from each one nearer to staying open than
+the two beside it the widest place is searched for between them: a bulge in a wall leaves the
+chamfer wider there (`a_chamfer_wider_at_a_bulge_stays_in_the_hollow_there`, the engine's tests).
+That is a sampled check, not a certificate. All must have closed. Then the strip is
 mated as above and the cavity is the unchamfered body's
 (`a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow`, the engine's tests).
 Of a chain of chamfers one can have closed and the next not yet. The two do not close up then, so a
 strip is taken out only where all it runs on into have closed too (`closes_on_both_ways`). Only a
-shell asks for this shape (`Kernel::curved_strips`): an inward solid offset leaves these strips in.
+shell asks for this shape (`Kernel::curved_strips`): an inward solid offset leaves these strips in. A
+shell refused with strips taken out, or that then fails the validity check, is made again with them
+left in, as it was made before.
 
 The last shape is a convex face of a ball between four planes, such as what a ball about a
 block's middle leaves of its upright edges (`eliminated_strip::spherical_strip_rails`). Two

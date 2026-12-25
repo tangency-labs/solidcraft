@@ -735,6 +735,7 @@ pub(super) fn rails(
                     && super::curved_strip::closes(k, b, p, beside, d, tan_tol_deg)?
                     && super::curved_strip::closes_on_both_ways(k, b, p, &uses, ua, d, tan_tol_deg)?
                 {
+                    k.curved_strips.note();
                     return Ok(Some(Eliminated::Mated([e1, e2])));
                 }
                 continue;

@@ -6007,7 +6007,9 @@ pub struct SimpleShell {
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
 /// (not upstream) An inward shell leaves out of its inset the chamfers beside curved faces that
-/// close up in it (`curved_strip`, solidcraft#38322).
+/// close up in it (`curved_strip`, solidcraft#38322). One refused so, or that fails the validity
+/// check ([`passes_its_check`]), is made again with them left in, as it was before: a hollow without
+/// the chamfer need not close where one with it does. That shell, or its refusal, stands.
 ///
 /// # Errors
 ///
@@ -6023,8 +6025,26 @@ pub fn shell_brep_simple_reporting(
     }
     kernel.curved_strips.take_out(true);
     let made = shell_leaving_short_walls(kernel, original, options, faces);
-    kernel.curved_strips.take_out(false);
-    made
+    if !kernel.curved_strips.take_out(false) {
+        return made;
+    }
+    match made {
+        Ok(made) if passes_its_check(kernel, &made.shell)? => Ok(made),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => shell_leaving_short_walls(kernel, original, options, faces),
+    }
+}
+
+/// Whether `made` passes the validity check at its last level, which a caller holds a shell to. A
+/// check that cannot be run counts as passed: the caller's own decides.
+fn passes_its_check(kernel: &mut Kernel, made: &Brep) -> Result<bool> {
+    use crate::topology::brep::validation::{check_brep, CheckLevel};
+    let mut read = made.clone_standing_for_self_keeping_definitions()?;
+    match check_brep(kernel, &mut read, CheckLevel::Level2) {
+        Ok(check) => Ok(check.is_valid()),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(true),
+    }
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with the closed chamfers beside curved faces

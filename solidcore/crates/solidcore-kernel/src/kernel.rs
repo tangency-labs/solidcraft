@@ -646,10 +646,12 @@ impl ShortWalls {
 }
 
 /// Not upstream (tangency-labs/solidcraft#38322): whether an inset takes out the chamfers beside
-/// curved faces that close up in it. Only a shell asks for it.
+/// curved faces that close up in it, and whether it took any out. Only a shell asks for it: one
+/// that was refused after such a chamfer was taken out is made again with them left in.
 #[derive(Debug, Default)]
 pub struct CurvedStrips {
     taken_out: Cell<bool>,
+    met: Cell<bool>,
 }
 
 impl CurvedStrips {
@@ -659,9 +661,15 @@ impl CurvedStrips {
         self.taken_out.get()
     }
 
-    /// Takes them out from here on, or not.
-    pub fn take_out(&self, take: bool) {
+    /// Notes that one was taken out.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Takes them out from here on, or not. Whether one was taken out since this was last called.
+    pub fn take_out(&self, take: bool) -> bool {
         self.taken_out.set(take);
+        self.met.replace(false)
     }
 }
 

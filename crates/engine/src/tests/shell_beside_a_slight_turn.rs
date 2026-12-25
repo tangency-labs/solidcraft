@@ -148,3 +148,76 @@ fn a_shell_after_a_distance_angle_chamfer_saved_by_0_70_0_opens_as_saved() {
         assert_eq!(failed, ["Shell1"]);
     });
 }
+
+/// A block 40 x 16 x 12 whose side at y = 0 bulges by `bulge` times a uniform cubic B-spline's
+/// basis function about its `at`th of 24 control points, 40/23 apart. `bevel`: a flat 45 degrees
+/// across the top edge there, that far down and in where the side is straight.
+fn bulged_block(at: usize, bulge: f64, bevel: Option<f64>) -> Session {
+    let mut s = Session::default();
+    let points: Vec<_> = (0..24).map(|i| json!([40.0 * f64::from(i) / 23.0, if usize::try_from(i) == Ok(at) { -bulge } else { 0.0 }])).collect();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": points, "degree": 3}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 16], [0, 16], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 12, "operation": "new", "body_name": "B"}));
+    if let Some(c) = bevel {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [-5, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "K"}));
+        run(&mut s, "sketch.line", json!({"points": [[6.0 + c, 18], [-6, 6.0 - c], [-6, 18], [6.0 + c, 18]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 50, "operation": "cut"}));
+    }
+    s
+}
+
+/// How much more the shell of the bevelled [`bulged_block`] weighs, open at the bottom, than the
+/// plain block's less what the bevel took: what is left of the bevel in the hollow.
+fn left_in_the_hollow(at: usize, bulge: f64, bevel: f64, wall: f64) -> f64 {
+    let shell = json!({"faces": [[20, 8, 0]], "thickness": wall});
+    let [plain, bevelled] = [None, Some(bevel)].map(|bevel| {
+        let mut s = bulged_block(at, bulge, bevel);
+        let solid = volume(&mut s);
+        run(&mut s, "solid.shell", shell.clone());
+        solid - volume(&mut s)
+    });
+    plain - bevelled
+}
+
+/// A wall uses up a bevel but for a bulge of the side, where the bevel is wider. Its leg is c where
+/// the side is straight and its inset meets the top's c - (2 - sqrt(2)) d in from the side's there,
+/// so it has gone. At the bulge the side's inset lies further out: at x, by how much the highest of
+/// the circles of radius d about the side's points stays under d. A triangle on the rest of the leg,
+/// half its square, is cut off the hollow: 0.00768 mm³ in all, where the bulge is
+/// 0.4803 (2/3 - u² + u³/2) for u < 1 and 0.4803 (2 - u)³/6 on to 2, u control points from its middle.
+/// Asked at 17 places along the edge, the bevel was taken out at the bulge too.
+#[test]
+fn a_chamfer_wider_at_a_bulge_stays_in_the_hollow_there() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let (leg, bulge, wall) = (0.7503, 0.4803, 1.601_f64);
+        let out = |x: f64| {
+            let u = (x * 23.0 / 40.0).abs();
+            bulge * if u < 1.0 { 2.0 / 3.0 - u * u + u * u * u / 2.0 } else { (2.0 - u).max(0.0).powi(3) / 6.0 }
+        };
+        let mut want = 0.0;
+        for i in 0..400 {
+            let x = (f64::from(i) + 0.5) / 200.0;
+            let inset = (-400..=400)
+                .map(|j| f64::from(j) / 400.0)
+                .map(|part| wall * (1.0 - part * part).sqrt() - out(x + wall * part))
+                .fold(f64::NEG_INFINITY, f64::max);
+            want += (leg + (2f64.sqrt() - 1.0) * wall - inset).max(0.0).powi(2) / 2.0 / 200.0 * 2.0;
+        }
+        assert!((want - 0.00768).abs() < 1e-6, "{want}");
+        let left = left_in_the_hollow(18, bulge, leg, wall);
+        assert!((left - want).abs() < 1e-4, "{left}, not {want}");
+    });
+}
+
+/// Here the wall has used up the bevel all along it, at the bulge too, but the hollow does not close
+/// without it. Such a shell is made with the bevel's inset left in, as before, and weighs the same.
+#[test]
+fn a_shell_refused_without_its_used_up_chamfer_is_made_with_it() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let left = left_in_the_hollow(9, 0.07675, 0.7193, 1.535);
+        assert!(left.abs() < 3e-4, "{left}");
+    });
+}
