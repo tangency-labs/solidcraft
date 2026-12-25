@@ -6123,7 +6123,8 @@ fn shell_trying_short_walls(
 }
 
 /// The inward shell made `again` after one was `refused`, where it lost no hollow behind an open
-/// face ([`crate::offset::wall_room::opening_lost`]) and its wall is nowhere thinner than asked
+/// face ([`crate::offset::wall_room::opening_lost`]), nor one of several pockets behind it
+/// ([`super::cavity::solid_in_shell`]), and its wall is nowhere thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]); the first refusal otherwise.
 fn kept_where_whole(
     kernel: &mut Kernel,
@@ -6138,7 +6139,8 @@ fn kept_where_whole(
     let kept = again.and_then(|made| {
         let shell = &made.shell;
         let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
+            && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+            && super::cavity::solid_in_shell(kernel, original, faces, wall, shell)?.is_none();
         Ok(whole.then_some(made))
     });
     match kept {

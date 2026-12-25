@@ -418,6 +418,37 @@ fn a_block_with_a_slot_whose_corner_reaches_past_a_lower_slot_is_hollowed_with_a
     }
 }
 
+/// solidcraft#40070: a 26 x 27 x 15.6 block with three turned slots, shelled 3 with the bottom open.
+/// The slots part the hollow into two pockets over that one face. The larger came out and the other,
+/// about 8 mm2 across beside them, stayed solid without a word: 7829.6 was left. Both are hollow, or
+/// the shell is refused. A right one leaves 7728 to 7732, by whether the slots are moved out by the
+/// wall one by one or together, which differs where a corner of one lies in another; the lost pocket
+/// is about 100.
+#[test]
+fn a_block_whose_open_bottom_has_two_pockets_keeps_both_or_is_refused() {
+    // half the length and the width, the angle, the middle, the floor and the height of each
+    let slots = [
+        ([5.95, 1.25], 45.6_f64, [13.3, 17.9], -1.0, 9.7),
+        ([10.35, 1.55], 289.3, [20.2, 10.9], -1.0, 17.6),
+        ([7.3, 4.8], 79.7, [11.5, 10.4], 7.5, 5.7),
+    ];
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let mut body = make_box([0.0; 3], [26.0, 27.0, 15.6]).unwrap();
+    for ([a, b], angle, [x, y], z, h) in slots {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let corner = |u: f64, v: f64| [x + u * cos - v * sin, y + u * sin + v * cos];
+        let slot = [corner(-a, -b), corner(a, -b), corner(a, b), corner(-a, b)];
+        body = less(body, prism(&slot, z, h));
+    }
+    let order = body.to_record().unwrap().1;
+    let bottom = body.face_at(&order, [6.790_527, 6.789_551, 0.0], 1e-3);
+    let bottom = bottom.unwrap().expect("the bottom");
+    if shell(&body, &order, &[bottom], -3.0).is_ok() {
+        let got = body.volume(1e-10).unwrap();
+        assert!((7727.9..7732.0).contains(&got), "{got}");
+    }
+}
+
 /// The part of the convex outline `corners` to the left of the line from `a` to `b`.
 fn left_of(corners: &[[f64; 2]], a: [f64; 2], b: [f64; 2]) -> Vec<[f64; 2]> {
     let side = |p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);

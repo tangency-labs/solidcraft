@@ -679,7 +679,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   moved out by the wall, the corner reaches past the lower slot's own moved side, and the hollow
   goes on under it (solidcraft#40070,
   `a_block_with_a_slot_whose_corner_reaches_past_a_lower_slot_is_hollowed_with_a_face_open`,
-  `solidcore-ops/tests/shell_slots_meet.rs`).
+  `solidcore-ops/tests/shell_slots_meet.rs`). A second shell is taken only where its wall measures
+  right and none of the points above, nor of those just under its openings, is solid in it
+  (`cavity::solid_in_shell`): one face can open into two pockets, of which one is lost
+  (`a_block_whose_open_bottom_has_two_pockets_keeps_both_or_is_refused`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex

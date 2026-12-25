@@ -251,6 +251,44 @@ pub(super) fn solid_where_hollow(
     cavity: &Brep,
     tried: Option<Vec<Point3>>,
 ) -> Result<Option<Point3>> {
+    not_hollowed(kernel, body, open, wall, fit, (cavity, false), tried)
+}
+
+/// (not upstream, solidcraft#40070) A point that `shell`, the shell of `body` with the faces `open`
+/// left open, has material at though every correct shell of that `wall` hollows it: the points of
+/// [`solid_where_hollow`] and those of [`points_under_openings`], asked of the finished shell.
+///
+/// # Errors
+///
+/// Those of [`solid_where_hollow`].
+pub(super) fn solid_in_shell(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    shell: &Brep,
+) -> Result<Option<Point3>> {
+    let under = points_under_openings(kernel, body, open, wall)?;
+    for tried in [None, Some(under)] {
+        let found = not_hollowed(kernel, body, open, wall, 0.0, (shell, true), tried)?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// [`solid_where_hollow`] of a cavity, or, where the flag beside it says so, of a finished shell:
+/// its material is what a cavity leaves out.
+fn not_hollowed(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    fit: f64,
+    (cavity, is_shell): (&Brep, bool),
+    tried: Option<Vec<Point3>>,
+) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
     let walls: Vec<FaceId> = bp1::faces(&body, None)?
         .into_iter()
@@ -287,14 +325,14 @@ pub(super) fn solid_where_hollow(
     let cavity_zone = brep_zone_tol_3d(kernel, cavity, SmallTopoType::NormalSize);
     for p in points {
         kernel.check_cancelled(OP_SOLID)?;
-        if material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(false)
+        if material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(is_shell)
             && material_at(kernel, &mut in_body, body_zone, p)? == Some(true)
         {
             let copy = match apart_from_cavity.as_mut() {
                 Some(copy) => copy,
                 None => apart_from_cavity.insert(cavity.clone_standing_for_self()?),
             };
-            let explained = beside_nearest(kernel, copy, p, margin)? == Some(true)
+            let explained = beside_nearest(kernel, copy, p, margin)? == Some(!is_shell)
                 || in_sharp_corner(kernel, &mut asked, &walls, &rims, &pairs, p, wall, margin)?;
             if !explained {
                 return Ok(Some(p));
