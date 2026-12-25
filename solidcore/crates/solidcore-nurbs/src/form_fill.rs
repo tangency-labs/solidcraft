@@ -146,6 +146,14 @@ pub fn net_doubles_back(net: &[[f64; 3]], row: usize) -> bool {
     (0..rows).any(|r| turns(r * row, 1, row)) || (0..row).any(|c| turns(c, row, rows))
 }
 
+/// What a linear condition of a fill comes to on given control points: the sum over its terms of
+/// each one's coefficient vector dotted with its point, `(coefficient, point)`.
+pub fn row_value(terms: impl Iterator<Item = ([f64; 3], [f64; 3])>) -> f64 {
+    terms.fold(0.0, |sum, ([a, b, c], [x, y, z])| {
+        sum + (a * x + b * y + c * z)
+    })
+}
+
 /// Cartesian net plus its separately retained positive weights.
 pub struct CoonsNet {
     /// U-varying-fastest Cartesian controls.
@@ -306,7 +314,7 @@ pub fn coons(degree: [usize; 2], knots: [&[f64]; 2], sides: [&[[f64; 4]]; 4]) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{net_doubles_back, typical_energy};
+    use super::{net_doubles_back, row_value, typical_energy};
 
     /// A flat net of 4 by 3 points; one point moved past its neighbour along its row, or along
     /// its column; a point on its neighbour (no direction); and a square corner.
@@ -341,5 +349,16 @@ mod tests {
         for own in [with(1.0), with(20.0), Vec::new(), vec![0.0; 4]] {
             assert_eq!(typical_energy(own.clone()), None, "{own:?}");
         }
+    }
+
+    /// `(1, 2, 3)·(4, 5, 6) + (0, -1, 2)·(7, 8, 9) = 32 + 10`, and nothing for no terms.
+    #[test]
+    fn a_row_sums_its_terms_dots() {
+        let terms = [
+            ([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]),
+            ([0.0, -1.0, 2.0], [7.0, 8.0, 9.0]),
+        ];
+        assert_eq!(row_value(terms.into_iter()), 42.0);
+        assert_eq!(row_value(std::iter::empty()), 0.0);
     }
 }

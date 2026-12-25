@@ -645,6 +645,65 @@ fn a_crowned_fill_cannot_report_a_pre_crown_guide_measurement() {
     assert!(matches!(result, Err(SplineError::Invalid(message)) if message.contains("crowned fill")));
 }
 
+/// The loop of the straight-sided polygon `corners` in the plane z = 0 (counterclockwise), and
+/// the plane beside it as neighbour to order `order`.
+fn flat_opening(corners: &[Vec3]) -> Vec<IsoEdge> {
+    let n = corners.len();
+    (0..n).map(|k| IsoEdge { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % n]], weights: None }).collect()
+}
+
+/// A crowned fill about a centre is tangent across its spokes, as the fill without a crown is
+/// (#37458). The patches of five or six sides meet in the linear gluing `α ≠ 0`, so a rise that
+/// is level across a spoke and climbs along it makes a crease there, and Thicken refuses the
+/// face for it. The loop is flat, so without the crown the fill is the plane and all the angle
+/// measured is the crown's.
+#[test]
+fn a_crowned_fill_has_no_crease_across_its_spokes() {
+    let regular = |n: usize| -> Vec<Vec3> {
+        (0..n).map(|k| k as f64 * std::f64::consts::TAU / n as f64).map(|a| Vec3::new(8.0 * a.det_cos(), 8.0 * a.det_sin(), 0.0)).collect()
+    };
+    // The opening of the report, laid flat.
+    let uneven = [
+        [-6.653982622, 4.973687309],
+        [-6.808753074, -4.759614664],
+        [-1.207612608, -8.219167961],
+        [6.437741444, -5.250574757],
+        [7.795618861, 2.870779817],
+        [-0.410647015, 8.297253715],
+    ]
+    .map(|[x, y]| Vec3::new(x, y, 0.0));
+    for corners in [regular(5), regular(6), regular(7), uneven.to_vec()] {
+        let edges = flat_opening(&corners);
+        for order in 1..=2 {
+            for crown in [0.05, 0.2] {
+                let mut plane = |k: usize, ts: &[f64]| -> Result<Vec<Option<Across>>, String> {
+                    let along = (corners[(k + 1) % corners.len()] - corners[k]).normalized().unwrap();
+                    let jet = (order == 2).then(|| crate::linkage::Jet { order, forms: Default::default() });
+                    Ok(vec![Some(Across { normal: Vec3::Z, leave: Vec3::Z.cross(along), bend: None, jet }); ts.len()])
+                };
+                let fill = iso_fill(&edges, &mut plane, &IsoSpec { crown, ..spec() }).unwrap();
+                let a = fill.achieved;
+                let top = fill.inner[0].z;
+                let count = fill.patches[0].surface.count();
+                eprintln!(
+                    "{} sides G{order} crown {crown}: {:.4}° off ({:.4}° with the centre), top {top:.4}, points {count:?}, jumps {:?}",
+                    corners.len(),
+                    a.normal_deviation.to_degrees(),
+                    a.normal_deviation_all.to_degrees(),
+                    a.jumps
+                );
+                assert!(!any_fold(&fill), "{} sides G{order} crown {crown} folds", corners.len());
+                assert!(
+                    a.normal_deviation <= spec().angle_tol,
+                    "{} sides G{order} crown {crown}: a crease of {:.4}°",
+                    corners.len(),
+                    a.normal_deviation.to_degrees()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_square_g1_cap_leaves_incompatible_corner_conditions_out_and_stays_regular() {
     let corners = [Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 2.0), Vec3::new(0.0, 10.0, 2.0)];
