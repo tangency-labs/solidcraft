@@ -498,7 +498,7 @@ fn lens_boundary_hull(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<Poin
 /// # Errors
 ///
 /// Those of reading the face and its face use.
-fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+pub(crate) fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
     let Some(SurfaceKind::Plane(plane)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
         return Ok(None);
     };

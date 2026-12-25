@@ -2618,6 +2618,7 @@ mod shell_hollow_touching_pocket_saved;
 mod shell_lost_pocket_saved;
 mod shelled_ball_saved;
 mod short_pin_under_a_blend;
+mod slab_turned_by_a_hair_saved;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;

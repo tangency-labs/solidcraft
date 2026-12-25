@@ -77,7 +77,7 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
-use crate::boolean::wall_strips::strip_witness;
+use crate::boolean::wall_strips::{outward_plane, strip_witness};
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
@@ -3636,6 +3636,99 @@ fn decide_live_faces(
     Ok(())
 }
 
+/// The one face of `other` bounded by exactly the edges related to those of the primary's face
+/// `pf`; `None` where an edge of `pf` has no mate, or no face or more than one (the two sides of
+/// a slit) has that boundary.
+///
+/// # Errors
+///
+/// Those of the topology walks.
+fn face_of_the_same_boundary(
+    primary: &Brep,
+    pf: FaceId,
+    other: &Brep,
+    intersector: &impl ManifoldIntersector,
+) -> Result<Option<FaceId>> {
+    let mut boundary = BTreeSet::new();
+    for e in traverser::face_edges(primary, pf)? {
+        let Some(mate) = intersector.edge_mate(e) else {
+            return Ok(None);
+        };
+        boundary.insert(mate);
+    }
+    let Some(&first) = boundary.first() else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for of in edge::faces(other, first, None)? {
+        let edges: BTreeSet<EdgeId> = traverser::face_edges(other, of)?.into_iter().collect();
+        if edges == boundary && found.replace(of).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(found)
+}
+
+/// Not upstream (#39505): in a union of two solids, deletes both faces of a coincident pair that
+/// face each other where the classes above kept both. A pair is told here by its boundary: two
+/// planar faces, one of each operand, bounded by exactly the same related edges, their outward
+/// normals opposite within [`crate::query::edge::SECTOR_CLEAR_ANGLE`]. The distance from one
+/// plane is affine over a face on the other, so it is largest on that boundary, which lies on
+/// both faces within its edges' tolerances: the two are one place, and between them is no void
+/// but a sliver thinner than that. [`coincident_keep`] deletes such a pair.
+///
+/// The classes can read each face without the other. Where two planes cross at a small angle
+/// inside a coincident pair of their faces, the intersection makes no edge for the crossing
+/// (`topology_intersector::coincident_strip`), up to the intersection tolerance, the two faces'
+/// together. The radial sector and a point's class tell the faces apart from one face's
+/// tolerance on, so a pair that parts by more than one and less than both was no pair to them:
+/// each face lay outside the other body at the point asked, and both stayed. A slab 3e-6 in a
+/// block at one end and 1.2e-5 off it at the other was left a body of its own.
+///
+/// # Errors
+///
+/// Those of the topology walks.
+fn delete_facing_pairs_kept_twice(
+    primary: &Brep,
+    other: &Brep,
+    intersector: &impl ManifoldIntersector,
+    faces: &mut Faces,
+) -> Result<()> {
+    let other_kept: BTreeSet<FaceId> = faces.other_keep.iter().copied().collect();
+    let kept: BTreeSet<FaceId> = faces.keep.iter().copied().collect();
+    let opposite = -det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    let (mut gone, mut other_gone) = (BTreeSet::new(), BTreeSet::new());
+    // the lists can still name a face the last coincidence repair replaced ([`repair_lists`])
+    for pf in bp::faces(primary, None)? {
+        if !kept.contains(&pf) {
+            continue;
+        }
+        let Some(of) = face_of_the_same_boundary(primary, pf, other, intersector)? else {
+            continue;
+        };
+        if !other_kept.contains(&of) {
+            continue;
+        }
+        let (Some((_, normal)), Some((_, other_normal))) =
+            (outward_plane(primary, pf)?, outward_plane(other, of)?)
+        else {
+            continue;
+        };
+        if normal.dot(other_normal) <= opposite {
+            gone.insert(pf);
+            other_gone.insert(of);
+        }
+    }
+    if gone.is_empty() {
+        return Ok(());
+    }
+    faces.keep.retain(|f| !gone.contains(f));
+    faces.other_keep.retain(|f| !other_gone.contains(f));
+    faces.delete.extend(gone);
+    faces.other_delete.extend(other_gone);
+    Ok(())
+}
+
 fn interior_face_sides(
     k: &Kernel,
     b: &mut Brep,
@@ -4672,6 +4765,9 @@ fn editing_stages(
     let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
     if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {
         decide_live_faces(kernels, primary, other, operation, faces, &candidates)?;
+        if operation == BooleanOperation::Union {
+            delete_facing_pairs_kept_twice(primary, other, intersector, faces)?;
+        }
     }
     if operation != BooleanOperation::ExtractSeparate {
         repair_lists(primary, other, operation, faces)?;

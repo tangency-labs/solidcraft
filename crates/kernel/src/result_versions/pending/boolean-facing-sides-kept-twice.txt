@@ -1,0 +1,1 @@
+boolean: a join deletes both of two flat sides that face each other within the tolerance and have the same edges, so a slab turned by a hair against a block is one body with it (#39505)

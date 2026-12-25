@@ -1,0 +1,1 @@
+offset: coupled boolean: a union deletes both of two facing flat sides with the same edges (#39505)
