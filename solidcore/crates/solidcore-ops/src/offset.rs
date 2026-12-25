@@ -36,7 +36,9 @@ use solidcore::offset::construction::extract_sheet::{
 };
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
-use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
+use solidcore::offset::offset_executive::by_shell::{
+    offset_by_shell, offset_faces_by_shell, shell_by_shell,
+};
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
@@ -942,6 +944,32 @@ pub fn offset_faces_with(
                     Contract::Closed => replace_closed(k, b, made, expect),
                 };
             }
+        }
+        // (solidcraft#38844) a closed hollow that touches another cut where the faces move: the
+        // two corners part, so the hollow moves as a solid of its own
+        // (where that fails or is refused, `b` is as it was, and the general move has its turn)
+        match offset_faces_by_shell(k, b, &picked, distance) {
+            Ok(None) => {}
+            Ok(Some(made)) => {
+                let placed = match contract {
+                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, made, expect),
+                };
+                match placed {
+                    Ok(Ok(())) => return Ok(Ok(())),
+                    Ok(Err(e)) => {
+                        if let Some(stop) = ring_failed(e) {
+                            return Ok(Err(stop));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(stop) = ring_failed(status(e, &in_order(order))) {
+                            return Ok(Err(stop));
+                        }
+                    }
+                }
+            }
+            Err(e) => return Ok(Err(status(e, &in_order(order)))),
         }
         let ring = match picked.as_slice() {
             [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
@@ -2036,9 +2064,11 @@ fn moved_faces(b: &mut Brep) -> solidcore::Result<bool> {
 }
 
 /// A face the kernel cannot draft, as the operation's error: a pull in the neutral plane is
-/// the draft's own argument ([`Error::Argument`]); a cone that would close within the face or a
-/// neutral plane at or past its apex is a geometric refusal ([`Error::OffsetRefused`]); any other
-/// refusal names what the face is ([`Error::Unsupported`]).
+/// the draft's own argument ([`Error::Argument`]); a cone that would close within the face, a
+/// neutral plane at or past its apex, and a plane's draft angle past what its hinge or a right
+/// angle allows (naming the largest the face can turn by) are geometric refusals
+/// ([`Error::OffsetRefused`]); any other refusal names what the face is
+/// ([`Error::Unsupported`]).
 fn draft_refused(r: DraftRefusal) -> Error {
     match r {
         DraftRefusal::PullInNeutralPlane => Error::Argument,
@@ -2053,19 +2083,24 @@ fn draft_refused(r: DraftRefusal) -> Error {
         DraftRefusal::NotPlaneOrCone => {
             Error::Unsupported("a drafted face is neither a plane nor a cone or cylinder")
         }
-        DraftRefusal::PlaneAcrossPull => {
-            Error::Unsupported("a drafted plane is not parallel to the pull")
-        }
+        DraftRefusal::PlaneAcrossPull => Error::Unsupported(
+            "a drafted plane is square to the pull: a top or floor has no side to lean",
+        ),
         DraftRefusal::PlaneParallelToNeutral => Error::Unsupported(
             "a drafted plane is parallel, or too near parallel, to the neutral plane: it has no \
              line on it to turn about",
         ),
+        DraftRefusal::LeanPastSquare { largest } => Error::OffsetRefused {
+            face: None,
+            why: OffsetRefusal::DraftLeansPastSquare { largest },
+        },
         DraftRefusal::HingeAlongPull => {
             Error::Unsupported("a drafted plane meets the neutral plane along the pull")
         }
-        DraftRefusal::AngleBeyondHinge => Error::Unsupported(
-            "a drafted plane's line on the neutral plane is too near the pull for the draft angle",
-        ),
+        DraftRefusal::AngleBeyondHinge { largest } => Error::OffsetRefused {
+            face: None,
+            why: OffsetRefusal::DraftBeyondHinge { largest },
+        },
         DraftRefusal::AxisNotAlongPull => {
             Error::Unsupported("a drafted cone or cylinder's axis is not along the pull")
         }
@@ -2093,13 +2128,14 @@ fn draft_refused(r: DraftRefusal) -> Error {
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's
 /// [`Order`]) drafted by `angle` radians about the neutral plane through `neutral_origin` with
 /// normal `neutral_normal`, so that they lean in going along `pull` (a negative angle leans
-/// them out): a plane parallel to the pull turns about the line where it meets the neutral
-/// plane, a cone or cylinder about the pull about its circle on it ([`draft_surfaces`]), and the
-/// faces around them are extended or trimmed to meet them. The tangent blends on the drafted
-/// faces follow them, as they follow [`offset_faces`]: taken off, the faces drafted, put back at
-/// their sizes ([`OffsetFacesExecutive::move_onto`]). A round drafted with the two flat walls it
-/// is tangent to, whose radius reaches zero within the walls, ends in its cone's apex, and the
-/// walls meet in a sharp edge from there on (solidcraft#37939).
+/// them out): a plane not square to the pull turns about the line where it meets the neutral
+/// plane, the angle added to its own lean, a cone or cylinder about the pull about its circle
+/// on it ([`draft_surfaces`]), and the faces around them are extended or trimmed to meet them.
+/// The tangent blends on the drafted faces follow them, as they follow [`offset_faces`]: taken
+/// off, the faces drafted, put back at their sizes ([`OffsetFacesExecutive::move_onto`]). A
+/// round drafted with the two flat walls it is tangent to, whose radius reaches zero within the
+/// walls, ends in its cone's apex, and the walls meet in a sharp edge from there on
+/// (solidcraft#37939).
 ///
 /// # Errors
 /// [`Error::Argument`] for a neutral normal or pull not finite or not longer than 1e-12 (the

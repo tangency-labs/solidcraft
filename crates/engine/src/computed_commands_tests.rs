@@ -1370,3 +1370,33 @@ fn hidden_joints_follow_the_session_through_prepared_commands_and_an_editor_canc
     session.restore_editor(&source, original).unwrap();
     assert_eq!(session.visibility.hidden_joints, [7]);
 }
+
+/// A gesture run frame by frame on a copy (`execute_step`): the steps with one id fold into one
+/// step and one undo step that goes back to before the first, the source is untouched until the
+/// result is accepted, and a source changed meanwhile refuses the result.
+#[test]
+fn steps_run_one_by_one_fold_into_one_undo_step() {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+    let (history, document) = (session.undo.len(), session.doc.clone());
+    let mut prepared = session.scratch().compute_commands(&[], None).unwrap();
+    for name in ["a", "b", "c"] {
+        prepared.execute_step("parameters.add", &json!({"name": name, "expression": "10 mm"})).unwrap();
+    }
+    assert_eq!(prepared.computed_doc().params.len(), document.params.len() + 3);
+    assert_eq!((prepared.steps.len(), prepared.computed.undo.len()), (1, 1), "one step, one undo step");
+    assert!(Arc::ptr_eq(&document, &session.doc) && session.undo.len() == history, "the source is untouched");
+    assert!(prepared.is_current(&session) && prepared.changes_document());
+    session.accept_commands(prepared).unwrap();
+    assert_eq!(session.undo.len(), history + 1);
+    assert_eq!(session.doc.params.len(), document.params.len() + 3);
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(*session.doc, *document, "one undo takes all three back");
+
+    let mut prepared = session.scratch().compute_commands(&[], None).unwrap();
+    prepared.execute_step("parameters.add", &json!({"name": "d", "expression": "1 mm"})).unwrap();
+    session.execute("parameters.add", &json!({"name": "e", "expression": "1 mm"})).unwrap();
+    assert!(!prepared.is_current(&session), "the source changed");
+    assert!(session.accept_commands(prepared).is_err());
+    assert!(!session.doc.params.iter().any(|p| p.name == "d"));
+}
