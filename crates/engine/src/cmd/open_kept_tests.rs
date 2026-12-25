@@ -1175,15 +1175,24 @@ fn a_body_in_a_kept_one_that_no_longer_builds_keeps_its_own_name() {
 /// A 10 x 20 x 30 `Block` and a 5 mm cube `Tool` at `corner`, saved when a Combine still made one
 /// `Block` of them by `operation`. The Combine is refused now. Its path.
 fn refused_combine(dir: &std::path::Path, corner: [i32; 3], operation: &str) -> (std::path::PathBuf, Session) {
+    refused_step(dir, corner, |s| {
+        s.execute("solid.combine", &json!({"target": "Block", "tools": ["Tool"], "operation": operation})).unwrap();
+    })
+}
+
+/// [`refused_combine`] with the step `add` makes instead: a Combine, or an Extrude with targets.
+fn refused_step(dir: &std::path::Path, corner: [i32; 3], add: impl Fn(&mut Session)) -> (std::path::PathBuf, Session) {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30, "corner": [0, 0, 0]})).unwrap();
     s.execute("solid.box", &json!({"body_name": "Tool", "length": 5, "width": 5, "height": 5, "corner": corner, "operation": "new"})).unwrap();
-    s.execute("solid.combine", &json!({"target": "Block", "tools": ["Tool"], "operation": operation})).unwrap();
+    add(&mut s);
     let saved = s.model.saved(&s.doc).unwrap();
-    // The Combine refused: here, for the target listed as its own tool too.
+    // The step refused: here, for the target listed as its own tool too, or a target that is not there.
     let mut doc = (*s.doc).clone();
-    if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(s.doc.features[2].id).map(|f| &mut f.kind) {
-        tools.push(solidcraft_doc::BodyName("Block".into()));
+    match doc.feature_mut(s.doc.features.last().unwrap().id).map(|f| &mut f.kind) {
+        Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) => tools.push(solidcraft_doc::BodyName("Block".into())),
+        Some(solidcraft_doc::FeatureKind::Extrude { targets, .. }) => targets.push(solidcraft_doc::BodyName("Gone".into())),
+        other => panic!("{other:?}"),
     }
     (with_stale_model(dir, "combined.sc", &doc, &saved), s)
 }
@@ -1221,28 +1230,44 @@ fn an_edit_of_a_tool_a_refused_cut_used_up_is_no_edit_of_the_kept_body() {
     crate::wait_for_kept_designs();
 }
 
-/// A `Tool` joined to `Block` is in the saved `Block`. With the Join refused now, the `Tool` is left
-/// out; with that Join deleted before the rebuild ended, both are there as rebuilt, not the `Tool`
-/// beside a `Block` that still has it (#35653).
+/// A `Tool` joined to `Block` is in the saved `Block`, whether a Combine joined them or an Extrude
+/// with both as its targets. With that step refused now, the `Tool` is left out; with the step
+/// deleted before the rebuild ended, both are there as rebuilt, not the `Tool` beside a `Block` that
+/// still has it (#35653). The Extrude adds a 2 x 3 x 7 mm bridge, 12 mm³ of it in the `Tool`. After
+/// a Combine that kept the part they share, both are there as rebuilt too.
 #[test]
 fn a_refused_join_deleted_before_the_rebuild_ended_leaves_its_tool_there_once() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, s) = refused_combine(dir.path(), [10, 5, 5], "join");
-    let combine = s.doc.features[2].id;
-    for delete in [false, true] {
-        let mut s = windowed();
-        s.execute("doc.open", &json!({"path": path})).unwrap();
-        assert!(s.rechecking());
-        if delete {
-            s.execute("timeline.delete", &json!({"feature": combine})).unwrap();
+    let extrude = |s: &mut Session| {
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [8, 6], "p1": [12, 9]})).unwrap();
+        let sketch = s.execute("sketch.finish", &json!({})).unwrap()["sketch"].clone();
+        s.execute("solid.extrude", &json!({"sketch": sketch, "distance": 7, "operation": "join", "targets": ["Block", "Tool"]})).unwrap();
+    };
+    for (case, whole) in [("combine", 6125.0), ("extrude", 6155.0), ("intersect", 75.0)] {
+        let (path, s) = match case {
+            "combine" => refused_combine(dir.path(), [10, 5, 5], "join"),
+            "extrude" => refused_step(dir.path(), [10, 5, 5], extrude),
+            _ => refused_combine(dir.path(), [7, 5, 5], "intersect"),
+        };
+        assert!((volume(&s, "Block") - whole).abs() < 1e-6, "{case}: {:?}", volumes(&s));
+        let step = s.doc.features.last().unwrap().id;
+        for delete in [false, true] {
+            let mut s = windowed();
+            s.execute("doc.open", &json!({"path": path})).unwrap();
+            assert!(s.rechecking());
+            if delete {
+                s.execute("timeline.delete", &json!({"feature": step})).unwrap();
+            }
+            let said = s.settle_recheck(true).join(" ");
+            let now = volumes(&s);
+            assert_eq!(now.len(), 1 + usize::from(delete), "{case} {delete}: {now:?} {said}");
+            let block = if delete { 6000.0 } else { whole };
+            assert!((volume(&s, "Block") - block).abs() < 1e-6, "{case} {delete}: {now:?} {said}");
+            assert!(!delete || (volume(&s, "Tool") - 125.0).abs() < 1e-6, "{case} {delete}: {now:?} {said}");
+            assert_eq!(said.contains("Tool is left out"), !delete, "{case} {delete}: {said}");
+            assert_eq!(s.kept_as_saved().len(), usize::from(!delete), "{case} {delete}: {said}");
         }
-        let said = s.settle_recheck(true).join(" ");
-        let now = volumes(&s);
-        assert_eq!(now.len(), 1 + usize::from(delete), "{delete}: {now:?} {said}");
-        let block = if delete { 6000.0 } else { 6125.0 };
-        assert!((volume(&s, "Block") - block).abs() < 1e-6, "{delete}: {now:?} {said}");
-        assert!(!delete || (volume(&s, "Tool") - 125.0).abs() < 1e-6, "{delete}: {now:?} {said}");
-        assert_eq!(s.kept_as_saved().len(), usize::from(!delete), "{delete}: {said}");
     }
     crate::wait_for_kept_designs();
 }

@@ -1270,14 +1270,13 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     let refused = refused_steps(&s.model.results, &early.refused);
     let used = all_used_up(&s.doc, refused.iter().map(|step| step.feature), &saved, &now);
     // The bodies a step refused before the edit had used up, and those they are now: an edit of
-    // one is no edit of a body that only has a face of it. The tool of a Join is in the saved body:
-    // on its own now that the edit took the Join away, it is one.
+    // one is no edit of a body that only has a face of it. That is so after a Cut. What any other
+    // step used up may be in the saved body: on its own now that the edit took the step away, it is
+    // an edit of that body.
     let apart = all_used_up(&early.opened, early.refused.iter().copied(), &original, &early.rebuilt);
-    let joins = |id: &u64| {
-        matches!(early.opened.feature(*id).map(|f| &f.kind), Some(FeatureKind::Combine { operation: solidcraft_doc::Operation::Join, .. }))
-    };
-    let others = early.refused.iter().copied().filter(|id| !joins(id));
-    let mut apart_now: BTreeSet<String> = all_used_up(&early.opened, others, &original, &early.rebuilt).iter().map(|name| now_called(name)).collect();
+    let cuts = |id: &u64| early.opened.feature(*id).is_some_and(solidcraft_doc::names_pieces_by_size);
+    let others = all_used_up(&early.opened, early.refused.iter().copied().filter(|id| !cuts(id)), &original, &early.rebuilt);
+    let mut apart_now: BTreeSet<String> = apart.difference(&others).map(|name| now_called(name)).collect();
     add_split_pieces(&mut apart_now, &saved, &now);
     apart_now.extend(used.iter().cloned());
     let edit_changed = |name: &str| {
