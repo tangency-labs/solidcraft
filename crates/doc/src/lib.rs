@@ -143,7 +143,7 @@ pub use profile_refs::profile_selection_for_edit;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_curve_loops, capture_profile_selection, picked_sides};
-pub use profile_refs::{capture_patch_loops, patch_loops};
+pub use profile_refs::{capture_patch_loops, patch_loop_mostly_new, patch_loops};
 pub use profile_refs::{checked_drawn_profiles, default_profile_selection, material_profiles};
 pub use saved_radii::SavedRadii;
 pub mod plastic;
@@ -389,6 +389,7 @@ pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, 
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
+pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use lineage::SplitBody;
