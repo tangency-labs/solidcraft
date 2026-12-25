@@ -1572,8 +1572,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     let look_at = |enabled| act("ui.lookAt", "Look At", "lookat").on(enabled);
     if let Some(sketch) = sketch.filter(|_| !solid) {
         let mut items = sketch_items(app, sketch, true);
-        // Keep Look At for the entire sketch alongside the zoom-preserving curve action.
-        if curve_owner == Some(sketch)
+        // Keep Look At for the entire sketch alongside the zoom-preserving curve action. The curve
+        // can be of another sketch than the menu's, where a pick of that one came first.
+        if curve_owner.is_some()
             && let Some(index) = items.iter().position(|i| i.id == "ui.lookAt")
         {
             items.insert(index + 1, normal_to());

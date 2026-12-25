@@ -166,6 +166,33 @@ fn finished_curve_menu_offers_both_preserved_zoom_and_whole_sketch_framing() {
     assert!(h.app.cam.distance > 20.);
 }
 
+/// A point of a sketch on XY is picked first, then a curve of one on XZ. The menu is the first
+/// sketch's, and Normal to Selection faces the curve along Y, as Ctrl+8 does.
+#[test]
+fn a_curve_picked_after_another_sketchs_point_can_be_faced_from_the_menu() {
+    let (mut h, flat) = far_sketch();
+    h.app.run("sketch.create", json!({"plane": "XZ", "name": "Upright"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [30, 10]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let upright = h.app.session.doc.find_feature("Upright").map(|f| f.id).unwrap();
+    let (point, curve) = {
+        let world = h.app.session.world_state().unwrap();
+        (world.sketch(flat).unwrap().sketch.points[0].id.clone(), world.sketch(upright).unwrap().sketch.curves[0].id.clone())
+    };
+    h.app.session.selection = vec![
+        solidcraft_engine::Sel::ExternalSketchPoint { sketch: flat, id: point },
+        solidcraft_engine::Sel::ExternalSketchCurve { sketch: upright, id: curve },
+    ];
+    h.app.cam.distance = 20.;
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let edit = items.iter().find(|i| i.id == "ui.editSketch").unwrap();
+    assert_eq!(edit.params, Some(json!({"sketch": flat})));
+    let normal = items.iter().find(|i| i.id == "view.normal_to" && i.enabled).unwrap();
+    crate::context_menu::run_item(&mut h.app, normal, egui::Pos2::ZERO);
+    assert!(h.app.cam.back().y.abs() > 0.999999, "{:?}", h.app.cam.back());
+    assert_eq!(h.app.cam.distance, 20.);
+}
+
 /// The viewport menu's Look At (#4105): the same turn as the navigation bar's, for the planar
 /// face under the right-click and for a plane.
 #[test]
