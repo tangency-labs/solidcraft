@@ -2069,9 +2069,8 @@ impl ApartPairs {
         use crate::query::contact::{proved_clear, Clearance};
         use crate::query::face::p1::probe;
         for it in [a, b] {
-            if !self.ready.contains_key(&it.index) {
-                let made = probe(Clearance::of(k, &it.brep, origin))?.flatten();
-                self.ready.insert(it.index, made);
+            if let std::collections::btree_map::Entry::Vacant(place) = self.ready.entry(it.index) {
+                place.insert(probe(Clearance::of(k, &it.brep, origin))?.flatten());
             }
         }
         if [a, b]
