@@ -12,6 +12,7 @@
 //! kernel can take it for lying inside that one, and the body comes out without it or with a
 //! hollow in its place (#39274). [`loses_a_piece`] finds that.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::affine::directions_parallel;
@@ -36,7 +37,7 @@ const SAME_WAY: f64 = 1.0 - 1e-12;
 /// that way: as a sweep's sides are told (`solidcore::eval::sweep_along`).
 const ALONG: f64 = 1e-6;
 
-/// What the lines of [`overlaps`] are asked for, in a failure's words.
+/// What the lines of [`overlaps`] and the normals of [`normals_at`] are asked for, in a failure's words.
 const LINES: &str = "a moved face's check";
 
 #[cfg(test)]
@@ -94,7 +95,8 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         return Ok(None);
     }
     if let Some(along) = along {
-        match trimmed(op, body, &flat, along, Some(moved))? {
+        // (a body that lost a piece says nothing of the move, however small the piece)
+        match trimmed(op, body, &flat, along, (!lost).then_some(moved))? {
             Swept::Right => return Ok(None),
             Swept::Trimmed(body) => return Ok(Some(*body)),
             Swept::Untold => {}
@@ -255,48 +257,91 @@ pub(crate) fn loses_a_piece(body: &Body, faces: &[usize], space: Option<&Aabb3>,
         }
     }
     let record = body.record();
+    let boxes = OnceCell::new();
+    // for each piece, its faces that are left and did not move, each with what is left of it
+    let mut left = Vec::new();
     for region in record.material_regions() {
         // a region's first shell is its outer one
         let outer = record.regions.get(region).and_then(|r| r.shells.first()).and_then(|&s| record.shells.get(s as usize));
         let Some(Shell::Faces { faces: skin, .. }) = outer else { continue };
         let skin: Vec<usize> = skin.iter().map(|f| f.face as usize).collect();
         if !skin.iter().any(|f| now.contains_key(f)) {
-            if !skin.iter().any(|f| faces.contains(f)) && reaches_out_of(body, &skin, space) {
+            let boxes = || boxes.get_or_init(|| body.face_boxes()).as_deref();
+            if !skin.iter().any(|f| faces.contains(f)) && reaches_out_of(boxes(), &skin, space, body.tolerance()) {
                 return Ok(true);
             }
             continue;
         }
-        for &f in skin.iter().filter(|f| !faces.contains(f)) {
-            let Some(&g) = now.get(&f) else { continue };
-            match inside_out(body, f, result, g)? {
-                Some(true) => return Ok(true),
-                Some(false) => break,
-                None => {}
-            }
-        }
+        let kept: Vec<(usize, usize)> = skin.iter().filter(|f| !faces.contains(f)).filter_map(|&f| Some((f, *now.get(&f)?))).collect();
+        left.push(kept.into_iter());
     }
-    Ok(false)
+    any_inside_out(body, result, left)
 }
 
-/// Whether a face of `skin` reaches out of `space`. Not where either has no box.
-fn reaches_out_of(body: &Body, skin: &[usize], space: Option<&Aabb3>) -> bool {
-    let (Some(space), Some(boxes)) = (space, body.face_boxes()) else { return false };
-    let space = space.inflated(body.tolerance());
+/// Whether a face of `skin` reaches out of `space` by more than `tol`, from the body's face `boxes`.
+/// Not where either has no box.
+fn reaches_out_of(boxes: Option<&[Aabb3]>, skin: &[usize], space: Option<&Aabb3>, tol: f64) -> bool {
+    let (Some(space), Some(boxes)) = (space, boxes) else { return false };
+    let space = space.inflated(tol);
     skin.iter().filter_map(|&f| boxes.get(f)).any(|b| !(space.contains(b.min) && space.contains(b.max)))
 }
 
-/// Whether face `g` of `result`, a piece of face `f` of `body` that did not move, faces the other
-/// way than `f`. `None` where a point inside `f` is not on `g`, or a normal there cannot be told.
+/// Whether one of `pieces` of `body` is inside out in `result`: each is faces of `body` with a piece
+/// of each in `result`, and the first that tells ([`turned_over`]) decides. One face of every piece
+/// is asked at a time, all in one session: the kernel gives the points inside a body's faces all at
+/// once, and a session of its own for each piece would copy every face of the body again.
 ///
 /// # Errors
 /// A stop.
-fn inside_out(body: &Body, f: usize, result: &Body, g: usize) -> Result<Option<bool>> {
-    let Some(p) = unless_stopped(body.point_inside_face(f))? else { return Ok(None) };
-    let was = unless_stopped(body.face_normal_at(f, p))?.flatten();
-    let now = unless_stopped(result.face_normal_at(g, p))?.flatten();
-    let (Some(was), Some(now)) = (was, now) else { return Ok(None) };
-    let Some(turned) = Plane::from_normal(p, was).map(|plane| plane.flipped(false)) else { return Ok(None) };
-    Ok(Some(turned.matches_oriented_face(p, now, 0.0, body.tolerance())))
+fn any_inside_out(body: &Body, result: &Body, mut pieces: Vec<std::vec::IntoIter<(usize, usize)>>) -> Result<bool> {
+    if pieces.is_empty() {
+        return Ok(false);
+    }
+    let Some(points) = unless_stopped(crate::surface_untrim::face_points(body))? else { return Ok(false) };
+    loop {
+        let (mut was, mut now) = (Vec::new(), Vec::new());
+        pieces.retain_mut(|faces| {
+            let next = faces.find_map(|(f, g)| Some((f, g, *points.get(f)?)));
+            if let Some((f, g, p)) = next {
+                was.push((f, p));
+                now.push((g, p));
+            }
+            next.is_some()
+        });
+        if pieces.is_empty() {
+            return Ok(false);
+        }
+        let (Some(before), Some(after)) = (unless_stopped(normals_at(body, &was))?, unless_stopped(normals_at(result, &now))?) else {
+            return Ok(false);
+        };
+        let told: Vec<Option<bool>> =
+            was.iter().zip(before).zip(after).map(|((&(_, p), before), after)| turned_over(p, before?, after?, body.tolerance())).collect();
+        if told.contains(&Some(true)) {
+            return Ok(true);
+        }
+        let mut told = told.into_iter();
+        pieces.retain(|_| told.next().flatten().is_none());
+    }
+}
+
+/// The normal out of the material of each face at the point given with it, as
+/// [`Body::face_normal_at`] has it, all in one session; `None` for a point off its face, or where the
+/// face has none.
+///
+/// # Errors
+/// The kernel's failure, or a stop.
+fn normals_at(body: &Body, at: &[(usize, Vec3)]) -> Result<Vec<Option<Vec3>>> {
+    let form = body.ops_body_result(LINES, || KernelError::Failed("a mesh has no faces to check".into()))?;
+    let (ops, order) = &*form;
+    let at: Vec<(usize, [f64; 3])> = at.iter().map(|&(f, p)| (f, [p.x, p.y, p.z])).collect();
+    let normals = ops.face_normals_at_points(order, &at).map_err(|e| crate::body::ops_failure(LINES, e))?;
+    Ok(normals.into_iter().map(|n| n.map(|n| Vec3::from(n.value))).collect())
+}
+
+/// Whether a face with the normal `was` at `p` faces the other way with the normal `now`. `None`
+/// where `was` has no direction.
+fn turned_over(p: Vec3, was: Vec3, now: Vec3, tol: f64) -> Option<bool> {
+    Some(Plane::from_normal(p, was)?.flipped(false).matches_oriented_face(p, now, 0.0, tol))
 }
 
 /// Whether `made` has less surface than `moved`, a body of its volume: `moved` has two faces lying on

@@ -922,6 +922,26 @@ fn a_move_that_gives_back_one_piece_of_three_is_not_the_body() {
     assert!((volume(&right) - was - 156.0).abs() < 1e-6 && !lost(&swept, &right));
 }
 
+/// #39274: a lost piece is not lost sight of for being small. The top of a 100 x 100 x 2 slab goes 10
+/// up, and what came back is the slab alone, without the 0.1 cube beside it: 0.001 of 120 000.001,
+/// less than two volumes that count as the same may differ by (0.01). The cube is there again.
+#[test]
+fn a_tiny_piece_lost_by_a_large_move_is_missed() {
+    let slab = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 2.0)).unwrap();
+    let speck = box_solid(Vec3::new(200.0, 0.0, 0.0), Vec3::new(200.1, 0.1, 0.1)).unwrap();
+    let b = crate::union_all(&[&slab, &speck]).unwrap();
+    assert_eq!(b.material_region_count(), 2);
+    let at = Vec3::new(50.0, 50.0, 2.0);
+    let top = b.face_at_point(at).unwrap().unwrap();
+    let own = b.lumps().unwrap().into_iter().find(|p| volume(p) > 1.0).unwrap();
+    let alone = crate::offset_faces(&own, &[at], 10.0).unwrap();
+    let alone = crate::record::after(alone, &own, &crate::record::counts(&[&b]));
+    let whole = crate::swept_face::settled("offset faces", &b, &[top], Some(10.0), &alone).unwrap().unwrap();
+    assert_eq!((whole.material_region_count(), whole.face_count()), (2, 12));
+    assert!((volume(&whole) - 120_000.001).abs() < 1e-6, "{}", volume(&whole));
+    whole.history().unwrap().check(&whole, &[&b]).unwrap();
+}
+
 /// `n` x `n` cells of 45 x 45, each a 2 thick plate over a 40 x 40 x 4 pad whose four lower edges
 /// are chamfered 2, all one body, with a point on each chamfer; `ball`: a hollow of radius 0.3 in
 /// each pad, 2 in and 2 up from the middle of its front lower edge.
