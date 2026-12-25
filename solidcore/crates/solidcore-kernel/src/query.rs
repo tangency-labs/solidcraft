@@ -12,6 +12,7 @@ pub mod contact;
 pub mod continuity;
 pub mod curve;
 pub mod curve_folds;
+pub mod curve_gap;
 pub mod curve_surface_gap;
 pub mod deviation;
 pub mod distance_bound;
