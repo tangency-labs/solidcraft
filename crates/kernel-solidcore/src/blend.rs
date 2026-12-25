@@ -747,21 +747,18 @@ enum Sides {
 }
 
 impl Sides {
-    /// `c` as the carried face of this chamfer; `None` where the
-    /// chamfer never meets the edge's second face.
+    /// `c` as the carried face of this chamfer; `None` where the chamfer never meets the edge's
+    /// second face.
     fn on(self, c: &solidcore_ops::CarriedFace) -> Option<solidcore_ops::CarriedFace> {
         let (first, distance, side) = match self {
-            Sides::Equal(d) => return Some(c.for_chamfer([d, d])),
+            Sides::Equal(d) => return Some(c.for_chamfer(d)),
             Sides::Unequal { first, distance, side } => (first, distance, side),
         };
         let second = match side {
-            ChamferSide::Distance(d) => d,
-            ChamferSide::Angle(a) => c.chamfer_other_side(distance, a)?,
+            ChamferSide::Distance(d) => solidcore_ops::ChamferSecond::Distance(d),
+            ChamferSide::Angle(a) => solidcore_ops::ChamferSecond::Angle(a),
         };
-        let normal = Vec3::from(c.along).cross(Vec3::from(c.across));
-        // the edge is a sharp one: its other face's normal is well off this
-        let own = if normal.dot(first) > 1.0 - 1e-9 { [distance, second] } else { [second, distance] };
-        Some(c.for_chamfer(own))
+        c.for_chamfer_sides([first.x, first.y, first.z], distance, second)
     }
 }
 

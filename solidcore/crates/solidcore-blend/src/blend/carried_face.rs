@@ -114,6 +114,13 @@ pub fn chamfer_contact(half_tan: f64, [own, other]: [f64; 2]) -> [f64; 2] {
     [own, own - LEDGE * own * (along / up).max(0.0)]
 }
 
+/// Whether the carried face with the unit directions `along` and `across` in it is the face whose
+/// outward unit normal is `normal`. The edge is a sharp one, so its other face's is well off it.
+#[must_use]
+pub fn faces_along(along: Vec3, across: Vec3, normal: Vec3) -> bool {
+    along.cross(across).dot(normal) > 1.0 - SQUARE
+}
+
 /// How far along the other face a chamfer reaches that takes `distance` along one face and stands
 /// at `angle` (in radians) to it; `half_tan` as for [`chamfer_contact`]. `None` where it never
 /// meets the other face.

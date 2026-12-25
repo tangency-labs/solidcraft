@@ -9900,24 +9900,43 @@ pub struct CarriedFace {
 }
 
 impl CarriedFace {
-    /// This face as the one for a chamfer that
-    /// takes `sides` along it and along the other face: only its [`contact`](Self::contact)
-    /// differs (the kernel's [`solidcore::blend::carried_face::chamfer_contact`]).
+    /// This face as the one for a chamfer of `distance` along both faces: only its
+    /// [`contact`](Self::contact) differs (the kernel's
+    /// [`solidcore::blend::carried_face::chamfer_contact`]).
     #[must_use]
-    pub fn for_chamfer(self, sides: [f64; 2]) -> Self {
+    pub fn for_chamfer(self, distance: f64) -> Self {
+        self.for_sides([distance, distance])
+    }
+
+    /// [`for_chamfer`](Self::for_chamfer) for a chamfer of `distance` along the one of the edge's
+    /// two faces whose outward unit normal is `first`, and `second` for the other side. `None`
+    /// where it never meets that other face.
+    #[must_use]
+    pub fn for_chamfer_sides(
+        self,
+        first: [f64; 3],
+        distance: f64,
+        second: ChamferSecond,
+    ) -> Option<Self> {
+        use solidcore::blend::carried_face::{chamfer_other_side, faces_along};
+        let second = match second {
+            ChamferSecond::Distance(d) => d,
+            ChamferSecond::Angle(a) => chamfer_other_side(self.half_tan, distance, a)?,
+        };
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        Some(if faces_along(v(self.along), v(self.across), v(first)) {
+            self.for_sides([distance, second])
+        } else {
+            self.for_sides([second, distance])
+        })
+    }
+
+    /// This face with the contact of a chamfer that takes `sides` along it and the other face.
+    fn for_sides(self, sides: [f64; 2]) -> Self {
         CarriedFace {
             contact: solidcore::blend::carried_face::chamfer_contact(self.half_tan, sides),
             ..self
         }
-    }
-
-    /// How far along the other face a chamfer reaches that takes `distance` along one of the edge's
-    /// two faces and stands at `angle` (in radians) to it
-    /// (the kernel's [`solidcore::blend::carried_face::chamfer_other_side`]). `None` where it never
-    /// meets that face.
-    #[must_use]
-    pub fn chamfer_other_side(&self, distance: f64, angle: f64) -> Option<f64> {
-        solidcore::blend::carried_face::chamfer_other_side(self.half_tan, distance, angle)
     }
 
     /// The outline of the region past the edge's line on the other face's side of it, in
