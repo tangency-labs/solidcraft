@@ -7852,6 +7852,82 @@ fn planar_face_joint_round_matches_keep_rotation_through_repeated_constraints() 
     }
 }
 
+/// A cylinder wall and a planar face meet along a tangent line, regardless of pick order.
+#[test]
+fn planar_face_joint_cylindrical_wall_tangent_to_plane() {
+    use solidcraft_engine::doc::{
+        construct::GeoRef,
+        joints::{AxisRef, AxisTarget, Snap},
+    };
+    for parallel in [false, true] {
+        for cylinder_moves in [false, true] {
+            for flip in [false, true] {
+                let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+                app.run("component.create", json!({"name":"Plate", "grounded":false})).unwrap();
+                app.run("solid.box", json!({"length":20, "width":20, "height":6, "corner":[0,0,0]})).unwrap();
+                app.run("component.activate", json!({"component":"root"})).unwrap();
+                app.run("component.create", json!({"name":"Cylinder", "grounded":false})).unwrap();
+                app.run("solid.cylinder", json!({"radius":4, "height":10, "base":[40,10,12]})).unwrap();
+                app.run("component.activate", json!({"component":"root"})).unwrap();
+                let plate = occ(&app, "Plate");
+                let cylinder = occ(&app, "Cylinder");
+                let (moving, fixed) = if cylinder_moves { (cylinder, plate) } else { (plate, cylinder) };
+                let world = |app: &SolveApp, id| solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, id);
+                let fixed_before = world(&app, fixed);
+                let moving_before = world(&app, moving);
+                let plate_point = if parallel { Vec3::new(20.0, 10.0, 3.0) } else { Vec3::new(10.0, 10.0, 6.0) };
+                let plane = crate::dialogs::face_sel_shown_on(&app.session, "Body1", plate_point).unwrap();
+                let wall = crate::dialogs::face_sel_shown_on(&app.session, "Body2", Vec3::new(44.0, 10.0, 17.0)).unwrap();
+                let (first, second) = if cylinder_moves { (wall, plane) } else { (plane, wall) };
+                app.start("joint.create");
+                let mut d = app.dialog.take().unwrap();
+                d.pick(&app.session, first);
+                d.pick(&app.session, second);
+                let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+                f.match_faces = true;
+                f.offset[2] = "1 mm".into();
+                f.flip = flip;
+                let commands = apply_commands(&app, &d).unwrap();
+                let p = &commands[0].1;
+                assert_eq!(p["type"], "line_on_plane");
+                assert_eq!(p["match_tangent_faces"], true);
+                assert_eq!(p["a"]["occurrence"], fixed);
+                assert_eq!(p["b"]["occurrence"], moving);
+                let reply = app.run(&commands[0].0, p.clone()).unwrap();
+                assert_eq!(reply["conflicts"], json!([]), "{reply}");
+                assert_eq!(reply["errors"], json!([]), "{reply}");
+                let dof = reply["dof"].as_array().unwrap().iter().find(|d| d["occurrence"] == moving).unwrap();
+                assert_eq!(dof["dof"], 4, "{reply}");
+                assert_eq!(world(&app, fixed), fixed_before);
+                assert_ne!(world(&app, moving), moving_before);
+                assert!(app.session.doc.occurrences.iter().all(|o| !o.grounded));
+                if parallel && !flip {
+                    let after = world(&app, moving);
+                    for (a, b) in after.iter().zip(&moving_before).take(3) {
+                        assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6));
+                    }
+                }
+                // A is the plane and B is the actual cylindrical wall, with the wall's
+                // persistent face name and radius, independent of either end cap.
+                let j = app.session.doc.assembly.joints.last().unwrap();
+                assert_eq!(j.kind, JointKind::LineOnPlane);
+                assert_eq!(j.constraint, Some(Constraint::Tangent));
+                assert!(matches!(&j.a.snap, Snap::FaceCenter { .. }));
+                assert!(matches!(&j.b.snap, Snap::Axis { axis, .. } if matches!(axis.as_ref(),
+                    AxisRef::Target(AxisTarget::Geo { geo: GeoRef::Face { name: Some(_), .. } }))));
+                let st = app.session.model.state();
+                let a = app.session.doc.origin_world(&st, &j.a).unwrap();
+                let b = app.session.doc.origin_world(&st, &j.b).unwrap();
+                let relative = solidcraft_engine::doc::mat_mul(&solidcraft_engine::doc::mat_inverse(&a).unwrap(), &b);
+                assert!(relative[2][2].abs() < 1e-6, "axis must lie parallel to the plane: {relative:?}");
+                let expected = if flip { -5.0 } else { 5.0 };
+                assert!((relative[3][2] - expected).abs() < 1e-6, "axis must be one radius plus the gap from the plane: {relative:?}");
+                assert_eq!(app.session.doc.origin_radius(&st, &j.b).unwrap(), 4.0);
+            }
+        }
+    }
+}
+
 /// The opt-in animation shows a new joint moving, then hands off the exact solved preview.
 #[test]
 fn planar_face_joint_placement_animation_is_optional_and_settles() {

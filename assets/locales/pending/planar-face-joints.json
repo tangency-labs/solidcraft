@@ -1,49 +1,49 @@
 {
   "en": {
     "joint.match_faces": "Mate planar and round faces in Joint",
-    "joint.match_faces_help": "Keep the second component in place and move the first as little as possible. Two planar faces can slide and turn in the plane; two round references can slide and turn along their common axis.",
+    "joint.match_faces_help": "Keep the second component in place and move the first as little as possible. Two planar faces can slide and turn in the plane; two round references can slide and turn along their common axis. A cylindrical wall and planar face meet tangentially along a line.",
     "joint.animate_placement": "Animate Joint placement",
     "joint.animate_placement_help": "Animate the movement of components to their solved placement when creating a Joint."
   },
   "ja": {
     "joint.match_faces": "Jointで平面と円筒面を面拘束",
-    "joint.match_faces_help": "2番目のコンポーネントを固定し、1番目を最小限移動します。平面同士では面内の移動と回転を、円形参照同士では共通軸方向の移動と回転を許容します。",
+    "joint.match_faces_help": "2番目のコンポーネントを固定し、1番目を最小限移動します。平面同士では面内の移動と回転を、円形参照同士では共通軸方向の移動と回転を許容します。円筒側面と平面は直線上で正接拘束します。",
     "joint.animate_placement": "Jointの移動をアニメーション表示",
     "joint.animate_placement_help": "Joint作成時にコンポーネントが拘束位置へ移動する様子をアニメーション表示します。"
   },
   "ar": {
     "joint.match_faces": "قيّد الأوجه المستوية والدائرية في المفصل",
-    "joint.match_faces_help": "أبقِ المكوّن الثاني في موضعه وحرّك الأول بأقل قدر ممكن. يمكن للأوجه المستوية الانزلاق والدوران في المستوى، ويمكن للمرجعين الدائريين الانزلاق والدوران على المحور المشترك.",
+    "joint.match_faces_help": "أبقِ المكوّن الثاني في موضعه وحرّك الأول بأقل قدر ممكن. يمكن للأوجه المستوية الانزلاق والدوران في المستوى، ويمكن للمرجعين الدائريين الانزلاق والدوران على المحور المشترك. ويتلامس الجدار الأسطواني مع الوجه المستوي على طول خط مماس.",
     "joint.animate_placement": "حرّك موضع المفصل بصريًا",
     "joint.animate_placement_help": "اعرض حركة المكوّنات إلى موضعها المحسوب عند إنشاء مفصل."
   },
   "he": {
     "joint.match_faces": "הצמד פאות מישוריות ועגולות במפרק",
-    "joint.match_faces_help": "השאר את הרכיב השני במקומו והזז את הראשון מעט ככל האפשר. פאות מישוריות יכולות לנוע ולהסתובב במישור; הפניות עגולות יכולות להחליק ולהסתובב לאורך הציר המשותף.",
+    "joint.match_faces_help": "השאר את הרכיב השני במקומו והזז את הראשון מעט ככל האפשר. פאות מישוריות יכולות לנוע ולהסתובב במישור; הפניות עגולות יכולות להחליק ולהסתובב לאורך הציר המשותף. דופן גלילית ופאה מישורית משיקות לאורך קו.",
     "joint.animate_placement": "הנפש מיקום מפרק",
     "joint.animate_placement_help": "הצג את תנועת הרכיבים למיקום המחושב בעת יצירת מפרק."
   },
   "vi": {
     "joint.match_faces": "Ghép các mặt phẳng và tròn trong Khớp",
-    "joint.match_faces_help": "Giữ nguyên thành phần thứ hai và dịch chuyển thành phần thứ nhất ít nhất có thể. Hai mặt phẳng có thể trượt và xoay trong mặt phẳng; hai tham chiếu tròn có thể trượt và xoay dọc theo trục chung.",
+    "joint.match_faces_help": "Giữ nguyên thành phần thứ hai và dịch chuyển thành phần thứ nhất ít nhất có thể. Hai mặt phẳng có thể trượt và xoay trong mặt phẳng; hai tham chiếu tròn có thể trượt và xoay dọc theo trục chung. Thành trụ và mặt phẳng tiếp xúc theo một đường tiếp tuyến.",
     "joint.animate_placement": "Hoạt ảnh vị trí Khớp",
     "joint.animate_placement_help": "Hiển thị chuyển động của các thành phần đến vị trí đã giải khi tạo Khớp."
   },
   "zh": {
     "joint.match_faces": "在接头中配合平面与圆形面",
-    "joint.match_faces_help": "保持第二个组件的位置，以最小幅度移动第一个组件。两个平面可在平面内滑动和转动；两个圆形参照可沿共同轴滑动并绕轴转动。",
+    "joint.match_faces_help": "保持第二个组件的位置，以最小幅度移动第一个组件。两个平面可在平面内滑动和转动；两个圆形参照可沿共同轴滑动并绕轴转动。圆柱侧面与平面沿一直线相切。",
     "joint.animate_placement": "播放接头定位动画",
     "joint.animate_placement_help": "创建接头时，以动画显示组件移动到求解位置的过程。"
   },
   "de": {
     "joint.match_faces": "Ebene und runde Flächen im Gelenk zusammenfügen",
-    "joint.match_faces_help": "Die zweite Komponente bleibt an ihrem Platz. Die erste wird möglichst wenig bewegt. Ebene Flächen dürfen in der Ebene gleiten und sich drehen; runde Referenzen dürfen entlang der gemeinsamen Achse gleiten und sich um sie drehen.",
+    "joint.match_faces_help": "Die zweite Komponente bleibt an ihrem Platz. Die erste wird möglichst wenig bewegt. Ebene Flächen dürfen in der Ebene gleiten und sich drehen; runde Referenzen dürfen entlang der gemeinsamen Achse gleiten und sich um sie drehen. Eine Zylinderwand und eine ebene Fläche berühren sich tangential entlang einer Linie.",
     "joint.animate_placement": "Gelenkplatzierung animieren",
     "joint.animate_placement_help": "Zeigt beim Erstellen eines Gelenks die Bewegung der Komponenten an ihre berechnete Position."
   },
   "ko": {
     "joint.match_faces": "조인트에서 평면과 원형 면 결합",
-    "joint.match_faces_help": "두 번째 구성요소를 제자리에 두고 첫 번째 구성요소를 최소한으로 이동합니다. 두 평면은 평면 내에서 이동하고 회전하며 두 원형 참조는 공통 축을 따라 이동하고 축 주위로 회전할 수 있습니다.",
+    "joint.match_faces_help": "두 번째 구성요소를 제자리에 두고 첫 번째 구성요소를 최소한으로 이동합니다. 두 평면은 평면 내에서 이동하고 회전하며 두 원형 참조는 공통 축을 따라 이동하고 축 주위로 회전할 수 있습니다. 원통 측면과 평면은 선을 따라 접합니다.",
     "joint.animate_placement": "조인트 배치 애니메이션",
     "joint.animate_placement_help": "조인트를 생성할 때 구성요소가 계산된 위치로 이동하는 과정을 애니메이션으로 표시합니다."
   }

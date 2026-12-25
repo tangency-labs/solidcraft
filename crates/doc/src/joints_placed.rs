@@ -1093,7 +1093,7 @@ pub(crate) fn expand(doc: &Document, st: &ModelState) -> Option<Expanded> {
         body.map_or(j.a.occurrence, |body| body.occurrence)
     });
     let Copies { bodies, ids, .. } = copies;
-    Some(Expanded { assembly, bodies, ids, start: Start { anchor, datum: Some(has_datum) }, refused: errors })
+    Some(Expanded { assembly, bodies, ids, start: Start { anchor, datum: Some(has_datum), ..Start::default() }, refused: errors })
 }
 
 #[cfg(test)]

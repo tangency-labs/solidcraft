@@ -938,6 +938,9 @@ impl RefShape {
     /// axis carrying a rim centre (`pick: Some(_)`) counts as [`RefShape::Round`] so `Insert`
     /// accepts it while continuing to reject datum axes and straight edges.
     pub fn of_in(st: &ModelState, snap: &Snap) -> RefShape {
+        if cylindrical_wall(st, snap).is_some() {
+            return RefShape::Round;
+        }
         if let Snap::Axis { axis, pick: Some(_), .. } = snap
             && let AxisRef::Target(AxisTarget::Geo { geo: crate::construct::GeoRef::Edge { at, name } }) = axis.as_ref()
         {
@@ -2668,6 +2671,8 @@ impl Solution {
 pub(crate) struct Start {
     /// The occurrence to hold when nothing joined is fixed. `None`: the first joint's A side.
     pub(crate) anchor: Option<u64>,
+    /// The reference occurrence to keep at its current placement for a new face match.
+    pub(crate) preferred_anchor: Option<u64>,
     /// Whether a joint has a datum plane or axis side. `None`: as the joints solved have.
     pub(crate) datum: Option<bool>,
 }
@@ -4608,14 +4613,30 @@ pub fn solve_holding(doc: &Document, st: &ModelState, held: &Held) -> Solution {
 /// solves still close and check every loop, respect held values and limits, and report errors;
 /// they leave `Solution::dof` empty rather than returning the spanning tree's approximate count.
 pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis) -> Solution {
+    solve_with_start(doc, st, held, analysis, None)
+}
+
+/// Place a new face match with its reference preferred as the hold of a floating group.
+/// Explicitly grounded occurrences and pattern-driven placements still take precedence.
+pub fn solve_preferring_anchor(doc: &Document, st: &ModelState, anchor: u64) -> Solution {
+    solve_with_start(doc, st, &Held::new(), Analysis::DegreesOfFreedom, Some(anchor))
+}
+
+fn solve_with_start(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis, preferred_anchor: Option<u64>) -> Solution {
     let active = doc.active_assembly();
     let doc = &*active;
     let _scope = KEEP_FAILURES.get().then(|| FailureScope(FAILURE_SCOPE.replace(Some(lookup_digest(doc)))));
     // A design with flexible occurrences of linked subassemblies is solved with their own copies
     // of their parts as occurrences ([`placed`]); any other design as it is.
     match placed::expand(doc, st) {
-        Some(expanded) => expanded.fold(doc, solve_as_given(doc, &expanded.assembly, st, held, analysis, expanded.start())),
-        None => placed::kept_dof(doc, solve_as_given(doc, &doc.assembly, st, held, analysis, Start::default()), None),
+        Some(expanded) => {
+            let start = Start { preferred_anchor, ..expanded.start() };
+            expanded.fold(doc, solve_as_given(doc, &expanded.assembly, st, held, analysis, start))
+        }
+        None => {
+            let start = Start { preferred_anchor, ..Start::default() };
+            placed::kept_dof(doc, solve_as_given(doc, &doc.assembly, st, held, analysis, start), None)
+        }
     }
 }
 
@@ -5122,14 +5143,19 @@ fn build<'a>(
         // Every joint end before `from` (end `nth`, two to a joint) is in a group walked before
         // this one, so the search starts at `from`: starting at the first joint made the groups of
         // a large design quadratic.
-        let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
-            joints
-                .iter()
-                .skip(nth / 2)
-                .flat_map(|j| [j.a.occurrence, j.b.occurrence])
-                .skip(nth % 2)
-                .find(|occ| group.contains(occ) && worlds.has(*occ))
-        });
+        let hold = group
+            .iter()
+            .copied()
+            .find(|&occ| Some(occ) == start.preferred_anchor)
+            .or_else(|| group.iter().copied().find(|&occ| Some(occ) == start.anchor))
+            .or_else(|| {
+                joints
+                    .iter()
+                    .skip(nth / 2)
+                    .flat_map(|j| [j.a.occurrence, j.b.occurrence])
+                    .skip(nth % 2)
+                    .find(|occ| group.contains(occ) && worlds.has(*occ))
+            });
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
@@ -5512,10 +5538,29 @@ impl Document {
         Ok(mat_mul(&t, &f))
     }
 
-    /// The radius of the round face a circle origin is on (mm; an error when it is on none).
+    /// The radius of the round face a circle or cylindrical wall origin is on.
     pub fn origin_radius(&self, st: &ModelState, o: &JointOrigin) -> Result<f64> {
+        if let Some((body, radius)) = cylindrical_wall(st, &o.snap) {
+            if self.model_body_component(body) == component_of(self, o.part())? {
+                return Ok(radius);
+            }
+            return Err(DocError::Invalid("joint origin: cylindrical wall is on another component".into()));
+        }
         circle_at(self, st, o).map(|c| c.radius)
     }
+}
+
+/// A saved wall axis names its actual cylindrical surface. Its radius is read from that
+/// same face, with the body qualifier when needed, and no rim or end-plane dependency.
+fn cylindrical_wall<'a>(st: &'a ModelState, snap: &Snap) -> Option<(&'a crate::ModelBody, f64)> {
+    let Snap::Axis { axis, .. } = snap else { return None };
+    let AxisRef::Target(AxisTarget::Geo { geo: crate::construct::GeoRef::Face { at, name: Some(name), body } }) = axis.as_ref() else {
+        return None;
+    };
+    let hit = crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), name, *at)?;
+    let body = st.bodies.get(hit.body)?;
+    let cylinder = solidcraft_kernel::cylinder_face(&body.body, hit.face)?;
+    Some((body, cylinder.radius))
 }
 
 #[path = "joints_cam.rs"]

@@ -531,7 +531,15 @@ impl JointForm {
             }
         };
         let first = kind(0)?;
-        (Some(first) == kind(1)).then_some(first)
+        let second = kind(1)?;
+        if first == second {
+            return Some(first);
+        }
+        let round_row = usize::from(first == JointKind::Planar);
+        let Sel::Face { body, index, .. } = inputs.get(round_row)?.items.first()? else { return None };
+        let state = crate::open_meshing::session_world(&app.session);
+        let body = state.body(body)?;
+        solidcraft_engine::kernel::cylinder_face(&body.body, *index).map(|_| JointKind::LineOnPlane)
     }
 
     fn side_start(&self, row: usize) -> usize {
@@ -2287,7 +2295,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 f.select_kind(previous, &app.session.doc);
             }
             let mut selected = f.kind;
-            host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS).enabled(face_match.is_none())]);
+            let mut labels = TYPE_LABELS;
+            if face_match == Some(JointKind::LineOnPlane) {
+                labels[selected] = "constrain.rule_tangent";
+            }
+            host.show([Field::choice("jt_type", "Type", &mut selected, &labels).enabled(face_match.is_none())]);
             if face_match.is_none() {
                 kind_icons(host, &mut selected);
                 f.select_kind(selected, &app.session.doc);
@@ -2296,7 +2308,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
             if let Some(kind) = face_match {
-                if kind == JointKind::Planar {
+                if matches!(kind, JointKind::Planar | JointKind::LineOnPlane) {
                     enter |= host.show([Field::expr("joint_offset_z", "ui.offset", &mut f.offset[2], "")]);
                 }
                 host.show([
@@ -4189,11 +4201,16 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                 let a = snap(1, "component 2's joint origin")?;
                 let b = snap(0, "component 1's joint origin")?;
                 let mut p = json!({ "type": kind, "a": a.param, "b": b.param, "flip": f.flip, "capture": f.capture_position });
-                if kind == JointKind::Planar {
-                    p["match_planar_faces"] = json!(true);
-                    p["offset"] = json!(f.offset[2]);
-                } else {
-                    p["match_round_faces"] = json!(true);
+                match kind {
+                    JointKind::Planar => {
+                        p["match_planar_faces"] = json!(true);
+                        p["offset"] = json!(f.offset[2]);
+                    }
+                    JointKind::LineOnPlane => {
+                        p["match_tangent_faces"] = json!(true);
+                        p["offset"] = json!(f.offset[2]);
+                    }
+                    _ => p["match_round_faces"] = json!(true),
                 }
                 if !f.name.trim().is_empty() {
                     p["name"] = json!(f.name.trim());
