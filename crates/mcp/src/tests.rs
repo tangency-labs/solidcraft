@@ -873,6 +873,29 @@ fn skill_reference_falls_back_to_skill_md_when_reference_md_is_absent() {
 }
 
 #[test]
+fn skill_reference_default_file_resolves_for_every_skill() {
+    let mut s = server();
+    let r = call(&mut s, 1, "tools/list", json!({}));
+    let t = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "skill_reference").expect("skill_reference tool");
+    // A client may fill in the schema's default `file` as well as leave it out; both must resolve.
+    let advertised = t["inputSchema"]["properties"]["file"].get("default").cloned();
+    let refused = raw_tool(&mut s, "skill_reference", json!({"skill": "unknown"}));
+    let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+    let skills: Vec<&str> = text.split("Available skills: ").nth(1).expect("list of available skills").split(", ").collect();
+    assert!(skills.len() >= 6, "{skills:?}");
+    for skill in skills {
+        let mut args = json!({"skill": skill});
+        if let Some(file) = &advertised {
+            args["file"] = file.clone();
+        }
+        let r = raw_tool(&mut s, "skill_reference", args);
+        assert!(r.get("error").is_none(), "{skill}: {r}");
+        assert_ne!(r["result"]["isError"], json!(true), "{skill}: {r}");
+        assert!(!r["result"]["content"][0]["text"].as_str().unwrap_or("").is_empty(), "{skill}: {r}");
+    }
+}
+
+#[test]
 fn skill_reference_refuses_unknown_names_and_paths_with_available_choices() {
     let mut s = server();
     let skills = [
@@ -917,7 +940,8 @@ fn skill_reference_is_advertised_as_read_only() {
     assert_eq!(t["annotations"]["destructiveHint"], false);
     assert_eq!(t["annotations"]["openWorldHint"], false);
     assert_eq!(t["inputSchema"]["required"], json!(["skill"]));
-    assert_eq!(t["inputSchema"]["properties"]["file"]["default"], "reference.md");
+    // The default file differs per skill, so the schema names none: a client that fills in schema defaults would ask for a file some skills lack.
+    assert!(t["inputSchema"]["properties"]["file"].get("default").is_none(), "{}", t["inputSchema"]["properties"]["file"]);
     // The description names every skill the tool serves, so an agent that trusts it finds them all (#19633).
     let description = t["description"].as_str().unwrap();
     let refused = raw_tool(&mut s, "skill_reference", json!({"skill": "unknown"}));
