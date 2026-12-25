@@ -337,7 +337,8 @@ fn oblique_end_reach(
 /// sharp curved side edge of one of its faces (e.g. a circular bore or barrel rim) bends
 /// backward past the end within `d_rail` of the blended edge's line. Returns `0.0` for
 /// convex, curved, or closed filleted edges, and skips smooth tangent side edges and sides that
-/// carry the blended edge on smoothly past the end (solidcraft#38100).
+/// carry the blended edge on smoothly past the end (solidcraft#38100). `0.0` too where the
+/// kernel runs no round on to a rim ([`Kernel::with_rim_reach`]).
 fn curved_concave_end_reach(
     k: &Kernel,
     target: &mut Brep,
@@ -347,7 +348,7 @@ fn curved_concave_end_reach(
     d_rail: f64,
     radius: f64,
 ) -> Result<f64> {
-    if edge::is_closed(target, edge_id)? {
+    if !k.runs_on_to_rims() || edge::is_closed(target, edge_id)? {
         return Ok(0.0);
     }
     let (Some(start_v), Some(end_v)) = edge::start_end_vertices(target, edge_id)? else {
@@ -408,6 +409,7 @@ fn curved_concave_end_reach(
         }
     }
     Ok(if max_along > 0.0 {
+        k.note_rim_reach();
         2.0 * max_along + radius
     } else {
         0.0

@@ -15,6 +15,7 @@ use solidcraft_doc::kernel::{StepImport, StepMetadata, StepNode};
 use solidcraft_doc::{Document, FeatureKind, IDENTITY, Mat};
 use solidcraft_kernel::api::record::Vec3;
 
+use crate::cmd::materials::{NAME_BYTES, cut_name};
 use crate::{EngineError, Result, Session};
 
 /// Most components one import makes below its own (the rest of the file stays in the parent).
@@ -869,11 +870,13 @@ fn assign_materials(s: &mut Session, feature: u64, stated: &[(&str, &solidcraft_
 /// - with a name alone: the built-in or design material of that name, if there is one;
 /// - with a density alone, or a density no material may have: none (nothing names it).
 ///
-/// Names are compared without regard to ASCII case; a name is cut to 128 characters, and trimmed
-/// again after the cut, as the design trims a name it looks up ([`solidcraft_doc::Document::user_material`]).
+/// Names are compared without regard to ASCII case. A name is made one a material library can
+/// carry: a control character reads as a space, and it is cut to [`NAME_BYTES`] bytes (the stem of
+/// an ` (imported N)` copy to what leaves room for the suffix) and trimmed again after the cut, as
+/// the design trims a name it looks up ([`solidcraft_doc::Document::user_material`]).
 fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::FileMaterial) -> Option<String> {
-    let cut: String = m.name.as_deref()?.trim().chars().take(128).collect();
-    let name = cut.trim_end().to_string();
+    let clean: String = m.name.as_deref()?.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let name = cut_name(clean.trim(), NAME_BYTES).to_string();
     if name.is_empty() {
         return None;
     }
@@ -881,15 +884,14 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     if !solidcraft_doc::valid_density(density) {
         return None;
     }
-    // A copy keeps the whole name, so a copy made for one name is never taken for another that
+    // A copy keeps as much of the name as fits before its suffix: all of it, unless the name is
+    // within a suffix of the limit. So a copy made for one name is not taken for another that only
     // begins the same way.
     let copy = |n: &str| {
-        n.get(..name.len())
-            .filter(|head| head.eq_ignore_ascii_case(&name))
-            .and_then(|_| n.get(name.len()..))
-            .and_then(|rest| rest.strip_prefix(" (imported "))
-            .and_then(|rest| rest.strip_suffix(')'))
-            .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+        n.rsplit_once(" (imported ").is_some_and(|(head, rest)| {
+            rest.strip_suffix(')').is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+                && head.eq_ignore_ascii_case(cut_name(&name, NAME_BYTES.saturating_sub(n.len() - head.len())))
+        })
     };
     if solidcraft_doc::material_density(&name) == Some(density) {
         return doc.material_name(&name);
@@ -903,7 +905,12 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     let new = if doc.material_name(&name).is_none() {
         name
     } else {
-        (1..=solidcraft_doc::MAX_USER_MATERIALS + 1).map(|k| format!("{name} (imported {k})")).find(|n| doc.material_name(n).is_none())?
+        (1..=solidcraft_doc::MAX_USER_MATERIALS + 1)
+            .map(|k| {
+                let suffix = format!(" (imported {k})");
+                format!("{}{suffix}", cut_name(&name, NAME_BYTES.saturating_sub(suffix.len())))
+            })
+            .find(|n| doc.material_name(n).is_none())?
     };
     doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None, origin: None });
     Some(new)
