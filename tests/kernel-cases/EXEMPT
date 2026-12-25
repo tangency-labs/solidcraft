@@ -121,6 +121,9 @@ construct.plane                   builds with the first construct.plane.* method
 construct.plane.square_to_line    a plane through a point, square to a line: plane_through_point_square_to_line_* (crates/engine/tests/unit/construct_tests.rs)
 construct.point                   builds with the first construct.point.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.point.average           the point at the average of two or more points: tested in crates/engine/tests/unit/construct_tests.rs
+design_notes.clear                the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
+design_notes.list                 the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
+design_notes.record               the assistant's design notes: no geometry, tested in crates/ui-egui/src/agent_chat/tests.rs
 diagnostics.crash_report          crash reports
 diagnostics.crash_reports         crash reports
 diagnostics.crash_reports.clear   crash reports
@@ -197,6 +200,10 @@ drawing.hole_callout              a drawing: tested in crates/engine/tests/unit/
 drawing.image.add                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.inspect                   a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.list                      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.manual_weld.add           a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
+drawing.manual_weld.edit          a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
+drawing.manual_weld.inspect       a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
+drawing.manual_weld.remove        a drawing: manual weld symbols, tested in crates/engine/src/cmd/drawing_manual_weld_tests.rs
 drawing.note.add                  a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.note.delete               a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.note.edit                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -308,6 +315,7 @@ form.blend.export                  Forms interchange: blender_surface_export_eva
 form.blend.import                  Forms interchange: blender_import_stages_independent_forms_and_export_retains_saved_source_and_world_frame in crates/engine/src/cmd/forms_prototype.rs
 form.edit                          Forms editing: hierarchical_face_drag_keeps_one_undo_step_and_reopens_from_design in crates/engine/src/cmd/forms_prototype.rs
 form.edit_face                     Forms Edit Face: form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo in crates/engine/src/cmd/edit_face_tests.rs
+form.edit_face.move                Forms Edit Face: form_mode_moves_points_by_their_share_of_an_expression in crates/engine/src/cmd/edit_face_tests.rs
 form.extrude                       Forms construction: form_extrude_of_a_sketch_rectangle_finishes_to_its_prism_follows_the_sketch_and_reopens in crates/engine/src/cmd/forms_prototype/extrude.rs
 form.pipe                          Forms construction: pipe_path_preview_saved_recompute_sculpt_freeze_and_regeneration_are_undoable in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.close              Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
@@ -392,10 +400,12 @@ inspect.machinability             read-only query: tested in crates/engine/tests
 inspect.overhang                  display analysis: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.overhang.report           read-only query: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
+inspect.section.measure           exact read query: solidcore-kernel prism::section_measure, solidcore-ops prism tests and crates/engine/src/tests.rs section measure
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
 inspect.surface_types             display: face colours by surface kind, crates/engine/src/view_display_tests.rs
 inspect.sweep_clearance           read-only query: tested in crates/engine/tests/unit/cmd/sweep_clearance_tests.rs
+inspect.terminals                 read-only terminal faces: tested in crates/engine/src/cmd/terminals_tests.rs and solidcore-ops terminals_tests.rs
 inspect.thickness                 display analysis: shading, and a read-only query tested in crates/engine/src/cmd/surface_analysis.rs
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/tests/unit/cmd/tolerance_stack_tests.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
@@ -790,6 +800,7 @@ surface.chamfer                   tested in the engine: crates/engine/src/cmd/su
 surface.edit_face                 tested in the engine: crates/engine/src/cmd/edit_face_tests.rs and in solidcore: solidcore/crates/solidcore-ops/tests/face_cvs.rs; the offset field over the face's own net is kernel::nets::field_face
 surface.fillet                    tested in the engine: crates/engine/src/cmd/surface.rs (surface_fillet_* tests); the trim, sewing and fillet are existing kernel operations with their own cases
 surface.from_net                  crates/engine/src/cmd/net_edits_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/surfaces/32924-from-net-*.json (rational quarter cylinder 100π, sphere octant with a pole 50π, a 64 × 64 bicubic, a net of no area refused)
+surface.inset                     tested in the engine: crates/engine/src/cmd/surface.rs (inset_* tests, closed-form areas) and the kernel's crates/kernel-solidcore/src/inset_tests.rs
 surface.loft.handles              read-only query of what the app draws to edit a surface loft's shape (crates/ui-egui/tests/scenarios/surface_loft_outline_click_unpicks.json); builds no body
 surface.midsurface                tested in the engine: crates/engine/tests/unit/schema/surface_midsurface_tests.rs and crates/engine/tests/unit/midsurface_samples_tests.rs (the pairing and sheets in crates/doc/src/midsurface.rs tests)
 surface.midsurface_analyze        read-only analysis, no geometry made: crates/engine/tests/unit/schema/surface_midsurface_tests.rs (the analysis in crates/doc/src/midsurface.rs tests)
@@ -797,10 +808,21 @@ surface.morph                     tested in the engine: crates/engine/src/cmd/su
 surface.offset_curve              a linked 3D sketch curve: crates/engine/tests/unit/cmd/surface_offset_curve_tests.rs (closed-form offsets) and the kernel's crates/kernel-solidcore/src/offset_curve_tests.rs
 surface.rebuild                   tested in the engine: crates/engine/src/cmd/net_edits_tests.rs (closed-form counts, bounds, volumes and areas) and solidcore-ops surface_cvs rebuild tests
 surface.tspline                   tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the cage and its sheet in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
+surface.tspline.attach            tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the attached sheet in solidcore/crates/solidcore-ops/src/tspline_attach/tests.rs)
+surface.tspline.band              tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the bands in solidcore/crates/solidcore-ops/src/tspline_attach/tests.rs)
+surface.tspline.continue          tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (which face an attached edge continues; the pins in solidcore/crates/solidcore-ops/src/tspline_attach/tests.rs)
+surface.tspline.detach            tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (keeps the fitted cage: a_side_attached_at_g0_runs_along_the_edge_and_keeps_its_fit_when_detached)
+surface.tspline.edge_order        tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the eases in solidcore/crates/solidcore-ops/src/tspline_attach/tests.rs)
+surface.tspline.fill              tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (layouts, volumes and closeness to curved faces in solidcore/crates/solidcore-ops/src/tspline_fill/tests.rs)
+surface.tspline.join              tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (a fill sewn in and taken out, by volume; the sewing in solidcore/crates/solidcore-ops/src/tspline_fill/tests.rs)
+surface.tspline.mark              tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the marked layouts in solidcore/crates/solidcore-ops/src/tspline_fill/tests.rs)
 surface.tspline.merge             tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the merge in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
 surface.tspline.move_points       tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the edge shares in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
 surface.tspline.net               read-only query of the cage the app draws to edit a T-spline Surface: crates/engine/src/cmd/surface_tspline_tests.rs; builds no body
+surface.tspline.replace           tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the fit and the sewing in solidcore/crates/solidcore-ops/src/tspline_fill/replace/tests.rs)
 surface.tspline.split             tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the split in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
+surface.tspline.weight            tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the frame shares in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
+surface.tspline.weight_range      read-only query of the factors a weight may change by: crates/engine/src/cmd/surface_tspline_tests.rs; builds no body
 tab.layout.apply                   manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.list                    manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.remove                  manages an application view layout; no geometry, tested in the engine and UI
