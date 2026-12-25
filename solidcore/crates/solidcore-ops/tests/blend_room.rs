@@ -5716,9 +5716,10 @@ fn a_notched_strip_s_edges_are_rounded_with_one_piece_left_out() {
 /// ask is refused with `BandsOverlap` leaving the body untouched (while the two long edges alone
 /// build the exact one-round volume `5197.974933 mm³`). On a sharper 30° wedge with `r = 2.0`,
 /// the one-round ball reaches `x = 5.727 > 3.866`, swallowing the end edge's round whole, so the
-/// 3-edge ask builds the exact one-round wedge (`1011.927056 mm³`). On a 1 mm thick plate with
-/// `r = 0.8 > 0.5`, the 3-edge ask is refused with `BandsOverlap` instead of cutting a Gothic-arch
-/// crease.
+/// 3-edge ask builds the exact one-round wedge (`1011.927056 mm³`). On plates whose sides beyond
+/// the flat are parallel (no single round can replace the two opposing rounds), rounding the long
+/// edges together with end edges still builds cleanly (1.2 mm clipped-corner plate at `r = 0.624`
+/// builds `370.7688 mm³`, matching 0.72.0).
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form test expectations, not ops geometry
 fn narrow_flat_two_long_edges_with_an_end_edge_never_build_crossing_rounds() {
@@ -5801,26 +5802,57 @@ fn narrow_flat_two_long_edges_with_an_end_edge_never_build_crossing_rounds() {
         b30.volume(1e-10).unwrap()
     );
 
-    // 3) 1 mm thick plate (parallel sides) with r = 0.8 > 0.5: refused with BandsOverlap.
+    // 3) Parallel-sided plates have no single round that can replace the two opposing rounds:
+    //    both the 1.2 mm clipped-corner plate at r = 0.624 (370.7688 mm³, matching 0.72.0) and
+    //    the 1 mm rectangular plate at r = 0.8 still build cleanly.
+    let clipped = prism(
+        &[
+            (0.0, 0.0),
+            (22.0, 0.0),
+            (22.42, 0.36),
+            (22.42, 0.84),
+            (22.0, 1.2),
+            (0.0, 1.2),
+        ],
+        14.0,
+    );
+    let e_clipped = [
+        edge_at(&clipped, [11.0, 0.0, 14.0]),
+        edge_at(&clipped, [22.21, 0.18, 14.0]),
+        edge_at(&clipped, [22.42, 0.6, 14.0]),
+        edge_at(&clipped, [22.21, 1.02, 14.0]),
+        edge_at(&clipped, [11.0, 1.2, 14.0]),
+    ];
+    blend(
+        &clipped,
+        Blend::Round,
+        &e_clipped,
+        &[0.624; 5],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(clipped.check(CheckLevel::All).unwrap().is_valid());
+    let got_clipped = clipped.volume(1e-10).unwrap();
+    assert!(
+        (got_clipped - 370.7688).abs() < 1e-3,
+        "clipped plate volume {got_clipped} vs 370.7688"
+    );
+
     let plate = make_box([0.0, 0.0, 0.0], [1.0, 20.0, 20.0]).unwrap();
     let e_plate = [
         edge_at(&plate, [0.0, 0.0, 10.0]),
         edge_at(&plate, [0.5, 0.0, 0.0]),
         edge_at(&plate, [1.0, 0.0, 10.0]),
     ];
-    match blend(
+    blend(
         &plate,
         Blend::Round,
         &e_plate,
         &[0.8; 3],
         &[],
         Corners::Filled,
-    ) {
-        Err(Error::TooLarge {
-            why: Some(RoomReason::BandsOverlap),
-            ..
-        }) => {}
-        other => panic!("expected TooLarge(BandsOverlap) on 1 mm plate, got {other:?}"),
-    }
-    assert!((plate.volume(1e-10).unwrap() - 400.0).abs() < 1e-9);
+    )
+    .unwrap();
+    assert!(plate.check(CheckLevel::All).unwrap().is_valid());
 }
