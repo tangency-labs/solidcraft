@@ -1014,6 +1014,17 @@ fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: 
 pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     let Some(g) = find_group(app, id) else { return Vec::new() };
     let mut v = Vec::new();
+    // One index of the design's names serves Move/Copy, the contents label and Isolate below.
+    let path = scope_path(scope);
+    let state = app.session.model.state();
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
+    let placed = names.as_ref().map(|names| (names, path.as_slice()));
+    let bodies = group_bodies(app, &state, id, placed);
+    // First, as in a body's menu: every body in the group and the groups inside it (#36443).
+    if g.folder == "bodies" {
+        let free = !bodies.is_empty() && !bodies.iter().any(|b| app.session.visibility.locked_bodies.contains(b));
+        v.extend([Item::action("ui.moveBodies", "Move/Copy", "move").with(json!({ "bodies": bodies, "only": true })).on(free), Item::sep()]);
+    }
     // Paste beside Rename, as the clipboard sits beside Delete and Rename in every menu.
     if g.folder == "bodies" || g.folder == "sketches" {
         v.push(paste_item(app, g.component, scope, &g.folder, Some(id)));
@@ -1038,11 +1049,6 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
         // The group itself: its items keep their own state.
         Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/g{id}") })),
     ]);
-    // One index of the design's names serves both the label and Isolate below.
-    let path = scope_path(scope);
-    let state = app.session.model.state();
-    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
-    let placed = names.as_ref().map(|names| (names, path.as_slice()));
     // Everything in the group at once; Alt-click on the group's eye does the same (#26012).
     let label =
         if group_contents_shown_placed(app, id, scope, placed) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
@@ -1050,7 +1056,7 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     contents.tip = Some(tr!("browser.group_contents_tip").into());
     v.push(contents);
     if g.folder == "bodies" {
-        v.push(isolate_bodies_item(app, &group_bodies(app, &state, id, placed)));
+        v.push(isolate_bodies_item(app, &bodies));
     } else if g.folder == "components" {
         let paths = crate::browser_search::component_group_paths(&app.session, id, &path);
         if let Some(first) = paths.first() {
