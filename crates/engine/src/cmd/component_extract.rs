@@ -1793,7 +1793,11 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
     }
     let mut stack: Vec<std::path::PathBuf> = s.design_path().into_iter().map(|own| absolute(Path::new(own))).collect();
     match bring_history(s, comp, link, &mut stack, &mut out) {
-        Ok(next) => {
+        Ok(mut next) => {
+            // Break Link selects nothing of its own (bringing the history in selects the component,
+            // as a paste does): what was picked stays, less what it removed.
+            next.selection = next.surviving_picks(&s.selection);
+            next.selection_all_bodies = s.selection_all_bodies;
             s.accept_computed(next)?;
             out.history = true;
         }
@@ -3070,6 +3074,34 @@ mod tests {
         assert_eq!(out["parameters"], json!(["w"]), "{out}");
         run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
         assert!((total_volume(&s) - (64.0 + 1500.0)).abs() < 1e-6, "{}", total_volume(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Break Link computed on a copy of the design, as the window computes it beside itself, finds
+    /// the linked file from the design's folder, though a copy has no file of its own, and both of
+    /// the links inside that file.
+    #[test]
+    fn break_link_computed_on_a_copy_finds_the_files_beside_the_design() {
+        let dir = folder("break-beside");
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        let mut middle = Session::default();
+        for (name, x) in [("one", 0), ("two", 100)] {
+            let part = dir.join("parts").join(format!("{name}.sc"));
+            save_part(&part, "20 mm");
+            run(&mut middle, "component.insert_design", json!({"path": part, "translate": [x, 0, 0]}));
+        }
+        run(&mut middle, "file.save", json!({"path": dir.join("middle.sc")}));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": dir.join("middle.sc")}));
+        run(&mut s, "file.save", json!({"path": dir.join("whole.sc")}));
+        let before = shapes(&s);
+        let prepared = s.scratch().compute_commands(&[("component.break_link".into(), json!({"component": "middle"}))], None).unwrap();
+        let replies = s.accept_commands(prepared).unwrap();
+        let out = &replies[0].1;
+        assert_eq!((&out["history"], &out["warnings"], &out["path"]), (&json!(true), &json!([]), &json!("middle.sc")), "{out}");
+        assert_eq!(out["nested_links"].as_array().map(Vec::len), Some(2), "{out}");
+        assert!(s.doc.links.is_empty() && s.path.is_some());
+        assert_eq!(shapes(&s), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
