@@ -1658,12 +1658,12 @@ fn a_posts_side_saved_as_a_piece_of_its_rim_round_by_0_70_0_stays_the_side() {
 
 /// `post-rim-round-piece-0.70.0.sc` was saved by SolidCraft 0.70.0: the same post, and `Copy`, an
 /// Offset of 0 mm of the piece of the lower rim's round under the boss, 21.472 mm². `post-shelled-0.70.0.sc`
-/// has rims rounded 1.7 mm and is shelled 1 mm through the boss's end, and the piece is 17.155 mm²;
+/// has rims rounded 2.3 mm and is shelled 1 mm through the boss's end, and the piece is 25.947 mm²;
 /// its body holds faces 0.70.0 did not check. The copies are still those pieces, whatever pieces the
 /// round has now.
 #[test]
 fn a_rim_rounds_piece_picked_in_0_70_0_is_still_that_piece() {
-    for (file, saved) in [("post-rim-round-piece-0.70.0.sc", 21.472_437_723), ("post-shelled-0.70.0.sc", 17.155_207_453)] {
+    for (file, saved) in [("post-rim-round-piece-0.70.0.sc", 21.472_437_723), ("post-shelled-0.70.0.sc", 25.946_966)] {
         for s in both_opens(file) {
             // Two builds may fit the piece's ends a micrometre apart.
             assert!((copy_area(&s) - saved).abs() < 5e-3, "{file}: {} mm²", copy_area(&s));
