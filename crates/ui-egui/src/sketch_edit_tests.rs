@@ -2486,6 +2486,7 @@ fn a_refused_spline_keeps_the_sketch_open_with_its_points() {
 #[test]
 fn what_a_model_change_took_from_a_view_sketch_is_said_in_words() {
     use serde_json::json;
+    crate::i18n::install();
     let said = |kind: &str| crate::view_sketch_note(&json!({"sketch": "Outline", "kind": kind, "why": "detail"}));
     for kind in ["constraints_removed", "not_solved"] {
         assert!(said(kind).contains("Outline") && !said(kind).contains("detail"), "{kind}: {}", said(kind));
