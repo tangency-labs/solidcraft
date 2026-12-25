@@ -5013,12 +5013,26 @@ fn reset_incompatible_captures(doc: &mut Document, id: u64, was_kind: JointKind,
     for f in &mut doc.features {
         let solidcraft_doc::FeatureKind::CapturePosition { joints, .. } = &mut f.kind else { continue };
         for captured in joints.iter_mut().filter(|c| c.joint == id) {
-            zero_changed_units(&mut captured.values, was_kind, k);
-            for (i, e) in captured.exprs.iter_mut().enumerate() {
-                if was_kind.is_angle(i) != k.is_angle(i) {
-                    *e = None;
-                }
-            }
+            reset_captured(captured, was_kind, k);
+        }
+    }
+}
+
+/// [`reset_incompatible_captures`] on the session: the records in its design, and the copy of them
+/// it last synchronized the joints from. Without the second, the rewrite would read as a new
+/// capture and put every captured value over the joint's current ones.
+fn reset_session_captures(s: &mut Session, id: u64, was_kind: JointKind, k: JointKind) {
+    reset_incompatible_captures(s.doc_mut(), id, was_kind, k);
+    if let Some(captured) = s.last_capture_state.as_mut().and_then(|(_, joints)| joints.get_mut(&id)) {
+        reset_captured(captured, was_kind, k);
+    }
+}
+
+fn reset_captured(captured: &mut solidcraft_doc::CapturedJoint, was_kind: JointKind, k: JointKind) {
+    zero_changed_units(&mut captured.values, was_kind, k);
+    for (i, e) in captured.exprs.iter_mut().enumerate() {
+        if was_kind.is_angle(i) != k.is_angle(i) {
+            *e = None;
         }
     }
 }
@@ -5269,7 +5283,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         }
         if let Some(k) = kind {
             clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
-            reset_incompatible_captures(s.doc_mut(), id, was_kind, k);
+            reset_session_captures(s, id, was_kind, k);
         }
         s.pending_joint_bases.remove(&id);
         let sol = resolve(s);
@@ -5358,7 +5372,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     }
     if let Some(k) = kind {
         clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
-        reset_incompatible_captures(s.doc_mut(), id, was_kind, k);
+        reset_session_captures(s, id, was_kind, k);
     }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
     // is now, keeping the turn the joint was given within a half turn (#22215). A relation's

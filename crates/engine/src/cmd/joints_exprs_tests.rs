@@ -246,6 +246,33 @@ fn a_value_that_changes_unit_with_the_joint_type_starts_again_at_zero() {
     assert!(near(at(&s), seated), "{:?} {seated:?}", at(&s));
 }
 
+/// Rewriting the timeline's record is not a new capture: a value that keeps its unit stays where
+/// it was driven, and its captured position stays for Revert Position.
+#[test]
+fn a_value_that_keeps_its_unit_stays_when_the_record_is_rewritten() {
+    for keep_in_place in [false, true] {
+        let mut s = cubes();
+        run(&mut s, "joint.create", json!({"type": "cylindrical", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Sleeve"}));
+        let joint = |s: &Session| s.doc.assembly.joints.first().cloned().unwrap_or_else(|| panic!("no joint"));
+        let corner = |s: &Session| [b_corner(s), place(s, "B", Vec3::new(25.0, 5.0, 0.0))];
+        run(&mut s, "joint.drive", json!({"joint": "Sleeve", "values": [90, 10]}));
+        run(&mut s, "component.capture_position", json!({}));
+        run(&mut s, "joint.drive", json!({"joint": "Sleeve", "values": [30, 20]}));
+        let before = corner(&s);
+        // A ball's first value is an angle as the sleeve's is; its second was a distance.
+        run(&mut s, "joint.edit", json!({"joint": "Sleeve", "type": "ball", "keep_in_place": keep_in_place}));
+        assert_eq!(joint(&s).captured.map(|c| (c[0].to_degrees().round(), c[1])), Some((90.0, 0.0)), "{keep_in_place}");
+        if keep_in_place {
+            let after = corner(&s);
+            assert!(near(before[0], after[0]) && near(before[1], after[1]), "{before:?} {after:?}");
+        } else {
+            assert!((joint(&s).values[0] - 30f64.to_radians()).abs() < 1e-9, "{:?}", joint(&s).values);
+            run(&mut s, "component.revert_position", json!({}));
+            assert!((joint(&s).values[0] - 90f64.to_radians()).abs() < 1e-9, "{:?}", joint(&s).values);
+        }
+    }
+}
+
 /// keep_in_place still holds the part where it is when the value restarts at 0: the offset
 /// takes up the slide.
 #[test]
