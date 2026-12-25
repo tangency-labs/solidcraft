@@ -174,3 +174,43 @@ fn a_shell_made_again_for_a_lost_wall_does_not_leave_hollow_solid() {
         assert!((got - 5878.0).abs() < 3.0, "{got}");
     }
 }
+
+/// Two shells made only by the last ways to make one, which look for hollow left solid. A place in
+/// the sharp corner between two walls stays solid in a right shell too, and must not count.
+///
+/// The first is a block with a round and two turned slots that cross, open at the round and the top:
+/// its 4868.3443 less the outlines moved in by the wall, layer by layer. The second is a block with
+/// four pockets and a wall of half the width between two of them: 4282 of its cells of 1 mm lie less
+/// than the wall behind a face.
+#[test]
+fn a_right_shell_with_sharp_corners_is_not_taken_for_one_left_solid() {
+    let mut s = Session::default();
+    let corner = json!([-12.657, -10.8215, 0]);
+    run(&mut s, "solid.box", json!({"corner": corner, "length": 25.314, "width": 21.643, "height": 11.748, "body_name": "A"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[12.657, -10.8215, 5.874]], "radius": 8.135}));
+    let slots = [("T0", [12.772, 6.324], 66.835, [5.94879, 2.099371, -1.0]), ("T1", [12.304, 7.349], 23.225, [6.860094, -0.367931, -1.0])];
+    for (name, [length, width], angle, at) in slots {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-length / 2.0, -width / 2.0, 0], "length": length, "width": width, "height": 14.748, "operation": "new", "body_name": name}),
+        );
+        run(&mut s, "solid.move", json!({"bodies": [name], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": angle, "translate": at}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": [name], "operation": "cut"}));
+    }
+    let open = json!([[10.274_313_664_952_565, -8.438_813_664_952_566, 5.874], [7.776, -5.9405, 11.748]]);
+    run(&mut s, "solid.shell", json!({"body": "A", "faces": open, "thickness": 2.0}));
+    let got = volume(&mut s);
+    assert!((got - 2866.873).abs() < 2e-3, "{got}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 28, "width": 21, "height": 13, "body_name": "A"}));
+    for (corner, [length, width, height]) in
+        [([12, 3, 4], [13, 10, 4]), ([7, 13, -1], [9, 12, 6]), ([11, 11, -3], [13, 4, 4]), ([23, 17, -1], [3, 10, 3])]
+    {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "operation": "cut", "targets": ["A"]}));
+    }
+    run(&mut s, "solid.shell", json!({"body": "A", "faces": [[0.5, 0.5, 13]], "thickness": 2}));
+    let got = volume(&mut s);
+    assert!((got - 4282.0).abs() < 1e-6, "{got}");
+}
