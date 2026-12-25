@@ -197,6 +197,21 @@ mod tests {
         assert!(said.contains("pattern was released") && !error && h.app.status_undo, "{said}");
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.doc.sketch(sketch).unwrap().patterns.contains(&pattern), "Undo brings the pattern back");
+
+        // A check of what a delete would do changes nothing, so it says nothing of the kind.
+        let items = json!([{"type":"sketch_curve","id":copy}, {"type":"axis","name":"X"}]);
+        let steps = h.app.session.undo.len();
+        let dry = h.app.run("selection.delete", json!({"items":items,"dry_run":true})).unwrap();
+        assert!(dry.get("released_patterns").is_none(), "{dry}");
+        assert_eq!(h.app.session.undo.len(), steps);
+        let said = h.app.status.as_ref().is_some_and(|(said, ..)| said.contains("released"));
+        assert!(!h.app.status_undo && !said, "{:?}", h.app.status);
+
+        // With something that can't be deleted, both are said, and Undo stays on offer.
+        crate::delete::request(&mut h.app, json!({"items":items}));
+        h.settle();
+        let (said, _, error) = h.app.status.clone().expect("a status message");
+        assert!(said.contains("pattern was released") && said.contains("deleted; ") && !error && h.app.status_undo, "{said}");
     }
 
     /// #39672: a pattern with fewer copies says how many constraints and dimensions went with them.
@@ -210,7 +225,7 @@ mod tests {
         h.app.run("sketch.constraint.parallel", json!({"a":"tied","b":copy})).unwrap();
         h.app.run("sketch.pattern.rectangular", json!({"pattern":rectangular,"count":2})).unwrap();
         let (said, _, error) = h.app.status.clone().expect("a status message");
-        assert!(said.contains("fewer copies") && said.ends_with('1') && !error && h.app.status_undo, "{said}");
+        assert!(said.contains("Copies of the sketch pattern were removed") && said.ends_with('1') && !error && h.app.status_undo, "{said}");
     }
 
     #[test]

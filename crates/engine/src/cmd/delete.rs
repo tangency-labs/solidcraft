@@ -71,7 +71,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         // What the check computes is kept where this session keeps it (a check run ahead, off a
         // front end's window thread), so the delete itself finds it there (#9917).
         t.model.keep(s.model.kept());
-        return apply(&mut t, p);
+        let mut would = apply(&mut t, p)?;
+        // Nothing was released: a front end tells of a release beside an Undo for it.
+        if let Some(reply) = would.as_object_mut() {
+            reply.remove("released_patterns");
+        }
+        return Ok(would);
     }
     // A delete that is refused part-way puts the design back, and with it the selection: an item
     // that went before the refusal (a joint origin, an occurrence) is there again, still selected.
@@ -690,6 +695,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !features.is_empty() {
         sub(s, "timeline.delete", json!({ "features": features }))?;
+        // The sketch itself went, and with it the copies its pattern released.
+        if s.active_sketch.is_none() {
+            released.clear();
+        }
         done = true;
     }
     // Bodies still there (not made by a feature deleted above) get a Remove feature.

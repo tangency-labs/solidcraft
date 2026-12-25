@@ -13554,4 +13554,9 @@ fn deleting_part_of_a_pattern_names_the_pattern_it_releases() {
             assert_eq!(named, releases.then(|| json!([id])), "{command} {gone:?}: {reply}");
         }
     }
+    // The sketch goes in the same delete, and the copies left with it: nothing is released.
+    let (mut s, _, copies) = drawn();
+    let items = json!([{"type": "sketch_curve", "id": copies[1]}, {"type": "feature", "id": s.active_sketch.unwrap()}]);
+    let reply = run(&mut s, "selection.delete", json!({"items": items}));
+    assert!(s.active_sketch.is_none() && reply.get("released_patterns").is_none(), "{reply}");
 }

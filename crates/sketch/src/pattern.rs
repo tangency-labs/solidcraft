@@ -532,6 +532,13 @@ impl Sketch {
         }
         let kept: std::collections::HashSet<_> = self.constraints.iter().map(|c| c.id.as_str()).collect();
         let on_a_gone_copy = |kind: &ConstraintKind| {
+            // An offset's distance names no curves by index; it goes with the offset's sources.
+            if let ConstraintKind::OffsetDistance { output, .. } = kind {
+                return before
+                    .freeform_chain_offsets
+                    .iter()
+                    .any(|o| o.outputs.contains(output) && o.sources.iter().any(|(id, _)| gone_curves.contains(id.as_str())));
+            }
             let (ps, cs) = kind.indices();
             ps.iter().filter_map(|i| before.points.get(*i)).any(|p| gone_points.contains(p.id.as_str()))
                 || cs.iter().filter_map(|i| before.curves.get(*i)).any(|c| gone_curves.contains(c.id.as_str()))

@@ -1428,6 +1428,18 @@ fn fewer_copies_name_what_was_on_the_removed_ones() {
     assert_eq!(kinds(&fewer), gone, "{fewer}");
     let more = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "count": 6}));
     assert_eq!(kinds(&more), [""; 0], "{more}");
+
+    // An offset along a copy and a spline joined to it: its distance goes with the copy.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["seed"]}));
+    let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["seed"], "count": 3, "spacing": 40}));
+    let last = ids(&made["curves"])[1].clone();
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[80, 20], [95, 30], [110, 20]]}));
+    run(&mut s, "sketch.offset", json!({"curves": [last], "distance": "2", "side": [85, 10], "chain": true}));
+    assert_eq!(sketch(&s).freeform_chain_offsets.len(), 1);
+    let fewer = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": made["pattern"], "count": 2}));
+    assert!(sketch(&s).freeform_chain_offsets.is_empty());
+    assert!(kinds(&fewer).contains(&"OffsetDimension".to_string()), "{fewer}");
 }
 
 /// A circular pattern's `count` given as a number may be 1: the original alone, no copy and no
