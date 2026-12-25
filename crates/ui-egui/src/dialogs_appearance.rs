@@ -83,10 +83,15 @@ pub(crate) fn parse_emissive(x: &Value) -> Option<Emissive> {
     Emissive::new(parse_color(x.get("color")?)?, x.get("strength")?.as_f64()?).ok().flatten()
 }
 
+/// A glow as the appearance commands take and report it.
+fn emissive_json(glow: Emissive) -> Value {
+    json!({"color": hex(glow.color()), "strength": glow.strength()})
+}
+
 /// Adds the glow to a look's parameters; without one they stay as they are, which gives no glow.
 pub(crate) fn add_emissive(params: &mut Value, emissive: Option<Emissive>) {
     if let Some(glow) = emissive {
-        params["emissive"] = json!({"color": hex(glow.color()), "strength": glow.strength()});
+        params["emissive"] = emissive_json(glow);
     }
 }
 
@@ -144,9 +149,13 @@ pub(crate) const FAVORITES: usize = 1;
 
 /// The id a favorite look is kept under in `Prefs::render_library_favorites`, as the Render
 /// library and `appearance.favorite` key it (`render_workspace_library::appearance_id`): a preset's
-/// id, else the look's name, colour, opacity and surface response.
+/// id, else the look's name, colour, opacity, surface response and, when it has one, glow.
 pub(crate) fn favorite_id(look: &Look) -> String {
-    look.preset.as_ref().map_or_else(|| json!([look.name, hex(look.color), look.opacity, look.pbr]).to_string(), |preset| preset.id.clone())
+    match (&look.preset, look.emissive) {
+        (Some(preset), _) => preset.id.clone(),
+        (None, Some(glow)) => json!([look.name, hex(look.color), look.opacity, look.pbr, emissive_json(glow)]).to_string(),
+        (None, None) => json!([look.name, hex(look.color), look.opacity, look.pbr]).to_string(),
+    }
 }
 
 /// The looks of `lib` and of the loaded local library that are marked as favorites.
