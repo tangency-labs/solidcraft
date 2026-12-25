@@ -299,7 +299,9 @@ pub fn capture_patch_loops(ss: &SolvedSketch, indices: &[usize]) -> Vec<Loop3d> 
 /// them and more (a corner was rounded), or only curves among them (the rounding was taken out),
 /// unless such a loop was there beside it from the start (`Loop3d::exact`). Failing that too, the
 /// only one [`drawn_again`] with new sides. Anything less could be a neighbour that shares a side,
-/// so it is never taken.
+/// so it is never taken. Only where the sketch has a single loop, and the patch is of its first, is
+/// there no neighbour to take: then any number of sides may be new, as 0.72.0 rebuilt it by the
+/// index ([`patch_loop_mostly_new`] tells when most are).
 pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Vec<Option<usize>> {
     let now = loop_boundaries(ss);
     let only = |test: &dyn Fn(&BTreeSet<&str>) -> bool| {
@@ -317,8 +319,9 @@ pub fn patch_loops(ss: &SolvedSketch, indices: &[usize], saved: &[Loop3d]) -> Ve
         }
         let near = if want.exact { (None, false) } else { only(&|l| within(l, &curves)) };
         let left = curves_left(ss, &curves);
+        let enough = 2 * left.len() >= curves.len() || (want.index == 0 && now.len() == 1);
         match near {
-            (None, _) => match only(&|l| drawn_again(want, &curves, &left, l)) {
+            (None, _) => match only(&|l| enough && drawn_again(want, &curves, &left, l)) {
                 (found, false) => found,
                 _ => None,
             },
@@ -341,12 +344,19 @@ fn curves_left<'a>(ss: &SolvedSketch, curves: &BTreeSet<&'a str>) -> BTreeSet<&'
 }
 
 /// Whether `now` is the loop saved as `want` with some of its sides deleted and drawn again: it has
-/// every saved curve the sketch still has (`left`), at least half of all of them (`curves`), and its
-/// other sides were all drawn since. A neighbour from before has a side from before; one drawn since
-/// lacks the saved curves it does not share.
+/// every saved curve (`curves`) the sketch still has (`left`), and its other sides were all drawn
+/// since. A neighbour from before has a side from before; one drawn since lacks the saved curves it
+/// does not share.
 fn drawn_again(want: &Loop3d, curves: &BTreeSet<&str>, left: &BTreeSet<&str>, now: &BTreeSet<&str>) -> bool {
     let mut others = now.difference(curves).peekable();
-    2 * left.len() >= curves.len() && left.is_subset(now) && others.peek().is_some() && others.all(|id| want.is_newer(id))
+    left.is_subset(now) && others.peek().is_some() && others.all(|id| want.is_newer(id))
+}
+
+/// Whether loop `found` of the sketch, which [`patch_loops`] took for the one saved, has new sides and
+/// fewer than half of the saved ones are left: then it may be another loop.
+pub fn patch_loop_mostly_new(ss: &SolvedSketch, saved: &Loop3d, found: usize) -> bool {
+    let curves: BTreeSet<&str> = saved.curves.iter().map(String::as_str).collect();
+    2 * curves_left(ss, &curves).len() < curves.len() && loop_boundaries(ss).get(found).is_some_and(|l| !l.is_subset(&curves))
 }
 
 /// What a feature's profile selection falls back to when evaluated: one note per curve loop that
@@ -2134,6 +2144,17 @@ mod tests {
         assert_eq!(found(&["ghjk", "fklm"], 1, &in_a_grid), None, "a cell drawn since while a side is left elsewhere");
         assert_eq!(found(&["efhx", "fghx"], 1, &own), None, "cut in two");
         assert_eq!(found(&["efghr", "efghs"], 1, &own), None, "two could be it");
+        // The sketch's only loop, and the patch of its first: any number of sides drawn again.
+        let alone = saved(&["abcd"], 0);
+        assert_eq!(found(&["defg"], 0, &alone), Some(0), "three sides drawn again");
+        assert_eq!(found(&["efgh"], 0, &alone), Some(0), "all four drawn again");
+        assert_eq!(found(&["defg", "hijk"], 0, &alone), None, "three sides drawn again beside another loop");
+        assert_eq!(found(&["efgh", "ijkl"], 0, &alone), None, "two new loops");
+        assert_eq!(found(&["efgh"], 0, &saved(&["abcd", "efgh"], 0)), None, "the loop left was there beside it");
+        assert_eq!(found(&["a"], 0, &saved(&["ab", "ab"], 0)), None, "part of it");
+        for (now, mostly_new) in [("efgh", true), ("defg", true), ("cdef", false), ("abcde", false), ("a", false)] {
+            assert_eq!(patch_loop_mostly_new(&with_3d_loops(&[now]), &alone[0], 0), mostly_new, "{now}");
+        }
         // A curve that crosses itself bounds loops only their order tells apart.
         let second = saved(&["abcd", "w", "w"], 2);
         assert_eq!(found(&["w", "w"], 2, &second), Some(1));
