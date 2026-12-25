@@ -3417,6 +3417,18 @@ fn a_graded_web_thickens_the_walls_by_shrinking_the_cells() {
 }
 
 #[test]
+fn a_far_web_below_the_web_thins_the_walls_to_it() {
+    // Size 6 and web 3 at the origin, web 1 at 20 mm and beyond: the pitch is 6 + 1 = 7. The cell
+    // on the origin is 4 mm across, a wall of 3; far cells are 6 mm across, a wall of 1.
+    let spec = CellGridSpec { size: 6.0, web: 3.0, ..graded(GradeOrigin::Point(v(0.0, 0.0)), 20.0, None, Some(1.0)) };
+    let plan = run(&[rect(-60.0, -60.0, 60.0, 60.0)], &spec);
+    let centre = |x: f64, y: f64| plan.cells.iter().find(|c| c.center == v(x, y)).unwrap();
+    assert_eq!(centre(0.0, 0.0).area, 16.0);
+    assert_eq!(centre(35.0, 0.0).area, 36.0);
+    assert_eq!(centre(42.0, 0.0).area, 36.0);
+}
+
+#[test]
 fn cells_a_grade_makes_smaller_than_the_least_size_are_left_out() {
     // Size 8 at the origin down to 1 at 40 mm: with a least size of 4, cells whose side
     // 8 - 7 d / 40 is under 4 go, that is every cell more than 160/7 mm out.
@@ -3443,6 +3455,18 @@ fn a_grade_that_leaves_out_every_cell_names_the_least_size() {
     }
     let err = plan(&[rect(-30.0, -30.0, 30.0, 30.0)], &spec).unwrap_err().to_string();
     assert!(err.contains("smaller than the least cell size, 5 mm") && err.contains("`size_min`"), "{err}");
+}
+
+#[test]
+fn a_grade_that_leaves_no_cell_does_not_blame_the_least_size_alone() {
+    // The cell on the origin is 4 mm, over the least size of 2, but crosses the edges of a field
+    // 2 mm high; its neighbours, 5 mm out, are 1 mm.
+    let mut spec = graded(GradeOrigin::Point(v(0.0, 0.0)), 1.0, Some(1.0), None);
+    if let Some(g) = &mut spec.grade {
+        g.size_min = 2.0;
+    }
+    let err = plan(&[rect(-4.0, -1.0, 4.0, 1.0)], &spec).unwrap_err().to_string();
+    assert!(!err.contains("every cell") && err.contains("no other fits the field"), "{err}");
 }
 
 #[test]

@@ -443,7 +443,7 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
     if out.cells.is_empty() && too_small > 0 {
         let least = spec.grade.map_or(MIN_SIZE, |g| g.size_min.max(MIN_SIZE));
         return Err(CellGridError::Parameter(format!(
-            "every cell is smaller than the least cell size, {least} mm: lower `size_min`, or change the grade so the cells come out larger"
+            "no cell is left: some are smaller than the least cell size, {least} mm, and no other fits the field: lower `size_min`, change the grade so the cells come out larger, or make the field larger"
         )));
     }
     Ok(out)
