@@ -235,6 +235,54 @@ fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
     Some(format!("{before}{}", locale.text(id)))
 }
 
+/// Recognition refusals keep face names and coordinates literal in command and timeline errors.
+fn sheet_recognition_refusal(locale: Locale, text: &str) -> Option<String> {
+    if let Some((before, detail)) = text.split_once("Material is missing from the recognised sheet at face `") {
+        for (reason, id) in [
+            ("This torus face curves in two directions and cannot be unfolded.", "diagnostic.sheet_recognize_saved_fold"),
+            ("The face is not accounted for by a panel, bend, roll or sheet edge.", "diagnostic.sheet_recognize_saved_face"),
+        ] {
+            let suffix = format!(". {reason} This saved recognition keeps its previous result.");
+            let Some((location, after)) = detail.split_once(suffix.as_str()) else { continue };
+            let Some((face, point)) = location.rsplit_once("` at ") else { continue };
+            let message = locale.format(id, &[("face", face), ("point", point)]);
+            return Some(format!("{before}{message}{after}"));
+        }
+    }
+    let (before, detail) = text.split_once("Cannot recognise sheet metal: ")?;
+    for (prefix, suffix, id) in [
+        (
+            "a hem or fold follows a bend at face `",
+            ". This torus face curves in two directions and cannot be unfolded. The solid is unchanged.",
+            "diagnostic.sheet_recognize_fold_on_bend",
+        ),
+        (
+            "face `",
+            " is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged.",
+            "diagnostic.sheet_recognize_unaccounted_face",
+        ),
+    ] {
+        let Some(detail) = detail.strip_prefix(prefix) else { continue };
+        let Some((location, after)) = detail.split_once(suffix) else { continue };
+        let Some((face, point)) = location.rsplit_once("` at ") else { continue };
+        let message = locale.format(id, &[("face", face), ("point", point)]);
+        return Some(format!("{before}{message}{}", sheet_recognition_way_out(locale, after)));
+    }
+    None
+}
+
+/// What follows a recognition refusal: which other faces it holds for, and how to leave them out.
+fn sheet_recognition_way_out(locale: Locale, text: &str) -> String {
+    const ALL: &str = ". Pick all of these faces in Skip Faces to leave them out.";
+    if let Some(rest) = text.strip_prefix(" Pick this face in Skip Faces to leave it out.") {
+        return format!(" {}{rest}", locale.text("diagnostic.sheet_recognize_skip_one"));
+    }
+    match text.strip_prefix(" The same goes for: ").and_then(|t| t.split_once(ALL)) {
+        Some((faces, rest)) => format!(" {}{rest}", locale.format("diagnostic.sheet_recognize_skip_all", &[("faces", faces)])),
+        None => text.to_string(),
+    }
+}
+
 /// A revolve can report the same axis hint in a command error or a timeline diagnostic.
 fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
     if !text.ends_with('?') {
@@ -532,6 +580,9 @@ impl LocaleNames for Locale {
         if let Some(message) = save_warning(self, text) {
             return message;
         }
+        if let Some(message) = translated_detail(self, text, "error.emboss_plane_orientation") {
+            return message;
+        }
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
         }
@@ -614,6 +665,9 @@ impl LocaleNames for Locale {
         if let Some(message) = delete_face_grew(self, text) {
             return message;
         }
+        if let Some(message) = sheet_recognition_refusal(self, text) {
+            return message;
+        }
         if let Some(message) = curve_pick_error(self, text) {
             return message;
         }
@@ -621,6 +675,7 @@ impl LocaleNames for Locale {
             "diagnostic.pattern_circular_coordinate_range",
             "diagnostic.pattern_spacing_coordinate_range",
             "diagnostic.blend_open_rim",
+            "diagnostic.emboss_across_axis",
             "diagnostic.thread_flat_face",
             "diagnostic.drawing_dimension_reads_zero_horizontal",
             "diagnostic.drawing_dimension_reads_zero_vertical",
@@ -703,9 +758,14 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
-    if let Some(message) = airfoil_binary_hint(locale, text)
+    if let Some(message) = translated_detail(locale, text, "error.emboss_plane_orientation") {
+        return message;
+    }
+    if let Some(message) = sheet_recognition_refusal(locale, text)
+        .or_else(|| airfoil_binary_hint(locale, text))
         .or_else(|| revolve_axis_hint(locale, text))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
+        .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
     {
         return message;
@@ -1424,6 +1484,28 @@ mod tests {
     }
 
     #[test]
+    fn sheet_recognition_refusals_translate_with_literal_face_and_point() {
+        install();
+        for message in [
+            "Cannot recognise sheet metal: a hem or fold follows a bend at face `F4:side` at (1.000, 2.000, 3.000). This torus face curves in two directions and cannot be unfolded. The solid is unchanged. Pick this face in Skip Faces to leave it out.",
+            "Cannot recognise sheet metal: face `F4:side` at (1.000, 2.000, 3.000) is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged. The same goes for: `F5` (4.000, 5.000, 6.000), `F6` (7.000, 8.000, 9.000). Pick all of these faces in Skip Faces to leave them out.",
+            "Material is missing from the recognised sheet at face `F4:side` at (1.000, 2.000, 3.000). This torus face curves in two directions and cannot be unfolded. This saved recognition keeps its previous result.",
+            "Material is missing from the recognised sheet at face `F4:side` at (1.000, 2.000, 3.000). The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
+        ] {
+            let wrapped = format!("sheet.recognize: {message}; another warning");
+            assert_eq!(Locale::for_language("en").diagnostic(&wrapped), wrapped);
+            let translated = Locale::for_language("de").diagnostic(&wrapped);
+            assert_ne!(translated, wrapped);
+            assert!(translated.contains("`F4:side`") && translated.contains("(1.000, 2.000, 3.000)"), "{translated}");
+            assert!(!translated.contains("Skip Faces"), "the way out is translated too: {translated}");
+            if message.contains("The same goes for") {
+                assert!(translated.contains("`F5` (4.000, 5.000, 6.000), `F6` (7.000, 8.000, 9.000)"), "{translated}");
+            }
+            assert!(translated.starts_with("sheet.recognize: ") && translated.ends_with("; another warning"));
+        }
+    }
+
+    #[test]
     fn empty_boolean_component_diagnostic_translates_with_literal_names() {
         install();
         let message = "solid.extrude: there is no body to cut or intersect in component 'Part {1}'; the tool may overlap 'Bracket' in component 'Imported STEP' — activate that component or pick the body as a target";
@@ -1874,6 +1956,89 @@ mod tests {
             let missing: Vec<&str> = english.keys().filter(|id| !messages.contains_key(*id)).map(String::as_str).collect();
             assert!(missing.is_empty(), "{} is missing {} English message(s): {}", catalog.id, missing.len(), missing.join(", "));
         }
+    }
+
+    /// The figures in a text, as digit strings: `1,048,576`, `1 048 576` and `1.048.576` all read
+    /// `1048576`, and a number below two digits is left out (it is mostly a count word).
+    fn figures(text: &str) -> BTreeSet<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut result = BTreeSet::new();
+        let mut current = String::new();
+        let mut i = 0;
+        let mut in_name = false;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '{' => in_name = true,
+                '}' => in_name = false,
+                _ if in_name => {}
+                _ if c.is_ascii_digit() => current.push(c),
+                ',' | '.' | ' ' | '\u{a0}' | '\u{202f}' | '\u{2009}' | '\u{2019}' | '\'' if !current.is_empty() => {
+                    let group = &chars[(i + 1).min(chars.len())..];
+                    let digits = group.iter().take_while(|d| d.is_ascii_digit()).count();
+                    if digits != 3 {
+                        if current.len() >= 2 {
+                            result.insert(std::mem::take(&mut current));
+                        }
+                        current.clear();
+                    }
+                }
+                _ => {
+                    if current.len() >= 2 {
+                        result.insert(std::mem::take(&mut current));
+                    }
+                    current.clear();
+                }
+            }
+            i += 1;
+        }
+        if current.len() >= 2 {
+            result.insert(current);
+        }
+        result
+    }
+
+    /// A message that states a limit (a depth, a byte count, a port, a pixel count) must state the
+    /// same figures in every language. A translation written for an older limit kept saying 16 path
+    /// bounces and a 128-byte name after the app moved to 64 and 512, and an example command with
+    /// port 7878 while the default is 27878; nothing checked the numbers. These messages are read
+    /// against English, and English against the constants the app enforces.
+    #[test]
+    fn translations_of_limit_messages_state_the_figures_english_states() {
+        install();
+        let english: Messages = serde_json::from_str(ENGLISH.source).unwrap();
+        let ids = [
+            "ai.prefs.control_port_note",
+            "prefs.plugin_resource_limits_note",
+            "prefs.sketch.max_points_note",
+            "render.cpu_body_missing",
+            "render.cpu_environment_bounds",
+            "render.cpu_path_help",
+            "render.cpu_progressive_limits",
+            "render.image_too_large",
+            "render.output_presentation_limits",
+            "render.studio_environment_bounds",
+            "view_gizmo.too_detailed",
+        ];
+        let path_depth = solidcraft_engine::render::job::MAX_PATH_DEPTH.to_string();
+        assert!(figures(&english["render.cpu_path_help"]).contains(&path_depth), "render.cpu_path_help must name the path depth limit {path_depth}");
+        let mut wrong = Vec::new();
+        for catalog in LOCALES {
+            let messages: Messages = serde_json::from_str(catalog.source).unwrap();
+            for id in ids {
+                let (Some(text), Some(original)) = (messages.get(id), english.get(id)) else { continue };
+                let stated = figures(text);
+                let missing: Vec<String> = figures(original).into_iter().filter(|number| !stated.contains(number)).collect();
+                if !missing.is_empty() {
+                    wrong.push(format!("{} {id}: does not state {}", catalog.id, missing.join(", ")));
+                }
+                // The example command carries the default port too, and a digit-set check cannot see a port typed as 7878.
+                if id == "ai.prefs.control_port_note" && !text.contains("127.0.0.1:27878") {
+                    wrong.push(format!("{} {id}: the example command does not use 127.0.0.1:27878", catalog.id));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "translations that disagree with English on a limit:\n{}", wrong.join("\n"));
     }
 
     /// A toolbar tab or panel reaches the UI as a bare source string (`toolbar::TABS`,

@@ -70,6 +70,10 @@ pub enum Overflow {
     /// with the face beyond, swallowing the edge.
     #[default]
     RollPast,
+    /// As [`Overflow::KeepEdges`], and a concave round whose contact line leaves its face partway
+    /// across a sharp edge and comes back across it rolls on that edge between the two
+    /// ([`solidcore_ops::EdgeOverflow::RideEdges`], #16948).
+    RideEdges,
 }
 
 thread_local! {
@@ -84,6 +88,8 @@ pub struct OverflowScope {
     before: Overflow,
     /// [`solidcore_ops::edges_kept`] when the scope was made.
     kept_at: u64,
+    /// [`solidcore_ops::edge_rides_left`] when the scope was made.
+    rides_at: u64,
 }
 
 impl OverflowScope {
@@ -93,6 +99,14 @@ impl OverflowScope {
     #[must_use]
     pub fn kept_edges(&self) -> bool {
         solidcore_ops::edges_kept() != self.kept_at
+    }
+
+    /// Whether a round made on this thread since the scope was made was judged as running off
+    /// its face where [`Overflow::RideEdges`] may roll it on an edge
+    /// ([`solidcore_ops::edge_rides_left`]). Where none was, asking for it changes nothing.
+    #[must_use]
+    pub fn left_a_ride(&self) -> bool {
+        solidcore_ops::edge_rides_left() != self.rides_at
     }
 }
 
@@ -104,13 +118,43 @@ impl Drop for OverflowScope {
 
 /// This thread's blends take `overflow` until the returned scope is dropped.
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
-    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept() }
+    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept(), rides_at: solidcore_ops::edge_rides_left() }
 }
 
 /// The [`Overflow`] this thread's blends take now.
 #[must_use]
 pub fn overflow() -> Overflow {
     OVERFLOW.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static PAIRED_RISER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread's blends build only a pair of rounds that consumes a riser
+/// ([`solidcore_ops::BlendOptions::paired_riser`]) until it is dropped ([`paired_riser_scope`]).
+#[must_use = "only a paired riser is built while the scope is kept"]
+#[derive(Debug)]
+pub struct PairedRiserScope {
+    before: bool,
+}
+
+impl Drop for PairedRiserScope {
+    fn drop(&mut self) {
+        PAIRED_RISER.with(|p| p.set(self.before));
+    }
+}
+
+/// This thread's blends build only a pair of rounds that consumes a riser until the returned
+/// scope is dropped.
+pub fn paired_riser_scope() -> PairedRiserScope {
+    PairedRiserScope { before: PAIRED_RISER.with(|p| p.replace(true)) }
+}
+
+/// Whether a [`PairedRiserScope`] is held on this thread.
+#[must_use]
+pub fn paired_riser() -> bool {
+    PAIRED_RISER.with(std::cell::Cell::get)
 }
 
 /// How equal chamfers close a corner where every edge meeting it is chamfered (#14244), for every
@@ -260,6 +304,12 @@ impl Brep {
         let r = core::boolean::boolean_tagged(self.core(), other.core(), op).map(|r| r.map(Brep::made_core));
         trace::maybe("boolean_tagged", &[self, other], &r, || json!({"op": op.word()}));
         r
+    }
+
+    /// The first of `points` that shows `result` is not `self` and `other` combined by `op` (`None`:
+    /// the result is empty), as [`solidcore_ops::boolean::refuting_point`] finds it.
+    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
+        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
     }
 
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
@@ -869,9 +919,11 @@ impl Brep {
     /// [`Brep::offset_faces`] of the faces at the given indices in this body's face order, for an
     /// application that already knows which faces it means: no point is picked again, so a face
     /// that ends in a thin tip, where a point inside it can lie as near a neighbour, still moves.
-    pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<Brep> {
-        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(Brep::made_core);
-        trace::made("offset_faces", &[self], &r, || json!({"faces": traced_face_indices(faces), "distance": distance}));
+    /// With it the axes, each a point on it and its direction, of the cylinders, cones, spheres and
+    /// tori beside them that were extended and are on their own surface again.
+    pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
+        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(|(b, kept)| (Brep::made_core(b), kept));
+        trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "distance": distance}));
         r
     }
 
@@ -900,6 +952,20 @@ impl Brep {
         let r = core::offset::thicken(self.core(), thickness, symmetric).map(Brep::made_core);
         trace::made("thicken", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
         r
+    }
+
+    /// [`Brep::thicken`] with the sheet's rim edges first cut at the joints between their spans,
+    /// so each stretch gets a side wall of its own. Where no rim edge has such a joint the
+    /// kernel says it changes nothing.
+    pub fn thicken_by_joints(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
+        let r = core::offset::thicken_by_joints(self.core(), thickness, symmetric).map(Brep::made_core);
+        trace::made("thicken_by_joints", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
+    }
+
+    /// Whether a rim edge (one face only) is a spline with a joint between two spans inside it.
+    pub fn has_rim_joints(&self) -> Result<bool> {
+        core::offset::has_rim_joints(self.core())
     }
 
     /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along
