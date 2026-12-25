@@ -17,7 +17,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Expr, FeatureKind, PlaneRef, end_cap, frame};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::profile::line_family::LineFamily;
-use solidcraft_kernel::api::{Vec3, WallVerdict};
+use solidcraft_kernel::api::{Vec2, Vec3, WallVerdict};
 use solidcraft_kernel::hatch::Mark;
 
 const CONTRACT: TypedContract<EndPlateParams> = TypedContract::new();

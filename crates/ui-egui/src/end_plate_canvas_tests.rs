@@ -476,7 +476,8 @@ fn end_plate_sketch_draws_the_other_plates_holes_over_this_plates() {
     for (face, r, slot) in [(false, 9.0, 0.0), (true, 9.0, 20.0)] {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false, mating: None, member: [None, None] };
+            let drawn =
+                Drawn { params: &p, face, vals: &none(), vertical: false, marks: false, mating: None, member: [None, None], unsupported: None };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         // This shape-only test has no renderer to consume the frame's font texture delta.
@@ -1753,7 +1754,16 @@ fn end_plate_mating_holes_in_conflict_paint_red() {
                           "holes": [{"state": state, "clearance": null}], "plate": ["flat"], "conflicts": 0});
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: true, mating: Some(&kind), member: [None, None] };
+            let drawn = Drawn {
+                params: &p,
+                face: false,
+                vals: &none(),
+                vertical: false,
+                marks: true,
+                mating: Some(&kind),
+                member: [None, None],
+                unsupported: None,
+            };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         out.textures_delta.clear();
@@ -1977,7 +1987,8 @@ fn end_plate_mating_side_draws_the_end_plate_dashed() {
     let solid = |mating: Option<&Value>| {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: false, mating, member: [None, None] };
+            let drawn =
+                Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: false, mating, member: [None, None], unsupported: None };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         out.textures_delta.clear();

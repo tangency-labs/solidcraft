@@ -13151,9 +13151,7 @@ fn end_plate_trims_what_has_nothing_underneath_and_inspect_hatches_it() {
     assert!(r["checks"].to_string().contains("hole 1 is in an unsupported area that was removed"), "{r}");
     redefine(&mut s, params(json!({})));
     assert!(rel(measured(&mut s, "EP-1.1").1, cut) < 1e-6, "left out, the type's setting stays");
-    let mut back = Session::new();
-    back.doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    back.refresh();
+    let mut back = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(rel(measured(&mut back, "EP-1.1").1, cut) < 1e-6);
     redefine(&mut s, params(json!({"trim_unsupported": false})));
     assert!(rel(measured(&mut s, "EP-1.1").1, (200.0 * 120.0 - hole) * 10.0) < 1e-6);
