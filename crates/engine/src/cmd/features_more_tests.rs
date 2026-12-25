@@ -983,14 +983,16 @@ fn copies_of_a_drafted_rib_saved_by_0_70_0_open_as_saved_and_say_they_came_out_d
 /// A text drawn twice a tenth of a micron apart is a body per letter. The `d` was left out without
 /// a word, with the crumbs between its two drawings beside it. Drawn once, it takes 119.307 mm³ at
 /// 1 mm high.
-/// So was the `Z`, and of the `q` only the plug of its hole was built.
+/// So was the `Z`, and of the `q` only the plug of its hole was built. Of the texts turned 30
+/// degrees, the `F` and the `4` went from one drawing over to the other at a corner, the `l` had
+/// two crumbs beside it, and the straight `k` is in one group of curves with another letter.
 #[test]
 fn a_text_drawn_twice_keeps_every_letter() {
-    let bodies = |text: &str, places: &[[f64; 2]]| {
+    let bodies = |text: &str, height: f64, angle: f64, places: &[[f64; 2]]| {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
         for at in places {
-            run(&mut s, "sketch.text", json!({"text": text, "at": at, "height": 20}));
+            run(&mut s, "sketch.text", json!({"text": text, "at": at, "height": height, "angle": angle}));
         }
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 1, "operation": "new", "name": "F", "profiles": "all"}));
@@ -999,20 +1001,49 @@ fn a_text_drawn_twice_keeps_every_letter() {
         volumes.sort_by(f64::total_cmp);
         volumes
     };
-    for (text, at, letters) in [
-        ("Owsd", [0.0001, -4.7152524090479035e-05], 4),
-        ("KDh", [0.0001, -9.9171266631736e-05], 3),
-        ("q", [0.0001, 0.0], 1),
-        ("Z3f", [0.0001, 0.0], 3),
+    for (text, height, angle, at, letters) in [
+        ("Owsd", 20.0, 0.0, [0.0001, -4.7152524090479035e-05], 4),
+        ("KDh", 20.0, 0.0, [0.0001, -9.9171266631736e-05], 3),
+        ("q", 20.0, 0.0, [0.0001, 0.0], 1),
+        ("Z3f", 20.0, 0.0, [0.0001, 0.0], 3),
+        ("FdoL", 20.0, 30.0, [0.0001, 0.0], 4),
+        ("EJbAo", 20.0, 30.0, [4.16775800049172e-05, -9.090093137550202e-05], 5),
+        ("8el", 60.0, 30.0, [3.5466021609630242e-06, 9.993708827613428e-05], 3),
+        ("d46", 5.0, 30.0, [9.245876305269556e-05, 3.8096943903225345e-05], 3),
+        ("kJeu", 60.0, 30.0, [-1.5931465844351186e-05, -9.872278559709644e-05], 4),
     ] {
-        let (once, twice) = (bodies(text, &[[0.0, 0.0]]), bodies(text, &[[0.0, 0.0], at]));
+        let (once, twice) = (bodies(text, height, angle, &[[0.0, 0.0]]), bodies(text, height, angle, &[[0.0, 0.0], at]));
         assert_eq!((once.len(), twice.len()), (letters, letters), "{text}: {twice:?} for {once:?}");
         for (a, b) in twice.iter().zip(&once) {
-            // A tenth of a micron along 80 mm of outline is less than 0.01 mm².
-            assert!((a - b).abs() < 0.01, "{text}: {twice:?} for {once:?}");
+            // A tenth of a micron along an outline of 10 times the height or less.
+            assert!((a - b).abs() < 0.0001 * 10.0 * height, "{text}: {twice:?} for {once:?}");
         }
         assert!(text != "Owsd" || twice.iter().any(|v| (v - 119.307).abs() < 0.01), "{twice:?}");
     }
+}
+
+/// An ellipse drawn twice 1e-5 mm apart in a plate: the plate has its hole, with no crumb left
+/// beside it, and builds. The plate alone, and the ellipse alone (pi x 100.70 x 57.21), are
+/// picked by a point.
+#[test]
+fn a_plate_round_an_ellipse_drawn_twice_builds_with_its_hole() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [542.676, 0.0], [542.676, 501.6], [0.0, 501.6]], "closed": true}));
+    for (center, major, minor) in [
+        ([270.5687745563288, 205.63845432119447], [370.8781083578777, 214.5369342606363], 57.20846979797968),
+        ([270.56878396001594, 205.63844759607727], [370.87811812679513, 214.53692756791878], 57.20847456302614),
+    ] {
+        run(&mut s, "sketch.ellipse", json!({"center": center, "major": major, "minor_radius": minor}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let areas = run(&mut s, "sketch.inspect", json!({"sketch": "S"}));
+    assert_eq!(areas["profiles"].as_array().unwrap().len(), 2, "{areas}");
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 1, "operation": "new", "profiles": [0]}));
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let half = (100.3093338f64.powi(2) + 8.8984799f64.powi(2)).sqrt();
+    let plate = 542.676 * 501.6 - std::f64::consts::PI * half * 57.2084698;
+    assert!((volume - plate).abs() < 0.05, "{volume} for {plate}");
 }
 
 /// `side-drawn-twice-0.70.0.sc` was saved by SolidCraft 0.70.0: a box outline whose top is drawn

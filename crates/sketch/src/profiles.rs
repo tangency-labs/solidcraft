@@ -2113,22 +2113,28 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
     let area = |i: &Island| i.loops.iter().map(|l| l.area).sum::<f64>();
     // The most that a strip between two drawings of the same outline can hold.
     let strip = |i: &Island| i.loops.iter().flat_map(|l| &l.lp.segs).map(Seg2::length).sum::<f64>() * APART;
-    // Lines and arcs drawn twice next to nothing apart can lose their whole area: their corners are
-    // then too near each other to be told apart. Only where the search found crumbs at most.
+    let crumb = |l: &IslandLoop| l.area <= l.lp.segs.iter().map(Seg2::length).sum::<f64>() * APART;
+    // Lines and arcs drawn twice next to nothing apart can lose their whole area, or keep crumbs
+    // beside it: their corners are then too near each other to be told apart.
     let straight = curves.iter().filter(free_form).nth(1).is_none();
-    if straight && ((all.whole && !all.loose) || area(&all) > strip(&all)) {
+    let settled = all.whole && !all.loose;
+    if straight && settled && !all.loops.iter().any(crumb) {
         return all;
     }
+    let only_crumbs = straight && !settled && area(&all) <= strip(&all);
     let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
-    let Some(mut drawings) = Drawings::new(sk, curves, straight) else { return all };
+    let Some(mut drawings) = Drawings::new(sk, curves, only_crumbs) else { return all };
     let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
         let one = island_loops(sk, &drawings.once(leave_out)?, max_edges, Turns::ByPieces);
         let strip = strip(&one);
         let found_again = area(&one) > area(&all) + strip;
         let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(&one) >= area(&all) - strip;
-        (!one.incomplete && (found_again || without_crumbs)).then_some(one)
+        // A loop that goes from one drawing over to the other crosses itself: its body is a crumb.
+        let whole_again =
+            leave_out == LeaveOut::Crossing && one.whole && !all.whole && one.loops.len() <= all.loops.len() && area(&one) >= area(&all) - strip;
+        (!one.incomplete && (found_again || without_crumbs || whole_again)).then_some(one)
     });
     let Some(mut one) = found else { return all };
     // A pick saved with the names of the second drawing's curves still finds its area.
