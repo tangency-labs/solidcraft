@@ -255,7 +255,40 @@ Where a later step cut the face or edge in pieces, asking for any piece finds wh
 the whole.
 
 The numbers are millimetres or degrees whatever the design's unit, and `text` is what the window
-shows. A dimension's `upper` and `lower` are worked out from its tolerance, but not yet for a fit
-code such as H7. A dimension with a quantity (`4×`) is one entry, and the design saves only the
+shows. A dimension's `upper` and `lower` are worked out from its tolerance, and from its fit code for
+`H` and `h` in grades 6 to 11 up to 500 mm. For another code `notes` says so. A dimension with a quantity (`4×`) is one entry, and the design saves only the
 one feature it measures. `standard` is a name and where it comes from, so another family of
 standards fits the same reply.
+
+## Repairing a dimension whose face is gone
+
+A dimension's face can go for good: a hole is replaced by another one, or a slot cuts a flat face in
+two. `annotation.rebind` shows what would change if that one end of the dimension went on another
+face or edge. The rest of it, its text, tolerance or fit, and the tolerances and datums on it, stays.
+So far it is only a preview: `dry_run: true` is needed, and nothing is saved.
+
+1. `annotation.query {"status": "lost"}` gives the dimension's `id` and the `name` of what its end
+   was on.
+2. `annotation.rebind {"id": "dimension/4/k1", "was": "<that name>", "dry_run": true}` lists the
+   faces that could take the end in `candidates`, each with a `reason` and the size it would give.
+   None is ever chosen, also when there is only one.
+3. The same call with `to`, a point on a face or an edge or a name from the list, gives the
+   dimension `before` and `after`: its size, limits and fit, and the axis or median plane that a
+   tolerance on it controls. `findings` is what `annotation.check` would say afterwards.
+
+| `reason` | The candidate is |
+|---|---|
+| `same_face` | the face the end was on, or a piece of it |
+| `same_place` | round about the same axis, or in the same plane |
+| `same_step` | made by the step that made the old one |
+| `same_kind` | another round or flat face that runs the right way |
+
+`uses` lists the datums and tolerances on the dimension and those that name one of these datums,
+`views` the annotation planes that show them, and `drawings` what drawings have on the same face or
+edge. A drawing keeps its own reference, so repairing the dimension doesn't change it.
+
+It refuses a flat face for a hole, a face that runs another way, a boss for a hole's fit, and a face
+on another part or another placement of the part. It also refuses a `was` that the dimension isn't
+on, because the dimension then changed since it was read. When a suppressed or failed step took the
+face away there is nothing to repair, and the reply says how to bring the step back. Angles, arc
+lengths and dimensions on a body's section can't be repaired yet.
