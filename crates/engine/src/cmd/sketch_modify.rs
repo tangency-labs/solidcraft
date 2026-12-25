@@ -4026,7 +4026,9 @@ fn keep_corner(sk: &mut Sketch, c: usize, [(ca, na), (cb, nb)]: [(usize, usize);
     } else {
         let id = sk.fresh("corner")?;
         if let Some(pt) = sk.points.get_mut(c) {
-            pt.id = id.clone();
+            let old = std::mem::replace(&mut pt.id, id.clone());
+            // A pattern copy's corner, or the original's, stays in its pattern (#34813).
+            sk.rename_pattern_point(&old, &id);
         }
         Some(id)
     };
@@ -7139,6 +7141,13 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
 /// Move the points of the entities (in place) through `f`; circle radii scale by `k`.
 fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2, k: f64, cmd: &str) -> Result<()> {
     let mut pts = involved_points(sk, cs, ps);
+    // A rounded pattern original's sharp corner is on none of its curves, but its copies follow
+    // it: left behind, it would bend them (#34813).
+    for corner in sk.pattern_corners_of(cs) {
+        if !pts.contains(&corner) {
+            pts.push(corner);
+        }
+    }
     // A point the sketch holds fixed, or one it projects from a body or another sketch, follows
     // its source: it cannot move by itself. The refusal names the point and says which of the
     // two it is, so the user knows what to move instead (#16164). One the transform takes onto
