@@ -4312,6 +4312,139 @@ fn project_to_surface_from_a_tangent_sketch_keeps_the_near_line() {
     assert!(pts.iter().all(|p| p.y > 0. && (p.x.det_hypot(p.y) - 20.).abs() < 1e-3));
 }
 
+/// The one wire of the open sketch: points on its exact curves, 4096 to each, and its length
+/// through them.
+fn landed_wire(s: &Session, r: &Value) -> (Vec<cad_values::Vec3>, f64) {
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    let st = s.model.state();
+    let wires = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 1, "{r}");
+    let (mut pts, mut length) = (Vec::new(), 0.0);
+    for c in &wires[0].exact {
+        let eval = solidcraft_kernel::record_curve(&c.curve).unwrap();
+        let at = |k: i32| eval.point(c.interval[0] + (c.interval[1] - c.interval[0]) * f64::from(k) / 4096.0).unwrap();
+        let piece: Vec<_> = (0..=4096).map(at).collect();
+        length += piece.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+        pts.extend(piece);
+    }
+    (pts, length)
+}
+
+/// A line drawn through `points` on a sketch `offset` from `plane`, projected along that plane's
+/// normal onto the face at `face`, as [`landed_wire`] reads it.
+fn landed_line(s: &mut Session, plane: &str, offset: f64, points: [[f64; 2]; 2], face: [f64; 3]) -> (Vec<cad_values::Vec3>, f64) {
+    let src = run(s, "sketch.create", json!({"plane":plane, "offset":offset}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.line", json!({"points":points, "ids":["line"]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sketch.create", json!({"plane":plane, "offset":60}));
+    let r = run(s, "sketch.project_to_surface", json!({"curves":[{"sketch":src,"curve":"line"}], "face":face}));
+    landed_wire(s, &r)
+}
+
+/// A sketch plane that touches a thin wall gives the whole line, once, not the parts of it (or the
+/// far wall) that lie within the ray tolerance of the plane. The wall is u = r sin t, v = r cos t
+/// with v square to the plane, and along the line dz = m du, so its projection is
+/// ∫ √(r² + (m r cos t)²) dt long, from asin(u0 / r) to asin(u1 / r) (by Simpson's rule). The plane
+/// touches a pin from outside and a bore from inside the material; the pin on a wide plate has a
+/// ray tolerance as large as the pin. The pick lies in the plane, so only rounding says on which
+/// side: each side of the wall is tried, along both axes.
+#[test]
+fn project_to_surface_from_a_sketch_touching_a_thin_wall_keeps_the_whole_line() {
+    for (r, [u0, z0], [u1, z1], length) in [
+        (3.0, [-0.617, 3.531], [2.787, 35.878], 32.638654),
+        (1.5, [-0.6, 5.0], [1.2, 35.0], 30.068417),
+        (1.0, [-0.95, 10.0], [0.95, 30.0], 20.172806),
+    ] {
+        for wall in ["pin", "pin on a plate", "bore"] {
+            for side in [r, -r] {
+                // The sketch's y runs along world -Z on XZ and along Z on YZ.
+                for (plane, up, face) in [("XZ", -1.0, [0.0, side, 20.0]), ("YZ", 1.0, [side, 0.0, 20.0])] {
+                    let mut s = Session::default();
+                    let operation = match wall {
+                        "pin on a plate" => {
+                            run(&mut s, "solid.box", json!({"corner":[-300,-300,-10], "length":600, "width":600, "height":10}));
+                            "join"
+                        }
+                        "bore" => {
+                            run(&mut s, "solid.box", json!({"corner":[-10,-10,0], "length":20, "width":20, "height":50}));
+                            "cut"
+                        }
+                        _ => "new",
+                    };
+                    run(&mut s, "solid.cylinder", json!({"radius":r, "height":50, "operation":operation}));
+                    let (pts, got) = landed_line(&mut s, plane, side, [[u0, up * z0], [u1, up * z1]], face);
+                    // The curve keeps to the wall within a millionth of the body's size.
+                    let at = format!("{wall}, r = {r}, {plane} at {side}");
+                    assert!((got - length).abs() < 3e-3, "{at}: {got} mm long, not {length}");
+                    let picked = cad_values::Vec3::new(face[0], face[1], 0.0);
+                    assert!(pts.iter().all(|p| p.dot(picked) > 0.0 && (p.x.det_hypot(p.y) - r).abs() < 2e-3), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// A sketch plane that touches a ball or a ball-shaped hollow, at its pole on Z and at its sides:
+/// a line that passes the middle at the distance d crosses it in an arc of radius ρ = √(r² − d²), so
+/// from a to b along the line, counted from its nearest point to the middle, the curve is
+/// ρ (asin(b / ρ) − asin(a / ρ)) long, on the side the plane touches. The line runs from
+/// (0.2 r, −0.3 r) to (−0.1 r, 0.7 r), over the seam the projection is cut at on YZ.
+#[test]
+fn project_to_surface_from_a_sketch_touching_a_sphere_keeps_the_whole_line() {
+    for r in [20.0f64, 3.0, 1.0] {
+        let unit = 1.09f64.sqrt() / r;
+        let (d, a, b) = (0.11 / unit, -0.36 / unit, 0.73 / unit);
+        let rho = (r * r - d * d).sqrt();
+        let length = rho * ((b / rho).asin() - (a / rho).asin());
+        for (hollow, plane, side) in [
+            (false, "XY", r),
+            (false, "XY", -r),
+            (false, "XZ", r),
+            (false, "XZ", -r),
+            (false, "YZ", r),
+            (false, "YZ", -r),
+            (true, "XY", -r),
+            (true, "YZ", r),
+            (true, "XZ", -r),
+        ] {
+            let mut s = Session::default();
+            if hollow {
+                run(&mut s, "solid.box", json!({"corner":[-30,-30,-30], "length":60, "width":60, "height":60}));
+            }
+            let operation = if hollow { "cut" } else { "new" };
+            run(&mut s, "solid.sphere", json!({"center":[0,0,0], "radius":r, "operation":operation}));
+            let face = match plane {
+                "XY" => [0.0, 0.0, side],
+                "XZ" => [0.0, side, 0.0],
+                _ => [side, 0.0, 0.0],
+            };
+            let (pts, got) = landed_line(&mut s, plane, side, [[0.2 * r, -0.3 * r], [-0.1 * r, 0.7 * r]], face);
+            let at = format!("hollow {hollow}, r = {r}, {plane} at {side}");
+            assert!((got - length).abs() < 1e-3, "{at}: {got} mm long, not {length}");
+            let picked = cad_values::Vec3::from(face);
+            assert!(pts.iter().all(|p| p.dot(picked) > 0.0 && (p.len() - r).abs() < 1e-3), "{at}");
+        }
+    }
+}
+
+/// Model edges in the plane that touches a thin wall land whole too. A rail against a radius-3 pin
+/// at y = 3 reaches from x = -2 to 2 and z = 5 to 25: its upright edge lands as a line 20 mm long
+/// at y = √5, its level one as an arc 6 asin(2/3) long.
+#[test]
+fn project_to_surface_lands_the_edges_of_a_rail_touching_a_thin_pin() {
+    for (edge, length) in [([2.0, 3.0, 15.0], 20.0), ([0.5, 3.0, 5.0], 6.0 * (2.0f64 / 3.0).asin())] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":3, "height":50, "body_name":"Pin"}));
+        run(&mut s, "solid.box", json!({"corner":[-2,3,5], "length":4, "width":2, "height":20, "operation":"new", "body_name":"Rail"}));
+        run(&mut s, "sketch.create", json!({"plane":"XZ", "offset":60}));
+        let source = json!({"body":"Rail", "edge":edge});
+        let r = run(&mut s, "sketch.project_to_surface", json!({"sources":[source], "body":"Pin", "face":[0,3,40]}));
+        let (pts, got) = landed_wire(&s, &r);
+        assert!((got - length).abs() < 1e-3, "{edge:?}: {got} mm long, not {length}");
+        assert!(pts.iter().all(|p| p.y > 5f64.sqrt() - 1e-3 && (p.x.det_hypot(p.y) - 3.0).abs() < 1e-3), "{edge:?}");
+    }
+}
+
 #[test]
 fn project_to_surface_splits_fitted_circles_at_the_cylinder_outline() {
     // At x = -20 the first circle meets the outline at z = 25 ± 5. The second runs

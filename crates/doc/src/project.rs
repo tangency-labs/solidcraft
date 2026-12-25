@@ -1908,6 +1908,22 @@ impl<'a> SurfaceInput<'a> {
             _ => Err(DocError::Invalid("expected a curve, profile or edge to project onto a face".into())),
         }
     }
+
+    /// The plane this is drawn in when `at` lies in it: a sketch's own, or for a model edge the
+    /// one through `at` square to `along`, the projection, when the whole edge lies in that.
+    fn plane_through(&self, at: Vec3, along: Vec3, tolerance: f64) -> Option<Plane> {
+        match self {
+            Self::Sketch { plane, .. } => {
+                let off = solidcraft_kernel::affine::distance_along(plane.origin.into(), plane.normal().into(), at.into());
+                (off.abs() <= tolerance).then_some(**plane)
+            }
+            Self::Edge { edge, .. } => {
+                let plane = Plane::from_normal(at, along)?;
+                let met = solidcraft_kernel::curves::plane_section(edge.parameters(), edge.interval, &plane).ok()?;
+                matches!(met, solidcraft_kernel::curves::PlaneSection::InPlane).then_some(plane)
+            }
+        }
+    }
 }
 
 /// Project along the chosen normal toward the selected face. Keep the near pieces
@@ -1938,12 +1954,20 @@ fn projected_wires(
             (from, normal, TurnsTold::WithTheSource)
         }
     };
+    let tolerance = 1e-9 * size.max(1.0);
     let side = (at - from).dot(normal);
-    let toward = if side < 0.0 { -normal } else { normal };
+    // A pick in the plane the projection starts on tells no side: the way the face lies does.
+    let start = if side.abs() <= tolerance { input.plane_through(at, normal, tolerance) } else { None };
+    let lies = match &start {
+        Some(plane) => side_of_touching_face(target, face, at, plane)?
+            .map(|way| solidcraft_kernel::form_maths::component_along(way, normal))
+            .filter(|along| along.abs() > 1e-9),
+        None => None,
+    };
+    let toward = if lies.unwrap_or(side) < 0.0 { -normal } else { normal };
     // Each curve without the joints it runs through smoothly: the same curve on fewer control
     // points (the projection gives its rational pieces in Bézier form), the moves within rounding
     // of the body's size, as an intersection curve's pieces are.
-    let tolerance = 1e-9 * size.max(1.0);
     let smooth =
         |(c, interval): (solidcraft_kernel::api::record::brep::Curve, [f64; 2])| (crate::project3d::without_smooth_joints(&c, tolerance), interval);
     let plain = |dir| -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
@@ -1992,16 +2016,47 @@ fn projected_wires(
         }
     };
     let made = project(toward)?;
-    // At a tangency the pick can lie in the source plane. It then tells us no side,
-    // and the sketch normal can point out of the body while the curves lie behind it.
-    if made.0.is_empty()
-        && side.abs() <= tolerance
-        && let SurfaceInput::Sketch { plane, .. } = input
-        && solidcraft_kernel::affine::distance_along(plane.origin.into(), plane.normal().into(), at.into()).abs() <= tolerance
-    {
+    // Where the face told no side either (a cut, a saddle), the curves can lie the other way.
+    if made.0.is_empty() && start.is_some() {
         return project(-toward);
     }
     Ok(made)
+}
+
+/// Which way face `face` lies from `plane`, which it meets at its point `at`: against its outward
+/// normal where the material is round there, along it where it is hollow (a bore). `None` where
+/// the face goes on to both sides of the plane or the kernel cannot tell: it cuts through the plane
+/// at `at`, is flat or a saddle there, or has no normal or bend (an apex).
+fn side_of_touching_face(target: &crate::ModelBody, face: usize, at: Vec3, plane: &Plane) -> Result<Option<Vec3>> {
+    use crate::kernel::{FaceSurface, face_surface};
+    use solidcraft_kernel::api::KernelError;
+    use solidcraft_kernel::form_maths::component_along;
+    let known = target.body.face_normal_at(face, at).and_then(|out| Ok((out, target.body.face_principal_curvatures_at(face, at)?)));
+    let (out, [most, least]) = match known {
+        Ok((Some(out), Some(bends))) => (out, bends),
+        // A ball bends the same everywhere, at its poles too, where the kernel gives no curvature.
+        Ok((Some(out), None)) => match face_surface(&target.body, face) {
+            Some(FaceSurface::Sphere { center, .. }) => {
+                let round = solidcraft_kernel::affine::distance_along(center.into(), out.into(), at.into());
+                (out, [round.recip(); 2])
+            }
+            _ => return Ok(None),
+        },
+        Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
+        Ok((None, _)) | Err(_) => return Ok(None),
+    };
+    // About 0.08 degrees: a pick within the tolerance of the plane is that near the touching point
+    // on any wall with a radius of more than a thousandth of its body's size.
+    if component_along(out, plane.normal()).abs() < 1.0 - 1e-6 {
+        return Ok(None);
+    }
+    // Less bend than this keeps the face within the projection's own tolerance of its tangent plane.
+    let flat = 1e-6 / target.body.size().max(1e-9);
+    Ok(match (most > flat, least < -flat) {
+        (true, false) => Some(-out),
+        (false, true) => Some(out),
+        _ => None,
+    })
 }
 
 /// The past-edge arm of [`projected_wires`]: each piece on the face continued on its surface.
