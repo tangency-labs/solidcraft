@@ -299,7 +299,8 @@ impl FilletCorner {
         for &v in &self.vertices {
             pseudo.update_split_face_apart_from(k, v, target, orig_face, split_face, split)?;
         }
-        for &e in &self.edges {
+        // (the rib's pieces past the end face's corner lie on the side face too)
+        for &e in self.edges.iter().chain(&self.foot_ribs) {
             pseudo.update_edge_split_face_apart_from(
                 k,
                 e,

@@ -690,7 +690,8 @@ impl FilletCorner {
         if !self.extended_surface_patch {
             let shape = if self.seam_cap.is_some() {
                 Some(CornerShape::SeamCapEndFaceNotExtended)
-            } else if self.wide_cap() {
+            } else if self.wide_cap() || !self.foot_ribs.is_empty() {
+                // (a turned-back cap that stops where the foot edge starts has three edges)
                 Some(CornerShape::WideCapEndFaceNotExtended)
             } else {
                 None
@@ -4079,6 +4080,28 @@ mod tests {
         }
         assert!(corner.surfaces.is_empty());
         assert!(corner.surface_faces.is_empty());
+    }
+
+    /// A cap that stops at the end face's corner has three edges, as a plain cap has, and
+    /// the rib's piece past the corner beside them. It needs its end patch all the same;
+    /// a plain cap of three edges does not.
+    #[test]
+    fn a_cap_that_stops_at_the_corner_needs_its_end_patch() {
+        let mut corner = FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+        corner.edges = (0..3).map(EdgeId::from_index).collect();
+        corner.extended_surface_patch = false;
+        assert!(corner.cap_needs_its_end_patch().is_ok());
+        corner.foot_ribs = vec![EdgeId::from_index(3)];
+        assert!(!corner.wide_cap());
+        let e = corner.cap_needs_its_end_patch().unwrap_err();
+        assert_eq!(
+            e.blend_failure(),
+            Some(&BlendFailure::CornerShapeNotBuilt(
+                CornerShape::WideCapEndFaceNotExtended,
+            ))
+        );
+        corner.extended_surface_patch = true;
+        assert!(corner.cap_needs_its_end_patch().is_ok());
     }
 
     #[test]

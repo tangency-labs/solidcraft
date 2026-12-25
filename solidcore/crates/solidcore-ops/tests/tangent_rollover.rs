@@ -1941,6 +1941,51 @@ fn a_corner_round_ending_just_past_w_meets_the_foot_round_in_one_edge() {
     }
 }
 
+/// #33644 on the mirror image of [`arm_boss_foot_only`] in x = 0: the arm's side is x = 36, its
+/// inner corner (36, -65) and W = (36, -90 + sqrt 205, 5). Seen along the rounded edge the side
+/// is now on its other hand, so it is the round's other rail that ends past W.
+///
+/// A reflection keeps every length and volume, so the round adds 5 r4^2 (1 - pi / 4) as before.
+/// The sizes take in two more between those of
+/// [`a_corner_round_ending_just_past_w_builds_at_every_size`]. With d from W to R, the side's
+/// lobe at R is (d sqrt 205 / 23)^2 / 10 high: 6.2e-5 at 4e-2 and 7.8e-5 at 4.5e-2, above its
+/// edge's tolerance 4.6e-5. The round's end passes W at d^2 / (2 r4): 7.5e-5 and 9.5e-5.
+#[test]
+fn a_corner_round_ending_just_past_w_builds_on_the_mirrored_part() {
+    let mirror = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut wrong = Vec::new();
+    for past in [1e-3, 1.5e-3, 2e-2, 3.4e-2, 4e-2, 4.5e-2, 5e-2] {
+        let r4 = CORNER_ROUND_REACHES_W + past;
+        let b = arm_boss_foot_only();
+        b.transform(&mirror).unwrap();
+        let before = b.volume(1e-9).unwrap();
+        let e = edge_at(&b, [36.0, -65.0, 2.5]);
+        if let Err(e) = blend(&b, Blend::Round, &[e], &[r4], &[], Corners::Filled) {
+            wrong.push(format!("{past} past W: {e:?}"));
+            continue;
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            wrong.push(format!("{past} past W: {report}"));
+        }
+        let after = b.volume(1e-9).unwrap();
+        let expected = before + 5.0 * r4 * r4 * (1.0 - PI / 4.0);
+        // (a NaN volume is not close)
+        let close = (after - expected).abs() < 1e-6;
+        if !close {
+            wrong.push(format!(
+                "{past} past W: volume {after}, expected {expected}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A real miss next to the accepted case: [`arm_boss_foot_only`] with a hole 1 x 1 through the
 /// side round R = (-36, -80, 5), from x = -37 to -30, so the rail of the corner round r4 = 15
 /// meets z = 5 past W but off the side (in the hole), and the hole's edges on the side cross
