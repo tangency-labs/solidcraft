@@ -6,6 +6,7 @@
 //! and so is which control points are one point and move together (a closed surface's seam, a
 //! pole). Ops checks the record and converts.
 
+use cad_geom::loop_flatten::within;
 use solidcore::eval::pcurve::near_side;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
@@ -1183,7 +1184,7 @@ impl Edit {
             let at = p.0.checked_mul(net.cols).and_then(|r| r.checked_add(p.1));
             let was = at.and_then(|n| net.points.get(n));
             match (was, moves.get(p)) {
-                (Some(was), Some(to)) => (Vec3::from(*was) - Vec3::from(*to)).length() <= tol,
+                (Some(was), Some(to)) => within((*was).into(), (*to).into(), tol),
                 (_, to) => to.is_none(),
             }
         };
