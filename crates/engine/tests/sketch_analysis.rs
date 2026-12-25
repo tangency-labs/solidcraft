@@ -59,6 +59,40 @@ fn auto_constrain_reuses_real_freedom_and_keeps_accepted_trial_diagnostics() {
     assert_eq!(profile.counters.redundancy_checks, 1);
 }
 
+/// #40053: the dimensions were tried one at a time, a solve of the whole sketch each.
+#[test]
+fn auto_constrain_judges_many_dimensions_with_few_solves() {
+    let auto = |s: &mut Session| {
+        let (response, profile) = capture(|| s.execute("sketch.auto_constrain", &json!({})));
+        let response = response.unwrap();
+        assert_eq!(response["dof"], 0, "{response}");
+        (response["added"].as_array().unwrap().len(), profile.counters.solve_calls)
+    };
+    // One open chain away from the origin: a length for each line, X for each point and one Y.
+    let mut s = crate::session();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    let n = 120;
+    let points: Vec<[f64; 2]> = (0..=n).map(|i| [5.0 + 0.5 * f64::from(i), 20.0 + f64::from(i * i % 7)]).collect();
+    s.execute("sketch.line", &json!({"points": points, "infer": false})).unwrap();
+    let (added, solves) = auto(&mut s);
+    assert!(added >= 2 * n as usize, "{added}");
+    assert!(solves < 60, "{solves} solves for {added} constraints");
+
+    // Rectangles apart: two sizes and one corner's X and Y each, the other dimensions implied.
+    let mut s = crate::session();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    let rectangles = 25;
+    for i in 0..rectangles {
+        let (x, y) = (10.0 + 12.0 * f64::from(i), 5.0 + f64::from(i % 3));
+        let corners = [[x, y], [x + 8.0, y], [x + 8.0, y + 6.0], [x, y + 6.0]];
+        s.execute("sketch.line", &json!({"points": corners, "closed": true, "infer": false})).unwrap();
+    }
+    s.execute("sketch.auto_constrain", &json!({"dimensions": false})).unwrap();
+    let (added, solves) = auto(&mut s);
+    assert_eq!(added, 4 * rectangles as usize);
+    assert!(solves < 40, "{solves} solves for {added} dimensions");
+}
+
 #[test]
 fn a_live_drag_keeps_full_diagnostics_when_it_publishes_without_evaluation() {
     for horizontal in [false, true] {

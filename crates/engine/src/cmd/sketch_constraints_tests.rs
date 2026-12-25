@@ -3,7 +3,7 @@ use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::ConstraintKind;
+use solidcraft_sketch::{ConstraintKind, CurveKind};
 
 use crate::Session;
 
@@ -382,6 +382,55 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
     let r = run(&mut s, "sketch.finish_auto_constrain", json!({"datum": "d"}));
     assert!(s.active_sketch.is_none());
     assert!(r["added"].as_array().unwrap().len() >= 3, "{r}");
+}
+
+/// #40053: judged in groups, the lengths and radii kept are the ones that trying each by itself
+/// keeps, and the dimensions come in the order of the curves and then of the points.
+#[test]
+fn auto_constrain_keeps_the_dimensions_that_one_at_a_time_keeps() {
+    let mut s = new_sketch();
+    // A rectangle, a triangle at the origin, a slanted four-sided shape, an arc on a line, a circle.
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [30, 10], [30, 25], [10, 25]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [-20, 3], [-9, 17]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [55, 4], [60, 21], [43, 16]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -30], [25, -26]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [30, -10], "start": [38, -10], "end": [30, -2]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [70, -20], "radius": 6}));
+    run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    let drawn = sketch(&s);
+
+    let mut alone = drawn.clone();
+    let mut dof = solidcraft_sketch::solve(&mut alone).dof;
+    let mut expected = Vec::new();
+    for (i, c) in drawn.curves.iter().enumerate() {
+        let k = match c.kind {
+            CurveKind::Circle { r, .. } => ConstraintKind::Diameter { c: i, value: 2.0 * r },
+            CurveKind::Arc { .. } => ConstraintKind::Radius { c: i, value: drawn.radius(i).unwrap() },
+            CurveKind::Line { a, b } => ConstraintKind::Length { l: i, value: drawn.point(a).unwrap().dist(drawn.point(b).unwrap()) },
+            _ => continue,
+        };
+        let mut trial = alone.clone();
+        trial.add_constraint(k, None).unwrap();
+        let rep = solidcraft_sketch::solve(&mut trial);
+        if rep.ok() && rep.dof < dof {
+            (alone, dof) = (trial, rep.dof);
+            expected.push(i);
+        }
+    }
+    assert!(expected.len() < drawn.curves.len(), "the rectangle's third and fourth sides are implied");
+
+    let r = run(&mut s, "sketch.auto_constrain", json!({}));
+    assert_eq!(r["dof"], 0, "{r}");
+    let after = sketch(&s);
+    let added = &after.constraints[drawn.constraints.len()..];
+    let sized: Vec<usize> = added.iter().flat_map(|c| c.kind.indices().1).collect();
+    assert_eq!(sized, expected);
+    let placed: Vec<usize> = added.iter().filter_map(|c| c.kind.indices().0.last().copied()).collect();
+    assert!(placed.is_sorted(), "{placed:?}");
+    assert!(added.iter().all(|c| c.param.is_some()));
+    for i in 0..drawn.points.len() {
+        assert!(drawn.point(i).unwrap().dist(after.point(i).unwrap()) < 1e-9, "point {i}");
+    }
 }
 
 #[test]
