@@ -7833,17 +7833,15 @@ fn blend_on_body_inner(
     let each = sizes.as_slice();
     let edge_turns = remapped_turns.as_slice();
     // a strip the joined rounds swallow is blended as one that no split crosses: in one pass its
-    // one round could leave the strip's other edge without its own and say nothing (#39728)
-    let joined_strip = split_joined
-        && kind == Blend::Round
-        && !solidcore::blend::run_out::swallowed_strips(
-            k,
-            b,
-            &picked,
-            solidcore::blend::run_out::RunOutKind::Round,
-            each,
-        )?
-        .is_empty();
+    // one round could leave the strip's other edge without its own and say nothing (#39728).
+    // Failing to tell is no strip, a cancel aside
+    let joined_strip = split_joined && kind == Blend::Round && {
+        let of = solidcore::blend::run_out::RunOutKind::Round;
+        match solidcore::blend::run_out::swallowed_strips(k, b, &picked, of, each) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            strips => strips.is_ok_and(|strips| !strips.is_empty()),
+        }
+    };
     let may_go_first = OVERFLOW_GOES_FIRST
         && (!split_joined || joined_strip)
         && back.is_empty()

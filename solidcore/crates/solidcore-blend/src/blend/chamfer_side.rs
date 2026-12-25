@@ -34,6 +34,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::evaluate_surface_normal;
 use crate::query::edge_turn::turn_at;
+use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::p2::outer_faceuse;
@@ -56,7 +57,16 @@ pub(crate) fn outward(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<
     let fu =
         outer_faceuse(b, face)?.ok_or_else(|| invalid("a face of the edge has no face use"))?;
     let at = evaluate_binormal(k, b, u, t, false, &BinormalOptions::default())?;
-    let normal = evaluate_surface_normal(k, b.face(face)?.surface.as_ref(), at.uv)?;
+    let surface = b.face(face)?.surface.as_ref();
+    // a flat face joined of pieces a line split keeps one piece's plane, which the face runs on
+    // past the domain of: its normal is one all over
+    let uv = match surface {
+        Some(s) if matches!(s.kind(), SurfaceKind::Plane(_)) => {
+            s.natural_uv_domain_with_nurb(k)?.clamp_point(at.uv)
+        }
+        _ => at.uv,
+    };
+    let normal = evaluate_surface_normal(k, surface, uv)?;
     let len = normal.length();
     if !(len > 0.0 && len.is_finite()) {
         return Err(invalid("a face's normal vanishes at the edge's middle"));
