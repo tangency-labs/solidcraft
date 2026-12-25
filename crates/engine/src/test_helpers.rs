@@ -199,6 +199,12 @@ pub(crate) fn subdivided_box() -> Session {
 /// one this build saved does, so only a salt in a feature's fingerprint rebuilds it. A saved-design
 /// test for a salt opens the file as saved and this copy.
 pub(crate) fn retagged(path: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    retagged_but(path, dir, None)
+}
+
+/// [`retagged`], with the numbers of the family `kept` left as saved: the copy opens the way one does
+/// that was saved by a build which differs from this one in that family alone.
+pub(crate) fn retagged_but(path: &std::path::Path, dir: &std::path::Path, kept: Option<&str>) -> std::path::PathBuf {
     use std::io::{Read as _, Write as _};
     let to = dir.join("retagged.sc");
     let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
@@ -212,6 +218,9 @@ pub(crate) fn retagged(path: &std::path::Path, dir: &std::path::Path) -> std::pa
             let mut cache: Value = serde_json::from_slice(&data).unwrap();
             for feature in cache["model"]["features"].as_array_mut().unwrap() {
                 for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    if kept == Some(family.as_str()) {
+                        continue;
+                    }
                     let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
                     *number = json!(solidcraft_kernel::result_versions::version(family));
                 }
