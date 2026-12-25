@@ -1783,6 +1783,33 @@ mod tests {
         );
     }
 
+    /// A round column run down over the top of a ball stops on it, however wide a cap of it lies under
+    /// the column (#40855): with the ball's top at z = 0 and its radius 15, a column of radius `a` from
+    /// z = 6 holds `21 pi a^2 - 2 pi / 3 (15^3 - (15^2 - a^2)^(3/2))`. One wider than the ball misses it.
+    #[test]
+    fn a_prism_to_next_stops_on_a_ball_under_all_of_it() {
+        use std::f64::consts::PI;
+        all_fixes();
+        let down = [0.0, 0.0, -1.0];
+        let ball = crate::make_sphere([0.0, 0.0, -15.0], 15.0).unwrap();
+        let column = |x: f64, a: f64| make_cylinder([x, 0.0, -40.0], a, 46.0).unwrap();
+        for a in [5.0_f64, 9.0, 12.0, 14.5] {
+            let (v, hit, inside) = kept(next_of(&column(0.0, a), &[&ball], down));
+            let root = (225.0 - a * a).sqrt();
+            let want = 21.0 * PI * a * a - 2.0 * PI / 3.0 * (3375.0 - root * root * root);
+            assert!(
+                (v - want).abs() < 1e-6 * want && hit == [0] && !inside,
+                "{a}: {v} against {want}"
+            );
+        }
+        for (x, a) in [(0.0, 16.0), (8.0, 9.0)] {
+            assert!(matches!(
+                next_of(&column(x, a), &[&ball], down),
+                ToNext::Missed { .. }
+            ));
+        }
+    }
+
     /// A prism run perpendicular to a ring torus's axis stops on its near side and even at an
     /// exact 90-degree tangent crest on a circular fillet blend, while a prism that runs past the
     /// crest over the body is refused.
