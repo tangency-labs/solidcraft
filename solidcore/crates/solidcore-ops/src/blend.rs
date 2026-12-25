@@ -9150,7 +9150,9 @@ fn blend_on_body_inner(
         })? {
             Ok(made) => {
                 // the input's copy, for an asked edge the overflowing blend took off whole
-                let input = if first_picks.contains(&true) {
+                // (of a curvature round neither: the intersection takes half a minute to fail on
+                // its freeform faces)
+                let input = if first_picks.contains(&true) && kind != Blend::Curvature {
                     Some(brep_copy(k, b)?)
                 } else {
                     None

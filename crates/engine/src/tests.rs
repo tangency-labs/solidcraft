@@ -15661,29 +15661,31 @@ fn a_fillet_keeps_the_round_of_an_edge_its_larger_overflowing_round_removes() {
 /// The same block and picks with the other sections (#37674). Each still meets the 20 mm front
 /// face above its top (a curvature-continuous or a corner-G2 round of 21 has the circular round's
 /// contact lines, 21 from the edge; a chord of 21 sqrt(2) across a right angle is 21 from the edge
-/// too), so the bottom round removes the upright in all of them. The upright's round is built with
-/// each: the part is smaller than with the bottom edge's round alone, and the feature has nothing
-/// to say.
+/// too), so the bottom round removes the upright in all of them. A chord's and a corner-G2 round are
+/// this block's circular ones, so the part is the same as with those. A curvature-continuous
+/// upright is not built with the bottom edge's, and the feature says so.
 #[test]
-fn a_fillet_keeps_the_round_of_an_edge_it_removes_for_every_section() {
-    for options in [
-        json!({"type": "chord", "radius": 21.0 * std::f64::consts::SQRT_2}),
-        json!({"type": "curvature", "radius": 21}),
-        json!({"corner": "g2", "radius": 21}),
+fn a_fillet_of_another_section_keeps_the_round_of_an_edge_it_removes() {
+    for (options, both) in [
+        (json!({"type": "chord", "radius": 21.0 * std::f64::consts::SQRT_2}), true),
+        (json!({"type": "curvature", "radius": 21}), false),
+        (json!({"corner": "g2", "radius": 21}), true),
     ] {
-        let mut left = Vec::new();
-        for edges in [json!([[25, 0, 0]]), json!([[25, 0, 0], [0, 0, 10]])] {
-            let mut s = Session::default();
-            run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20}));
-            let mut params = options.clone();
-            params["edges"] = edges;
-            params["tangent_chain"] = json!(false);
-            let out = run(&mut s, "solid.fillet", params);
-            let id = out["feature"].as_u64().unwrap();
-            assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None, "{options}");
-            left.push(volume(&mut s));
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20}));
+        let mut params = options.clone();
+        params["edges"] = json!([[25, 0, 0], [0, 0, 10]]);
+        params["tangent_chain"] = json!(false);
+        let out = run(&mut s, "solid.fillet", params);
+        let id = out["feature"].as_u64().unwrap();
+        let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        let v = volume(&mut s);
+        if both {
+            assert_eq!(warning, "", "{options}");
+            assert!(rel(v, 44_263.330_729) < 1e-7, "{options}: {v}");
+        } else {
+            assert_eq!(warning, "the edge at (0, 0, 10) was removed by the larger round, so it is not rounded", "{options}");
         }
-        assert!(left[1] < left[0] - 100.0, "{options}: {left:?}");
     }
 }
 
