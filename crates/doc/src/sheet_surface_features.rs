@@ -346,6 +346,27 @@ fn edge_loop(region: &Region2, a: Vec2, b: Vec2) -> &Loop2 {
     edge_hole(region, a, b).unwrap_or(&region.outer)
 }
 
+/// Whether the straight edge past the rounded corner at each end of `e`, an edge of `region`, runs
+/// on into the material from there (square to `e` or at a slant), or back out to a corner that a
+/// cut across a bend has taken: at `a` and at `b`. `None` at an end that is no rounded corner.
+fn past_rounds(region: &Region2, e: &FreeEdge) -> [Option<bool>; 2] {
+    let segs = &edge_loop(region, e.a, e.b).segs;
+    let n = segs.len();
+    let on = |s: &Seg2| matches!(*s, Seg2::Line { a, b } if a.dist(e.a) <= AT_CORNER && b.dist(e.b) <= AT_CORNER);
+    let (Some(k), Ok((_, _, d))) = (segs.iter().position(on), straight(e)) else { return [None, None] };
+    let inward = d.perp();
+    let past = |back: bool| {
+        let at = |m: usize| segs.get(if back { (k + n - m) % n } else { (k + m) % n });
+        if matches!(at(1)?, Seg2::Line { .. }) {
+            return None;
+        }
+        let line = (2..n).filter_map(at).find(|s| matches!(s, Seg2::Line { .. }))?;
+        let way = if back { line.start() - line.end() } else { line.end() - line.start() };
+        Some(way.dot(inward) > 0.0)
+    };
+    [past(true), past(false)]
+}
+
 /// A turn sharper than this (its sine) between two edges of an outline is a corner. The outline is
 /// the sheet's own curves, not chords of them, so edges that meet smoothly (a line running on into
 /// an arc, an arc into another) turn only by round-off: any turn above it, however small, is a
@@ -4086,7 +4107,8 @@ impl SurfaceSheet {
     /// [`SurfaceSheet::free_edge_at`]), takes what those cuts take from that panel into its
     /// outline, so that the edge is one of the outline's, and returns the panel. The sheet builds
     /// the same: the cuts still take that material from the flat. So it does where the edge is one
-    /// of the outline that the cuts shortened. None where the nearest edge is one of the outline
+    /// of the outline that the cuts shortened, or one with a rounded corner that runs on into an
+    /// edge a cut left: the flange's side follows the outline past the round. None where the nearest edge is one of the outline
     /// that they leave whole, or the cuts would part the panel in pieces
     /// (#25042). An outline edge a cut runs through still runs on in the outline, so a pick on
     /// the cut's edge near its end can lie nearer that edge than the reach; the edge the cut left
@@ -4154,7 +4176,8 @@ impl SurfaceSheet {
             }
             let mut taken = self.clone();
             taken.set_panel_region(i, region, source)?;
-            if taken.free_edge_at(p).ok().flatten().is_some_and(|e| e.panel == i && !along(i, &e)) {
+            let beside = |sheet: &SurfaceSheet, e: &FreeEdge| sheet.sheet.panels.get(i).map(|x| past_rounds(&x.region, e));
+            if taken.free_edge_at(p).ok().flatten().is_some_and(|e| e.panel == i && (!along(i, &e) || beside(self, &e) != beside(&taken, &e))) {
                 *self = taken;
                 return Ok(Some(i));
             }
@@ -7893,7 +7916,7 @@ mod tests {
         let tool =
             solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut_loop, holes: vec![] }], -25.0, 25.0).unwrap();
         let cut_body = solidcraft_kernel::boolean(&flat_body, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
-        let (mut s, _) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, true, None).unwrap();
+        let (mut s, _) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, crate::sheet_surface_cuts::Check::Weighed, None).unwrap();
         let dev = s.develop().unwrap();
         let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new()).unwrap().geometry;
         let panel_area: f64 = pieces.iter().filter(|(p, _)| matches!(p, crate::sheet_surface::Piece::Panel(_))).map(|(_, r)| r.area()).sum();
@@ -7923,7 +7946,8 @@ mod tests {
             let tool2 =
                 solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut2, holes: vec![] }], -25.0, 25.0).unwrap();
             let cut_body2 = solidcraft_kernel::boolean(&flat_body, &tool2, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
-            let (mut s2, _) = crate::sheet_surface_cuts::cut(&flat_sheet, &flat_body, &cut_body2, true, None).unwrap();
+            let (mut s2, _) =
+                crate::sheet_surface_cuts::cut(&flat_sheet, &flat_body, &cut_body2, crate::sheet_surface_cuts::Check::Weighed, None).unwrap();
             s2.unfolded = false;
             let refolded2 = s2.build().unwrap();
             assert_eq!(s2.bend_infos().len(), 1, "shift={shift:e}: bend lost");

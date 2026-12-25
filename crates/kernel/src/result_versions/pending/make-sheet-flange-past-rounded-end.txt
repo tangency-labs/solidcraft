@@ -1,0 +1,1 @@
+make: a sheet metal flange beside a rounded corner of an end that a cut took off across a bend stops at that end, not at the old one (#37519)

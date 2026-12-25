@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/flange-past-rounded-end-0.72.0.sc | SolidCraft contributors | Original synthetic bent sheet with its end cut off across the bend, a rounded corner and a second flange, saved by the SolidCraft 0.72.0 release CLI for pull request #39982; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |
