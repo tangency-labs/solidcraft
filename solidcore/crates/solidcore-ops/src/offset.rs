@@ -947,6 +947,8 @@ pub type RoundAxis = ([f64; 3], [f64; 3]);
 ///
 /// Under either, a surface body (a body with free edges) moves its faces along their own normals
 /// and stays the same faces joined in the same pieces round the same rims (`move_sheet_faces`).
+/// That reads its topology, as [`Contract::Closed`] does a solid's: whether a moved face now crosses
+/// another is for a caller that checks the result itself.
 ///
 /// Returns the axes, each a point on it and its direction, of the cylinders, cones, spheres and
 /// tori beside the faces that the move extended and that are on their own surface again in the

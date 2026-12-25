@@ -55,7 +55,7 @@ pub struct OffsetFaceParams {
     #[schemars(with = "FaceRefs")]
     pub faces: Option<FaceRefs>,
     /// How far, along each face's outward normal; negative: inwards; 0 leaves the faces where they are.
-    /// A surface body has no inside: a positive distance goes the way the face's normal points.
+    /// An open surface body has no inside: a positive distance goes the way the face's normal points.
     pub distance: LengthExpr,
     /// The body the faces are on, by name. Default: the body at each point.
     #[serde(default)]

@@ -13,7 +13,9 @@
 //! - Where a moved face's free edge and its neighbour's no longer end in one point, the longer
 //!   face gets a free edge of its own along the other: one more.
 //!
-//! An edge that closes to a point is one free edge fewer, and is let through.
+//! An edge that closes to a point is one free edge fewer, and is let through. A move that closes
+//! one and parts the free edges at another corner by as many keeps every count: its faces are
+//! still joined along all they shared, and the longer one ends in a free edge along the other.
 //!
 //! The counts say nothing of a gap a join took into the tolerance of the vertex or edge it made, so
 //! the largest of those tolerances is held too.

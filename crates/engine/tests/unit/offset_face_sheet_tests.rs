@@ -119,6 +119,58 @@ fn offset_face_refuses_to_close_a_face_of_a_surface_body() {
     is_sheet(&mut s, "Hat", 3, 4350.0, [3.0, 30.0]);
 }
 
+/// The square 10 x 10 from x = 10 to 20 turned all the way round Y: a surface body `Ring` that closes
+/// on itself. Two annuli of pi (20² - 10²) and walls of 2 pi x 20 x 10 and 2 pi x 10 x 10: 1200 pi mm².
+fn ring(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.revolve", json!({"sketch": "R", "axis": "y", "body_name": "Ring"}));
+    is_sheet(s, "Ring", 4, 1200.0 * std::f64::consts::PI, [-20.0, 20.0]);
+}
+
+/// A surface body that closes moves its faces as it did before open ones could (0.72.0 gives these
+/// values): the ring's flat end 2 out makes it 12 high, 600 pi + 60 pi x 12 = 1320 pi mm², still a
+/// surface body, also when the design is opened again. Stitched, it holds 300 pi x 12 = 3600 pi mm³.
+#[test]
+fn offset_face_still_moves_a_surface_body_that_closes() {
+    use std::f64::consts::PI;
+    let mut s = crate::session();
+    ring(&mut s);
+    run(&mut s, "solid.offset_face", json!({"body": "Ring", "faces": [[15, 10, 0]], "distance": 2}));
+    is_sheet(&mut s, "Ring", 4, 1320.0 * PI, [-20.0, 20.0]);
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    is_sheet(&mut s, "Ring", 4, 1320.0 * PI, [-20.0, 20.0]);
+    run(&mut s, "surface.stitch", json!({"bodies": ["Ring"]}));
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Ring"]}));
+    let volume = measured["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 3600.0 * PI).abs() < 1e-5, "{volume}");
+}
+
+/// The same ring read from a STEP file, which the kernel holds as a closed sheet with nothing inside,
+/// not as a solid the model calls a surface: its end moves too, as in 0.72.0.
+#[test]
+fn offset_face_still_moves_an_imported_surface_body_that_closes() {
+    use std::f64::consts::PI;
+    let mut s = crate::session();
+    ring(&mut s);
+    let dir = std::env::temp_dir().join(format!("solidcraft-38616-ring-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ring.step");
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
+    let mut s = crate::session();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    is_sheet(&mut s, "Ring", 4, 1200.0 * PI, [-20.0, 20.0]);
+    assert!(s.model.state().body("Ring").unwrap().body.is_surface());
+    run(&mut s, "solid.offset_face", json!({"body": "Ring", "faces": [[15, 10, 0]], "distance": 2}));
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Ring"]}));
+    let b = &measured["bodies"][0];
+    assert_eq!(b["faces"].as_u64(), Some(4), "{b}");
+    let (area, top) = (b["area_mm2"].as_f64().unwrap(), b["bbox"]["max"][1].as_f64().unwrap());
+    assert!((area - 1320.0 * PI).abs() < 1e-5 && (top - 12.0).abs() < 1e-6, "{b}");
+}
+
 /// Strips along (0, 0), (40, 0), (40, 20), (10, 20), (10, 10) in x and z: the last hangs over the first.
 /// The first moved up 15 stands at z = 15, through the hanging one, which reaches from 20 down to 10.
 #[test]

@@ -715,13 +715,14 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     const NAME: &str = "offset faces";
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
-    let sheet = b.is_surface();
+    // A surface body that closes has no free edge: its faces move as a solid's do, and always did.
+    let sheet = b.is_surface() && b.open_edge_count()? > 0;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let (r, extended) = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
-        // (a surface body sweeps no space to take from it or add to it)
+        // (an open surface body sweeps no space to take from it or add to it)
         Err(e) if sheet => return Err(e),
         // (no round is told of here: the kernel extended none)
         Err(e) => return crate::swept_face::instead(NAME, b, &picked.input, distance)?.map(|moved| (moved, picked.input)).ok_or(e),
@@ -738,9 +739,10 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     Ok((moved, picked.input))
 }
 
-/// Refuses `moved`, the surface body `b` with its faces `faces` moved, where one of them, or a face
-/// up to two away from one (a round beside it, and the face the round runs into, extended or
-/// trimmed to meet it), now crosses another face or ends on it. A solid's moved faces are read
+/// Refuses `moved`, the open surface body `b` with its faces `faces` moved, where one of them, or a
+/// face up to two away from one (a round beside it, and the face the round runs into, extended or
+/// trimmed to meet it), now crosses another face or ends on it along an edge. Two faces that only
+/// touch at one point do not pass through each other, and are not looked for. A solid's moved faces are read
 /// against the space they swept ([`crate::swept_face::settled`]); a surface body encloses none.
 ///
 /// # Errors
