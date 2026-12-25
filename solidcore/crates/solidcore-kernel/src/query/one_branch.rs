@@ -19,6 +19,12 @@
 //! the box, the zero is there, no farther than the margin from `p` (the operator of Krawczyk, 1969:
 //! `x - Y G(x)` maps the box of that margin about `p` into itself).
 //!
+//! A surface may have a crease in the box, a line two of its pieces meet in at an angle. The mean value
+//! holds across it with `J` the hull of what each piece has for a derivative in its own part of the
+//! box. An offset whose base has a crease jumps there: both sides of the equation part by the jump
+//! `e` then, so `|Y e|` is added beside `|Y G(p)|`, as for a gap between the surfaces, and all common
+//! points of the box in one plane are within the margin of `p`.
+//!
 //! `J` holds no `c`, so one box speaks for all the planes that cut the traces: in each plane that a
 //! point of a trace lies in, the one common point of the box is within the margin of that point, on
 //! the trace's whole stretch, its ends included. It moves along with the plane without a break, as
@@ -49,6 +55,9 @@ pub struct OneBranch<'d> {
 
 /// `[u0, u1], [v0, v1]` on a surface.
 type Box2 = [[f64; 2]; 2];
+
+/// `[S_u, S_v]` of a surface, enclosed over a box.
+type Tangents = [V3<Ivl>; 2];
 
 impl OneBranch<'_> {
     /// The two surfaces made ready; `probes` hold parameters their nets are compared with them at.
@@ -97,7 +106,7 @@ impl OneBranch<'_> {
         if !share_a_plane(ends, round_up(apart + self.residual)) {
             return Ok(false);
         }
-        let Some([a, b]) = self.tangents(boxes)? else {
+        let Some(([a, b], _)) = self.tangents(boxes)? else {
             return Ok(false);
         };
         let Some(inverse) = Inverse::of([a, b].map(|t| t.map(middle)), along) else {
@@ -125,10 +134,12 @@ impl OneBranch<'_> {
             [grown(u, mu), grown(v, mv)],
             [grown(u2, mu2), grown(v2, mv2)],
         ];
-        let Some(tangents) = self.tangents(boxes)? else {
+        let Some((tangents, jump)) = self.tangents(boxes)? else {
             return Ok(false);
         };
         let strays = inverse.strays(tangents, along, margins);
+        // (a jump leaves of the margin what the gap itself does not take)
+        let miss = inverse.miss(round_up(apart + jump));
         let each = strays.into_iter().zip(miss).zip(margins);
         // (a NaN is no proof)
         Ok(each
@@ -136,18 +147,115 @@ impl OneBranch<'_> {
             .all(|((strays, miss), m)| round_up(strays + miss) < m))
     }
 
-    /// `[S_u, S_v]` of either surface over its box; `None` where they are not enclosed.
-    fn tangents(&self, boxes: [Box2; 2]) -> Result<Option<[[V3<Ivl>; 2]; 2]>> {
-        let over = |net: &NetSurface, [u, v]: Box2| -> Result<Option<[V3<Ivl>; 2]>> {
-            let [u, v] = [u, v].map(|[lo, hi]| Ivl { lo, hi });
-            let found = partials_over(net, u, v, 1)?;
-            Ok(found.map(|(p, _)| [p.at(1, 0), p.at(0, 1)]))
-        };
+    /// The widest gap, of `least` and four times that again and again up to `most`, for which
+    /// [`Self::over`] proves the one curve as its `apart`: so it is proved wherever the surfaces are
+    /// shown to be no farther than that from each other at the traces. `None` where it is not
+    /// proved for `least`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::over`].
+    pub fn widest(
+        &self,
+        boxes: [Box2; 2],
+        along: (Vec3, [[f64; 2]; 2]),
+        [least, most]: [f64; 2],
+    ) -> Result<Option<f64>> {
+        if !self.over(boxes, along, least)? {
+            return Ok(None);
+        }
+        let mut widest = least;
+        while 4.0 * widest <= most && self.over(boxes, along, 4.0 * widest)? {
+            widest *= 4.0;
+        }
+        Ok(Some(widest))
+    }
+
+    /// `[S_u, S_v]` of either surface over its box, and how far the two jump at most on the lines in
+    /// it; `None` where they are not enclosed.
+    fn tangents(&self, boxes: [Box2; 2]) -> Result<Option<([Tangents; 2], f64)>> {
         let ([n1, n2], [b1, b2]) = (&self.nets, boxes);
-        Ok(match (over(n1, b1)?, over(n2, b2)?) {
-            (Some(a), Some(b)) => Some([a, b]),
+        Ok(match (first_partials(n1, b1)?, first_partials(n2, b2)?) {
+            (Some((a, on_a)), Some((b, on_b))) => Some(([a, b], round_up(on_a + on_b))),
             _ => None,
         })
+    }
+}
+
+/// `[S_u, S_v]` of a surface over a box, and how far it jumps at most on the lines in the box.
+///
+/// [`partials_over`] encloses an offset a little past a crease of its base by the piece before the
+/// crease carried on, and gives how far that lies from the offset. That is no bound of the offset's
+/// own derivative there, and the carried piece alone can meet the other surface once where the offset
+/// meets it twice. So the box is cut at such lines, and each part is enclosed by its own piece.
+///
+/// Pinned by `two_curves_on_the_two_sides_of_a_crease_are_not_one`.
+fn first_partials(net: &NetSurface, [u, v]: Box2) -> Result<Option<(Tangents, f64)>> {
+    let [u, v] = [u, v].map(|[lo, hi]| Ivl { lo, hi });
+    let first = |u: Ivl, v: Ivl| -> Result<Option<(Tangents, f64)>> {
+        let found = partials_over(net, u, v, 1)?;
+        Ok(found.map(|(p, slack)| ([p.at(1, 0), p.at(0, 1)], slack)))
+    };
+    let Some((whole, slack)) = first(u, v)? else {
+        return Ok(None);
+    };
+    // (a box that ends on a line reaches the piece beyond)
+    let with_end = |d: Ivl| Ivl {
+        lo: d.lo,
+        hi: round_up(d.hi),
+    };
+    let (across_u, across_v) = net.low_lines(with_end(u), with_end(v));
+    if slack <= 0.0 || across_u.is_empty() && across_v.is_empty() {
+        return Ok(Some((whole, 0.0)));
+    }
+    let cut = |d: Ivl, lines: Vec<f64>| {
+        let ends = lines.iter().copied().chain([d.hi]);
+        let starts = [d.lo].into_iter().chain(lines.iter().copied());
+        let each = starts.zip(ends).map(|(lo, hi)| Ivl { lo, hi });
+        each.collect::<Vec<Ivl>>()
+    };
+    let within = |d: Ivl, net: Ivl| Ivl {
+        lo: d.lo.max(net.lo),
+        hi: d.hi.min(net.hi),
+    };
+    let (net_u, net_v) = net.domain();
+    let (us, vs) = (cut(u, across_u), cut(v, across_v));
+    let (mut all, mut jump) = (None::<Tangents>, 0.0_f64);
+    for &u in &us {
+        for &v in &vs {
+            let Some((part, slack)) = first(u, v)? else {
+                return Ok(None);
+            };
+            all = Some(match all {
+                None => part,
+                Some([a, b]) => {
+                    let [c, d] = part;
+                    [hull(a, c), hull(b, d)]
+                }
+            });
+            // (past an end of its net a surface counts as carried on: what that adds is no jump)
+            let (in_u, in_v) = (within(u, net_u), within(v, net_v));
+            let slack = if slack <= 0.0 || in_u.lo > in_u.hi || in_v.lo > in_v.hi {
+                0.0
+            } else if in_u == u && in_v == v {
+                slack
+            } else {
+                match first(in_u, in_v)? {
+                    Some((_, slack)) => slack,
+                    None => return Ok(None),
+                }
+            };
+            jump = round_up(jump + slack);
+        }
+    }
+    Ok(all.map(|all| (all, jump)))
+}
+
+fn hull(a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
+    V3 {
+        x: a.x.hull(b.x),
+        y: a.y.hull(b.y),
+        z: a.z.hull(b.z),
     }
 }
 
@@ -313,6 +421,72 @@ mod tests {
                 assert!(one(&k, &flat, &bowl, beside, 1e-9 * a), "{a}");
             }
         }
+    }
+
+    /// `z = a + b y` below `y = 0` and `z = a + c y` above it over `(x, y)` in `[0, 1] x [-1, 1]`: one
+    /// net, its middle line a double knot; offset by `d`.
+    fn creased(k: &Kernel, [a, b, c]: [f64; 3], d: f64) -> Surface {
+        let height = [a - b, a - 0.5 * b, a, a + 0.5 * c, a + c];
+        let net = [0.0, 0.5, 1.0].map(|x| {
+            let row = height.iter().zip([-1.0, -0.5, 0.0, 0.5, 1.0]);
+            row.map(|(z, y)| CPoint::new(x, y, *z, NOW)).collect()
+        });
+        let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let v = vec![-1.0, -1.0, -1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = crate::nurbs::srf_basic::Surface::new(net.to_vec(), 2, 2, u, v).unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(net, false));
+        Surface::from(OffsetSurface::new(k, d, base, true, 0).unwrap())
+    }
+
+    /// #34749 review: a surface with a crease meets a plane once on either side of it, 0.126 apart: an
+    /// offset by nothing of `z = -y / 128 - 1/1024` below `y = 0` and of `z = y - 1/1024` above meets
+    /// `z = 0` at `y = -1/8` and at `y = 1/1024`. The box of both ends just past the crease. There the
+    /// lower piece carried on stood for the upper one, and it meets the plane once.
+    #[test]
+    fn two_curves_on_the_two_sides_of_a_crease_are_not_one() {
+        let k = Kernel::default();
+        let bent = creased(&k, [-1.0 / 1024.0, -1.0 / 128.0, 1.0], 0.0);
+        let flat = creased(&k, [0.0; 3], 0.0);
+        let traces = [-0.125, 1.0 / 1024.0];
+        for traced in traces {
+            let on = |s: &Surface| s.evaluate_point(&k, Point2::new(0.5, traced)).unwrap();
+            assert!(on(&bent).distance(on(&flat)) < 1e-15, "{traced}");
+        }
+        assert!(!one(&k, &flat, &bent, traces, 1e-9));
+        assert!(!one(&k, &bent, &flat, traces, 1e-9));
+        // (the box of either one alone)
+        assert!(one(&k, &flat, &bent, [-0.13, -0.12], 1e-9));
+        assert!(one(&k, &flat, &bent, [0.0009, 0.001], 1e-9));
+    }
+
+    /// #34749 review: a line of a net that is no crease, as where a surface was run on past its end, is
+    /// no reason to keep two traces; nor is a crease the curve runs through once, with slopes of 1/2
+    /// and 1. An offset by 1/4 of that one jumps at the crease by some 0.08, more than the traces are
+    /// known to: it proves nothing.
+    #[test]
+    fn a_curve_across_a_line_of_a_net_is_one_unless_the_surface_jumps() {
+        let k = Kernel::default();
+        let flat = creased(&k, [0.0; 3], 0.0);
+        let across = [-0.05, 0.05];
+        assert!(one(
+            &k,
+            &flat,
+            &creased(&k, [0.0, 0.1, 0.1], 0.0),
+            across,
+            1e-9
+        ));
+        let raised = creased(&k, [0.0; 3], 0.25);
+        let run_on = creased(&k, [0.0, 0.1, 0.1], 0.25);
+        assert!(one(&k, &raised, &run_on, across, 1e-9));
+        assert!(one(
+            &k,
+            &flat,
+            &creased(&k, [0.0, 0.5, 1.0], 0.0),
+            across,
+            1e-9
+        ));
+        let jumps = creased(&k, [0.0, 0.5, 1.0], 0.25);
+        assert!(!one(&k, &raised, &jumps, across, 1e-9));
     }
 
     /// #34749 review: at the ends of two stretches. In each plane the box holds one common point at

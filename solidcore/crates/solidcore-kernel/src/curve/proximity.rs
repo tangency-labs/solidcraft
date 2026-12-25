@@ -100,6 +100,7 @@ use std::cell::OnceCell;
 
 const OP: &str = "curve::proximity::proved_near";
 const OP_DISJOINT: &str = "curve::proximity::proved_disjoint";
+const OP_LEAVING: &str = "curve::proximity::leaving_sine";
 
 /// How many times a piece is halved at most.
 pub const DEPTH: usize = 32;
@@ -826,12 +827,22 @@ type Piece = (Vec<Vec3>, f64);
 
 /// The control points of `form` over `[a, b]` (`a < b`), one hull for each piece within a knot
 /// span, in the curve's order, each with the rounding of its points' coordinates. `None` where a
-/// piece has no hull.
+/// piece has no hull. For a proof with an allowance of its own (`within` its kernel) also `None`
+/// where there are more than [`MAX_PIECES`] of them, found before the first is read; and each asks
+/// that kernel whether to stop.
+///
+/// The span of a piece is found by bisection where the knots allow it ([`searchable_knots`]): a pass
+/// over all of them for each made one question cost their square (#34749 review).
 ///
 /// # Errors
 ///
 /// The kernel's cancellation.
-fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>> {
+fn control_pieces(
+    form: &Form<'_>,
+    a: f64,
+    b: f64,
+    within: Option<&Kernel>,
+) -> Result<Option<Vec<Piece>>> {
     let mut pieces: Vec<Piece> = Vec::new();
     match form {
         Form::Line(l) => {
@@ -840,17 +851,33 @@ fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>>
             };
             pieces.push((vec![p, q], ep.max(eq)));
         }
-        Form::Spline(c, _) => {
+        Form::Spline(c, seen) => {
             let Some(cuts) = soft(spline_breaks(c, a, b))? else {
                 return Ok(None);
             };
+            let knots = searchable_knots(c, seen);
+            // (a span that is scanned for counts each knot it passes)
+            let each = match knots {
+                Some(_) => 1,
+                None => c.nurb_ref()?.knots().len(),
+            };
+            if within.is_some() && (cuts.len() - 1).saturating_mul(each) > MAX_PIECES {
+                return Ok(None);
+            }
             for w in cuts.windows(2) {
                 let [x, y] = *w else { continue };
                 if y <= x {
                     continue;
                 }
-                let Some(hull) = soft(Span::of(c, 0.5 * (x + y)))?.and_then(|span| span.hull(x, y))
-                else {
+                if let Some(k) = within {
+                    k.check_cancelled(OP_LEAVING)?;
+                }
+                let mid = 0.5 * (x + y);
+                let span = match knots {
+                    Some(knots) => Span::of_searchable(c, knots, mid),
+                    None => Span::of(c, mid),
+                };
+                let Some(hull) = soft(span)?.and_then(|span| span.hull(x, y)) else {
                     return Ok(None);
                 };
                 pieces.push(hull);
@@ -988,13 +1015,28 @@ impl Curve {
     ///
     /// The kernel's cancellation.
     pub(crate) fn tangent_cone(&self, a: f64, b: f64) -> Result<Option<TangentCone>> {
+        self.tangent_cone_within(a, b, None)
+    }
+
+    /// [`Self::tangent_cone`], with the allowance and the polls of [`control_pieces`] where `within`
+    /// is a proof's kernel.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    fn tangent_cone_within(
+        &self,
+        a: f64,
+        b: f64,
+        within: Option<&Kernel>,
+    ) -> Result<Option<TangentCone>> {
         if !(a.is_finite() && b.is_finite() && a < b) {
             return Ok(None);
         }
         let Some(form) = form(self) else {
             return Ok(None);
         };
-        let Some(pieces) = control_pieces(&form, a, b)? else {
+        let Some(pieces) = control_pieces(&form, a, b, within)? else {
             return Ok(None);
         };
         let (Some(first), Some(last)) = (
@@ -1014,6 +1056,9 @@ impl Curve {
         let mut half_angle = det::asin((2.0 * rounding / length).min(1.0));
         let own = half_angle;
         for (points, _) in &pieces {
+            if let Some(k) = within {
+                k.check_cancelled(OP_LEAVING)?;
+            }
             for (i, &p) in points.iter().enumerate() {
                 for &q in points.iter().skip(i + 1) {
                     let d = q - p;
@@ -1044,13 +1089,17 @@ impl Curve {
     /// in which any two of their points are seen from that point: a point of `other` a distance `d`
     /// from it lies at least `d` times that sine from this curve. `None` where a stretch has no
     /// cone, or the two cones meet, or a stretch jumps: the cone holds the direction from one of
-    /// its points to another only where the curve runs between them.
+    /// its points to another only where the curve runs between them. `None` too where a stretch has
+    /// more than [`MAX_PIECES`] spans, so that one question has a bounded cost: ask for a shorter one.
+    ///
+    /// Pinned by `a_leaving_angle_reads_no_more_than_its_share_of_spans`.
     ///
     /// # Errors
     ///
     /// The kernel's cancellation.
     pub fn leaving_sine(
         &self,
+        k: &Kernel,
         ([a, b], starts): ([f64; 2], bool),
         other: &Self,
         ([c, d], others_starts): ([f64; 2], bool),
@@ -1058,8 +1107,10 @@ impl Curve {
         if !(connected_over(self, a, b)? && connected_over(other, c, d)?) {
             return Ok(None);
         }
-        let (Some(own), Some(theirs)) = (self.tangent_cone(a, b)?, other.tangent_cone(c, d)?)
-        else {
+        let Some(own) = self.tangent_cone_within(a, b, Some(k))? else {
+            return Ok(None);
+        };
+        let Some(theirs) = other.tangent_cone_within(c, d, Some(k))? else {
             return Ok(None);
         };
         let away = |cone: &TangentCone, starts: bool| if starts { cone.axis } else { -cone.axis };
@@ -1797,7 +1848,7 @@ impl Curve {
         let Some(form) = form(self) else {
             return Ok(None);
         };
-        let Some(pieces) = control_pieces(&form, a, b)? else {
+        let Some(pieces) = control_pieces(&form, a, b, None)? else {
             return Ok(None);
         };
         let rounding = pieces.iter().fold(0.0_f64, |m, (_, e)| m.max(*e)) * 3.0_f64.sqrt();
@@ -2385,7 +2436,7 @@ mod tests {
         let along = [along.min(), along.max()];
         let rising = parabola(0.1);
         let sine = |own: bool, other: &Curve| {
-            let leaving = line.leaving_sine((along, own), other, ([0.0, 1.0], true));
+            let leaving = line.leaving_sine(&k, (along, own), other, ([0.0, 1.0], true));
             leaving.unwrap()
         };
 
@@ -2410,6 +2461,7 @@ mod tests {
     fn a_curve_that_jumps_has_no_leaving_angle() {
         use crate::nurbs::math::CPoint;
 
+        let k = Kernel::default();
         let line = Curve::from(Line::from_points(
             Point3::ZERO,
             Point3::new(10.0, 0.0, 0.0),
@@ -2425,15 +2477,56 @@ mod tests {
         };
         let jumps = two_pieces([1.0, 0.0]);
         let whole = ([0.0, 1.0], true);
-        assert_eq!(line.leaving_sine(along, &jumps, whole).unwrap(), None);
-        assert_eq!(jumps.leaving_sine(whole, &line, along).unwrap(), None);
+        assert_eq!(line.leaving_sine(&k, along, &jumps, whole).unwrap(), None);
+        assert_eq!(jumps.leaving_sine(&k, whole, &line, along).unwrap(), None);
         let start = line
-            .leaving_sine(along, &jumps, ([0.0, 0.25], true))
+            .leaving_sine(&k, along, &jumps, ([0.0, 0.25], true))
             .unwrap();
         assert!(start.is_some_and(|s| s > 0.99), "{start:?}");
-        let joined = line.leaving_sine(along, &two_pieces([0.0, 1.0]), whole);
+        let joined = line.leaving_sine(&k, along, &two_pieces([0.0, 1.0]), whole);
         let joined = joined.unwrap();
         assert!(joined.is_some_and(|s| s > 0.9), "{joined:?}");
+    }
+
+    /// #34749 review: one question for a leaving angle has a bounded cost. Against a line, a curve of
+    /// 5000 spans, all in one direction, is told nothing of as a whole, before a span of it is read;
+    /// over its first 2500 the angle comes out. No span is looked for by a scan of the 5003 knots,
+    /// as each was, and a question cancelled meanwhile stops there.
+    #[test]
+    fn a_leaving_angle_reads_no_more_than_its_share_of_spans() {
+        use crate::curve::length_bound::SCANS;
+        use crate::kernel::CancelToken;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let spans = 5000_u32;
+        let points = (0..=spans).map(|i| CPoint::new(f64::from(i), 0.5 * f64::from(i), 0.0, 1.0));
+        let knots = [0].into_iter().chain(0..=spans).chain([spans]);
+        let knots = knots.map(f64::from).collect();
+        let net = NurbCurve::new(points.collect(), 1, knots).unwrap();
+        let long = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+        let end = Point3::new(1.0, 0.0, 0.0);
+        let line = Curve::from(Line::from_points(Point3::ZERO, end, 3));
+        let along = line.natural_interval();
+        let along = ([along.min(), along.max()], true);
+
+        let mut k = Kernel::default();
+        let counted = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(counted.clone());
+        let scans = SCANS.get();
+        let whole = line.leaving_sine(&k, along, &long, ([0.0, 5000.0], true));
+        assert_eq!(whole.unwrap(), None);
+        assert!(counted.polls().is_some_and(|n| n < 10), "{counted:?}");
+        let half = ([0.0, 2500.0], true);
+        let sine = line.leaving_sine(&k, along, &long, half).unwrap();
+        let slope = 1.0 / 5.0_f64.sqrt();
+        let near = |s: f64| s <= slope && s > slope - 1e-9;
+        assert!(sine.is_some_and(near), "{sine:?} {slope}");
+        assert_eq!(SCANS.get() - scans, 0);
+
+        k.set_cancel_token(CancelToken::after_polls(100));
+        let stopped = line.leaving_sine(&k, along, &long, half);
+        assert!(stopped.is_err_and(|e| e.is_cancelled()));
     }
 
     #[test]
