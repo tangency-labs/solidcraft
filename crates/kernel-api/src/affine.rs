@@ -156,6 +156,10 @@ pub trait Affine: Backend {
     /// Whether the cubic `piece` is a trimmed interval of the cubic `source`, either way round.
     /// Other segment kinds are not.
     fn cubic_contains(&self, source: &Seg2, piece: &Seg2) -> bool;
+    /// As `cubic_contains`, permitting bounded movement of only the endpoint controls.
+    fn cubic_contains_with_joined_ends(&self, source: &Seg2, piece: &Seg2, _endpoint_tol: f64) -> bool {
+        self.cubic_contains(source, piece)
+    }
     /// How far the box from `min` to `max` (a body's own box) reaches along `axis` (a direction
     /// of the outer frame, any length) once the body is placed by `placement`. Tight when `axis`
     /// runs along one of the body's own axes.
