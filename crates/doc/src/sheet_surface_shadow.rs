@@ -952,16 +952,18 @@ pub(crate) fn shadow(
             pieces.push(Piece(pts, segs, edge.kind.wall()));
         }
     }
-    let loops = assemble(&r, pieces, around, sheet_outline)?;
+    let (loops, edge) = assemble(&r, pieces, around, sheet_outline)?;
     let regions = nest(loops)?;
-    // The holes the walls leave in both faces lie within the shadow.
+    // The holes the walls leave in both faces lie within the shadow. A wall that is one face with
+    // the sheet's own edge runs on along it: there it bounds the sheet, no hole.
     let near_rim = if has_boundary { (tol * 100.0).max(sag * 2.0) } else { tol * 100.0 };
     for edge in &edges {
         if let Kind::Rim { .. } = edge.kind {
             for (_, p) in q.edge_points(edge.e, sag).ok_or_else(unread)? {
                 let at = slab.depth(p).ok_or_else(unread)?.at;
                 let at = Vec2::new(at.x, at.y + if slab.angular() { ((around - at.y) / TAU).round() * TAU } else { 0.0 });
-                let near = regions.iter().any(|g| region_holds(g, at) || outline_distance(g, at) <= near_rim);
+                let near = regions.iter().any(|g| region_holds(g, at) || outline_distance(g, at) <= near_rim)
+                    || edge.iter().any(|g| outline_distance(g, at) <= near_rim);
                 if !near {
                     return Err(format!("its walls on {name} overlap in the flat: not supported yet"));
                 }
@@ -1029,8 +1031,14 @@ fn walls_aligned(now: &Body, walls: &[usize], panel_normals: &[Vec3]) -> bool {
 }
 
 /// The pieces joined end to end into closed outlines in the panel's parameters, closing open
-/// chains reaching the sheet's outer boundary when `sheet_outline` is given.
-fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&[(Carrier<'_>, Region2)]>) -> Result<Vec<Loop2>, String> {
+/// chains reaching the sheet's outer boundary when `sheet_outline` is given. With them the flat's
+/// outline that open chains were closed along, none where there was no open chain.
+fn assemble(
+    r: &Reader,
+    pieces: Vec<Piece>,
+    around: f64,
+    sheet_outline: Option<&[(Carrier<'_>, Region2)]>,
+) -> Result<(Vec<Loop2>, Vec<Region2>), String> {
     let name = r.name;
     let broken = || format!("the cut's outline on {name} can't be followed round");
     // The pieces' ends, as points one within the edges' tolerance; a piece all within it is a
@@ -1065,7 +1073,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
         return Err(broken());
     }
     let mut used = vec![false; pieces.len()];
-    let (mut loops, mut junctions) = (Vec::new(), Vec::new());
+    let (mut loops, mut junctions, mut outline) = (Vec::new(), Vec::new(), Vec::new());
     // Each open path: its segments, its junctions and a point of the hole beside it.
     let mut open_chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)> = Vec::new();
 
@@ -1088,7 +1096,8 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
             }
         }
         if !open_chains.is_empty() {
-            let (mut boundary_loops, mut b_juncs) = close_open_chains(r, sheet_pieces, open_chains, &broken)?;
+            let (mut boundary_loops, mut b_juncs, along) = close_open_chains(r, sheet_pieces, open_chains, &broken)?;
+            outline = along;
             loops.append(&mut boundary_loops);
             junctions.append(&mut b_juncs);
         }
@@ -1109,7 +1118,7 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
             loops.push(Loop2 { segs });
         }
     }
-    crossed(&loops, &junctions, r.tol).map_or(Ok(loops), |_| Err(format!("its walls on {name} overlap in the flat: not supported yet")))
+    crossed(&loops, &junctions, r.tol).map_or(Ok((loops, outline)), |_| Err(format!("its walls on {name} overlap in the flat: not supported yet")))
 }
 
 /// Walk connected pieces starting from piece `start` entering at node `first`, returning the
@@ -1307,13 +1316,13 @@ fn orient_open_chain(
 /// Close open chains ending on the sheet's outer boundary along the outline of the flat: the
 /// union of `sheet_pieces`' regions, its loops walked by [`close_chains`]. Each chain comes with a
 /// point of the hole beside it, which the outline it closes must hold: else the chain was closed
-/// round the material, and the cut is refused.
+/// round the material, and the cut is refused. With the loops, their junctions and that outline.
 fn close_open_chains(
     r: &Reader,
     sheet_pieces: &[(Carrier<'_>, Region2)],
     chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)>,
     broken: &dyn Fn() -> String,
-) -> Result<(Vec<Loop2>, Vec<Vec2>), String> {
+) -> Result<(Vec<Loop2>, Vec<Vec2>, Vec<Region2>), String> {
     let raw: Vec<Region2> = sheet_pieces.iter().map(|(_, reg)| reg.clone()).filter(|reg| !reg.outer.segs.is_empty()).collect();
     if raw.is_empty() {
         return Err(broken());
@@ -1324,7 +1333,7 @@ fn close_open_chains(
     let open: Vec<OpenChain> = chains.into_iter().map(|(segs, _, probe)| OpenChain { segs, probe }).collect();
     let closed = close_chains(&open, &outline, max_snap).map_err(|_| broken())?;
     junctions.extend(closed.ends.iter().flatten().copied());
-    Ok((closed.loops, junctions))
+    Ok((closed.loops, junctions, outline))
 }
 
 /// A run of an outline in the chart: points a curve is put through, or exact segments.
