@@ -1978,6 +1978,10 @@ pub(crate) fn absorb(
         // A rounded corner of the outline is no bend: the sheet takes a side moved beside it. So it
         // does where the move extended only such a corner, beside a bend that it cut shorter.
         let end = moved_a_bends_end(sk, &was.body, &now.body);
+        if end && !crate::sheet_surface_sides::follows_moves(sk) {
+            out.push((i, Absorbed::Refused(format!("`{}`: {} moved the end of a bend", sk.body, f.name))));
+            continue;
+        }
         match cut(sk, &was.body, &now.body, weigh, drawn) {
             Ok((mut cut, built)) => {
                 cut.side_moved |= end;

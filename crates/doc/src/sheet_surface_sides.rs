@@ -7,8 +7,10 @@
 
 use cad_values::{Loop2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Anchor, JointKind, Query, Surface};
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
+use crate::sheet_surface_convert::SheetFace;
 use crate::{DocError, Result, SurfaceSheet};
 
 /// The faces a feature moved, each by a point on it before, and how far out it moved them.
@@ -28,6 +30,9 @@ impl MovedSides {
     /// The sheet `sk` of the body `was`, moved as the feature moved the body to `now`, and its body
     /// built again; none where the sheet has no such side, or where that body is not `now`.
     pub fn on_sheet(&self, sk: &SurfaceSheet, was: &Body, now: &Body) -> Result<Option<(SurfaceSheet, Body)>> {
+        if !follows_moves(sk) {
+            return Ok(None);
+        }
         let tol = crate::sheet_surface_cuts::tolerance(was);
         let Some(mut out) = unless_stopped(self.moved(sk, was, now, tol))?.flatten() else { return Ok(None) };
         // A sheet that can't be built so isn't what the feature left.
@@ -149,6 +154,47 @@ impl MovedSides {
         }
         Ok(Some(out))
     }
+}
+
+/// Whether a moved side is read back onto the sheet `sk`. Not onto one with a perforation field:
+/// its holes lie where the field's grid puts them on the flat's outline, so a larger outline would
+/// have more of them than were made, and no body shows it, as the holes are not cut into it.
+pub(crate) fn follows_moves(sk: &SurfaceSheet) -> bool {
+    sk.perforations.is_empty()
+}
+
+/// What each face of `now` was made for, as the sheet says it (`parts`) of the faces of `built`, the
+/// same solid built from it: a face of `now` that one face of `built` lies on was made for the same.
+/// One that several lie on (an end across a bend, in pieces in `built`) has none. Empty, nothing
+/// known, where `parts` isn't `built`'s or no face is found.
+pub(crate) fn parts_on(built: &Body, parts: &[Option<SheetFace>], now: &Body, tol: f64) -> Vec<Option<SheetFace>> {
+    if parts.len() != built.face_count() {
+        return Vec::new();
+    }
+    let (q, own) = (Query::of(now), Query::of(built));
+    let (sag, near) = ((now.size() * 1e-4).max(1e-4), tol * 10.0);
+    let mut on: Vec<Vec<usize>> = vec![Vec::new(); now.face_count()];
+    for f in 0..parts.len() {
+        let edges = own.face_loops(f).unwrap_or_default().into_iter().flat_map(|l| match l {
+            TopoLoop::Edges(edges) => edges.iter().map(|&(e, _)| e as usize).collect(),
+            TopoLoop::Vertex(_) => Vec::new(),
+        });
+        let outline: Vec<Vec3> = edges.flat_map(|e| own.edge_points(e, sag).unwrap_or_default()).map(|(_, p)| p).collect();
+        // Of the faces that meet at a point of its outline, the one that holds all of it.
+        let there = outline.first().map(|p| q.faces_at(*p, near)).unwrap_or_default();
+        let holder = there.into_iter().find(|&(_, g)| outline.iter().all(|p| q.face_contains(g, *p, near)));
+        if let Some(here) = holder.and_then(|(_, g)| on.get_mut(g)) {
+            here.push(f);
+        }
+    }
+    let out: Vec<Option<SheetFace>> = on
+        .iter()
+        .map(|here| match here.as_slice() {
+            [f] => parts.get(*f).cloned().flatten(),
+            _ => None,
+        })
+        .collect();
+    if out.iter().all(Option::is_none) { Vec::new() } else { out }
 }
 
 /// What `r` holds, none where it failed: the sheet is left as it was then. Only a stopped
