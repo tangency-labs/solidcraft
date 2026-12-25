@@ -34,6 +34,7 @@ pub(crate) mod panels {
     pub use solidcraft_engine::panels::*;
     mod tests;
 }
+pub(crate) mod offset_face_sheet_tests;
 pub(crate) mod pattern_suppress_tests;
 pub(crate) mod profile_curves_tests;
 pub(crate) mod profile_fallback_tests;

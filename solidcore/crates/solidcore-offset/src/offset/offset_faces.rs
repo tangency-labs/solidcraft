@@ -186,13 +186,16 @@ use crate::topology::brep::p5::{
 };
 use crate::topology::brep::seam_turn::{join_across_seam, seam_split};
 use crate::topology::brep::validation::assert_valid;
-use crate::topology::edgeuse::p1::primary_edgeuse;
+use crate::topology::edgeuse::p1::{edge_is_lamina, primary_edgeuse};
 use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
+
+use self::sheet_shape::SheetShape;
 
 mod holes;
 pub mod lumps;
 mod pockets;
+pub mod sheet_shape;
 mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
@@ -459,6 +462,10 @@ fn face_across(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<FaceId>> {
         _ => None,
     })
 }
+
+/// Why [`OffsetFacesExecutive::take_off`] refuses a surface body's blend before the move.
+const BLEND_AT_FREE_EDGE: &str = "a round on a moved face ends at a free edge of the surface \
+                                  body; delete the round, move the face, then add the round again";
 
 /// `GetEdges` of a face.
 fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
@@ -820,6 +827,7 @@ fn small_end_of_cut_link(k: &Kernel, b: &Brep, round: &Followed, tol: f64) -> Re
 /// face beside it across a tangent edge, not moved itself, that `SmFace::IdentifyFillet`
 /// recognises with that edge as a rail, the two faces it rolls on meeting at an angle.
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)] // what one move was asked and what it met, each on its own
 pub struct OffsetFacesExecutive {
     /// `m_eRefusal`.
     refusal: OffsetFacesRefusal,
@@ -846,6 +854,9 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#37278) What becomes of the rounds only the trim
     /// tells of.
     trimmed: TrimmedRounds,
+    /// (not in the fork, tangency-labs/solidcraft#38616) Whether [`Self::offset_faces`] was given
+    /// a surface body: taking a blend off leaves no solid because there was none.
+    sheet: bool,
 }
 
 /// Not in the fork (tangency-labs/solidcraft#37278): what a move does with the rounds only the trim
@@ -5314,7 +5325,8 @@ impl OffsetFacesExecutive {
     /// [`OffsetFacesRefusal::Unsupported`] for a blend that could not be taken off (and
     /// for a mitred group that could not come off, that left no valid solid or that lost
     /// the edges it rounded); `SM_ERR` with
-    /// [`OffsetFacesRefusal::Unsupported`] when the removals leave no closed solid; those
+    /// [`OffsetFacesRefusal::Unsupported`] when the removals leave no closed solid, and, before
+    /// any comes off, for a blend with an edge that is free ([`BLEND_AT_FREE_EDGE`]); those
     /// of the topology queries and marks.
     #[allow(clippy::too_many_lines)] // one fork routine
     pub fn take_off(
@@ -5323,6 +5335,21 @@ impl OffsetFacesExecutive {
         b: &mut Brep,
         blends: &mut [Followed],
     ) -> Result<()> {
+        // (not in the fork, solidcraft#38616) both removals close the gap a blend leaves against
+        // the faces past its ends, and at a free edge there is none
+        if self.sheet {
+            for blend in blends.iter().filter_map(|x| x.blend) {
+                for e in face_edges(b, blend)? {
+                    if edge_is_lamina(b, e)? {
+                        return Err(self.refuse(
+                            OffsetFacesRefusal::Unsupported,
+                            BLEND_AT_FREE_EDGE,
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
         let mut not_exact = false;
         let mut progress = true;
         while progress {
@@ -5585,7 +5612,7 @@ impl OffsetFacesExecutive {
                 };
                 assert_valid(k, b, None, 2, true, &keys)?
             };
-            if !valid || !crate::topology::brep::p2::is_manifold_solid(b)? {
+            if !valid || self.solid_lost(b)? {
                 return Err(self.refuse(
                     OffsetFacesRefusal::Unsupported,
                     &format!("{what} came off leaving no valid solid"),
@@ -5668,7 +5695,7 @@ impl OffsetFacesExecutive {
                 )
             });
         }
-        if !blends.is_empty() && !crate::topology::brep::p2::is_manifold_solid(b)? {
+        if !blends.is_empty() && self.solid_lost(b)? {
             return Err(self.refuse(
                 OffsetFacesRefusal::Unsupported,
                 "taking the blends off the moved faces left no closed solid",
@@ -5676,6 +5703,17 @@ impl OffsetFacesExecutive {
             ));
         }
         Ok(())
+    }
+
+    /// Not in the fork (solidcraft#38616): whether `b`, its blends taken off, is no solid though the
+    /// body given was one. A surface body is never one, and its caller holds what the move made to
+    /// the shape it had ([`SheetShape::kept_by`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn solid_lost(&self, b: &Brep) -> Result<bool> {
+        Ok(!self.sheet && !crate::topology::brep::p2::is_manifold_solid(b)?)
     }
 
     /// `OffsetFaces(crFaces, dDistance)`: moves `faces` of `b` `distance` along their
@@ -5706,6 +5744,8 @@ impl OffsetFacesExecutive {
                 distance,
             }));
         }
+        self.sheet =
+            !crate::topology::brep::p2::is_manifold_solid(b)? && SheetShape::of(b)?.is_open();
         // (SmTemporaryChangeValue on m_bEditingEnabled)
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
@@ -5762,6 +5802,7 @@ impl OffsetFacesExecutive {
         self.reason.clear();
         self.followed = 0;
         self.inward = false;
+        self.sheet = false;
         self.trimmed = TrimmedRounds::Follow;
         if faces.is_empty() || faces.len() != surfaces.len() {
             return Err(Failure::new(

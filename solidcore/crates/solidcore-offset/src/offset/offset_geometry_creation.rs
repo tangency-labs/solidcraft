@@ -74,8 +74,9 @@
 //!   of that drop's own passages the one farthest from the curve's ends, `middle_passage`),
 //!   not whichever rounding leaves nearest the base vertex. `extend_trim_edges` knows where
 //!   the edge itself runs on the curve it continued, and that span's middle is taken, not a
-//!   drop, whose solve can give a point of another turn only (#38395). Solidcore-native, no fork
-//!   commit.
+//!   drop, whose solve can give a point of another turn only (#38395). In a local operation `d` is
+//!   no face's own move, and the vertex itself is dropped onto the curve (solidcraft#38616).
+//!   Solidcore-native, no fork commit.
 //! - **An edge between coplanar planes, at its vertex's image.** `trim_extended_edge` takes
 //!   the vertex's image as an end candidate, as for a lamina edge, for an edge between two
 //!   planar faces on one plane whose tangent neighbours at the vertex run between the same
@@ -7019,8 +7020,14 @@ impl OffsetGeometryCreation {
             // their corner, which the validity check refuses as a cusp. A sheet's free edges
             // at the vertex change none of this (#23139: a cut of a lofted sheet that ends on
             // the sheet's border): they bound one face each and end at the image themselves.
+            // In a local operation the offset distance is a length of the body's size, not how far
+            // a face moves (solidcraft#38616): an image that far along the normal can lie past the
+            // axis of a round the normal points to, nearest the far side of its arc. There the
+            // vertex itself is dropped: a face's offset at `V` stands square to `V`'s normal, and a
+            // face that stays holds `V`.
+            let lamina = brep.edge_is_lamina(base_edge)?;
             let vertex_image = !tan_eus.is_empty()
-                && (brep.edge_is_lamina(base_edge)?
+                && (lamina
                     || Self::runs_on_between_planes(
                         brep,
                         base_edge,
@@ -7031,7 +7038,11 @@ impl OffsetGeometryCreation {
                     || self.smooth_vertex(k, brep, executive, base_vertex, tan_tol_deg)?);
             if vertex_image {
                 let tol_3d = brep.brep_tolerance(base_edge)?;
-                let image = self.offset_vertex_image(k, brep, base_edgeuse, base_vertex)?;
+                let image = if lamina && executive.is_local_operation() {
+                    brep.vertex_point(base_vertex)?
+                } else {
+                    self.offset_vertex_image(k, brep, base_edgeuse, base_vertex)?
+                };
                 let on_curve = Self::point_solve(
                     k,
                     brep,
