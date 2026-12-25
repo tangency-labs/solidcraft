@@ -1946,7 +1946,9 @@ pub(crate) fn kept_split_piece(
         let face = if parts.len() > 2 { own_face(&own(), at) } else { None };
         return Some((at, (source.feature, face.unwrap_or_else(|| format!("{SPLIT_PLACE}{at}")))));
     }
-    let entry = record.iter().find(|(id, _)| *id == source.feature)?;
+    // A split cuts one body, so its one entry is that body's, also where another feature than the
+    // recorded one makes the body now: its history was removed, or came in with Break Link.
+    let entry = record.first()?;
     let at = match entry.1.strip_prefix(SPLIT_PLACE).and_then(|place| place.parse::<usize>().ok()) {
         Some(place) => Some(place).filter(|place| *place < parts.len()),
         None => {
