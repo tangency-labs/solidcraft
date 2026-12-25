@@ -10,6 +10,7 @@
 //! call but the root's own point and direction, and the rims of the faces the legs reach);
 //! sections with the same faces under their legs make a segment; [`fit`] turns each of a
 //! segment's curves into one edge; [`shell`] lays the faces out for the kernel's sewing.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod fit;
 mod section;

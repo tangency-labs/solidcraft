@@ -21,10 +21,7 @@ fn dropped_fields_are_named_and_put_back() {
 /// A section that can't be read is left out, kept, and goes back while it is unchanged here.
 #[test]
 fn unreadable_sections_are_left_out_and_kept() {
-    let mut top = match json!({"name": "A", "good": 1, "bad": 2}) {
-        Value::Object(m) => m,
-        _ => unreachable!(),
-    };
+    let Value::Object(mut top) = json!({"name": "A", "good": 1, "bad": 2}) else { panic!("an object") };
     let mut said = NewerFile::new("App", &newer());
     leave_out_unreadable(&mut top, &mut said, "design", |key: &str, _: &Value| if key == "bad" { Err("design file: no") } else { Ok(()) });
     assert!(!top.contains_key("bad"));
