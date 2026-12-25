@@ -359,20 +359,44 @@ fn rounds_follow_a_three_degree_crease_in_both_supports() {
         let cos = det::cos(3.0_f64.to_radians());
         let d = 1.0 - cos;
         let u = r * d * d / (1.0 + d + (1.0 + 2.0 * d - d * d).sqrt());
+        // Each crease is a rail-limited bevel pair off any seam: its two ends are the rails'
+        // near crossings with the other round, the crossing the nearest-crossing pick takes
+        // (#14073 review), and the round-to-round edge runs between them.
+        let round = |f: FaceId| {
+            !matches!(
+                face2::surface(&b, f).unwrap().unwrap().kind(),
+                SurfaceKind::Plane(_)
+            )
+        };
         for side in [-1.0, 1.0] {
             let y = side * (0.5 + u / slope);
             for want in [
                 Point3::new(20.0 - u, y, r * cos + u),
                 Point3::new(20.0 - r * cos - u, y, u),
             ] {
-                assert!(
-                    b.vertices().ids().any(|v| {
+                let v = b
+                    .vertices()
+                    .ids()
+                    .find(|&v| {
                         solidcore::topology::vertex::point(&b, v)
                             .unwrap()
                             .distance(want)
                             <= solidcore::topology::vertex::tolerance(&b, v).unwrap()
-                    }),
-                    "reverse {reverse}: missing rail/fillet crossing {want:?}"
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("reverse {reverse}: missing rail/fillet crossing {want:?}")
+                    });
+                let mitres = solidcore::topology::vertex::edges(&b, v, None)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|&e| {
+                        let faces = edge::faces(&b, e, None).unwrap();
+                        faces.len() == 2 && faces.iter().all(|&f| round(f))
+                    })
+                    .count();
+                assert_eq!(
+                    mitres, 1,
+                    "reverse {reverse}: round-to-round edge at {want:?}"
                 );
             }
         }
@@ -1339,20 +1363,32 @@ fn pyramid_apex_of_four_equal_chamfers_is_a_facet() {
 }
 
 // The mitre of four or more chamfers is not built (the planes meet in one point only by
-// coincidence; their general meeting, a roof of mitre lines, is not designed): refused,
-// naming why, even at the regular apex where the facet builds.
+// coincidence; their general meeting, a roof of mitre lines, is not designed). Four or more
+// chamfers close in the patch through their crossings whichever type was asked
+// (tangency-labs/solidcore#2345, the owner's answer), and through crossings in one plane
+// that patch is the facet: asked for the mitre, the regular apex is the facet of
+// `pyramid_apex_of_four_equal_chamfers_is_a_facet`, the same closed form 3776/3.
 #[test]
-fn a_mitre_of_four_chamfers_is_refused() {
+fn a_mitre_of_four_chamfers_whose_crossings_lie_in_one_plane_is_the_facet() {
     let (mut k, mut b, edges) = pyramid();
     let r = 2.0 * std::f64::consts::SQRT_2;
-    let refused = chamfer(&mut k, &mut b, &edges, &[r; 4], BlendChamferCorner::Mitre).unwrap_err();
-    eprintln!("{refused:?}");
-    assert_eq!(refused.code, 9, "CornerUnsupported");
-    assert!(
-        refused.comment.contains("mitre of four or more chamfers"),
-        "{}",
-        refused.comment
+    chamfer(&mut k, &mut b, &edges, &[r; 4], BlendChamferCorner::Mitre).unwrap();
+    let (n, lines, v) = report(&mut k, &mut b);
+    let xs = [
+        Point3::new(2.0, 0.0, 8.0),
+        Point3::new(0.0, 2.0, 8.0),
+        Point3::new(-2.0, 0.0, 8.0),
+        Point3::new(0.0, -2.0, 8.0),
+    ];
+    let off = facet_off(&k, &b, &xs, Vec3::Z);
+    let want = 3776.0 / 3.0;
+    eprintln!(
+        "pyramid mitre asked: volume {v:.12} want {want:.12}; {n:?}; off {off:.3e}; {lines:?}"
     );
+    assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(n, (10, 20, 12));
+    assert!(off <= EXACT * 20.0, "{off}");
+    assert!((v - want).abs() <= 1e-12 * want, "{v}");
 }
 
 // An irregular N = 4 apex: corner cuts l = r / sqrt 2 of 1, 3, 2, 2 on the edges towards

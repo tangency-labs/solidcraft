@@ -37,6 +37,7 @@ use crate::boolean::api_brep::boolean_difference;
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
 use crate::geom::extent3d::Extent3d;
+use crate::geom::tol::leans_within;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::offset::offset_executive::consumed;
@@ -69,12 +70,14 @@ fn sine(a: Vec3, b: Vec3) -> f64 {
 
 /// Whether face `f` is a wall of a pocket opening on a face with outward unit normal
 /// `normal`, `depth` deep: a plane through the normal, or a cylinder along it, near enough
-/// that over the depth it stands off the prism the floor's loop sweeps by at most `tol`.
+/// that over the depth it stands off the prism the floor's loop sweeps by at most `tol`
+/// ([`leans_within`]).
 fn is_wall(k: &Kernel, b: &Brep, f: FaceId, normal: Vec3, depth: f64, tol: f64) -> Result<bool> {
     if let Some(p) = consumed::plane(b, f)? {
-        return Ok(p.normal.dot(normal).abs() * depth <= tol);
+        return Ok(leans_within(p.normal.dot(normal), depth, tol));
     }
-    Ok(holes::cylinder_of(k, b, f, tol)?.is_some_and(|c| sine(c.axis, normal) * depth <= tol))
+    Ok(holes::cylinder_of(k, b, f, tol)?
+        .is_some_and(|c| leans_within(sine(c.axis, normal), depth, tol)))
 }
 
 /// The plain pocket whose walls hold `start`, opening on the plane face `host` (outward plane

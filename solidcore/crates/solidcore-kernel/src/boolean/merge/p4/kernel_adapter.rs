@@ -1023,6 +1023,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         })?
     }
 
+    fn take_dropped_definition(&mut self) -> Option<SolidError> {
+        self.intersector.take_dropped_definition()
+    }
+
     fn remove_relationship(&mut self, face: FaceId, other_face: FaceId) -> Result<()> {
         self.merge.intersector.with_intersector(
             &mut self.intersector,
@@ -1291,6 +1295,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         Ok(self.merge.intersector.vertices.mapped_primary())
     }
 
+    fn approx_tol_3d(&self) -> f64 {
+        self.intersector.this_approx_tol_3d()
+    }
+
     fn common_edges(&self, primary: &Brep, _other: &Brep) -> Result<(Vec<EdgeId>, Vec<EdgeId>)> {
         Ok(self
             .merge
@@ -1317,6 +1325,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
 
     fn face_mate(&self, face: FaceId) -> Option<FaceId> {
         self.merge.intersector.faces.other(face)
+    }
+
+    fn other_face_mate(&self, face: FaceId) -> Option<FaceId> {
+        self.merge.intersector.faces.primary(face)
     }
 
     fn relate_faces(
@@ -1367,7 +1379,8 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                     .into_iter()
                     .map(|oe| (oe, edges.primary(oe)))
                     .collect();
-            if crate::boolean::merge::coincident_edges::relate_coincident_edges(
+            if crate::boolean::merge::coincident_edges::relate_coincident_edges_with_kernel(
+                kernels.primary,
                 primary,
                 other,
                 face,

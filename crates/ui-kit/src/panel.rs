@@ -307,6 +307,7 @@ pub struct Panel<'a> {
     pub id: egui::Id,
     pub anchor: egui::Pos2,
     pub viewport: egui::Rect,
+    pub height_bottom: Option<f32>,
     pub side: crate::frame::Side,
     pub frame: egui::Frame,
     pub width: f32,
@@ -315,8 +316,10 @@ pub struct Panel<'a> {
     pub ok: &'a str,
     pub cancel: &'a str,
     pub reset_scroll: bool,
+    /// The body keeps its own bar at the top, so content isn't faded out there.
+    pub pinned_top: bool,
     pub joined: Option<super::DockEdges>,
-    pub grow_key: Option<egui::Id>,
+    pub grow_key: Option<(egui::Id, f32)>,
 }
 
 pub struct WorkspaceOptions<'a> {
@@ -493,6 +496,39 @@ impl<'a> Panel<'a> {
             .resizable(false)
             .frame(host.edge_frame(egui::Color32::TRANSPARENT))
             .show(ui, add)
+    }
+
+    /// A contextual environment's card (Sketch, Assemble, Form): its body rows above, and
+    /// Cancel and Finish as one wide pair pinned at the foot, or at the top where the person
+    /// keeps dialog buttons there. `body` draws the rows; returns the Cancel and Finish buttons
+    /// and the height the card's content takes.
+    pub fn environment_card(
+        ui: &mut Ui,
+        key: &'static str,
+        cancel: &str,
+        finish: &str,
+        body: impl FnOnce(&mut Ui),
+    ) -> (egui::Response, egui::Response, f32) {
+        let at_top = DialogButtons::current(ui.ctx()) == DialogButtons::Top;
+        let pair = |ui: &mut Ui| super::wide_secondary_and_primary(ui, cancel, finish);
+        let ((cancel_button, finish_button), footer) = if at_top {
+            (pair(ui), 0.0)
+        } else {
+            let footer = Self::pinned_footer(ui, key, 1, pair);
+            (footer.inner, footer.response.rect.height())
+        };
+        let options = egui::ScrollArea::vertical()
+            .id_salt((key, "options"))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| egui::Frame::NONE.inner_margin(Self::environment_inset()).show(ui, body));
+        (cancel_button, finish_button, options.content_size.y + footer)
+    }
+
+    /// The inner margin of an environment card's body, between the card's edge and its rows.
+    pub fn environment_inset() -> egui::Margin {
+        let t = Tokens::get();
+        egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8)
     }
 
     /// One-row editor footer, pinned inside the shared workspace card.
@@ -745,6 +781,7 @@ impl<'a> Panel<'a> {
             id,
             anchor,
             viewport,
+            height_bottom: None,
             side,
             frame,
             width: Tokens::get().form_card_width,
@@ -753,6 +790,7 @@ impl<'a> Panel<'a> {
             ok: "OK",
             cancel: "Cancel",
             reset_scroll: false,
+            pinned_top: false,
             joined: None,
             grow_key: None,
         }
@@ -763,6 +801,23 @@ impl<'a> Panel<'a> {
     pub fn joined(mut self, edges: super::DockEdges) -> Self {
         self.joined = Some(edges);
         self
+    }
+
+    /// For a body that draws its own bar at the top: no fade over it while scrolled.
+    pub fn pinned_top(mut self) -> Self {
+        self.pinned_top = true;
+        self
+    }
+
+    /// The card's height ends here, if that leaves room for its header and footer.
+    pub fn height_bottom(mut self, bottom: Option<f32>) -> Self {
+        self.height_bottom = bottom.filter(|b| b.is_finite());
+        self
+    }
+
+    fn height_limit(&self, ctx: &egui::Context) -> f32 {
+        let bottom = self.viewport.bottom();
+        self.height_bottom.filter(|b| b - self.bounded_anchor(ctx).y >= self.chrome(ctx)).map_or(bottom, |b| b.min(bottom))
     }
 
     /// A newly opened manager starts at its first section. Later frames retain user scrolling.
@@ -777,9 +832,11 @@ impl<'a> Panel<'a> {
     }
 
     /// The feature card's form measures its labels and publishes the width it needs under
-    /// this key, so the card can widen for the current language (#10620).
-    pub fn grow_label(mut self, key: egui::Id) -> Self {
-        self.grow_key = Some(key);
+    /// `key`, so the card can widen for the current language (#10620). `base_width` is the
+    /// card's width before any growth so narrow and wide cards each keep their own label
+    /// column baseline as they widen.
+    pub fn grow_label(mut self, key: egui::Id, base_width: f32) -> Self {
+        self.grow_key = Some((key, dimension(base_width)));
         self
     }
 
@@ -789,12 +846,19 @@ impl<'a> Panel<'a> {
         grow_key.with("actions_width")
     }
 
-    /// Where a card with [`Self::grow_label`] publishes how much wider it must be for its
-    /// dropdowns to show their longest choice in full (negative: how much it could lose), each
-    /// frame they are drawn. The host that wants the card to widen for them takes the value
-    /// (removes it) before it opens the card, and adds it to the growth it gave last (#30979).
-    pub fn choice_shortfall_key(grow_key: egui::Id) -> egui::Id {
-        grow_key.with("choice_shortfall")
+    /// Where a card with [`Self::grow_label`] publishes the card width its dropdowns need to show
+    /// their longest choice in full alongside the form's label column (0 when it has no dropdowns),
+    /// derived from text metrics so the width settles without rounding feedback (#30979).
+    pub fn choice_width_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_width")
+    }
+
+    pub(super) fn label_needed_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("label_needed")
+    }
+
+    pub(super) fn choice_needed_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_needed")
     }
 
     /// The footer's primary and closing actions when they are not OK and Cancel. An empty `ok`
@@ -832,6 +896,12 @@ impl<'a> Panel<'a> {
         ctx.data(|d| d.get_temp::<f32>(id.with("body_wants"))).filter(|h| h.is_finite()).unwrap_or(0.0)
     }
 
+    /// How far up from the bottom of a feature card's scrolling body its fade reaches while more
+    /// rows follow below (at most half the body). A row shown in full sits above it.
+    pub fn body_fade() -> f32 {
+        Tokens::get().space_24
+    }
+
     /// The scrolling body's height on the last frame, for a card the user resizes.
     pub fn last_body_height(&self, ctx: &egui::Context) -> Option<f32> {
         ctx.data(|d| d.get_temp(self.id.with("body_height")))
@@ -842,6 +912,15 @@ impl<'a> Panel<'a> {
     /// A resize grip on that edge must stay out of this rectangle (#13422 review).
     pub fn last_body_scrollbar(&self, ctx: &egui::Context) -> Option<egui::Rect> {
         ctx.data(|d| d.get_temp(self.id.with("body_scrollbar")))
+    }
+
+    /// The outer height the card `id` takes with its whole body shown, from the last frame: the
+    /// height egui kept for its window plus what its room cut off ([`Self::wanted_height`]).
+    /// `None` before the card's first frame. A card that stands on a bottom edge puts its top
+    /// this far above it.
+    pub fn last_full_height(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
+        let outer = ctx.memory(|m| m.area_rect(id))?.height();
+        Some(outer + Self::wanted_height(ctx, id)).filter(|h| h.is_finite())
     }
 
     /// The painted anchor also drives dragging, including the shell's edge clearance.
@@ -856,9 +935,14 @@ impl<'a> Panel<'a> {
             ),
             crate::frame::Side::Left => within(self.anchor.x, viewport.left(), viewport.right() - width),
         };
-        let t = Tokens::get();
-        let chrome = t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
+        let chrome = self.chrome(ctx);
         egui::pos2(x, self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())))
+    }
+
+    fn chrome(&self, ctx: &egui::Context) -> f32 {
+        let t = Tokens::get();
+        let gap = super::Container::new(ctx, super::Surface::Feature).gap();
+        t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap
     }
 
     /// One positioned frame supplies both the outer surface and its footer corners.
@@ -892,7 +976,7 @@ impl<'a> Panel<'a> {
         let margin = frame.total_margin();
         let width = self.width.min(viewport.width().max(0.0));
         let inner_width = (width - margin.sum().x).max(0.0);
-        let height = (viewport.bottom() - anchor.y - gap).max(0.0);
+        let height = (self.height_limit(ctx) - anchor.y - gap).max(0.0);
         // Place the card by its left edge, worked out from the outer width the window is held to.
         // Pivoting on the right edge subtracts the size egui measured last frame, and at a
         // fractional display scale rounding the left edge to a physical pixel changes the next
@@ -1024,11 +1108,11 @@ impl<'a> Panel<'a> {
                 }
                 None
             };
-            let bottom = self.viewport.bottom()
+            let bottom = self.height_limit(ui.ctx())
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
-            if let Some(key) = self.grow_key {
+            if let Some((key, _)) = self.grow_key {
                 // Translated Cancel, Apply and Done wider than the card (#29323): the card width
                 // their one row needs is published beside the label growth, and the host widens
                 // the card to it. A card with its own left control or a pinned Apply keeps its width.
@@ -1105,9 +1189,9 @@ impl<'a> Panel<'a> {
                     // field cut by the header or the footer reads as "scroll for more" rather than as a
                     // clipped dialog.
                     let (view, offset) = (scroll.inner_rect, scroll.state.clamped_offset().y);
-                    let band = t.space_24.min(view.height() / 2.0);
+                    let band = Self::body_fade().min(view.height() / 2.0);
                     let edges = [
-                        (offset > 0.5, view.top(), view.top() + band, self.frame.fill, egui::Color32::TRANSPARENT),
+                        (offset > 0.5 && !self.pinned_top, view.top(), view.top() + band, self.frame.fill, egui::Color32::TRANSPARENT),
                         (
                             offset + view.height() < scroll.content_size.y - 0.5,
                             view.bottom() - band,
@@ -1135,6 +1219,34 @@ impl<'a> Panel<'a> {
                 })
                 .inner
             };
+            if let Some((key, base_width)) = self.grow_key
+                && !collapsed.as_deref().copied().unwrap_or(false)
+            {
+                let pass = ui.ctx().cumulative_pass_nr();
+                let choice = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(u64, f32)>(Self::choice_needed_key(key)))
+                    .filter(|(seen, _)| *seen == pass)
+                    .map_or(0.0, |(_, width)| width);
+                let needed = if choice > 0.0 {
+                    let frame_margin = self.positioned_frame(ui.ctx()).total_margin().sum().x;
+                    let chrome = frame_margin * 2.0 + f32::from(t.space_12 as i8) * 2.0 + ui.spacing().scroll.allocated_width();
+                    let base_row_width = (base_width - chrome).max(0.0);
+                    let label = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<(u64, f32)>(Self::label_needed_key(key)))
+                        .filter(|(seen, _)| *seen == pass)
+                        .map_or_else(|| super::metrics::base_label_width(base_row_width), |(_, width)| width);
+                    let gap = super::metrics::base_label_gap(base_row_width);
+                    let scale = ui.ctx().pixels_per_point();
+                    let pixel = if scale.is_finite() && scale > 0.0 { 1.0 / scale } else { 1.0 };
+                    // One physical pixel absorbs sub-pixel rounding at fractional display scales.
+                    chrome + label + gap + choice + pixel
+                } else {
+                    0.0
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(Self::choice_width_key(key), needed));
+            }
             if let Some((_, paint)) = diagram {
                 paint(ui);
             }
@@ -1177,7 +1289,13 @@ impl<'a> Panel<'a> {
             (close, action)
         };
         match self.grow_key {
-            Some(key) => super::scope_grow(ui, key, card),
+            Some((key, base_width)) => {
+                let t = Tokens::get();
+                let frame_margin = self.positioned_frame(ui.ctx()).total_margin().sum().x;
+                let chrome = frame_margin * 2.0 + f32::from(t.space_12 as i8) * 2.0 + ui.spacing().scroll.allocated_width();
+                let base_row_width = (base_width - chrome).max(0.0);
+                super::scope_grow(ui, key, base_row_width, card)
+            }
             None => super::scope(ui, card),
         }
     }
@@ -1263,6 +1381,7 @@ pub struct Window<'a> {
     left_slot: bool,
     wrap_actions: bool,
     page_header_in_titlebar: bool,
+    takes_keyboard: bool,
 }
 
 impl<'a> Window<'a> {
@@ -1289,7 +1408,15 @@ impl<'a> Window<'a> {
             left_slot: false,
             wrap_actions: false,
             page_header_in_titlebar: false,
+            takes_keyboard: true,
         }
+    }
+
+    /// A window that appears on its own (an offer after a file opens, a status card) leaves the
+    /// view its keys when it opens; a press on it still takes them (#33290).
+    pub fn leave_keys_to_view(mut self) -> Self {
+        self.takes_keyboard = false;
+        self
     }
 
     /// Pin the card at `align` of the screen, `offset` away (it then no longer moves).
@@ -1390,7 +1517,7 @@ impl<'a> Window<'a> {
         // No footer handles either key, so leave both in the shared input queue.
         self.enter_submits = true;
         self.escape_closes = true;
-        self.actions("", "", None).show(ctx, true, body);
+        self.leave_keys_to_view().actions("", "", None).show(ctx, true, body);
     }
 
     /// Draw shared header, content and optional footer, retaining the caller's IDs.
@@ -1622,6 +1749,7 @@ impl<'a> Window<'a> {
         });
         if let Some(shown) = &shown {
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
+            self.track_keyboard(ctx, shown.response.layer_id);
             if let Some(before) = before.filter(|state| state.pivot_pos.is_some() && state.size.is_some())
                 && let Some(mut state) = egui::containers::AreaState::load(ctx, self.id)
             {
@@ -1636,6 +1764,53 @@ impl<'a> Window<'a> {
         }
         shown.and_then(|r| r.inner).unwrap_or((false, super::Action::None))
     }
+
+    /// Whether a system window has the keyboard (#33290): one that just opened or was clicked
+    /// last, shown this frame or the one before (the view's keys may run before it draws).
+    pub fn holds_keyboard(ctx: &egui::Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data(|d| d.get_temp::<KeyboardOwner>(keyboard_owner_key())).is_some_and(|owner| owner.frame + 1 >= frame)
+    }
+
+    /// A window takes the keyboard when it opens or is pressed; a press on a panel or the view
+    /// behind it (egui's background layers) gives the keys back.
+    fn track_keyboard(&self, ctx: &egui::Context, layer: egui::LayerId) {
+        let frame = ctx.cumulative_frame_nr();
+        let seen = self.id.with("sc_keyboard_seen");
+        let opened = ctx.data(|d| d.get_temp::<u64>(seen)).is_none_or(|last| last + 1 < frame);
+        // egui forgets `press_origin` when the release comes in the same frame (a quick tap), so
+        // the press event's own position is the one to read.
+        let pressed = ctx.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        let pressed_layer = pressed.and_then(|at| ctx.layer_id_at(at));
+        let key = keyboard_owner_key();
+        ctx.data_mut(|d| {
+            d.insert_temp(seen, frame);
+            let mine = d.get_temp::<KeyboardOwner>(key).is_some_and(|owner| owner.id == self.id);
+            if (opened && self.takes_keyboard) || pressed_layer == Some(layer) {
+                d.insert_temp(key, KeyboardOwner { id: self.id, frame });
+            } else if mine && pressed.is_some() && pressed_layer.is_none_or(|l| l.order == egui::Order::Background) {
+                d.remove::<KeyboardOwner>(key);
+            } else if mine {
+                d.insert_temp(key, KeyboardOwner { id: self.id, frame });
+            }
+        });
+    }
+}
+
+/// The system window that has the keyboard, and the last frame it was shown.
+#[derive(Clone, Copy)]
+struct KeyboardOwner {
+    id: egui::Id,
+    frame: u64,
+}
+
+fn keyboard_owner_key() -> egui::Id {
+    egui::Id::unique("sc_window_keyboard_owner")
 }
 
 /// A page's icon, translated label key, stable handle and draw callback.

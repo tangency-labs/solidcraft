@@ -1390,3 +1390,295 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     let refused = loft_sheet_space_with_rails(&[zigzag(0.0), zigzag(10.0)], &[], RailFit::Scale).unwrap_err();
     assert!(matches!(refused, KernelError::TooLarge(_)), "{refused:?}");
 }
+
+/// Closed sections drawn in space (#32025) are paired as a planar loft pairs closed sections, each
+/// in its mean plane, and lofted through their own curves: the issue's quad, its corners
+/// alternately 4 up, to the same quad 30 higher is four flat strips of 20 by 30 (2400), every
+/// corner line on the sections' corners, also with the second quad started at another corner and
+/// drawn the other way round. A half circle closed by two lines dipping 4 below its plane (the
+/// arc leaning to the section's mean plane) to the same 30 higher is the cylinder over its
+/// outline, 30 · (10π + 2√125). Open and closed together, a closed section with rails, and a
+/// closed section with no area are refused.
+#[test]
+fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
+    use crate::{PathSeg, PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+
+    let quad = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 4.0), Vec3::new(20.0, 20.0, 0.0), Vec3::new(0.0, 20.0, 4.0)];
+    let ring = |order: &[usize], z: f64| {
+        let mut pts: Vec<Vec3> = order.iter().map(|i| quad[*i] + Vec3::new(0.0, 0.0, z)).collect();
+        pts.push(pts[0]);
+        SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(pts)] })
+    };
+    for (what, second) in [("as drawn", ring(&[0, 1, 2, 3], 30.0)), ("started at another corner, the other way", ring(&[2, 1, 0, 3], 30.0))] {
+        let b = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), second], &[], RailFit::Scale).unwrap();
+        assert!(b.is_surface(), "{what}");
+        let m = measure(&b).unwrap();
+        assert!(close(m.area, 2400.0, 1e-9), "{what}: area {}", m.area);
+        assert!(m.bbox.min.x.abs() < 1e-9 && (m.bbox.max.x - 20.0).abs() < 1e-9 && (m.bbox.max.z - 34.0).abs() < 1e-9, "{what}: {:?}", m.bbox);
+        for c in quad {
+            for z in [0.0, 12.5, 30.0] {
+                assert!(off(&b, c + Vec3::new(0.0, 0.0, z)) < 1e-9, "{what}: corner {c:?} at z + {z}");
+            }
+        }
+    }
+
+    // The half circle of radius 10 in z = 0 from (10, 0) round through (0, 10), back through
+    // (0, -5, -4).
+    let d = |z: f64| {
+        let at = |x: f64, y: f64, h: f64| Vec3::new(x, y, h + z);
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![
+                PointPiece::Spans(vec![PathSeg::Arc {
+                    a: at(10.0, 0.0, 0.0),
+                    center: at(0.0, 0.0, 0.0),
+                    axis: Vec3::new(0.0, 0.0, 1.0),
+                    angle: std::f64::consts::PI,
+                }]),
+                PointPiece::Polyline(vec![at(-10.0, 0.0, 0.0), at(0.0, -5.0, -4.0), at(10.0, 0.0, 0.0)]),
+            ],
+        })
+    };
+    let b = loft_sheet_space_with_rails(&[d(0.0), d(30.0)], &[], RailFit::Scale).unwrap();
+    let m = measure(&b).unwrap();
+    let want = 30.0 * (10.0 * std::f64::consts::PI + 2.0 * 125f64.sqrt());
+    assert!(close(m.area, want, 1e-9), "area {} vs {want}", m.area);
+    assert!((m.bbox.min.y + 5.0).abs() < 1e-9 && (m.bbox.max.y - 10.0).abs() < 1e-9 && (m.bbox.max.z - 30.0).abs() < 1e-9, "{:?}", m.bbox);
+    for z in [0.0, 15.0, 30.0] {
+        assert!(off(&b, Vec3::new(0.0, 10.0, z)) < 1e-9 && off(&b, Vec3::new(0.0, -5.0, z - 4.0)) < 1e-9, "at z = {z}");
+    }
+
+    let open = SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, 40.0), Vec3::new(20.0, 0.0, 40.0)])] });
+    let mixed = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), open], &[], RailFit::Scale).unwrap_err();
+    assert!(matches!(&mixed, KernelError::Invalid(m) if m.contains("all open or all closed")), "{mixed:?}");
+    let rail = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 30.0)];
+    let railed = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), ring(&[0, 1, 2, 3], 30.0)], &[rail], RailFit::Scale).unwrap_err();
+    assert!(matches!(&railed, KernelError::Failed(m) if m.contains("not supported yet") && m.contains("guide rails")), "{railed:?}");
+    let flat = SpaceLoftSection::Space(PointPath {
+        pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, 30.0), Vec3::new(10.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0)])],
+    });
+    let none = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), flat], &[], RailFit::Scale).unwrap_err();
+    assert!(matches!(&none, KernelError::Invalid(m) if m.contains("encloses no area")), "{none:?}");
+}
+
+/// A curve known only as points (a linked curve of a mesh body) is one drawn curve of a closed
+/// section: where its points run straight on, the loft's wall does too (from the review of
+/// #33026). The quad of the test above, its corners alternately 4 up, with two points more on
+/// each side, drawn as a polyline a side or as one round it, to the same quad 30 higher with
+/// none: a wall a side, four strips of 20 by 30 (2400), not one for each stretch between points.
+/// The points are a fifth and seven tenths of the way along. This pins the walls only: it passes
+/// too where a polyline's stretches are not joined as one drawn curve. The engine's
+/// `a_closed_loft_through_curves_known_only_as_points_saved_by_0_69_0_comes_out_the_same` is the
+/// test that fails there.
+#[test]
+fn loft_sheet_space_runs_a_closed_sections_points_on_as_the_curve_they_are() {
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails_joined};
+
+    let quad = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 4.0), Vec3::new(20.0, 20.0, 0.0), Vec3::new(0.0, 20.0, 4.0)];
+    // Each side's points, these fractions of the way along it, at height z.
+    let sides = |at: &[f64], z: f64| -> Vec<Vec<Vec3>> {
+        (0..4).map(|k| at.iter().map(|t| quad[k].lerp(quad[(k + 1) % 4], *t) + Vec3::new(0.0, 0.0, z)).collect()).collect()
+    };
+    let a_side_each = |at: &[f64], z| SpaceLoftSection::Space(PointPath { pieces: sides(at, z).into_iter().map(PointPiece::Polyline).collect() });
+    let uneven = [0.0, 0.2, 0.7, 1.0];
+    let mut round: Vec<Vec3> = sides(&uneven, 0.0).iter().flat_map(|s| s[..3].to_vec()).collect();
+    round.push(round[0]);
+    let one = SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(round)] });
+    for (what, first) in [("a polyline a side", a_side_each(&uneven, 0.0)), ("one polyline round", one)] {
+        let b = loft_sheet_space_with_rails_joined(&[first, a_side_each(&[0.0, 1.0], 30.0)], &[Vec::new(), Vec::new()], &[], RailFit::Scale, false)
+            .unwrap();
+        assert_eq!(b.face_count(), 4, "{what}: a wall a side");
+        let m = measure(&b).unwrap();
+        assert!(close(m.area, 2400.0, 1e-9), "{what}: area {}", m.area);
+        for c in quad {
+            assert!(off(&b, c + Vec3::new(0.0, 0.0, 12.5)) < 1e-9, "{what}: corner {c:?}");
+        }
+    }
+}
+
+/// A loop with a rational curve of degree 3 or more is refused by its kind, before its area or
+/// how far it lies off its plane is asked (neither has a bound for it; from the review of
+/// #33026): a 20 × 20 square with a hole of one cubic, weights 1, 2, 2, 1, closing on itself.
+#[test]
+fn flat_space_region_refuses_a_rational_cubic_by_its_kind() {
+    use cad_geom::bezier::{HPoint, SpaceBezier};
+
+    use crate::{PathSeg, PointPath, PointPiece, flat_space_region};
+
+    let c = [Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(-10.0, 10.0, 0.0)];
+    let square = PointPath { pieces: (0..4).map(|k| PointPiece::Polyline(vec![c[k], c[(k + 1) % 4]])).collect() };
+    let (o, x, y) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 0.0));
+    let cubic = SpaceBezier::new(&[HPoint::weighted(o, 1.0), HPoint::weighted(x, 2.0), HPoint::weighted(y, 2.0), HPoint::weighted(o, 1.0)]).unwrap();
+    let hole = PointPath { pieces: vec![PointPiece::Spans(vec![PathSeg::Bezier(cubic)])] };
+    let err = flat_space_region(&square, &[hole]).unwrap_err().to_string();
+    assert!(err.contains("not supported yet: a rational curve of degree 3 or more"), "{err}");
+}
+
+/// A flat 3D sketch loop with a loop inside it is a solid loft's section in its own plane
+/// (#32026): the square of four lines round a circle of radius 5, at z = 0 and again at z = 30
+/// drawn the other way round from another corner, lofts into the square prism with a round
+/// hole, 30·(400 − 25π); a loop off its plane by more than 1e-5 mm is refused, one within it
+/// is not.
+#[test]
+fn flat_space_region_is_a_loft_section_in_its_own_plane() {
+    use crate::{LoftShape, PathSeg, PointPath, PointPiece, flat_space_region, loft_regions_shaped};
+
+    let corners = [Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(-10.0, 10.0, 0.0)];
+    // Four lines, as four drawn 3D lines; `lift` raises the second corner off the plane.
+    let square = |order: [usize; 4], z: f64, lift: f64| {
+        let p = |k: usize| corners[order[k % 4]] + Vec3::new(0.0, 0.0, z + if order[k % 4] == 1 { lift } else { 0.0 });
+        PointPath { pieces: (0..4).map(|k| PointPiece::Polyline(vec![p(k), p(k + 1)])).collect() }
+    };
+    let circle = |z: f64| PointPath {
+        pieces: vec![PointPiece::Spans(vec![PathSeg::Arc {
+            a: Vec3::new(5.0, 0.0, z),
+            center: Vec3::new(0.0, 0.0, z),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: 2.0 * PI,
+        }])],
+    };
+    let mut sections = Vec::new();
+    let mut joins = Vec::new();
+    for (z, order) in [(0.0, [0, 1, 2, 3]), (30.0, [2, 1, 0, 3])] {
+        let (plane, region, these, pieces) = flat_space_region(&square(order, z, 0.0), &[circle(z)]).unwrap();
+        let normal = plane.x.cross(plane.y);
+        assert!((normal.z.abs() - 1.0).abs() < 1e-12 && (plane.origin.z - z).abs() < 1e-12, "z = {z}: {plane:?}");
+        assert!(close(region.outer.signed_area(), 400.0, 1e-12), "z = {z}: outline {}", region.outer.signed_area());
+        let [hole] = &region.holes[..] else { panic!("z = {z}: one hole, not {}", region.holes.len()) };
+        assert!(close(hole.signed_area(), -25.0 * PI, 1e-9), "z = {z}: hole {}", hole.signed_area());
+        assert_eq!(pieces.len(), 2, "z = {z}");
+        assert_eq!(pieces[0].len(), 4, "z = {z}: a line each");
+        let mut drawn = pieces[0].clone();
+        drawn.sort_unstable();
+        assert_eq!(drawn, [0, 1, 2, 3], "z = {z}: each line once");
+        assert!(pieces[1].iter().all(|k| *k == 0), "z = {z}: the circle's pieces are the circle");
+        for (lp, of) in std::iter::once(&region.outer).chain(&region.holes).zip(&pieces) {
+            assert_eq!(lp.segs.len(), of.len());
+        }
+        // Four lines and a whole circle: nothing runs on from the segment before it.
+        assert_eq!(these, [false; 5], "z = {z}");
+        joins.extend(these);
+        sections.push((plane, region));
+    }
+    let b = loft_regions_shaped(&sections, &joins, &LoftShape::default()).unwrap();
+    let m = measure(&b).unwrap();
+    let want = 30.0 * (400.0 - 25.0 * PI);
+    assert!(close(m.volume, want, 1e-6), "volume {} vs {want}", m.volume);
+    assert!((m.bbox.min.x + 10.0).abs() < 1e-9 && (m.bbox.max.y - 10.0).abs() < 1e-9 && (m.bbox.max.z - 30.0).abs() < 1e-9, "{:?}", m.bbox);
+    for c in corners {
+        assert!(off(&b, c + Vec3::new(0.0, 0.0, 17.0)) < 1e-9, "corner {c:?}");
+    }
+    assert!(off(&b, Vec3::new(0.0, 5.0, 12.0)) < 1e-9, "the hole's wall");
+
+    // Off its plane: refused past 1e-5 mm, taken within it.
+    let bent = flat_space_region(&square([0, 1, 2, 3], 0.0, 0.01), &[]).unwrap_err();
+    assert!(matches!(&bent, KernelError::Invalid(m) if m.contains("not flat")), "{bent:?}");
+    assert!(flat_space_region(&square([0, 1, 2, 3], 0.0, 1e-7), &[]).is_ok());
+    let open = PointPath { pieces: vec![PointPiece::Polyline(corners.to_vec())] };
+    let gap = flat_space_region(&open, &[]).unwrap_err();
+    assert!(matches!(&gap, KernelError::Invalid(m) if m.contains("not closed")), "{gap:?}");
+
+    // One polyline round the square keeps its corners; two half circles, each one drawn curve
+    // of two quarter turns, run on within each half and not across.
+    let ring = PointPath { pieces: vec![PointPiece::Polyline(corners.iter().chain(&corners[..1]).copied().collect())] };
+    let (_, _, these, pieces) = flat_space_region(&ring, &[]).unwrap();
+    assert_eq!((these, pieces), (vec![false; 4], vec![vec![0; 4]]));
+    let quarter = |a: Vec3| PathSeg::Arc { a, center: Vec3::ZERO, axis: Vec3::new(0.0, 0.0, 1.0), angle: PI / 2.0 };
+    let halves = PointPath {
+        pieces: vec![
+            PointPiece::Spans(vec![quarter(Vec3::new(5.0, 0.0, 0.0)), quarter(Vec3::new(0.0, 5.0, 0.0))]),
+            PointPiece::Spans(vec![quarter(Vec3::new(-5.0, 0.0, 0.0)), quarter(Vec3::new(0.0, -5.0, 0.0))]),
+        ],
+    };
+    let (_, region, these, pieces) = flat_space_region(&halves, &[]).unwrap();
+    assert!(close(region.outer.signed_area(), 25.0 * PI, 1e-9), "{}", region.outer.signed_area());
+    assert_eq!((these, pieces), (vec![false, true, false, true], vec![vec![0, 0, 1, 1]]));
+    // Lines whose ends are 1e-5 apart meet; 1e-4 apart they do not.
+    let nudged = |by: f64| PointPath {
+        pieces: (0..4)
+            .map(|k| {
+                let (a, b) = (corners[k], corners[(k + 1) % 4]);
+                PointPiece::Spans(vec![PathSeg::Line { a: a + Vec3::new(if k == 1 { by } else { 0.0 }, 0.0, 0.0), b }])
+            })
+            .collect(),
+    };
+    let (_, met, _, _) = flat_space_region(&nudged(1e-5), &[]).unwrap();
+    assert!(close(met.outer.signed_area(), 400.0, 1e-6), "{}", met.outer.signed_area());
+    let apart = flat_space_region(&nudged(1e-4), &[]).unwrap_err();
+    assert!(matches!(&apart, KernelError::Invalid(m) if m.contains("gap")), "{apart:?}");
+}
+
+/// What closing a flat 3D sketch loop's joints could hide is refused (CodeRabbit on #33026): a
+/// gap before a curve read as points, closed by the points reader on its own, is a gap as one
+/// between curves read exactly is (1e-4 refused, 1e-5 taken); a short line whose start a joint
+/// moves onto its end has no length left (one left 1e-3 long is taken); a hole of two lines
+/// there and back encloses no area, nor does a thin triangle that closing its joints flattens (one
+/// 1 tall is taken). A hole drawn as a circle turning by −2π is the circle.
+#[test]
+fn flat_space_region_refuses_what_closing_its_joints_would_hide() {
+    use crate::{PathSeg, PointPath, PointPiece, flat_space_region};
+
+    let corners = [Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(-10.0, 10.0, 0.0)];
+    let polylines = |by: f64| PointPath {
+        pieces: (0..4)
+            .map(|k| {
+                let (a, b) = (corners[k], corners[(k + 1) % 4]);
+                PointPiece::Polyline(vec![a + Vec3::new(if k == 1 { by } else { 0.0 }, 0.0, 0.0), b])
+            })
+            .collect(),
+    };
+    let apart = flat_space_region(&polylines(1e-4), &[]).unwrap_err();
+    assert!(matches!(&apart, KernelError::Invalid(m) if m.contains("gap")), "{apart:?}");
+    let (_, met, _, _) = flat_space_region(&polylines(1e-5), &[]).unwrap();
+    assert!(close(met.outer.signed_area(), 400.0, 1e-6), "{}", met.outer.signed_area());
+
+    let lines = |pts: &[Vec3]| PointPath { pieces: pts.windows(2).map(|w| PointPiece::Spans(vec![PathSeg::Line { a: w[0], b: w[1] }])).collect() };
+    // The first side ends `left` short of the corner; a short line from `gap` past that end runs on to it.
+    let short = |left: f64, gap: f64| {
+        let end = corners[1] - Vec3::new(left, 0.0, 0.0);
+        let mut path = lines(&[corners[0], end]);
+        path.pieces.push(PointPiece::Spans(vec![PathSeg::Line { a: end + Vec3::new(gap, 0.0, 0.0), b: corners[1] }]));
+        path.pieces.extend(lines(&[corners[1], corners[2], corners[3], corners[0]]).pieces);
+        path
+    };
+    let none = flat_space_region(&short(0.0, 1e-5), &[]).unwrap_err();
+    assert!(matches!(&none, KernelError::Invalid(m) if m.contains("curve 2 ") && m.contains("shorter than 1e-6 mm")), "{none:?}");
+    let (_, kept, _, _) = flat_space_region(&short(1e-3, 1e-5), &[]).unwrap();
+    assert!(close(kept.outer.signed_area(), 400.0, 1e-6), "{}", kept.outer.signed_area());
+
+    let square = lines(&[corners[0], corners[1], corners[2], corners[3], corners[0]]);
+    let flat = lines(&[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)]);
+    let hole = flat_space_region(&square, &[flat]).unwrap_err();
+    assert!(matches!(&hole, KernelError::Invalid(m) if m.contains("hole") && m.contains("encloses no area")), "{hole:?}");
+
+    // A triangle hole 2 long and `high` tall whose sides miss each other by 1e-5 at its top: the
+    // start of the second side moves onto the end of the first, at height `high`. With `high` 0
+    // that leaves three lines along one line, no area; with 1 a triangle of ½ · 2 · 1.
+    let thin = |high: f64| PointPath {
+        pieces: [
+            (Vec3::ZERO, Vec3::new(1.0, high, 0.0)),
+            (Vec3::new(1.0, high + 1e-5, 0.0), Vec3::new(2.0, 0.0, 0.0)),
+            (Vec3::new(2.0, 0.0, 0.0), Vec3::ZERO),
+        ]
+        .map(|(a, b)| PointPiece::Spans(vec![PathSeg::Line { a, b }]))
+        .to_vec(),
+    };
+    let flattened = flat_space_region(&square, &[thin(0.0)]).unwrap_err();
+    assert!(matches!(&flattened, KernelError::Invalid(m) if m.contains("hole") && m.contains("once its joints are closed")), "{flattened:?}");
+    let alone = flat_space_region(&thin(0.0), &[]).unwrap_err();
+    assert!(matches!(&alone, KernelError::Invalid(m) if !m.contains("hole") && m.contains("once its joints are closed")), "{alone:?}");
+    let (_, region, _, _) = flat_space_region(&square, &[thin(1.0)]).unwrap();
+    let [triangle] = &region.holes[..] else { panic!("one hole, not {}", region.holes.len()) };
+    assert!(close(triangle.signed_area(), -1.0, 1e-9), "{}", triangle.signed_area());
+
+    let back = PointPath {
+        pieces: vec![PointPiece::Spans(vec![PathSeg::Arc {
+            a: Vec3::new(5.0, 0.0, 0.0),
+            center: Vec3::ZERO,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: -2.0 * PI,
+        }])],
+    };
+    let (_, region, _, _) = flat_space_region(&square, &[back]).unwrap();
+    let [circle] = &region.holes[..] else { panic!("one hole, not {}", region.holes.len()) };
+    assert!(close(circle.signed_area(), -25.0 * PI, 1e-9), "{}", circle.signed_area());
+}
