@@ -2387,13 +2387,7 @@ pub(crate) fn locate_axis_face(st: &ModelState, body: Option<&str>, name: &str, 
     if let Some(hit) = locate_face_on_body(st, body, name, p) {
         return Some(hit);
     }
-    // In the colon spelling the ordinal belongs to the source cylinder side:
-    // F4:inner:F3:side#1. Remove it before parsing the nested name. For an axis
-    // either old half has the same supporting cylinder as the unique whole wall.
-    let normalized = name
-        .rsplit_once('#')
-        .filter(|(stem, _)| crate::persistent_name::in_old_form(stem))
-        .map(|(stem, number)| format!("{}#{number}", crate::persistent_name::written_now(stem)));
+    let normalized = numbered_name_now(name);
     let name = normalized.as_deref().unwrap_or(name);
     let hit = locate_thread_face_on_body(st, body, name, p)?;
     // Threads may project a stale diameter pick onto the recovered wall. An axis
@@ -2401,6 +2395,34 @@ pub(crate) fn locate_axis_face(st: &ModelState, body: Option<&str>, name: &str, 
     let owner = st.bodies.get(hit.body)?;
     on_face(owner, hit.face, p)?;
     Some(hit)
+}
+
+/// A numbered face name in the colon spelling, written as names are now; `None` for any other.
+/// There the ordinal belongs to the source cylinder side: `F4:inner:F3:side#1`. It is taken off
+/// before the nested name is parsed. For an axis either old half has the same supporting cylinder
+/// as the unique whole wall.
+fn numbered_name_now(name: &str) -> Option<String> {
+    let (stem, number) = name.rsplit_once('#').filter(|(stem, _)| crate::persistent_name::in_old_form(stem))?;
+    Some(format!("{}#{number}", crate::persistent_name::written_now(stem)))
+}
+
+/// The body and face of a wall saved as a numbered piece, or under an old index, that is one whole
+/// face now, as [`locate_axis_face`] recovers it. That one asks for the only body with it, which a
+/// part placed twice never has. Here it is the one `p` lies on, within [`pick_reach`], and is nearest
+/// to: on the body `on` alone where one is given.
+pub(crate) fn recovered_axis_face_at<'a>(st: &'a ModelState, on: Option<&str>, name: &str, p: Vec3) -> Option<(&'a ModelBody, usize)> {
+    if legacy_name(name).is_some() {
+        return None;
+    }
+    let normalized = numbered_name_now(name);
+    let name = normalized.as_deref().unwrap_or(name);
+    let bodies = st.bodies.iter().filter(|b| !b.body.is_mesh() && on.is_none_or(|on| b.name == on));
+    let found = bodies.filter_map(|b| {
+        let (face, _) = recover_numbered_projected_face(b, name, p).or_else(|| recover_round_face(b, name, p))?;
+        let distance = face_distance(b, face, p).filter(|distance| *distance <= pick_reach(b))?;
+        Some((b, face, distance))
+    });
+    found.min_by(|a, b| a.2.total_cmp(&b.2)).map(|(b, face, _)| (b, face))
 }
 
 /// The face a stored face name finds, on any body: the face with that name, or the named piece
@@ -5014,6 +5036,43 @@ mod tests {
         assert!(one.bodies.iter().chain(&two.bodies).all(|b| b.cached_mesh().is_none()), "a body was meshed");
         assert!(axis(&one, saved, 60.0, Some("Gone")).is_err(), "the face of another body, off the point");
         assert!(axis(&one, "F1:side#[F8:side:l1,F8:side:l2]", 60.0, None).is_err());
+    }
+
+    /// #10998: a round wall saved as a numbered piece (`F1:side#1`) that is one face now is found on the
+    /// placement the point lies on, whether another one is 0.005 mm or 90 mm away, or on the one named.
+    #[test]
+    fn a_measured_face_saved_as_a_numbered_piece_is_that_of_the_placement_picked() {
+        use crate::construct::{GeoRef, measured_axis};
+        use crate::history_names::FaceInfo;
+        use solidcraft_kernel::{FaceSurface, face_surface};
+        let pin = |name: &str, x: f64| {
+            let solid = solidcraft_kernel::cylinder(Vec3::new(x, 0.0, 0.0), Vec3::Z, 5.0, 20.0).unwrap();
+            let wall = (0..solid.face_count()).find(|&k| matches!(face_surface(&solid, k), Some(FaceSurface::Cylinder { .. }))).unwrap();
+            let mut faces = Names::default();
+            faces.faces = Arc::new((0..solid.face_count()).map(|k| if k == wall { "F1:side".into() } else { format!("F1:face:{k}") }).collect());
+            faces.info = (0..solid.face_count()).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }).collect();
+            let mut body = ModelBody::new(name.into(), solid, 1);
+            body.names = NameCell::saved(Arc::new(faces), None);
+            body
+        };
+        let doc = crate::Document::new("Pins");
+        let axis = |second: f64, x: f64, on: Option<&str>| {
+            let st = ModelState::default().with_bodies(vec![pin("Pin", 0.0), pin("Pin (Pin:2)", second)]);
+            let body = on.map(|on| crate::BodyName(on.into()));
+            measured_axis(&doc, &st, &GeoRef::Face { at: Vec3::new(x, 0.0, 10.0), name: Some("F1:side#1".into()), body })
+        };
+        for (second, x, on, want) in [
+            (10.005, 5.0, None, 0.0),
+            (10.005, 5.005, None, 10.005),
+            (10.005, 5.0, Some("Pin (Pin:2)"), 10.005),
+            (100.0, 5.0, None, 0.0),
+            (100.0, 105.0, None, 100.0),
+            (100.0, 105.0, Some("Gone"), 100.0),
+        ] {
+            let (origin, _) = axis(second, x, on).unwrap();
+            assert!((origin.x - want).abs() < 1e-9, "{on:?} at {x} beside {second}: {origin}");
+        }
+        assert!(axis(100.0, 55.0, None).is_err(), "a point on neither");
     }
 
     /// #10998: a plain pick takes the face the point is on, not one whose plane it lies in. The point is

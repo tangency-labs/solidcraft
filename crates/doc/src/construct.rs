@@ -1296,6 +1296,10 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
             if owner.is_none() && crate::name_lookup::several_bodies_have_face(st, name) {
                 return Err(DocError::reselect(name));
             }
+            let recovered = |on: Option<&str>| crate::name_lookup::recovered_axis_face_at(st, on, name, *at);
+            if let Some((body, face)) = on.and_then(|on| recovered(Some(on))).or_else(|| recovered(None)) {
+                return oriented_axis(line_of_face(body, face)?);
+            }
             return model_axis_in(Some(doc), st, g, 0);
         }
         _ => return model_axis_in(Some(doc), st, g, 0),
