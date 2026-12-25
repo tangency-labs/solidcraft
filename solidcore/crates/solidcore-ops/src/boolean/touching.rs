@@ -334,8 +334,9 @@ fn volumes(bodies: &[Body]) -> Result<Vec<f64>> {
 /// The union of the single solids `ours` with the single solids `theirs`: two are joined where
 /// the union of the one and the other is one solid, and with them all that are joined to
 /// either. Solids that only touch solids of their own body stay apart from them. `None` where a
-/// union gives nothing, or the joined solids don't hold what the solids do: all of them, less what
-/// each of the one has in common with each of the other, which the union of the two gives.
+/// union gives nothing or drops one of the two, or the joined solids don't hold what the solids do:
+/// all of them, less what each of the one has in common with each of the other, which the union of
+/// the two gives.
 #[allow(
     clippy::float_arithmetic,
     reason = "a check of measured volumes, no geometry made"
@@ -352,7 +353,18 @@ fn united(ours: Vec<Body>, theirs: Vec<Body>, contract: Contract) -> Result<Opti
             let Some(both) = union(a.copy()?, b)? else {
                 return Ok(None);
             };
-            held -= of_a + of_b - both.volume(MEASURED)?;
+            // a union that dropped the smaller of the two whole looks like one that holds it in
+            // the larger: what they have in common tells the two apart
+            let common = of_a + of_b - both.volume(MEASURED)?;
+            let smaller = of_a.min(*of_b);
+            if common >= smaller * (1.0 - 1e-5) {
+                let shared = boolean_as_one(a.copy()?, b.copy()?, BooleanOp::Intersect, contract)?;
+                let shared = volumes(shared.as_slice())?.iter().sum::<f64>();
+                if !same_volume(common, shared) {
+                    return Ok(None);
+                }
+            }
+            held -= common;
             if both.solid_count()? == 1 {
                 joins.push((i, j));
             }
