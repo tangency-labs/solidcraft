@@ -1821,11 +1821,11 @@ fn status_is_no_answer<T>(r: Result<T>) -> Result<Option<T>> {
 /// point. A cancellation, an unported stage and every other error fail the whole call.
 ///
 /// Not upstream. A face lies inside its own box ([`face_bounding_box`], with the surface's where
-/// the face can bulge out of its edges at a crease, #40376), so a point that box does not hold within `reach` is further than `reach` from the face, and the face is not solved on.
-/// A caller that keeps only distances within `reach` therefore reads what
-/// [`face_closest_point_in_shape`] gives face by face, including the nearest face to each point
-/// whenever that distance is within `reach`. The box is the kernel's own, never an approximation
-/// of the face.
+/// the face can bulge out of its edges at a crease, #40376), so a point that box does not hold
+/// within `reach` is further than `reach` from the face, and the face is not solved on. A caller
+/// that keeps only distances within `reach` therefore reads what [`face_closest_point_in_shape`]
+/// gives face by face, including the nearest face to each point whenever that distance is within
+/// `reach`. The box is the kernel's own, never an approximation of the face.
 ///
 /// The faces' shapes are made while the B-rep can be read, then the solver's objects once for the
 /// whole pass, where a caller looping [`face_closest_point`] makes both again for every face.
