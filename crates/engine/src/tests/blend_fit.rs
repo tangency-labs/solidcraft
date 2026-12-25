@@ -4044,7 +4044,7 @@ fn a_revolved_rods_rim_is_blended_whatever_its_wall_leans_by() {
     const UP: [f64; 2] = [0.0, 1.0];
     const SLANTED: [f64; 2] = [0.6, 0.8];
     let rod = [25.0, 90.0];
-    let mut cases = Vec::new();
+    let mut cases: Vec<([f64; 2], f64, [f64; 2], f64)> = Vec::new();
     for wall in [1.1e-9, 1.2e-9, 1.3e-9, 1.4e-9, 1.5e-9, 1.6e-9, -1.2e-9, -1.4e-9, 5e-9] {
         cases.push((rod, wall, UP, 0.0));
     }
