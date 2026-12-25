@@ -8,6 +8,7 @@ use crate::math::EFF_ZERO_PARAM;
 use crate::nurbs::knots::Side;
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
 use crate::surface::cone::Cone;
+use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::ProceduralBlend;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
