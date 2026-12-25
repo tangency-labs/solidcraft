@@ -134,6 +134,43 @@ fn flange_gap_fillet_refuses_a_round_that_would_hit_another_folded_panel() {
     run(&mut s, "solid.fillet", round(2));
 }
 
+/// A tray with two 11.3 mm outward returns. Their outside corner is at
+/// (-9.8, -9.8), and the two rims are 0.17 mm apart across the mitre.
+fn outward_returns() -> (Session, impl Fn(f64) -> Value) {
+    let mut s = crate::session();
+    run(&mut s, "sheet.manage_rules", json!({"name":"R", "thickness":1.5, "bend_radius":1.5, "gap":0.17, "active":true}));
+    base(&mut s, 117.5, 111.4);
+    run(&mut s, "sheet.flange", json!({"edges":[[58.75,0,1.5], [0,55.7,1.5]], "height":17.9, "angle":90}));
+    run(&mut s, "sheet.flange", json!({"edges":[[59.56,0,17.9], [0,56.51,17.9]], "height":11.3, "angle":90}));
+    let tip = -9.8 + 0.17 / SQRT_2;
+    (s, move |radius| json!({"type":"flange_gap", "edges":[[-9.8,tip,17.15]], "radius":radius}))
+}
+
+#[test]
+fn flange_gap_fillet_stops_at_its_own_bend_after_the_gap_is_cut() {
+    let (mut s, round) = outward_returns();
+    // The flat lip is 11.3 - (1.5 + 1.5) = 8.3 mm deep. At the edge of the gap,
+    // g = 0.085 mm off the bisector, the quarter circle cuts into each lip by
+    // R - (sqrt(R² - g²) + g)/√2. This reaches 8.3 at R = 28.542875... mm.
+    let before = s.doc.to_json();
+    let error = s.execute("solid.fillet", &round(28.55)).unwrap_err().to_string();
+    assert!(error.contains("the radius must reach both rims and leave room before the next corner"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "solid.fillet", round(28.54));
+    s.model.state().surface_sheets[0].flat_matches_body().unwrap();
+    assert_eq!(bend_rows(&mut s).len(), 4);
+}
+
+#[test]
+fn flange_gap_fillet_cannot_leave_a_bare_bend_edge() {
+    let (mut s, round) = outward_returns();
+    let before = s.doc.to_json();
+    // The full R36.324 round would reach 3.22 mm past the bend along the gap.
+    let error = s.execute("solid.fillet", &round(36.324)).unwrap_err().to_string();
+    assert!(error.contains("the radius must reach both rims and leave room before the next corner"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 #[test]
 fn flange_gap_fillet_keeps_clear_of_a_neighbouring_bend() {
     let (mut s, tip) = tray_with_flange_gap();

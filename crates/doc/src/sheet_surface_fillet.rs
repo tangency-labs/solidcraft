@@ -95,8 +95,19 @@ impl SurfaceSheet {
             }) {
                 return Err(DocError::Invalid("the flange gap must end at two free rims".into()));
             }
-            let seam_round::Round { arcs, adds_material } = seam_round::round([sides[0].line, sides[1].line], radius)
-                .ok_or_else(|| DocError::Invalid("the radius must reach both rims and leave room before the next corner".into()))?;
+            let no_room = || DocError::Invalid("the radius must reach both rims and leave room before the next corner".into());
+            let seam_round::Round { arcs, adds_material } = seam_round::round([sides[0].line, sides[1].line], radius).ok_or_else(no_room)?;
+            // The panel can extend to the virtual sharp. Its bend trims say
+            // where the metal actually ends after the rip has taken its gap.
+            for (side, arc) in sides.iter().zip(&arcs) {
+                let place = dev.placements.get(side.panel).copied().flatten().ok_or_else(no_room)?;
+                let exposed = place.seg(&side.line.exposed_arc(arc).ok_or_else(no_room)?);
+                for trim in dev.trims.iter().filter(|trim| trim.panel == side.panel) {
+                    if crate::sheet_surface_cuts::reaches(&trim.region, &[exposed], tol).map_err(DocError::Invalid)? {
+                        return Err(no_room());
+                    }
+                }
+            }
             if adds_material {
                 grown.push([sides[0].panel, sides[1].panel]);
             }

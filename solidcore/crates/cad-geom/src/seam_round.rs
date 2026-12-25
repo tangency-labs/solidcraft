@@ -3,7 +3,7 @@
 
 use crate::constraint::values::corner_round_fit;
 use crate::det;
-use crate::plate_layout::lines_meet;
+use crate::plate_layout::{self, line_crossings, lines_meet, seg_piece};
 use crate::prelude::*;
 use crate::rigid::Rigid3;
 use crate::sketch::line_meets_circle;
@@ -60,6 +60,21 @@ pub struct Rim {
 }
 
 impl Rim {
+    /// The part of this rim's arc left after the seam is cut back. Only this
+    /// part has to clear the bend. Keep the full arc for the uncut outline.
+    #[must_use]
+    pub fn exposed_arc(&self, arc: &Seg2) -> Option<Seg2> {
+        let inward = Side::new(*self, 1.0)?.x;
+        if self.inset <= plate_layout::EPS {
+            return Some(*arc);
+        }
+        // The arc runs from the seam to a tangent past the inset, crossing
+        // the inset line exactly once.
+        let cut = self.tip + inward * self.inset;
+        let t = line_crossings(arc, cut, inward).into_iter().next()?;
+        Some(seg_piece(arc, t, 1.0))
+    }
+
     /// Whether the rim overlaps the given part of a line of unit direction
     /// `dir`. With no known length test the supporting line.
     #[must_use]
@@ -224,6 +239,32 @@ mod tests {
                 assert!(arc.start().dist(split) < 1e-12);
                 assert!(arc.end().dist(side.far * 0.1) < 1e-12);
                 assert!(arc.end_tangent().dist(side.far.normalized().unwrap()) < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_arc_beyond_the_inset_reaches_the_stock() {
+        let side = |far| Rim {
+            root: Vec2::new(9.8, 9.8),
+            tip: Vec2::ZERO,
+            far,
+            inset: 0.085,
+            frame: Rigid3::IDENTITY,
+        };
+        let sides = [side(Vec2::X * 100.0), side(Vec2::Y * 100.0)];
+        // The uncut arc crosses 8.3 mm on both rounds. After the gap is
+        // taken out, only the second reaches that depth on either lip.
+        for radius in [28.54, 28.55] {
+            let arcs = round(sides, radius).unwrap().arcs;
+            for (side, arc) in sides.into_iter().zip(arcs) {
+                let exposed = side.exposed_arc(&arc).unwrap();
+                let normal = side.far.normalized().unwrap().perp();
+                let depth = radius
+                    - (det::sqrt(radius * radius - side.inset * side.inset) + side.inset) / SQRT_2;
+                assert!(arc.start().dot(normal).abs() > 8.3);
+                assert!((exposed.start().dot(normal).abs() - depth).abs() < 1e-12);
+                assert!(exposed.end().dist(arc.end()) < 1e-12);
             }
         }
     }
