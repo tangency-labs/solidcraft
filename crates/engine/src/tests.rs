@@ -2565,6 +2565,7 @@ mod loft_round_rims_import_saved;
 mod loft_spacing;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
+mod midsurface_stepped_wall_saved;
 mod mirror_placed;
 mod mirror_planes;
 mod narrow_bevelled_end_chamfer_saved;
