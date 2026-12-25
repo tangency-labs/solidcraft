@@ -1517,7 +1517,7 @@ fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
     picked.dedup();
     let form = body.ops_body()?;
     let (ops, order) = &*form;
-    solidcore_ops::chamfer_size_estimate(ops, order, &picked).ok().flatten()
+    crate::watch::under_stop(|| solidcore_ops::chamfer_size_estimate(ops, order, &picked)).ok().flatten()
 }
 
 /// How wide the faces beside the picked edges are, as sizes of `kind`
@@ -1529,7 +1529,7 @@ fn widths_beside(body: &Body, edges: &[Vec3], kind: solidcore_ops::Blend) -> Vec
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, edges) else { return Vec::new() };
     let Some(form) = body.ops_body_unkept() else { return Vec::new() };
     let (ops, order) = &*form;
-    solidcore_ops::face_widths_ordered(ops, order, &picked, kind).ok().flatten().unwrap_or_default()
+    crate::watch::under_stop(|| solidcore_ops::face_widths_ordered(ops, order, &picked, kind)).ok().flatten().unwrap_or_default()
 }
 
 /// The largest scale below 1 (to three significant digits) of both of a two-sided chamfer's
@@ -5163,6 +5163,29 @@ mod tests {
                 Err(e) => assert!(cancel && e.to_string().contains("the search for the largest size that fits cancelled"), "{e}"),
             }
         }
+    }
+
+    /// #36093 review: a Stop pressed while the faces beside the edges are measured, for their
+    /// widths or for a chamfer's estimate, ends the measuring at the kernel's next check. The limit
+    /// is the least the steps before the measuring need, so only the measuring can meet it. Both
+    /// calls ran on without the stop token before and gave their answer.
+    #[test]
+    fn a_stop_ends_the_measuring_of_the_faces_beside_the_edges() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let edges = [Vec3::new(5.0, 0.0, 10.0)];
+        let widths = || widths_beside(&body, &edges, solidcore_ops::Blend::Chamfer);
+        assert!(!widths().is_empty(), "a box's edge is straight between two planes");
+        let picks = || crate::blend_smlib::picked_edges(&body, &edges).is_ok();
+        let unkept = || picks() && body.ops_body_unkept().is_some();
+        let kept = || picks() && body.ops_body().is_some();
+        let least = |ready: &dyn Fn() -> bool| {
+            let enough = |polls: &u64| solidcraft_smlib::stop::within_polls(*polls, ready) == (true, false);
+            (1..10_000).find(enough).expect("the steps before the measuring end")
+        };
+        let (measured, stopped) = solidcraft_smlib::stop::within_polls(least(&unkept), widths);
+        assert!(stopped && measured.is_empty(), "the widths: {measured:?}");
+        let (_, stopped) = solidcraft_smlib::stop::within_polls(least(&kept), || chamfer_estimate(&body, &edges));
+        assert!(stopped, "the chamfer's estimate");
     }
 
     /// Replay seed 242's selected edges, including tangent propagation as the command does.

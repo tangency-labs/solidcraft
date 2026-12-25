@@ -3729,7 +3729,9 @@ impl FilletSession<'_> {
                     // for those that are past it: a round within its size overflows for another
                     // reason, which that size does not cure (#36093 review: 2.23 mm was named as
                     // the largest that fits for a round of 1.792 mm). With none past, the refusal
-                    // stays as it was. Pinned by `blend_room`'s
+                    // stays as it was, and so it does where the rounds beside a cap are of
+                    // different sizes: the size of one is not known to build beside the others,
+                    // as in [`Self::size_overflow_not_trimmed`]. Pinned by `blend_room`'s
                     // `a_round_within_the_size_its_rails_allow_is_not_told_that_size`
                     let rounds = match round_of.get(&s) {
                         Some(&i) => vec![i],
@@ -3738,8 +3740,10 @@ impl FilletSession<'_> {
                     let blends: Option<Vec<FilletObject>> =
                         rounds.iter().map(|&i| solvers.get(i).copied()).collect();
                     let sized = match blends {
-                        Some(blends) => self.note_fits_of_blends_past(k, &blends)?,
-                        None => false,
+                        Some(blends) if !self.sizes_differ(&blends)? => {
+                            self.note_fits_of_blends_past(k, &blends)?
+                        }
+                        Some(_) | None => false,
                     };
                     if sized {
                         return refuse_no_room(

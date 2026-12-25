@@ -4865,6 +4865,18 @@ mod tests {
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "applying the offered fit size builds a valid body");
     }
 
+    /// #36093 review: a size at which the round stays on its faces that the kernel worked out and did
+    /// not build, as for edges of different radii, is not offered: the dialog says only that the
+    /// round is too large. It offered it as a size that builds.
+    #[test]
+    fn a_size_on_its_faces_that_was_not_built_is_not_offered() {
+        crate::i18n::install();
+        let unbuilt = "not supported yet: the fillet is larger than the faces beside its edges allow; \
+                       the largest radius that fits is 0.475 mm, where it stays on its faces; a larger one may build too";
+        let plain = crate::dialogs::FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string());
+        assert_eq!(crate::dialogs::fillet_plain_error(unbuilt, false), Some(plain));
+    }
+
     /// #36093: a size at which the round only stays on its faces is offered as one that builds, not
     /// as the largest that fits: beside a drum 0.475 mm is named so while 5.1 mm and more build.
     #[test]

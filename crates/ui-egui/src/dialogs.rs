@@ -7664,8 +7664,8 @@ pub(crate) enum FilletRefusal {
     /// Too large for the faces beside the edges, with SMLib's largest fitting size (mm), so the
     /// dialog names it and asks the user whether to apply it (#10849).
     FitSize { size_mm: f64 },
-    /// Too large, with a size at which the round stays on its faces, as larger ones may too: the
-    /// dialog offers it, and does not call it the largest (#36093).
+    /// Too large, with a size at which the kernel built the round and it stays on its faces, as
+    /// larger ones may build too: the dialog offers it, and does not call it the largest (#36093).
     BuildsAt { size_mm: f64 },
     /// Not again: the Setback field already flags the value and names the least it takes.
     InField,
@@ -7713,9 +7713,10 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
         Some(FilletRefusal::Plain(tr!("ui.fillet_error_no_radius").to_string()))
     } else if too_large {
         match fit_mm {
-            Some(size_mm) if solidcraft_engine::kernel::stays_on_its_faces_at(error).is_some() => Some(FilletRefusal::BuildsAt { size_mm }),
-            Some(size_mm) => Some(FilletRefusal::FitSize { size_mm }),
-            None => Some(FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string())),
+            Some(size_mm) if solidcraft_engine::kernel::builds_on_its_faces_at(error).is_some() => Some(FilletRefusal::BuildsAt { size_mm }),
+            // (a size worked out for one of the edges and not built is not offered: #36093)
+            Some(size_mm) if solidcraft_engine::kernel::stays_on_its_faces_at(error).is_none() => Some(FilletRefusal::FitSize { size_mm }),
+            _ => Some(FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string())),
         }
     } else if corner && kernel {
         Some(FilletRefusal::Plain(tr!("ui.fillet_error_corner").to_string()))

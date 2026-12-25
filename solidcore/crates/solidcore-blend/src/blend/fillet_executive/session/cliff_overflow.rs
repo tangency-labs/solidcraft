@@ -224,7 +224,7 @@ impl FilletSession<'_> {
     ///
     /// # Errors
     /// Those of [`BrepCreationAccess::creation_solver_fit`].
-    fn sizes_differ(&self, blends: &[FilletObject]) -> Result<bool> {
+    pub(super) fn sizes_differ(&self, blends: &[FilletObject]) -> Result<bool> {
         let (mut least, mut most, mut within) = (f64::INFINITY, f64::NEG_INFINITY, 0.0);
         for &solver in blends {
             let Some(own) = self.objects.creation_solver_fit(solver)? else {

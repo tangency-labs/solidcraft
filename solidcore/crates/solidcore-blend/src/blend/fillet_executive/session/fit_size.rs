@@ -1600,28 +1600,13 @@ fn looked_at(k: &Kernel, curve: &crate::curve::curve::Curve, ivl: &Extent1d) -> 
     Ok(at)
 }
 
-/// The least of `f` near the places `at` (ascending) it is first asked at, with where: the lowest
-/// of them narrowed between its neighbours by 60 golden-section steps, as the fork does, and then
-/// (not the fork's, #36093 review) each other low place, one no higher than its neighbours, where
-/// a dip beside it can still go below the least so far. A dip that bends one way goes no further
-/// below its low place than the steeper of the two neighbours stands above it, which leaves the
-/// low places of a straight or evenly curved boundary unasked. Narrowed around the lowest place
-/// alone, the size a wavy edge allows was that of the wrong wave wherever a deeper one fell
-/// between two places. `None` where `f` is nowhere below [`BIG_DOUBLE`]. Pinned by
-/// `the_least_is_the_deepest_dip_s_though_another_looks_lower_at_first` and
-/// `a_round_beside_a_wavy_edge_is_sized_by_its_deepest_wave`.
-///
-/// # Errors
-/// Those of `f`.
-fn least_over(at: &[f64], mut f: impl FnMut(f64) -> Result<f64>) -> Result<Option<(f64, f64)>> {
-    let mut seen = Vec::new();
-    for &t in at {
-        seen.push((t, f(t)?));
-    }
-    // each low place: its value, itself, its neighbours, and how far below it a dip can go
+/// The low places of `seen` (where and value, ascending in where), those below [`BIG_DOUBLE`] and
+/// no higher than their neighbours: each its value, itself, its neighbours, and how far down a dip
+/// beside it can go ([`least_over`]).
+fn low_places(seen: impl Iterator<Item = (f64, f64)>) -> Vec<(f64, f64, (f64, f64), f64)> {
     let mut low = Vec::new();
     let mut before: Option<(f64, f64)> = None;
-    let mut places = seen.iter().copied().peekable();
+    let mut places = seen.peekable();
     while let Some((t, v)) = places.next() {
         let after = places.peek().copied();
         let over = |side: Option<(f64, f64)>| side.map_or(0.0, |(_, s)| s - v);
@@ -1631,6 +1616,42 @@ fn least_over(at: &[f64], mut f: impl FnMut(f64) -> Result<f64>) -> Result<Optio
             low.push((v, t, between, v - smos_max(left, right)));
         }
         before = Some((t, v));
+    }
+    low
+}
+
+/// The least of `f` near the places `at` (ascending) it is first asked at, with where: the lowest
+/// of them narrowed between its neighbours by 60 golden-section steps, as the fork does, and then
+/// (not the fork's, #36093 review) each other low place, one no higher than its neighbours, where
+/// a dip beside it can still go below the least so far. A dip that bends one way goes no further
+/// below its low place than the steeper of the two neighbours stands above it, which leaves the
+/// low places of a straight or evenly curved boundary unasked. Narrowed around the lowest place
+/// alone, the size a wavy edge allows was that of the wrong wave wherever a deeper one fell
+/// between two places.
+///
+/// The low places are those of the even steps, between the even steps beside them, and then those
+/// of all the places `at`: a place more, at a knot, narrows what is searched around a low step,
+/// and alone it could cut off the deeper dip that the steps find (#36093 review). So no place more
+/// makes the answer larger than the even steps' own. `None` where `f` is nowhere below
+/// [`BIG_DOUBLE`]. Pinned by
+/// `the_least_is_the_deepest_dip_s_though_another_looks_lower_at_first`,
+/// `a_place_more_beside_a_low_step_does_not_hide_the_deeper_dip` and
+/// `a_round_beside_a_wavy_edge_is_sized_by_its_deepest_wave`.
+///
+/// # Errors
+/// Those of `f`.
+fn least_over(at: &[f64], mut f: impl FnMut(f64) -> Result<f64>) -> Result<Option<(f64, f64)>> {
+    let mut seen = Vec::new();
+    for &t in at {
+        seen.push((t, f(t)?));
+    }
+    // (exact: [`STEPS`] is a power of two)
+    let even = |&(t, _): &(f64, f64)| (t * STEPS as f64).fract() == 0.0;
+    let mut low = low_places(seen.iter().copied().filter(even));
+    for place in low_places(seen.iter().copied()) {
+        if !low.contains(&place) {
+            low.push(place);
+        }
     }
     // (stable: of places equally low, the first along the edge first)
     low.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -3483,6 +3504,39 @@ mod tests {
             least_over(&steps, |_| Ok(crate::math::BIG_DOUBLE)).unwrap(),
             None
         );
+    }
+
+    /// #36093 review: a boundary with two bottoms between the even steps 15 and 17 of 32, 7 at the
+    /// step between them and 6.99 at 0.515. The steps alone find 6.99. A knot at 0.5002, a hair
+    /// past the step, ended the search around that step there and the answer was 7. With the knot,
+    /// and with the middles of the two pieces it makes, the least is still 6.99; the dip is
+    /// searched once from the steps and once from the knot's side.
+    #[test]
+    fn a_place_more_beside_a_low_step_does_not_hide_the_deeper_dip() {
+        let wave = |t: f64| {
+            let z = (t - 0.5) / 0.015;
+            7.0 + 0.01 * z * z * (3.0 - 10.0 * z + 6.0 * z * z)
+        };
+        let steps: Vec<f64> = (0..=32).map(|j| f64::from(j) / 32.0).collect();
+        let more: [&[f64]; 3] = [&[], &[0.5002], &[0.2501, 0.5002, 0.7501]];
+        for (added, searched) in more.into_iter().zip([1, 2, 2]) {
+            let mut places = [steps.as_slice(), added].concat();
+            places.sort_by(f64::total_cmp);
+            let asked = std::cell::Cell::new(0);
+            let (least, at) = least_over(&places, |t| {
+                asked.set(asked.get() + 1);
+                Ok(wave(t))
+            })
+            .unwrap()
+            .unwrap();
+            assert!((least - 6.99).abs() < 1e-9, "{added:?}: {least}");
+            assert!((at - 0.515).abs() < 1e-6, "{added:?}: {at}");
+            assert!(
+                asked.get() <= places.len() + searched * 62,
+                "{added:?}: {}",
+                asked.get()
+            );
+        }
     }
 
     /// The most points the replay of the halvings evaluates in these cases, inside a bracket

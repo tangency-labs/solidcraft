@@ -45,6 +45,13 @@ pub fn stays_on_its_faces_at(why: &str) -> Option<f64> {
     named_fit(why).filter(|_| why.contains(ON_ITS_FACES))
 }
 
+/// [`stays_on_its_faces_at`], where the refusal says the blend was built at that size
+/// ([`built_fit_note`]): a size to offer as one that builds. `None` for one only worked out, as for
+/// blends of different sizes, which no build has confirmed.
+pub fn builds_on_its_faces_at(why: &str) -> Option<f64> {
+    stays_on_its_faces_at(why).filter(|_| why.contains(BUILDS_AT))
+}
+
 /// The size in mm a refusal names that leads a search for the largest: [`named_fit`], but for one at
 /// which the blend only stays on its faces.
 pub fn leading_fit(why: &str) -> Option<f64> {
