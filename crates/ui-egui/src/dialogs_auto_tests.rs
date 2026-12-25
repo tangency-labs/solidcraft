@@ -348,6 +348,44 @@ fn edit_feature_changes_a_points_method_and_keeps_what_is_built_on_it() {
     assert!((at - origin).cross(dir).len() / dir.len() < 1e-6, "the axis through it follows: {origin:?} {dir:?}");
 }
 
+/// #36623: Point at Center of Mass is a method of the Point window's Type row. Its row takes whole
+/// bodies, which the other methods don't: what was picked for them stays with the tool, and comes
+/// back with them.
+#[test]
+fn the_point_window_changes_to_the_center_of_mass_and_takes_bodies() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("A", 0), ("B", 80)] {
+        h.app.run("solid.box", json!({"origin":[x,0,0],"length":20,"width":20,"height":20,"body_name":name})).unwrap();
+    }
+    let corner = Sel::Vertex { body: "A".into(), point: Vec3::new(20.0, 20.0, 20.0) };
+    h.app.session.selection = vec![corner.clone()];
+    h.app.start("construct.point");
+    h.frames(2);
+    let mut d = h.app.dialog.take().expect("the Point window");
+    assert_eq!(d.command(), Some("construct.point.vertex"));
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    assert_eq!(d.command(), Some("construct.point.mass_center"));
+    assert!(d.items().is_empty(), "a corner is not a body: {:?}", d.items());
+    d.inputs[0].items = vec![Sel::Body { name: "A".into() }, Sel::Body { name: "B".into() }];
+    h.app.dialog = Some(d);
+    h.frames(3);
+    let mut d = h.app.dialog.take().expect("the window stays");
+    assert_eq!((d.command(), d.items().len()), (Some("construct.point.mass_center"), 2), "the row keeps its bodies: {:?}", d.items());
+    set_method(&h.app, &mut d, "construct.point.vertex");
+    assert_eq!(d.items(), [corner], "the corner is back");
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    assert_eq!(d.items().len(), 2, "and so are the bodies: {:?}", d.items());
+    h.app.dialog = Some(d);
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let points = solidcraft_engine::view::construction_points(&h.app.session);
+    assert!(points.len() == 1 && points[0].2.dist(Vec3::new(50.0, 10.0, 10.0)) < 1e-9, "{points:?}");
+}
+
 /// #30164: a fixed point refers to nothing, so a point made at one and changed to another method
 /// in Edit Feature leaves it behind: Point at Average of Points starts empty and averages only
 /// what is picked for it.

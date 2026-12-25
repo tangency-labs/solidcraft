@@ -815,7 +815,10 @@ macro_rules! construct_geometry {
             }
         }
         fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
-            $(self.$bodies_mut().iter_mut().for_each(|b| f(Ref::Body(b)));)?
+            $(if !self.$bodies().is_empty() {
+                // Made of whole bodies: it has no reference beside them.
+                return self.$bodies_mut().iter_mut().for_each(|b| f(Ref::Body(b)));
+            })?
             for r in self.refs_mut() {
                 r.walk_feature_refs_mut(f, 0);
             }
