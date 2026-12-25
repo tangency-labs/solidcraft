@@ -2376,6 +2376,18 @@ fn join_keeping_a_touching_piece_apart_keeps_the_name_on_what_it_joined() {
     let volume_of = |s: &mut Session, name: &str| run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!(rel(volume_of(&mut s, "Part"), 1600.0) < 1e-6, "{}", volume_of(&mut s, "Part"));
     assert!(rel(volume_of(&mut s, "Part (1)"), 1000.0) < 1e-6, "{}", volume_of(&mut s, "Part (1)"));
+    // saved by 0.71.0 and 0.72.0, the pieces keep those names, opened and computed again
+    for release in ["0.71.0", "0.72.0"] {
+        let file = format!("src/tests/fixtures/join-touching-piece-apart-{release}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut old, "doc.open", json!({"path": path}));
+        for when in ["opened", "computed"] {
+            assert!(rel(volume_of(&mut old, "Part"), 1600.0) < 1e-6, "{release}, {when}");
+            assert!(rel(volume_of(&mut old, "Part (1)"), 1000.0) < 1e-6, "{release}, {when}");
+            run(&mut old, "timeline.compute_all", json!({}));
+        }
+    }
 }
 
 /// A 1 mm floor extruded into a through hole, from the sketch the plate was extruded from: the
