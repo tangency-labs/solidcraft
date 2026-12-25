@@ -47,7 +47,8 @@ meshes are written first and the `.xml` last.
   `cylinder` or `sphere`, or the mesh of the bodies that collide as theirs.
 - **Flat sheets:** MuJoCo refuses a mesh without volume, so a component that is only a flat
   surface gets `inertia="shell"` on its `<mesh>`. That needs MuJoCo 3.3.0 or later; every other
-  mesh is written without it.
+  mesh is written without it. MuJoCo takes no mesh with fewer than four corners, so it still
+  refuses a model with a component that is only a flat triangle.
 - **Colour:** the first body's colour, as the geom's `rgba`.
 - **Frames** ([Frames](urdf.md#frames)) are `site`s of their part's body.
 
