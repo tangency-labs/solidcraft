@@ -648,7 +648,7 @@ pub(crate) fn send_now(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend
     let shared_owner = shared_owner_tab(app, &tabs);
     let tab = resolve(&tabs, q.document.as_ref())?;
     own_chat(&tabs, tab, shared_owner, "assistant.send_now")?;
-    let state = with_chat(app, tab, shared, |chat, _| -> Result<State, String> {
+    let busy = with_chat(app, tab, shared, |chat, _| -> Result<bool, String> {
         if chat.pending.is_empty() {
             return Err("assistant.send_now: no queued messages are waiting in that Assistant".into());
         }
@@ -665,33 +665,29 @@ pub(crate) fn send_now(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend
         if state == State::Ready && chat.queued.is_some() {
             return Err("assistant.send_now: another message already waits for the Assistant to start".into());
         }
-        Ok(state)
+        Ok(state == State::Busy)
     })
     .ok_or_else(gone)??;
-    let status = match state {
-        State::Busy => {
-            if tab.active || shared {
-                super::send_now(app, ctx);
-            } else {
-                with_chat(app, tab, false, |chat, _| {
-                    chat.steering = true;
-                    chat.stopped = false;
-                    interrupt_on(chat);
-                })
-                .ok_or_else(gone)?;
-            }
-            "steering"
+    let status = if busy {
+        if tab.active || shared {
+            super::send_now(app, ctx);
+        } else {
+            with_chat(app, tab, false, |chat, _| {
+                chat.steering = true;
+                chat.stopped = false;
+                interrupt_on(chat);
+            })
+            .ok_or_else(gone)?;
         }
-        State::Ready => {
-            super::sync_all_instructions(app);
-            if tab.active || shared {
-                super::send_now(app, ctx);
-            } else {
-                super::send_background_queue(app, tab.index, false);
-            }
-            "started"
+        "steering"
+    } else {
+        super::sync_all_instructions(app);
+        if tab.active || shared {
+            super::send_now(app, ctx);
+        } else {
+            super::send_background_queue(app, tab.index, false);
         }
-        _ => unreachable!("checked above"),
+        "started"
     };
     let mut out = with_chat(app, tab, shared, |chat, session| info(chat, session, tab, shared, true)).ok_or_else(gone)?;
     put(&mut out, "status", json!(status));
