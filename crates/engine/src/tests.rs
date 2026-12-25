@@ -2467,6 +2467,8 @@ fn join_of_two_overlapping_rings_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod leaning_walls_joined_saved;
+
 /// A disc with a lobe on its rim, patterned six times about its centre: every copy shares the
 /// whole disc with the target, and joining them was refused as too much contact work (#1029).
 #[test]
@@ -2523,6 +2525,7 @@ mod draft_hair_hole_saved;
 mod drafted_off_xy_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
+mod extended_split_thicken_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_ends_on_round_saved;
 mod fillet_half_pocket_saved;
@@ -2533,6 +2536,7 @@ mod fillet_thin_round_end_saved;
 mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
+mod flush_slot_cut_saved;
 mod foot_round_second_try;
 mod g2_setback_corner_saved;
 mod gltf_import;
@@ -2563,6 +2567,7 @@ mod loft_round_rims_import_saved;
 mod loft_spacing;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
+mod midsurface_stepped_wall_saved;
 mod mirror_placed;
 mod mirror_planes;
 mod narrow_bevelled_end_chamfer_saved;
@@ -6015,6 +6020,102 @@ fn a_round_about_a_hole_or_a_boss_on_a_flat_face_is_a_torus_also_when_saved_by_0
     assert!(said.is_empty(), "the same shape: nothing to say: {said:?}");
     check(&mut opened, "torus", "rebuilt here");
     assert!(opened.undo.is_empty(), "nothing kept as saved, nothing to undo");
+}
+
+/// Two quarter rounds of one fillet and the half cylinder a later join adds under them make one
+/// face, which a last fillet rounds off (#36546). Which quarter round comes first turns on
+/// round-off: 0.69.0 saved the first design with the face named after the edge at x = 20 (l2|l3),
+/// and the second, its hole's circle moved by 1e-11 mm, after the edge at x = 0 (l3|l4). Both
+/// rebuild whole, with the face named l2|l3 (the first name in order), and each name finds the
+/// face's edges. The designs differ by 1e-11 mm, so their volumes agree far within 1e-5 mm³.
+#[test]
+fn a_merged_round_keeps_its_name_whichever_quarter_round_comes_first() {
+    let (here, there) = ("F3:blend(F2:side:l2|F2:side:l3)", "F3:blend(F2:side:l3|F2:side:l4)");
+    let mut volumes = Vec::new();
+    for file in ["half-round-join-0.69.0.sc", "half-round-join-other-order-0.69.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", s.model.results);
+        let faces = run(&mut s, "model.faces", json!({"body": "Body1"}))["faces"].as_array().cloned().unwrap_or_default();
+        let names: Vec<&str> = faces.iter().filter_map(|f| f["name"].as_str()).collect();
+        assert!(names.contains(&here) && !names.contains(&there), "{file}: {names:?}");
+        // The last round's lower edge: radius 10 - 1 about (10, 20), on the bottom at z = -38.
+        let at = cad_values::Vec3::new(10.0, 29.0, -38.0);
+        let st = s.model.state();
+        let body = st.body("Body1").unwrap();
+        let [first, second] = [here, there].map(|side| {
+            let name = format!("F8:bottom|F9:blend({side}|F8:bottom)");
+            solidcraft_doc::naming::locate_edge(body, &name, at).unwrap_or_else(|e| panic!("{file}: `{name}`: {e}")).edge
+        });
+        assert_eq!(first, second, "{file}");
+        volumes.push(volume(&mut s));
+    }
+    assert!((volumes[0] - volumes[1]).abs() < 1e-5, "{volumes:?}");
+}
+
+/// A last fillet picked on the inside face of a shell along a merged round (#36546), saved by 0.70.0,
+/// which named the round after its edge at x = 0: the inside face answers to that name too, so the
+/// design rebuilds whole.
+///
+/// The solid is 29.36 + 10.352 = 39.712 high on a 20 x 13.848 rectangle with a half disc of radius
+/// 10 (area Ao). It has a hole of radius 3, 10.352 deep, with a 0.8 fillet on its rim: a corner of
+/// area a(r) = (1 - π/4) r² swept at radius 3 + r k, k = (10 - 3π) / (12 - 3π) (its centroid). The
+/// 1.5 shell, open at the bottom, leaves a cavity 39.712 - 1.5 = 38.212 high on a 17 x 12.348
+/// rectangle with a half disc of radius 8.5 (area Ai), less the column of radius 4.5 around the hole
+/// from 1.5 under its floor, 10.352 high (the offsets stay sharp). The last fillet takes a(0.45) off
+/// the inner rim: the two sides, 12.348 each, and the arc, on which the centroid lies 0.45 k outside
+/// radius 8.5. That is 5239.4699 mm³.
+#[test]
+fn a_shells_inside_face_on_a_merged_round_answers_to_its_name_saved_by_0_70_0() {
+    let pi = std::f64::consts::PI;
+    let corner = |r: f64| (1.0 - pi / 4.0) * r * r;
+    let k = (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi);
+    let outer = (20.0 * 13.848 + pi * 50.0) * 39.712 - pi * 9.0 * 10.352 - corner(0.8) * 2.0 * pi * (3.0 + 0.8 * k);
+    let cavity = (17.0 * 12.348 + pi * 8.5 * 8.5 / 2.0) * 38.212 - pi * 4.5 * 4.5 * 10.352;
+    let expected = outer - cavity - corner(0.45) * (2.0 * 12.348 + (8.5 + 0.45 * k) * pi);
+    let got = volume_of_saved("merged-round-shell-0.70.0.sc");
+    assert!((got - expected).abs() < 1e-3, "{got} {expected}");
+}
+
+/// A last fillet picked at the foot of one piece of a merged round a slot cut in two (#36546), saved
+/// by 0.70.0: the piece answers to the name it had, so the design rebuilds whole.
+///
+/// The solid is 41.79 + 11.318 = 53.108 high on a 20 x 13.104 rectangle with a half disc of radius
+/// 10, less a hole of radius 3, 11.318 deep, and a slot through it where 9 <= x <= 11 and
+/// y >= 19.104, of area √99 + 100 asin(0.1) - 12 (the arc over that strip, less 6 above y = 13.104).
+/// The last fillet, of radius 0.6, rounds the bottom edge of the piece at x > 11: the side at x = 20,
+/// 13.104 long, and the arc to the slot. At depth s under the side face the corner it removes is
+/// h(s) = 0.6 - √(0.36 - (0.6 - s)²) high, along 13.104 and then an arc of radius 10 - s up to
+/// x = 11, the angle acos(1 / (10 - s)). The integral is summed by the midpoint rule. That is
+/// 21515.4975 mm³.
+#[test]
+fn a_piece_of_a_cut_merged_round_answers_to_its_name_saved_by_0_70_0() {
+    let pi = std::f64::consts::PI;
+    let slot = 99.0_f64.sqrt() + 100.0 * 0.1_f64.det_asin() - 12.0;
+    let before = (20.0 * 13.104 + pi * 50.0) * 53.108 - pi * 9.0 * 11.318 - slot * 53.108;
+    let step = 0.6 / 4000.0;
+    let removed: f64 = (0..4000)
+        .map(|i| {
+            let s = (f64::from(i) + 0.5) * step;
+            let h = 0.6 - (0.36 - (0.6 - s) * (0.6 - s)).sqrt();
+            h * (13.104 + (10.0 - s) * (1.0 / (10.0 - s)).det_acos()) * step
+        })
+        .sum();
+    let got = volume_of_saved("merged-round-slot-0.70.0.sc");
+    assert!((got - (before - removed)).abs() < 1e-3, "{got} {}", before - removed);
+}
+
+/// The volume of the saved design `file` of the fixtures, opened and rebuilt with no feature in error.
+fn volume_of_saved(file: &str) -> f64 {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s.settle_recheck(true);
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", s.model.results);
+    volume(&mut s)
 }
 
 /// Switching linked views restores every section plane, its hidden-folder state and hatch,
@@ -15017,6 +15118,7 @@ fn params_docs_list_working_parameters() {
     assert!(s.model.state().body("Panel A").is_some());
     assert!(params("sheet.flange").contains("body_name"), "sheet.flange: {}", params("sheet.flange"));
     assert!(params("solid.loft").contains("targets"), "solid.loft: {}", params("solid.loft"));
+    assert!(params("surface.unstitch").contains("edges?"), "surface.unstitch: {}", params("surface.unstitch"));
 }
 
 /// Every body-creating feature documents the keys `add_feature` reads for all of them (`name`,
