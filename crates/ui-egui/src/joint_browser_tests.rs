@@ -362,6 +362,49 @@ fn eyes_hide_and_show_joints_and_the_folder_keeps_their_state() {
     assert!(!h.app.session.folder_hidden("c0/joints"));
 }
 
+/// The Cable routes folder: a row per saved route with an eye that hides its centreline, and
+/// the folder's own eye that hides them all and keeps each route's.
+#[test]
+fn eyes_hide_and_show_cable_routes_and_the_folder_keeps_their_state() {
+    let mut h = harness();
+    for (name, x) in [("Lead", 10), ("Spare", 20)] {
+        h.app
+            .run(
+                "route.create",
+                json!({"name": name, "anchors": [{"occurrence": "A:1", "point": [x, 10, 10]}, {"occurrence": "B:1", "point": [x + 30, 10, 10]}]}),
+            )
+            .unwrap();
+    }
+    h.frames(3);
+    let shown = |h: &Harness| h.app.session.shown_routes().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(shown(&h), ["Lead", "Spare"], "every route draws by default");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Spare"], "a hidden route isn't drawn");
+    assert!(crate::scenario::handle_at("row:Lead").is_some(), "a hidden route stays listed");
+    click(&mut h, "eye:Cable routes");
+    assert!(shown(&h).is_empty());
+    assert!(h.app.session.folder_hidden("c0/routes"));
+    click(&mut h, "eye:Cable routes");
+    assert_eq!(shown(&h), ["Spare"], "the folder shown again, Lead stays hidden");
+    // With only a route hidden the view's menu offers Show All, and a swap turns the routes round.
+    let show_all = |h: &Harness| {
+        let menu = context_menu::items(&h.app, &Target::Viewport);
+        menu.into_iter().find(|i| i.id == "ui.showAll").expect("Show All").enabled
+    };
+    assert!(show_all(&h), "Show All brings back a hidden route");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Lead"], "the hidden route shows and the shown one is hidden");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Spare"], "swapped back");
+    h.app.run("browser.show_all", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Lead", "Spare"]);
+    assert!(!show_all(&h), "nothing is hidden any more");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Spare"]);
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Lead", "Spare"]);
+}
+
 /// #31863: dimming alone cannot distinguish a suppressed joint when every row is dim.
 #[test]
 fn hidden_joints_folder_explains_placement_eyes_and_keeps_suppression_visible() {
@@ -415,6 +458,34 @@ fn a_hidden_joint_still_drives_and_shows_while_picked() {
     crate::viewport::select(&mut h.app, None, false, false);
     assert!(h.app.tree.picked_joints.is_empty());
     assert!(!drawn(&h).iter().any(|(j, _)| *j == hinge));
+}
+
+/// Shift-click picks the rows from the last one clicked instead of what was picked before, a joint
+/// included, so Delete can't take the joint with them. With Ctrl as well the rows are added to it.
+#[test]
+fn a_range_of_other_rows_lets_go_of_a_picked_joint_unless_it_is_added() {
+    for add in [false, true] {
+        let mut h = harness();
+        let hinge = id(&h, "Hinge");
+        click(&mut h, "row:Hinge");
+        h.step(&json!({"click": {"handle": "row:A:1"}, "ctrl": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [hinge], "Ctrl-click adds to the joint");
+        h.step(&json!({"click": {"handle": "row:C:1"}, "shift": true, "ctrl": add})).unwrap();
+        h.frames(3);
+        let picked: Vec<u64> = h
+            .app
+            .session
+            .selection
+            .iter()
+            .filter_map(|sel| match sel {
+                solidcraft_engine::Sel::Occurrence { path } => path.last().copied(),
+                _ => None,
+            })
+            .collect();
+        assert!(["A:1", "B:1", "C:1"].iter().all(|name| picked.contains(&occurrence(&h, name))), "add={add}: {picked:?}");
+        assert_eq!(h.app.tree.picked_joints, if add { vec![hinge] } else { Vec::new() }, "add={add}");
+    }
 }
 
 #[test]
