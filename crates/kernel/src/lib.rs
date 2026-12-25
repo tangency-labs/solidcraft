@@ -248,7 +248,8 @@ pub use solidcraft_kernel_api::body_values::{EdgeLines, SeamExtreme, SeamExtreme
 pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve};
 /// What a measurement of a body's seams is asked and answers, as values, in every build.
 pub use solidcraft_kernel_api::continuity::{
-    ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, EdgePick, MAX_SAMPLES, MIN_SAMPLES, SeamReport, SeamStation, SeamVerdict, SeamWorst,
+    BetweenReport, ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, DEFAULT_SEARCH_MM, EdgePick, MAX_SAMPLES, MIN_SAMPLES, OpenPiece,
+    SeamBetween, SeamReport, SeamStation, SeamVerdict, SeamWorst,
 };
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 /// The largest-size-that-fits words a refusal carries, read and written the same in every build.

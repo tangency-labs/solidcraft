@@ -192,11 +192,30 @@ pub enum EdgePick {
     Index { index: usize },
     Point(Point3),
 }
+/// One of the two bodies of `between`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum BetweenPick {
+    /// A surface body's name: all of its open edges.
+    Body(String),
+    /// Some of a surface body's open edges: at most 512 edge indices or points.
+    Edges { body: String, edges: Vec<EdgePick> },
+}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ContinuityParams {
     /// Body name; otherwise visible bodies. At most 64 bodies in one call.
     pub body: Option<String>,
+    /// Two surface bodies that are not joined: measure the seams between them, where an open edge
+    /// of one runs along an open edge of the other within `search_mm`. Not with `body` or `edges`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<BetweenPick>", length(min = 2, max = 2))]
+    pub between: Option<Vec<BetweenPick>>,
+    /// With `between`: how far apart two edges may lie and still be one seam, in mm, above 0 and
+    /// below 1e9. Default .5.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub search_mm: Option<f64>,
     /// At most 512 edge indices or points. Empty/absent measures all seams.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<EdgePick>")]
@@ -438,6 +457,69 @@ pub struct Summary {
     pub orders: serde_json::Map<String, Value>,
     pub worst: Option<Verdict>,
 }
+/// A seam between two bodies, measured along the first body's edge.
+#[derive(Serialize, JsonSchema)]
+pub struct BetweenSeam {
+    /// The two bodies, in the order of `between` in the reply.
+    pub bodies: [String; 2],
+    /// Each body's edge along the seam.
+    pub edges: [usize; 2],
+    /// The part of each edge the seam runs over, as fractions of it.
+    pub edge_fractions: [[f64; 2]; 2],
+    pub length_mm: f64,
+    pub samples: usize,
+    pub gap_mm: Metric,
+    pub normal_angle_deg: Metric,
+    pub curvature_jump_per_mm: Metric,
+    pub curvature_change_jump_per_mm2: Metric,
+    pub curvature_change_rate_jump_per_mm3: Metric,
+    /// The highest continuity order met along the whole seam (`g0`…`g4`), null where the bodies do
+    /// not meet.
+    pub order: Option<String>,
+    pub verdict: Verdict,
+}
+/// A part of an open edge no edge of the other body runs along: not a seam, and never a pass.
+#[derive(Serialize, JsonSchema)]
+pub struct OpenEdge {
+    pub body: String,
+    pub edge: usize,
+    /// The part, as fractions of the edge.
+    pub edge_fractions: [f64; 2],
+    pub length_mm: f64,
+    /// Where it starts and ends.
+    pub ends: [[f64; 3]; 2],
+}
+/// The worst of a measurement between two bodies: a seam's verdict, or `open` where a part of an
+/// edge has no partner or could not be measured, or no seam was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BetweenVerdict {
+    Smooth,
+    CurvatureJump,
+    Sharp,
+    Gap,
+    Open,
+}
+#[derive(Serialize, JsonSchema)]
+pub struct BetweenSummary {
+    /// Seams measured.
+    pub edges: usize,
+    pub smooth: usize,
+    pub curvature_jump: usize,
+    pub sharp: usize,
+    pub gap: usize,
+    /// Open pieces, and their lengths together.
+    pub open: usize,
+    pub open_length_mm: f64,
+    /// Open edges that meet nothing of the other body: the two bodies' outline.
+    pub skipped: usize,
+    /// Pairs of edges that meet at both ends but part by more than `search_mm` between them, or
+    /// could not be measured; their edges are open.
+    pub unmeasured: usize,
+    /// How many seams meet each order.
+    pub orders: serde_json::Map<String, Value>,
+    pub worst: BetweenVerdict,
+}
 #[derive(Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ContinuityResult {
@@ -453,6 +535,21 @@ pub enum ContinuityResult {
         tolerances: Tolerances,
         bodies: Vec<BodyReport>,
         summary: Summary,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        param_warnings: Vec<String>,
+    },
+    /// Between two bodies (`between`).
+    Between {
+        analysis: String,
+        samples: usize,
+        search_mm: f64,
+        tolerances: Tolerances,
+        /// The two bodies, in the design's order whichever was given first.
+        between: [String; 2],
+        seams: Vec<BetweenSeam>,
+        /// What the seams leave open of their edges, and the edges asked for that meet nothing.
+        open: Vec<OpenEdge>,
+        summary: BetweenSummary,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         param_warnings: Vec<String>,
     },

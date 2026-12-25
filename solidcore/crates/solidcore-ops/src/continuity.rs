@@ -661,7 +661,7 @@ pub fn sheet_seams_along(
         };
         for (i, ba) in guards.iter().enumerate() {
             for (j, bb) in guards.iter().enumerate().skip(i + 1) {
-                let (Some(ea), Some(eb)) = (pair_of(&mut found, i, j)) else {
+                let (Some(ea), Some(eb)) = pair_of(&mut found, i, j) else {
                     continue;
                 };
                 for a in ea.iter_mut() {

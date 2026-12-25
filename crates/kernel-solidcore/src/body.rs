@@ -5492,7 +5492,7 @@ impl Body {
 
     /// The body's exact form for `what`, which a mesh body and a record the kernel refuses have
     /// none of.
-    fn exact_form(&self, what: &str) -> Result<OpsForm> {
+    pub(crate) fn exact_form(&self, what: &str) -> Result<OpsForm> {
         self.ops_body_result(what, || KernelError::Failed(format!("{what}: exact face form unavailable")))
     }
 
