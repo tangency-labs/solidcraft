@@ -443,6 +443,16 @@ fn write_state(mut stream: TcpStream, wake: Receiver<()>, shared: &Mutex<Shared>
     }
 }
 
+/// Takes in what was read from the device app on `port`, unless the preferences chose another port (or
+/// none) while the read waited. Returns whether it asks for a new frame.
+fn received(shared: &Mutex<Shared>, port: u16, lines: &mut Lines, mode: &mut Mode, data: &[u8]) -> bool {
+    let mut news = false;
+    if let Some(mut shared) = lock(shared).filter(|shared| shared.wanted == Some(port)) {
+        lines.feed(data, |line| news |= consume(line, mode, &mut shared));
+    }
+    news
+}
+
 /// Reads one connection until the device app closes it, it fails, or the preferences no longer
 /// ask for this port; then forgets what it had. A writer thread sends the state lines meanwhile.
 fn serve(mut stream: TcpStream, port: u16, ctx: &Context, shared: &Mutex<Shared>) {
@@ -473,11 +483,7 @@ fn serve(mut stream: TcpStream, port: u16, ctx: &Context, shared: &Mutex<Shared>
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(size) => {
-                    let mut news = false;
-                    if let Some(mut shared) = lock(shared) {
-                        lines.feed(chunk.get(..size).unwrap_or_default(), |line| news |= consume(line, &mut mode, &mut shared));
-                    }
-                    if news {
+                    if received(shared, port, &mut lines, &mut mode, chunk.get(..size).unwrap_or_default()) {
                         ctx.request_repaint();
                     }
                 }
@@ -600,6 +606,10 @@ impl NavBridge {
         let seconds = self.last_frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64());
         self.last_frame = Some(now);
         let Some((views, runs, connected, device, travel, cap)) = lock(&self.shared).map(|mut shared| {
+            if shared.wanted != wanted {
+                // Another port: commands the app on the old one asked for are not run.
+                shared.runs.clear();
+            }
             shared.wanted = wanted;
             shared.height = height.or(shared.height);
             if wanted.is_none() {
@@ -1468,8 +1478,24 @@ mod tests {
         app.preferences.nav_bridge_enabled = true;
         bridge.tick_at(&mut app, &ctx, Instant::now());
         assert!(app.tool.is_none(), "the bridge off runs nothing, also not later");
+        assert!(send(&bridge, line));
+        app.preferences.nav_bridge_port += 1;
+        bridge.tick_at(&mut app, &ctx, Instant::now());
+        assert!(app.tool.is_none(), "another port: what the app on the old one asked for does not run");
         send(&bridge, &line.repeat(20));
         assert_eq!(bridge.shared.lock().unwrap().runs.len(), MAX_RUNS);
+    }
+
+    /// What arrives on the old connection after the preferences chose another port is not taken.
+    #[test]
+    fn a_line_sent_after_the_port_changed_is_not_taken() {
+        let shared = Mutex::new(Shared { wanted: Some(9000), state: true, ..Default::default() });
+        let (mut lines, mut mode) = (Lines::default(), Mode::default());
+        let line = b"{\"t\":\"run\",\"command\":\"sketch.line\"}\n";
+        assert!(received(&shared, 9000, &mut lines, &mut mode, line));
+        shared.lock().unwrap().wanted = Some(9001);
+        assert!(!received(&shared, 9000, &mut lines, &mut mode, line));
+        assert_eq!(shared.lock().unwrap().runs, ["sketch.line"], "only the one sent before");
     }
 
     /// `view` shows the standard view as the 3D mouse key set to it does, and only with the bridge on.
