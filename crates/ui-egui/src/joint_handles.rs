@@ -1170,14 +1170,19 @@ mod tests {
                     assert_eq!(h.app.session.doc.to_json(), before);
                 }
                 _ => {
+                    let (dragged, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+                    assert_ne!(dragged, before);
                     crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
                     assert!(!active(&h.app), "no drag goes on into the next design");
                     // Each design counts its own: these take in the number of the drag's.
                     crate::tool_checkpoint::sixteen(&mut h.app);
                     let there = crate::tool_checkpoint::sixteen(&mut h.app);
+                    assert!(there.contains(&(kept.last().unwrap() + 1)), "one there has the number of the drag's: {there:?}");
                     pointer(&mut h, to, false);
                     crate::tool_checkpoint::assert_only(&mut h.app, &there, "in the next design");
                     crate::documents::switch(&mut h.app, 0);
+                    assert_eq!(h.app.session.doc.to_json(), dragged, "the part stays where it was dragged");
+                    assert_eq!(h.app.session.undo.len(), undo);
                 }
             }
             crate::tool_checkpoint::assert_only(&mut h.app, &kept, ending);

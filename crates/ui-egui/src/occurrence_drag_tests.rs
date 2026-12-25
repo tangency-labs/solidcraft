@@ -261,14 +261,18 @@ fn a_drag_pushes_out_no_checkpoint() {
                 assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
             }
             _ => {
+                let (dragged, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
                 crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
                 assert!(!crate::occurrence_drag::active(&h.app), "no drag goes on into the next design");
                 // Each design counts its own: these take in the number of the drag's.
                 crate::tool_checkpoint::sixteen(&mut h.app);
                 let there = crate::tool_checkpoint::sixteen(&mut h.app);
+                assert!(there.contains(&(kept.last().unwrap() + 1)), "one there has the number of the drag's: {there:?}");
                 release(&mut h, b);
                 crate::tool_checkpoint::assert_only(&mut h.app, &there, "in the next design");
                 crate::documents::switch(&mut h.app, 0);
+                assert_eq!(h.app.session.doc.to_json(), dragged, "the part stays where it was dragged");
+                assert_eq!(h.app.session.undo.len(), undo);
             }
         }
         crate::tool_checkpoint::assert_only(&mut h.app, &kept, ending);
