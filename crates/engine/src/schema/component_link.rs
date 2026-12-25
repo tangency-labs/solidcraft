@@ -801,7 +801,9 @@ pub struct BreakLinkResult {
     /// What stayed behind or came in as it was: joints to the linked design's own bodies, STEP
     /// links that have no history.
     pub notices: Vec<String>,
-    /// What went wrong: a linked file that could not be read, so its history did not come in.
+    /// What went wrong or was lost: a linked file that could not be read, so its history did not
+    /// come in; the joints a flexible occurrence had from its design, which Break Link removes;
+    /// components the link held that can now move on their own.
     pub warnings: Vec<String>,
     /// Those of `warnings` that say a link's history did not come in (File → Package reports
     /// them apart). Not part of the reply.

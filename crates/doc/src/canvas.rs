@@ -86,6 +86,20 @@ pub struct CanvasAnchor {
     pub top_left: Option<String>,
 }
 
+/// The face of a linked design's body an image of that design is attached to, as the link that
+/// brings the image in finds it again on its own copy of the body
+/// ([`crate::Document::attach_linked_canvas`]). Points and planes are in the linked design's
+/// coordinates, the frame its bodies come in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkedCanvasFace {
+    /// The face's name in the linked design.
+    face: String,
+    /// The point the face was picked at.
+    at: Vec3,
+    /// The image's plane, with the face's own plane as a fixed plane at its root.
+    plane: PlaneRef,
+}
+
 // A canvas's id loads only as a whole number, as before canvases held an ObjectId: no version
 // writes a text id yet. This refusal stays until the stage that gives canvases random ids (#1017).
 fn read_numbered_canvas_id<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<ObjectId, D::Error> {
@@ -223,13 +237,32 @@ impl crate::Document {
     /// join split off is named after the body, so its canvas is renamed too; a piece another
     /// feature made (a cut's) keeps its name, and its canvas stays as it was.
     pub fn rename_canvas_body(&mut self, old: &str, new: &str, state: &crate::ModelState) {
-        let Some(own) = state.body(old) else { return };
+        self.rename_canvas_bodies_slice(&[(old, new)], state);
+    }
+
+    /// Simultaneous batch variant of [`Document::rename_canvas_body`] (safe for chains and cycles).
+    pub fn rename_canvas_bodies_batch(&mut self, pairs: &[(String, String)], state: &crate::ModelState) {
+        if self.canvases.is_empty() || pairs.is_empty() {
+            return;
+        }
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+        self.rename_canvas_bodies_slice(&refs, state);
+    }
+
+    fn rename_canvas_bodies_slice(&mut self, pairs: &[(&str, &str)], state: &crate::ModelState) {
+        if self.canvases.is_empty() || pairs.is_empty() {
+            return;
+        }
+        let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
         let renamed: Vec<Option<PlaneRef>> = self
             .canvases
             .iter()
             .map(|c| {
-                let plane = crate::clipboard::renamed_face_plane(&c.plane, old, new)?;
                 let anchor = crate::face_anchor::plane_face_anchor(&c.plane)?;
+                let old = anchor.target.body.as_str();
+                let &new = renames.get(old)?;
+                let own = state.body(old)?;
+                let plane = crate::clipboard::renamed_face_plane(&c.plane, old, new)?;
                 self.anchored_body(state, &anchor.target).is_some_and(|body| body.feature == own.feature).then_some(plane)
             })
             .collect();
@@ -238,6 +271,97 @@ impl crate::Document {
                 c.plane = plane;
             }
         }
+    }
+
+    /// The face canvas `c` is attached to, for a link that brings `c` into another design with the
+    /// face's body. `None` for an image that is on no one exact face: on another plane, following a
+    /// sketch, on a face an edit has cut in pieces, or on a plane that is more than the face
+    /// turned over or offset.
+    pub fn linked_canvas_face(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        c: &Canvas,
+        state: &crate::ModelState,
+    ) -> Option<LinkedCanvasFace> {
+        // `plane` with each face and offset as it is now, in the design's coordinates.
+        fn fixed(plane: &PlaneRef, depth: usize, resolve: &dyn Fn(&PlaneRef) -> Option<Plane>) -> Option<PlaneRef> {
+            if depth > 64 {
+                return None;
+            }
+            match plane {
+                PlaneRef::Face { .. } => resolve(plane).map(|plane| PlaneRef::Custom { plane }),
+                PlaneRef::Flipped { base, about_y } => {
+                    Some(PlaneRef::Flipped { base: Box::new(fixed(base, depth + 1, resolve)?), about_y: *about_y })
+                }
+                // The other design's parameters stay there: the offset comes as its length.
+                PlaneRef::Offset { base, .. } => {
+                    let (from, to) = (resolve(base)?, resolve(plane)?);
+                    let (n, xyz) = (from.normal(), |p: Vec3| [p.x, p.y, p.z]);
+                    let distance = solidcraft_kernel::affine::distance_along(xyz(from.origin), [n.x, n.y, n.z], xyz(to.origin));
+                    Some(PlaneRef::Offset { base: Box::new(fixed(base, depth + 1, resolve)?), distance: distance.to_string().into() })
+                }
+                _ => None,
+            }
+        }
+        if c.anchor.is_some() {
+            return None;
+        }
+        let mut root = &c.plane;
+        while let PlaneRef::Flipped { base, .. } | PlaneRef::Offset { base, .. } = root {
+            root = base;
+        }
+        let PlaneRef::Face { anchor: Some(anchor), at, .. } = root else { return None };
+        let body = self.anchored_body(state, &anchor.target)?;
+        let (faces, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
+        let [face] = faces.as_slice() else { return None };
+        let face = crate::naming::face_names(body).get(*face).filter(|name| !name.is_empty())?.clone();
+        // Without the picture, which the plane does not depend on.
+        let bare = Canvas { data: Default::default(), ..c.clone() };
+        let resolve = |plane: &PlaneRef| self.canvas_plane(vals, &Canvas { plane: plane.clone(), ..bare.clone() }, state).ok();
+        Some(LinkedCanvasFace { face, at: crate::apply_point(&self.component_transform(c.component), *at), plane: fixed(&c.plane, 0, &resolve)? })
+    }
+
+    /// Attach canvas `id`, which a link brought in on a fixed plane, to the face it is on in the
+    /// linked design: the one `on` names on a body the link's Import `feature` made. The image is
+    /// then part of the body's look here as it is there: it goes when the body does, and follows
+    /// the face. Returns whether it was attached; an image whose face is not there exactly once
+    /// stays as it is.
+    pub fn attach_linked_canvas(&mut self, id: ObjectId, on: &LinkedCanvasFace, feature: u64, state: &crate::ModelState) -> bool {
+        let Some(c) = self.canvases.iter().find(|c| c.id == id) else { return false };
+        let author = c.component;
+        let author_path = self.first_path(author);
+        let mut plane = on.plane.clone();
+        let mut root = &mut plane;
+        while let PlaneRef::Flipped { base, .. } | PlaneRef::Offset { base, .. } = root {
+            root = base;
+        }
+        let PlaneRef::Custom { plane: picked } = root else { return false };
+        let picked = *picked;
+        let name = format!("F{feature}:{}", crate::lineage::link_role(feature, &on.face, 0));
+        // Two bodies of the design can have a face of one name (a body cut in two): only a face in
+        // the image's plane that holds its pick is the one.
+        let mut found = Vec::new();
+        for body in state.bodies.iter().filter(|body| body.feature == feature) {
+            let owner = self.model_body_component(body);
+            let path = if owner == author { author_path.clone() } else { self.first_path(owner) };
+            for (face, _) in crate::naming::face_names(body).iter().enumerate().filter(|(_, n)| **n == name) {
+                let Ok(anchor) = self.capture_face_anchor(body, face, &picked, &path, author, &author_path) else { continue };
+                let at = anchor.source_to_author(self, author, body).ok().and_then(|m| crate::mat_inverse(&m)).map(|m| crate::apply_point(&m, on.at));
+                let holds = at.is_some_and(|at| body.body.point_lies_on_face(face, at, 1e-6).ok().flatten().is_some());
+                found.push((anchor, holds));
+            }
+        }
+        if found.len() > 1 {
+            found.retain(|(_, holds)| *holds);
+        }
+        if found.len() != 1 {
+            return false;
+        }
+        let Some((anchor, _)) = found.pop() else { return false };
+        *root = PlaneRef::Face { plane: picked, at: on.at, name: Some(name), anchor: Some(Box::new(anchor)), centred: false };
+        let Some(c) = self.canvases.iter_mut().find(|c| c.id == id) else { return false };
+        c.plane = plane;
+        true
     }
 
     /// Whether `c` follows a sketch the timeline is rolled back past (#24326): the canvas takes

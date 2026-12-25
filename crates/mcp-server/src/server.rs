@@ -161,6 +161,11 @@ pub trait Tools {
     fn definition(&mut self, name: &str) -> Option<Value> {
         self.list().into_iter().find(|t| t["name"].as_str() == Some(name))
     }
+    /// Tool definitions used for unknown-tool suggestions without triggering side-effecting
+    /// dynamic lookups (such as remote plugin queries). Defaults to [`Tools::list`].
+    fn builtin_definitions(&mut self) -> Vec<Value> {
+        self.list()
+    }
     /// Run tool `name`. The server calls it right after the [`Tools::definition`] its arguments were
     /// checked against ([`crate::check_arguments`]), so it runs the tool as that listing defined
     /// it. Failures are tool results with `isError: true` ([`crate::text_result`]); it never
@@ -201,6 +206,16 @@ pub trait Tools {
     /// Whether this app may send `notifications/resources/list_changed`
     /// (`capabilities.resources.listChanged`).
     fn resource_list_changed(&self) -> bool {
+        false
+    }
+    /// Whether this app may send `notifications/tools/list_changed`
+    /// (`capabilities.tools.listChanged`).
+    fn tool_list_changed(&self) -> bool {
+        false
+    }
+    /// Whether this app may send `notifications/prompts/list_changed`
+    /// (`capabilities.prompts.listChanged`).
+    fn prompt_list_changed(&self) -> bool {
         false
     }
     /// Subscribe this session to updates for resource `uri` (`resources/subscribe`). Called only
@@ -506,7 +521,15 @@ impl<T: Tools> Server<T> {
                 };
                 let definition = self.tools.definition(name);
                 read_quoted_booleans(definition.as_slice(), name, &mut args);
-                check_arguments(definition.as_slice(), name, &args).map_err(|e| (INVALID_PARAMS, e))?;
+                let listed;
+                let defs = match definition.as_slice() {
+                    [] => {
+                        listed = self.tools.builtin_definitions();
+                        listed.as_slice()
+                    }
+                    found => found,
+                };
+                check_arguments(defs, name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 let progress =
                     progress_token(params).and_then(|token| self.notifier.as_ref().and_then(|emit| ProgressReporter::new(token, Arc::clone(emit))));
                 Ok(self.tools.call_with_progress(name, &args, progress.as_ref()))
@@ -565,6 +588,11 @@ impl<T: Tools> Server<T> {
                 else {
                     return Err((INVALID_PARAMS, "`argument` must have a `name` and a `value`, both strings".into()));
                 };
+                let filled = match reference {
+                    Reference::Resource(uri) => self.filled_template(uri, argument, params.get("context")),
+                    Reference::Prompt(_) => None,
+                };
+                let reference = filled.as_deref().map_or(reference, Reference::Resource);
                 let mut values = self.tools.complete(reference, argument, value);
                 let total = values.len();
                 values.truncate(MAX_COMPLETIONS);
@@ -574,10 +602,39 @@ impl<T: Tools> Server<T> {
         }
     }
 
+    /// Resource template `uri` with the values the client has already chosen for its other
+    /// variables (`context.arguments`, MCP 2025-06-18), so `completing` is answered for that
+    /// choice. Only a listed template is filled: another URI could name a variable many times
+    /// and grow without limit.
+    fn filled_template(&self, uri: &str, completing: &str, context: Option<&Value>) -> Option<String> {
+        let chosen = context?.get("arguments")?.as_object()?;
+        if !self.tools.resource_templates().iter().any(|t| t["uriTemplate"] == uri) {
+            return None;
+        }
+        let mut filled = String::new();
+        let mut rest = uri;
+        while let Some((head, tail)) = rest.split_once('{') {
+            let Some((name, after)) = tail.split_once('}') else { break };
+            filled.push_str(head);
+            match chosen.get(name).and_then(Value::as_str).filter(|v| name != completing && !v.is_empty()) {
+                // One URI component: a `/` in it must not start the next one.
+                Some(value) => filled.push_str(&value.replace('%', "%25").replace('/', "%2F")),
+                None => {
+                    filled.push('{');
+                    filled.push_str(name);
+                    filled.push('}');
+                }
+            }
+            rest = after;
+        }
+        filled.push_str(rest);
+        Some(filled)
+    }
+
     /// What the server tells a client at `initialize` that it serves: the tools always, and the
     /// rest only when the app has some.
     fn capabilities(&self) -> Value {
-        let mut capabilities = json!({"tools": {"listChanged": false}});
+        let mut capabilities = json!({"tools": {"listChanged": self.tools.tool_list_changed()}});
         if !self.tools.resources().is_empty() || !self.tools.resource_templates().is_empty() {
             let mut resources = json!({"listChanged": self.tools.resource_list_changed()});
             if self.tools.resource_subscribe() {
@@ -586,7 +643,7 @@ impl<T: Tools> Server<T> {
             capabilities["resources"] = resources;
         }
         if !self.tools.prompts().is_empty() {
-            capabilities["prompts"] = json!({"listChanged": false});
+            capabilities["prompts"] = json!({"listChanged": self.tools.prompt_list_changed()});
         }
         if self.completes() {
             capabilities["completions"] = json!({});

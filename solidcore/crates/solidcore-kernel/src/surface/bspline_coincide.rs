@@ -27,6 +27,7 @@
 
 mod exact_rat;
 mod exact_verify;
+pub(crate) mod extrusion;
 
 use cad_geom::interval::{next_down, next_up, norm3_upper, Ivl};
 

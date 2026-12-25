@@ -1,0 +1,802 @@
+{
+  "$defs": {
+    "Bind": {
+      "additionalProperties": false,
+      "properties": {
+        "bind": {
+          "pattern": "^/",
+          "type": "string"
+        }
+      },
+      "required": [
+        "bind"
+      ],
+      "type": "object"
+    },
+    "Button": {
+      "description": "Shared button variants preserve native sizing and enabled-button translation.",
+      "oneOf": [
+        {
+          "enum": [
+            "danger_outlined",
+            "normal",
+            "primary",
+            "small",
+            "ghost",
+            "small_selected"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Range_of_double": {
+      "properties": {
+        "end": {
+          "format": "double",
+          "type": "number"
+        },
+        "start": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
+    "Slider": {
+      "additionalProperties": false,
+      "description": "Behaviour of the one kit slider. Appearance is always owned by `slider`.\nValues/ranges stay in caller units; formatting never rounds saved values during drawing.",
+      "properties": {
+        "integer": {
+          "default": false,
+          "type": "boolean"
+        },
+        "logarithmic": {
+          "default": false,
+          "description": "A logarithmic range which clamps only on edits.",
+          "type": "boolean"
+        },
+        "off_endpoint": {
+          "default": false,
+          "description": "Blur's off endpoint uses a muted hollow thumb; positive values use solid accent.",
+          "type": "boolean"
+        },
+        "show_value": {
+          "default": true,
+          "type": "boolean"
+        },
+        "step": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "workspace_accent": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Text": {
+      "description": "Read-only text variants retain their original wrapping, allocation and scenario identities.",
+      "oneOf": [
+        {
+          "enum": [
+            "inline",
+            "mono_inline",
+            "cell",
+            "selected_name_cell",
+            "mono_cell"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "hint": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "hint"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "note": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "note"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mono_note": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "mono_note"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "report": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "report"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "success_report": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "success_report"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "heading": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "heading"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "name_cell": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name_cell"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "value": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$id": "https://solidcraft.app/schemas/solidcraft-ui.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "description": "Its children, one under the other.",
+      "properties": {
+        "children": {
+          "items": {
+            "$ref": "#"
+          },
+          "type": "array"
+        },
+        "control": {
+          "const": "column"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "control",
+        "id"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Its children side by side, wrapping when the panel is narrow.",
+      "properties": {
+        "children": {
+          "items": {
+            "$ref": "#"
+          },
+          "type": "array"
+        },
+        "control": {
+          "const": "line"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "control",
+        "id"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Aligned label/control row, 28 pt. Tokens: `control_height, form_label_width, font_label, dialog_label, space_8`.",
+      "properties": {
+        "children": {
+          "items": {
+            "$ref": "#"
+          },
+          "type": "array"
+        },
+        "control": {
+          "const": "row"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        }
+      },
+      "required": [
+        "control",
+        "id",
+        "text"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "A titled group that folds open and shut, as in the built-in dialogs.",
+      "properties": {
+        "children": {
+          "items": {
+            "$ref": "#"
+          },
+          "type": "array"
+        },
+        "control": {
+          "const": "section"
+        },
+        "default_open": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        }
+      },
+      "required": [
+        "control",
+        "id",
+        "title",
+        "default_open"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Read-only text in one of the kit's styles: a note wraps to the width it has, a heading heads a group.",
+      "properties": {
+        "control": {
+          "const": "text"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        },
+        "style": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Text"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        }
+      },
+      "required": [
+        "control",
+        "id",
+        "text",
+        "style"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "A still PNG picture, fitted to the width it has and keeping its proportions. `source` is the picture's path inside the plugin's package: folders and names of letters, digits, `.`, `_` and `-`, separated by `/`, ending in `.png`. At most 512 KiB and 1024 pixels on a side. `alt` shows in its place until the picture is read, and when it can't be.",
+      "properties": {
+        "alt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "control": {
+          "const": "image"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        }
+      },
+      "required": [
+        "control",
+        "id",
+        "source",
+        "alt"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "A push button in one of the kit's variants. Runs `on_press` when pressed.",
+      "properties": {
+        "control": {
+          "const": "button"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        },
+        "options": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Button"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        }
+      },
+      "required": [
+        "control",
+        "id",
+        "label",
+        "options"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Checkboxes only via crate::checkbox. Labels, accessibility, keyboard and response stay native.",
+      "properties": {
+        "control": {
+          "const": "checkbox"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "on_change": {
+          "description": "The entry run with the new value, once per change.",
+          "type": "string"
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        }
+      },
+      "required": [
+        "control",
+        "id",
+        "label"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The only slider element, including stepped preferences and editor-free timeline controls. Native input, keyboard routing, enabled state and accessibility; one token-painted track/thumb. Tokens: control_height, space_24/8/4/2, dialog_rule, control_fill, form_primary.",
+      "properties": {
+        "control": {
+          "const": "slider"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "on_change": {
+          "description": "The entry run with the new value, once per change.",
+          "type": "string"
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        },
+        "options": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slider"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Range_of_double"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "value": {
+          "anyOf": [
+            {
+              "format": "double",
+              "type": "number"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        }
+      },
+      "required": [
+        "control",
+        "id",
+        "range"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Bounded multiline data input. Caller owns validation and keyboard semantics. Tokens: control_height/fill, form_inset, font_label.",
+      "properties": {
+        "control": {
+          "const": "text_area"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "on_change": {
+          "description": "The entry run with the new value, once per change.",
+          "type": "string"
+        },
+        "on_press": {
+          "description": "The entry run when it is pressed.",
+          "type": "string"
+        },
+        "rows": {
+          "anyOf": [
+            {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/Bind"
+            }
+          ]
+        }
+      },
+      "required": [
+        "control",
+        "id",
+        "label",
+        "rows",
+        "limit"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "A SolidCraft plugin panel node: a UI kit function and its args"
+}

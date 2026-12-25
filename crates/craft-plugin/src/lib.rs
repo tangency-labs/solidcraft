@@ -461,6 +461,13 @@ pub trait PluginHost {
     fn request_import_folder(&mut self) -> Result<bool> {
         Ok(false)
     }
+    /// Whether `relative`, a path inside `folder` (the folder of the file being imported), passes
+    /// through a name the host keeps out of a plugin's reach. Names starting with a dot by default. Asked
+    /// only once no part of `relative` is a link, so a host may resolve the path.
+    fn hidden_beside_import(&self, folder: &Path, relative: &Path) -> bool {
+        let _ = folder;
+        relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         Vec::new()
     }
@@ -764,6 +771,14 @@ pub enum ExportOutput {
 #[serde(from = "EntryDeclaration")]
 pub struct Entry {
     pub name: String,
+    /// Plain text shown in the install review; absent uses the entry id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 80))]
+    pub title: Option<String>,
+    /// Plain text summary shown in the install review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 240))]
+    pub description: Option<String>,
     pub kind: EntryKind,
     /// The file extensions an import or export slot claims: lowercase, without the dot. Empty for
     /// a command.
@@ -837,12 +852,18 @@ impl Entry {
 #[serde(untagged)]
 enum EntryDeclaration {
     Legacy(String),
-    Declared(DeclaredEntry),
+    Declared(Box<DeclaredEntry>),
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DeclaredEntry {
     name: String,
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 80))]
+    title: Option<String>,
+    #[serde(default)]
+    #[schemars(length(max = 240))]
+    description: Option<String>,
     #[serde(default)]
     kind: EntryKind,
     #[serde(default)]
@@ -882,6 +903,8 @@ impl From<EntryDeclaration> for Entry {
         match value {
             EntryDeclaration::Legacy(name) => Self {
                 name,
+                title: None,
+                description: None,
                 kind: EntryKind::Command,
                 extensions: Vec::new(),
                 label: String::new(),
@@ -899,6 +922,8 @@ impl From<EntryDeclaration> for Entry {
             },
             EntryDeclaration::Declared(value) => Self {
                 name: value.name,
+                title: value.title.map(|text| text.trim().to_string()),
+                description: value.description.map(|text| text.trim().to_string()),
                 kind: value.kind,
                 extensions: value.extensions,
                 label: value.label.trim().to_string(),
@@ -1138,6 +1163,12 @@ impl RuntimeManifest {
             }
             if !names.insert(&entry.name) {
                 return Err(invalid("runtime.entries", format!("entry {shown} is declared more than once")));
+            }
+            if entry.title.as_ref().is_some_and(|text| !plain(text, 80) || !text.chars().any(visible)) {
+                return Err(invalid(format!("runtime.entries.{}.title", entry.name), "requires 1..80 printable characters"));
+            }
+            if entry.description.as_ref().is_some_and(|text| text.chars().count() > 240 || text.chars().any(char::is_control)) {
+                return Err(invalid(format!("runtime.entries.{}.description", entry.name), "requires at most 240 printable characters"));
             }
             validate_kind(self, entry)?;
             let field = format!("runtime.entries.{}.input_schema", entry.name);
@@ -1540,6 +1571,18 @@ fn valid_command_name(id: &str) -> bool {
 }
 fn plain(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
+}
+/// A character that draws something: not white space and not an invisible format character (zero
+/// widths, joiners, direction marks, the soft hyphen, the byte-order mark), so a title made only of
+/// those still counts as empty and the review falls back to the entry's id.
+fn visible(c: char) -> bool {
+    !c.is_whitespace()
+        && !matches!(
+            c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}'
+        )
 }
 
 /// A plugin that keeps data in designs asks for `storage@0.1` and says its data's format number;

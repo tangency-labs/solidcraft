@@ -41,6 +41,32 @@ fn authored_library_search_is_bounded_and_concepts_are_not_runtime_presets() {
     assert_eq!(s.execute("render.library.list", &json!({"kind":"surfaces","query":"SURF-001"})).unwrap()["total"], 1);
 }
 
+/// The catalogs are embedded compressed: each unpacks to its source file, byte for byte, and a cut
+/// one is an error.
+#[test]
+fn the_packed_catalogs_unpack_to_their_source_files() {
+    let sources = [
+        ("materials", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/materials.json"))),
+        ("lighting", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/lighting.json"))),
+        ("environments", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/environments.json"))),
+        ("surfaces", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/starter/materials/source/recipes.json"))),
+        ("surface_manifest", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/starter/materials/manifest.json"))),
+        ("selene_appearances", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/selene/materials/appearance-pack.json"))),
+        ("selene_shots", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/selene/scenes/shots.json"))),
+        ("hdr", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/starter/environments/manifest.json"))),
+        ("rigs", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/starter/lighting/exports/rigs.json"))),
+        ("scenes", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/scene-presets.json"))),
+        ("quality", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/quality-presets.json"))),
+        ("capabilities", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/render/catalog/capabilities.json"))),
+    ];
+    assert_eq!(sources.map(|(kind, _)| kind), KINDS);
+    for (kind, source) in sources {
+        let packed = super::super::library_data::catalog(kind).unwrap();
+        assert!(crate::packed_text::unpack(packed).unwrap() == source, "{kind} differs from its source");
+        assert!(crate::packed_text::unpack(&packed[..packed.len() / 2]).is_err(), "{kind} cut in half");
+    }
+}
+
 /// A target search may be a whole body name a rename gives: a hundred CJK characters are 300
 /// bytes, under `MAX_BODY_NAME_BYTES`; a longer query is refused.
 #[test]

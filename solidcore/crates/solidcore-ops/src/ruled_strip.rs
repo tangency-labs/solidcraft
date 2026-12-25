@@ -67,60 +67,115 @@ pub enum Reach<T> {
     Folded,
 }
 
+/// How [`up_to_target`] reads an attempt's failure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Refused {
+    /// The strip or extension is too long (it folds, runs past a pole, a turn or its surface):
+    /// a shorter one may build. `largest`: the longest the kernel names as building, if it
+    /// names one.
+    TooLong {
+        /// The longest length the kernel names as building.
+        largest: Option<f64>,
+    },
+    /// Not a matter of length: the search ends with the failure.
+    Other,
+}
+
 /// The strip up to a target, found by building strips of several lengths: `attempt(length)`
 /// builds the strip `length` long and cuts it at the target, `Ok(Some(cut))` where the target
 /// cuts it, `Ok(None)` where the target misses it (wholly or in part), `Err(e)` where it fails,
-/// `folds(&e)` telling a strip that folds over itself.
+/// `classify(&e)` telling a strip too long ([`Refused::TooLong`]) from any other failure.
 ///
-/// The first strip is `reach` long. While it folds it is halved (at most [`FOLD_HALVINGS`]
-/// times); the first that does not fold is taken if the target cuts it. One that the target
-/// misses short of a strip that folded is lengthened again by bisection between the two (at
-/// most [`FOLD_BISECTIONS`] times; a strip that fails to build there is nearly folded, its far
-/// edge shrinking to a point, and is taken as folding). So only a target the strip reaches before
-/// it folds is accepted.
+/// The first strip is `first` long (the least length that can reach the target, with room: the
+/// caller's measure), held under `longest` (the longest the caller builds). A strip the target
+/// misses, short of any that was too long, is doubled, up to `longest`: the target missed at
+/// `longest` is missed. A strip too long is shortened: to the length the kernel names, once,
+/// when that lies between the longest strip missed and it; else halved (at most
+/// [`FOLD_HALVINGS`] times) until one builds. One that the target misses short of a strip too
+/// long is lengthened again by bisection between the two (at most [`FOLD_BISECTIONS`] times; a
+/// strip that fails to build there, or at the length the kernel names, is nearly too long, and
+/// is taken as too long). The length the kernel names is one it builds at, not always the
+/// longest (found by halving, say): one the target misses is bisected from like any other. So
+/// only a target the strip reaches before it is too long is accepted, and a first length past
+/// the target costs nothing but the cut, one short of it a doubling or two. A `longest` that is
+/// not a positive finite length builds nothing: the target is missed.
+///
+/// With `first` at `longest` this is the search from the longest strip down.
 ///
 /// # Errors
-/// The first error of `attempt` that is not a fold, from the halving.
+/// The first error of `attempt` that is not too long, before any bisection or the length the
+/// kernel names.
 pub fn up_to_target<T, E>(
-    reach: f64,
+    first: f64,
+    longest: f64,
     mut attempt: impl FnMut(f64) -> Result<Option<T>, E>,
-    folds: impl Fn(&E) -> bool,
+    classify: impl Fn(&E) -> Refused,
 ) -> Result<Reach<T>, E> {
-    let mut length = reach;
-    let mut fold_at = None;
-    let mut found = None;
-    for _ in 0..FOLD_HALVINGS {
-        match attempt(length) {
-            Ok(cut) => {
-                found = Some(cut);
-                break;
-            }
-            Err(e) if folds(&e) => {
-                fold_at = Some(length);
-                length = kernel::halved_length(length);
-            }
-            Err(e) => return Err(e),
-        }
+    if !(longest.is_finite() && longest > 0.0) {
+        return Ok(Reach::Missed);
     }
-    let Some(cut) = found else {
-        return Ok(Reach::Folded);
+    let mut length = if first.is_finite() && first > 0.0 && first < longest {
+        first
+    } else {
+        longest
     };
-    Ok(match (cut, fold_at) {
-        (Some(cut), _) => Reach::Cut(cut),
-        (None, None) => Reach::Missed,
-        (None, Some(mut hi)) => {
-            let mut lo = length;
-            for _ in 0..FOLD_BISECTIONS {
-                let mid = kernel::length_between(lo, hi);
-                match attempt(mid) {
-                    Ok(Some(cut)) => return Ok(Reach::Cut(cut)),
-                    Ok(None) => lo = mid,
-                    Err(_) => hi = mid,
+    // the longest strip the target missed, and the shortest one too long
+    let mut missed: Option<f64> = None;
+    let mut too_long: Option<f64> = None;
+    let mut named = false;
+    let mut halvings = 0;
+    loop {
+        match attempt(length) {
+            Ok(Some(cut)) => return Ok(Reach::Cut(cut)),
+            Ok(None) => {
+                missed = Some(length);
+                if too_long.is_some() {
+                    break;
+                }
+                if length >= longest {
+                    return Ok(Reach::Missed);
+                }
+                length = kernel::doubled_length(length).min(longest);
+            }
+            Err(e) => {
+                let largest = match classify(&e) {
+                    Refused::TooLong { largest } => largest,
+                    // a strip that fails at the length the kernel names is nearly too long
+                    Refused::Other if named => None,
+                    Refused::Other => return Err(e),
+                };
+                too_long = Some(length);
+                let floor = missed.unwrap_or(0.0);
+                match largest {
+                    Some(l) if !named && l.is_finite() && l > floor && l < length => {
+                        named = true;
+                        length = l;
+                    }
+                    _ if missed.is_some() => break,
+                    _ => {
+                        named = false;
+                        halvings += 1;
+                        if halvings > FOLD_HALVINGS {
+                            return Ok(Reach::Folded);
+                        }
+                        length = kernel::halved_length(length);
+                    }
                 }
             }
-            Reach::Folded
         }
-    })
+    }
+    let (Some(mut lo), Some(mut hi)) = (missed, too_long) else {
+        return Ok(Reach::Folded);
+    };
+    for _ in 0..FOLD_BISECTIONS {
+        let mid = kernel::length_between(lo, hi);
+        match attempt(mid) {
+            Ok(Some(cut)) => return Ok(Reach::Cut(cut)),
+            Ok(None) => lo = mid,
+            Err(_) => hi = mid,
+        }
+    }
+    Ok(Reach::Folded)
 }
 
 #[cfg(test)]
@@ -145,8 +200,42 @@ mod tests {
         }
     }
 
-    fn folds(e: &Fail) -> bool {
-        *e == Fail::Fold
+    fn folds(e: &Fail) -> Refused {
+        match e {
+            Fail::Fold => Refused::TooLong { largest: None },
+            Fail::Other => Refused::Other,
+        }
+    }
+
+    /// A strip refused from `past` long on, naming `past` as the longest that builds (a pole, a
+    /// turn), and a target `target` out along it.
+    fn named(past: f64, target: f64) -> impl FnMut(f64) -> Result<Option<f64>, Option<f64>> {
+        move |l| {
+            if l > past {
+                Err(Some(past))
+            } else {
+                Ok((l >= target).then_some(target))
+            }
+        }
+    }
+
+    #[allow(
+        clippy::ref_option,
+        reason = "the classifier's signature: `Fn(&E)` with `E` the refusal, here `Option<f64>`"
+    )]
+    fn too_long(e: &Option<f64>) -> Refused {
+        Refused::TooLong { largest: *e }
+    }
+
+    /// `attempt`, counting its calls in `count`.
+    fn counted<'a, E: 'a, A: FnMut(f64) -> Result<Option<f64>, E> + 'a>(
+        count: &'a std::cell::Cell<usize>,
+        mut attempt: A,
+    ) -> impl FnMut(f64) -> Result<Option<f64>, E> + 'a {
+        move |l| {
+            count.set(count.get() + 1);
+            attempt(l)
+        }
     }
 
     /// The cylinder strip's arc leaning 60° in folds 10 / sin 60° = 11.547 out. From 2000 long,
@@ -157,23 +246,23 @@ mod tests {
     fn a_target_short_of_the_fold_is_reached_and_one_past_it_folds() {
         let fold = 11.547_005_383_792_516; // 10 / sin 60° = 20 / sqrt 3 (ops computes no geometry: no sin here)
         assert_eq!(
-            up_to_target(2000.0, strip(fold, 4.0), folds),
+            up_to_target(2000.0, 2000.0, strip(fold, 4.0), folds),
             Ok(Reach::Cut(4.0))
         );
         assert_eq!(
-            up_to_target(2000.0, strip(fold, 10.0), folds),
+            up_to_target(2000.0, 2000.0, strip(fold, 10.0), folds),
             Ok(Reach::Cut(10.0))
         );
         assert_eq!(
-            up_to_target(2000.0, strip(fold, 14.0), folds),
+            up_to_target(2000.0, 2000.0, strip(fold, 14.0), folds),
             Ok(Reach::Folded)
         );
         assert_eq!(
-            up_to_target(2000.0, strip(f64::INFINITY, 5000.0), folds),
+            up_to_target(2000.0, 2000.0, strip(f64::INFINITY, 5000.0), folds),
             Ok(Reach::Missed)
         );
         assert_eq!(
-            up_to_target(2000.0, strip(0.0, 1.0), folds),
+            up_to_target(2000.0, 2000.0, strip(0.0, 1.0), folds),
             Ok(Reach::<f64>::Folded)
         );
     }
@@ -181,7 +270,158 @@ mod tests {
     #[test]
     fn an_error_that_is_not_a_fold_is_passed_on() {
         let failing = |_: f64| -> Result<Option<f64>, Fail> { Err(Fail::Other) };
-        assert_eq!(up_to_target(10.0, failing, folds), Err(Fail::Other));
+        assert_eq!(up_to_target(10.0, 10.0, failing, folds), Err(Fail::Other));
+        // so too from a first length short of the longest
+        let failing = |_: f64| -> Result<Option<f64>, Fail> { Err(Fail::Other) };
+        assert_eq!(up_to_target(1.0, 10.0, failing, folds), Err(Fail::Other));
+    }
+
+    /// From 1 long the target 10 out is reached by doubling: 1, 2, 4, 8 miss, 16 cuts (5 tries).
+    /// One past the longest, 2000, is missed after 1, 2, …, 1024 and 2000 (12 tries), never
+    /// built longer. A first length past the longest, or not positive, starts at the longest.
+    #[test]
+    fn a_target_past_the_first_length_is_reached_by_lengthening() {
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(1.0, 2000.0, counted(&n, strip(f64::INFINITY, 10.0)), folds);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(10.0)), 5));
+        let n = std::cell::Cell::new(0);
+        let longest = std::cell::Cell::new(0.0_f64);
+        let got = up_to_target(
+            1.0,
+            2000.0,
+            counted(&n, |l| {
+                longest.set(longest.get().max(l));
+                strip(f64::INFINITY, 5000.0)(l)
+            }),
+            folds,
+        );
+        assert_eq!(
+            (got, n.get(), longest.get()),
+            (Ok(Reach::Missed), 12, 2000.0)
+        );
+        for first in [5000.0, 0.0, -1.0, f64::NAN] {
+            let n = std::cell::Cell::new(0);
+            let got = up_to_target(
+                first,
+                2000.0,
+                counted(&n, strip(f64::INFINITY, 10.0)),
+                folds,
+            );
+            assert_eq!((got, n.get()), (Ok(Reach::Cut(10.0)), 1), "{first}");
+        }
+    }
+
+    /// Lengthened past the fold at 11.547 (naming no length): 1, 2, 4, 8 miss, 16 folds, and
+    /// the target 10 out is found by bisection between 8 and 16 (12 folds, 10 cuts); one 14 out
+    /// is past the fold: folded.
+    #[test]
+    fn a_target_lengthened_past_a_fold_is_found_between() {
+        let fold = 11.547_005_383_792_516;
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(1.0, 2000.0, counted(&n, strip(fold, 10.0)), folds);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(10.0)), 7));
+        assert_eq!(
+            up_to_target(1.0, 2000.0, strip(fold, 14.0), folds),
+            Ok(Reach::Folded)
+        );
+    }
+
+    /// A strip refused past 11.5 that names 11.5 (a pole's arc, a turn): from 2000 the target 10
+    /// out is cut at the length named (2 tries, no halving); one 14 out, missed at the length
+    /// named, is bisected for between 11.5 and 2000, every length refused, and is past what
+    /// builds (2 + 24 tries). From 1 long, lengthened to 16 and refused, the length named is
+    /// tried before any bisection (6 tries). A named length past the strip refused, or short of
+    /// one missed, is not tried: the search halves or bisects as for a fold.
+    #[test]
+    fn a_length_the_kernel_names_is_tried_once() {
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(2000.0, 2000.0, counted(&n, named(11.5, 10.0)), too_long);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(10.0)), 2));
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(2000.0, 2000.0, counted(&n, named(11.5, 14.0)), too_long);
+        assert_eq!((got, n.get()), (Ok(Reach::Folded), 2 + FOLD_BISECTIONS));
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(1.0, 2000.0, counted(&n, named(11.5, 10.0)), too_long);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(10.0)), 6));
+        // a strip that names a length past itself (3000) is halved from 2000, as a fold is
+        let past = |l: f64| -> Result<Option<f64>, Option<f64>> {
+            if l > 11.5 {
+                Err(Some(3000.0))
+            } else {
+                Ok((l >= 10.0).then_some(10.0))
+            }
+        };
+        assert_eq!(
+            up_to_target(2000.0, 2000.0, past, too_long),
+            Ok(Reach::Cut(10.0))
+        );
+    }
+
+    /// The length the kernel names is one that builds, not always the longest (one found by
+    /// halving): a strip refused past 13 that names 11.5 reaches a target 12 out, past the length
+    /// named, by bisection between 11.5 (missed) and the length refused: from 2000, 2000 and 11.5
+    /// then 1005.75, 508.625, ... 13.4419, 12.4709 (13 tries); from 1, lengthened 1 ... 16 then
+    /// 11.5, 13.75, 12.625 (8 tries).
+    #[test]
+    fn a_target_past_the_length_the_kernel_names_is_bisected_for() {
+        let under = |l: f64| -> Result<Option<f64>, Option<f64>> {
+            if l > 13.0 {
+                Err(Some(11.5))
+            } else {
+                Ok((l >= 12.0).then_some(12.0))
+            }
+        };
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(2000.0, 2000.0, counted(&n, under), too_long);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(12.0)), 13));
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(1.0, 2000.0, counted(&n, under), too_long);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(12.0)), 8));
+    }
+
+    /// A strip that fails to build at the length the kernel names (refused past 11.5, naming
+    /// 11.5, and failing at 11.5 itself: a sheet closing on itself at a full turn) is nearly too
+    /// long, as one failing in a bisection is: the target 11 out is bisected for below it. From 1:
+    /// 1, 2, 4, 8, 16, 11.5, then 9.75, 10.625, 11.0625 (9 tries); from 2000: 2000, 11.5, halved
+    /// to 5.75, then 8.625, 10.0625, 10.78125, 11.140625 (7 tries). Any other failure, at a
+    /// length the kernel did not name, is the answer (1 try).
+    #[test]
+    fn a_failure_at_the_length_the_kernel_names_is_taken_as_too_long() {
+        // Err(Some(named)): too long; Err(None): any other failure
+        let edge = |l: f64| -> Result<Option<f64>, Option<f64>> {
+            if l > 11.5 {
+                Err(Some(11.5))
+            } else if l == 11.5 {
+                Err(None)
+            } else {
+                Ok((l >= 11.0).then_some(11.0))
+            }
+        };
+        let classify = |e: &Option<f64>| match e {
+            Some(l) => Refused::TooLong { largest: Some(*l) },
+            None => Refused::Other,
+        };
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(1.0, 2000.0, counted(&n, edge), classify);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(11.0)), 9));
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(2000.0, 2000.0, counted(&n, edge), classify);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(11.0)), 7));
+        let n = std::cell::Cell::new(0);
+        let other = |_: f64| -> Result<Option<f64>, Option<f64>> { Err(None) };
+        let got = up_to_target(1.0, 2000.0, counted(&n, other), classify);
+        assert_eq!((got, n.get()), (Err(None), 1));
+    }
+
+    /// A longest length that is not a positive finite length builds nothing: the target is
+    /// missed, and no strip is tried (a NaN would otherwise double for ever).
+    #[test]
+    fn no_strip_is_tried_without_a_longest_length() {
+        for longest in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
+            let n = std::cell::Cell::new(0);
+            let got = up_to_target(1.0, longest, counted(&n, named(11.5, 10.0)), too_long);
+            assert_eq!((got, n.get()), (Ok(Reach::Missed), 0), "{longest}");
+        }
     }
 
     #[test]

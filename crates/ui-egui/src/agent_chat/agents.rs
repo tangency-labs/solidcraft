@@ -409,30 +409,32 @@ pub struct ApiPreset {
     pub base_url: &'static str,
 }
 
-/// OpenAI-compatible endpoints people use.
+/// OpenAI-compatible endpoints people use: Ollama first (the dialog opens with it), then A to Z (#35571).
 pub const OPENAI_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "Ollama", base_url: "http://localhost:11434/v1" },
-    ApiPreset { name: "LM Studio", base_url: "http://localhost:1234/v1" },
-    ApiPreset { name: "Rapid-MLX", base_url: "http://localhost:8000/v1" },
-    ApiPreset { name: "OpenClaw", base_url: "http://localhost:18789/v1" },
-    ApiPreset { name: "OpenAI", base_url: OPENAI_API_BASE },
-    ApiPreset { name: "Mistral AI", base_url: "https://api.mistral.ai/v1" },
-    ApiPreset { name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai" },
-    ApiPreset { name: "Mammouth AI", base_url: "https://api.mammouth.ai/v1" },
-    ApiPreset { name: "OpenCode Go", base_url: "https://opencode.ai/zen/go/v1" },
-    ApiPreset { name: "DeepSeek", base_url: "https://api.deepseek.com" },
-    ApiPreset { name: "Qwen", base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
-    ApiPreset { name: "Cheaper Inference", base_url: "https://api.cheaperinference.com/v1" },
-    // UnoRouter serves OpenAI-compatible chat completions and GET /v1/models (#17068).
-    ApiPreset { name: "UnoRouter", base_url: "https://api.unorouter.com/v1" },
-    ApiPreset { name: "LLMTR", base_url: "https://llmtr.com/v1" },
-    ApiPreset { name: "Morse", base_url: "https://inference.trymorse.ai/v1" },
-    ApiPreset { name: "Atlas Cloud", base_url: "https://api.atlascloud.ai/v1" },
-    ApiPreset { name: "Atlara", base_url: "https://api.atlara.ai/v1" },
-    ApiPreset { name: "bf16.ai", base_url: "https://api.bf16.ai/v1" },
     // AI/ML API lists image, video and speech models too; the picker keeps the chat ones (#20006).
     ApiPreset { name: "AI/ML API", base_url: "https://api.aimlapi.com/v1" },
+    ApiPreset { name: "Atlara", base_url: "https://api.atlara.ai/v1" },
+    ApiPreset { name: "Atlas Cloud", base_url: "https://api.atlascloud.ai/v1" },
+    ApiPreset { name: "bf16.ai", base_url: "https://api.bf16.ai/v1" },
+    ApiPreset { name: "Cheaper Inference", base_url: "https://api.cheaperinference.com/v1" },
+    ApiPreset { name: "DeepSeek", base_url: "https://api.deepseek.com" },
+    ApiPreset { name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai" },
+    ApiPreset { name: "Hopscotch", base_url: "https://api.hopscotchlabs.ai/v1" },
+    ApiPreset { name: "LLMTR", base_url: "https://llmtr.com/v1" },
+    ApiPreset { name: "LM Studio", base_url: "http://localhost:1234/v1" },
+    ApiPreset { name: "Mammouth AI", base_url: "https://api.mammouth.ai/v1" },
+    ApiPreset { name: "Mistral AI", base_url: "https://api.mistral.ai/v1" },
+    ApiPreset { name: "Morse", base_url: "https://inference.trymorse.ai/v1" },
+    ApiPreset { name: "OpenAI", base_url: OPENAI_API_BASE },
+    ApiPreset { name: "OpenClaw", base_url: "http://localhost:18789/v1" },
+    ApiPreset { name: "OpenCode Go", base_url: "https://opencode.ai/zen/go/v1" },
     ApiPreset { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1" },
+    ApiPreset { name: "Qwen", base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
+    ApiPreset { name: "Rapid-MLX", base_url: "http://localhost:8000/v1" },
+    // UnoRouter serves OpenAI-compatible chat completions and GET /v1/models (#17068).
+    ApiPreset { name: "UnoRouter", base_url: "https://api.unorouter.com/v1" },
+    ApiPreset { name: "Verda", base_url: "https://inference.verda.com/v1" },
 ];
 
 /// Anthropic-compatible endpoints people use. The base URL is the one their documentation calls
@@ -633,6 +635,15 @@ mod tests {
         );
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Atlara" && p.base_url == "https://api.atlara.ai/v1" && key_safe_for(p.base_url)));
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "bf16.ai" && p.base_url == "https://api.bf16.ai/v1" && key_safe_for(p.base_url)));
+        assert!(
+            presets(Protocol::OpenAi)
+                .iter()
+                .any(|p| p.name == "Hopscotch" && p.base_url == "https://api.hopscotchlabs.ai/v1" && key_safe_for(p.base_url))
+        );
+        assert!(
+            presets(Protocol::OpenAi).iter().any(|p| p.name == "Verda" && p.base_url == "https://inference.verda.com/v1" && key_safe_for(p.base_url))
+        );
+        assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "Verda"));
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
             && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -644,12 +655,11 @@ mod tests {
                 .any(|p| p.name == "UnoRouter" && p.base_url == "https://api.unorouter.com/v1" && key_safe_for(p.base_url))
         );
         assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "UnoRouter"), "this preset uses OpenAI-compatible chat completions");
-        // #20006: AI/ML API, OpenAI-compatible over HTTPS, just before OpenRouter.
+        // #20006: AI/ML API, OpenAI-compatible over HTTPS.
         let at = |name: &str| OPENAI_PRESETS.iter().position(|p| p.name == name);
         let aimlapi = at("AI/ML API").expect("AI/ML API preset");
         assert_eq!(OPENAI_PRESETS[aimlapi].base_url, "https://api.aimlapi.com/v1");
         assert!(key_safe_for(OPENAI_PRESETS[aimlapi].base_url));
-        assert_eq!(Some(aimlapi + 1), at("OpenRouter"));
         assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "AI/ML API"));
         assert!(presets(Protocol::Anthropic).iter().any(|p| p.base_url == "https://api.anthropic.com/v1"));
         for name in ["DeepSeek", "Qwen"] {
@@ -664,7 +674,8 @@ mod tests {
     #[test]
     fn ollama_stays_the_first_preset_and_every_preset_can_take_a_key() {
         assert_eq!(OPENAI_PRESETS.first().map(|p| p.name), Some("Ollama"));
-        assert_eq!(OPENAI_PRESETS.last().map(|p| p.name), Some("OpenRouter"));
+        let rest: Vec<String> = OPENAI_PRESETS[1..].iter().map(|p| p.name.to_lowercase()).collect();
+        assert!(rest.windows(2).all(|w| w[0] < w[1]), "the presets after Ollama are listed A to Z (#35571): {rest:?}");
         assert!(OPENAI_PRESETS.iter().any(|p| p.name == "OpenClaw"));
         for preset in OPENAI_PRESETS.iter().chain(ANTHROPIC_PRESETS) {
             assert_eq!(normalize_url(preset.base_url).as_deref(), Ok(preset.base_url), "{}", preset.name);

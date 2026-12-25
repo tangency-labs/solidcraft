@@ -224,6 +224,18 @@ fn a_held_sheets_sketch_and_fill_are_out_of_date_by_their_kinds() {
     run(&mut s, "drawing.set", json!({"updates": "deferred"}));
     run(&mut s, "drawing.update", json!({}));
     assert!(of_kind(&checked(&mut s, json!({})), "out_of_date").is_empty());
+    // The check beside the window runs on a copy: it too finds an unchanged sketch and fill up to date.
+    let beside = checked(&mut s.scratch_as_shown(), json!({}));
+    assert!(of_kind(&beside, "out_of_date").is_empty(), "{beside}");
+    // Once the drawing has been closed for a model change and opened again, the copy still answers as
+    // the window does.
+    with_the_model(&mut s, |s| {
+        run(s, "body.rename", json!({"body": "Plate", "name": "Base plate"}));
+    });
+    let window = checked(&mut s, json!({}));
+    let beside = checked(&mut s.scratch_as_shown(), json!({}));
+    assert!(of_kind(&window, "out_of_date").contains(&named("view", &json!(ids::encode(view)))), "{window}");
+    assert_eq!(of_kind(&beside, "out_of_date"), of_kind(&window, "out_of_date"), "{beside}");
     with_the_model(&mut s, |s| {
         run(s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new"}));
     });
@@ -521,13 +533,15 @@ fn each_status_gives_its_kind() {
         label: None,
         hatches: Vec::new(),
         records: None,
+        left_out: None,
     };
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
-    assert!(
-        view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new(), records: None })
-            .is_none()
-    );
+    assert!(view_finding(7, &ViewState { status: ViewStatus::Drawn, ..failed.clone() }).is_none());
+    // A drawn view that leaves its perforations' holes out (#38911) says so.
+    let left_out = ViewState { status: ViewStatus::Drawn, left_out: Some("40 holes".into()), ..failed };
+    let finding = view_finding(7, &left_out).unwrap();
+    assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "40 holes", object_of(CheckedKind::View, 9)));
     // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
     let table = |drawn, failed, why: &str| TableState { table: 4, drawn, failed, why: Some(why.into()) };
     for left_out in [table(false, true, "its parts list is gone"), table(false, false, "too many records")] {
@@ -845,6 +859,57 @@ fn an_automatic_view_label_crossing_the_frame_names_its_view() {
     assert_eq!(of_kind(&checked(&mut s, json!({})), "outside_sheet"), [named("view_label", &view)]);
 }
 
+#[test]
+fn a_detail_outline_in_the_margin_is_not_an_automatic_view_label_finding() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let parent = ids::encode(front);
+    let detail = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": parent, "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    )["view"]
+        .clone();
+    let detail_id = id(&detail);
+    let boxes = |s: &mut Session| {
+        let drawing = s.drawing(CHECK).unwrap().clone();
+        let scene = crate::drawing_scene::as_shown(s, &drawing, sheet).unwrap();
+        let mut objects = scene.objects.iter().filter(|item| item.kind == ObjectKind::ViewLabel && item.object == detail_id);
+        let outline = objects.clone().find_map(|item| item.boundary_mm).unwrap();
+        let text = objects.find(|item| item.boundary_mm.is_none()).unwrap().bounds_mm;
+        (outline, text)
+    };
+    let drawing = s.drawing(CHECK).unwrap();
+    let record = crate::drawing_view::sheet(drawing, sheet, CHECK).unwrap();
+    let room = Room::on(record, CHECK).unwrap();
+    let paper_top = record.sheet.size_mm().unwrap().y;
+    let parent_centre = drawing.view_centre(front).unwrap();
+    assert!(drawing.view(detail_id).unwrap().label.as_ref().unwrap().offset.is_none());
+    let (outline, _) = boxes(&mut s);
+    let detail_label = named("view_label", &detail);
+    let findings = |s: &mut Session| {
+        of_kind(&checked(s, json!({"sheet": ids::encode(sheet)})), "outside_sheet")
+            .into_iter()
+            .filter(|finding| finding == &detail_label)
+            .collect::<Vec<_>>()
+    };
+
+    // Move the mark with its parent. The detail and its automatic text stay where they are.
+    let into_margin = parent_centre.y + room.space.max.y + 1.0 - outline.max.y;
+    run(&mut s, "drawing.view.edit", json!({"view": parent, "set": {"place": {"at": [parent_centre.x, into_margin]}}}));
+    let (mark, label) = boxes(&mut s);
+    assert!(mark.max.y > room.space.max.y && mark.max.y < paper_top, "{mark:?}");
+    assert!(room.holds(&label), "{label:?}");
+    assert!(findings(&mut s).is_empty());
+
+    // The existing paper-edge rule still applies to the very same mark.
+    let off_paper = into_margin + paper_top + 1.0 - mark.max.y;
+    run(&mut s, "drawing.view.edit", json!({"view": parent, "set": {"place": {"at": [parent_centre.x, off_paper]}}}));
+    let (mark, label) = boxes(&mut s);
+    assert!(mark.max.y > paper_top, "{mark:?}");
+    assert!(room.holds(&label), "{label:?}");
+    assert_eq!(findings(&mut s), [detail_label]);
+}
+
 /// The check changes nothing: the design and the undo steps are as they were. Its answer is the
 /// same twice, the first time with a font search that nothing else asked (the typed letters are
 /// Tibetan, in no other test), and the same from a fresh session with nothing cached.
@@ -1041,7 +1106,7 @@ fn suppressed_and_rolled_back_features_are_not_applicable() {
 fn imported_and_aligned_faces_are_named_from_exact_history() {
     let mut source = Session::default();
     run(&mut source, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
-    let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::Step, "Plate").unwrap();
+    let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::STEP, "Plate").unwrap();
     let imported = solidcraft_io::step_import_feature(&step, "plate.step").unwrap();
     let mut doc = solidcraft_doc::Document::new("Imported plate");
     let import = doc.add_feature(imported.kind, None).unwrap();
@@ -1396,4 +1461,39 @@ fn a_note_is_checked_where_its_alignment_puts_it() {
     run(&mut s, "drawing.note.edit", json!({"note": note, "set": {"align": "left", "at": [560, 60]}}));
     let reply = checked(&mut s, json!({}));
     assert_eq!(of_kind(&reply, "outside_sheet"), [named("note", &note)], "{reply}");
+}
+
+/// A check made on a copy beside the window hands back what it drew: the next one draws nothing,
+/// a changed view is the only one drawn again, and a new dimension draws none. The counts are of
+/// views drawn on this thread; the copy's answer is the session's own.
+#[test]
+fn a_check_on_a_copy_draws_only_the_views_that_changed() {
+    use crate::drawing_scene::built_views;
+    let (mut s, _) = plate();
+    let (sheet, front) = drawn(&mut s);
+    // A second view of its own, so rescaling the first leaves it as it was.
+    run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [300, 200]}));
+    s.drawing_scenes = Default::default();
+    // The check the window makes: on a copy, whose drawn views the session then keeps.
+    let beside = |s: &mut Session| {
+        let mut copy = s.scratch_as_shown();
+        built_views::take();
+        let reply = checked(&mut copy, json!({}));
+        let drawn = built_views::take();
+        s.take_drawing_read(copy);
+        (reply, drawn)
+    };
+    let (first, drawn_first) = beside(&mut s);
+    assert_eq!(drawn_first, 2, "{first}");
+    let (again, drawn_again) = beside(&mut s);
+    assert_eq!((drawn_again, &again), (0, &first), "an unchanged drawing draws nothing");
+    built_views::take();
+    assert_eq!(checked(&mut s, json!({})), first);
+    assert_eq!(built_views::take(), 0, "nor does the session's own check");
+
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:2"}}));
+    assert_eq!(beside(&mut s).1, 1, "only the view rescaled");
+
+    length(&mut s, front, [50.0, 0.0, 0.0]);
+    assert_eq!(beside(&mut s).1, 0, "a dimension draws no view");
 }
