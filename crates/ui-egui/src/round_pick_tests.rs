@@ -330,7 +330,8 @@ fn point_field(h: &mut Harness, cmd: &str, label: &str) -> usize {
 
 /// The pick `hit` gives the active field, after the pointer went over `over`, which wakes the
 /// snap points of that edge as it does in the view: there only what the field takes is the hover,
-/// and a point of the edge that didn't wake is not there to be picked.
+/// a point of the edge that didn't wake is not there to be picked, and one that did is picked
+/// exactly where it woke.
 fn point_pick(h: &mut Harness, over: Option<&Sel>, hit: &Hit) -> Option<Sel> {
     let takes = |h: &Harness, hit: &Hit| h.app.dialog.as_ref().unwrap().candidate(&h.app.session, hit);
     if let Some(edge) = over {
@@ -338,10 +339,9 @@ fn point_pick(h: &mut Harness, over: Option<&Sel>, hit: &Hit) -> Option<Sel> {
         h.app.viewport.woken = Default::default();
         h.app.viewport.hover = takes(h, &edge).map(|_| edge.clone());
         crate::snap_wake::update(&mut h.app, &[edge], false, None);
-        if let Hit::Vertex { point, .. } = hit
-            && !h.app.viewport.woken.points.iter().any(|p| p.at.dist(*point) < 1e-6)
-        {
-            return None;
+        if let Hit::Vertex { body, point } = hit {
+            let at = h.app.viewport.woken.points.iter().map(|p| p.at).find(|at| at.dist(*point) < 1e-6)?;
+            return takes(h, &Hit::Vertex { body: body.clone(), point: at });
         }
     }
     takes(h, hit)
