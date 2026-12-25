@@ -4249,7 +4249,7 @@ fn a_leaning_rods_flat_cone_ends_pass_the_check() {
 /// #40642: that disc's top drawn as two lines in a row, turned by a quarter. Pieces that each rise by
 /// more than the tolerance sweep one cone, as steeper ones do in 0.72.0 (five faces: bottom, wall, top
 /// and the two cut faces); a short inner piece that rises by less sweeps a plane beside the cone, no
-/// more than the tolerance off it. All were refused.
+/// more than the tolerance off it. All but the dip of 8e-5 were refused.
 #[test]
 fn a_dipped_top_drawn_in_pieces_is_revolved_by_a_part_turn() {
     for (at, dip, faces, within) in [
