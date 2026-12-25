@@ -442,6 +442,11 @@ pub enum BooleanFailure {
         in_other: bool,
         /// Whether the merge had deleted every face of the primary B-rep.
         result_empty: bool,
+        /// The loop is closed, but round one piece of the cut only, and the finished result is
+        /// wrong at this point in model space: a separate piece was kept or dropped whole that
+        /// should not be (tangency-labs/solidcraft#39067). It has its own message. `None` for a
+        /// loop left open.
+        misplaced: Option<Point3>,
     },
     /// A shell vertex of one operand classifies to no region of the other: it lies on the
     /// other's boundary (a face, an edge or a vertex) or the classification found nothing.
@@ -717,6 +722,16 @@ impl core::fmt::Display for BooleanFailure {
             Self::EdgeListLimit { limit } => write!(
                 f,
                 "the edges split off exceed the bound of {limit} edges on an edge list"
+            ),
+            Self::LoopLeftOpenAcrossCut {
+                misplaced: Some(at),
+                ..
+            } => write!(
+                f,
+                "a separate piece of one body was put on the wrong side of the other, at \
+                 ({:.4}, {:.4}, {:.4}): the result would keep or lose it whole. Move one of the \
+                 bodies very slightly and try again",
+                at.x, at.y, at.z
             ),
             Self::EdgeMergeOverreaches { .. } | Self::LoopLeftOpenAcrossCut { .. } => {
                 f.write_str(Self::LOOP_LEFT_OPEN)

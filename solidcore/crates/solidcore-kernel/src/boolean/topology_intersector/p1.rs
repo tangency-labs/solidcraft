@@ -5498,12 +5498,23 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
         });
         geometry.set_editing_enabled(brep2, old_edit)?;
 
-        let Some(solutions) = ignore_soft(solved)? else {
+        let Some(mut solutions) = ignore_soft(solved)? else {
             continue; // No intersections for this edge.
         };
         if solutions.is_empty() {
             continue; // No ints for this Edge.
         }
+
+        // Not upstream (solidcraft#31615): two open edges tangent at a shared end touch there
+        // and share no stretch.
+        super::edge_touch::touches_not_stretches(
+            k,
+            geometry,
+            curve,
+            &interval,
+            tolerance,
+            &mut solutions,
+        )?;
 
         // Construct first CurveClassification for all of pEdge.
         let mut crv_class1 = new_curve_classification(k, curve, &interval, None, tolerance)?;
