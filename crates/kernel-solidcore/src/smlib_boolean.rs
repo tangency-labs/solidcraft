@@ -145,9 +145,23 @@ mod smlib {
     /// How many points of each operand's faces [`agrees`] takes, at most.
     const HELD_AGAINST: usize = 512;
 
+    /// Which of `points` lie within `reach` of a face of `body`.
+    fn within(body: &Body, points: &[[f64; 3]], reach: f64) -> Result<Vec<bool>> {
+        let form = body.ops_body_result("distance to faces", || KernelError::Invalid("distance to faces: a mesh body".into()))?;
+        let (ops, order) = &*form;
+        let faces = ops.face_distances_within(order, points, reach).map_err(|e| crate::body::ops_failure("distance to faces", e))?;
+        Ok((0..points.len()).map(|i| faces.iter().any(|f| f.get(i).copied().flatten().is_some_and(|d| d <= reach))).collect())
+    }
+
+    /// How far one vertex for two crossings can move the result's walls, in mm, at most: the crossings
+    /// it holds are up to 0.01 mm apart.
+    const MOVED: f64 = 0.02;
+
     /// Whether `made`, `a` op `b` done with one vertex for two crossings, is right at points spread
     /// over the faces of `a` and `b` ([`refuted`]): held so, two edges can close a wrong piece that
-    /// passes the check. `false` where the points cannot be had, `true` for stopped work.
+    /// passes the check. A point within [`MOVED`] of both bodies' faces says nothing: the result's own
+    /// wall can run past it on either side there. `false` where the points cannot be had, `true` for
+    /// stopped work.
     fn agrees(a: &Body, b: &Body, op: BoolOp, made: std::result::Result<Option<&Body>, &KernelError>) -> bool {
         let made = match made {
             Ok(made) => made,
@@ -159,7 +173,8 @@ mod smlib {
                 // (a spacing this small is coarsened to give the most points allowed)
                 points.extend(body.area_samples(1e-3, HELD_AGAINST)?.points.into_iter().map(|p| p.point));
             }
-            Ok(points)
+            let (by_a, by_b) = (within(a, &points, MOVED)?, within(b, &points, MOVED)?);
+            Ok(points.into_iter().zip(by_a.into_iter().zip(by_b)).filter(|(_, (a, b))| !(*a && *b)).map(|(p, _)| p).collect())
         };
         match points() {
             Ok(points) => refuted(a, b, op, made, &points).is_none_or(|e| stopped(&e)),
