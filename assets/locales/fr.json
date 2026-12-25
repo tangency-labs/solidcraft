@@ -6830,7 +6830,7 @@
   "sketch.hint.break": "Scinder : cliquez sur une courbe à l’endroit où elle doit être divisée",
   "sketch.hint.brush_3d": "Survolez un corps ou un trait pour définir la profondeur. Échap pour terminer.",
   "sketch.hint.circle.center": "Cercle : cliquez sur le centre, puis sur un point du cercle",
-  "sketch.hint.constraint.fix": "Fixe : choisissez les entités d’esquisse à fixer sur place",
+  "sketch.hint.constraint.fix": "Fixe : choisissez les entités d’esquisse à fixer sur place, ou tracez un cadre autour d’elles",
   "sketch.hint.constraint.generic": "Contrainte : sélectionnez les entités d’esquisse",
   "sketch.hint.constraint.horizontal": "Horizontale : choisissez une ligne, deux points, ou un point et une ligne ; maintenez Maj pour choisir le milieu d’une ligne",
   "sketch.hint.constraint.horizontal_vertical": "Horizontal/Vertical : sélectionnez une ligne, deux points, ou un point et une ligne ; maintenez Maj pour sélectionner le milieu d’une ligne",

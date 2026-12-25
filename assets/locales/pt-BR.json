@@ -6874,7 +6874,7 @@
   "sketch.hint.break": "Quebrar: clique na peça de uma curva para separá-la",
   "sketch.hint.brush_3d": "Passe o mouse sobre um corpo ou traço para definir a profundidade. Esc para finalizar.",
   "sketch.hint.circle.center": "Círculo: clique no centro e depois em um ponto do círculo",
-  "sketch.hint.constraint.fix": "Fixar: escolha as entidades do esboço para fixar no lugar",
+  "sketch.hint.constraint.fix": "Fixar: escolha as entidades do esboço para fixar no lugar ou arraste uma caixa em volta delas",
   "sketch.hint.constraint.generic": "Restrição: escolha as entidades do esboço; uma aresta ou vértice do modelo é projetada no esboço",
   "sketch.hint.constraint.horizontal": "Horizontal: escolha uma linha, dois pontos, ou um ponto e uma linha; segure Shift para escolher o ponto médio de uma linha",
   "sketch.hint.constraint.horizontal_vertical": "Horizontal/Vertical: escolha uma linha, dois pontos, ou um ponto e uma linha; segure Shift para escolher o ponto médio de uma linha",

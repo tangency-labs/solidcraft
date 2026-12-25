@@ -6830,7 +6830,7 @@
   "sketch.hint.break": "Break: click the piece of a curve to split off",
   "sketch.hint.brush_3d": "Hover over a body or stroke to set depth. Esc to finish.",
   "sketch.hint.circle.center": "Circle: click the center, then a point on the circle",
-  "sketch.hint.constraint.fix": "Fix: pick the sketch entities to fix in place",
+  "sketch.hint.constraint.fix": "Fix: pick the sketch entities to fix in place, or drag a box around them",
   "sketch.hint.constraint.generic": "Constraint: pick sketch entities; a model edge or vertex is projected into the sketch",
   "sketch.hint.constraint.horizontal": "Horizontal: pick a line, two points, or a point and a line; hold Shift to pick a line midpoint",
   "sketch.hint.constraint.horizontal_vertical": "Horizontal/Vertical: pick a line, two points, or a point and a line; hold Shift to pick a line midpoint",

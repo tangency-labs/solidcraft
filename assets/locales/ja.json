@@ -6830,7 +6830,7 @@
   "sketch.hint.break": "分割: 曲線のうち切り離す部分をクリックします",
   "sketch.hint.brush_3d": "ボディまたはストロークにポインターを合わせて奥行きを設定します。Esc で終了します。",
   "sketch.hint.circle.center": "円: 中心をクリックし、次に円周上の点をクリックします",
-  "sketch.hint.constraint.fix": "固定: 固定するスケッチ要素を選択",
+  "sketch.hint.constraint.fix": "固定: 固定するスケッチ要素を選択するか、ドラッグして枠で囲む",
   "sketch.hint.constraint.generic": "拘束: スケッチのエンティティを選択します（モデルのエッジや頂点はスケッチに投影されます）",
   "sketch.hint.constraint.horizontal": "水平: 線分、2 点、または点と線分を選択します。Shift を押すと線分の中点を選択できます",
   "sketch.hint.constraint.horizontal_vertical": "水平/垂直: 線分、2 点、または点と線分を選択します。Shift を押すと線分の中点を選択できます",
