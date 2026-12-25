@@ -8,7 +8,7 @@
 use solidcraft_kernel::api::record::Vec3;
 #[cfg(feature = "mesh-convert")]
 pub use solidcraft_kernel::mesh_fit::{ConvertedMesh, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport as RepairReport, SourceMesh};
-pub use solidcraft_kernel::mesh_fit::{FACE_ORDER_VERSION, ReconstructionKind};
+pub use solidcraft_kernel::mesh_fit::{FACE_ORDER_VERSION, ReconstructionKind, UnitedPlaces};
 
 #[cfg(feature = "mesh-convert")]
 /// Convert a source triangle mesh within the length tolerance, retaining its facets when

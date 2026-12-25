@@ -225,7 +225,9 @@ fn exported(fitted: KernelReconstruction) -> Result<MeshReconstruction> {
                     list.push(number);
                 }
             }
-            numbers.iter_mut().for_each(|list| list.sort_unstable());
+            for list in &mut numbers {
+                list.sort_unstable();
+            }
             Some(UnitedPlaces {
                 kind,
                 places: numbers,

@@ -245,6 +245,7 @@ use serde_json::Value;
 mod stream;
 pub(crate) use stream::{deserialize_features, validate_columns_list, validate_profile_selection, validate_rules_list};
 
+use crate::document::UnitedFaces;
 use crate::{DocError, Document, Result};
 
 pub use solidcraft_format::{Alias, Newer};
@@ -692,6 +693,7 @@ pub fn read(s: &str) -> Result<Document> {
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        mark_united_faces(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -707,6 +709,7 @@ pub fn read(s: &str) -> Result<Document> {
     let (version, applied) = DESIGN.take_version(&mut v)?;
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     mark_piece_names(&mut d, version, applied.as_deref());
+    mark_united_faces(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1025,6 +1028,25 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     if before(PIECES_NAMED) {
         d.pieces_named_before = true;
         d.pieces_never_asked = !before(PIECES_STORED);
+    }
+}
+
+/// The change since which the faces of a mesh's united parts have names of their own.
+const UNITED_FACES_NAMED: &str = "mesh-united-facet-numbers";
+/// The format of 0.72.0, the first release that united a mesh's parts (#37394).
+const PARTS_UNITED: u32 = 101;
+
+/// Tell each mesh conversion of an older design what its names count where parts are united now:
+/// a step cannot, as it does not see which format the design had.
+fn mark_united_faces(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, UNITED_FACES_NAMED) {
+        return;
+    }
+    let saved = if version < PARTS_UNITED { UnitedFaces::Facets } else { UnitedFaces::Places };
+    for f in &mut d.features {
+        if let crate::FeatureKind::MeshConvert { united_faces, .. } = &mut f.kind {
+            *united_faces = Some(saved);
+        }
     }
 }
 

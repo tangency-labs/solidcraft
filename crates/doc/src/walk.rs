@@ -166,6 +166,7 @@ impl Walk for crate::dogbone::DogboneSide {}
 impl Walk for crate::document::TabSlotRelief {}
 impl Walk for crate::document::MeshData {}
 impl Walk for crate::document::MeshConvertMethod {}
+impl Walk for crate::document::UnitedFaces {}
 impl Walk for crate::document::RevolveConvention {}
 impl Walk for crate::document::LoftTip {}
 // A loft connector names the sections' own curves and edges, and holds no expression.

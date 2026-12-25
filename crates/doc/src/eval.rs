@@ -31,7 +31,7 @@ use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
 
 use crate::drawing::cutting_line::CuttingLine;
 use crate::expr::{self, Kind, Value};
-use crate::lineage::Traced;
+use crate::lineage::{MeshFaces, Traced};
 use crate::{
     AxisRef, DocError, Document, Feature, FeatureId, FeatureKind, HoleKind, Operation, PatternAddress, PatternKind, PatternMarker, PatternMember,
     PatternMemberIdentity, PatternMemberKey, PatternStep, PlaneRef, PlaneTrimPiece, ProfileSel, Result, ScaleAbout,
@@ -36854,57 +36854,40 @@ fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>
 /// A build without `mesh-convert` (the kernel stub build) has no Standard method; Reconstruct
 /// stays.
 #[cfg(not(feature = "mesh-convert"))]
-fn reconstruct_mesh(
-    _: &[Vec3],
-    _: &[[u32; 3]],
-    _: f64,
-) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, Vec<Vec<u32>>, bool)> {
+fn reconstruct_mesh(_: &[Vec3], _: &[[u32; 3]], _: f64) -> Result<(Body, MeshFaces, bool)> {
     Err(DocError::Invalid("Convert Mesh's Standard method is not available in this build; the Reconstruct method is".into()))
 }
 
 #[cfg(feature = "mesh-convert")]
-fn reconstruct_mesh(
-    positions: &[Vec3],
-    triangles: &[[u32; 3]],
-    tolerance: f64,
-) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, Vec<Vec<u32>>, bool)> {
+fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<(Body, MeshFaces, bool)> {
     let result = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_mesh(positions, triangles, tolerance)
         .map_err(|error| DocError::Invalid(error.to_string()))?;
-    Ok((converted_body(result.body)?, result.numbered, result.face_numbers, result.overlapping))
+    let faces = MeshFaces { numbered: result.numbered, numbers: result.face_numbers, united: result.united };
+    Ok((converted_body(result.body)?, faces, result.overlapping))
 }
 
 /// A mesh's corners and its triangles over them.
 type MeshRef<'a> = (&'a [Vec3], &'a [[u32; 3]]);
 
-/// The numbers of each face of a converted mesh, by which it is named.
-type FaceNumbers = Vec<Vec<u32>>;
-
 /// [`reconstruct_mesh`] for the Repair option: the mesh `repaired` made of `given`, converted, or
 /// `given` where the repaired one is refused for its open edges. Gives the mesh the solid is made
 /// of, which its faces are named after, and whether its parts may still run through each other.
 #[cfg(feature = "mesh-convert")]
-fn reconstruct_repaired_mesh<'a>(
-    repaired: MeshRef<'a>,
-    given: MeshRef<'a>,
-    tolerance: f64,
-) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, FaceNumbers, MeshRef<'a>, bool)> {
+fn reconstruct_repaired_mesh<'a>(repaired: MeshRef<'a>, given: MeshRef<'a>, tolerance: f64) -> Result<(Body, MeshFaces, MeshRef<'a>, bool)> {
     use solidcraft_feature_mesh_fit::ops::mesh::{ConvertedMesh, reconstruct_repaired_mesh};
     let (result, converted) = reconstruct_repaired_mesh(repaired, given, tolerance).map_err(|error| DocError::Invalid(error.to_string()))?;
     let source = match converted {
         ConvertedMesh::Repaired => repaired,
         ConvertedMesh::Given => given,
     };
-    Ok((converted_body(result.body)?, result.numbered, result.face_numbers, source, result.overlapping))
+    let faces = MeshFaces { numbered: result.numbered, numbers: result.face_numbers, united: result.united };
+    Ok((converted_body(result.body)?, faces, source, result.overlapping))
 }
 
 /// A build without `mesh-convert` (the kernel stub build) has no Standard method.
 #[cfg(not(feature = "mesh-convert"))]
-fn reconstruct_repaired_mesh<'a>(
-    repaired: MeshRef<'a>,
-    _: MeshRef<'a>,
-    tolerance: f64,
-) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, FaceNumbers, MeshRef<'a>, bool)> {
-    reconstruct_mesh(repaired.0, repaired.1, tolerance).map(|(body, kind, numbers, overlapping)| (body, kind, numbers, repaired, overlapping))
+fn reconstruct_repaired_mesh<'a>(repaired: MeshRef<'a>, _: MeshRef<'a>, tolerance: f64) -> Result<(Body, MeshFaces, MeshRef<'a>, bool)> {
+    reconstruct_mesh(repaired.0, repaired.1, tolerance).map(|(body, faces, overlapping)| (body, faces, repaired, overlapping))
 }
 
 /// The body of the record Convert Mesh built: checked as the kernel checks a record it built,
@@ -39866,7 +39849,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance, method, repair } => {
+        FeatureKind::MeshConvert { body, tolerance, method, repair, united_faces } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -39908,17 +39891,17 @@ fn eval_feature_kind(
             };
             let converted = match method {
                 crate::MeshConvertMethod::Standard => {
-                    let (converted, kind, numbers, (positions, triangles), overlapping) = if *repair {
+                    let (converted, faces, (positions, triangles), overlapping) = if *repair {
                         reconstruct_repaired_mesh((positions, triangles), given, tolerance)?
                     } else {
-                        let (converted, kind, numbers, overlapping) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
-                        (converted, kind, numbers, given, overlapping)
+                        let (converted, faces, overlapping) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
+                        (converted, faces, given, overlapping)
                     };
                     if overlapping {
                         *warning = Some(PARTS_MAY_OVERLAP.into());
                     }
                     let converted = converted.with_color(source.body.color());
-                    crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind, &numbers)
+                    crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, &faces, *united_faces)
                 }
                 crate::MeshConvertMethod::Reconstruct => {
                     let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance).map_err(DocError::from).map_err(open_hint)?;

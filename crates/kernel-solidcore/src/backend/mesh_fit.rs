@@ -6,7 +6,7 @@ use solidcore_ops::mesh_fit;
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::MeshFit;
 use solidcraft_kernel_api::mesh_fit::{
-    ConvertedMesh, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, ReconstructionKind, SourceMesh,
+    ConvertedMesh, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, ReconstructionKind, SourceMesh, UnitedPlaces,
 };
 
 use super::Solidcore;
@@ -34,6 +34,7 @@ fn fitted(solid: mesh_fit::MeshReconstruction) -> MeshReconstruction {
         body: solid.body,
         face_numbers: solid.face_numbers,
         overlapping: solid.overlapping,
+        united: solid.united.map(|united| UnitedPlaces { kind: kind(united.kind), places: united.places }),
     }
 }
 
