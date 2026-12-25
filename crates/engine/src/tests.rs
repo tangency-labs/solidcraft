@@ -12700,7 +12700,8 @@ fn sketches_tangent_to_a_spline_saved_by_0_72_0_are_named_when_they_move() {
     let window = || Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
 
     let mut opened = window();
-    run(&mut opened, "doc.open", json!({"path": path}));
+    let reply = run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(!reply["warnings"].to_string().contains("came out"), "nothing is rebuilt yet: {reply}");
     let (loose, saved) = (centre(&opened, "Loose"), pin(&opened));
     assert!(miss(&opened, "Loose", 0.0) > 0.4 && miss(&opened, "Pin Sketch", 100.0) > 0.4, "shown as 0.72.0 saved it");
     named(&opened.settle_recheck(true));
