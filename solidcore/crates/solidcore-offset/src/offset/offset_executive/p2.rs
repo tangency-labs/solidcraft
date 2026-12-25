@@ -3340,6 +3340,7 @@ impl OffsetExecutive {
             // MakeManifold exists in p5, but its remaining metadata/topology
             // adapters must still propagate Unported even though native ignores
             // ordinary errors. Do not turn that partial path into empty success.
+            let before_extraction = bp1::num_faces(&result);
             let manifold_ok = if has_winding {
                 // On the breakthrough winding path, propagate every `make_manifold` error
                 // (empty material selection as `NoRegionsToKeepGiven`, or any extraction
@@ -3398,9 +3399,15 @@ impl OffsetExecutive {
             // of a body with a ball's zone in a round: where the round's corner stands on the
             // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
             // the sliver, and the difference gave the body back unhollowed.
+            // A closed inset can also lose its open main skin while small regions
+            // between crossing walls close. A nonempty result alone cannot tell.
+            let lost_faces = self.shell_cavity
+                && self.shell_faces().is_empty()
+                && bp1::num_faces(&result) < before_extraction;
             if (self.rebuilt_with_seam
                 || (self.inset()
-                    && (!self.round_ends.faces.is_empty()
+                    && (lost_faces
+                        || !self.round_ends.faces.is_empty()
                         || super::cavity::has_ball_zone(original)?)))
                 && manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset

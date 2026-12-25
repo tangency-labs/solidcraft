@@ -25595,3 +25595,101 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// The inset of a convex intersection is the intersection of the insets. At the height
+/// where the inset disc just contains the rectangle, each upright spherical strip splits
+/// into two faces, leaving a short edge between the sides. Integrate the exact sections
+/// on either side of that change.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_closed_shell_keeps_the_ball_trimmed_cavity_as_the_sides_meet() {
+    all_fixes();
+    let mut failures = Vec::new();
+    for (half, radius, walls) in [
+        (
+            [20.0, 28.9, 9.2],
+            34.67,
+            &[
+                1.218, 1.21878, 1.218782, 1.218785, 1.21879, 1.2188, 1.21885, 1.219, 1.2195,
+                1.2199, 1.22, 1.2201, 1.2205,
+            ][..],
+        ),
+        (
+            [15.0, 25.0, 8.0],
+            28.6,
+            &[
+                1.5045, 1.50454, 1.50455, 1.50456, 1.50458, 1.5046, 1.505, 1.506,
+            ][..],
+        ),
+        ([0.2, 0.289, 0.092], 0.3467, &[0.0122][..]),
+        (
+            [2000.0, 2890.0, 920.0],
+            3467.0,
+            &[121.8, 121.9, 122.0, 122.05, 122.5, 125.0][..],
+        ),
+    ] {
+        let block = make_box(half.map(|x: f64| -x), half.map(|x| 2.0 * x)).unwrap();
+        let ball = make_sphere([0.0; 3], radius).unwrap();
+        let body = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let record = body.to_record().unwrap().0;
+        let inside = |w: f64| {
+            let [a, b, c] = half.map(|x| x - w);
+            let r = radius - w;
+            let h = (r * r - a * a - b * b).max(0.0).sqrt();
+            let v = 8.0 * a * b * h
+                + 2.0 * integral(h, c, |z| rectangle_in_disc((r * r - z * z).sqrt(), a, b));
+            (v, if h > 0.0 { 14 } else { 10 })
+        };
+        let (outer, outside_faces) = inside(0.0);
+        for &w in walls {
+            let (b, o) = Body::from_record(&record, true).unwrap();
+            let (cavity, inner_faces) = inside(w);
+            let want = (outer - cavity, outside_faces + inner_faces);
+            let result = shell_with(&b, &o, &[], -w, Contract::Closed);
+            // Just outside the sphere the line misses it by less than the
+            // model tolerance. Only a named touch is an admissible refusal.
+            if matches!(result, Err(Error::WallsTouch)) && matches!(w, 1.21878 | 1.50454) {
+                continue;
+            }
+            let result = result.map(|()| {
+                let check = b.check(crate::CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "R {radius} wall {w}: {check}");
+                (b.volume(1e-10).unwrap(), b.counts().unwrap()[0])
+            });
+            match result {
+                Ok((v, n)) if rel(v, want.0) < 1e-9 && n == want.1 => b.check_solid().unwrap(),
+                got => failures.push(format!("R {radius} wall {w}: {got:?}, want {want:?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The taller box joins the two corner patches on each long side over the
+/// middle of the side. On that single patch the left plane cuts a short
+/// chord with the side while the right plane touches it at the equator.
+#[test]
+#[allow(clippy::disallowed_methods)] // the exact right-hand tangency
+fn a_shell_with_a_spherical_crossing_and_a_touch_still_refuses_the_touch() {
+    all_fixes();
+    let (radius, wall, side) = (34.67_f64, 1.22, 28.9);
+    let r = radius - wall;
+    let y = side - wall;
+    let right = wall + (r * r - y * y).sqrt();
+    let block = make_box([-20.0, -side, -9.2], [20.0 + right, 2.0 * side, 31.2]).unwrap();
+    let ball = make_sphere([0.0; 3], radius).unwrap();
+    let body = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let record = body.to_record().unwrap().0;
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    assert_eq!(
+        shell_with(&b, &o, &[], -wall, Contract::Closed),
+        Err(Error::WallsTouch)
+    );
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    shell_with(&b, &o, &[], -1.218, Contract::Closed).unwrap();
+    assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+}

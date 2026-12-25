@@ -215,6 +215,14 @@ struct LoopContact {
     t_b: f64,
 }
 
+/// The point on the two planes and the sphere, and its parameters on the
+/// bounded trims. The fitted trims can differ from the point by their fit.
+struct SphericalCrossing {
+    point: Point3,
+    chord: f64,
+    contact: LoopContact,
+}
+
 /// The first derivative of `curve` at `t` (`Evaluate(t, 1, from_left, aEval)`, `aEval[1]`).
 fn curve_tangent(k: &Kernel, curve: &Curve, t: f64, from_left: bool) -> Result<Vec3> {
     let eval = curve.evaluate(k, t, 1, from_left, true)?;
@@ -840,6 +848,7 @@ fn cut_at_crossings_refusing_touch(
     b: &mut Brep,
     f: FaceId,
     inp: &CrossingInputs<'_>,
+    transverse: &[SphericalCrossing],
     cuts: &mut [Vec<(f64, i64)>],
     mut touches: Option<&mut Vec<i64>>,
 ) -> Result<LoopCuts> {
@@ -860,6 +869,15 @@ fn cut_at_crossings_refusing_touch(
             *at(inp.first_of_loop, *at(loop_of, aa)? + 1)?
         };
         for bb in first_b..edgeuses.len() {
+            // The secants are in edge-pair order. Only those pairs are proved
+            // transverse. Other pairs, even on the same sphere, can touch or
+            // share a run (two sections in coincident planes).
+            if transverse
+                .binary_search_by_key(&(aa, bb), |c| (c.contact.a, c.contact.b))
+                .is_ok()
+            {
+                continue;
+            }
             let (uv_a, uv_b) = (at(uvs, aa)?, at(uvs, bb)?);
             let solutions = uv_a.global_curve_intersect(
                 kernel,
@@ -950,7 +968,7 @@ fn cut_at_crossings_refusing_touch(
     let mut found = runs.cuts;
     found.run_ends = run_ends;
     found.nodes = run_ends;
-    if contacts.is_empty() && run_ends == 0 {
+    if contacts.is_empty() && run_ends == 0 && transverse.is_empty() {
         return Ok(LoopCuts::default());
     }
     let mut touching = vec![false; contacts.len()];
@@ -1008,8 +1026,9 @@ fn cut_at_crossings_refusing_touch(
         }
     }
 
-    // The crossings: where each edge use is cut.
-    for (c, &touch) in contacts.iter().zip(&touching) {
+    // Number the secants first so each chord end retains its exact point.
+    let secants = transverse.iter().map(|c| (&c.contact, false));
+    for (c, touch) in secants.chain(contacts.iter().zip(touching)) {
         let (e_a, e_b) = (
             edge_of(b, *at(edgeuses, c.a)?)?,
             edge_of(b, *at(edgeuses, c.b)?)?,
@@ -2039,6 +2058,7 @@ impl OffsetExecutive {
         // lose a part of the cavity.
         let inverted_edge = self.inverted_faces.contains(&f);
         let with_seam = one_loop && !inverted_edge && self.inset() && self.merge_results();
+        let mut spherical = Vec::new();
         if one_loop && !inverted_edge {
             if self.merge_results() {
                 for list in &loop_edgeuses {
@@ -2055,7 +2075,16 @@ impl OffsetExecutive {
             }
             let tol = self.approximation_tol_3d();
             let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
-            if !loop_crosses_itself(kernel, b, &loop_edgeuses, tol, sine)? {
+            if with_seam {
+                spherical = self.shallow_spherical_crossings(
+                    kernel,
+                    original,
+                    b,
+                    f,
+                    at(&loop_edgeuses, 0)?,
+                )?;
+            }
+            if spherical.is_empty() && !loop_crosses_itself(kernel, b, &loop_edgeuses, tol, sine)? {
                 return Ok(());
             }
         }
@@ -2088,6 +2117,11 @@ impl OffsetExecutive {
         }
         first_of_loop.push(edgeuses.len());
         tol_3d *= 10.0;
+        // Building a UV trim can raise its edge's tolerance. Test the chord
+        // against the final clearance used for vertices and stretches.
+        if spherical.iter().any(|c| c.chord <= tol_3d) {
+            return Err(walls_touch(WallContact::Touch));
+        }
 
         // (not upstream, solidcraft#18301, #32230) where loops cross, the walls their edges bound
         // are cut or split where they pass through each other: by the merge, or, unmerged, by
@@ -2124,12 +2158,13 @@ impl OffsetExecutive {
                 crossing_by_sides: self.operation() != OffsetOperation::LocalOperation,
                 loops: &loops,
                 zone_tol,
-                only_clear_crossings: one_loop && !inverted_edge,
+                only_clear_crossings: one_loop && !inverted_edge && spherical.is_empty(),
                 // (solidcraft#19551) only the merge joins the walls of two holes that overlap
                 join_holes: self.merge_results(),
                 uv_tol,
                 wall_context: Some((self, original)),
             },
+            &spherical,
             &mut cuts,
             joins_touches.then_some(&mut touches),
         )?;
@@ -2164,6 +2199,7 @@ impl OffsetExecutive {
                             uv_tol: orig_uv_tol,
                             wall_context: None,
                         },
+                        &[],
                         &mut orig_cuts,
                         None,
                     )?;
@@ -2798,7 +2834,12 @@ impl OffsetExecutive {
             // nothing (a draft's local operation, solidcraft#18374) has no opening to ask
             // about: the point alone says.
             let opens = !self.shell_faces().is_empty();
-            if opens && !self.under_an_opening(original, b, &stretches, chain)? {
+            // Even without an opening the planes can pass one another across
+            // a reversed spherical patch. A step off that patch can miss both
+            // trimmed planes and mistake the sliver between them for cavity.
+            if (!opens && !spherical.is_empty())
+                || (opens && !self.under_an_opening(original, b, &stretches, chain)?)
+            {
                 // the region lies within a wall: the walls across it are carried on past it so
                 // the merge cuts them where they meet, unless they already pass through each
                 // other from its ends (solidcraft#31742): a strip past such walls meets nothing,
@@ -2817,10 +2858,27 @@ impl OffsetExecutive {
                     ),
                 )?
                 .unwrap_or(false);
-                if !passing {
-                    walled.push(chain.clone());
+                if passing {
+                    if !opens {
+                        self.cut_spherical_lens(
+                            kernel,
+                            original,
+                            b,
+                            f,
+                            &spherical,
+                            &joined,
+                            &stretches,
+                            chain,
+                            tol_3d,
+                            notifications,
+                        )?;
+                    }
+                    continue;
                 }
-                continue;
+                if opens {
+                    walled.push(chain.clone());
+                    continue;
+                }
             }
             if !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
                 continue;
@@ -3030,6 +3088,169 @@ impl OffsetExecutive {
                 body,
             )
         })?;
+        Ok(())
+    }
+
+    /// A sphere's sections by planes meet where the planes' common line cuts
+    /// the sphere. Use those points on both trims. Near tangency a small error
+    /// across either trim moves their UV crossing a long way along the line.
+    /// Only interior hits on both bounded edges count. A seam can divide a
+    /// section into several edges, each carrying its own parameter interval.
+    fn shallow_spherical_crossings(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &Brep,
+        f: FaceId,
+        list: &[EdgeuseId],
+    ) -> Result<Vec<SphericalCrossing>> {
+        use crate::geom::geom_utility::p1::{line_intersect_sphere, LineSphere};
+        use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
+        use crate::surface::surface::{Surface, SurfaceKind};
+
+        let Some(SurfaceKind::Sphere(sphere)) = face::surface(b, f)?.map(Surface::kind) else {
+            return Ok(Vec::new());
+        };
+        let centre = sphere.base().position.origin();
+        let mut sections = Vec::new();
+        for &u in list {
+            let walls = self.walls_across(original, b, f, u)?;
+            let &[wall] = walls.as_slice() else {
+                return Ok(Vec::new());
+            };
+            let faces = edge::faces(b, wall, None)?;
+            let &[g] = faces.as_slice() else {
+                return Ok(Vec::new());
+            };
+            let Some(SurfaceKind::Plane(p)) = face::surface(b, g)?.map(Surface::kind) else {
+                return Ok(Vec::new());
+            };
+            sections.push((
+                edge_of(b, u)?,
+                p.position().origin(),
+                p.evaluate_normal().unitize()?,
+            ));
+        }
+        let mut contacts = Vec::new();
+        let tol = b.tolerance().max(self.approximation_tol_3d());
+        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+        for (a, &(ea, pa, na)) in sections.iter().enumerate() {
+            kernel.check_cancelled(OP)?;
+            for (bb, &(eb, pb, nb)) in sections.iter().enumerate().skip(a + 1) {
+                let PlanesIntersection::Line { point, direction } =
+                    intersect_two_planes(pa, na, pb, nb)?
+                else {
+                    continue;
+                };
+                // Half the chord over the radius is the sine of the angle
+                // between the line and the tangent plane. A grazing line
+                // can have a long chord even within the radial tolerance.
+                let (lo, hi) =
+                    match line_intersect_sphere(point, direction, centre, sphere.radius(), tol)? {
+                        LineSphere::Through(lo, hi) | LineSphere::Grazing(lo, _, hi) => (lo, hi),
+                        LineSphere::Touch(t) => (t, t),
+                        LineSphere::Miss => continue,
+                    };
+                if hi - lo > 2.0 * sphere.radius() * sine {
+                    continue;
+                }
+                let near = tol.max(b.edge(ea)?.tolerance).max(b.edge(eb)?.tolerance);
+                let tol_3d = 10.0 * near;
+                for t in [lo, hi] {
+                    let hit = point + direction * t;
+                    let parameter = |e| -> Result<Option<f64>> {
+                        let near = tol.max(b.edge(e)?.tolerance);
+                        Ok(closest_point(kernel, b, e, hit)?
+                            .filter(|cp| cp.distance <= near)
+                            .map(|cp| cp.parameter))
+                    };
+                    let Some(t_a) = parameter(ea)? else { continue };
+                    let Some(t_b) = parameter(eb)? else { continue };
+                    // A shared corner belongs to the loop. A contact away
+                    // from it must either yield distinct cuts or refuse.
+                    if shared_vertex_points(b, *at(list, a)?, *at(list, bb)?)?
+                        .iter()
+                        .any(|p| hit.distance(*p) <= tol_3d)
+                    {
+                        continue;
+                    }
+                    if hi - lo <= tol_3d {
+                        return Err(walls_touch(WallContact::Touch));
+                    }
+                    for e in [ea, eb] {
+                        if hit.distance(vertex_point(b, edge::start_vertex(b, e)?)?) <= tol_3d
+                            || hit.distance(vertex_point(b, edge::end_vertex(b, e)?)?) <= tol_3d
+                        {
+                            return Err(unresolved(LoopCrossing::AtLoopVertex));
+                        }
+                    }
+                    contacts.push(SphericalCrossing {
+                        point: hit,
+                        chord: hi - lo,
+                        contact: LoopContact { a, b: bb, t_a, t_b },
+                    });
+                }
+            }
+        }
+        Ok(contacts)
+    }
+
+    /// Two planes cutting a lens off the sphere meet along its chord.
+    /// Cut both walls with that same segment before the merge. Intersecting
+    /// their fitted boundaries again can leave different ends on each wall,
+    /// or miss the chord entirely when the lens is thinner than the tolerance.
+    fn cut_spherical_lens(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        f: FaceId,
+        spherical: &[SphericalCrossing],
+        joined: &LoopCuts,
+        stretches: &[LoopStretch],
+        chain: &[usize],
+        tol_3d: f64,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let mut ends = Vec::new();
+        let mut walls = BTreeMap::new();
+        for &ss in chain {
+            let stretch = at(stretches, ss)?;
+            if let Some(i) = joined.crossing(stretch.start) {
+                let Some(c) = spherical.get(i) else {
+                    return Ok(());
+                };
+                ends.push(c.point);
+            }
+            let wall = self.wall_through(kernel, original, b, f, stretch, tol_3d)?;
+            walls.insert(wall, stretch.mid);
+        }
+        // A more complex region is still cut by the merge. A seam can
+        // divide either arc into several stretches on the same wall.
+        let &[from, to] = ends.as_slice() else {
+            return Ok(());
+        };
+        if walls.len() != 2 {
+            return Ok(());
+        }
+        let curve = Curve::from(crate::curve::line::Line::from_points(from, to, 3));
+        let chord = [vec![Meeting {
+            ivl: curve.natural_interval(),
+            curve,
+            ends: [from, to],
+        }]];
+        for (wall, beyond) in walls {
+            self.cut_wall(
+                kernel,
+                original,
+                b,
+                wall,
+                &chord,
+                beyond,
+                tol_3d,
+                notifications,
+            )?;
+        }
         Ok(())
     }
 
