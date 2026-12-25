@@ -7381,6 +7381,71 @@ fn a_slanted_rim_s_angle_chamfer_that_does_not_fit_is_noted_as_narrow() {
     assert!(0.0 <= width && width < asked, "{width} of {asked}");
 }
 
+/// #20162: a slanted rim in two edges whose sharpest wedges differ, the wall of the cylinder of
+/// radius 5 in two faces, over 120 and 240 degrees of it. The wedge runs from 65 to 115 degrees
+/// round the rim, so an angle of 45 fits all round and one of 66 only as far as 114 degrees: past
+/// each edge's sharpest place, but not at its widest. The first holds at both ends of the rim on
+/// x, where the plane y = 0 cuts the wall in straight lines ([`slanted_rim`]). The second is
+/// built with the offsets of the sharpest place, as on `main`: right at that end, and noted as
+/// narrow for the rest.
+#[test]
+fn an_angle_on_a_slanted_rim_in_two_edges_is_held_or_built_from_its_sharpest_place() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let (sin, cos) = det::sin_cos(25.0_f64.to_radians());
+    let arc = |start: f64, end: f64| Curve::Arc {
+        center: [-8.0 * sin, 0.0, -8.0 * cos],
+        axis: [sin, 0.0, cos],
+        reference: [cos, 0.0, -sin],
+        radius: 5.0,
+        start: start.to_radians(),
+        end: end.to_radians(),
+    };
+    let sides = [arc(-60.0, 60.0), arc(60.0, 300.0)];
+    let end = 5.0 / cos;
+    let d = 0.5;
+    for (angle, fits) in [(45.0, true), (66.0, false)] {
+        let whole = extrude(
+            &sides,
+            [sin, 0.0, cos],
+            16.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let above = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 40.0]).unwrap();
+        let b = solidcore_ops::boolean::boolean(whole, above, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let _ = take_narrow_rim_chamfer();
+        let picked = nearest_edge(&b, [end, 0.0, 0.0]);
+        let rim = tangent_chain(&b, None, &[picked], &[], 0.17)
+            .unwrap()
+            .members;
+        assert_eq!(rim.len(), 2, "{angle}");
+        let [right, left] = top_after_an_angle_chamfer(&b, &rim, d, angle, true);
+        assert!((right - (end - d)).abs() < 1e-4, "{angle}: {right}");
+        if fits {
+            assert!((left - (d - end)).abs() < 1e-4, "{angle}: {left}");
+        } else {
+            assert!(left < d - end, "{angle}: {left}");
+        }
+        assert_eq!(take_narrow_rim_chamfer().is_some(), !fits, "{angle}");
+        // as a design keeps it and opens it again
+        let (record, _) = b.to_record().unwrap();
+        let (again, _) = Body::from_record(&record, true).unwrap();
+        assert!(
+            again.check(CheckLevel::All).unwrap().is_valid(),
+            "{angle}: read back"
+        );
+        let [kept, read] = [&b, &again].map(|b| b.volume(1e-9).unwrap());
+        assert!((kept - read).abs() < 1e-8 * kept, "{angle}: {kept}, {read}");
+    }
+}
+
 #[test]
 fn a_round_larger_than_its_faces_is_refused_with_the_size_that_fits() {
     all_fixes();

@@ -93,9 +93,15 @@ or a law r(t).
   distance's face). The solver's radius is therefore the other offset, positive wherever the angle
   fits, and each rail's offset is a signed multiple of it (`StationSize::scale`).
   They are held on an open edge and round a closed rim alike, wherever the faces' wedge changes
-  along it (a slanted cut through a cylinder or a cone, a cross hole; #20162), as equal distances
-  are. Where a closed rim can't be built so, it takes the offsets of its sharpest wedge and is noted
-  as narrower than asked.
+  along it (a slanted cut through a cylinder or a cone, a cross hole), as equal distances are
+  (`prepare_sized_offsets`). Where a closed rim was held and can't be built so, it takes the offsets
+  of its sharpest wedge, and is noted as narrower than asked if a setback then falls under nine
+  tenths of its size there (`take_narrow_rim_chamfer`). A closed rim of one edge, or of edges with
+  one narrowest wedge, whose widest wedge the angle closes no triangle at is not held in the first
+  place: it takes the offsets of its sharpest wedge with no note. So does an open edge, wherever it
+  can't be held.
+  Beside a curved face the held chamfer is stored as its certified net: the record has no form for a
+  held angle (`blend_definition_ledger/chamfer.md`).
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is

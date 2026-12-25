@@ -33,9 +33,10 @@ use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::object::ObjectRef;
 use solidcore::kernel::{KernelOptions, UpstreamFixes};
-use solidcore::math::Point3;
+use solidcore::math::{Point3, Vec3};
 use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
 use solidcore::primitive::api_primitives::{
     create_box, create_cone, create_cylinder, create_sphere,
@@ -45,7 +46,7 @@ use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSi
 use solidcore::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
 use solidcore::surface::procedural_blend::exact::ExactClass;
 use solidcore::surface::procedural_blend::BlendRef;
-use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
+use solidcore::topology::brep::p5::{stitch_and_orient, transform, StitchAndOrientOptions};
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::EdgeId;
 use solidcore::{Brep, EntityRef, Kernel};
@@ -218,6 +219,22 @@ fn chamfered_box(k: &mut Kernel) -> Brep {
     b
 }
 
+/// A cylinder of radius 5 cut off by a plane through (0, 0, 10) whose slope is 5 in 12, and the
+/// rim the cut leaves: one closed edge, its two faces meeting at another angle all along it.
+fn slanted_cylinder_rim(k: &mut Kernel) -> (Brep, EdgeId) {
+    let b = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 5.0, 20.0).unwrap();
+    let mut above = create_box(k, Point3::new(-20.0, -20.0, 0.0), 40.0, 40.0, 40.0).unwrap();
+    let slant = Axis2Placement::new(
+        Point3::new(0.0, 0.0, 10.0),
+        Vec3::new(12.0 / 13.0, 0.0, 5.0 / 13.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    transform(k, &mut above, &slant, None, false).unwrap();
+    let b = boolean_difference(k, b, above).unwrap();
+    let rim = pick(k, &b, [0.0, 5.0, 10.0]);
+    (b, rim)
+}
+
 /// Every case, each with the faces its last blend made and the bare ones.
 fn cases() -> Vec<Case> {
     let mut out = Vec::new();
@@ -378,6 +395,23 @@ fn cases() -> Vec<Case> {
         out.push(case);
     }
 
+    // A cylinder's rim where a slanted plane cuts it, chamfered by a distance and an angle, both
+    // held at every station (solidcraft#20162). Such a chamfer has no record, so its face is the
+    // net proved on its definition: the ledger's `chamfer` entry.
+    let mut k = kernel();
+    let (mut b, rim) = slanted_cylinder_rim(&mut k);
+    {
+        let size = ChamferSize::DistanceAngle {
+            distance: 0.5,
+            angle: std::f64::consts::FRAC_PI_4,
+        };
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.prepare_chamfers(&k, &[rim], &[size]).unwrap();
+        s.do_fillet(&mut k).unwrap();
+    }
+    stitch_and_orient(&mut k, &mut b, &StitchAndOrientOptions::default()).unwrap();
+    out.push(checked(HELD_ANGLE_CASE, &b, &self::made(&k)));
+
     // #15243: a two-distance (conic) fillet of a narrowing cone's base rim is built by its
     // exact class, which holds no conic's weight yet, so its face is bare: the ledger's
     // `exact-round` entry, until #30689 stores its definition.
@@ -403,6 +437,9 @@ fn cases() -> Vec<Case> {
 
     out
 }
+
+/// The case whose chamfer the `chamfer` ledger entry stands for (solidcraft#20162).
+const HELD_ANGLE_CASE: &str = "slanted cylinder rim, a distance and an angle";
 
 /// The case whose conic face the `exact-round` ledger entry stands for (#30689).
 const CONIC_RIM_CASE: &str = "cone rim, two-distance conic fillet 2 and 1";
@@ -438,24 +475,31 @@ fn ledger_name(kind: BlendFaceKind) -> String {
 }
 
 /// The `exact-round` ledger entry is for the conic faces of a two-distance fillet only
-/// (#30689): every other exact round stores its definition, so a bare exact round in any
-/// other case fails here, though the ledger lists the kind (review of #29618). Run by the
+/// (#30689), and the `chamfer` entry for a distance and an angle held at every station
+/// (solidcraft#20162): every other exact round and chamfer stores its definition, so a bare one
+/// in any other case fails here, though the ledger lists the kind (review of #29618). Run by the
 /// ledger test on the cases it builds, so they are built once and kept in no shared state.
-fn only_the_conic_rim_has_a_bare_exact_round(cases: &[Case]) {
-    let others: Vec<String> = cases
-        .iter()
-        .filter(|case| case.name != CONIC_RIM_CASE)
-        .flat_map(|case| {
-            case.bare
-                .iter()
-                .filter(|f| f.kind == BlendFaceKind::ExactRound)
-                .map(move |f| format!("{}: face {} ({})", case.name, f.face.index(), f.surface))
-        })
-        .collect();
-    assert!(
-        others.is_empty(),
-        "bare exact rounds outside the conic rim case: {others:#?}"
-    );
+fn only_their_cases_have_bare_exact_rounds_and_chamfers(cases: &[Case]) {
+    for (kind, only) in [
+        (BlendFaceKind::ExactRound, CONIC_RIM_CASE),
+        (BlendFaceKind::Chamfer, HELD_ANGLE_CASE),
+    ] {
+        let others: Vec<String> = cases
+            .iter()
+            .filter(|case| case.name != only)
+            .flat_map(|case| {
+                case.bare
+                    .iter()
+                    .filter(|f| f.kind == kind)
+                    .map(move |f| format!("{}: face {} ({})", case.name, f.face.index(), f.surface))
+            })
+            .collect();
+        assert!(
+            others.is_empty(),
+            "bare faces of kind {} outside the case {only}: {others:#?}",
+            kind.name()
+        );
+    }
 }
 
 /// The check over every case against the ledger: no bare face of an unlisted kind, and no
@@ -466,7 +510,7 @@ fn every_bare_blend_face_is_of_a_kind_the_ledger_lists() {
     let mut seen: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unlisted = Vec::new();
     let all = cases();
-    only_the_conic_rim_has_a_bare_exact_round(&all);
+    only_their_cases_have_bare_exact_rounds_and_chamfers(&all);
     for case in &all {
         for bare in &case.bare {
             let name = ledger_name(bare.kind);
