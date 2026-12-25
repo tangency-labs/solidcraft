@@ -5526,6 +5526,19 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // join's (#34234): they rebuild once.
         "flange-keeps-corner-join-gap-34234".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetContour { .. }
+            | FeatureKind::SheetPath { .. }
+            | FeatureKind::SheetHem { .. }
+            | FeatureKind::SheetFold { .. }
+            | FeatureKind::SheetJog { .. }
+    ) {
+        // Saved bends that leave the sheet's flat lying over itself said nothing of it: they rebuild
+        // once, so the feature says so.
+        "sheet-flat-lies-over-itself".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetRecognize { face: None, .. }) {
         // Saved sheet-metal recognitions with no picked start face predating outer-outline and
         // hole-count start-face ranking (#35292) rebuild once, with the features after them.

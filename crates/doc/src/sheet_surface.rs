@@ -948,6 +948,99 @@ pub(crate) fn refuse_overlaps(
     Ok(join_stretches(cuts))
 }
 
+/// What a sheet metal feature says of a flat that lies over itself (see [`lies_over_itself`]).
+pub const LIES_OVER_ITSELF: &str = "laid flat, the sheet lies over itself";
+
+/// How much of a flat lies over the rest of it (see [`lies_over_itself`]).
+pub(crate) struct Over {
+    /// How much of the flat is there twice (mm²).
+    pub area: f64,
+    /// Each place it does: the middle of the largest patch two pieces share there, and a panel it
+    /// lies on or beside, the one both pieces belong to where there is one. The largest first, and
+    /// none where no two pieces are found to share any.
+    pub near: Vec<(Vec2, usize)>,
+}
+
+/// How far a size rounded to a few decimals may fall short of what it has to be (mm).
+pub(crate) const ROUNDED_SIZE: f64 = 1e-3;
+
+/// How much of the flat `dev` lays out as `pieces` lies over the rest of it: what they hold
+/// together, less what `flat`, the pieces joined, holds. `None` where every piece lies clear of the
+/// others but for the edges they share and strips no wider than [`ROUNDED_SIZE`]. Two bends that
+/// reach into one corner, or a flange laid out over another, put more metal in the folded sheet than
+/// there is in its flat, and no flat piece folds into it. The pieces are only looked at in pairs once
+/// the areas say that some do overlap.
+pub(crate) fn lies_over_itself(dev: &Development, pieces: &[(Piece, Region2)], flat: &[Region2]) -> Option<Over> {
+    let laid: f64 = pieces.iter().map(|(_, r)| r.area()).sum();
+    let outline: f64 = pieces.iter().flat_map(|(_, r)| r.loops()).flat_map(|l| &l.segs).map(|s| s.length()).sum();
+    let area = laid - flat.iter().map(|r| r.area()).sum::<f64>();
+    // Rounding, as in `meeting`.
+    let rounding = 10.0 * CLOSE * outline;
+    if !(area > rounding) {
+        return None;
+    }
+    let of = |x: &Piece| match *x {
+        Piece::Panel(p) | Piece::Tab(_, p) => [p, p],
+        Piece::Zone(z) => dev.zones.get(z).map_or([usize::MAX; 2], |zone| zone.panels),
+    };
+    let boxes: Vec<Aabb2> = pieces.iter().map(|(_, r)| loop_box(&r.outer)).collect();
+    let mut patches: Vec<(Aabb2, f64, usize)> = Vec::new();
+    let mut strips = 0.0;
+    for (k, ((x, a), reach)) in pieces.iter().zip(&boxes).enumerate() {
+        for ((y, b), other) in pieces.iter().zip(&boxes).skip(k + 1) {
+            if boxes_clear(reach, std::slice::from_ref(other)) {
+                continue;
+            }
+            let (a, b) = (holes_near(a, b), holes_near(b, a));
+            let (from_a, from_b) = (RegionOrigins::unknown(&a), RegionOrigins::unknown(&b));
+            // A budget of its own: finding the place takes nothing from the build's.
+            let mut work = FlatWork::new();
+            let Ok(common) = planar_boolean(&[a], &[b], BoolOp::Intersect, &[from_a], &[from_b], &mut work) else { continue };
+            for r in &common.geometry {
+                let half_round = r.loops().flat_map(|l| &l.segs).map(|s| s.length()).sum::<f64>() / 2.0;
+                if r.area() <= rounding.max(ROUNDED_SIZE * half_round) {
+                    strips += r.area();
+                    continue;
+                }
+                let [p, q] = of(x);
+                let shared = of(y).into_iter().find(|s| *s == p || *s == q);
+                patches.push((loop_box(&r.outer), r.area(), shared.unwrap_or(p)));
+            }
+        }
+    }
+    if patches.is_empty() && area - strips <= rounding {
+        return None;
+    }
+    Some(Over { area, near: places(patches) })
+}
+
+/// The places `patches` make, each patch a box, its area and a panel it lies on: patches that meet are
+/// one place (a bend and its flange both lie over a wall there), said by the middle of its largest
+/// patch and that one's panel. The place of the largest patch first.
+fn places(mut patches: Vec<(Aabb2, f64, usize)>) -> Vec<(Vec2, usize)> {
+    patches.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut places: Vec<((Vec2, usize), Vec<Aabb2>)> = Vec::new();
+    for (reach, _, panel) in patches {
+        let met: Vec<usize> = places.iter().enumerate().filter(|(_, (_, boxes))| !boxes_clear(&reach, boxes)).map(|(i, _)| i).collect();
+        // A patch between places makes them one, said by the first of them.
+        let mut boxes = vec![reach];
+        for &i in met.iter().skip(1).rev() {
+            boxes.extend(places.remove(i).1);
+        }
+        match met.first().and_then(|&i| places.get_mut(i)) {
+            Some((_, first)) => first.extend(boxes),
+            None => places.push(((reach.center(), panel), boxes)),
+        }
+    }
+    places.into_iter().map(|(at, _)| at).collect()
+}
+
+/// Region `r` with only the holes that reach region `of`'s box: a hole clear of it can't meet `of`.
+fn holes_near(r: &Region2, of: &Region2) -> Region2 {
+    let reach = [loop_box(&of.outer)];
+    Region2 { outer: r.outer.clone(), holes: r.holes.iter().filter(|h| !boxes_clear(&loop_box(h), &reach)).cloned().collect() }
+}
+
 /// How region `a`, a flange's piece hanging from the bend whose zone is `zone`, meets region `b`
 /// in the flat: `None` where they lie apart, or touch only at points. Two pieces the sheet joins
 /// (`joined`) may share edges, and only overlapping is looked for. Read from their union: its area
@@ -957,14 +1050,10 @@ pub(crate) fn refuse_overlaps(
 fn meeting(a: &Region2, b: &Region2, zone: &Zone, joined: bool, work: &mut FlatWork) -> Result<Option<Meets>> {
     let area = |rs: &[Region2]| rs.iter().map(|r| r.area()).sum::<f64>();
     let length = |rs: &[Region2]| rs.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).map(|s| s.length()).sum::<f64>();
-    // Each with only the holes that reach the other's box: a hole clear of it can't meet the other
-    // piece, and adds as much to the pair's area and outline as to their union's, so leaving it out
-    // changes neither difference, and keeps a plate's hundreds of cut holes out of the booleans.
-    let near = |r: &Region2, of: &Region2| {
-        let reach = [loop_box(&of.outer)];
-        Region2 { outer: r.outer.clone(), holes: r.holes.iter().filter(|h| !boxes_clear(&loop_box(h), &reach)).cloned().collect() }
-    };
-    let (a, b) = (&near(a, b), &near(b, a));
+    // Each with only the holes that reach the other's box: any other adds as much to the pair's area
+    // and outline as to their union's, so leaving it out changes neither difference, and keeps a
+    // plate's hundreds of cut holes out of the booleans.
+    let (a, b) = (&holes_near(a, b), &holes_near(b, a));
     let pair = [a.clone(), b.clone()];
     let (whole, outline) = (area(&pair), length(&pair));
     let union = planar_union(Regions::unknown(pair.to_vec()), work)?.geometry;
@@ -1255,6 +1344,19 @@ mod tests {
 
     fn rect_loop(x0: f64, y0: f64, x1: f64, y1: f64) -> Loop2 {
         Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)])
+    }
+
+    /// Two patches apart are two places, the larger first; a third that meets both makes them one,
+    /// said by the largest. Patches that only touch along an edge meet.
+    #[test]
+    fn patches_that_meet_are_one_place_said_by_the_largest() {
+        let patch = |x0: f64, x1: f64, panel: usize| (Aabb2 { min: Vec2::new(x0, 0.0), max: Vec2::new(x1, 2.0) }, 2.0 * (x1 - x0), panel);
+        let (small, large, between) = (patch(0.0, 3.0, 7), patch(4.0, 10.0, 8), patch(3.0, 4.0, 9));
+        assert_eq!(places(vec![small, large]), vec![(Vec2::new(7.0, 1.0), 8), (Vec2::new(1.5, 1.0), 7)]);
+        assert_eq!(places(vec![between, small, large]), vec![(Vec2::new(7.0, 1.0), 8)]);
+        let apart = patch(20.0, 21.0, 5);
+        assert_eq!(places(vec![apart, between, small, large]), vec![(Vec2::new(7.0, 1.0), 8), (Vec2::new(20.5, 1.0), 5)]);
+        assert!(places(Vec::new()).is_empty());
     }
 
     #[test]

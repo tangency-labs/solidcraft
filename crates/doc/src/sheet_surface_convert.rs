@@ -63,7 +63,7 @@ use solidcraft_feature_sheet_metal::{
 use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal, joint_words};
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::record::brep::history::FaceOrigin;
-use solidcraft_kernel::{Body, FaceSurface, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, KernelError, face_surface};
 
 use crate::sheet::FlatWork;
 
@@ -4460,6 +4460,10 @@ pub struct SurfaceSheet {
     /// Why a relief asked for was not cut, as the sheet was last built.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// How much of the sheet's flat lies over the rest of it (mm²), as it was last built: none
+    /// where nothing does. A feature that finds it there and leaves it as it is says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubled: Option<f64>,
     /// The recesses cut into its flat panels (see `sheet_surface_cuts`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recesses: Vec<crate::Recess>,
@@ -5007,6 +5011,7 @@ impl SurfaceSheet {
             slits: Vec::new(),
             junction_tears: Vec::new(),
             notes: c.notes.clone(),
+            doubled: None,
             // The engravings Convert keeps; Recognize reads a body's own once it is built.
             recesses: c.recesses.clone(),
             countersinks: Vec::new(),
@@ -5248,6 +5253,7 @@ impl SurfaceSheet {
             slits: Vec::new(),
             junction_tears: Vec::new(),
             notes: Vec::new(),
+            doubled: None,
             recesses: Vec::new(),
             countersinks: Vec::new(),
             pockets: Vec::new(),
@@ -5611,6 +5617,7 @@ impl SurfaceSheet {
         // A flange on a hole's edge must lie clear in the hole when laid flat.
         let cuts = crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
+        let over = crate::sheet_surface::lies_over_itself(&dev, &pieces, &regions);
         self.check_countersinks(&dev, &pieces)?;
         self.laid_out(&dev, &pieces, regions)?;
         self.cut_along(cuts);
@@ -5626,6 +5633,42 @@ impl SurfaceSheet {
             let folded = fold_onto(&self.sheet, &dev, &self.places)?;
             let frames = folded.places.clone();
             (Some(folded), frames)
+        };
+        // A flat that lies over itself is built as asked where it can be, with a note; where the
+        // solid's faces can't be joined for it, the note is why.
+        self.doubled = over.as_ref().map(|over| over.area);
+        let over = over.map(|over| {
+            // On a flat panel; a rolled one's frame doesn't say where its flat's points are.
+            let flat_panel = |p: usize| self.sheet.panels.get(p).is_some_and(|x| x.surface == Surface::Plane);
+            let places: Vec<String> = over
+                .near
+                .iter()
+                .filter(|(_, panel)| flat_panel(*panel))
+                .filter_map(|&(q, panel)| {
+                    let (flat, frame) = (dev.placements.get(panel).copied().flatten()?, frames.get(panel).copied().flatten()?);
+                    Some(at(frame.point(flat.inverse().point(q).extend(0.0))))
+                })
+                .collect();
+            // Every place while they are few: a feature that doubles a second corner names it too.
+            const NAMED: usize = 4;
+            let place = match places.as_slice() {
+                [] => String::new(),
+                [one] => format!(" near {one}"),
+                [few @ .., last] if places.len() <= NAMED => format!(" near {} and {last}", few.join(", ")),
+                many => format!(" near {} and {} more", many.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", "), many.len() - NAMED),
+            };
+            format!(
+                "{}{place}, {:.3} mm² of it: no flat piece folds into this part, so make a flange there shorter or set it back further",
+                crate::LIES_OVER_ITSELF,
+                over.area
+            )
+        });
+        // Only a failed join: a run that was stopped, or broke inside the kernel, says nothing of
+        // the part, and any other refusal has a reason of its own.
+        let refused = |e: DocError| match (&over, &e) {
+            (_, DocError::Kernel(KernelError::Stopped(_) | KernelError::Internal(_))) => e,
+            (Some(over), DocError::Kernel(_)) => DocError::Invalid(over.clone()),
+            _ => e,
         };
         let (solid_pieces, solid_origins) = if self.countersinks.is_empty() {
             (pieces, piece_origins)
@@ -5666,7 +5709,8 @@ impl SurfaceSheet {
                     &holes,
                     &mut work,
                     &keep,
-                )?
+                )
+                .map_err(refused)?
             }
             // Laid flat in the sheet's flat: the same faces, so the flat's are the folded
             // sheet's (#7990), and the same holes cut into the solid.
@@ -5678,7 +5722,8 @@ impl SurfaceSheet {
                 &modelled(None)?,
                 &mut work,
                 &keep,
-            )?,
+            )
+            .map_err(refused)?,
         };
         let made = made.into_inner();
         let at = |k: &Option<String>| k.as_deref().and_then(|k| k.parse::<usize>().ok()).and_then(|k| made.get(k).cloned());
@@ -5709,6 +5754,7 @@ impl SurfaceSheet {
         let (body, names) = self.recessed_named(body, names, &frames)?;
         let (body, names) = self.countersunk_named(body, names, &frames)?;
         let (body, names) = self.bored(body, names, &frames)?;
+        self.notes.extend(over);
         self.parts = crate::sheet::ranked(names.iter().map(|n| n.as_ref().and_then(|n| n.0.clone())).collect());
         self.frames = names.into_iter().map(|n| n.and_then(|n| n.1)).collect();
         Ok(body)
