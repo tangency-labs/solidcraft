@@ -4130,7 +4130,8 @@ fn measure_line(
         return;
     }
     // A radius has one arrowhead, on the circle (ISO 129-1): its centre keeps the dot.
-    let ends = measured_span(painter, sa, sb, t.manipulator, [arrows && which != Shown::Radius, arrows]);
+    let span = measured_span(painter, sa, sb, t.manipulator, [arrows && which != Shown::Radius, arrows]);
+    let ends = span.reach;
     let sign = match which {
         Shown::Diameter => DIAMETER_SIGN,
         Shown::Radius => "R",
@@ -4161,8 +4162,10 @@ fn measure_line(
     }
     crate::scenario::publish_target("measure:label", rect);
     if circle.is_none() && app.preferences.measure_axis_distances {
-        measure_components(app, ui, painter, proj, a, b, rect, labels, dual);
+        let taken = std::iter::once(rect).chain(span.head_rects()).collect();
+        measure_components(app, ui, painter, proj, a, b, taken, labels, dual);
     }
+    span.paint_heads(painter, t.manipulator);
     if rect != own {
         painter.line_segment([at, rect.clamp(at)], Stroke::new(1.0, t.manipulator));
     }
@@ -4188,15 +4191,40 @@ fn measure_end(painter: &egui::Painter, at: Pos2) {
     painter.circle(at, 3.5, Tokens::get().manipulator, Stroke::new(1.0, END_RING));
 }
 
-/// A measured line from `a` to `b` on screen. Each end has a dot or, where `arrows` says so, the
-/// shared dimension arrow with its tip on the end. Where the arrows go is the sketch dimensions'
-/// rule: between the ends, or outside pointing in when the span is too short for them. Ends less
-/// than a pixel apart have no direction to point in and keep their dots. Returns how far the
-/// line reaches at either end, for what is placed past it.
-fn measured_span(painter: &egui::Painter, a: Pos2, b: Pos2, colour: Color32, arrows: [bool; 2]) -> [Pos2; 2] {
+/// A measured line's arrowheads are this long (screen points): larger than a dimension's, as the
+/// line is thicker and a picked vertex is lit up around the tip.
+const MEASURE_ARROW: f32 = 12.0;
+
+/// A measured line on screen ([`measured_span`]).
+struct MeasuredSpan {
+    /// How far the line reaches at either end, for what is placed past it.
+    reach: [Pos2; 2],
+    /// Each arrowhead's tip and the middle of its back.
+    heads: Vec<[Pos2; 2]>,
+}
+
+impl MeasuredSpan {
+    /// The space each arrowhead takes, for the labels to keep clear of.
+    fn head_rects(&self) -> impl Iterator<Item = egui::Rect> {
+        self.heads.iter().map(|[tip, back]| egui::Rect::from_two_pos(*tip, *back).expand(MEASURE_ARROW / 3.0))
+    }
+
+    fn paint_heads(&self, painter: &egui::Painter, colour: Color32) {
+        for [tip, back] in &self.heads {
+            crate::icons::markers::dimension_arrow_rimmed(painter, *tip, *back, MEASURE_ARROW, colour, END_RING);
+        }
+    }
+}
+
+/// Paint a measured line from `a` to `b` on screen. Each end has a dot or, where `arrows` says so,
+/// the shared dimension arrow with its tip on the end, for [`MeasuredSpan::paint_heads`] to paint
+/// over what else lies on the line. Where the arrows go is the sketch dimensions' rule: between
+/// the ends, or outside pointing in when the span is too short for them. Ends less than a pixel
+/// apart have no direction to point in and keep their dots.
+fn measured_span(painter: &egui::Painter, a: Pos2, b: Pos2, colour: Color32, arrows: [bool; 2]) -> MeasuredSpan {
     use solidcraft_engine::sketch::{DimFrame, DimSizes, DimText, dim_layout_sized};
-    let mut reach = [a, b];
-    let mut heads = [None; 2];
+    let mut span = MeasuredSpan { reach: [a, b], heads: Vec::new() };
+    let mut dots = [Some(a), Some(b)];
     let at = |p: Pos2| [f64::from(p.x), f64::from(p.y)];
     if arrows.contains(&true)
         && (b - a).length() >= 1.0
@@ -4204,25 +4232,22 @@ fn measured_span(painter: &egui::Painter, a: Pos2, b: Pos2, colour: Color32, arr
     {
         let frame = DimFrame::Linear { p0: at(a).into(), p1: at(b).into(), dir: dir.into() };
         // No text on the line: the label has its own place, so the line stays whole.
-        let sizes = DimSizes { above: true, ..DimSizes::screen(1.0) };
+        let sizes = DimSizes { arrow: f64::from(MEASURE_ARROW), above: true, ..DimSizes::screen(1.0) };
         let layout = dim_layout_sized(&frame, DimText::At(Vec2::ZERO), &sizes, Vec2::ZERO, [None, None]);
         let line = layout.lines.into_iter().nth(layout.extensions).unwrap_or_default();
         let drawn = line.into_iter().zip(layout.arrows).zip(arrows);
-        for (((to, (_, dir)), arrow), (end, head)) in drawn.zip(reach.iter_mut().zip(&mut heads)) {
-            if arrow {
+        for (((to, (_, dir)), arrow), (end, dot)) in drawn.zip(span.reach.iter_mut().zip(&mut dots)) {
+            if arrow && let Some(tip) = dot.take() {
                 *end = egui::pos2(to.x as f32, to.y as f32);
-                *head = Some(vec2(dir.x as f32, dir.y as f32));
+                span.heads.push([tip, tip - vec2(dir.x as f32, dir.y as f32) * MEASURE_ARROW]);
             }
         }
     }
-    painter.line_segment(reach, Stroke::new(2.0, colour));
-    for (tip, head) in [a, b].into_iter().zip(heads) {
-        match head {
-            Some(dir) => crate::icons::markers::dimension_arrow_rimmed(painter, tip, tip - dir, colour, END_RING),
-            None => measure_end(painter, tip),
-        }
+    painter.line_segment(span.reach, Stroke::new(2.0, colour));
+    for at in dots.into_iter().flatten() {
+        measure_end(painter, at);
     }
-    reach
+    span
 }
 
 /// The spacing of three or more round items (#10170): a line between each neighbouring pair of
@@ -4250,7 +4275,7 @@ fn measure_spacing(
             continue;
         }
         let colour = if odd(g) { t.warning } else { t.manipulator };
-        measured_span(painter, sa, sb, colour, [look.arrows; 2]);
+        measured_span(painter, sa, sb, colour, [look.arrows; 2]).paint_heads(painter, colour);
         // The first centre of each gap takes its item's number; a row's last centre, which
         // starts no gap, takes its own below.
         let number = |k: usize, at: Pos2| {
@@ -4325,7 +4350,8 @@ fn pick_number_rects(sa: Pos2, sb: Pos2, size: egui::Vec2, label: egui::Rect) ->
 
 /// A world-axis-aligned chain between the same two measured points. Zero-length and
 /// view-aligned legs still get a label; labels move apart when their projections coincide, and
-/// the user can drag each away (`labels` 1 to 3).
+/// the user can drag each away (`labels` 1 to 3). They keep clear of what is `occupied` already:
+/// the total's label first, then the arrowheads.
 #[allow(clippy::too_many_arguments)]
 fn measure_components(
     app: &SolveApp,
@@ -4334,14 +4360,14 @@ fn measure_components(
     proj: &Proj,
     a: Vec3,
     b: Vec3,
-    total: egui::Rect,
+    mut occupied: Vec<egui::Rect>,
     labels: &mut MeasureLabels,
     dual: bool,
 ) {
     let t = Tokens::get();
+    let total = occupied.first().copied().unwrap_or(proj.rect);
     let x = Vec3::new(b.x, a.y, a.z);
     let y = Vec3::new(b.x, b.y, a.z);
-    let mut occupied = vec![total];
     for (i, (axis, start, end, color)) in [("x", a, x, t.axis_x), ("y", x, y, t.axis_y), ("z", y, b, t.axis_z)].into_iter().enumerate() {
         let color = color.lerp_to_gamma(t.text, 0.25);
         let distance = start.dist(end);

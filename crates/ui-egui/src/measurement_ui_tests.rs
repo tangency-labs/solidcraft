@@ -623,7 +623,7 @@ fn assert_arrows_at(h: &mut Harness, a: cad_values::Vec3, b: cad_values::Vec3, w
     let [first, second] = arrows.as_slice() else { panic!("{what}: two arrowheads, not {arrows:?}") };
     for ([tip, back], end) in [first, second].into_iter().zip(want) {
         assert!(tip.distance(end) < 0.1, "{what}: the tip {tip:?} is on the measured point {end:?}");
-        assert!((tip.distance(*back) - 9.0).abs() < 0.01, "{what}: {tip:?} {back:?}");
+        assert!((tip.distance(*back) - 12.0).abs() < 0.01, "{what}: {tip:?} {back:?}");
     }
     assert!(painted_dots(h).is_empty(), "{what}: arrowheads instead of dots");
 }
@@ -690,8 +690,8 @@ fn arrowheads_of_a_short_distance_point_in_from_outside() {
     h.call("ui.view", json!({"view":"front"}));
     h.step(&json!({"click":{"handle":"measure:arrows"}})).unwrap();
     h.app.preferences.measure_axis_distances = false;
-    // 3 mm on `span` pixels, either side of the shortest that holds both arrowheads (24 px).
-    for (span, outside) in [(60.0, false), (26.0, false), (22.0, true), (12.0, true), (3.0, true)] {
+    // 3 mm on `span` pixels, either side of the shortest that holds both arrowheads (30 px).
+    for (span, outside) in [(60.0, false), (32.0, false), (28.0, true), (12.0, true), (3.0, true)] {
         let [pa, pb] = on_screen(&mut h, [a, b]);
         h.app.cam.distance *= f64::from(pa.distance(pb)) / span;
         h.frames(3);
@@ -703,7 +703,7 @@ fn arrowheads_of_a_short_distance_point_in_from_outside() {
         let line = painted_spans(&mut h)[0];
         for ([tip, back], (own, other, drawn)) in arrows.iter().zip([(pa, pb, line[0]), (pb, pa, line[1])]) {
             assert_eq!(back.distance(other) > tip.distance(other), outside, "{what}: {tip:?} {back:?}");
-            let past = if outside { 16.2 } else { 0.0 };
+            let past = if outside { 21.6 } else { 0.0 };
             assert!((drawn.distance(own) - past).abs() < 0.1, "{what}: the line runs {} past its end", drawn.distance(own));
         }
         for (n, k) in [("1", 0), ("2", 1)] {

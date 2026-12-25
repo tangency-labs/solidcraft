@@ -2857,7 +2857,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 let sides = cad_geom::label_place::arrowhead_sides(at(t), at(back), 9.0, 3.0);
                 marks.extend(sides.map(|[a, b]| [screen(a), screen(b)]));
                 match rim {
-                    Some(rim) => crate::icons::markers::dimension_arrow_rimmed(painter, t, back, col, rim),
+                    Some(rim) => crate::icons::markers::dimension_arrow_rimmed(painter, t, back, crate::icons::markers::DIMENSION_ARROW_PX, col, rim),
                     None => crate::icons::markers::dimension_arrow(painter, t, back, col),
                 }
             }
