@@ -5878,11 +5878,12 @@ fn a_save_as_on_a_copy_without_a_path_leaves_the_drawing_file() {
     let before = std::fs::read(&file).unwrap();
     let mut copy = s.scratch();
     assert_eq!(copy.path, None);
+    run(&mut copy, "drawing.set", json!({"name": "Second"}));
     run(&mut copy, "file.save_as", json!({"path": other}));
     s.adopt_save(&copy);
     assert!(s.drawing_files.is_empty(), "the drawing file stays the original's");
     assert!(std::fs::read(&file).unwrap() == before, "and is as it was");
-    assert_eq!(solidcraft_io::read_design(&std::fs::read(&other).unwrap()).unwrap().drawings[0].name, "First");
+    assert_eq!(solidcraft_io::read_design(&std::fs::read(&other).unwrap()).unwrap().drawings[0].name, "Second");
 }
 
 /// The web app renames a stored drawing file: the design that keeps its drawing there saves to
