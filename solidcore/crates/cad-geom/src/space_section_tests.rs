@@ -11,8 +11,9 @@ use crate::profile::Seg2Geom;
 use crate::sketch::plane_normal;
 use crate::space_section::{
     FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, has_rational,
-    one_curve_runs, points_on_one_line, section_frame, section_in_frame, short_segment,
-    span_beziers, span_in_frame, span_part, span_parts, vector_area, vector_area_and_rounding,
+    loops_inside, one_curve_runs, points_on_one_line, section_frame, section_in_frame,
+    short_segment, span_beziers, span_in_frame, span_part, span_parts, vector_area,
+    vector_area_and_rounding,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -1517,4 +1518,63 @@ fn a_short_line_a_joint_draws_to_nothing_is_found() {
     let mut kept = ring(1e-3);
     assert!(close_joints(&mut kept, 2e-5));
     assert_eq!(short_segment(&kept), None);
+}
+
+/// The outline of a square of side 20 with its corners 2 up and 2 down, and beside it what a
+/// sketch may hold: two half circles that make a ring inside it, a triangle of three lines drawn
+/// in no order, a line across it, a ring beside it, a square 30 above it (the next section of a
+/// loft) and three lines from one point. Only the ring and the triangle are loops inside it, also
+/// when the outline is raised at one corner only, seen from below, and turned far from the origin.
+#[test]
+fn the_loops_inside_a_bent_outline_are_told_from_what_else_a_sketch_holds() {
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let half = |cx: f64, from: f64| -> Vec<Vec3> {
+        (0..=16)
+            .map(|k| from + PI * f64::from(k) / 16.0)
+            .map(|a| rotate_about(v(3.0, 0.0, 0.0), Vec3::ZERO, v(0.0, 0.0, 1.0), a))
+            .map(|p| p + v(cx, 0.0, 0.0))
+            .collect()
+    };
+    let square = |s: f64, z: f64, up: [f64; 4]| -> Vec<Vec3> {
+        let corners = [(-s, -s), (s, -s), (s, s), (-s, s)];
+        corners
+            .iter()
+            .zip(up)
+            .map(|((x, y), u)| v(*x, *y, z + u))
+            .collect()
+    };
+    let mut above = square(8.0, 30.0, [0.0; 4]);
+    above.extend(above.first().copied());
+    let (a, b, c) = (v(5.0, 5.0, 0.0), v(8.0, 5.0, 0.0), v(5.0, 8.0, 0.0));
+    let o = v(-6.0, -6.0, 0.0);
+    let curves = vec![
+        half(0.0, 0.0),
+        vec![a, b],
+        vec![v(-9.0, -5.0, 0.0), v(9.0, -5.0, 0.0)],
+        half(0.0, PI),
+        vec![c, a],
+        half(40.0, 0.0),
+        half(40.0, PI),
+        above,
+        vec![b, c],
+        vec![o, o + v(1.0, 0.0, 0.0)],
+        vec![o, o + v(0.0, 1.0, 0.0)],
+        vec![o, o + v(-1.0, 0.0, 0.0)],
+    ];
+    let want = vec![vec![0, 3], vec![1, 8, 4]];
+    for up in [[2.0, -2.0, 2.0, -2.0], [0.0, 0.0, 0.5, 0.0]] {
+        let outline = square(10.0, 0.0, up);
+        assert_eq!(loops_inside(&outline, &curves, 1e-3), want, "{up:?}");
+        let back: Vec<Vec3> = outline.iter().rev().copied().collect();
+        assert_eq!(loops_inside(&back, &curves, 1e-3), want, "{up:?} back");
+        let axis = v(1.0, 2.0, 3.0) * (1.0 / 14.0_f64.sqrt());
+        let moved = |p: &Vec3| rotate_about(*p, Vec3::ZERO, axis, 1.1) + v(5e3, -2e3, 7e3);
+        let outline: Vec<Vec3> = outline.iter().map(moved).collect();
+        let curves: Vec<Vec<Vec3>> = curves
+            .iter()
+            .map(|c| c.iter().map(moved).collect())
+            .collect();
+        assert_eq!(loops_inside(&outline, &curves, 1e-3), want, "{up:?} moved");
+    }
+    assert!(loops_inside(&[a, b], &curves, 1e-3).is_empty());
 }

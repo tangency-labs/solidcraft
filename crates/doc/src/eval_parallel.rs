@@ -620,6 +620,9 @@ fn eval_component_chain(
                         }
                     }
                 }
+                for note in super::loft_space::left_out_holes(doc, &state, f) {
+                    append_warning(&mut warning, note);
+                }
                 track_altered_sheets(&state, &mut next, f, &mut warning);
                 note_join_apart(doc, &state, &next, f, &mut warning);
                 note_cut_cavity(doc, &state, &next, f, &mut warning);
