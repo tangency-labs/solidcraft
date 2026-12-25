@@ -150,12 +150,16 @@ fn a_round_pad_is_connected_by_a_cylinder() {
 }
 
 /// A pad in a corner of the plate, 40 x 20 and 3 high on 3: steps on its two inner sides only,
-/// (40 + 20) x 1.5 = 90.
+/// (40 + 20) x 1.5 = 90. The limit suggested for the plate alone, 4.5, leaves the 6 mm there out,
+/// and the sheet with a notch of 40 x 20 (5200, as 0.72.0 builds it); with the steps asked for it
+/// takes 6 too. A limit that was given is kept, and the notch with it.
 #[test]
 fn a_pad_at_the_plates_corner_is_connected_on_its_inner_sides() {
     let part = || design(&[block([0.0, 0.0, 0.0], [100.0, 60.0, 3.0], "new"), block([0.0, 0.0, 3.0], [40.0, 20.0, 3.0], "join")]);
     check(&midsurface(&mut part(), &json!({"steps": "connected", "min_aspect": 4})).unwrap(), 6090.0, 4, [1.5, 3.0]);
     check(&midsurface(&mut part(), &json!({"steps": "one_level"})).unwrap(), 6000.0, 1, [1.5, 1.5]);
+    check(&midsurface(&mut part(), &json!({"steps": "one_level", "max_thickness": 4.5})).unwrap(), 5200.0, 1, [1.5, 1.5]);
+    check(&midsurface(&mut part(), &json!({})).unwrap(), 5200.0, 1, [1.5, 1.5]);
 }
 
 /// A plate 60 wide that goes from 4 to 2 thick over a slope from x = 50 to 55. The face between

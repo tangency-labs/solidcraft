@@ -408,6 +408,23 @@ pub fn with_their_steps(body: &Body, analysis: &Analysis, chosen: Vec<Pair>, exc
     out
 }
 
+/// The largest thickness to scan for with `opts` when none was asked for and its steps are to be
+/// built on: its own (what [`suggested_max_thickness`] gives for the walls alone), or the thickest
+/// one that a wall within it steps to, which would else be left out as past the limit.
+///
+/// # Errors
+/// As [`analyze`].
+pub fn limit_with_steps(body: &Body, opts: &Options) -> Result<f64> {
+    let probe = probe_max_thickness(body);
+    if opts.steps == StepMode::Apart || opts.max_thickness >= probe {
+        return Ok(opts.max_thickness);
+    }
+    let analysis = analyze(body, &Options { max_thickness: probe, ..*opts })?;
+    let walls = analysis.pairs.iter().filter(|p| p.confidence == Confidence::High && p.thickest <= opts.max_thickness).cloned().collect();
+    let all = with_their_steps(body, &analysis, walls, &[]);
+    Ok(all.iter().map(|p| p.thickest).fold(opts.max_thickness, f64::max))
+}
+
 /// `pairs` as a build makes its sheets of them when a step does what `how` says.
 ///
 /// # Errors

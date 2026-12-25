@@ -57,7 +57,7 @@ use solidcraft_feature_sheet_metal::Query;
 
 mod steps;
 use steps::{ONE_LEVEL, Settled, Stepped};
-pub use steps::{StepMode, with_their_steps};
+pub use steps::{StepMode, limit_with_steps, with_their_steps};
 
 /// The most faces a body may have to be analysed.
 pub const MAX_FACES: usize = 20_000;

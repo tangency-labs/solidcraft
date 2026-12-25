@@ -1055,8 +1055,8 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     if level_at.is_some_and(|v| !(v.is_finite() && v >= 0.0)) {
         return Err(bad(cmd, "`level` must be 0 or more: how far the sheet lies from its wall's flat side"));
     }
-    let input = midsurface_input(s, p, cmd)?;
-    let opts = mid::Options {
+    let mut input = midsurface_input(s, p, cmd)?;
+    let mut opts = mid::Options {
         min_thickness: input.min,
         max_thickness: input.max,
         min_aspect: input.min_aspect,
@@ -1068,6 +1068,12 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
             MidsurfaceSteps::Connected => mid::StepMode::Connected,
         },
     };
+    // The suggested limit is made from the walls alone: with the steps asked for, it takes the
+    // thicknesses those walls step to as well.
+    if input.max_expr.is_none() {
+        input.max = mid::limit_with_steps(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
+        opts.max_thickness = input.max;
+    }
     let analysis = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
     // The pairs asked for, or the confident ones (and those for review, when asked).
     let mut chosen = match &asked {
