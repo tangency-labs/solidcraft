@@ -241,6 +241,7 @@ const ANSWERING: &[&str] = &[
     "split_body",
     "split_body_by_sheet",
     "trim_sheet",
+    "trim_sheet_by_solid",
     "split_sheet",
     "untrim_face",
     "extend_sheet",
@@ -288,6 +289,7 @@ const ANSWERING: &[&str] = &[
     "sweep",
     "sweep_placed",
     "project_curves",
+    "project_curves_past_face",
     "face_section",
     "loft",
     "loft_with",
@@ -450,6 +452,8 @@ fn every_entry_point_answers() {
     let sheet = says("planar_faces", Brep::planar_faces(&lines)).unwrap();
     says("split_body_by_sheet", a.split_body_by_sheet(&sheet, 0));
     says("trim_sheet", a.trim_sheet(&sheet, &[p(5.0, 5.0, 5.0)]));
+    says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, Some(p(5.0, 5.0, 5.0)), &[]));
+    says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, None, &[p(5.0, 5.0, 5.0)]));
     says("split_sheet", a.split_sheet(&sheet));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
@@ -505,6 +509,7 @@ fn every_entry_point_answers() {
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
     says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+    says("project_curves_past_face", a.project_curves_past_face(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));
     let lifted: Vec<Curve> = (0..4)
         .map(|i| Curve::Line { start: [square[i][0], square[i][1], 9.0], end: [square[(i + 1) % 4][0], square[(i + 1) % 4][1], 9.0] })

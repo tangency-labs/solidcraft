@@ -646,16 +646,38 @@ pub struct Package {
     pub component: Vec<u8>,
 }
 
+/// The entry `name` of a plugin's runtime. A name it has none of is refused with the names it
+/// has, since a mistyped name in a call is the likely cause.
+pub(crate) fn declared_entry<'a>(runtime: &'a RuntimeManifest, name: &str) -> Result<&'a Entry> {
+    runtime.entries.iter().find(|e| e.name == name).ok_or_else(|| {
+        let shown: String = name.chars().take(64).collect();
+        let cut = if shown.len() < name.len() { "..." } else { "" };
+        let mut has: Vec<&str> = runtime.entries.iter().map(|e| e.name.as_str()).take(20).collect();
+        if runtime.entries.len() > has.len() {
+            has.push("...");
+        }
+        let has = if has.is_empty() { "no entries".to_string() } else { has.join(", ") };
+        error(format!("no entry `{shown}{cut}`; the plugin has {has}"))
+    })
+}
+
+/// A file of a package, read at most `max` bytes. What goes wrong names the file: the operating
+/// system's words ("No such file or directory") name none, so a removed or mistyped plugin gave
+/// no hint which plugin or file it was.
+fn read_package_file(path: &Path, max: usize) -> Result<Vec<u8>> {
+    solidcraft_io::vfs::read(&path.to_string_lossy(), max).map_err(|e| error(format!("could not read {}: {e}", path.display())))
+}
+
 /// Reads through the caller's existing file scope; no permissions are added here.
 pub fn read_package(path: &str) -> Result<Package> {
     let dir = Path::new(path);
     let folder = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let manifest_path = dir.join("plugin.json");
-    let bytes = solidcraft_io::vfs::read(&manifest_path.to_string_lossy(), MAX_MANIFEST_BYTES).map_err(|e| error(e.to_string()))?;
+    let bytes = read_package_file(&manifest_path, MAX_MANIFEST_BYTES)?;
     let manifest = parse_package_manifest(&bytes, folder, dir)?;
     let component = if let Some(runtime) = &manifest.runtime {
         let module_path = dir.join(&runtime.module);
-        solidcraft_io::vfs::read(&module_path.to_string_lossy(), runtime.max_component_bytes()).map_err(|e| error(e.to_string()))?
+        read_package_file(&module_path, runtime.max_component_bytes())?
     } else {
         Vec::new()
     };
@@ -793,7 +815,7 @@ pub fn update_dialog(
     complete: bool,
 ) -> Result<dialog::Update> {
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let declared = runtime.entries.iter().find(|declared| declared.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(runtime, entry)?;
     let schema = conditions::bind_file_conditions(&declared.input_schema, None)?;
     update_dialog_with_schema(session, package, entry, values, protected, complete, &schema)
 }
@@ -815,7 +837,7 @@ fn update_dialog_with_schema(
         return Err(HostError::PermissionDenied { permission: "plugin grants need re-approval".into() }.into());
     }
     let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let declared = rt.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(rt, entry)?;
     let baseline = dialog::apply(schema, values, protected, None, false)?.values;
     if !declared.dialog_hook {
         return dialog::apply(schema, &baseline, protected, None, complete).map_err(Into::into);
@@ -1043,7 +1065,7 @@ fn run_package(
     }
     let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
     host_limits_for(session, &package.manifest.id, &package.approval).check(&rt.limits)?;
-    let declared = rt.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(rt, entry)?;
     let fields = craft_plugin::directory_read_fields(&declared.input_schema)?;
     let prepared = if declared.dialog_hook {
         let protected = params.as_object().map(|v| v.keys().cloned().collect()).unwrap_or_default();
