@@ -190,6 +190,7 @@ pub struct ContactReadings {
 #[derive(Clone, Debug, Default)]
 pub struct AddedCrossings {
     left_out: bool,
+    walls_left_out: bool,
     added: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
     walls: Arc<AtomicBool>,
@@ -216,11 +217,21 @@ impl AddedCrossings {
         }
     }
 
+    /// Those of a wall and a plane ([`Self::note_wall`]) stay left out, and a curve's are added.
+    #[must_use]
+    pub fn walls_left_out() -> Self {
+        Self {
+            walls_left_out: true,
+            ..Self::default()
+        }
+    }
+
     /// As these, with a record of its own.
     #[must_use]
     pub fn watched(&self) -> Self {
         Self {
             left_out: self.left_out,
+            walls_left_out: self.walls_left_out,
             ..Self::default()
         }
     }
@@ -301,6 +312,12 @@ impl ContactReadings {
     /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
     pub(crate) const fn adds_crossings(&self) -> bool {
         !self.crossings.left_out
+    }
+
+    /// Whether the crossings of a wall and a plane that the general intersector lost are added
+    /// ([`AddedCrossings::note_wall`]).
+    pub(crate) const fn adds_wall_crossings(&self) -> bool {
+        !(self.crossings.left_out || self.crossings.walls_left_out)
     }
 
     /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.

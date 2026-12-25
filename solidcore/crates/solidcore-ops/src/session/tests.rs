@@ -1418,3 +1418,46 @@ fn an_answer_without_a_walls_added_crossing_comes_first() {
     );
     assert_eq!(plain, 1);
 }
+
+/// #39346: where the answer with a wall's added crossing is refused, only the walls' crossings are
+/// left out first. That answer still has a curve's (run 2), and where it stands it is taken. Where it does
+/// not, all are left out (run 3).
+#[test]
+fn a_curves_crossing_stays_where_a_walls_is_left_out() {
+    let run = |refused: &[u8]| {
+        let mut ran = 0_u8;
+        let answer = settling_contacts(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    match ran {
+                        1 => c.crossings().note_wall(),
+                        2 => c.crossings().note(),
+                        _ => {}
+                    }
+                });
+                ran
+            },
+            |r| !refused.contains(r),
+        );
+        (answer, ran)
+    };
+    assert_eq!(run(&[]), (1, 1));
+    assert_eq!(run(&[1]), (2, 2));
+    assert_eq!(run(&[1, 2]), (3, 3));
+
+    let mut ran = 0_u8;
+    let swept = settling_crossings(|| {
+        ran += 1;
+        if ran == 1 {
+            CONTACTS.with(|c| c.borrow().crossings().note_wall());
+        }
+        if ran < 3 {
+            Err(Error::Empty)
+        } else {
+            Ok(ran)
+        }
+    });
+    assert_eq!(swept.unwrap(), 3);
+}
