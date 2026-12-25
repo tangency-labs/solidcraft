@@ -2033,6 +2033,31 @@ fn an_annotation_in_a_groove_is_not_dimmed_by_the_grooves_own_facets() {
     }
 }
 
+/// #39544: the near wall of a thin rod hides an end on its far wall, though both are one face. The rod is
+/// 2 mm across and 200 mm long, so a face's own facets may be 2.4 mm in front of it (four times 0.3% of the
+/// 200 mm diagonal), and the near wall is no farther. From the back nothing is in front of the end.
+#[test]
+fn an_annotation_on_the_far_wall_of_a_thin_rod_is_dimmed() {
+    let mut h = no_timeline();
+    h.app.run("solid.cylinder", json!({"radius": 1, "height": 200, "body_name": "Rod"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    // 3° round from the middle of the far wall, off the corners between facets, which lie on the exact face.
+    let (across, far) = cad_geom::det::sin_cos(3f64.to_radians());
+    let end = [across, far, 90.0];
+    let frame = json!({"plane": plane, "controls": {"face": end}, "at": [8, 95], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    let full = solidcraft_theme::Tokens::get().text;
+    for (view, expected) in [("front", [None, Some("dot")]), ("back", [Some("dot"), None])] {
+        look(&mut h, view);
+        // Near enough that the whole dot is over the rod.
+        h.app.cam.target = Vec3::new(0.0, 0.0, 90.0);
+        h.app.cam.distance = 40.0;
+        h.frames(3);
+        let signs = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, end.into()));
+        assert_eq!(signs, expected, "from the {view}");
+    }
+}
+
 /// #39544: a face is hidden by the same face of another placement of its part, however near. A sheet of
 /// 80 x 40 mm without a thickness and its copy 1 mm behind it: a face's own facets may be 1.07 mm in front
 /// of it (four times 0.3% of the sheet's 89.4 mm diagonal), so only which placement it is tells them apart.

@@ -16611,9 +16611,10 @@ fn cut_face_covers(app: &SolveApp, (o, d): (Vec3, Vec3), t_at: f64) -> bool {
 
 /// Whether a body the frame draws covers the point at `t_at` along the view ray `o + d·t`: a nearer kept
 /// face, more than `slack` in front of it. `on` is the face the point lies on, whose facets lie off its
-/// exact surface by up to the mesh's tolerance: those that near do not cover it, but the same face of
-/// another placement of the body does. None while a large body's pick index is still being built, when
-/// `feedback` is given to ask for another frame.
+/// exact surface by up to the mesh's tolerance: of those that near, the nearest to the point is the one it
+/// lies on, and does not cover it. One farther in front does (the near wall of a thin rod, for a point on
+/// its far wall), and so does the same face of another placement of the body. None while a large body's pick
+/// index is still being built, when `feedback` is given to ask for another frame.
 fn ray_covered(
     app: &SolveApp,
     (o, d): (Vec3, Vec3),
@@ -16680,18 +16681,27 @@ fn ray_covered(
             let size = bounds.get(i).map_or(0.0, |(_, bb)| bb.diagonal());
             (face, pick_slack(size))
         });
+        // Where the ray last met a kept facet of the point's own face in front of the point.
+        let mut own_facet: Option<f64> = None;
         // The nearest kept face along the ray: one at or behind the point does not hide it.
         let mut from = 0.0f64;
         for _ in 0..64 {
             let Some((lo, ld)) = local_ray(&place, o + d * from, d) else { break };
             let Some((dt, triangle)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { break };
             let t = from + dt;
+            let off = (t - t_at).abs();
+            let itself = own.is_some_and(|(face, near)| off <= near && m.tri_face.get(triangle).is_some_and(|f| *f as usize == face));
+            if itself && own_facet.is_some_and(|before| off < t_at - before) {
+                return Some(true);
+            }
             if t >= t_at - slack {
                 break;
             }
-            let itself = own.is_some_and(|(face, near)| t >= t_at - near && m.tri_face.get(triangle).is_some_and(|f| *f as usize == face));
-            if !itself && kept(o + d * t) {
-                return Some(true);
+            if kept(o + d * t) {
+                if !itself {
+                    return Some(true);
+                }
+                own_facet = Some(t);
             }
             from = t + walk_eps;
         }
