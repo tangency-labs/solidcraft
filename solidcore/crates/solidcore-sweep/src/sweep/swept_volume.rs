@@ -44,6 +44,7 @@ pub mod one_sided;
 pub mod planar;
 pub mod shadow;
 pub mod traced;
+pub mod turned;
 
 use crate::eval::geometry::{Curve, Frame, Surface};
 use crate::math::det;
@@ -1245,11 +1246,11 @@ fn mix4(a: [f64; 4], b: [f64; 4], f: impl Fn(f64, f64) -> f64) -> [f64; 4] {
 }
 
 /// Bézier pieces with their knot spans: each span and its homogeneous control points.
-type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
+pub(crate) type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
 
 /// De Casteljau's split of the homogeneous Bézier `net` at `s` (any real `s`): the nets over
 /// `[0, s]` and `[s, 1]`, so `s` past `[0, 1]` continues the curve's own polynomial.
-fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+pub(crate) fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
     let mut level = net.to_vec();
     let mut left: Vec<[f64; 4]> = level.first().copied().into_iter().collect();
     let mut right: Vec<[f64; 4]> = level.last().copied().into_iter().collect();
@@ -1271,7 +1272,7 @@ fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
 /// The Bézier pieces of a clamped NURBS of degree `p` (homogeneous points) with their knot
 /// spans, by knot insertion [The NURBS Book, A5.6]. `None` for a knot vector that is not
 /// clamped or does not match the points.
-fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
+pub(crate) fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
     let kn = |i: usize| knots.get(i).copied();
     let m = knots.len().checked_sub(1)?;
     if p == 0 || knots.len() != pts.len() + p + 1 || pts.len() <= p {
@@ -2868,19 +2869,55 @@ pub fn edge_point(curve: &Curve, interval: [f64; 2]) -> Option<(V, V)> {
     Some(([p.x, p.y, p.z], [d.x, d.y, d.z]))
 }
 
+/// How the two faces of an edge meet at a point of it ([`edge_sense`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeSense {
+    /// The solid within the wedge of the two faces: the edge stands out.
+    Convex,
+    /// The solid round the wedge of the two faces: the edge is cut in.
+    Concave,
+    /// The faces tangent, within what their normals are known to: neither.
+    Tangent,
+}
+
+/// The turn of two unit normals about a unit tangent below which an edge's faces are tangent.
+const TANGENT_TURN: f64 = 1e-9;
+
+/// How an edge whose two faces have outward unit normals `n1` and `n2` at a point where the
+/// curve's derivative is `t` meets there. `along`: the first face's boundary, seen from outside,
+/// runs round it the way `t` points. `bound`: how far each normal may be from the exact one (0
+/// for normals taken as exact); the faces are tangent where the normals' turn about `t` is no
+/// larger than [`TANGENT_TURN`] plus what those errors can make of it. `None` for a derivative
+/// with no direction (zero or not finite) or normals that are not finite.
+#[must_use]
+pub fn edge_sense(n1: V, n2: V, t: V, along: bool, bound: [f64; 2]) -> Option<EdgeSense> {
+    let t = unit(t)?;
+    let turn = dot(cross(n1, n2), t);
+    if !turn.is_finite() {
+        return None;
+    }
+    let turn = if along { turn } else { -turn };
+    // |n1 x n2 - (n1 + e1) x (n2 + e2)| <= |e1| + |e2| + |e1| |e2| for unit n1, n2
+    let within = TANGENT_TURN + bound[0] + bound[1] + bound[0] * bound[1];
+    Some(if turn > within {
+        EdgeSense::Convex
+    } else if turn < -within {
+        EdgeSense::Concave
+    } else {
+        EdgeSense::Tangent
+    })
+}
+
 /// Whether an edge whose two faces have outward unit normals `n1` and `n2` at a point where
 /// the curve's derivative is `t` is convex there: the solid within the wedge of the two faces,
-/// or the faces tangent. `along`: the first face's boundary, seen from outside, runs round it
-/// the way `t` points.
+/// or the faces tangent ([`edge_sense`] with exact normals, not concave). `along`: the first
+/// face's boundary, seen from outside, runs round it the way `t` points.
 #[must_use]
 pub fn edge_convex(n1: V, n2: V, t: V, along: bool) -> bool {
-    let Some(t) = unit(t) else { return false };
-    let turn = dot(cross(n1, n2), t);
-    if along {
-        turn >= -1e-9
-    } else {
-        turn <= 1e-9
-    }
+    matches!(
+        edge_sense(n1, n2, t, along, [0.0; 2]),
+        Some(EdgeSense::Convex | EdgeSense::Tangent)
+    )
 }
 
 /// How far a face on one of `surfaces` may bulge past its vertices: the largest radius among
@@ -3010,7 +3047,7 @@ fn sphere_part(
     let t = (am * dot(between, a) - dot(between, m)) / square;
     let centre = add(point, mul(a, s));
     let size = radius + norm(between);
-    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size {
+    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size + BESIDE {
         return None;
     }
     let ball = det::sqrt(t * t + radius * radius);
@@ -3090,6 +3127,11 @@ fn sphere_part(
         natural,
     ))
 }
+
+/// How far apart the circle's axis and the turn's may pass and still count as meeting for
+/// [`sphere_wall`]: the wall is then that far from the circle's own, a hundredth of the 1e-6 the
+/// kernel joins edges within.
+const BESIDE: f64 = 1e-8;
 
 /// The room, in radians, [`sphere_wall`] leaves round the arc's wall.
 const ROOM: f64 = 0.05;
@@ -3251,11 +3293,22 @@ mod tests {
             let (q, m) = at_wall(&made.surface, [0.5, 0.5]);
             assert_eq!((dot(p, n) > 0.0) == (dot(q, m) > 0.0), made.natural);
         }
-        // a circle whose axis passes 1 beside the turn's lies on no sphere about it
-        assert_eq!(
-            sphere_wall(&motion, &rim(1.0), &quarter(1.0), [0.0, 1.0]).unwrap(),
-            None
-        );
+        // a circle whose axis passes 1 beside the turn's lies on no sphere about it, nor one 1e-7
+        // beside; one 5e-9 beside is on the sphere to well within what the kernel joins
+        for beside in [1.0, 1e-7] {
+            assert_eq!(
+                sphere_wall(&motion, &rim(beside), &quarter(beside), [0.0, 1.0]).unwrap(),
+                None,
+                "{beside}"
+            );
+        }
+        let made = sphere_wall(&motion, &rim(5e-9), &quarter(5e-9), [0.0, 1.0])
+            .unwrap()
+            .unwrap();
+        for uv in grid(made.domain) {
+            let (p, _) = at_wall(&made.surface, uv);
+            assert!((norm(p) - det::sqrt(109.0)).abs() < 1e-8, "{p:?}");
+        }
         // wherever along it the turn's axis is given: a tenth beside is still beside, and one that
         // meets it still sweeps the sphere
         for z in [0.0, 1e3, -1e12] {
@@ -3684,5 +3737,48 @@ mod tests {
             half_angle: 0.3,
         };
         assert_eq!(characteristic(&cone, &m, reach), Err(Refusal::ScrewOffAxis));
+    }
+
+    /// A box's top edge along +x, the top (normal +z) its first face and the +y side (normal +y)
+    /// its second: the top's boundary, seen from above, runs round it along -x, so with the
+    /// derivative +x it runs against it. Convex either way round; with the side facing -y (a
+    /// floor meeting the wall beyond it) concave; a floor whose neighbour is tangent to it
+    /// (normals equal) tangent, which `edge_convex` takes as convex; a derivative of zero has no
+    /// sense.
+    #[test]
+    fn an_edge_sense_is_convex_concave_or_tangent() {
+        let (top, side, x) = ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let back = [-1.0, 0.0, 0.0];
+        assert_eq!(
+            edge_sense(top, side, x, false, [0.0; 2]),
+            Some(EdgeSense::Convex)
+        );
+        assert_eq!(
+            edge_sense(top, side, back, true, [0.0; 2]),
+            Some(EdgeSense::Convex)
+        );
+        let wall = [0.0, -1.0, 0.0];
+        assert_eq!(
+            edge_sense(top, wall, x, false, [0.0; 2]),
+            Some(EdgeSense::Concave)
+        );
+        assert_eq!(
+            edge_sense(top, top, x, false, [0.0; 2]),
+            Some(EdgeSense::Tangent)
+        );
+        assert!(edge_convex(top, top, x, false));
+        assert!(!edge_convex(top, wall, x, false));
+        // a turn of 1e-6 within normals known to 1e-6 each is tangent, and convex when exact
+        let tilted = [0.0, 1e-6, 1.0];
+        assert_eq!(
+            edge_sense(top, tilted, x, false, [1e-6; 2]),
+            Some(EdgeSense::Tangent)
+        );
+        assert_eq!(
+            edge_sense(top, tilted, x, false, [0.0; 2]),
+            Some(EdgeSense::Convex)
+        );
+        assert_eq!(edge_sense(top, side, [0.0; 3], false, [0.0; 2]), None);
+        assert!(!edge_convex(top, side, [0.0; 3], false));
     }
 }
