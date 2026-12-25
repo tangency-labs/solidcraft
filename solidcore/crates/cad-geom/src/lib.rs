@@ -69,6 +69,7 @@ pub mod mass;
 pub mod mesh_facet;
 pub mod mesh_qualification;
 pub mod mesh_radius;
+pub mod mesh_shape;
 pub mod narrow_bump;
 pub mod numbered;
 pub mod offset_ends;

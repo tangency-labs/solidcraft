@@ -100,6 +100,10 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/doc/src/forms/profile.rs:Profile::display_with_body", "the fitted CAD surface's display mesh and editable guide drawing"),
     ("crates/doc/src/forms/profile.rs:Profile::preview", "the editable Surface guide grid's preview mesh and picking index"),
     ("crates/doc/src/forms/profile/partition.rs:display_mesh", "the Surface display's skin triangles and logical guide drawing"),
+    (
+        "crates/doc/src/mesh_reconstruct.rs:stray",
+        "mesh bodies: how far the solid rebuilt from a mesh is off that mesh, which is all the shape it has",
+    ),
     ("crates/doc/src/name_lookup.rs:mesh_body_edges", "mesh bodies: an imported mesh body's edges, which are its mesh's, for finding one by name"),
     ("crates/doc/src/placement_reuse.rs:same_feature", "mesh bodies: compares imported mesh source-array identities"),
     ("crates/doc/src/project.rs:section_segments", "mesh bodies only: B-rep sections use the exact trimmed-face query"),

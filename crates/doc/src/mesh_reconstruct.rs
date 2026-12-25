@@ -3,12 +3,17 @@
 //! cylinders, cones, spheres and tori, with the edges and vertices where they meet), and the solid
 //! built from those faces by the kernel. Watched work (OK computing beside the window) sees its
 //! progress as one bar through the fitter's stages and stops on Cancel at the fitter's next check.
+//!
+//! The solid must have the mesh's shape (#36372): once built, it is measured against the mesh both ways
+//! ([`mesh_shape::stray`]), and one that has left it is refused, with how far and where.
 
+use cad_geom::mesh_shape::{self, Stray};
 use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
 use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
+use solidcraft_geom::Mesh;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
-use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES};
+use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES, MeshTolerance};
 
 /// What Reconstruct made of a mesh.
 pub(crate) struct Reconstructed {
@@ -28,7 +33,8 @@ pub(crate) struct Reconstructed {
 ///
 /// # Errors
 /// A malformed, too large, open or several-body mesh (the fitter's words), a solid the kernel does
-/// not build, or one whose volume is not the mesh's ([`holds_the_meshs_volume`]).
+/// not build, one that is off the mesh ([`stray`]), or one whose volume is not the mesh's
+/// ([`holds_the_meshs_volume`]).
 pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<Reconstructed, KernelError> {
     if triangles.len() > MAX_TRIANGLES {
         return Err(KernelError::Invalid(format!("the mesh has {} triangles, more than {MAX_TRIANGLES}", triangles.len())));
@@ -50,6 +56,13 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
         })
     })?;
     let body = solidcraft_kernel::solid_from_faces(&solid(&fitted.brep))?;
+    let source = Mesh { positions: positions.to_vec(), triangles: triangles.to_vec(), ..Mesh::default() };
+    if let Some(Stray { distance, at }) = stray(&body, &source, fitted.tolerance)? {
+        return Err(KernelError::Invalid(format!(
+            "the reconstructed solid is {distance:.3} mm off the mesh near ({:.3}, {:.3}, {:.3}), past the {} mm tolerance, so it would not be the same shape: use a smaller tolerance, or convert the mesh with the Standard method instead",
+            at.x, at.y, at.z, fitted.tolerance
+        )));
+    }
     // A solid that cannot be measured is kept, as it was before its volume was compared.
     if let Ok(measured) = solidcraft_kernel::measure(&body) {
         holds_the_meshs_volume(measured.volume, fitted.brep.mesh_volume, fitted.brep.volume_gap)?;
@@ -61,6 +74,33 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
         tolerance: fitted.tolerance,
         also_round: fitted.also_round,
     })
+}
+
+/// Where `body` is off the mesh `source` it was fitted to, or the mesh off it, by more than `tolerance`, a quarter of it
+/// for the body's own chord mesh, and what a round stands off the facets that are chords of it
+/// ([`mesh_shape::stray`]).
+///
+/// # Errors
+/// The body does not mesh, or the work was cancelled.
+fn stray(body: &Body, source: &Mesh, tolerance: f64) -> Result<Option<Stray>, KernelError> {
+    let made = body.mesh(&MeshTolerance::chord(tolerance * mesh_shape::CHORD))?;
+    mesh_shape::stray(source, &made, tolerance, &OnThreads).map_err(|_| KernelError::Failed("measuring the reconstructed solid cancelled".into()))
+}
+
+/// The kernel's pool for the measurement, which stops on Cancel: before its next piece, and within a long one.
+struct OnThreads;
+
+impl mesh_shape::Pieces for OnThreads {
+    fn map<R: Send>(&self, count: usize, piece: impl Fn(usize) -> R + Sync) -> Option<Vec<R>> {
+        let all: Vec<usize> = (0..count).collect();
+        let parts = solidcraft_kernel::map_on_threads(&all, 16, |&i| (!self.stopped()).then(|| piece(i)));
+        parts.into_iter().map(Option::flatten).collect()
+    }
+
+    /// The pool's threads run under the watch of the one that started them.
+    fn stopped(&self) -> bool {
+        solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled())
+    }
 }
 
 /// Refuses a solid whose `volume` differs from its `mesh`'s by more than `gap`, the most that can lie
@@ -140,6 +180,66 @@ fn solid(b: &Brep) -> faces::Solid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
+    use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder};
+
+    /// A round pin of `n` flat sides as a mesh, its axis along z.
+    fn pin(radius: f64, height: f64, n: u32) -> Mesh {
+        let mut mesh = Mesh::default();
+        for z in [0.0, height] {
+            mesh.positions.extend((0..n).map(|i| {
+                let a = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                Vec3::new(radius * a.det_cos(), radius * a.det_sin(), z)
+            }));
+        }
+        mesh.positions.extend([Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, height)]);
+        for i in 0..n {
+            let j = (i + 1) % n;
+            mesh.triangles.extend([[i, j, n + j], [i, n + j, n + i], [2 * n, j, i], [2 * n + 1, n + i, n + j]]);
+        }
+        mesh
+    }
+
+    /// (#36372) A solid is measured against its mesh from both sides, so what it lost and what it gained are both
+    /// found, with how far it is off: a block 0.05 mm too tall, one without the mesh's bore, and one with a bore the mesh
+    /// has not. The same block is not off, nor is one within the tolerance.
+    #[test]
+    fn a_solid_that_left_its_mesh_is_found_from_either_side() {
+        let v = Vec3::new;
+        let block = |top: f64| box_solid(v(0.0, 0.0, 0.0), v(30.0, 20.0, top)).unwrap();
+        let bore = |b: &Body| boolean(b, &cylinder(v(15.0, 10.0, -1.0), v(0.0, 0.0, 1.0), 4.0, 12.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        let mesh = |b: &Body| b.mesh(&MeshTolerance::chord(0.01)).unwrap();
+        let (plain, bored) = (block(10.0), bore(&block(10.0)));
+        assert!(stray(&plain, &mesh(&plain), 0.01).unwrap().is_none());
+        assert!(stray(&bored, &mesh(&bored), 0.01).unwrap().is_none());
+        assert!(stray(&block(10.009), &mesh(&plain), 0.01).unwrap().is_none(), "within the tolerance");
+        let taller = stray(&block(10.05), &mesh(&plain), 0.01).unwrap().unwrap();
+        assert!((taller.distance - 0.05).abs() < 1e-9 && taller.at.z > 9.9, "{} at {:?}", taller.distance, taller.at);
+        // in the bore's middle the block's surface is as far as the bore's nearer end, 3 mm or more from some facet
+        for (what, body, source) in [("the mesh's bore lost", &plain, &bored), ("a bore the mesh has not", &bored, &plain)] {
+            let far = stray(body, &mesh(source), 0.01).unwrap().unwrap_or_else(|| panic!("{what} was not found"));
+            assert!(far.distance > 3.0, "{what}: {} at {:?}", far.distance, far.at);
+        }
+    }
+
+    /// (#36372) A coarse mesh's facets are chords of the curved face they came from: a pin of 8 or 12 sides rebuilt round
+    /// stands up to 0.76 mm off them by design and is the mesh's shape, its flat ends with it. A pin 2 mm larger
+    /// is not: it is off by more than the facets' own bends can say. Nor is one 0.05 mm longer: that allowance is for the
+    /// round's middle, not for the mesh's corners.
+    #[test]
+    fn a_coarse_meshs_own_chords_are_not_a_change_of_shape() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        for sides in [8, 12] {
+            let source = pin(10.0, 20.0, sides);
+            let round = |radius: f64, height: f64| cylinder(Vec3::new(0.0, 0.0, 0.0), up, radius, height).unwrap();
+            assert!(stray(&round(10.0, 20.0), &source, 0.01).unwrap().is_none(), "{sides} sides");
+            let sagitta = 10.0 * (1.0 - (std::f64::consts::PI / f64::from(sides)).det_cos());
+            let larger = stray(&round(12.0, 20.0), &source, 0.01).unwrap().unwrap();
+            assert!((larger.distance - 2.0 - sagitta).abs() < 1e-2, "{sides} sides: {} against {}", larger.distance, 2.0 + sagitta);
+            let longer = stray(&round(10.0, 20.05), &source, 0.01).unwrap().unwrap();
+            assert!((longer.distance - 0.05).abs() < 1e-9, "{sides} sides: {}", longer.distance);
+        }
+    }
 
     /// Two balls of radius 8 and 7 joined 8.5 apart are 3159.47 mm³ and share 421.95 mm³. Their
     /// surface is about 1100 mm², so facets within 0.05 mm of it account for some 55 mm³: the part
