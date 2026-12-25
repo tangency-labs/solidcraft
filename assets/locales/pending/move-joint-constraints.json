@@ -12,7 +12,7 @@
     "dialog.move_constraint_zero_dof": "Fully constrained (0 DOF): {reason}. Move the anchored parent or edit the joint instead."
   },
   "ar": {
-    "dialog.move_constraint_complex": "مقيّد جزئياً ({dof} درجة حرية) بواسطة {joints}. اسحب مباشرة في منفذ العرض أو استخدم تحريك المفصل للتحرك على طول الآلية.",
+    "dialog.move_constraint_complex": "مقيّد جزئيًا ({dof} درجة حرية) بواسطة {joints}. اسحب مباشرة في منفذ العرض أو استخدم تحريك المفصل للتحرك على طول الآلية.",
     "dialog.move_constraint_cylindrical": "مقيّد بالمفصل \"{joint}\" — أسطواني (درجتا حرية): يتحرك ويدور حول محور Z للمفصل فقط.",
     "dialog.move_constraint_fixed": "مقيّد بالكامل: {reason}.",
     "dialog.move_constraint_joints_fallback": "المفاصل",
@@ -21,18 +21,18 @@
     "dialog.move_constraint_planar": "مقيّد بالمفصل \"{joint}\" — مستوٍ (3 درجات حرية): يتحرك في مستوى XY ويدور حول محور Z للمفصل فقط.",
     "dialog.move_constraint_revolute": "مقيّد بالمفصل \"{joint}\" — دوّار (درجة حرية واحدة): يدور حول محور Z للمفصل فقط.",
     "dialog.move_constraint_slider": "مقيّد بالمفصل \"{joint}\" — منزلق (درجة حرية واحدة): يتحرك على محور Z للمفصل فقط.",
-    "dialog.move_constraint_zero_dof": "مقيّد بالكامل (0 درجة حرية): {reason}. حرّك المكوّن الأصل المثبّت أو عدّل المفصل بدلاً من ذلك."
+    "dialog.move_constraint_zero_dof": "مقيّد بالكامل (0 درجة حرية): {reason}. حرّك المكوّن الأصل المثبّت أو عدّل المفصل بدلًا من ذلك."
   },
   "de": {
     "dialog.move_constraint_complex": "Teilweise eingeschränkt ({dof} Freiheitsgrade) durch {joints}. Ziehen Sie direkt im Ansichtsfenster oder verwenden Sie Gelenk antreiben.",
-    "dialog.move_constraint_cylindrical": "Durch Gelenk \"{joint}\" eingeschränkt — Zylindrisch (2 Freiheitsgrade): bewegt und dreht sich nur um Gelenk-Z.",
+    "dialog.move_constraint_cylindrical": "Durch Gelenk \"{joint}\" eingeschränkt — Drehschubgelenk (2 Freiheitsgrade): bewegt sich nur entlang Gelenk-Z und dreht sich nur um Gelenk-Z.",
     "dialog.move_constraint_fixed": "Vollständig eingeschränkt: {reason}.",
     "dialog.move_constraint_joints_fallback": "Gelenke",
     "dialog.move_constraint_parallel": "Durch Gelenk \"{joint}\" eingeschränkt — Parallel (4 Freiheitsgrade): verschiebt sich frei und dreht sich nur um Gelenk-Z.",
-    "dialog.move_constraint_pin_slot": "Durch Gelenk \"{joint}\" eingeschränkt — Stift-Schlitz (2 Freiheitsgrade): bewegt sich entlang Gelenk-X und dreht sich nur um Gelenk-Z.",
+    "dialog.move_constraint_pin_slot": "Durch Gelenk \"{joint}\" eingeschränkt — Stift-Nut-Gelenk (2 Freiheitsgrade): bewegt sich entlang Gelenk-X und dreht sich nur um Gelenk-Z.",
     "dialog.move_constraint_planar": "Durch Gelenk \"{joint}\" eingeschränkt — Eben (3 Freiheitsgrade): bewegt sich in der Gelenk-XY-Ebene und dreht sich nur um Gelenk-Z.",
     "dialog.move_constraint_revolute": "Durch Gelenk \"{joint}\" eingeschränkt — Drehgelenk (1 Freiheitsgrad): dreht sich nur um Gelenk-Z.",
-    "dialog.move_constraint_slider": "Durch Gelenk \"{joint}\" eingeschränkt — Schiebegelenk (1 Freiheitsgrad): bewegt sich nur entlang Gelenk-Z.",
+    "dialog.move_constraint_slider": "Durch Gelenk \"{joint}\" eingeschränkt — Schubgelenk (1 Freiheitsgrad): bewegt sich nur entlang Gelenk-Z.",
     "dialog.move_constraint_zero_dof": "Vollständig eingeschränkt (0 Freiheitsgrade): {reason}. Bewegen Sie stattdessen die verankerte übergeordnete Komponente oder bearbeiten Sie das Gelenk."
   },
   "he": {

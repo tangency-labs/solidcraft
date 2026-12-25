@@ -11,6 +11,8 @@ use super::mesh::Mesh;
 use super::paint::Painted;
 use super::surface::Surface;
 use super::watch::{Error, Stage, Watch};
+use cad_geom::det::DetMath;
+use cad_geom::facet_side::{facet_gap_on, rim_axis};
 use std::collections::HashMap;
 
 /// The solid: its bodies' faces, their edges and those edges' end vertices, every curve and surface with its
@@ -24,6 +26,9 @@ pub struct Brep {
     pub faces: Vec<Face>,
     /// Faces on a surface left as facets because their neighbours' surfaces do not meet them near the mesh.
     pub demoted: usize,
+    /// The volume the mesh encloses, and the most the solid's may differ from it (`volume_gap`).
+    pub mesh_volume: f64,
+    pub volume_gap: f64,
 }
 
 /// An edge from one vertex to another (they are the same on a closed one) along its curve.
@@ -190,7 +195,7 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
                 0.5 * norm(cross(sub(b, a), sub(c, a)))
             })
             .sum();
-        if !(volume(&verts, &tv, m) / 6.0 > 1e-9 * area.powf(1.5)) {
+        if !(volume(&verts, &tv, m) / 6.0 > 1e-9 * area.det_powf(1.5)) {
             return Err(String::from("a body encloses no volume (its facets lie flat on each other)").into());
         }
     }
@@ -234,25 +239,45 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
         }
         match lay_out(&verts, &tv, &twin, &body, tri_face, surfaces, tol)? {
             Ok(l) => break l,
-            Err(faces) => {
-                let weakest = |&c: &usize| (!cands[c].doubtful, cands[c].tris.len());
-                let mut out: Vec<usize> = faces.iter().map(|&f| cand_of[f]).filter(|&c| c != NONE).collect();
-                out.sort_by_key(weakest);
-                match out.first() {
-                    Some(&c) => keep[c] = false,
-                    None => return Err(String::from("a facet's corner is off its own plane").into()),
+            // each set's weakest face, all in one round (a set one of whose faces already went is settled)
+            Err(sets) => {
+                let mut gone = 0;
+                for (faces, _) in &sets {
+                    let mut out: Vec<usize> = faces.iter().map(|&f| cand_of[f]).filter(|&c| c != NONE).collect();
+                    if out.iter().any(|&c| !keep[c]) {
+                        continue;
+                    }
+                    out.sort_by_key(|&c| (!cands[c].doubtful, cands[c].tris.len()));
+                    if let Some(&c) = out.first() {
+                        keep[c] = false;
+                        gone += 1;
+                    }
+                }
+                if gone == 0 {
+                    // facets alone meet on their own corners, so no mesh is known to get here
+                    let [x, y, z] = sets.first().map_or([0.0; 3], |s| s.1);
+                    return Err(format!(
+                        "the facets at ({x:.3}, {y:.3}, {z:.3}) mm do not meet: remesh them there, or convert with the Standard method"
+                    )
+                    .into());
                 }
             }
         }
     };
     step(3)?;
-    let brep = assemble(tol, &tv, &body, bodies, layout, keep.iter().filter(|k| !**k).count());
+    let mesh_volume: f64 = members.iter().map(|m| volume(&verts, &tv, m) / 6.0).sum();
+    let gap = volume_gap(&verts, &tv, &layout, tol);
+    let mut brep = assemble(tol, &tv, &body, bodies, layout, keep.iter().filter(|k| !**k).count());
+    (brep.mesh_volume, brep.volume_gap) = (mesh_volume, gap);
     step(4)?;
     Ok(brep)
 }
 
-/// The faces' topology and geometry; Ok(Err(faces)) when some corner or edge cannot lie on all its faces'
-/// surfaces near the mesh (the faces concerned, one of which should become facets).
+/// Faces of which one should become facets, and a point of the mesh where they fail to meet.
+type Unmet = (Vec<usize>, V3);
+
+/// The faces' topology and geometry; Ok(Err(sets)) when some corners, edges or facets cannot lie on all their faces'
+/// surfaces near the mesh.
 #[allow(clippy::type_complexity)]
 fn lay_out(
     verts: &[V3],
@@ -262,7 +287,7 @@ fn lay_out(
     tri_face: Vec<usize>,
     surfaces: Vec<Option<Surface>>,
     tol: f64,
-) -> Result<Result<Layout, Vec<usize>>, String> {
+) -> Result<Result<Layout, Vec<Unmet>>, String> {
     let he_from = |h: usize| tv[h / 3][h % 3] as usize;
     let he_to = |h: usize| tv[h / 3][(h % 3 + 1) % 3] as usize;
     let face = |h: usize| tri_face[h / 3];
@@ -308,8 +333,27 @@ fn lay_out(
         let on: Vec<Surface> = faces_at[v].iter().filter_map(|&f| surfaces[f]).collect();
         match snap(verts[v], &on, tol, 100.0 * tol) {
             Some(p) => pos[v] = p,
-            None => return Ok(Err(faces_at[v].clone())),
+            None => return Ok(Err(vec![(faces_at[v].clone(), verts[v])])),
         }
+    }
+
+    // a facet its neighbours' surfaces have pressed onto a line or a point (a narrow step between them, its corners
+    // moved onto them) has no face left: one of those surfaces becomes facets, and its corners stay apart
+    let pressed: Vec<Unmet> = (0..tv.len())
+        .filter(|&t| surfaces[tri_face[t]].is_none())
+        .filter_map(|t| {
+            let ids = tv[t].map(|i| i as usize);
+            let now = facet_height(ids.map(|i| pos[i]));
+            (now <= FLAT * tol && now < 1e-3 * facet_height(ids.map(|i| verts[i]))).then(|| {
+                let mut on: Vec<usize> = ids.iter().flat_map(|&i| faces_at[i].iter().copied()).filter(|&f| surfaces[f].is_some()).collect();
+                on.sort_unstable();
+                on.dedup();
+                (on, verts[ids[0]])
+            })
+        })
+        .collect();
+    if !pressed.is_empty() {
+        return Ok(Err(pressed));
     }
 
     // each face's surface for its edges: a facet's own plane through its corners where they now are, so an edge
@@ -317,11 +361,8 @@ fn lay_out(
     let mut geo = surfaces.clone();
     for (t, &f) in tri_face.iter().enumerate() {
         if surfaces[f].is_none() {
-            let [a, b, c] = tv[t].map(|i| pos[i as usize]);
-            let n = cross(sub(b, a), sub(c, a));
-            if norm(n) > 0.0 {
-                geo[f] = Some(Surface::Plane { origin: a, normal: normalize(n) });
-            }
+            let p = tv[t].map(|i| pos[i as usize]);
+            geo[f] = facet_normal(p, tol).map(|normal| Surface::Plane { origin: p[0], normal });
         }
     }
 
@@ -359,6 +400,47 @@ fn lay_out(
         }
     }
 
+    // an edge whose ends their surfaces have put within the tolerance of each other (or that starts and ends at one
+    // corner) has no extent left when the surfaces pinned two corners together (they are as close as their places
+    // are known: a hundred times what `snap` leaves a corner off its surfaces, and a thousandth of their distance in
+    // the mesh or less), or when the surfaces made it run out and back (the loop it makes, closed across its gap, is
+    // narrower than the tolerance, twice its area over its length, and is not the loop the mesh had: it is over twice
+    // as long, or under half as wide for its length; a spike of its face pressed flat onto the other). Its face is a
+    // sliver of the mesh (a needle, a spike, or a loop round nothing), often on a surface that nearly repeats a
+    // neighbour's, so the surfaces at each corner meet in one point, and a loop round nothing would be taken for a
+    // whole circle. One of its two faces becomes facets, whose corners then follow the other surfaces apart. A short
+    // edge the surfaces only shorten keeps its faces, and so does a loop the surfaces left as the mesh had it, however
+    // small: the rim of a hole no wider than the tolerance
+    let pinned: Vec<Unmet> = chains
+        .iter()
+        .zip(&sides)
+        .filter(|&(c, &(fa, fb))| {
+            let (va, vb) = (c[0], c[c.len() - 1]);
+            let gap = norm(sub(pos[va], pos[vb]));
+            let surfaced = surfaces[fa].is_some() || surfaces[fb].is_some();
+            if !(surfaced && gap <= tol) {
+                return false;
+            }
+            if va != vb && gap <= 1e-4 * tol && gap < 1e-3 * norm(sub(verts[va], verts[vb])) {
+                return true;
+            }
+            let along: f64 = c.windows(2).map(|w| norm(sub(pos[w[1]], pos[w[0]]))).sum();
+            let o = pos[va];
+            let twice_area = norm(c.windows(2).fold([0.0; 3], |s, w| add(s, cross(sub(pos[w[0]], o), sub(pos[w[1]], o)))));
+            if !(along > tol && twice_area < tol * along) {
+                return false;
+            }
+            let along_mesh: f64 = c.windows(2).map(|w| norm(sub(verts[w[1]], verts[w[0]]))).sum();
+            let o = verts[va];
+            let twice_area_mesh = norm(c.windows(2).fold([0.0; 3], |s, w| add(s, cross(sub(verts[w[0]], o), sub(verts[w[1]], o)))));
+            along > 2.0 * along_mesh || twice_area * along_mesh * along_mesh < 0.5 * twice_area_mesh * along * along
+        })
+        .map(|(c, &(fa, fb))| (vec![fa, fb], verts[c[0]]))
+        .collect();
+    if !pinned.is_empty() {
+        return Ok(Err(pinned));
+    }
+
     // the edges whose surfaces meet in a known line or circle (a tangent one too: a fillet's) through both its ends:
     // corners stay where their surfaces put them, and a tangent curve, which is only known to the band where the two
     // surfaces are within the tolerance of each other, is moved through them; a loop's own vertex moves onto it
@@ -390,7 +472,7 @@ fn lay_out(
             }
             (Some(a), Some(b), None) => match refine(&p, &[a, b], tol) {
                 Some(q) => edges.push(q),
-                None => return Ok(Err(vec![fa, fb])),
+                None => return Ok(Err(vec![(vec![fa, fb], verts[c[0]])])),
             },
             _ => edges.push(p),
         }
@@ -460,25 +542,65 @@ fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout,
     for f in 0..nf {
         let (surface, same_sense) = match l.surfaces[f] {
             Some(s) => {
-                let along: f64 = tris_of[f]
-                    .iter()
-                    .map(|&t| {
-                        let [a, b, c] = corners(t);
-                        dot(cross(sub(b, a), sub(c, a)), s.normal(scale(add(add(a, b), c), 1.0 / 3.0)))
-                    })
-                    .sum();
-                let pts: Vec<V3> = tris_of[f].iter().flat_map(|&t| corners(t)).collect();
-                (placed(&s, &pts), along >= 0.0)
+                let facets: Vec<[V3; 3]> = tris_of[f].iter().map(|&t| corners(t)).collect();
+                let along: f64 =
+                    facets.iter().map(|&[a, b, c]| dot(cross(sub(b, a), sub(c, a)), s.normal(scale(add(add(a, b), c), 1.0 / 3.0)))).sum();
+                let surface = seated(&s, &facets, &l.loops[f], &l, tol).unwrap_or_else(|| placed(&s, facets.as_flattened()));
+                (surface, along >= 0.0)
             }
             None => {
-                let [a, b, c] = corners(tris_of[f][0]);
-                let frame = Frame::new(a, normalize(cross(sub(b, a), sub(c, a))), sub(b, a));
+                // a facet with no height (a sliver of the mesh that could not be split away) takes any plane along it
+                let p = corners(tris_of[f][0]);
+                let frame = match facet_normal(p, tol) {
+                    Some(n) => Frame::new(p[0], n, sub(p[1], p[0])),
+                    None => {
+                        let along = longest_edge(p).1;
+                        Frame::new(p[0], perp(along), along)
+                    }
+                };
                 (FaceSurface::Plane { frame }, true)
             }
         };
         faces.push(Face { surface, same_sense, loops: l.loops[f].clone(), body: body[tris_of[f][0]], fit: l.surfaces[f] });
     }
-    Brep { tolerance: tol, bodies, vertices, edges, faces, demoted }
+    Brep { tolerance: tol, bodies, vertices, edges, faces, demoted, mesh_volume: 0.0, volume_gap: 0.0 }
+}
+
+/// A facet no taller than this times the tolerance has no plane of its own: its corners are on one line as closely
+/// as their places are known.
+const FLAT: f64 = 1e-4;
+
+/// A facet's longest edge, from which corner and along what.
+fn longest_edge(p: [V3; 3]) -> (usize, V3) {
+    let [a, b, c] = p;
+    let edges = [sub(b, a), sub(c, b), sub(a, c)];
+    let mut long = (0, edges[0]);
+    for (k, e) in edges.into_iter().enumerate().skip(1) {
+        if norm(e) > norm(long.1) {
+            long = (k, e);
+        }
+    }
+    long
+}
+
+/// Twice a facet's area as a vector, taken at the corner its longest edge starts from.
+fn area_vector(p: [V3; 3]) -> V3 {
+    let (k, e) = longest_edge(p);
+    let [a, b, c] = p;
+    let (from, third) = [(a, c), (b, a), (c, b)][k];
+    cross(e, sub(third, from))
+}
+
+/// A facet's height over its longest edge; 0 where its corners are one point.
+fn facet_height(p: [V3; 3]) -> f64 {
+    let long = norm(longest_edge(p).1);
+    if long > 0.0 { norm(area_vector(p)) / long } else { 0.0 }
+}
+
+/// A facet's unit normal, however small the facet; None where its corners lie on one line.
+fn facet_normal(p: [V3; 3], tol: f64) -> Option<V3> {
+    let n = area_vector(p);
+    (facet_height(p) > FLAT * tol).then(|| scale(n, 1.0 / norm(n)))
 }
 
 /// Distinct vertices (as the mesh pairs them, to 1e-6 of the diagonal), each facet with three of them, and the mesh
@@ -630,7 +752,7 @@ fn twins(verts: &[V3], tv: &[[u32; 3]]) -> Result<Vec<usize>, String> {
                 let w = sub(c, pa);
                 let w = normalize(sub(w, scale(e, dot(w, e))));
                 let n = normal_of(tv[h / 3].map(|i| verts[i as usize]));
-                (h, dot(w, y).atan2(dot(w, x)), cross(e, w), n)
+                (h, dot(w, y).det_atan2(dot(w, x)), cross(e, w), n)
             })
             .collect();
         for &(h, ang, turn, n) in &fan {
@@ -725,6 +847,20 @@ fn turn_outward(verts: &[V3], tv: &mut [[u32; 3]], twin: &[usize]) -> (Vec<usize
         bodies += 1;
     }
     (body, turned)
+}
+
+/// The most volume between the mesh and the solid laid out as `l`: over each facet what its face's surface can stand
+/// off it (`facet_gap_on`), given how far that surface is from the facet's corners, how far those were moved onto the
+/// surfaces they share, and the tolerance the solid's faces and edges meet within. A solid whose volume differs by
+/// more has a face that is not where its facets are.
+fn volume_gap(verts: &[V3], tv: &[[u32; 3]], l: &Layout, tol: f64) -> f64 {
+    tv.iter()
+        .zip(&l.tri_face)
+        .map(|(t, &f)| {
+            let surface = l.surfaces[f].as_ref().map(Surface::analytic);
+            facet_gap_on(t.map(|i| verts[i as usize]), t.map(|i| l.pos[i as usize]), surface.as_ref(), tol)
+        })
+        .sum()
 }
 
 /// Six times the volume the facets enclose (about their first vertex, for precision).
@@ -822,11 +958,31 @@ fn placed(s: &Surface, pts: &[V3]) -> FaceSurface {
         Surface::Cylinder { axis, point, radius } => FaceSurface::Cylinder { frame: Frame::new(point, axis, perp(axis)), radius },
         Surface::Cone { axis, apex, half_angle } => {
             let h = pts.iter().map(|&p| dot(sub(p, apex), axis)).sum::<f64>() / pts.len().max(1) as f64;
-            FaceSurface::Cone { frame: Frame::new(add(apex, scale(axis, h)), axis, perp(axis)), radius: h * half_angle.tan(), half_angle }
+            FaceSurface::Cone { frame: Frame::new(add(apex, scale(axis, h)), axis, perp(axis)), radius: h * half_angle.det_tan(), half_angle }
         }
         Surface::Sphere { center, radius } => FaceSurface::Sphere { frame: Frame::new(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), radius },
         Surface::Torus { axis, center, major, minor } => FaceSurface::Torus { frame: Frame::new(center, axis, perp(axis)), major, minor },
     }
+}
+
+/// A sphere under a face bounded by one loop, its axis through the loop where the axis z leaves open which side of the
+/// loop the face is: a face that holds both poles (the large part of a ball whose rim lies about x) reads as well as
+/// the small part turned over, and a ball beside it cannot tell. The facets the face replaces say which it is
+/// (`rim_axis`). None for any other face, and where the axis z tells.
+fn seated(s: &Surface, facets: &[[V3; 3]], loops: &[Vec<(usize, bool)>], l: &Layout, tol: f64) -> Option<FaceSurface> {
+    let (Surface::Sphere { center, radius }, [rim]) = (*s, loops) else { return None };
+    let points: Vec<&[V3]> = rim.iter().map(|&(e, _)| l.edges[e].as_slice()).collect();
+    let circles: Vec<V3> = rim
+        .iter()
+        .filter_map(|&(e, _)| match l.known[e] {
+            Some(Curve::Circle { axis, .. }) => Some(axis),
+            _ => None,
+        })
+        .take(8)
+        .collect();
+    let axis = rim_axis(center, radius, facets, &points, &circles, tol)?;
+    let start = l.edges[rim.first()?.0].first()?;
+    Some(FaceSurface::Sphere { frame: Frame::new(center, axis, sub(*start, center)), radius })
 }
 
 /// A known line or circle, run the way `p` goes along it, through both its end vertices exactly (they are on it to
@@ -1096,7 +1252,7 @@ impl Curve {
                 Cylinder { axis, point, radius } if parallel(axis, ax) && on_axis(point) => Some(Section::Line([0.0, radius], [1.0, 0.0])),
                 Cone { axis, apex, half_angle } if parallel(axis, ax) && on_axis(apex) => {
                     let s = dot(axis, ax).signum();
-                    Some(Section::Line([height(apex), 0.0], [s * half_angle.cos(), half_angle.sin()]))
+                    Some(Section::Line([height(apex), 0.0], [s * half_angle.det_cos(), half_angle.det_sin()]))
                 }
                 Sphere { center, radius } if on_axis(center) => Some(Section::Circle([height(center), 0.0], radius)),
                 Torus { axis, center, major, minor } if parallel(axis, ax) && on_axis(center) => {
@@ -1145,7 +1301,7 @@ impl Curve {
 /// Where two sections meet nearest `near`; where they touch, or cross within `tol` of touching (fits of tangent
 /// surfaces), the touching point.
 fn meet(a: Section, b: Section, near: [f64; 2], tol: f64) -> Option<[f64; 2]> {
-    let dist = |p: [f64; 2]| (p[0] - near[0]).hypot(p[1] - near[1]);
+    let dist = |p: [f64; 2]| (p[0] - near[0]).det_hypot(p[1] - near[1]);
     let nearer = |p: [f64; 2], q: [f64; 2]| if dist(p) <= dist(q) { p } else { q };
     match (a, b) {
         (Section::Line(p, d), Section::Line(q, e)) => {
@@ -1159,7 +1315,7 @@ fn meet(a: Section, b: Section, near: [f64; 2], tol: f64) -> Option<[f64; 2]> {
         (Section::Line(p, d), Section::Circle(c, r)) | (Section::Circle(c, r), Section::Line(p, d)) => {
             let t = (c[0] - p[0]) * d[0] + (c[1] - p[1]) * d[1];
             let foot = [p[0] + t * d[0], p[1] + t * d[1]];
-            let h = (c[0] - foot[0]).hypot(c[1] - foot[1]);
+            let h = (c[0] - foot[0]).det_hypot(c[1] - foot[1]);
             if h > r + tol {
                 return None;
             }
@@ -1168,7 +1324,7 @@ fn meet(a: Section, b: Section, near: [f64; 2], tol: f64) -> Option<[f64; 2]> {
         }
         (Section::Circle(c1, r1), Section::Circle(c2, r2)) => {
             let (dx, dy) = (c2[0] - c1[0], c2[1] - c1[1]);
-            let d = dx.hypot(dy);
+            let d = dx.det_hypot(dy);
             if d < 1e-12 {
                 return None;
             }

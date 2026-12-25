@@ -87,6 +87,24 @@ impl SolveApp {
         true
     }
 
+    /// Construction plane, axis or point `id` double-clicked in the view: its editor opens, as a
+    /// double-click on its History row does. One of a component other than the active one, or
+    /// another kind of feature, leaves everything as it was. Whether an editor was started.
+    pub(crate) fn edit_construction(&mut self, id: u64) -> bool {
+        use solidcraft_engine::doc::FeatureKind;
+        if self.pending_feature_edit.is_some() {
+            return false;
+        }
+        let Some(f) = self.session.doc.feature(id) else { return false };
+        if f.component != self.session.active_component
+            || !matches!(f.kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
+        {
+            return false;
+        }
+        self.edit_feature(id);
+        true
+    }
+
     pub(crate) fn prepare_feature_edit(&mut self, feature: u64, index: usize, marker: Option<usize>) {
         let source = self.session.scratch();
         let mut original = source.scratch();
@@ -152,11 +170,24 @@ impl SolveApp {
             Ok((original, rolled)) => {
                 // A stale result is discarded, never restarted against a newer design.
                 // Adoption preserves the live history stacks and current selection.
-                let restore = if pending.feature.is_some() { rolled } else { original.scratch() };
-                if let Err(error) = self.session.restore_editor(&pending.source, restore) {
-                    ended(self, "feature_edit", Outcome::Failed(error.to_string()));
-                    self.set_status(error.to_string(), true);
-                    return;
+                // Parameters changed meanwhile go into the design the editor opens on (#38464).
+                // Their undo steps were taken before its rollback, on the whole design: they stay.
+                let changed = !std::sync::Arc::ptr_eq(&self.session.doc, &pending.source.doc);
+                let history = changed.then(|| (self.session.undo.clone(), self.session.redo.clone()));
+                let prepared = self.session.with_changed_parameters(&pending.source, original).and_then(|original| {
+                    let restore = if pending.feature.is_some() { rolled } else { original.scratch() };
+                    self.session.restore_editor(&pending.source, restore).map(|()| original)
+                });
+                let original = match prepared {
+                    Ok(original) => original,
+                    Err(error) => {
+                        ended(self, "feature_edit", Outcome::Failed(error.to_string()));
+                        self.set_status(error.to_string(), true);
+                        return;
+                    }
+                };
+                if let Some((undo, redo)) = history {
+                    (self.session.undo, self.session.redo) = (undo, redo);
                 }
                 ended(self, "feature_edit", if pending.opens() { Outcome::Done } else { Outcome::Cancelled });
                 if let Some(feature) = pending.feature {

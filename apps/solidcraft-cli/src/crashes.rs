@@ -18,32 +18,32 @@ pub fn run(args: &[String]) -> Result<(), String> {
         None | Some("list") => {
             let reports = crash::list(&dir);
             if args.iter().any(|a| a == "--json") {
-                println!("{}", super::pretty(&json!({ "dir": dir.to_string_lossy(), "reports": reports })));
+                crate::print_line(&super::pretty(&json!({ "dir": dir.to_string_lossy(), "reports": reports })))?;
                 return Ok(());
             }
-            println!("crash reports in {}", dir.display());
+            crate::print_line(&format!("crash reports in {}", dir.display()))?;
             if reports.is_empty() {
-                println!("  (none)");
+                crate::print_line("  (none)")?;
             }
             for r in reports {
                 let times = if r.count > 1 { format!(" ×{}", r.count) } else { String::new() };
                 let cmd = r.command.map(|c| format!(" in {c}")).unwrap_or_default();
                 let replay = if r.replayable { "  [replayable]" } else { "" };
-                println!("  {}  {}{times}{cmd}  v{}{replay}\n      {}", r.id, r.kind, r.version, r.message);
+                crate::print_line(&format!("  {}  {}{times}{cmd}  v{}{replay}\n      {}", r.id, r.kind, r.version, r.message))?;
             }
             Ok(())
         }
         Some("show") => {
-            println!("{}", super::pretty(&crash::read(&dir, id()?)?));
+            crate::print_line(&super::pretty(&crash::read(&dir, id()?)?))?;
             Ok(())
         }
         Some("replay") => replay(&crash::read(&dir, id()?)?),
         Some("dir") => {
-            println!("{}", dir.display());
+            crate::print_line(&dir.display().to_string())?;
             Ok(())
         }
         Some("clear") => {
-            println!("deleted {} report(s)", crash::clear(&dir, args.get(1).map(String::as_str)));
+            crate::print_line(&format!("deleted {} report(s)", crash::clear(&dir, args.get(1).map(String::as_str))))?;
             Ok(())
         }
         _ => Err(usage()),
@@ -75,19 +75,19 @@ fn replay(report: &Value) -> Result<(), String> {
         }
     }));
     if report["kind"] == "unclean_exit" {
-        println!("this crash ended the app without a report: if this process ends abruptly, it reproduced");
+        crate::print_line("this crash ended the app without a report: if this process ends abruptly, it reproduced")?;
     }
-    println!(
+    crate::print_line(&format!(
         "replaying {} command(s) on {}",
         commands.len(),
         report["design_path"].as_str().map_or_else(|| "a new design".to_string(), |d| d.to_string())
-    );
+    ))?;
     for (i, c) in commands.iter().enumerate() {
         let cmd = c["command"].as_str().unwrap_or_default();
-        let r = s.execute(cmd, c.get("params").unwrap_or(&Value::Null));
+        let r = solidcraft_engine::step_params(c).and_then(|p| s.execute(cmd, &p));
         match r {
-            Ok(_) => println!("  {:>3}. {cmd}: ok", i + 1),
-            Err(e) => println!("  {:>3}. {cmd}: {e}", i + 1),
+            Ok(_) => crate::print_line(&format!("  {:>3}. {cmd}: ok", i + 1))?,
+            Err(e) => crate::print_line(&format!("  {:>3}. {cmd}: {e}", i + 1))?,
         }
     }
     let _ = std::panic::take_hook();
@@ -95,16 +95,20 @@ fn replay(report: &Value) -> Result<(), String> {
     let want = report["signature"].as_str().unwrap_or_default();
     let same = seen.iter().any(|(l, m)| format!("{:016x}", crash::signature(l, m)) == want);
     if same {
-        println!(
+        crate::print_line(&format!(
             "reproduced: the same internal error ({}) at {}",
             report["message"].as_str().unwrap_or_default(),
             report["location"].as_str().unwrap_or_default()
-        );
+        ))?;
     } else if let Some((l, m)) = seen.first() {
-        println!("an internal error happened, but not the reported one: {m} at {l}");
-        println!("(the report says: {} at {})", report["message"].as_str().unwrap_or_default(), report["location"].as_str().unwrap_or_default());
+        crate::print_line(&format!("an internal error happened, but not the reported one: {m} at {l}"))?;
+        crate::print_line(&format!(
+            "(the report says: {} at {})",
+            report["message"].as_str().unwrap_or_default(),
+            report["location"].as_str().unwrap_or_default()
+        ))?;
     } else {
-        println!("did not reproduce: no internal error (fixed, or it depends on something the replay does not have)");
+        crate::print_line("did not reproduce: no internal error (fixed, or it depends on something the replay does not have)")?;
     }
     Ok(())
 }

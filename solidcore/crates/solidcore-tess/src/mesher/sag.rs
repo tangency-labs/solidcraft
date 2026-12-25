@@ -46,7 +46,7 @@ pub(crate) struct RefineLimits {
 /// at most the point limit. For the curvature comparison use the surface point at each corner's
 /// parameters where it evaluates. Held positions still determine side lengths and shape.
 pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec3], uv: &mut Vec<[f64; 2]>, tris: &mut Vec<[u32; 3]>, limits: RefineLimits) -> Refinement {
-    let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map_or(Vec3::ZERO, |d| d.0);
+    let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).map_or(Vec3::ZERO, |d| d.0);
     if !(tol.is_finite() && tol > 0.0) || tris.is_empty() {
         let pos = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| at(*q))).collect();
         return Refinement { capped: false, pos, displaced: Vec::new() };
@@ -65,7 +65,7 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
     // point of the same parameters: those parameters need not be the nearest (a straight line in
     // the parameters is no geodesic near a pole), and only the departure across the surface
     // counts. Where the normal is undefined (a pole), the whole distance.
-    let off = |q: [f64; 2], c: Vec3| match s.derivs(q[0], q[1]) {
+    let off = |q: [f64; 2], c: Vec3| match s.derivs(q[0], q[1]).map(crate::vec::k3) {
         Some((p, su, sv)) => su.cross(sv).normalized().map_or_else(|| p.dist(c), |n| (p - c).dot(n).abs()),
         None => Vec3::ZERO.dist(c),
     };
@@ -128,6 +128,15 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
         // inside the face divides by four. A triangle whose middle is off splits its side inside
         // the face that sags most, while that side still contributes; what is left comes from
         // its boundary sides, which the edges' own sampling keeps within the tolerance.
+        // A triangle whose corners lie on one line in (u, v) bounds no part of the face: its
+        // sides' middles lie on that line too, so its children would lie on it as well and stay
+        // as far off the surface, split round after round, each round a node, until the bound of
+        // points (a sphere's face along a parameter line, a long helical pipe's wall: the meshes
+        // of brep-bench's chain-of-three-balls-halved and helical-pipe-forty-turns did not close,
+        // their triangles repeated thousands of times at one place). It is not split.
+        if flat_in_uv(qa, qb, qc) {
+            continue;
+        }
         let worst = inner.iter().max_by(|x, y| x.0.total_cmp(&y.0)).copied();
         let split = match worst {
             Some((sag, _, e)) if sag > tol => e,
@@ -254,7 +263,7 @@ fn overlapping_seam_edges(
 
 /// Finite surface point at `q`, which may lack a regular normal at a pole.
 fn point_at(s: &super::poles::Face, q: [f64; 2]) -> Option<Vec3> {
-    s.derivs(q[0], q[1]).map(|(p, _, _)| p).filter(|p| p.is_finite())
+    s.derivs(q[0], q[1]).map(crate::vec::k3).map(|(p, _, _)| p).filter(|p| p.is_finite())
 }
 
 /// The farthest the finished triangles lie from the surface (mm) at their middles and their
@@ -279,7 +288,7 @@ fn triangle_sag(s: &super::poles::Face, poles: &Poles, uv: &[[f64; 2]], t: &[u32
     let corner = |i: u32| Some((at(i)?, *uv.get(i as usize)?));
     let [Some((a, qa)), Some((b, qb)), Some((c, qc))] = t.map(corner) else { return [None; 4] };
     let off = |q: [f64; 2], x: Vec3| {
-        let (p, su, sv) = s.derivs(q[0], q[1])?;
+        let (p, su, sv) = s.derivs(q[0], q[1]).map(crate::vec::k3)?;
         let d = su.cross(sv).normalized().map_or_else(|| p.dist(x), |n| (p - x).dot(n).abs());
         d.is_finite().then_some(d)
     };
@@ -314,7 +323,7 @@ impl<'a> Poles<'a> {
 
     /// Whether each direction is collapsed at the node of parameters `q`.
     fn at(&self, q: [f64; 2]) -> [bool; 2] {
-        let key = [q[0].to_bits(), q[1].to_bits()];
+        let key = q.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
         if let Some(f) = self.flags.borrow().get(&key) {
             return *f;
         }
@@ -348,6 +357,20 @@ impl<'a> Poles<'a> {
             if free_cnt[1] > 0 { free_sum[1] / free_cnt[1] as f64 } else { all_sum[1] / n },
         ]
     }
+}
+
+/// How small a triangle's area in (u, v) may be, against the square of its longest side there,
+/// before its corners count as on one line ([`flat_in_uv`]): far above rounding, far below any
+/// triangle a layout makes.
+const FLAT_IN_UV: f64 = 1e-9;
+
+/// Whether the triangle with corners `a`, `b`, `c` in (u, v) is flat there: its corners on one
+/// line, its area within [`FLAT_IN_UV`] of its longest side squared.
+fn flat_in_uv(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    let twice = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+    let side = |x: [f64; 2], y: [f64; 2]| (x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]);
+    let longest = side(a, b).max(side(b, c)).max(side(c, a));
+    !(twice > 2.0 * FLAT_IN_UV * longest)
 }
 
 /// The longest side of triangle `t` when the angle opposite it is past `degrees` and the side lies
@@ -424,7 +447,7 @@ pub(crate) fn flip(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec
     let pos: Vec<Vec3> = uv
         .iter()
         .enumerate()
-        .map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| s.derivs(q[0], q[1]).map_or(Vec3::ZERO, |d| d.0)))
+        .map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| s.derivs(q[0], q[1]).map(crate::vec::k3).map_or(Vec3::ZERO, |d| d.0)))
         .collect();
     flip_with_pos(s, tol, poles, &pos, uv, tris);
 }
@@ -437,7 +460,7 @@ pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos
     let mean = |qs: &[[f64; 2]]| poles.mean(qs);
     let p = |i: u32| pos.get(i as usize).copied();
     let q = |i: u32| uv.get(i as usize).copied();
-    let off = |m: [f64; 2], c: Vec3| match s.derivs(m[0], m[1]) {
+    let off = |m: [f64; 2], c: Vec3| match s.derivs(m[0], m[1]).map(crate::vec::k3) {
         Some((x, su, sv)) => su.cross(sv).normalized().map_or_else(|| x.dist(c), |n| (x - c).dot(n).abs()),
         None => Vec3::ZERO.dist(c),
     };
@@ -470,7 +493,7 @@ pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos
         let m = mean(&[qa, qb, qc]);
         let cross_f = (b - a).cross(c - a);
         let center = (a + b + c) * (1.0 / 3.0);
-        match s.derivs(m[0], m[1]) {
+        match s.derivs(m[0], m[1]).map(crate::vec::k3) {
             Some((x, su, sv)) => {
                 let sn = su.cross(sv);
                 let dot_n = Some(cross_f.dot(sn));
@@ -527,7 +550,12 @@ pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos
             }
         };
         let (ma, mb) = (cached(t1, ta), cached(t2, tb));
-        let worse = ma.dev.max(mb.dev);
+        // A triangle facing against the surface (its corners on the surface, its facet turned
+        // over: a sliver across a narrow band that the surface bends under) has folded onto its
+        // neighbour, whatever its angle to the surface: any flip that turns both new triangles
+        // the surface's way is better.
+        let folded = |m: TriMetrics| m.dot_n.is_some_and(|v| v * sign < 0.0);
+        let worse = if folded(ma) || folded(mb) { f64::INFINITY } else { ma.dev.max(mb.dev) };
         let degree = 1f64.to_radians();
         if worse < degree {
             continue;
@@ -591,8 +619,8 @@ mod tests {
         use solidcore::eval::plan::EvalCurve;
         let s = EvalSurface::Revolved {
             profile: EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[3.0, 0.0, 0.0, 1.0], [3.0, 0.0, 4.0, 1.0]] },
-            origin: Vec3::ZERO,
-            axis: Vec3::Z,
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
             transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
             swap: false,
         };

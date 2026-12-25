@@ -10,6 +10,11 @@ generated legal notices remain with their repository tools. A crate build copies
 its `package-inputs.txt` inputs into OUT_DIR. An unpacked published crate reads
 those inputs from its own `embedded/` directory instead.
 
+Engine's build script also packs the licences and the render library's JSON beside their
+copies (`<input>.z`), and the engine embeds only the packed files: they are unpacked when first
+read (`crates/engine/src/packed_text.rs`). The packed bytes depend only on the text, so builds stay
+reproducible. `package-inputs.txt` and `embedded/` hold the plain files.
+
 Before packaging or publishing, stage these inputs with the wrapper:
 
 ```sh

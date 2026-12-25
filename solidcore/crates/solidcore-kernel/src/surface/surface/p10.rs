@@ -1103,6 +1103,7 @@ impl<'t, 's, O: SolutionObject + 't> LsiGlobalSolver<'t, 's, O> {
             search
         } else {
             let search = Arc::new(certified_line::search(
+                k,
                 net,
                 &line,
                 &jobs,

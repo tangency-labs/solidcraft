@@ -1,6 +1,8 @@
 //! `motion.plot` against the analytic motion of a four-bar and a slider-crank, and
-//! `motion.interference` on two blocks pushed through each other at a known step.
+//! `motion.interference` on two blocks pushed through each other at a known step, and
+//! `motion.simulate` on a drive a loop cannot follow.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_kernel::api::record::Vec3;
@@ -38,7 +40,7 @@ fn four_bar_rocker_velocity_matches_its_analytic_derivative() {
         assert!((w - 50.0).abs() < 1e-6 && a.abs() < 1e-6, "{v}°: {w} deg/s, {a} deg/s²");
     }
     let (value, velocity) = (nums(&rocker["value"]), nums(&rocker["velocity"]));
-    let start = q0.y.atan2(q0.x - 45.0);
+    let start = q0.y.det_atan2(q0.x - 45.0);
     let (mut q, mut peak, mut worst) = (q0, 0.0f64, 0.0f64);
     for k in 0..181 {
         let v = 2.0 * k as f64;
@@ -46,12 +48,12 @@ fn four_bar_rocker_velocity_matches_its_analytic_derivative() {
             q = rocker_pin(v - 2.0, v, q);
         }
         let th2 = (90.0 + v).to_radians();
-        let p = Vec3::new(20.0 * th2.cos(), 20.0 * th2.sin(), 0.0);
-        let (th3, th4) = ((q - p).y.atan2((q - p).x), q.y.atan2(q.x - 45.0));
+        let p = Vec3::new(20.0 * th2.det_cos(), 20.0 * th2.det_sin(), 0.0);
+        let (th3, th4) = ((q - p).y.det_atan2((q - p).x), q.y.det_atan2(q.x - 45.0));
         // The rocker's value is its turn from where it was assembled, made continuous.
         let turned = (th4 - start).to_degrees();
         assert!(((value[k] - turned + 540.0).rem_euclid(360.0) - 180.0).abs() < 1e-6, "{v}°: {} wants {turned}", value[k]);
-        let w4 = 50.0 * 20.0 * (th2 - th3).sin() / (40.0 * (th4 - th3).sin());
+        let w4 = 50.0 * 20.0 * (th2 - th3).det_sin() / (40.0 * (th4 - th3).det_sin());
         peak = peak.max(w4.abs());
         worst = worst.max((velocity[k] - w4).abs());
     }
@@ -76,9 +78,13 @@ fn slider_crank_piston_acceleration_matches_its_analytic_form() {
     let (mut peak, mut worst) = (0.0f64, 0.0f64);
     for k in 0..181 {
         let th = (90.0 + 2.0 * k as f64).to_radians();
-        let root = (b * b - (a * th.sin()).powi(2)).sqrt();
-        assert!((at("position", k, 0) - (a * th.cos() + root)).abs() < 1e-6, "{k}");
-        let want = w * w * (-a * th.cos() - a * a * (2.0 * th).cos() / root - a.powi(4) * (th.sin() * th.cos()).powi(2) / root.powi(3));
+        let root = (b * b - (a * th.det_sin()).det_powi(2)).sqrt();
+        assert!((at("position", k, 0) - (a * th.det_cos() + root)).abs() < 1e-6, "{k}");
+        let want = w
+            * w
+            * (-a * th.det_cos()
+                - a * a * (2.0 * th).det_cos() / root
+                - a.det_powi(4) * (th.det_sin() * th.det_cos()).det_powi(2) / root.det_powi(3));
         peak = peak.max(want.abs());
         // The ends take one-sided differences; inside, central ones.
         let tolerance = if k == 0 || k == 180 { 2e-2 } else { 2e-3 };
@@ -263,4 +269,37 @@ fn motion_analysis_refuses_what_it_cannot_do() {
     // A point of a part that does not move has no velocity.
     let r = run(&mut s, "motion.plot", json!({"study": "Push", "occurrence": "A", "point": [5, 5, 5]}));
     assert!(r["point"]["speed"].as_array().is_some_and(|v| v.len() == 16 && v.iter().all(|x| x.as_f64() == Some(0.0))), "{r}");
+}
+
+/// The four-bar's rocker reaches about 50° from where it is assembled (`motion.play` stops there
+/// with `stopped_by_loop`). A run that drives it to 150° cannot go on: the message names the driven
+/// joint. Started from the pose `motion.play` left, the same drive carries on with the joints
+/// torn apart, so the reply warns that its poses are no motion. A drive within reach says nothing.
+#[test]
+fn a_simulated_drive_past_the_loops_reach_names_its_joint() {
+    let (mut s, _, _) = four_bar();
+    run(&mut s, "motion.study", json!({"name": "Past", "steps": 10, "keys": [{"joint": "Rocker", "points": [[0, 0], [10, 150]]}]}));
+    run(&mut s, "motion.study", json!({"name": "Within", "steps": 10, "keys": [{"joint": "Crank", "points": [[0, 0], [10, 60]]}]}));
+    let go = |s: &mut Session, study: &str| {
+        s.execute("motion.simulate", &json!({"duration": 1.0, "step": 0.001, "output_interval": 0.25, "gravity": [0, 0, 0], "study": study}))
+    };
+    let torn = |r: &Value| -> Vec<String> {
+        let all = r["warnings"].as_array().cloned().unwrap_or_default();
+        all.iter().filter_map(|w| w.as_str()).filter(|w| w.contains("came apart")).map(str::to_string).collect()
+    };
+    // From the assembled pose the run diverges.
+    let e = go(&mut s, "Past").err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("diverged") && e.contains("`Rocker`"), "{e}");
+    // From where `motion.play` stopped it does not, and it is torn.
+    run(&mut s, "joint.drive", json!({"joint": "Rocker", "value": 90}));
+    run(&mut s, "joint.drive", json!({"joint": "Rocker", "value": 0}));
+    run(&mut s, "motion.play", json!({"study": "Past", "step": 10}));
+    let r = go(&mut s, "Past").unwrap_or_else(|e| panic!("{e}"));
+    assert!(r["max_constraint_error"].as_f64().unwrap_or(0.0) > 1.0, "{}", r["max_constraint_error"]);
+    let found = torn(&r);
+    assert!(found.len() == 1 && found[0].contains("`Rocker`") && found[0].contains("from t = "), "{:?}", r["warnings"]);
+    // A drive within reach, from the assembled pose, says nothing.
+    run(&mut s, "motion.play", json!({"study": "Within", "step": 0}));
+    let r = go(&mut s, "Within").unwrap_or_else(|e| panic!("{e}"));
+    assert!(r["max_constraint_error"].as_f64().unwrap_or(1.0) < 1e-6 && torn(&r).is_empty(), "{}", r["warnings"]);
 }

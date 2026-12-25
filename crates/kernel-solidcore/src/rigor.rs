@@ -20,150 +20,27 @@
 //! kernel rig and any other caller that never asked keep the proofs, whatever the designs they
 //! open say.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
+pub use solidcraft_kernel_api::rigor::{
+    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, retry_follows, rigor, within_retry, worded_by_rigor,
+};
 use solidcraft_kernel_api::runtime::Runtime;
 pub use solidcraft_kernel_api::{Certainty, Rigor};
 
-static FOLLOW_DESIGNS: AtomicBool = AtomicBool::new(false);
-
-thread_local! {
-    /// This thread follows designs inside [`following_designs`].
-    static FOLLOW_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// This thread's rigor ([`with_rigor`]).
-    static RIGOR: std::cell::Cell<Rigor> = const { std::cell::Cell::new(Rigor::Certified) };
-}
-
-/// From now on, each design's work runs with the rigor of the design's own "Certify geometry"
-/// setting ([`for_design`]). The application calls it once as it starts (the app, the CLI's
-/// commands that evaluate designs, the MCP server); without it every design certifies.
-pub fn follow_designs() {
-    FOLLOW_DESIGNS.store(true, Ordering::Relaxed);
-}
-
-/// [`follow_designs`] for the work `f` runs on this thread alone, for tests of the setting: the
-/// tests beside them, on other threads, keep certifying.
-#[doc(hidden)]
-pub fn following_designs<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FOLLOW_HERE.with(|c| c.set(self.0));
-        }
-    }
-    let _restore = Restore(FOLLOW_HERE.with(|c| c.replace(true)));
-    f()
-}
-
-/// The rigor of the work of a design whose "Certify geometry" setting is `certify`: its setting
-/// once the application follows designs ([`follow_designs`], [`following_designs`]), otherwise
-/// always [`Rigor::Certified`].
-#[must_use]
-pub fn for_design(certify: bool) -> Rigor {
-    let follow = FOLLOW_DESIGNS.load(Ordering::Relaxed) || FOLLOW_HERE.with(std::cell::Cell::get);
-    if certify || !follow { Rigor::Certified } else { Rigor::Fast }
-}
-
 /// Runs `f` with this thread's kernel work at `rigor`, restoring the thread's own afterwards, also
-/// when `f` panics.
+/// when `f` panics; solidcore is told each ([`Runtime::set_thread_rigor`]).
 pub fn with_rigor<R>(rigor: Rigor, f: impl FnOnce() -> R) -> R {
-    struct Restore(Rigor);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            set(self.0);
-        }
-    }
-    let _restore = Restore(set(rigor));
-    f()
+    solidcraft_kernel_api::rigor::with_rigor_told(
+        rigor,
+        |r| {
+            crate::backend::Solidcore.set_thread_rigor(r);
+        },
+        f,
+    )
 }
 
-/// This thread's rigor ([`with_rigor`]; [`Rigor::Certified`] outside it).
-#[must_use]
-pub fn rigor() -> Rigor {
-    RIGOR.with(std::cell::Cell::get)
-}
-
-thread_local! {
-    /// A failure of this thread's work is run again certified ([`CertifiedRetry`]).
-    static RETRY_FOLLOWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Work inside the [`CertifiedRetry`] scope worded its refusal by its rigor
-    /// ([`worded_by_rigor`]).
-    static WORDING_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// While it lives, a failure of this thread's work is run again certified: the evaluation runs a
-/// feature that fails with "Certify geometry" off once more with the proofs, and reports that
-/// run's result. A refusal of the fast run is never shown, so the work that only words a refusal
-/// (a shell's search for a thinner wall that builds) is left to the certified run, whose refusal
-/// is the one reported. Dropped, the thread's own setting is back, also on a panic.
-#[must_use = "the scope ends when the value is dropped"]
-pub struct CertifiedRetry(bool);
-
-impl CertifiedRetry {
-    /// A failure of this thread's work from now on is run again certified when `retried`.
-    pub fn follows(retried: bool) -> Self {
-        WORDING_LEFT.with(|c| c.set(false));
-        Self(RETRY_FOLLOWS.with(|c| c.replace(retried)))
-    }
-
-    /// Whether work inside this scope worded its refusal by its rigor (a shell's search for a
-    /// thinner wall that builds: left to the certified run, or tried fast where none follows):
-    /// the fast run's refusal is then not what the certified run would say, whatever its kind,
-    /// so it is neither final nor kept, and the certified run must follow.
-    #[must_use]
-    pub fn worded_by_rigor(&self) -> bool {
-        WORDING_LEFT.with(std::cell::Cell::get)
-    }
-}
-
-impl Drop for CertifiedRetry {
-    fn drop(&mut self) {
-        RETRY_FOLLOWS.with(|c| c.set(self.0));
-    }
-}
-
-/// Whether a refusal of this thread's work now is dropped for a certified run of the same work
-/// ([`CertifiedRetry`]): fast work inside it. Certified work is never run again, so its
-/// refusals are always worded in full.
-#[must_use]
-pub(crate) fn certified_retry_follows() -> bool {
-    rigor() == Rigor::Fast && RETRY_FOLLOWS.with(std::cell::Cell::get)
-}
-
-/// Notes that this thread's fast work worded a refusal by its rigor: it left the wording to the
-/// certified run that follows it ([`certified_retry_follows`]), or worded it from fast work
-/// where none follows ([`CertifiedRetry::worded_by_rigor`]).
-pub(crate) fn worded_by_rigor() {
-    WORDING_LEFT.with(|c| c.set(true));
-}
-
-/// Sets this thread's rigor, and tells the kernels the router reaches, giving the one before.
-fn set(rigor: Rigor) -> Rigor {
-    crate::backend::Solidcore.set_thread_rigor(rigor);
-    RIGOR.with(|c| c.replace(rigor))
-}
-
-/// What proving a body's unchecked faces gave ([`crate::Body::prove`]): how many faces each
-/// certainty, the certainty of every face looked at, and the faces' certainty after.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Proved {
-    /// Each face looked at (its index in the body's face order) and its certainty after the proof.
-    pub faces: Vec<(usize, Certainty)>,
-}
-
-impl Proved {
-    /// How many faces came out with `certainty`.
-    #[must_use]
-    pub fn count(&self, certainty: Certainty) -> usize {
-        self.faces.iter().filter(|(_, c)| *c == certainty).count()
-    }
-
-    /// The faces still unchecked after the proof, in order.
-    #[must_use]
-    pub fn unchecked(&self) -> Vec<usize> {
-        self.faces.iter().filter(|(_, c)| *c == Certainty::Unchecked).map(|(f, _)| *f).collect()
-    }
-}
+/// What proving a body's unchecked faces gave ([`crate::Body::prove`]): kernel-api's value, so a
+/// build with no kernel names it too.
+pub use solidcraft_kernel_api::rigor::Proved;
 
 thread_local! {
     /// This thread gave the kernel a body with unchecked faces ([`crate::Body::smlib`]): the
@@ -175,6 +52,14 @@ thread_local! {
 /// body with unchecked faces went in on it.
 pub(crate) fn results_may_be_unchecked() -> bool {
     rigor() == Rigor::Fast || CARRIED.with(std::cell::Cell::get)
+}
+
+/// Notes that a body whose unchecked faces are `faces` goes to the kernel on this thread
+/// ([`results_may_be_unchecked`]); none of them changes nothing.
+pub(crate) fn carries(faces: &[usize]) {
+    if !faces.is_empty() {
+        CARRIED.with(|c| c.set(true));
+    }
 }
 
 /// Faces of `record` whose surface is a blend (a fillet, a round, or an offset sheet kept as a
@@ -205,6 +90,21 @@ pub fn with_fast_blend_faces(body: crate::Body) -> crate::Body {
     if faces.is_empty() { body } else { body.with_unchecked_faces(faces) }
 }
 
+/// The faces of a result that are its operands' unchecked faces, or pieces of them, by the result's
+/// history over `operands`: what an operation that copies faces, proving nothing, hands to
+/// [`crate::Body::with_unchecked_faces`]. A face's stated bound is copied with it, so a result that
+/// forgot the face was unchecked would have a certifying read refuse it.
+pub(crate) fn unchecked_from(history: &crate::history::History, operands: &[&crate::Body]) -> Vec<usize> {
+    use crate::history::FaceOrigin;
+    let fast: Vec<Vec<usize>> = operands.iter().map(|b| b.unchecked_faces()).collect();
+    if fast.iter().all(Vec::is_empty) {
+        return Vec::new();
+    }
+    let unchecked =
+        |o: &FaceOrigin| matches!(o, FaceOrigin::Face { operand, face } if fast.get(*operand).is_some_and(|f| f.binary_search(face).is_ok()));
+    history.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(unchecked)).map(|(i, _)| i).collect()
+}
+
 impl crate::Body {
     /// The faces (indices in the record's face order, sorted) the kernel built with
     /// [`Rigor::Fast`] and has not proved ([`Certainty::Unchecked`]); empty for a body proved
@@ -229,10 +129,19 @@ impl crate::Body {
     /// The body's SMLib form made from its record, its unchecked faces taken as built.
     pub(crate) fn smlib_import(&self) -> solidcraft_smlib::Result<solidcraft_smlib::Brep> {
         let fast = self.unchecked_faces();
-        if !fast.is_empty() {
+        carries(&fast);
+        solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast)
+    }
+
+    /// Disposable SMLib round shaft stock, preserving its certified cylinders.
+    pub(crate) fn smlib_import_round_shaft(&self) -> solidcraft_smlib::Result<Option<solidcraft_smlib::Brep>> {
+        let own = self.own().unwrap_or(self);
+        let fast = own.unchecked_faces();
+        let shaft = solidcraft_smlib::Brep::from_round_shaft_record(own.record(), true, &fast)?;
+        if shaft.is_some() && !fast.is_empty() {
             CARRIED.with(|c| c.set(true));
         }
-        solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast)
+        Ok(shaft)
     }
 
     /// Proves the body's unchecked faces, `faces` of them (record face indices) or every one,
@@ -401,6 +310,67 @@ mod tests {
         assert!(joined.smlib().is_ok(), "a certifying thread takes the joined body: {:?}", joined.smlib_refusal());
     }
 
+    /// #38045: a body of two pieces, one with a round built fast, joined side by side and cut into
+    /// its pieces again. Both copy the round's faces with the bounds they state, so both still name
+    /// them unchecked, by their own numbering (the plain box comes first and shifts it), and a
+    /// certified thread takes the piece.
+    #[test]
+    fn a_body_joined_of_pieces_and_cut_into_them_keeps_its_unchecked_faces() {
+        use crate::{BoolOp, boolean, box_solid, cylinder, fillet};
+        use solidcore_record::Vec3;
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+        let arm = cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::X, 3.0, 15.0).unwrap();
+        let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
+        let foot = Vec3::new((25.0f64 - 9.0).sqrt(), 0.0, 13.0);
+        let fast = with_rigor(Rigor::Fast, || fillet(&tee, &[foot], 1.0)).unwrap();
+        let rounds = fast.unchecked_faces().len();
+        assert!(rounds > 0, "the round's faces come back unchecked");
+        let far = box_solid(Vec3::new(100.0, 100.0, 100.0), Vec3::new(110.0, 110.0, 110.0)).unwrap();
+
+        let joined = crate::ops::join_pieces(vec![far, fast]).unwrap().unwrap();
+        assert_eq!(joined.unchecked_faces().len(), rounds, "the join keeps them");
+        assert_eq!(joined.unchecked_faces(), blend_face_indices(joined.record()), "by the joined body's numbering");
+
+        let pieces = joined.lumps().unwrap();
+        assert_eq!(pieces.len(), 2);
+        for piece in &pieces {
+            assert_eq!(piece.unchecked_faces(), blend_face_indices(piece.record()), "by the piece's numbering");
+            assert!(piece.smlib().is_ok(), "a certified thread takes the piece: {:?}", piece.smlib_refusal());
+        }
+        let mut counts: Vec<usize> = pieces.iter().map(|p| p.unchecked_faces().len()).collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [0, rounds], "the box has none, the tee all");
+    }
+
+    /// A floor 50 wide and a spline wall 25 high to its crest and 25 more back, 100 long, offset
+    /// 3 outwards with the corner between them joined, built fast: the wall's net is sampled, so
+    /// its face comes back unchecked and a certified thread takes the body as built. Built
+    /// certified, nothing is unchecked.
+    #[test]
+    fn a_joined_offset_built_fast_names_its_unchecked_faces() {
+        use crate::OffsetCorners;
+        use crate::surface_offset::offset_surface_with;
+        use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let v = Vec2::new;
+        let chain = vec![
+            Seg2::Line { a: v(0.0, 0.0), b: v(50.0, 0.0) },
+            Seg2::Cubic { p0: v(50.0, 0.0), p1: v(53.0, 25.0 / 3.0), p2: v(56.0, 50.0 / 3.0), p3: v(56.0, 25.0) },
+            Seg2::Cubic { p0: v(56.0, 25.0), p1: v(56.0, 100.0 / 3.0), p2: v(53.0, 125.0 / 3.0), p3: v(50.0, 50.0) },
+        ];
+        let spline = |a: &Seg2, b: &Seg2| matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. }));
+        let sheet = crate::surfaces::extrude_sheet_whole_curves(&plane, &[chain], 0.0, 100.0, &spline).unwrap();
+        assert_eq!(sheet.face_count(), 2, "the floor and the wall");
+        let offset = || offset_surface_with(&sheet, &[0, 1], 3.0, 0.01, OffsetCorners::Extended).unwrap();
+        let (fast, kept_apart) = with_rigor(Rigor::Fast, offset);
+        assert!(kept_apart.is_empty(), "joined: {kept_apart:?}");
+        let unchecked = fast.unchecked_faces();
+        assert!(!unchecked.is_empty(), "the wall's sampled net comes back unchecked");
+        assert_eq!(unchecked, blend_face_indices(fast.record()));
+        assert!(fast.smlib().is_ok(), "a certified thread takes the body: {:?}", fast.smlib_refusal());
+        assert!(offset().0.unchecked_faces().is_empty(), "built certified");
+    }
+
     /// A shell of a square-to-circle loft (its twisted sides B-splines, so each wall is a net
     /// of their offset): built fast, the walls' nets are sampled, not proved, and come back
     /// unchecked; the body goes in again on a certified thread with them taken as built, and
@@ -426,5 +396,68 @@ mod tests {
         let volume = |b: &crate::Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
         let (a, b) = (volume(&proved), volume(&fast));
         assert!((a - b).abs() < 1e-6 * a, "the same shell: {a} vs {b}");
+    }
+
+    /// A wall of the shell above, built fast, copied out of it (#38550): the copy is as unproved
+    /// as the wall, so a certified thread takes it with its stated bound. So is it copied by an
+    /// offset of 0, left behind when another face is deleted, or turned over; a face that was
+    /// proved is not marked.
+    #[test]
+    fn a_face_copied_from_a_fast_body_stays_unchecked() {
+        use solidcore_record::{Loop2, Plane, Vec2, Vec3};
+        use solidcraft_geom::PlaneGeom as _;
+        let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
+        let loft = crate::loft(&[(Plane::XY, sq), (Plane::XY.offset(40.0), Loop2::circle(Vec2::ZERO, 10.0))]).unwrap();
+        let fast = with_rigor(Rigor::Fast, || crate::shell(&loft, &[Vec3::new(0.0, 0.0, 40.0)], 1.0)).unwrap();
+        let unchecked = fast.unchecked_faces();
+        let wall = *unchecked.first().expect("the walls' sampled nets come back unchecked");
+        let proved = (0..fast.face_count()).find(|f| !unchecked.contains(f)).expect("the floor is flat");
+        let taken = |body: &crate::Body, marks: usize, what: &str| {
+            assert_eq!(body.unchecked_faces().len(), marks, "{what}");
+            assert!(body.smlib().is_ok(), "{what}: {:?}", body.smlib_refusal());
+        };
+        taken(&crate::surfaces::face_sheet(&fast, wall).unwrap(), 1, "the wall alone");
+        taken(&crate::surfaces::face_sheet(&fast, proved).unwrap(), 0, "a proved face alone");
+        taken(&crate::offset_surface(&fast, &[wall], 0.0, 0.01).unwrap(), 1, "an offset of 0");
+        let open = crate::surfaces::remove_faces(&fast, &[proved]).unwrap();
+        taken(&open, unchecked.len(), "a proved face deleted");
+        taken(&crate::surfaces::reverse_faces(&open, &[]).unwrap(), unchecked.len(), "turned over");
+        taken(&crate::surfaces::as_surface(&fast).unwrap(), unchecked.len(), "as a surface");
+    }
+
+    /// The same shell opened along the edges of one unproved wall (#34051). Opened along one of
+    /// them it stays one body with every mark; opened along all of them the wall comes off alone,
+    /// with its own mark, and the rest keeps the others.
+    #[test]
+    fn a_fast_body_opened_along_edges_keeps_its_faces_unchecked() {
+        use solidcore_record::{Loop2, Plane, Vec2, Vec3, brep};
+        use solidcraft_geom::PlaneGeom as _;
+        let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
+        let loft = crate::loft(&[(Plane::XY, sq), (Plane::XY.offset(40.0), Loop2::circle(Vec2::ZERO, 10.0))]).unwrap();
+        let fast = with_rigor(Rigor::Fast, || crate::shell(&loft, &[Vec3::new(0.0, 0.0, 40.0)], 1.0)).unwrap();
+        let unchecked = fast.unchecked_faces();
+        let wall = *unchecked.last().expect("the walls' sampled nets come back unchecked");
+        let lines = fast.edge_polylines(0.01).unwrap();
+        // A point inside each edge of the wall: a drawn point between its ends, or a line's middle.
+        let mut round: Vec<Vec3> = Vec::new();
+        for l in &fast.record().faces[wall].loops {
+            let brep::Loop::Edges { edges } = l else { panic!("the wall has edges") };
+            for u in edges {
+                let line = &lines[u.edge as usize];
+                let inside = if line.len() > 2 { line[line.len() / 2] } else { (line[0] + line[1]) * 0.5 };
+                round.push(inside);
+            }
+        }
+        let checked = |body: &crate::Body, faces: usize, marks: usize, what: &str| {
+            assert_eq!((body.face_count(), body.unchecked_faces().len()), (faces, marks), "{what}");
+            assert!(body.smlib().is_ok(), "{what}: {:?}", body.smlib_refusal());
+        };
+        let (pieces, rest) = crate::surfaces::unstitch_edges(&fast, &round[..1]).unwrap();
+        assert!(pieces.is_empty(), "one edge takes nothing off");
+        checked(&rest.unwrap(), fast.face_count(), unchecked.len(), "opened along one edge");
+        let (pieces, rest) = crate::surfaces::unstitch_edges(&fast, &round).unwrap();
+        assert_eq!(pieces.len(), 1, "the wall comes off");
+        checked(&pieces[0], 1, 1, "the wall alone");
+        checked(&rest.unwrap(), fast.face_count() - 1, unchecked.len() - 1, "the rest");
     }
 }

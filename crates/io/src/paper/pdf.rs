@@ -39,6 +39,7 @@
 //!   buffer, including inside a path/arc and the final graphics-state restore. Allocation
 //!   failure is an error. The limit is for uncompressed content, not total export memory.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 use std::io::Write as _;
@@ -55,9 +56,9 @@ use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_geom::prelude::*;
 
 use self::text::{PageFonts, RunText, TextBook};
-use super::TEN_NANOMETRES;
 use super::flatten::{seg, vec};
 use super::png::{BAND_BYTES, PICTURE_DPI, ask};
+use super::{Lines, TEN_NANOMETRES, line_role, push_mm};
 use crate::{IoError, MAX_DRAWING_BYTES, Result};
 
 mod text;
@@ -139,25 +140,32 @@ pub fn paper_pdf(scene: &Prepared, options: &PdfOptions) -> Result<(Vec<u8>, Pdf
     Ok((bytes, report))
 }
 
-/// Where a PDF's pictures get their pixels: one source for each page, in page order, and the
-/// resolution they are embedded at, in dots per inch ([`PICTURE_DPI`]).
+/// Where a PDF's pictures get their pixels: one source for each page, in page order, and for each
+/// page the resolution its pictures are embedded at, in dots per inch ([`PICTURE_DPI`]), so each
+/// sheet keeps its own.
 #[derive(Clone, Copy)]
 pub struct PdfPictures<'a> {
     pub pages: &'a [&'a dyn Pictures],
-    pub dpi: f64,
+    pub dpi: &'a [f64],
 }
 
 /// Scenes as the pages of one PDF document, in order, each page its scene's size, and what
 /// writing each page did. The pages share one allowance of content, [`MAX_DRAWING_BYTES`]. Their
 /// pictures are passed over: [`paper_pdf_pages_with`] draws them.
 pub fn paper_pdf_pages(scenes: &[Prepared], options: &PdfOptions) -> Result<(Vec<u8>, Vec<PdfReport>)> {
-    paper_pdf_pages_with(scenes, options, None)
+    paper_pdf_pages_with(scenes, options, Lines::default(), None)
 }
 
-/// [`paper_pdf_pages`], each page's pictures drawn from its own source in `pictures`. The pictures'
-/// deflated pixels count against the same allowance as the pages' content.
-pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures: Option<PdfPictures<'_>>) -> Result<(Vec<u8>, Vec<PdfReport>)> {
-    paper_pdf_pages_with_metadata(scenes, options, pictures, None)
+/// [`paper_pdf_pages`], its lines coloured as `lines` says, each page's pictures drawn from its own
+/// source in `pictures`. The pictures' deflated pixels count against the same allowance as the
+/// pages' content.
+pub fn paper_pdf_pages_with(
+    scenes: &[Prepared],
+    options: &PdfOptions,
+    lines: Lines,
+    pictures: Option<PdfPictures<'_>>,
+) -> Result<(Vec<u8>, Vec<PdfReport>)> {
+    paper_pdf_pages_with_metadata(scenes, options, lines, pictures, None)
 }
 
 /// Document metadata beyond the Title and Producer: an XMP packet for the catalog's `Metadata`
@@ -176,6 +184,7 @@ pub struct PdfMetadata<'a> {
 pub fn paper_pdf_pages_with_metadata(
     scenes: &[Prepared],
     options: &PdfOptions,
+    lines: Lines,
     pictures: Option<PdfPictures<'_>>,
     metadata: Option<PdfMetadata<'_>>,
 ) -> Result<(Vec<u8>, Vec<PdfReport>)> {
@@ -192,11 +201,11 @@ pub fn paper_pdf_pages_with_metadata(
         return Err(IoError::Invalid(format!("a sheet PDF has 1 to {MAX_PAGES} pages")));
     }
     if let Some(pictures) = pictures {
-        if pictures.pages.len() != scenes.len() {
-            return Err(IoError::Invalid("a sheet PDF needs one picture source for each page".into()));
+        if pictures.pages.len() != scenes.len() || pictures.dpi.len() != scenes.len() {
+            return Err(IoError::Invalid("a sheet PDF needs one picture source and one resolution for each page".into()));
         }
-        if !PICTURE_DPI.contains(&pictures.dpi) {
-            return Err(IoError::Invalid(format!("a PDF's pictures are 25 to 1200 dpi, not {}", pictures.dpi)));
+        if let Some(dpi) = pictures.dpi.iter().find(|dpi| !PICTURE_DPI.contains(*dpi)) {
+            return Err(IoError::Invalid(format!("a PDF's pictures are 25 to 1200 dpi, not {dpi}")));
         }
     }
     let draws_pictures = pictures.is_some();
@@ -268,7 +277,7 @@ pub fn paper_pdf_pages_with_metadata(
             return Err(IoError::Invalid("the sheet PDF: a page's groups changed on the grid".into()));
         }
         let groups = scene.groups().iter().zip(&on.groups).filter(|(group, _)| painted(group, draws_pictures)).map(|(_, on)| on);
-        let source = pictures.and_then(|p| p.pages.get(index).map(|page| (*page, p.dpi)));
+        let source = pictures.and_then(|p| Some((*p.pages.get(index)?, *p.dpi.get(index)?)));
         let mut page_fonts = PageFonts::new();
         let mut runs = BTreeMap::new();
         if options.text == PdfText::Text {
@@ -281,8 +290,8 @@ pub fn paper_pdf_pages_with_metadata(
                 }
             }
         }
-        let (content, images) =
-            page_content(groups, options.layers.then_some(layers.as_slice()), source, Some(&runs), &mut refs, MAX_DRAWING_BYTES - used)?;
+        let layers_on = options.layers.then_some(layers.as_slice());
+        let (content, images) = page_content(groups, layers_on, lines.on_white(), source, Some(&runs), &mut refs, MAX_DRAWING_BYTES - used)?;
         used += content.len() + images.iter().map(Image::bytes).sum::<usize>();
         let mut deflate = ZlibEncoder::new(Vec::new(), Compression::default());
         let compressed = deflate.write_all(content.as_bytes()).and_then(|()| deflate.finish());
@@ -458,20 +467,22 @@ fn content_with_limit(groups: &[GridGroup], max_bytes: usize) -> Result<String> 
     // Numbered as a one-page document's, from 6.
     let mut refs = Refs(6);
     let layers = collect_layers(groups.iter().map(|group| group.kind), &mut refs)?;
-    Ok(page_content(groups, Some(&layers), None, None, &mut refs, max_bytes)?.0)
+    Ok(page_content(groups, Some(&layers), None, None, None, &mut refs, max_bytes)?.0)
 }
 
-/// [`page_content`] without pictures, for the tests.
+/// [`page_content`] in one ink without pictures, for the tests.
 #[cfg(test)]
 fn content_with_limit_and_layers<'a>(groups: impl IntoIterator<Item = &'a GridGroup>, layers: Option<&[Layer]>, max_bytes: usize) -> Result<String> {
-    Ok(page_content(groups, layers, None, None, &mut Refs(6), max_bytes)?.0)
+    Ok(page_content(groups, layers, None, None, None, &mut Refs(6), max_bytes)?.0)
 }
 
-/// The content of a page's painted groups ([`painted`]), in paint order, and the pictures it
-/// draws from `pictures`, numbered from `refs`. Without `pictures` a picture is passed over.
+/// The content of a page's painted groups ([`painted`]), in paint order, each kind of line in its
+/// colour from `lines` ([`super::LineRole::colour`]) or all black, and the pictures it draws from
+/// `pictures`, numbered from `refs`. Without `pictures` a picture is passed over.
 fn page_content<'a>(
     groups: impl IntoIterator<Item = &'a GridGroup>,
     layers: Option<&[Layer]>,
+    lines: Option<[[u8; 3]; 4]>,
     pictures: Option<(&dyn Pictures, f64)>,
     runs: Option<&BTreeMap<(usize, usize), RunText>>,
     refs: &mut Refs,
@@ -495,8 +506,10 @@ fn page_content<'a>(
             }
         }
         for item in &group.items {
+            let colour = lines.map_or(BLACK, |lines| line_role(group.kind, item.into()).colour(BLACK, lines));
             match item {
                 GridItem::Stroke { width, path, dashes } => {
+                    w.colour(colour, Paint::Stroke)?;
                     if w.width != Some(*width) {
                         w.number(*width)?;
                         w.append(" w\n")?;
@@ -511,6 +524,7 @@ fn page_content<'a>(
                     w.append(if path.closed { "s\n" } else { "S\n" })?;
                 }
                 GridItem::Fill { loops } => {
+                    w.colour(colour, Paint::Fill)?;
                     for l in loops {
                         w.path(l)?;
                         w.append("h\n")?;
@@ -518,6 +532,8 @@ fn page_content<'a>(
                     w.append("f*\n")?;
                 }
                 GridItem::Text { item, loops } => {
+                    // Outlines and real text alike fill in the current colour.
+                    w.colour(colour, Paint::Fill)?;
                     let set = runs.and_then(|runs| runs.get(&(gi, *item)));
                     if set.is_none_or(|set| set.outlines) {
                         for l in loops {
@@ -619,17 +635,49 @@ struct Content {
     /// The stroke width and dash pattern last set, so each is written only when it changes.
     width: Option<i64>,
     dashes: Option<GridDashes>,
+    /// The stroke and fill colours last set, black at the start as PDF's own (ISO 32000-1, 8.4.1).
+    colours: [[u8; 3]; 2],
+}
+
+/// PDF's starting colour, and a mark's when its lines are one ink.
+const BLACK: [u8; 3] = [0, 0, 0];
+
+/// Which of a PDF's two colours an operator sets.
+#[derive(Clone, Copy)]
+enum Paint {
+    Stroke,
+    Fill,
 }
 
 impl Content {
     fn new(max_bytes: usize) -> Result<Self> {
         let mut number_text = String::new();
         number_text.try_reserve_exact(32).map_err(|_| IoError::Invalid("the sheet PDF: cannot allocate its number buffer".into()))?;
-        Ok(Self { out: String::new(), max_bytes: max_bytes.min(MAX_DRAWING_BYTES), number_text, width: None, dashes: None })
+        Ok(Self { out: String::new(), max_bytes: max_bytes.min(MAX_DRAWING_BYTES), number_text, width: None, dashes: None, colours: [BLACK; 2] })
     }
 
     fn append(&mut self, text: &str) -> Result<()> {
         append_bounded(&mut self.out, text, self.max_bytes)
+    }
+
+    /// `colour` as the stroke (`RG`) or fill (`rg`) colour, written only when it changes: each
+    /// channel to 4 decimals, as [`push_mm`] writes numbers.
+    fn colour(&mut self, colour: [u8; 3], paint: Paint) -> Result<()> {
+        let (index, operator) = match paint {
+            Paint::Stroke => (0, "RG\n"),
+            Paint::Fill => (1, "rg\n"),
+        };
+        if self.colours[index] == colour {
+            return Ok(());
+        }
+        self.colours[index] = colour;
+        for channel in colour {
+            self.number_text.clear();
+            push_mm(&mut self.number_text, (i64::from(channel) * 10_000 + 127) / 255, 4);
+            self.number_text.push(' ');
+            append_bounded(&mut self.out, &self.number_text, self.max_bytes)?;
+        }
+        self.append(operator)
     }
 
     fn number(&mut self, n: i64) -> Result<()> {
@@ -793,8 +841,8 @@ impl Content {
         };
         let n = cubics_for(radius, sweep).ok_or_else(|| IoError::Invalid("the sheet PDF: an arc needs too many cubics".into()))?;
         let h = sweep / n as f64;
-        let k = 4.0 / 3.0 * (h / 4.0).tan() * radius;
-        let tangent = |a: f64| Vec2::new(-a.sin(), a.cos());
+        let k = 4.0 / 3.0 * (h / 4.0).det_tan() * radius;
+        let tangent = |a: f64| Vec2::new(-a.det_sin(), a.det_cos());
         for i in 0..n {
             let (a0, a1) = (start + h * i as f64, start + h * (i + 1) as f64);
             let (p0, p3) = (center + Vec2::from_angle(a0) * radius, center + Vec2::from_angle(a1) * radius);
@@ -817,7 +865,7 @@ impl Content {
 /// point rounded onto the grid moves the curve at most half a step's diagonal more.
 fn cubics_for(radius: f64, sweep: f64) -> Option<usize> {
     let tolerance = ARC_TOLERANCE_MM * PER_MM - std::f64::consts::FRAC_1_SQRT_2;
-    let strays = |theta: f64| radius * (2.0 / 27.0) * (theta / 4.0).sin().powi(6) / (theta / 4.0).cos().powi(2);
+    let strays = |theta: f64| radius * (2.0 / 27.0) * (theta / 4.0).det_sin().det_powi(6) / (theta / 4.0).det_cos().det_powi(2);
     // A quarter turn or less starts at one cubic, as it always has, so those arcs write the same bytes.
     let least = (sweep.abs() / FRAC_PI_2 - 1e-9).ceil().max(1.0);
     (sweep.is_finite() && sweep.abs() <= std::f64::consts::PI + 1e-9 && radius.is_finite())

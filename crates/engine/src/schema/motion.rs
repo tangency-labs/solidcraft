@@ -33,16 +33,16 @@ pub struct FindLimitsParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub occurrences: Option<Vec<PartRef>>,
-    /// The parts that stay: each of `occurrences` is checked only against these.
+    /// Check the selected occurrences against these parts, or "*" for the rest of the design.
     #[serde(default)]
-    pub against: Option<Vec<PartRef>>,
+    pub against: Option<Against>,
     /// Check the pairs of the design's contact sets instead (not with `occurrences`).
     #[serde(default)]
     pub contact_sets: Option<bool>,
-    /// Pairs left out: `[a, b]`, each an occurrence's id or name; a pair of bodies is left out
-    /// when one is under `a` and the other under `b`. Default: none.
+    /// Pairs left out: `[a, b]`, each an occurrence id or name (all bodies under it)
+    /// or a placed body name. Occurrence names take precedence. Default: none.
     #[serde(default)]
-    pub exclude_pairs: Option<Vec<[PartRef; 2]>>,
+    pub exclude_pairs: Option<Vec<[ExcludeRef; 2]>>,
 }
 
 /// A joint by its id (a number) or its name.
@@ -86,6 +86,42 @@ impl JsonSchema for PartRef {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"description": "An occurrence's id (a number) or its name.", "type": ["number", "string"]})
+    }
+}
+
+/// A checked part list or the rest of the assembly.
+#[derive(Debug)]
+pub struct Against;
+
+impl<'de> Deserialize<'de> for Against {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        if value != "*" {
+            occurrence_list::<D::Error>(value)?;
+        }
+        Ok(Against)
+    }
+}
+
+impl JsonSchema for Against {
+    fn schema_name() -> Cow<'static, str> {
+        "Against".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({"anyOf": [generator.subschema_for::<PartList>(), {"type": "string", "enum": ["*"]}]})
+    }
+}
+
+/// One side of a motion check's excluded pair.
+#[derive(Debug, Deserialize)]
+pub struct ExcludeRef(PartRef);
+
+impl JsonSchema for ExcludeRef {
+    fn schema_name() -> Cow<'static, str> {
+        "ExcludeRef".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "An occurrence id or name, or a placed body name.", "type": ["number", "string"]})
     }
 }
 
@@ -160,7 +196,8 @@ pub struct FoundLimits {
 pub struct Overlap {
     pub a: String,
     pub b: String,
-    /// How deep (mm).
+    /// How deep (mm): the certified lower bound, 0 for a part with no depth bound (such as an
+    /// offset face) that shares volume with the other.
     pub depth_mm: f64,
 }
 
@@ -182,6 +219,11 @@ pub struct FindLimitsResult {
     pub touching_at_start: Vec<[String; 2]>,
     /// Pairs of those already passing into each other, deeper than a touch.
     pub overlapping_at_start: Vec<Overlap>,
+    /// Pairs of bodies declared intended, for the session (`inspect.interference`'s
+    /// `exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`):
+    /// not checked, so they never stop the search. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended: Vec<super::motion_analysis::DeclaredPair>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -308,7 +350,7 @@ impl JsonSchema for PartList {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Occurrences, each by id (a number) or name; not the root.",
+            "description": "Occurrences by id or name, or 0 or root for the top-level bodies.",
             "type": "array",
             "items": {"type": ["number", "string"]},
             "maxItems": MAX_OCCURRENCES
@@ -444,9 +486,29 @@ pub struct ContactCheck {
     /// The pairs of occurrences in one contact set whose bodies pass through each other now;
     /// none while contact is off.
     pub collisions: Vec<ContactCollision>,
+    /// Bodies of an active contact set without a complete measurement. These include mesh bodies,
+    /// bodies whose placement failed, and bodies in pairs the kernel could not measure to the
+    /// contact tolerance. Enable All Contact also lists bodies in no component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<ContactUnchecked>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A body `contact.check` could not check.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ContactUnchecked {
+    /// The contact set member (occurrence) the body is in; empty for a body in no component.
+    pub occurrence: String,
+    /// The body's name.
+    pub body: String,
+    /// Why, as a stable code: `mesh` (a mesh body), `placement` (its placement could not be
+    /// applied), `overlap` (the kernel could not measure the pair to the contact tolerance), or
+    /// `not_in_component` (Enable All Contact checks the bodies of components; this one is in none).
+    pub code: String,
+    /// Why it was not checked, in English.
+    pub reason: String,
 }
 
 /// Two occurrences whose bodies pass through each other.
@@ -455,7 +517,10 @@ pub struct ContactCollision {
     /// The occurrences' names.
     pub a: String,
     pub b: String,
-    /// How deep (mm).
+    /// The witnessed depth in millimetres. If the maximum could not be bounded to the contact
+    /// tolerance, the bodies also appear in `unchecked` and this depth is a lower bound: 0 for a
+    /// pair decided by the volume the bodies share (a body with no depth bound, such as an offset
+    /// face, or a depth search that ran out of work).
     pub depth_mm: f64,
 }
 
@@ -604,7 +669,7 @@ fn study_key_problem(key: &Value) -> Option<String> {
     if !matches!(key.get("joint"), Some(Value::Number(_) | Value::String(_))) {
         return Some("`joint` must be an id or a name".into());
     }
-    // The handler reads an index that isn't a whole number as 0; the contract refuses it.
+    // The handler refuses an index that isn't a whole number of 0 or more, as the contract does.
     if key.get("index").is_some_and(|i| i.as_u64().is_none()) {
         return Some("a key's `index` must be a whole number of 0 or more".into());
     }
@@ -1158,6 +1223,8 @@ pub struct ExplodeShown {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ExplodeViews {
     pub views: Vec<ExplodedViewInfo>,
+    /// The view shown now (`explode.show`), by id; `null` when the assembled placement is shown.
+    pub shown: Option<u64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

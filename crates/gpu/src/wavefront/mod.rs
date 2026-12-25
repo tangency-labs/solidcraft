@@ -61,7 +61,9 @@ fn device_error(e: impl std::fmt::Display) -> JobError {
 }
 
 fn core_setup_error(error: Box<dyn std::error::Error + Send + Sync>) -> JobError {
-    if matches!(error.downcast_ref::<wgpu::Error>(), Some(wgpu::Error::OutOfMemory { .. })) {
+    let out_of_memory = matches!(error.downcast_ref::<wgpu::Error>(), Some(wgpu::Error::OutOfMemory { .. }))
+        || matches!(error.downcast_ref::<solidcraft_viewport_gpu::GpuError>(), Some(solidcraft_viewport_gpu::GpuError::OutOfMemory));
+    if out_of_memory {
         return JobError::new(ErrorCode::AllocationFailed, "Penumbra GPU could not allocate render resources");
     }
     device_error(error)
@@ -947,7 +949,7 @@ fn bounded(v: Vec3) -> Result<V3> {
 }
 /// Deliberately narrow geometry contract: one outward axis-aligned, 12-triangle cuboid.
 /// Corner codes weld CAD's duplicated face-corner vertices exactly in GPU space.
-fn certify_glass_box(vertices: &[[V3; 3]], eye: V3, expected_lo: V3, expected_hi: V3) -> Result<()> {
+fn certify_glass_box(vertices: &[[V3; 3]], eye: V3, expected_lo: V3, expected_hi: V3, extent: f32) -> Result<()> {
     let bad_box = || scene_error("experimental smooth glass requires one outward axis-aligned 12-triangle box with camera outside");
     if vertices.len() != 12 {
         return Err(bad_box());
@@ -960,7 +962,9 @@ fn certify_glass_box(vertices: &[[V3; 3]], eye: V3, expected_lo: V3, expected_hi
             hi[k] = hi[k].max(v[k]);
         }
     }
-    if (0..3).any(|k| hi[k] - lo[k] < 0.25 || lo[k] < -256.0 || hi[k] > 256.0) || !(0..3).any(|k| eye[k] < lo[k] - 0.01 || eye[k] > hi[k] + 0.01) {
+    if (0..3).any(|k| hi[k] - lo[k] < 0.25 || hi[k] - lo[k] > 512.0 || lo[k] < -extent || hi[k] > extent)
+        || !(0..3).any(|k| eye[k] < lo[k] - 0.01 || eye[k] > hi[k] + 0.01)
+    {
         return Err(bad_box());
     }
     if lo != expected_lo || hi != expected_hi {
@@ -1021,6 +1025,7 @@ struct OpticalVolume {
     finite_slab: bool,
     authored_large: bool,
     extended_placement: bool,
+    tiled_placement: bool,
 }
 // Keep in lockstep with the WGSL uniform array and six reserved hit IDs per slot.
 const NORMAL_OPTICAL_VOLUME_CAP: usize = 4;
@@ -1163,6 +1168,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         finite_slab,
         authored_large,
         extended_placement,
+        tiled_placement: workload == Workload::TiledFinal,
     })
 }
 fn stable_narrow_triangle<T: Copy>(p: [V3; 3], capture: [Vec3; 3], indices: [T; 3]) -> Option<([V3; 3], [T; 3], V3)> {
@@ -1254,6 +1260,7 @@ fn lower_scene_profile(
             }
             triangles.push(Triangle {
                 capture_index: 0,
+                caustic_receiver_front: false,
                 occurrence,
                 ggx_alpha: finish.ggx_alpha,
                 dielectric_f0: finish.dielectric_f0,
@@ -1271,7 +1278,9 @@ fn lower_scene_profile(
         if let Some((slot, glass)) = glass_slot.zip(glass_here) {
             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
             if glass.mesh {
-                let plane_ids = if glass.extended_placement {
+                let plane_ids = if glass.tiled_placement {
+                    closed_mesh::certify_tiled_placement(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
+                } else if glass.extended_placement {
                     closed_mesh::certify_extended_placement(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
                 } else if glass.authored_large {
                     closed_mesh::certify_authored_large_mesh(&vertices, glass.eye, glass.lo, glass.hi, cancel)?
@@ -1291,7 +1300,8 @@ fn lower_scene_profile(
                     .ok_or_else(|| scene_error("Penumbra requires a certified outward triangular prism with camera outside"))?;
                 optical[slot].prism_planes = Some(planes);
             } else {
-                certify_glass_box(&vertices, glass.eye, glass.lo, glass.hi)?;
+                let extent = if glass.tiled_placement { closed_mesh::TILED_PLACEMENT_EXTENT_MM } else { 256.0 };
+                certify_glass_box(&vertices, glass.eye, glass.lo, glass.hi, extent)?;
             }
         }
     }
@@ -1320,7 +1330,7 @@ fn certify_ideal_contact(
     let hi = bounded(b.max - origin)?;
     let occurrence = (idx + 1) as u32;
     let vertices: Vec<_> = geometry.iter().filter(|t| t.occurrence == occurrence).map(|t| t.vertices).collect();
-    certify_glass_box(&vertices, g.eye, lo, hi)?;
+    certify_glass_box(&vertices, g.eye, lo, hi, 256.0)?;
     const CLEARANCE: f32 = 0.25;
     let inset = |k: usize| lo[k] - g.lo[k] >= CLEARANCE && g.hi[k] - hi[k] >= CLEARANCE;
     let enclosed = (0..3).all(inset);
@@ -1578,9 +1588,15 @@ fn camera_window_aspect(
                 }
                 Light::Punctual { position, .. } => (position, [0.0; 3]),
             };
-            if !(0..3).any(|k| position[k] + extent[k] < g.lo[k] || position[k] - extent[k] > g.hi[k]) {
-                return Err(scene_error("Penumbra requires finite emitter bounds disjoint from the glass volume"));
+            if (0..3).any(|k| position[k] + extent[k] < g.lo[k] || position[k] - extent[k] > g.hi[k]) {
+                continue;
             }
+            if let Light::Rectangle { position, half_u, half_v, .. } = *light
+                && cad_geom::mesh_qualification::rectangle_plane_separates_box(position, half_u, half_v, g.lo, g.hi)
+            {
+                continue;
+            }
+            return Err(scene_error("Penumbra requires finite emitter bounds disjoint from the glass volume"));
         }
     }
     let c = &request.camera;
@@ -1680,7 +1696,7 @@ fn camera_window_aspect(
     for value in aging.into_iter().flatten() {
         b.extend_from_slice(&value.to_le_bytes());
     }
-    for value in [shadow_slots[1], 0, 0, 0] {
+    for value in [shadow_slots[1], u32::from(glass.iter().any(|g| g.mesh && g.tiled_placement)), 0, 0] {
         b.extend_from_slice(&value.to_le_bytes());
     }
     Ok(b)
@@ -2127,6 +2143,9 @@ impl ImageExecutor for Executor {
             &cancel,
             self.workload.recover_opaque_triangle(),
         )?;
+        if let Some(fixture) = &self.caustic {
+            fixture.mark_front_triangles(&scene, &mut geometry)?;
+        }
         if self.workload.ideal_contact() {
             certify_ideal_contact(&scene, &mut geometry, &mut glass, request.camera.target, self.workload)?;
         }
@@ -2290,6 +2309,11 @@ mod tests {
     fn captured_gpu_allocation_failure_is_job_local() {
         let oom = wgpu::Error::OutOfMemory { source: std::io::Error::other("allocation refused").into() };
         assert_eq!(core_setup_error(Box::new(oom)).code, ErrorCode::AllocationFailed);
+        // The same refusal met by `buffer_init`, which catches it in scopes of its own.
+        let refused = solidcraft_viewport_gpu::GpuError::OutOfMemory;
+        assert_eq!(core_setup_error(Box::new(refused)).code, ErrorCode::AllocationFailed);
+        let lost = solidcraft_viewport_gpu::GpuError::Render("the device is lost".into());
+        assert_eq!(core_setup_error(Box::new(lost)).code, ErrorCode::HostUnavailable);
         let unrelated = std::io::Error::other("unrelated device error");
         assert_eq!(core_setup_error(Box::new(unrelated)).code, ErrorCode::HostUnavailable);
     }

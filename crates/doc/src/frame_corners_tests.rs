@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::collections::HashSet;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -164,7 +165,7 @@ fn none_in_line_and_too_sharp() {
     );
 
     let p = (12.5, -0.001);
-    let (s, co) = (3f64.to_radians().sin(), 3f64.to_radians().cos());
+    let (s, co) = (3f64.to_radians().det_sin(), 3f64.to_radians().det_cos());
     let sharp = vec![seg("a", p, (p.0 + 100.0, p.1)), seg("b", p, (p.0 + 100.0 * co, p.1 + 100.0 * s))];
     let c = find_corners(&sharp).into_iter().next().unwrap();
     let place = placer(&sharp, Vec2::ZERO);
@@ -205,10 +206,10 @@ fn extension_reaches_every_point_of_each_cut() {
     assert!(e.iter().all(|e| (e - 21.0).abs() < 1e-9), "{e:?}");
     // A butt at 150°: T (along +x) runs back to U's outer face, 20 (1 + cos 30°) / sin 150° =
     // 74.641 at its far side. U is cut short of the corner and needs only the 1 mm.
-    let (c, s) = (150f64.to_radians().cos(), 150f64.to_radians().sin());
+    let (c, s) = (150f64.to_radians().det_cos(), 150f64.to_radians().det_sin());
     let wide = vec![seg("t", (0.0, 0.0), (400.0, 0.0)), seg("u", (0.0, 0.0), (300.0 * c, 300.0 * s))];
     let e = built(&wide, CornerType::Butt);
-    let t = 20.0 * (1.0 + 30f64.to_radians().cos()) / s + 1.0;
+    let t = 20.0 * (1.0 + 30f64.to_radians().det_cos()) / s + 1.0;
     assert!(e.len() == 2 && (e[0] - t).abs() < 1e-9 && (e[1] - 1.0).abs() < 1e-9, "{e:?} vs {t}");
 }
 
@@ -232,7 +233,7 @@ fn coped_cuts_a_butt_as_coped_butt_and_reads_an_old_coped_butt_as_butt() {
     }
     // An older build's `coped_butt`, the frame's or an override's, is Butt with Coped.
     let line = |l: &str| MemberRef { feature: None, line: l.into() };
-    let o = |kind| CornerOverride { members: vec![line("a"), line("b")], kind, gap: None };
+    let o = |kind| CornerOverride { members: vec![line("a"), line("b")], kind, gap: None, coped: None };
     for (frame, over, want) in [
         (CornerType::CopedButt, CornerType::Mitre, (CornerType::Butt, CornerType::Mitre, true)),
         (CornerType::Mitre, CornerType::CopedButt, (CornerType::Mitre, CornerType::Butt, true)),
@@ -249,7 +250,7 @@ fn old_corner_records_read_in_the_new_shape() {
     // A test build's record: bare string members, `corner`, `flip` (ignored: the members keep their written order).
     let old: CornerOverride = serde_json::from_str(r#"{"members":["l1","l2"],"corner":"butt","flip":true}"#).unwrap();
     let line = |l: &str| MemberRef { feature: None, line: l.into() };
-    assert_eq!(old, CornerOverride { members: vec![line("l1"), line("l2")], kind: CornerType::Butt, gap: None });
+    assert_eq!(old, CornerOverride { members: vec![line("l1"), line("l2")], kind: CornerType::Butt, gap: None, coped: None });
     assert_eq!(old.lines().collect::<Vec<_>>(), ["l1", "l2"]);
     assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"members":[{"line":"l1"},{"line":"l2"}],"kind":"butt"}"#);
     // #4003's shape round-trips unchanged.
@@ -503,7 +504,7 @@ fn tees_reference(segments: &Segs, planes: &[MemberPlane], drawn: &[usize], fitt
             );
             against.sort_by_key(|&k| place(k));
             against.dedup();
-            crate::frame_layout::Fit { member: m, at_start, against, gap: None }
+            crate::frame_layout::Fit { member: m, at_start, against, gap: None, coped: None }
         })
         .collect()
 }

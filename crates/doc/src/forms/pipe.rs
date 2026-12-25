@@ -1,13 +1,23 @@
-//! Persistent path references for a parametric pipe; the sculpted cage remains editable.
-use super::{NamedEdge, SupportRef};
+//! Persistent curve references for a generated Form: a parametric pipe along them, or their
+//! closed profile extruded. The sculpted cage remains editable.
+use super::{NamedEdge, SupportRef, pipe_network::Network};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
+use cad_geom::cage_profile::{MAX_SOURCE_POINTS, Piece, Sampled, ends_meeting, out_of_reach};
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{
     Cage,
-    pipe_network::{BuiltPipe, Network, PathEdge, PipeSettings},
+    pipe_network::{BuiltPipe, PathEdge, PipeSettings},
+    profile_extrusion::ExtrudeSettings,
 };
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// How far, in mm, a chord between two samples of a profile lies from its curve at most.
+const PROFILE_TOLERANCE: f64 = 0.001;
+/// What the chords of a profile's curve are cut to. They come out as far from the curve as they
+/// are allowed, and the cage is fitted through points on them: a quarter keeps it well within
+/// [`PROFILE_TOLERANCE`].
+const SAMPLE_TOLERANCE: f64 = PROFILE_TOLERANCE / 4.0;
 
 fn invalid(message: impl Into<String>) -> DocError {
     DocError::Invalid(message.into())
@@ -19,23 +29,89 @@ pub enum PipeSource {
     Sketch { sketch: SketchId, curves: Vec<String> },
     Edges { body: BodyName, edges: Vec<NamedEdge> },
 }
+/// What a Form's source curves make when they are not the path of a round pipe. The source is
+/// then one closed profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
+pub enum Generator {
+    /// The profile extruded along the normal of its plane (Form Extrude).
+    Extrude(ExtrudeSettings),
+}
+/// The source of a Form generated from sketch curves or CAD edges. Saved by hand (its
+/// `Serialize`): a Form with a generator saves no pipe settings. Read through `PipeRecord`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "PipeRecord")]
 pub struct Pipe {
     pub source: PipeSource,
+    /// The pipe's diameter, density and overrides. A generator does not read them and saves
+    /// none, so such a Form reads the defaults.
     pub settings: PipeSettings,
     /// Regenerate from the source until the user sculpts this cage. The path
     /// association and overrides remain available for an explicit regeneration.
     pub follow_path: bool,
+    /// Absent for a pipe.
+    pub generator: Option<Generator>,
+}
+/// A [`Pipe`] as a design has it: a pipe's record has its settings, and only one with a
+/// generator may leave them out.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PipeRecord {
+    source: PipeSource,
+    settings: Option<PipeSettings>,
+    follow_path: bool,
+    generator: Option<Generator>,
+}
+impl TryFrom<PipeRecord> for Pipe {
+    type Error = &'static str;
+    fn try_from(record: PipeRecord) -> std::result::Result<Self, Self::Error> {
+        let PipeRecord { source, settings, follow_path, generator } = record;
+        let settings = match settings {
+            Some(settings) => settings,
+            None if generator.is_some() => PipeSettings::default(),
+            None => return Err("missing field `settings`"),
+        };
+        Ok(Self { source, settings, follow_path, generator })
+    }
+}
+impl Serialize for Pipe {
+    /// The source, the pipe settings unless a generator makes the cage, whether the cage follows
+    /// the source, and the generator when there is one.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("Pipe", 3)?;
+        out.serialize_field("source", &self.source)?;
+        match &self.generator {
+            None => out.serialize_field("settings", &self.settings)?,
+            Some(_) => out.skip_field("settings")?,
+        }
+        out.serialize_field("follow_path", &self.follow_path)?;
+        match &self.generator {
+            Some(generator) => out.serialize_field("generator", generator)?,
+            None => out.skip_field("generator")?,
+        }
+        out.end()
+    }
 }
 impl Pipe {
     pub fn validate(&self) -> Result<()> {
         self.source.validate()?;
-        self.settings.validate().map_err(|e| invalid(e.to_string()))
+        match &self.generator {
+            Some(Generator::Extrude(settings)) => settings.validate().map_err(|e| invalid(e.to_string())),
+            None => self.settings.validate().map_err(|e| invalid(e.to_string())),
+        }
     }
     pub fn rebuild(&self, state: &ModelState) -> Result<BuiltPipe> {
         self.validate()?;
-        self.source.network(state)?.build(&self.settings).map_err(|e| invalid(e.to_string()))
+        match &self.generator {
+            Some(Generator::Extrude(settings)) => {
+                let (network, pieces, tolerance) = self.source.profile(state)?;
+                let toward = self.source.plane_normal(state);
+                let cage = settings.build(network.edges(), network.chains(), &pieces, tolerance, toward).map_err(|e| invalid(e.to_string()))?;
+                Ok(BuiltPipe { cage, segments: Vec::new() })
+            }
+            None => self.source.network(state)?.build(&self.settings).map_err(|e| invalid(e.to_string())),
+        }
     }
     pub fn recompute(&self, cage: &Cage, state: &ModelState) -> Result<Cage> {
         self.validate()?;
@@ -48,6 +124,15 @@ impl Pipe {
     }
 }
 impl PipeSource {
+    /// Whether both name the same path, wherever the picks of its edges are.
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Edges { body: a, edges: m }, Self::Edges { body: b, edges: n }) => {
+                a == b && m.iter().map(|e| &e.name).eq(n.iter().map(|e| &e.name))
+            }
+            _ => self == other,
+        }
+    }
     pub fn transform_picks(&mut self, matrix: &crate::Mat) {
         if let Self::Edges { edges, .. } = self {
             for edge in edges {
@@ -83,22 +168,33 @@ impl PipeSource {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Sketch { sketch, curves } => {
+                if curves.len() > 128 {
+                    return Err(invalid(
+                        "a Form takes at most 128 sketch curves as its source: draw a run of short lines as one spline through its points",
+                    ));
+                }
                 if sketch.0 == 0
                     || curves.is_empty()
-                    || curves.len() > 128
                     || curves.iter().any(|id| id.is_empty() || id.len() > 1024 || id.contains('\0'))
                     || curves.iter().collect::<BTreeSet<_>>().len() != curves.len()
                 {
-                    return Err(invalid("a pipe sketch source needs 1..128 distinct bounded curve identities"));
+                    return Err(invalid("a Form's sketch source needs 1..128 distinct bounded curve identities"));
                 }
                 Ok(())
             }
             Self::Edges { body, edges } => {
                 if edges.len() > 128 {
-                    return Err(invalid("select at most 128 pipe source edges"));
+                    return Err(invalid("select at most 128 edges as the source of a Form"));
                 }
                 SupportRef::Wire { body: body.clone(), edges: edges.clone() }.validate()
             }
+        }
+    }
+    /// The normal of the source sketch's plane in `state`. CAD edges have no plane of their own.
+    fn plane_normal(&self, state: &ModelState) -> Option<kernel::api::Vec3> {
+        match self {
+            Self::Sketch { sketch, .. } => state.sketches.iter().find(|s| s.feature == sketch.0).map(|solved| solved.plane.normal()),
+            Self::Edges { .. } => None,
         }
     }
     /// `state` is already in the Form author's component frame. WireSpace and
@@ -149,6 +245,99 @@ impl PipeSource {
         }
         Network::new(source).map_err(|e| invalid(e.to_string()))
     }
+    /// The source as the profile of a Form Extrude: its curves joined as [`Self::network`] joins
+    /// them, the smooth pieces of each under its key, and how far the chords between their points
+    /// lie from the curves at the most. A pipe's path is read from a sketch's display points; a
+    /// profile is sampled from each curve's exact form, and it has a corner only where two pieces
+    /// meet. A curve without an exact form here is refused by name. `state` is in the Form
+    /// author's component frame.
+    pub fn profile(&self, state: &ModelState) -> Result<(Network, BTreeMap<String, Vec<Piece>>, f64)> {
+        self.validate()?;
+        let mut read = Vec::<(String, Sampled)>::new();
+        // The points the curves read so far leave of the most a source has.
+        let mut room = MAX_SOURCE_POINTS;
+        // Takes the curve `name` under its key, unless it is out of reach or has no length.
+        let mut take = |room: &mut usize, key: String, name: &str, sampled: Option<Sampled>| {
+            let sampled = sampled.filter(|sampled| sampled.points.len() <= *room).ok_or_else(too_fine)?;
+            if out_of_reach(sampled.points.iter().copied()) {
+                return Err(too_far(name));
+            }
+            if sampled.is_short() {
+                return Err(invalid(format!("the profile's curve `{name}` has no length")));
+            }
+            *room -= sampled.points.len();
+            read.push((key, sampled));
+            Ok(())
+        };
+        match self {
+            Self::Sketch { sketch, curves } => {
+                let solved = state.sketches.iter().find(|s| s.feature == sketch.0).ok_or_else(|| invalid("the profile's sketch is missing"))?;
+                for id in curves {
+                    let key = format!("s{}:{id}", sketch.0);
+                    let sampled = if let Some(ci) = solved.sketch.curve_index(id) {
+                        let freeform = solved.sketch.curves.get(ci).is_some_and(|curve| curve.kind.is_freeform());
+                        let segs = if freeform { solved.sketch.exact_segs(ci) } else { Some(solved.sketch.segs(ci)) };
+                        let segs = segs.ok_or_else(|| {
+                            invalid(format!(
+                                "Form Extrude has no exact form of the profile's curve `{id}` to follow: \
+                                 draw it as a spline through points, or as a control point spline of at most degree 9 without weights"
+                            ))
+                        })?;
+                        if out_of_reach(segs.iter().flat_map(|seg| [seg.point_at(0.0), seg.point_at(1.0)]).map(|point| solved.plane.to_world(point)))
+                        {
+                            return Err(too_far(id));
+                        }
+                        Sampled::on_plane(&segs, &solved.plane, SAMPLE_TOLERANCE, room)
+                    } else if let Some(wire) = solved.sketch.wire_index(id).and_then(|wi| solved.sketch.wires.get(wi)) {
+                        match crate::eval::wire_path(wire)? {
+                            Some(spans) => along(id, &spans, room)?,
+                            // Two points are the line between them.
+                            None if wire.pts.len() <= 2 => Some(Sampled { points: wire.pts.clone(), ..Sampled::default() }),
+                            None => {
+                                return Err(invalid(format!(
+                                    "Form Extrude has no exact form of the 3D sketch curve `{id}`, which is known only as its points: \
+                                     draw the profile, or select the edges of a body"
+                                )));
+                            }
+                        }
+                    } else {
+                        return Err(invalid(format!("the profile's curve `{id}` is missing from its sketch")));
+                    };
+                    take(&mut room, key, id, sampled)?;
+                }
+            }
+            Self::Edges { body, edges } => {
+                let body = state.body(body).ok_or_else(|| invalid("the body of the profile's edges is missing"))?;
+                let mut used = BTreeSet::new();
+                for named in edges {
+                    let hit = crate::naming::locate_edge(body, &named.name, named.pick).map_err(invalid)?;
+                    if !used.insert(hit.edge) {
+                        return Err(invalid("two of the profile's edges resolve to the same edge of the body"));
+                    }
+                    let spans = kernel::edge_path(&body.body, hit.edge)
+                        .map_err(|e| invalid(format!("Form Extrude has no exact curve of an edge of the profile to follow: {e}")))?;
+                    let sampled = along(&named.name, &spans, room)?;
+                    take(&mut room, named.name.clone(), &named.name, sampled)?;
+                }
+            }
+        }
+        // A profile is one loop: two ends of its curves meet in a point, and no more.
+        let meeting = ends_meeting(read.iter().map(|(_, sampled)| sampled));
+        if meeting > 2 {
+            return Err(invalid(format!(
+                "a Form Extrude profile is one closed loop, and {meeting} ends of these curves meet in one point: select the curves of one outline"
+            )));
+        }
+        let tolerance = read.iter().map(|(_, sampled)| sampled.tolerance).fold(0.0, f64::max);
+        let mut source = Vec::new();
+        let mut pieces = BTreeMap::new();
+        for (key, sampled) in read {
+            pieces.insert(key.clone(), sampled.pieces);
+            source.push(PathEdge { key, points: sampled.points });
+        }
+        let network = Network::new(source).map_err(|e| invalid(format!("the profile's curves do not join into a path: {e}")))?;
+        Ok((network, pieces, tolerance))
+    }
     pub(crate) fn remap_names(&mut self, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) {
         if let Self::Edges { edges, .. } = self {
             for edge in edges {
@@ -156,6 +345,20 @@ impl PipeSource {
             }
         }
     }
+}
+/// The curve `name` of `spans` sampled into at most `room` points, when its spans end in reach.
+fn along(name: &str, spans: &[kernel::PathSeg], room: usize) -> Result<Option<Sampled>> {
+    if out_of_reach(spans.iter().flat_map(|span| [span.start(), span.end()])) {
+        return Err(too_far(name));
+    }
+    Ok(Sampled::along(spans, SAMPLE_TOLERANCE, room))
+}
+fn too_far(name: &str) -> DocError {
+    invalid(format!("the profile's curve `{name}` lies further than 100000 mm from the origin, and Form Extrude takes curves within that"))
+}
+/// A profile that takes more points than a source has to stay within the tolerance.
+fn too_fine() -> DocError {
+    invalid("the profile takes more than 32768 points to follow within 0.001 mm: use fewer or smaller curves")
 }
 impl crate::walk::Walk for PipeSource {
     fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::RefItem<'a>)) {

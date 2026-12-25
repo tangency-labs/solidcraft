@@ -181,7 +181,8 @@ pub(super) fn export_with_budget(
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
     };
-    let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)? };
+    let ladder = animation_ladder(p).map_err(|e| bad(cmd, e))?;
+    let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)?, viewport_height_px: height, ladder };
     let background = p.get("background").map(parse_background).transpose().map_err(|e| bad(cmd, e))?;
     if format == OutputFormat::Gif && background == Some(AnimationBackground::Transparent) {
         return Err(bad(cmd, "transparent background requires a PNG directory or .apng file"));
@@ -267,7 +268,7 @@ pub(super) fn export_with_budget(
                 let (mask, pixel_stride) = palette_sample_plan(n, frame_pixels, palette_budget_pixels);
                 let mut builder = crate::render::GifPaletteBuilder::new();
                 if let Some(last_sampled) = mask.iter().rposition(|&s| s) {
-                    let mut t1 = s.scratch();
+                    let mut t1 = frame_session(s);
                     t1.clear_pending_moves();
                     let mut ignored_stop = None;
                     for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
@@ -283,7 +284,7 @@ pub(super) fn export_with_budget(
                 let pal = builder.build();
                 let mut encoder =
                     crate::render::GifEncoder::new(width as usize, height as usize, pal).ok_or_else(|| bad(cmd, "GIF encoding failed"))?;
-                let mut t2 = s.scratch();
+                let mut t2 = frame_session(s);
                 t2.clear_pending_moves();
                 for (k, &delay) in delays.iter().enumerate().take(n) {
                     advance_frame(&mut t2, &mut motion, k, n, &mut stop)?;
@@ -295,7 +296,7 @@ pub(super) fn export_with_budget(
                 encoder.finish().ok_or_else(|| bad(cmd, "GIF encoding failed"))?
             } else {
                 let mut frames = Vec::with_capacity(n);
-                let mut t = s.scratch();
+                let mut t = frame_session(s);
                 t.clear_pending_moves();
                 for k in 0..n {
                     advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
@@ -316,7 +317,7 @@ pub(super) fn export_with_budget(
             let delays = crate::render::gif_delays(n, fps);
             let frame_count = u32::try_from(n).map_err(|_| bad(cmd, "too many frames for APNG"))?;
             let mut encoder = crate::render::ApngEncoder::new(width, height, frame_count).ok_or_else(|| bad(cmd, "APNG encoding failed"))?;
-            let mut t = s.scratch();
+            let mut t = frame_session(s);
             t.clear_pending_moves();
             for (k, &delay) in delays.iter().enumerate().take(n) {
                 advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
@@ -332,7 +333,7 @@ pub(super) fn export_with_budget(
             Some(if total == 0 { fps } else { n as f64 * 100.0 / f64::from(total) })
         }
         OutputFormat::PngDir => {
-            let mut t = s.scratch();
+            let mut t = frame_session(s);
             t.clear_pending_moves();
             for k in 0..n {
                 advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
@@ -489,6 +490,19 @@ fn model_state_key(t: &Session) -> ModelStateKey {
     (t.doc.configs.active.clone(), t.doc.params.iter().map(|p| (p.name.clone(), p.expr.clone())).collect())
 }
 
+/// `grid_base_mm` and `grid_factor`, or the default millimetre ladder when they are left out.
+fn animation_ladder(p: &Value) -> std::result::Result<crate::view::GridLadder, String> {
+    let base = match p.get("grid_base_mm") {
+        None => 1.0,
+        Some(v) => v.as_f64().filter(|n| n.is_finite() && *n > 0.0).ok_or("`grid_base_mm` must be a positive finite number")?,
+    };
+    let factor = match p.get("grid_factor") {
+        None => 10,
+        Some(v) => v.as_u64().filter(|n| (2..=10_000).contains(n)).map(|n| n as u32).ok_or("`grid_factor` must be 2…10000")?,
+    };
+    Ok(crate::view::GridLadder::sanitized(base, factor))
+}
+
 fn model_state_matches(t: &Session, key: &ModelStateKey) -> bool {
     t.doc.configs.active == key.0
         && t.doc.params.len() == key.1.len()
@@ -513,6 +527,8 @@ struct RenderCtx<'a> {
 
 impl RenderCtx<'_> {
     fn capture_scene(&self, scene: &mut solidcraft_viewport::Scene, cam: &Camera) -> Result<capture::Picture> {
+        // Frames of a video are not supersampled, as capture sequences are not: hundreds of them.
+        scene.supersample = Some(1);
         if self.transparent {
             capture::rgba_transparent_with(self.renderer, scene, cam, self.width, self.height).map_err(|e| bad(self.cmd, e))
         } else {
@@ -626,6 +642,14 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
     }
 }
 
+/// The session a frame is drawn from: a scratch copy of `s` that hatches the section's cuts (given
+/// to the scene from `s`) as `s` does, since a scratch copy leaves the section out.
+fn frame_session(s: &Session) -> Session {
+    let mut t = s.scratch();
+    t.section_hatch = s.section_hatch;
+    t
+}
+
 fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop: &mut Option<MotionStop>) -> Result<()> {
     // Moves only shown (an exploded view, the pose an open Motion Study dialog shows) start cleared
     // before k = 0 so joints solve from assembled placements.
@@ -634,6 +658,11 @@ fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop:
         Motion::Drive(given, plan) => {
             let want = plan(t, k, n)?;
             let (r, _) = drive_with_contact(t, &want, given)?;
+            // A Cable body is laid by where its anchors stand, which moving its mesh does not do
+            // (#35588): each frame builds the model again, as the motion checks do.
+            if t.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { .. }) && !f.suppressed) {
+                t.evaluate_in_place();
+            }
             if stop.is_none() && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object()) {
                 *stop = Some((k, r["stopped_by_loop"].as_object().cloned(), r["stopped_by_contact"].as_object().cloned()));
             }

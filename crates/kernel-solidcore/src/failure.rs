@@ -33,6 +33,13 @@ pub fn corner_edges_not_computed(code: &ErrorCode) -> bool {
     code.kind == solidcore_ops::FailureCode::CORNER_EDGES_NOT_COMPUTED
 }
 
+/// A round refused because it would remove a pin or fill a hole beside its edge
+/// ([`solidcore_ops::Error::BandFeatureLost`]), told by the refusal's name, never its words.
+#[must_use]
+pub fn round_loses_a_feature(code: &ErrorCode) -> bool {
+    code.kind == solidcore_ops::FailureCode::OPS && code.operation == "BandFeatureLost"
+}
+
 /// Forgets the last failed call on this thread: before the work whose failure [`code_in`] is
 /// asked about.
 pub fn clear() {
@@ -68,6 +75,32 @@ pub fn code_for(error: &crate::KernelError) -> Option<ErrorCode> {
 pub(crate) fn remember(error: crate::KernelError, code: Option<ErrorCode>) -> crate::KernelError {
     let _ = TRANSLATED.try_with(|entry| entry.replace(code.map(|code| (error.clone(), code))));
     error
+}
+
+/// `error` kept with `code` ([`code_for`] then gives `code` for `error`): a code read before the
+/// application reworded the error and before more kernel calls failed after it, so the reworded
+/// error keeps the code of the failure it tells of. With no code, no error keeps one by
+/// association (one error per thread keeps a code this way: the last one given).
+#[must_use]
+pub fn with_code(error: crate::KernelError, code: Option<ErrorCode>) -> crate::KernelError {
+    remember(error, code)
+}
+
+/// `error` with `words` said after its own: [`KernelError::failed_and`] for a refusal of the input or
+/// the size as well, and for a fold, which says them after its operation. It keeps its kind and its
+/// code ([`code_for`]).
+///
+/// [`KernelError::failed_and`]: crate::KernelError::failed_and
+pub fn and_said(error: crate::KernelError, words: &str) -> crate::KernelError {
+    use crate::KernelError as E;
+    let code = code_for(&error);
+    let error = match error {
+        E::Invalid(m) => E::Invalid(m + words),
+        E::TooLarge(m) => E::TooLarge(m + words),
+        E::WallFolds { op, largest, at } => E::WallFolds { op: op + words, largest, at },
+        e => e.failed_and(words),
+    };
+    remember(error, code)
 }
 
 /// Preserve the code when an adapter replaces the original kernel message.
@@ -117,6 +150,24 @@ mod tests {
         assert!(continued.to_string().contains("continues tangentially"));
         clear();
         assert!(code_for(&continued).is_none());
+    }
+
+    /// #24961: words said after an error leave its kind and its code.
+    #[test]
+    fn an_error_with_more_said_keeps_its_kind_and_code() {
+        use crate::KernelError as E;
+        let code = error_code(FailureCode { call: "shell", kind: 5, operation: "offset::face", class: ErrorClass::Refusal });
+        let folds = |op: &str| E::WallFolds { op: op.into(), largest: Some(1.6), at: None };
+        for (error, said) in [
+            (E::Invalid("no".into()), E::Invalid("no (as it is)".into())),
+            (E::TooLarge("no".into()), E::TooLarge("no (as it is)".into())),
+            (E::Failed("no".into()), E::Failed("no (as it is)".into())),
+            (folds("shell"), folds("shell (as it is)")),
+        ] {
+            let error = and_said(remember(error, Some(code.clone())), " (as it is)");
+            assert_eq!((code_for(&error), error), (Some(code.clone()), said));
+        }
+        clear();
     }
 
     /// A code saved before #22148 has no `class`: it still reads, as `unclassed`.

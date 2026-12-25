@@ -4,11 +4,9 @@
 use cad_values::Vec3;
 use solidcraft_viewport::vec::Bounds;
 use solidcraft_viewport::{Camera, UpAxis};
-use wgpu::util::DeviceExt;
 
 use super::{
-    Batch, Batches, IMG_SIZE, LevelDraw, Tally, TriClass, buffer_init, color_layout, instance_layout, planned_layout, scene_bind, shared_layout,
-    tri_layout, upload,
+    Batch, Batches, IMG_SIZE, LevelDraw, Tally, TriClass, color_layout, instance_layout, planned_layout, scene_bind, shared_layout, tri_layout,
 };
 
 const SIZE: u32 = 256;
@@ -98,14 +96,27 @@ pub(super) struct Resources {
     moving_uniform_bind: wgpu::BindGroup,
     _direction_uniforms: [crate::GpuBuf; 2],
     directions: [wgpu::BindGroup; 2],
-    /// Instance buffers uploaded for the most recent shadow pass; retained here until the next
-    /// `prepare` (or drop) so they are never `.destroy()`ed before the frame's encoder submits.
-    shadow_instances: Vec<crate::GpuBuf>,
     mask_pipeline: wgpu::RenderPipeline,
     planned_pipeline: wgpu::RenderPipeline,
     instanced_pipeline: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     pub quad: Option<Batch>,
+    /// The quad's corners, then the placements of each instanced draw in draw order: kept from
+    /// one `prepare` to the next and written again, a buffer made only when there is none or it
+    /// is too small. Made anew each time, they ran a software WebGPU adapter out of buffer
+    /// memory (#32073).
+    pub(super) kept: Kept,
+}
+
+/// GPU buffers kept from one shadow `prepare` to the next, by slot: the quad at 0, each
+/// instanced draw's placements at 1 and on. A slot holds only what was kept at that slot, in
+/// whatever order the slots are kept (#32530).
+#[derive(Default)]
+pub(super) struct Kept {
+    buffers: Vec<Option<crate::GpuBuf>>,
+    /// Buffers made, for the tests.
+    #[cfg(test)]
+    pub(super) made: u64,
 }
 
 impl Resources {
@@ -123,25 +134,28 @@ impl Resources {
                 count: None,
             }],
         });
+        // A buffer the device refuses (out of memory, lost device) leaves the view without a
+        // ground shadow rather than panicking.
         let uniform = |bytes: &[u8]| {
-            let buffer = crate::GpuBuf::new(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("sc_shadow_uniform"),
-                contents: bytes,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            }));
+            let buffer = crate::GpuBuf::new(
+                crate::buffer_init(device, "sc_shadow_uniform", bytes, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST).ok()?,
+            );
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sc_shadow_uniform"),
                 layout: &uniform_layout,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
             });
-            (buffer, bind)
+            Some((buffer, bind))
         };
-        let (mask_uniform, mask_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES]);
-        let (moving_uniform, moving_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES]);
-        let [(dir_u0, dir_b0), (dir_u1, dir_b1)] = [[1.0f32 / SIZE as f32, 0.0, 0.0, 0.0], [0.0, 1.0 / SIZE as f32, 0.0, 0.0]]
-            .map(|direction| uniform(&direction.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()));
-        let directions = [dir_b0, dir_b1];
-        let _direction_uniforms = [dir_u0, dir_u1];
+        let (mask_uniform, mask_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES])?;
+        let (moving_uniform, moving_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES])?;
+        let [Some((across_u, across)), Some((down_u, down))] = [[1.0f32 / SIZE as f32, 0.0, 0.0, 0.0], [0.0, 1.0 / SIZE as f32, 0.0, 0.0]]
+            .map(|direction| uniform(&direction.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()))
+        else {
+            return None;
+        };
+        let directions = [across, down];
+        let _direction_uniforms = [across_u, down_u];
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sc_shadow_linear"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -245,12 +259,12 @@ impl Resources {
             moving_uniform_bind,
             _direction_uniforms,
             directions,
-            shadow_instances: Vec::new(),
             mask_pipeline,
             planned_pipeline,
             instanced_pipeline,
             blur,
             quad: None,
+            kept: Kept::default(),
         })
     }
 
@@ -296,31 +310,25 @@ impl Resources {
             .collect();
         // Shadow coverage uses every placement, independent of the viewing camera's culling
         // and LOD. Only the small placement records are copied; triangle buffers stay shared.
-        // Keep the uploaded buffers in `self.shadow_instances` until the next `prepare` so they
-        // are never `.destroy()`ed before `encoder` is submitted.
-        self.shadow_instances.clear();
-        let placements: Vec<Vec<LevelDraw>> = batches
-            .iter()
-            .map(|(batch, _, _)| {
-                batch
-                    .instanced
-                    .iter()
-                    .filter_map(|draw| {
-                        let level = draw.levels.first()?;
-                        let instances = buffer_init(device, "sc_shadow_instances", &draw.placements, wgpu::BufferUsages::VERTEX)?;
-                        self.shadow_instances.push(instances.clone());
-                        Some(LevelDraw {
-                            tris: level.tris.clone(),
-                            src: level.src.clone(),
-                            flat: level.flat,
-                            error: 0.0,
-                            instances,
-                            count: u32::try_from(draw.placements.len() / super::INSTANCE_SIZE).unwrap_or(u32::MAX),
-                        })
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut used = 0;
+        let mut placements: Vec<Vec<LevelDraw>> = Vec::with_capacity(batches.len());
+        for (batch, _, _) in &batches {
+            let mut draws = Vec::new();
+            for draw in &batch.instanced {
+                let Some(level) = draw.levels.first() else { continue };
+                let Some(instances) = self.kept.keep(device, queue, 1 + used, "sc_shadow_instances", &draw.placements) else { continue };
+                used += 1;
+                draws.push(LevelDraw {
+                    tris: level.tris.clone(),
+                    src: level.src.clone(),
+                    flat: level.flat,
+                    error: 0.0,
+                    instances,
+                    count: u32::try_from(draw.placements.len() / super::INSTANCE_SIZE).unwrap_or(u32::MAX),
+                });
+            }
+            placements.push(draws);
+        }
         {
             let mut pass = pass(encoder, &self.mask);
             for ((batch, mask_bind, casts_ghost), placements) in batches.into_iter().zip(&placements) {
@@ -371,8 +379,50 @@ impl Resources {
             for value in projection.corners[i].iter().chain(&uv[i]).chain(std::iter::once(&projection.opacity)) {
                 quad.extend_from_slice(&value.to_le_bytes());
             }
+            quad.extend_from_slice(&super::UNMOVED_SLOT.to_le_bytes());
         }
-        self.quad = upload(device, "sc_shadow_quad", &quad, IMG_SIZE);
+        self.quad = self
+            .kept
+            .keep(device, queue, 0, "sc_shadow_quad", &quad)
+            .map(|buffer| Batch { parts: vec![(buffer, u32::try_from(quad.len() / IMG_SIZE).unwrap_or(0))], chunk: quad.len() });
+        // A buffer no draw took this time is let go, not kept for a later frame.
+        self.kept.buffers.truncate(used + 1);
+    }
+}
+
+impl Kept {
+    /// `bytes` in kept buffer `i`: written into the one there when it is large enough, else a
+    /// buffer made for it (not mapped, so writable later) in its place.
+    fn keep(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, i: usize, label: &str, bytes: &[u8]) -> Option<crate::GpuBuf> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let align = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+        let mut padded = bytes.to_vec();
+        padded.resize(bytes.len().div_ceil(align) * align, 0);
+        if let Some(buffer) = self.buffers.get(i).and_then(Option::as_ref).filter(|b| b.size() >= padded.len() as u64) {
+            queue.write_buffer(buffer, 0, &padded);
+            return Some(buffer.clone());
+        }
+        let buffer = super::buffer_write(device, queue, label, &padded, wgpu::BufferUsages::VERTEX)?;
+        #[cfg(test)]
+        {
+            self.made += 1;
+        }
+        if self.buffers.len() <= i {
+            self.buffers.resize(i + 1, None);
+        }
+        if let Some(slot) = self.buffers.get_mut(i) {
+            *slot = Some(buffer.clone());
+        }
+        Some(buffer)
+    }
+
+    /// Whether the buffer kept at slot 0 (the quad) is also kept at another slot, for the tests.
+    #[cfg(test)]
+    pub(super) fn first_is_shared(&self) -> bool {
+        let Some(Some(first)) = self.buffers.first() else { return false };
+        self.buffers.iter().skip(1).flatten().any(|b| **b == **first)
     }
 }
 
@@ -509,7 +559,7 @@ mod tests {
             images: Vec::new(),
             clouds: Vec::new(),
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             access: None,
             outline: false,
             eye: [0.0; 4],
@@ -525,6 +575,7 @@ mod tests {
             motions: Default::default(),
             ground: None,
             occlusion: false,
+            coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
         };
         let centre = std::cell::Cell::new(0.0);
@@ -667,5 +718,23 @@ mod tests {
             }
         }
         assert!(Projection::new(Bounds::EMPTY, 0.0, &Camera::default(), 0.3, Vec::new()).is_none());
+    }
+
+    /// A device that refuses buffers (here, a destroyed one) leaves the view without a ground
+    /// shadow, instead of `create_buffer_init`'s panic "Failed to get mapped range" (#11427).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn destroyed_device_leaves_no_ground_shadow_instead_of_panicking() {
+        let (_adapter, device, _queue) = match crate::open_own_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the test needs a GPU: {e}"),
+        };
+        let target =
+            super::super::GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let renderer = super::super::Renderer::new(&device, target, None);
+        device.destroy();
+        assert!(crate::buffer_init(&device, "destroyed", &[0; 16], wgpu::BufferUsages::UNIFORM).is_err(), "the helper reports the refused buffer");
+        assert!(Resources::new(&device, &renderer.image_bgl, &renderer.uniform_bgl.layout).is_none());
     }
 }

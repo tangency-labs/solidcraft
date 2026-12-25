@@ -1,6 +1,7 @@
 //! At a vertex where edges meet: the direction an edge leaves it in, how far one edge turns
-//! from running straight on into another there, whether an edge is convex there, and where a
-//! crease closes. The measures a tangent-chain walk takes at each vertex.
+//! from running straight on into another there, whether an edge is convex there, where an edge
+//! continued past its end goes against a face beside it, and where a crease closes. The
+//! measures a tangent-chain walk (and a sheet's extension past a corner) takes at each vertex.
 //!
 //! Upstream: none (not in SMLib).
 //!
@@ -9,6 +10,7 @@
 //! | [`leaving`], [`leaving_derivative`] | (none) |
 //! | [`turn_at`]   | (none)   |
 //! | [`convex_at`] | (none)   |
+//! | [`past_corner`] | (none) |
 //! | [`crease_closings`] | (none) |
 //! | [`cylinders_touch`] | (none) |
 //! | [`joint_turn`] | (none)  |
@@ -24,11 +26,12 @@ use crate::geom::vector2d::Vec2;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Vec3, PI};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::UNIT;
 use crate::query::tangent_edge::face_use_normal;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, vertex, Brep, EdgeId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "query::edge_turn";
 
@@ -241,6 +244,186 @@ pub fn convex_at(
     Ok(Some(side.lo > 0.0))
 }
 
+/// Where an edge continued straight on past its end goes, against the faces round that end
+/// ([`past_corner`]). Ordered from the best answer to the worst: a fan of faces answers with its
+/// worst face's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PastCorner {
+    /// Out of every face round the vertex: each either turns a corner of less than a straight
+    /// angle away from the edge's line or leaves the line's direction out of its tangent plane,
+    /// both by more than the caller's angle.
+    Leaves,
+    /// Along an edge of a face round the vertex (the continuation within the caller's angle of
+    /// it), or a corner the test can't read (a face with other than two edges at the vertex, a
+    /// direction undefined there): neither out nor in is proved.
+    Along,
+    /// Into a face round the vertex: the continuation lies in its tangent plane and inside its
+    /// corner there (a re-entrant corner, or a face the vertex lies on the side of), by more
+    /// than the caller's angle.
+    Enters,
+}
+
+/// Where edge `side` of face `face`, continued straight on past its end `v`, goes against every
+/// other face round `v` ([`PastCorner`], the worst of them).
+///
+/// The continuation leaves `v` along `q`, the opposite of the direction `side` leaves `v` in
+/// ([`leaving`], one-sided from inside the edge). A face `h` round `v` whose unit normal there
+/// is more than `straight` (radians, in `(0, pi / 2)`) from square to `q` (`|q . n| > sin
+/// straight`) is left at once: the continuation crosses out of its tangent plane, as a strip's
+/// side leaves a strip standing at an angle beside it. Otherwise `h`'s corner at `v` is read
+/// from its two edges there, `a` and `c`: in the frame of `a`'s one-sided leaving direction
+/// `t` and the direction `w = n x t` into `h` (on the side of `a` the face lies on: `a`'s edge
+/// use's tangent from inside the edge, turned about `n` the way the edge use's binormal on `h`
+/// turns its own; a tangent evaluated at a C0 knot may read the span beyond), the corner spans the angles from 0 to `c`'s angle `C` in `(0, 2 pi)`, and `q`
+/// at angle `Q` lies inside it when `straight < Q < C - straight`, along an edge of it within
+/// `straight` of 0 or of `C`, else outside. The directions are taken at `v` only: this says
+/// where the continuation starts out, not whether a curved face comes back across it further
+/// on, nor whether the face grown past `v` crosses another face.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a `straight` angle out of range, a vertex that is not an
+/// end of `side`, or a `side` that does not bound `face`; those of the evaluations.
+pub fn past_corner(
+    k: &Kernel,
+    b: &mut Brep,
+    side: EdgeId,
+    face: FaceId,
+    v: VertexId,
+    straight: f64,
+) -> Result<PastCorner> {
+    if !(straight > 0.0 && straight < std::f64::consts::FRAC_PI_2) {
+        return Err(invalid("a straight angle not in (0, pi / 2)"));
+    }
+    if !edge::faces(b, side, None)?.contains(&face) {
+        return Err(invalid("an edge that does not bound the face"));
+    }
+    // A closed side (its one vertex at both ends) has no corner to run past: checked to be that
+    // vertex first, as an open side's ends are.
+    let start = edge::start_vertex(b, side)?;
+    if start == edge::end_vertex(b, side)? {
+        if start != Some(v) {
+            return Err(invalid("a vertex that is not an end of the edge"));
+        }
+        return Ok(PastCorner::Along);
+    }
+    end_at(b, side, v)?;
+    let Some(back) = leaving(k, b, side, v)? else {
+        return Ok(PastCorner::Along);
+    };
+    let q = back * -1.0;
+    let mut round = Vec::new();
+    for x in vertex::edges(b, v, None)? {
+        for h in edge::faces(b, x, None)? {
+            if h != face && !round.contains(&h) {
+                round.push(h);
+            }
+        }
+    }
+    let margin = det::sin(straight);
+    let mut worst = PastCorner::Leaves;
+    for h in round {
+        k.check_cancelled(OP)?;
+        let here = match corner_of(k, b, h, v)? {
+            None => PastCorner::Along,
+            Some(c) if q.dot(c.normal).abs() > margin => PastCorner::Leaves,
+            Some(c) => c.holds(q, straight),
+        };
+        worst = worst.max(here);
+    }
+    Ok(worst)
+}
+
+/// A face's corner at a vertex ([`corner_of`]): its unit normal there, and in the frame of its
+/// first edge's leaving direction `along` and the direction `into` the face square to it, the
+/// angle its second edge leaves at, in `(0, 2 pi)`.
+struct Corner {
+    normal: Vec3,
+    along: Vec3,
+    into: Vec3,
+    turn: f64,
+}
+
+impl Corner {
+    /// Where direction `q` (near the face's tangent plane) lies against the corner, decided past
+    /// `straight` radians of its edges.
+    fn holds(&self, q: Vec3, straight: f64) -> PastCorner {
+        let mut at = det::atan2(q.dot(self.into), q.dot(self.along));
+        if at < 0.0 {
+            at += 2.0 * PI;
+        }
+        let near_edge =
+            at <= straight || at >= 2.0 * PI - straight || (at - self.turn).abs() <= straight;
+        if near_edge {
+            PastCorner::Along
+        } else if at < self.turn {
+            PastCorner::Enters
+        } else {
+            PastCorner::Leaves
+        }
+    }
+}
+
+/// Face `h`'s corner at vertex `v` ([`Corner`]); `None` where `h` has other than two edges at
+/// `v` (a seam, a pole), an edge there is closed, or a direction or the normal is undefined.
+fn corner_of(k: &Kernel, b: &mut Brep, h: FaceId, v: VertexId) -> Result<Option<Corner>> {
+    let edges = vertex::edges(b, v, Some(h))?;
+    let [a, c] = *edges.as_slice() else {
+        return Ok(None);
+    };
+    let Some((t, at_start)) = end_at(b, a, v)? else {
+        return Ok(None);
+    };
+    let mut on_face = None;
+    for eu in edge::edgeuses(b, a, None, None)? {
+        if eu1::face(b, eu)? == Some(h) {
+            on_face = Some(eu);
+            break;
+        }
+    }
+    let Some(eu) = on_face else {
+        return Ok(None);
+    };
+    let (Some(along), Some(other)) = (leaving(k, b, a, v)?, leaving(k, b, c, v)?) else {
+        return Ok(None);
+    };
+    // The side of `a` the face lies on: the binormal is the edge use's tangent turned about the
+    // face use normal, one way or the other as the face use goes; which way is read from the
+    // evaluation's own three directions. The tangent there is taken from one side of `t`, and at
+    // a knot where `a`'s curve kinks (a trimmed edge ending on it) that is the span past the
+    // edge: so the turn is applied to the edge use's tangent from inside the edge (`along`, the
+    // way the use runs), never compared with the evaluator's.
+    let options = BinormalOptions::default();
+    let eval = evaluate_binormal(k, b, eu, t, false, &options)?;
+    let Ok(normal) = eval.face_normal.unitize() else {
+        return Ok(None);
+    };
+    let turned = eval.face_normal.cross(eval.tangent).dot(eval.binormal);
+    if !turned.is_finite() || turned.abs() <= 0.0 {
+        return Ok(None);
+    }
+    // The use runs away from `v` where the edge starts there and the use goes with the edge, or
+    // the edge ends there and the use goes against it.
+    let away = at_start == (eu1::orientation(b, eu)? != OrientType::Opposite);
+    let use_tangent = if away { along } else { along * -1.0 };
+    let Ok(mut into) = normal.cross(use_tangent).unitize() else {
+        return Ok(None);
+    };
+    if turned < 0.0 {
+        into *= -1.0;
+    }
+    let mut turn = det::atan2(other.dot(into), other.dot(along));
+    if turn < 0.0 {
+        turn += 2.0 * PI;
+    }
+    Ok(Some(Corner {
+        normal,
+        along,
+        into,
+        turn,
+    }))
+}
+
 /// Whether the two faces of edge `e` have normals within `angle` radians of one line at its
 /// parameter `t`, either way round (`|F_a x F_c| <= tan(angle) |F_a . F_c|`, the face use normals
 /// of its two uses there, from the middles of their enclosures). `None` for an edge not between
@@ -419,9 +602,7 @@ pub fn turn_to_parallel(axis: Vec3, normal: Vec3, line: Vec3) -> Result<SquareTu
 /// `|a·b| >= min_cos` when `unsigned` is true).
 #[must_use]
 pub fn directions_aligned(a: Vec3, b: Vec3, min_cos: f64, unsigned: bool) -> bool {
-    let d = a.dot(b);
-    let score = if unsigned { d.abs() } else { d };
-    score >= min_cos
+    cad_geom::vector::directions_aligned(a.to_array(), b.to_array(), min_cos, unsigned)
 }
 
 /// How far a frame's origin and Z axis moved between two column-major 4×4 transforms:

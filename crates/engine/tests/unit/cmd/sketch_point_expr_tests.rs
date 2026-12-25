@@ -1,6 +1,7 @@
 //! Sketch points placed by parameters: a coordinate typed as an expression fixes the point
 //! where it comes to, and the point follows the parameters without a dimension or a solve.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -34,14 +35,14 @@ fn solved(s: &Session, id: &str) -> Vec2 {
 }
 
 fn reopened(s: &Session) -> Session {
-    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+    crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
 }
 
 /// A point placed by an expression that reads another point's coordinate follows it (#19232):
 /// the expression names the point and the coordinate (`p1.x`).
 #[test]
 fn a_point_expression_reads_another_points_coordinate() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     // A base point, placed by a parameter.
@@ -67,7 +68,7 @@ fn a_point_expression_reads_another_points_coordinate() {
 /// are worked out in the order the names allow: a point read by another waits for it.
 #[test]
 fn a_point_reads_a_point_that_reads_another_one() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.point", json!({"point": [10, 20], "id": "a"}));
     run(&mut s, "sketch.point", json!({"point": ["a.x + 5 mm", "a.y - 5 mm"], "id": "b"}));
@@ -82,7 +83,7 @@ fn a_point_reads_a_point_that_reads_another_one() {
 /// An expression that names no point is refused, and the point is not made.
 #[test]
 fn a_point_expression_that_names_no_point_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "a"}));
     for bad in [json!(["nope.x", 0]), json!(["a.z", 0]), json!([0, "nope.y"])] {
@@ -97,7 +98,7 @@ fn a_point_expression_that_names_no_point_is_refused() {
 /// error, naming the points in it.
 #[test]
 fn two_points_reading_each_other_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "a"}));
     run(&mut s, "sketch.point", json!({"point": [20, 0], "id": "b"}));
@@ -111,14 +112,14 @@ fn two_points_reading_each_other_are_refused() {
         let b = sk.points.iter_mut().find(|p| p.id == "b").unwrap();
         b.exprs = Some(Box::new(solidcraft_sketch::PointExprs { x: Some("a.x".into()), y: None }));
     }
-    let r = Session::new(doc);
+    let r = crate::session_new(doc);
     let errors: Vec<String> = r.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(errors.iter().any(|e| e.contains("circular reference")), "{errors:?}");
 }
 
 #[test]
 fn an_outline_through_points_typed_as_expressions_follows_its_parameters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     run(&mut s, "parameters.add", json!({"name": "H", "expression": "30 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -145,7 +146,7 @@ fn an_outline_through_points_typed_as_expressions_follows_its_parameters() {
 
 #[test]
 fn a_placed_point_is_fixed_listed_with_its_parameters_and_renamed_with_them() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "60 mm"}));
     run(&mut s, "parameters.add", json!({"name": "H", "expression": "30 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -180,7 +181,7 @@ fn a_placed_point_is_fixed_listed_with_its_parameters_and_renamed_with_them() {
 
 #[test]
 fn a_point_expression_that_cannot_be_worked_out_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "turn", "expression": "30 deg"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     for bad in [json!(["nope", 0]), json!(["turn", 0]), json!([0, ""]), json!(["1 / 0", 0]), json!(["1e300 * 1e300", 0])] {
@@ -192,7 +193,7 @@ fn a_point_expression_that_cannot_be_worked_out_is_refused() {
 
 #[test]
 fn a_point_its_parameters_put_out_of_range_is_an_error_not_a_crash() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.point", json!({"point": ["W", 0], "id": "c"}));
@@ -207,7 +208,7 @@ fn a_point_its_parameters_put_out_of_range_is_an_error_not_a_crash() {
     let file = s.doc.to_json();
     let hostile = file.replace("\"x\": \"W\"", "\"x\": \"W * 1e300 * 1e300\"").replace("\"x\":\"W\"", "\"x\":\"W * 1e300 * 1e300\"");
     assert_ne!(hostile, file, "the point's expression is in the file");
-    let r = Session::new(solidcraft_doc::Document::from_json(&hostile).unwrap());
+    let r = crate::session_new(solidcraft_doc::Document::from_json(&hostile).unwrap());
     assert!(r.model.results.iter().any(|r| r.error.is_some()), "the sketch reports the bad point");
 }
 
@@ -218,15 +219,15 @@ fn a_point_its_parameters_put_out_of_range_is_an_error_not_a_crash() {
 /// only end on the other side (a straight walk there runs through the arc) it says so.
 #[test]
 fn a_tangent_from_a_placed_point_keeps_the_side_it_was_drawn_on() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "ex", "expression": "30 mm"}));
     run(&mut s, "parameters.add", json!({"name": "ey", "expression": "-12 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let r = 7.5_f64;
     let e0 = Vec2::new(30.0, -12.0);
     // The tangent point left of origin -> E, and the arc on from it.
-    let a = e0.y.atan2(e0.x) + (r / e0.len()).acos();
-    let at = |t: f64| [r * t.cos(), r * t.sin()];
+    let a = e0.y.det_atan2(e0.x) + (r / e0.len()).det_acos();
+    let at = |t: f64| [r * t.det_cos(), r * t.det_sin()];
     run(&mut s, "sketch.point", json!({"point": ["ex", "ey"], "id": "e"}));
     run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "o"}));
     run(&mut s, "sketch.constraint.fix", json!({"entities": ["o"], "fixed": true}));
@@ -241,22 +242,38 @@ fn a_tangent_from_a_placed_point_keeps_the_side_it_was_drawn_on() {
     no_trouble(&s);
     let f = s.doc.find_feature("S").unwrap().id;
     // +1: the tangent point left of origin -> E, as drawn.
-    let side = |s: &Session| {
+    // The flank's two ends: the placed point, then the tangent point.
+    let ends = |s: &Session| {
         let st = s.model.state();
         let sk = &st.sketch(f).unwrap().sketch;
         let Some(solidcraft_sketch::CurveKind::Line { a, b }) = sk.curves.iter().find(|c| c.id == "flank").map(|c| &c.kind) else {
             panic!("no flank")
         };
-        let (e, t) = (sk.points[*a].pos, sk.points[*b].pos);
+        (sk.points[*a].pos, sk.points[*b].pos)
+    };
+    let side = |s: &Session| {
+        let (e, t) = ends(s);
         (e.cross(t).signum(), (t.len() - r).abs() < 1e-6)
     };
     assert_eq!(side(&s), (1.0, true));
     let mut flipped = Vec::new();
     for (x, y) in [(12, -25), (-20, -18), (-28, 5), (-10, 26), (18, 22), (30, -12), (-30, -2), (25, 15), (5, -30), (-25, 20), (30, -12)] {
-        run(&mut s, "parameters.change", json!({"name": "ex", "expression": format!("{x} mm")}));
-        run(&mut s, "parameters.change", json!({"name": "ey", "expression": format!("{y} mm")}));
+        // Both coordinates in one change, so the point goes straight there and not through a
+        // corner one coordinate at a time. A move that would turn the sketch over is refused, the
+        // values as they were (#23248): that says so as much as a warning does.
+        let mut refused = false;
+        let before = ends(&s);
+        match s.execute("parameters.change", &json!({"changes": {"ex": format!("{x} mm"), "ey": format!("{y} mm")}})) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("the values were not changed") => refused = true,
+            Err(e) => panic!("({x}, {y}): {e}"),
+        }
+        // A refused move leaves the flank where it was, not just a warning beside it.
+        if refused {
+            assert_eq!(ends(&s), before, "({x}, {y}): refused, but the flank moved");
+        }
         let (sd, on) = side(&s);
-        let warned = s.model.results.iter().any(|r| r.warning.is_some() || r.error.is_some());
+        let warned = refused || s.model.results.iter().any(|r| r.warning.is_some() || r.error.is_some());
         assert!(on || warned, "({x}, {y}): the tangent point is off the arc without a word");
         if sd != 1.0 && !warned {
             flipped.push((x, y));
@@ -271,7 +288,7 @@ fn a_tangent_from_a_placed_point_keeps_the_side_it_was_drawn_on() {
 
 #[test]
 fn a_rectangle_corner_typed_as_an_expression_follows_its_parameters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let c = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": ["W / 2", "W / 4"]}));
@@ -305,7 +322,7 @@ fn a_rectangle_corner_typed_as_an_expression_follows_its_parameters() {
 
 #[test]
 fn a_circle_size_typed_as_an_expression_is_a_dimension_that_follows_its_parameters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "X", "expression": "10 mm"}));
     run(&mut s, "parameters.add", json!({"name": "R", "expression": "4 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -344,7 +361,7 @@ fn a_circle_size_typed_as_an_expression_is_a_dimension_that_follows_its_paramete
     let e = s.execute("sketch.circle.center", &json!({"center": [0, 0]})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("needs `radius` or `diameter`"), "{e}");
     run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": "R", "diameter": 30, "id": "c"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [150, 0], "radius": 5, "diameter": "R * 2", "id": "d"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [150, 0], "radius": 5, "diameter": "5 * 2", "id": "d"}));
     run(&mut s, "sketch.finish", json!({}));
     assert!((circle_radius(&s, "c") - 9.0).abs() < 1e-9 && (circle_radius(&s, "d") - 5.0).abs() < 1e-9);
 }
@@ -353,7 +370,7 @@ fn a_circle_size_typed_as_an_expression_is_a_dimension_that_follows_its_paramete
 /// circle's radius is; a number typed as text reads in the design's unit (#15857).
 #[test]
 fn a_slot_width_typed_as_an_expression_is_a_dimension_that_follows_its_parameters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "slot_w", "expression": "6 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let slots = [
@@ -422,7 +439,7 @@ fn corner_at(s: &Session, r: &Value, k: &str) -> Vec2 {
 
 #[test]
 fn a_centre_rectangle_follows_its_parameters_from_any_quadrant_and_an_expression_centre() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let rects: Vec<Value> = [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)]
@@ -462,7 +479,7 @@ fn a_centre_rectangle_follows_its_parameters_from_any_quadrant_and_an_expression
 
 #[test]
 fn a_two_point_rectangle_drawn_from_swapped_corners_follows_its_parameters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     // p0 is the top right, p1 the bottom left: each coordinate is kept with its corner.
@@ -477,7 +494,7 @@ fn a_two_point_rectangle_drawn_from_swapped_corners_follows_its_parameters() {
 
 #[test]
 fn a_size_expression_reads_in_the_design_unit_and_one_naming_no_parameter_is_a_number() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "document.units", json!({"units": "in"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let params = s.doc.params.len();
@@ -517,7 +534,7 @@ fn circle_radius_live(s: &Session, id: &str) -> f64 {
 
 #[test]
 fn a_rejected_size_or_corner_expression_leaves_nothing_behind() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let f = s.doc.find_feature("S").unwrap().id;
@@ -544,7 +561,7 @@ fn a_rejected_size_or_corner_expression_leaves_nothing_behind() {
 /// conflicts with the tie (#10703).
 #[test]
 fn a_rectangle_corner_whose_expression_is_zero_when_drawn_is_not_tied_to_the_origin() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "x0", "expression": "0 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": ["x0", 0], "p1": [40, 30]}));
@@ -562,7 +579,7 @@ fn a_rectangle_corner_whose_expression_is_zero_when_drawn_is_not_tied_to_the_ori
 /// leaves the point free, and it follows the parameter from there (#10703).
 #[test]
 fn a_point_whose_expression_is_zero_when_drawn_is_not_tied_to_the_origin() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "x0", "expression": "0 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let r = run(&mut s, "sketch.point", json!({"point": ["x0", 0], "id": "p"}));
@@ -578,7 +595,7 @@ fn a_point_whose_expression_is_zero_when_drawn_is_not_tied_to_the_origin() {
 /// only expression-placed points are exempt from the automatic Coincident.
 #[test]
 fn a_plain_corner_on_the_origin_still_snaps_to_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
     assert_eq!(r["constraints"].as_array().map(Vec::len), Some(5), "the four side constraints plus the Coincident to the origin: {r}");
@@ -600,7 +617,7 @@ fn ellipse_at(s: &Session, id: &str) -> (Vec2, Vec2, f64) {
 
 #[test]
 fn an_ellipse_typed_with_expressions_follows_its_parameters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     // Centre, major axis end and minor radius as in sketch.line points and circle sizes.

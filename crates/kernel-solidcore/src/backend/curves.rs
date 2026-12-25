@@ -4,9 +4,11 @@
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::{curve, curve_fit, curve_knots, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
 use solidcore_record::brep::{Curve, Curve2};
-use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
+use solidcore_record::curve_query::{
+    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
+};
 use solidcore_record::projection::PlanarSpline;
-use solidcore_record::{Plane, Seg2, Vec2};
+use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::curves::{BezierChain, EllipseArc, RationalCurveRef, RimError, RimPiece};
 use solidcraft_kernel_api::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 
@@ -72,6 +74,16 @@ impl Curves for Solidcore {
         curve::closest_point(curve, p, tolerance).map_err(refused)
     }
 
+    fn ellipse_closest(
+        &self,
+        ellipse: &Curve,
+        range: [f64; 2],
+        target: &EllipseTarget,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<EllipseClosest, CurveRefused> {
+        curve::ellipse_closest(ellipse, range, target, cancelled).map_err(refused)
+    }
+
     fn plane_crossings(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {
         curve::plane_crossings(curve, interval, plane).map_err(refused)
     }
@@ -104,10 +116,18 @@ impl Curves for Solidcore {
         curve::arc_length(curve, interval).map_err(refused)
     }
 
+    fn ellipse_length_in_plane(&self, center: [f64; 3], major_end: [f64; 3], normal: [f64; 3], minor_radius: f64) -> Result<f64, CurveRefused> {
+        curve::ellipse_length_in_plane(center, major_end, normal, minor_radius).map_err(refused)
+    }
+
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused> {
         curve::point_at_arc_length(curve, interval, from_end, distance)
             .map(|s| CurveSample { parameter: s.parameter, point: s.point, tangent: s.tangent, past_end: s.past_end })
             .map_err(refused)
+    }
+
+    fn length_and_midpoint(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Option<(f64, [f64; 3])> {
+        curve::length_and_midpoint(curve, interval)
     }
 
     fn curve_at(&self, curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused> {
@@ -117,6 +137,11 @@ impl Curves for Solidcore {
             CurveOrder::Velocity => eval.derivs(t).map(|(point, first)| CurveAt::Velocity { point, first }),
             CurveOrder::Jet => eval.jet(t).map(|j| CurveAt::Jet { point: j.point, tangent: j.tangent, curvature: j.curvature }),
         })
+    }
+
+    fn curve_derivatives(&self, curve: &Curve, t: f64, order: usize, below: bool) -> Result<Option<Vec<Vec3>>, CurveRefused> {
+        let eval = ExactCurve::read(curve).map_err(|e| CurveRefused(e.to_string()))?;
+        Ok(eval.derivatives(t, order, below))
     }
 
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused> {
@@ -328,6 +353,7 @@ impl Curves for Solidcore {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// One cubic, (t, t³) on 0..2, held as two Bézier spans joined at t = 1: joined, every copy
     /// of that knot comes out, since the curve is one polynomial there, and what is left is that
@@ -405,7 +431,7 @@ mod tests {
         // (t, t³) on 0..1 and on 1..3: the second Bézier from the polynomial at t = 1 + 2 s.
         let b = |t0: f64, t1: f64| -> Vec<[f64; 2]> {
             let h = t1 - t0;
-            let y = [t0.powi(3), t0.powi(3) + h * t0 * t0, t0.powi(3) + 2.0 * h * t0 * t0 + h * h * t0, t1.powi(3)];
+            let y = [t0.det_powi(3), t0.det_powi(3) + h * t0 * t0, t0.det_powi(3) + 2.0 * h * t0 * t0 + h * h * t0, t1.det_powi(3)];
             (0..4).map(|i| [t0 + h * i as f64 / 3.0, y[i]]).collect()
         };
         let Curve::Spline { points, .. } = Solidcore.join_bezier_pieces(&[b(0.0, 1.0), b(1.0, 3.0)], 1e-9).unwrap() else { panic!("a spline") };

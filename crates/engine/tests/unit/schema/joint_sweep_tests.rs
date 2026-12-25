@@ -9,7 +9,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 /// A 100 × 4 × 50 door hinged about Z at the origin (joint `Hinge`), with a 20 × 20 block from
 /// (60, 30) in its way, as in `cmd/motion_sweep_tests.rs`.
 fn door() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, corner, size) in [("Door", [0, 0, 0], [100, 4, 50]), ("Block", [60, 30, 0], [20, 20, 50])] {
         for (id, p) in [
             ("component.activate", json!({"component": "root"})),
@@ -111,6 +111,8 @@ fn the_check_takes_what_the_schema_allows() {
         (swept(json!({"refine": null, "step": null, "index": null})), true),
         (swept(json!({"refine": 1000, "step": 1e9})), true),
         (swept(json!({"index": 0, "occurrences": ["Door", 2], "against": ["Block"], "report_gaps": true, "apply": false})), true),
+        (swept(json!({"occurrences": ["Door"], "against": "*", "exclude_pairs": [["Pin", "Barrel"]]})), true),
+        (swept(json!({"occurrences": ["Door"], "against": "Block"})), false),
         (swept(json!({"contact_sets": true})), true),
         (json!({"from": 0, "to": 90}), false),
         (swept(json!({"joint": [1]})), false),

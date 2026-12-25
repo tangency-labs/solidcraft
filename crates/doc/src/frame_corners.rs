@@ -5,6 +5,7 @@
 //! Butt runs one member, T, through, cut flush with the other's outer face, and cuts the other, U,
 //! at T's near face; Coped Butt cuts T as Butt and leaves U to be coped to T's shape.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -77,6 +78,10 @@ pub struct CornerOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(length = "Gap")]
     pub gap: Option<Expr>,
+    /// Whether a butt here copes its butting member to the through member's real shape; none: the
+    /// frame's Coped. Only a butt (Auto's butts included) is coped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coped: Option<bool>,
 }
 
 impl CornerOverride {
@@ -94,6 +99,8 @@ struct RawOverride {
     kind: CornerType,
     #[serde(default)]
     gap: Option<Expr>,
+    #[serde(default)]
+    coped: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -113,7 +120,7 @@ impl From<RawOverride> for CornerOverride {
                 RawMember::Ref(m) => m,
             })
             .collect();
-        CornerOverride { members, kind: r.kind, gap: r.gap }
+        CornerOverride { members, kind: r.kind, gap: r.gap, coped: r.coped }
     }
 }
 
@@ -126,6 +133,8 @@ pub struct Override {
     pub corner: CornerType,
     pub flip: bool,
     pub gap: f64,
+    /// Whether a butt here is coped; none: the frame's Coped.
+    pub coped: Option<bool>,
 }
 
 /// The largest weld gap (mm).
@@ -465,7 +474,7 @@ pub fn through(segments: &[(String, Vec3, Vec3)], corner: &Corner, length: &dyn 
 pub fn interior(segments: &[(String, Vec3, Vec3)], corner: &Corner) -> f64 {
     let [e0, e1] = corner.ends;
     match (away(segments, e0), away(segments, e1)) {
-        (Some(a), Some(b)) => a.dot(b).clamp(-1.0, 1.0).acos(),
+        (Some(a), Some(b)) => a.dot(b).clamp(-1.0, 1.0).det_acos(),
         _ => PI,
     }
 }
@@ -489,7 +498,7 @@ pub fn reach(plane: &Plane, regions: &[Region2], point: Vec3, dir: Vec3) -> f64 
                 take(seg.end());
                 // The arc's furthest point along d, if the arc passes it.
                 let (lo, hi) = if sweep >= 0.0 { (start, start + sweep) } else { (start + sweep, start) };
-                let t = d.y.atan2(d.x);
+                let t = d.y.det_atan2(d.x);
                 let t = t + ((lo - t) / std::f64::consts::TAU).ceil() * std::f64::consts::TAU;
                 if t <= hi {
                     take(center + Vec2::from_angle(t) * radius);

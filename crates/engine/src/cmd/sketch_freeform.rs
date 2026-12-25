@@ -96,7 +96,16 @@ fn support_hits(geo: &Geometry, shape: &Shape, infinite: bool, budget: &mut usiz
     let mut out = Vec::new();
     match geo {
         Geometry::Spans(segs) => {
+            // A finite support keeps only hits within 1e-6 of it (below): a span that cannot come
+            // that close spends no intersection work (#34203).
+            let reach = match *shape {
+                Shape::Line { a, b } => Seg2::Line { a, b },
+                Shape::Round { c, r, start, sweep } => Seg2::Arc { center: c, radius: r, start, sweep },
+            };
             for seg in segs {
+                if !infinite && !cad_geom::sketch::segs_may_meet(seg, &reach, 1e-6) {
+                    continue;
+                }
                 out.extend(support::hits_for(cmd, shape, seg, budget)?);
             }
         }
@@ -121,6 +130,39 @@ fn support_hits(geo: &Geometry, shape: &Shape, infinite: bool, budget: &mut usiz
 fn record_crossings(a: &RecordCurve, b: &RecordCurve, cmd: &str) -> Result<Vec<Vec2>> {
     let hits = solidcraft_kernel::curves::crossings(a, b, None, 1e-7).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(hits.into_iter().map(|hit| Vec2::new(hit.on_a[0], hit.on_a[1])).collect())
+}
+
+/// Where curves `a` and `b`, at least one of them free-form, meet away from their ends. None when
+/// neither is free-form or the crossings can't be found.
+pub(super) fn inner_crossings(sk: &Sketch, a: usize, b: usize) -> Vec<Vec2> {
+    let cmd = "sketch.offset";
+    let infinite = |c: usize| sk.curves.get(c).is_some_and(|c| c.infinite);
+    let mut budget = 100_000usize;
+    let mut find = || -> Result<Vec<Vec2>> {
+        match (sk.shape(a), sk.shape(b)) {
+            (Some(_), Some(_)) => Ok(Vec::new()),
+            (Some(shape), None) => support_hits(&Geometry::new(sk, b, cmd)?, &shape, infinite(a), &mut budget, cmd),
+            (None, Some(shape)) => support_hits(&Geometry::new(sk, a, cmd)?, &shape, infinite(b), &mut budget, cmd),
+            (None, None) => {
+                let others = Geometry::new(sk, b, cmd)?.records(cmd)?;
+                let mut hits = Vec::new();
+                for one in Geometry::new(sk, a, cmd)?.records(cmd)? {
+                    for other in &others {
+                        // Out of work: the crossings found so far are still crossings.
+                        let Some(left) = budget.checked_sub(100) else { return Ok(hits) };
+                        budget = left;
+                        hits.extend(record_crossings(&one, other, cmd)?);
+                    }
+                }
+                Ok(hits)
+            }
+        }
+    };
+    let mut hits = find().unwrap_or_default();
+    let ends: Vec<Vec2> =
+        [a, b].into_iter().filter_map(|c| sk.curves.get(c)?.kind.ends()).flat_map(|(p, q)| [p, q]).filter_map(|p| sk.point(p)).collect();
+    hits.retain(|q| ends.iter().all(|e| e.dist(*q) > 1e-4));
+    hits
 }
 
 /// Where other curves meet the target. Intersect the same supports in either target order.
@@ -445,6 +487,16 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     let closed = geo.closed(sk, ci);
     let mut removed_interval = None;
     let cs: Vec<Boundary> = if let Some(points) = points {
+        // A cut on a point held on the curve (a Divide Curve point) ends both pieces on that
+        // point, as the same cut given `at` does (#30180). A held point the curve cannot place,
+        // or one at an open curve's end, is no cut place: the break goes on without it.
+        let mut held = Vec::new();
+        for (point, at) in boundary_points(sk, ci) {
+            let Ok((u, on)) = geo.project(at, cmd) else { continue };
+            if u.is_finite() && on.dist(at) <= 1e-6 && (closed || (u > 1e-9 && u < n - 1e-9)) {
+                held.push((point, if closed && u >= n - 1e-9 { 0.0 } else { u }, on));
+            }
+        }
         let mut positions = Vec::new();
         for q in points {
             let (u, position) = geo.project(*q, cmd)?;
@@ -452,11 +504,21 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
                 return Err(bad(cmd, "break points must project inside the curve, away from its ends"));
             }
             let parameter = if closed && u >= n - 1e-9 { 0.0 } else { u };
-            positions.push(Boundary { parameter, position, point: None, cutter: None });
+            positions.push(match held.iter().find(|(_, _, at)| at.dist(position) <= 1e-6) {
+                Some(&(point, parameter, position)) => Boundary { parameter, position, point: Some(point), cutter: None },
+                None => Boundary { parameter, position, point: None, cutter: None },
+            });
         }
-        positions.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
-        positions.dedup_by(|a, b| (a.parameter - b.parameter).abs() <= 1e-9);
-        positions
+        // Entries on a held point go first, so a free entry a hair from one gives way to it.
+        positions.sort_by_key(|b| b.point.is_none());
+        let mut kept: Vec<Boundary> = Vec::new();
+        for b in positions {
+            if !kept.iter().any(|k| (k.parameter - b.parameter).abs() <= 1e-9) {
+                kept.push(b);
+            }
+        }
+        kept.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
+        kept
     } else {
         let cuts = trim_cuts(sk, ci, &geo, closed, cmd)?;
         let (pair, interval) = picked(&cuts, geo.project(at, cmd)?.0, closed, n);

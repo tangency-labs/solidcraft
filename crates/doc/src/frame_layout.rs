@@ -3,6 +3,7 @@
 //! [`plan`] then decides what happens at each point (spec A4-A6): the corner, the ends cut to fit, the overrides.
 //! Pure geometry on straight members: points and directions only.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
 
@@ -278,8 +279,9 @@ fn connected(lines: Vec<Line>) -> Vec<Vec<Line>> {
 fn group_order(g: &Group, key: &impl Fn(usize) -> (usize, usize), at: &[Vec3]) -> Vec<(usize, bool, bool)> {
     let length = |k: usize| g.lines.get(k).map_or(0.0, |l| l.length);
     // Ties: nearer the sketch's X axis, to 0.01°, then drawn first.
-    let tie =
-        |k: usize| g.lines.get(k).map(|l| ((l.dir.dot(g.y).abs().atan2(l.dir.dot(g.x).abs()).to_degrees() * 100.0).round() as i64, key(l.member)));
+    let tie = |k: usize| {
+        g.lines.get(k).map(|l| ((l.dir.dot(g.y).abs().det_atan2(l.dir.dot(g.x).abs()).to_degrees() * 100.0).round() as i64, key(l.member)))
+    };
     let all: Vec<usize> = (0..g.lines.len()).collect();
     let (walked, bridges) = outline(&g.lines, g.x, g.y, at);
     let order = if walked.iter().all(Option::is_none) {
@@ -355,8 +357,8 @@ fn outline(lines: &[Line], x: Vec3, y: Vec3, at: &[Vec3]) -> (Vec<Option<bool>>,
     let mut half = Vec::with_capacity(2 * pieces.len());
     for &(k, a, b) in &pieces {
         let d = lines.get(k).map_or(Vec3::ZERO, |l| l.dir);
-        half.push((k, a, b, d.dot(y).atan2(d.dot(x))));
-        half.push((k, b, a, (-d).dot(y).atan2((-d).dot(x))));
+        half.push((k, a, b, d.dot(y).det_atan2(d.dot(x))));
+        half.push((k, b, a, (-d).dot(y).det_atan2((-d).dot(x))));
     }
     let mut leave: HashMap<usize, Vec<usize>> = HashMap::new();
     for (h, &(_, from, _, _)) in half.iter().enumerate() {
@@ -432,7 +434,7 @@ fn others<'a>(
 /// square with, in hundredths of a degree; an end in mid-air is square.
 fn squareness(g: &Group, at: &HashMap<usize, Vec<usize>>, k: usize, among: Option<&[bool]>) -> i64 {
     let Some(line) = g.lines.get(k) else { return 0 };
-    let off = |o: &Line| 90.0 - line.dir.dot(o.dir).abs().min(1.0).acos().to_degrees();
+    let off = |o: &Line| 90.0 - line.dir.dot(o.dir).abs().min(1.0).det_acos().to_degrees();
     let worst = [line.nodes.first(), line.nodes.last()]
         .into_iter()
         .filter_map(|end| others(g, at, k, end, among).map(off).min_by(f64::total_cmp))
@@ -474,6 +476,8 @@ pub struct AutoCorner {
     pub overridden: bool,
     /// Its override's weld gap (mm); none: the frame's.
     pub gap: Option<f64>,
+    /// Whether its butt is coped, as its override says; none: the frame's Coped.
+    pub coped: Option<bool>,
 }
 
 /// A member's end cut to fit the tubes already at its point.
@@ -485,6 +489,8 @@ pub struct Fit {
     pub against: Vec<usize>,
     /// The weld gap (mm) of the override of its point or crossing; none: the frame's.
     pub gap: Option<f64>,
+    /// Whether it fits the real shape of the tubes it meets, as its corner's override says; none: the frame's Coped.
+    pub coped: Option<bool>,
 }
 
 /// A corner between two members in no group plane, chained and mitred unless an override says otherwise.
@@ -501,6 +507,8 @@ pub struct ChainCorner {
     pub overridden: bool,
     /// Its override's weld gap (mm); none: the frame's.
     pub gap: Option<f64>,
+    /// Whether its butt is coped, as its override says; none: the frame's Coped.
+    pub coped: Option<bool>,
 }
 
 /// A stretch of one line between two of its cuts (or its ends): a member of its own (stage 3).
@@ -726,14 +734,14 @@ pub(crate) fn planned(
     let at = |k: usize| pos(parent(k));
     let key = |m: usize| (drawn.get(m).copied().unwrap_or(m), m);
     let (mut corners, mut fits, mut chained) = (Vec::new(), Vec::new(), Vec::new());
-    // End e fits against these pieces (not itself), in laying order, standing off by `gap`; against nothing it is left
-    // alone.
-    let fit = |e: &End, against: Vec<usize>, gap: Option<f64>, fits: &mut Vec<Fit>| {
+    // End e fits against these pieces (not itself), in laying order, standing off by `gap` and coped as `coped` says;
+    // against nothing it is left alone.
+    let fit = |e: &End, against: Vec<usize>, (gap, coped): (Option<f64>, Option<bool>), fits: &mut Vec<Fit>| {
         let mut against: Vec<usize> = against.into_iter().filter(|&k| k != e.1).collect();
         against.sort_by_key(|&k| at(k));
         against.dedup();
         if !against.is_empty() {
-            fits.push(Fit { member: e.1, at_start: e.2, against, gap });
+            fits.push(Fit { member: e.1, at_start: e.2, against, gap, coped });
         }
     };
     for (n, mut here) in ends {
@@ -752,7 +760,7 @@ pub(crate) fn planned(
             let x = laid.get(a.0).and_then(|r| xs.get(r.group)).copied().unwrap_or(Vec3::X);
             let tie = |k: usize| {
                 let m = parent(k);
-                let off = segments.get(m).and_then(|(_, p, q)| (*q - *p).normalized()).map(|d| d.dot(x).abs().min(1.0).acos().to_degrees());
+                let off = segments.get(m).and_then(|(_, p, q)| (*q - *p).normalized()).map(|d| d.dot(x).abs().min(1.0).det_acos().to_degrees());
                 ((off.unwrap_or(90.0) * 100.0).round() as i64, key(m))
             };
             let a_long = longest_first(vec![a.1, b.1], |k| length(parent(k)), tie).first() == Some(&a.1);
@@ -761,7 +769,7 @@ pub(crate) fn planned(
             let (long, short) = if a_long != swap { ((a.1, a.2), (b.1, b.2)) } else { ((b.1, b.2), (a.1, a.2)) };
             // A piece runs the way its line does.
             let angle_deg = match (away(segments, (parent(long.0), long.1)), away(segments, (parent(short.0), short.1))) {
-                (Some(l), Some(s)) => (-l).dot(s).clamp(-1.0, 1.0).acos().to_degrees(),
+                (Some(l), Some(s)) => (-l).dot(s).clamp(-1.0, 1.0).det_acos().to_degrees(),
                 _ => 0.0,
             };
             let joint = match table(angle_deg) {
@@ -770,7 +778,18 @@ pub(crate) fn planned(
             };
             let point = points.at.get(n).copied().unwrap_or(Vec3::ZERO);
             let (kind, flip) = o.map_or((CornerType::Auto, false), |o| (o.corner, o.flip));
-            corners.push(AutoCorner { point, long, short, angle_deg, joint, kind, flip, overridden: o.is_some(), gap: o.map(|o| o.gap) });
+            corners.push(AutoCorner {
+                point,
+                long,
+                short,
+                angle_deg,
+                joint,
+                kind,
+                flip,
+                overridden: o.is_some(),
+                gap: o.map(|o| o.gap),
+                coped: o.and_then(|o| o.coped),
+            });
         } else if group_whole.is_empty() {
             done = group.len(); // one end alone
         }
@@ -779,11 +798,13 @@ pub(crate) fn planned(
         let pair: Vec<usize> = group.iter().take(done).map(|e| e.1).filter(|_| o.is_some_and(|o| o.members.len() > 2)).collect();
         // The ends fitted here stand off by the gap of the override of this point, or of the crossing here.
         let gap = o.map(|o| o.gap).or_else(|| crossing_gaps.get(&n).copied());
+        // They are coped as that override says, where its type has a Coped (a butt, or Auto): on a mitre it has none.
+        let finish = (gap, o.filter(|o| o.corner.flips()).and_then(|o| o.coped));
         for e in group.iter().skip(done) {
             fit(
                 e,
                 group_whole.iter().copied().chain(pair.iter().copied()).chain(group.iter().filter(|o| o.0 < e.0).map(|o| o.1)).collect(),
-                gap,
+                finish,
                 &mut fits,
             );
         }
@@ -795,11 +816,19 @@ pub(crate) fn planned(
             let o = matching(&ids).and_then(|o| overrides.get(o));
             let (kind, flip) = o.map_or((CornerType::Mitre, false), |o| (o.corner, o.flip));
             let kind = if kind == CornerType::Auto { CornerType::Mitre } else { kind };
-            chained.push(ChainCorner { a: (a.1, a.2), b: (b.1, b.2), kind, flip, overridden: o.is_some(), gap: o.map(|o| o.gap) });
+            chained.push(ChainCorner {
+                a: (a.1, a.2),
+                b: (b.1, b.2),
+                kind,
+                flip,
+                overridden: o.is_some(),
+                gap: o.map(|o| o.gap),
+                coped: o.and_then(|o| o.coped),
+            });
         }
         for (j, e) in rest.iter().enumerate().skip(done) {
             let earlier = rest.iter().take(j).map(|e| e.1);
-            fit(e, whole.iter().copied().chain(group.iter().map(|e| e.1)).chain(earlier).collect(), gap, &mut fits);
+            fit(e, whole.iter().copied().chain(group.iter().map(|e| e.1)).chain(earlier).collect(), finish, &mut fits);
         }
     }
     fits.sort_by_key(|f| (at(f.member), f.member));

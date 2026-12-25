@@ -20,7 +20,7 @@
 //! face per piece, and lines and arcs still sweep into planes and cylinders. Curve sweeps
 //! along a path (`split_profiles` in `geometry`) keep upstream's split.
 //! Not upstream (#22184): the profile's split at its discontinuities also cuts a
-//! B-spline piece exactly where it turns too sharply at an end for the result's check
+//! B-spline piece exactly where it turns too sharply at or beside an end for the result's check
 //! (`BSplineCurve::split_sharp_ends`), so each edge passes it with the same geometry.
 //! Not upstream (WR-409, tangency-labs/solidcore#1113): a profile that bounds no planar
 //! face becomes wires joined where its curves meet (`join_profile_wire_ends`).
@@ -54,8 +54,9 @@ use crate::geom::geom_utility::{
     p1::{line_closest_point, line_point_distance},
     p2::ContinuityType,
 };
+use crate::geom::tol::{scaled_zero2, xsect_tol_3d_from_zones};
 use crate::kernel::Kernel;
-use crate::math::{max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
+use crate::math::{det, max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
 use crate::nurbs::math::{NOW, NOZ};
@@ -71,6 +72,7 @@ use crate::sweep::topology_sweep::{
 };
 use crate::sweep::trans_sweep_geometry::TranslationalSweepGeometry;
 use crate::topology::{BrepId, FaceId};
+use cad_geom::interval::Ivl;
 const OP: &str = "primitive::primitive_creation::p3::sweeps";
 const OP_SPLIT_ON_AXIS: &str = "primitive::primitive_creation::p3::sweeps::split_curves_on_axis";
 
@@ -104,6 +106,104 @@ fn refuse_vanishing_turn(angle_deg: f64) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Not upstream (#32255): a partial plain revolve of `angle_deg` degrees that brings a straight
+/// profile edge back within the intersection tolerance of where it started, along its whole
+/// length, is refused with [`PrimitiveFailure::TurnClosesInsideTolerance`]. The edge's side face
+/// would have its start and end boundaries within that tolerance from end to end, which the
+/// surface check refuses as coincident at the seam (`assert_test_surface6`), whatever its edges
+/// do. A point `d` from the axis comes back `2 d |sin(angle / 2)|` away. Along a straight edge in
+/// the profile's plane the distance from the axis is largest at an end, so the edge comes back
+/// within the tolerance where its farther end does. The tolerance is the check's own: the two
+/// boundaries' zone tolerances summed, each the body's `tolerance`. An edge within `tolerance` of
+/// the axis at both ends lies on it and makes no side face. Only an edge straight by its
+/// definition is judged ([`straight_by_definition`]).
+fn refuse_turn_closing_inside_tolerance(
+    k: &Kernel,
+    curves: &[Option<Curve>],
+    axis_base: Point3,
+    axis: Vec3,
+    angle_deg: f64,
+    tolerance: f64,
+) -> Result<()> {
+    let x_tol = xsect_tol_3d_from_zones(k, tolerance, tolerance);
+    let mut nearest = f64::INFINITY;
+    for curve in curves.iter().flatten() {
+        if !straight_by_definition(k, curve)? {
+            continue;
+        }
+        let ends = curve.ends(k)?;
+        let (start, _) = line_point_distance(axis_base, axis, ends.start);
+        let (end, _) = line_point_distance(axis_base, axis, ends.end);
+        let farther = start.max(end);
+        if farther >= tolerance {
+            nearest = nearest.min(farther);
+        }
+    }
+    let gap = 2.0 * nearest * det::sin(0.5 * angle_deg.to_radians()).abs();
+    if gap.is_nan() || gap > x_tol {
+        return Ok(());
+    }
+    let builds = turn_that_builds(nearest, x_tol, angle_deg).unwrap_or(360.0);
+    Err(SolidError::primitive(
+        OP,
+        PrimitiveFailure::TurnClosesInsideTolerance {
+            angle: angle_deg,
+            distance: nearest,
+            gap,
+            tolerance: x_tol,
+            builds: builds.copysign(angle_deg),
+        },
+    ))
+}
+
+/// Whether `curve` is a straight segment by its definition: a line, or a B-spline on two control
+/// points a length apart, which runs along the segment between them whatever its weights.
+///
+/// # Errors
+/// Those of the control point count and of [`Curve::is_linear`], exact for two control points.
+fn straight_by_definition(k: &Kernel, curve: &Curve) -> Result<bool> {
+    Ok(match curve.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(_) => {
+            curve.number_control_points()? == 2 && curve.is_linear(k, EFF_ZERO, false)?.linear
+        }
+        _ => false,
+    })
+}
+
+/// The partial turn, in degrees on six decimals and on the side of a half turn `angle_deg` is
+/// (its sign aside), nearest `angle_deg` at which a point `nearest` from the axis comes back
+/// farther than `x_tol` from where it started: `2 nearest |sin(turn / 2)| > x_tol`. The turn's
+/// distance from none (or from a whole turn) where it comes back exactly `x_tol` away is
+/// `2 asin(x_tol / (2 nearest))`, rounded outward to six decimals; where that rounding lands on
+/// the bound itself (the distance already on six decimals), the next six-decimal step outward is
+/// taken, so the named turn builds. `None` when no partial turn does: a point at most half the
+/// tolerance from the axis comes back at most `2 nearest`, the tolerance, even at a half turn.
+fn turn_that_builds(nearest: f64, x_tol: f64, angle_deg: f64) -> Option<f64> {
+    if nearest.is_nan() || nearest <= 0.5 * x_tol || !x_tol.is_finite() {
+        return None;
+    }
+    let gap = |deg: f64| 2.0 * nearest * det::sin(0.5 * deg.to_radians()).abs();
+    let delta = 2.0 * det::asin((0.5 * x_tol / nearest).min(1.0)).to_degrees();
+    let near_whole = angle_deg.abs() % 360.0 > 180.0;
+    let (mut micro, step) = if near_whole {
+        (((360.0 - delta) * 1e6).floor(), -1.0)
+    } else {
+        ((delta * 1e6).ceil(), 1.0)
+    };
+    for _ in 0..4 {
+        let deg = micro / 1e6;
+        if deg <= 0.0 || deg >= 360.0 {
+            return None;
+        }
+        if gap(deg) > x_tol {
+            return Some(deg);
+        }
+        micro += step;
+    }
+    None
 }
 
 /// Flags shared by the repeated linear and partial rotational sweeps.
@@ -387,6 +487,35 @@ fn tangent_circle_at_axis(
     )?)))
 }
 
+/// Axial parameters of line endpoints that already bound the profile on the axis.
+/// A circular end near one of these joints represents the same pole. The small
+/// radius of a circular end alone does not distinguish a pole from a narrow bore.
+fn axis_joints(
+    k: &Kernel,
+    curves: &[Option<Curve>],
+    origin: Point3,
+    axis: Vec3,
+    tolerance: f64,
+) -> Result<Vec<f64>> {
+    let mut joints = Vec::new();
+    for curve in curves.iter().flatten() {
+        k.check_cancelled(OP)?;
+        if !matches!(curve.kind(), CurveKind::Line(_)) {
+            continue;
+        }
+        let ends = curve.ends(k)?;
+        let start = ends.start - origin;
+        let end = ends.end - origin;
+        let zero = scaled_zero2(&start, &end).min(tolerance);
+        joints.extend([start, end].into_iter().filter_map(|point| {
+            let (distance, parameter) = line_point_distance(Point3::ZERO, axis, point);
+            (distance <= zero && parameter.is_finite()).then_some(parameter)
+        }));
+    }
+    joints.sort_by(f64::total_cmp);
+    Ok(joints)
+}
+
 fn entity(b: BrepId, item: EntityRef) -> Result<SweepEntity> {
     match item {
         EntityRef::Region(i) => Ok(SweepEntity::Region(b, i)),
@@ -484,6 +613,41 @@ fn join_profile_wire_ends(
 }
 
 impl PrimitiveCreation {
+    /// A capped linear sweep between independently placed translated profiles.
+    /// Uses the same continuity preparation as a one-repetition linear sweep.
+    ///
+    /// # Errors
+    /// Those of profile subdivision, surface construction and stitching.
+    pub fn create_linear_sweep_between_profiles(
+        &mut self,
+        a: &mut impl PrimitiveAccess,
+        brep: BrepId,
+        profiles: (Vec<Curve>, Vec<Curve>),
+        direction: Vec3,
+        distance: f64,
+    ) -> Result<()> {
+        self.init_entity_maps();
+        let (start, end) = profiles;
+        let mut start: Vec<_> = start.into_iter().map(Some).collect();
+        let mut end: Vec<_> = end.into_iter().map(Some).collect();
+        a.set_editing(brep, true)?;
+        let previous = a.kernel(brep)?.context.doing_boolean();
+        a.kernel_mut(brep)?.context.set_doing_boolean(true);
+        let result = (|| {
+            split(a, brep, &mut start)?;
+            split(a, brep, &mut end)?;
+            let profiles = (
+                start.into_iter().flatten().collect(),
+                end.into_iter().flatten().collect(),
+            );
+            a.with_primitive_brep(brep, |k, b| {
+                self.create_linear_sweep_to_cap(k, b, profiles, direction, distance)
+            })
+        })();
+        a.kernel_mut(brep)?.context.set_doing_boolean(previous);
+        result
+    }
+
     /// Repeated linear sweep, with the active upstream analytic fast path.
     pub fn create_repeated_linear_sweep(
         &mut self,
@@ -622,12 +786,31 @@ impl PrimitiveCreation {
     ) -> Result<()> {
         self.init_entity_maps();
         let _ = target(self, brep)?;
-        a.set_editing(brep, true)?;
+        // Not upstream (#30535): a full revolution bypasses the partial-turn cap checks, so
+        // a closed profile lying in a plane square to the axis (such as a circle in z = 0
+        // turned a full turn about Z) would otherwise sweep a flat self-overlapping surface
+        // of revolution that folds back onto itself with no volume and broken topology.
+        let tolerance = a.brep(brep)?.tolerance();
+        if closed_profile_normal_to_axis(a.kernel(brep)?, curves, axis, tolerance)? {
+            return Err(SolidError::primitive(
+                OP,
+                PrimitiveFailure::AxisNormalToProfile,
+            ));
+        }
         // Not upstream (#1491): fork 9853e54 deletes the one-curve special case
         // (sm_CreateAnalyticRotationalSweep), whose whole-circle torus puts its seam a
         // quarter turn from the profile; the per-curve rule below covers a one-curve
         // profile too. Keep its seam unless a tangent circle needs it at the pole.
         let single_curve = curves.len() == 1;
+        let joints =
+            if curves.iter().flatten().any(
+                |curve| matches!(curve.kind(), CurveKind::Ellipse(arc) if arc.is_circle_class()),
+            ) {
+                axis_joints(a.kernel(brep)?, curves, axis_base, axis, tolerance)?
+            } else {
+                Vec::new()
+            };
+        a.set_editing(brep, true)?;
         for slot in curves.iter_mut() {
             let curve = slot
                 .as_ref()
@@ -641,14 +824,27 @@ impl PrimitiveCreation {
             let ends = curve.ends(a.kernel(brep)?)?;
             let (start_dist, _) = line_point_distance(axis_base, axis, ends.start);
             let (end_dist, _) = line_point_distance(axis_base, axis, ends.end);
+            // A full circle of radius r has 4-chord polygon length 4 * sqrt(2) * r (and 5-chord
+            // 10 * sin(pi/5) * r, circumference 2 * pi * r); once 4 * sqrt(2) * r < tolerance,
+            // make_face_with_curves drops the circle edge as shorter than tolerance, so a profile
+            // vertex that close to the axis closes onto the axis for a 360-degree revolution
+            // (#31024).
+            let axis_collapse = tolerance / (4.0 * std::f64::consts::SQRT_2);
             let length_scale = max4(start_dist, end_dist, length, EFF_ZERO_SQRT);
             let angle_tol = a.brep(brep)?.tolerance() / length_scale * (180.0 / PI);
             let mut face = None;
-            if curve.is_linear(a.kernel(brep)?, EFF_ZERO, false)?.linear {
+            let is_linear = curve.is_linear(a.kernel(brep)?, EFF_ZERO, false)?.linear;
+            if is_linear && start_dist < axis_collapse && end_dist < axis_collapse {
+                // Both ends lie within the collapsed axis band: the entire segment lies on the
+                // axis for the revolved solid and sweeps no wall.
+                *slot = None;
+                continue;
+            }
+            if is_linear {
                 let mut tangent = ends.end - ends.start;
                 tangent /= tangent.length();
                 if tangent.is_perpendicular_to(axis, angle_tol) {
-                    let zero = crate::geom::tol::scaled_zero2(&ends.start, &ends.end);
+                    let zero = scaled_zero2(&ends.start, &ends.end);
                     let param = line_closest_point(axis_base, axis, ends.start);
                     let origin = axis_base + param * axis;
                     if start_dist > end_dist {
@@ -657,7 +853,7 @@ impl PrimitiveCreation {
                     let mut frame = Axis2Placement::IDENTITY;
                     frame.set_canonical(origin, tangent, axis.cross(tangent))?;
                     let mut circles = Vec::new();
-                    if start_dist > zero {
+                    if start_dist > zero && start_dist >= axis_collapse {
                         circles.push(Curve::from(Ellipse::create_canonical_circle(
                             a.kernel(brep)?,
                             &frame,
@@ -666,7 +862,7 @@ impl PrimitiveCreation {
                             None,
                         )?));
                     }
-                    if end_dist > zero {
+                    if end_dist > zero && end_dist >= axis_collapse {
                         circles.push(Curve::from(Ellipse::create_canonical_circle(
                             a.kernel(brep)?,
                             &frame,
@@ -675,12 +871,19 @@ impl PrimitiveCreation {
                             None,
                         )?));
                     }
-                    let infinite = a
-                        .brep(brep)?
-                        .infinite_region()
-                        .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoRegion))?;
-                    let tolerance = a.brep(brep)?.tolerance();
-                    ignore_status(a.planar_face((brep, infinite), circles, tolerance, &mut face))?;
+                    if !circles.is_empty() {
+                        let infinite = a
+                            .brep(brep)?
+                            .infinite_region()
+                            .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoRegion))?;
+                        let tolerance = a.brep(brep)?.tolerance();
+                        ignore_status(a.planar_face(
+                            (brep, infinite),
+                            circles,
+                            tolerance,
+                            &mut face,
+                        ))?;
+                    }
                     *slot = None;
                 }
             }
@@ -689,6 +892,25 @@ impl PrimitiveCreation {
                     // Not upstream (WR-448, #545): the curve's cylinder, cone,
                     // sphere or torus, else the surface of revolution
                     let tolerance = a.brep(brep)?.tolerance();
+                    // A linear segment with one end inside the circle-collapse radius of the axis
+                    // closes to an exact apex on the axis before analytic recognition so its cone
+                    // has a true pole rather than a sub-tolerance rim dropped by
+                    // `make_face_with_curves` (#31024).
+                    let snapped_line = if is_linear
+                        && (start_dist < axis_collapse) != (end_dist < axis_collapse)
+                    {
+                        ends_on_axis(
+                            a.kernel(brep)?,
+                            curve,
+                            axis_base,
+                            axis,
+                            axis_collapse,
+                            &joints,
+                        )?
+                    } else {
+                        None
+                    };
+                    let curve = snapped_line.as_ref().unwrap_or(curve);
                     let reseamed = if single_curve {
                         tangent_circle_at_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
                     } else {
@@ -710,16 +932,21 @@ impl PrimitiveCreation {
                     let rev = if let Some(surface) = analytic {
                         Some(surface)
                     } else {
-                        // Not upstream (#17204): a B-spline end within the B-rep's
+                        // Not upstream (#17204): a spline or arc end within the B-rep's
                         // tolerance of the axis is on it for the body, so the surface
                         // of revolution turns the curve with that end's control point
                         // on the axis. A curve the analytic rule above recognised (a
                         // circular arc's sphere) keeps its own ends: its surface puts
                         // its poles on the axis itself
                         let moved = match curve.kind() {
-                            CurveKind::BSpline(_) => {
-                                ends_on_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
-                            }
+                            CurveKind::BSpline(_) | CurveKind::Ellipse(_) => ends_on_axis(
+                                a.kernel(brep)?,
+                                curve,
+                                axis_base,
+                                axis,
+                                tolerance,
+                                &joints,
+                            )?,
                             _ => None,
                         };
                         let profile = moved.unwrap_or_else(|| curve.clone());
@@ -824,8 +1051,23 @@ impl PrimitiveCreation {
             if options.test_continuity {
                 split(a, brep, curves)?;
             }
-            if angle_deg >= 359.99999 {
+            if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
+                let axis = if angle_deg < 0.0 { -axis } else { axis };
                 return self.create_rotational_sweep(a, brep, curves, axis_base, axis);
+            }
+            // Not upstream (#32255): a turn that brings a straight profile edge back within the
+            // tolerance along its whole length has no valid solid. Path-sweep corner arcs
+            // (`corner_scale`) are not judged here.
+            if corner_scale.is_none() {
+                let tolerance = a.brep(brep)?.tolerance();
+                refuse_turn_closing_inside_tolerance(
+                    a.kernel(brep)?,
+                    curves,
+                    axis_base,
+                    axis,
+                    angle_deg,
+                    tolerance,
+                )?;
             }
             if options.cap_ends && options.repetitions != 1 {
                 return Err(SolidError::primitive(
@@ -1051,8 +1293,173 @@ fn turn_keeps_face_in_plane(
     })
 }
 
+/// Not upstream (#30535): whether `curves` contains any connected closed profile component
+/// whose entire axial extent along `axis` fits within `tolerance`.
+///
+/// Rotation about `axis` leaves every point's axial coordinate `(p - ref_pt) · unit_axis`
+/// invariant. A closed loop contained in a slab perpendicular to `axis` of thickness at most
+/// `tolerance` therefore sweeps a flat self-overlapping sheet in its own plane enclosing no
+/// volume. Open profiles in that plane (such as a radial line segment sweeping a flat annular
+/// disk) have unmatched endpoints and are not refused. Profiles containing a missing (`None`)
+/// slot, a curve whose certified convex hull ([`Curve::piece_hull_points`]) is unavailable, or
+/// a degenerate zero-length curve return `Ok(false)` so valid curves are never falsely refused
+/// and the sweep's own input errors keep precedence.
+fn closed_profile_normal_to_axis(
+    k: &Kernel,
+    curves: &[Option<Curve>],
+    axis: Vec3,
+    tolerance: f64,
+) -> Result<bool> {
+    if curves.is_empty() || !tolerance.is_finite() || tolerance < 0.0 {
+        return Ok(false);
+    }
+    let Ok(unit_axis) = axis.unitize() else {
+        return Ok(false);
+    };
+    let mut endpoints: Vec<(Point3, Point3)> = Vec::new();
+    for slot in curves {
+        let Some(curve) = slot.as_ref() else {
+            return Ok(false);
+        };
+        let ends = curve.ends(k)?;
+        endpoints.push((ends.start, ends.end));
+    }
+
+    let n = endpoints.len();
+    let mut visited = vec![false; n];
+    let mut queue: Vec<usize> = Vec::new();
+    let mut component: Vec<usize> = Vec::new();
+
+    for start_idx in 0..n {
+        if visited.get(start_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        queue.clear();
+        component.clear();
+        if let Some(flag) = visited.get_mut(start_idx) {
+            *flag = true;
+        }
+        queue.push(start_idx);
+
+        while let Some(cur) = queue.pop() {
+            k.check_cancelled(OP)?;
+            component.push(cur);
+            let Some(&(ca, cb)) = endpoints.get(cur) else {
+                continue;
+            };
+            for (other, &(oa, ob)) in endpoints.iter().enumerate() {
+                if visited.get(other).copied().unwrap_or(true) {
+                    continue;
+                }
+                if ca.distance(oa) <= tolerance
+                    || ca.distance(ob) <= tolerance
+                    || cb.distance(oa) <= tolerance
+                    || cb.distance(ob) <= tolerance
+                {
+                    if let Some(flag) = visited.get_mut(other) {
+                        *flag = true;
+                    }
+                    queue.push(other);
+                }
+            }
+        }
+
+        // First check whether the component's certified axial span fits within `tolerance`.
+        let Some(&(ref_pt, _)) = component.first().and_then(|&i| endpoints.get(i)) else {
+            continue;
+        };
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut range_known = true;
+        for &idx in &component {
+            let Some(curve) = curves.get(idx).and_then(Option::as_ref) else {
+                range_known = false;
+                break;
+            };
+            let Some(hull) = curve.piece_hull_points(&curve.natural_interval()) else {
+                range_known = false;
+                break;
+            };
+            if hull.is_empty() {
+                range_known = false;
+                break;
+            }
+            for (p, err) in hull {
+                if !(p.x.is_finite()
+                    && p.y.is_finite()
+                    && p.z.is_finite()
+                    && err.is_finite()
+                    && err >= 0.0)
+                {
+                    range_known = false;
+                    break;
+                }
+                let slack = Ivl::new(-err, err);
+                let proj = (Ivl::from(p.x) + slack - Ivl::from(ref_pt.x)) * Ivl::from(unit_axis.x)
+                    + (Ivl::from(p.y) + slack - Ivl::from(ref_pt.y)) * Ivl::from(unit_axis.y)
+                    + (Ivl::from(p.z) + slack - Ivl::from(ref_pt.z)) * Ivl::from(unit_axis.z);
+                if !(proj.lo.is_finite() && proj.hi.is_finite()) {
+                    range_known = false;
+                    break;
+                }
+                if proj.lo < lo {
+                    lo = proj.lo;
+                }
+                if proj.hi > hi {
+                    hi = proj.hi;
+                }
+            }
+            if !range_known {
+                break;
+            }
+        }
+        if !(range_known && lo.is_finite() && hi.is_finite() && hi - lo <= tolerance) {
+            continue;
+        }
+
+        // Check whether every endpoint in this flat component meets another endpoint in the
+        // component within `tolerance` (a single closed curve matches its own start and end).
+        let mut pts: Vec<Point3> = Vec::new();
+        for &idx in &component {
+            if let Some(&(a, b)) = endpoints.get(idx) {
+                pts.push(a);
+                pts.push(b);
+            }
+        }
+        let mut is_closed = !pts.is_empty();
+        for (ai, &pa) in pts.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let matched = pts
+                .iter()
+                .enumerate()
+                .any(|(bi, &pb)| bi != ai && pa.distance(pb) <= tolerance);
+            if !matched {
+                is_closed = false;
+                break;
+            }
+        }
+        if !is_closed {
+            continue;
+        }
+
+        // Preserve `"degenerate revolved curve"` error precedence when any input curve has
+        // vanishing length.
+        for slot in curves {
+            if let Some(curve) = slot.as_ref() {
+                if curve.length(k, &curve.natural_interval(), 0.001)? < EFF_ZERO {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::turn_that_builds;
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
     use crate::math::{Point3, Vec3};
@@ -1086,6 +1493,47 @@ mod tests {
                 tol,
             );
             assert!(r.is_err(), "tolerance {tol} accepted");
+        }
+    }
+
+    /// The turn `turn_that_builds` names comes back past the tolerance: an end `r` from the
+    /// axis comes back `2 r |sin(turn / 2)|` away, against 2e-5. The radii are those at which
+    /// the turn reaching exactly 2e-5 lies on six decimals, k millionths of a degree from none or
+    /// from a whole turn (k from 1 to 2000), so rounding it outward lands on the bound itself;
+    /// the named turn is then the next step out, within 2e-6 degrees of that distance. An end at
+    /// most half the tolerance from the axis, 1e-5 here, comes back at most 2e-5 even at a half
+    /// turn: no partial turn is named.
+    #[test]
+    fn the_turn_named_for_a_revolve_closing_inside_the_tolerance_builds() {
+        let x_tol = 2e-5;
+        let gap = |r: f64, deg: f64| 2.0 * r * crate::math::det::sin(0.5 * deg.to_radians()).abs();
+        let mut wrong = Vec::new();
+        for k in 1..=2000 {
+            let delta = f64::from(k) * 1e-6;
+            let r = 0.5 * x_tol / crate::math::det::sin(0.5 * delta.to_radians());
+            for (angle, from) in [(0.5 * delta, 0.0), (360.0 - 0.5 * delta, 360.0)] {
+                match turn_that_builds(r, x_tol, angle) {
+                    Some(t)
+                        if gap(r, t) > x_tol
+                            && ((t - from).abs() - delta).abs() <= 2.0e-6 + 1e-12 => {}
+                    other => wrong.push(format!("k {k} r {r} angle {angle}: {other:?}")),
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of 4000: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(5)]
+        );
+        for r in [1e-5, 0.6e-5] {
+            for angle in [90.0, 180.0, 270.0] {
+                assert_eq!(
+                    turn_that_builds(r, x_tol, angle),
+                    None,
+                    "r {r} angle {angle}"
+                );
+            }
         }
     }
 }

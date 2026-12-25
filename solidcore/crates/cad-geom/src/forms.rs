@@ -33,7 +33,7 @@
 use crate::UnitVec3;
 use crate::det;
 use cad_values::Vec3;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_8, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_8, PI, TAU};
 
 /// A frame: its origin, its x axis and its y axis (z = x × y), not necessarily of unit length.
 pub type Axes = [[f64; 3]; 3];
@@ -121,6 +121,12 @@ impl VecMaths for Vec3 {
 /// Rounding room on an angle at a quarter's end.
 const SLACK: f64 = 1e-12;
 
+/// The pole tolerance of the B-spline curve check's test 15 (mm): a tenth of the zone tolerance
+/// `SM_ZONE_TOL_3D` (1e-5 mm), computed as the check computes it. A span of a curve's form whose
+/// control points all lie within it of the span's first is a pole inside the curve, which the
+/// check reports ([`turn_quarters`]).
+pub const POLE: f64 = 1.0e-5 / 10.0;
+
 /// The quarter arc's parameter `u` in `[0, 1]` at angle `ψ` in `[0, π/2]` from its start: the
 /// arc with ends `±π/4` from its bisector and middle weight `cos π/4` has
 /// `tan((ψ − π/4)/2) = tan(π/8)(2u − 1)`.
@@ -196,6 +202,9 @@ fn face_quarters(a: [f64; 2], reach: f64) -> Option<((f64, usize), [f64; 2])> {
 #[must_use]
 pub fn params([a0, a1]: [f64; 2], (q0, n): (f64, usize)) -> [f64; 2] {
     let end = q0 + n as f64;
+    if q0.is_nan() || end.is_nan() || q0 > end {
+        return [f64::NAN, f64::NAN];
+    }
     [param(a0).clamp(q0, end), param(a1).clamp(q0, end)]
 }
 
@@ -316,6 +325,43 @@ pub fn line(start: [f64; 3], end: [f64; 3], [t0, t1]: [f64; 2]) -> (Vec<f64>, Ve
     (vec![t0, t0, t1, t1], vec![arr(p0), arr(p1)])
 }
 
+/// The piece of the ellipse on `frame` with `radii` from `ends[0]` to `ends[1]`, the short way
+/// (at most a quarter turn): one rational quadratic arc on the knots 0 and 1, built from its
+/// ends. For an ellipse far larger than the piece (a plane almost along a cylinder's axis cuts
+/// one more than 10⁹ mm long), whose centre, radii and whole quarters lie far outside the body:
+/// no control point here is a difference of numbers that size.
+///
+/// With `h` half the angle between the ends and `e` the ellipse's point from its centre at the
+/// angle half way, the arc's middle control point is `centre + e / cos h` and the middle of its
+/// chord is `centre + e cos h`: they are `e sin² h / cos h` apart, and the middle weight is
+/// `cos h`.
+///
+/// `None` for a frame without axes, radii that are not positive, or an arc that is empty or more
+/// than a quarter turn.
+#[must_use]
+pub fn conic_piece(frame: &Axes, [rx, ry]: [f64; 2], ends: [[f64; 3]; 2]) -> Option<RationalCurve> {
+    let (origin, x, y, _) = axes(frame)?;
+    if !(rx > 0.0 && ry > 0.0) {
+        return None;
+    }
+    let [a, b] = ends.map(v3);
+    let [t0, t1] = [a, b].map(|p| det::atan2((p - origin).dot(y) / ry, (p - origin).dot(x) / rx));
+    // the turn from one end to the other, within half a turn either way
+    let turn = (t1 - t0 + PI).rem_euclid(TAU) - PI;
+    let half = 0.5 * turn.abs();
+    if !(half > 0.0 && half <= 0.5 * FRAC_PI_2) {
+        return None;
+    }
+    let (sin_h, cos_h) = det::sin_cos(half);
+    let (sin_m, cos_m) = det::sin_cos(t0 + 0.5 * turn);
+    let out = x * (rx * cos_m) + y * (ry * sin_m);
+    let middle = (a + b) * 0.5 + out * (sin_h * sin_h / cos_h);
+    Some(RationalCurve {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![hom(a, 1.0), hom(middle, cos_h), hom(b, 1.0)],
+    })
+}
+
 /// The NURBS form of the ellipse on `frame` with `radii` (x, y; a circle has two equal) over the
 /// angle interval `t`, and the interval in the form's parameter; `None` for an arc of more than
 /// one turn or a frame without axes. The form is the quarters of the frame's grid the arc needs;
@@ -386,7 +432,8 @@ pub fn cut_to((knots, pts): &Arcs, [s0, s1]: [f64; 2]) -> Option<Arcs> {
 /// The angles `tolerance` (mm) makes along a face's two directions ([`round_form`]): on the
 /// widest circle of the face about the axis (over `v`, the height of a cylinder or cone), and on
 /// a sphere's meridian or a torus's tube.
-fn reaches(s: &Round, v: [f64; 2], tolerance: f64) -> (f64, f64) {
+#[must_use]
+pub fn reaches(s: &Round, v: [f64; 2], tolerance: f64) -> (f64, f64) {
     // The angle `tolerance` makes on a circle of `radius`.
     let reach = |radius: f64| {
         if tolerance > 0.0 && radius > 0.0 && radius.is_finite() {
@@ -395,31 +442,34 @@ fn reaches(s: &Round, v: [f64; 2], tolerance: f64) -> (f64, f64) {
             0.0
         }
     };
+    let across = match s {
+        Round::Sphere { radius } => reach(radius.abs()),
+        Round::Torus { minor_radius, .. } => reach(minor_radius.abs()),
+        Round::Cylinder { .. } | Round::Cone { .. } => 0.0,
+    };
+    (reach(widest_radius(s, v)), across)
+}
+
+/// The radius of the widest circle about the axis of a face of `s` over `v` (the height of a
+/// cylinder or cone).
+#[must_use]
+pub fn widest_radius(s: &Round, v: [f64; 2]) -> f64 {
     match s {
-        Round::Cylinder { radius } => (reach(radius.abs()), 0.0),
+        Round::Cylinder { radius } | Round::Sphere { radius } => radius.abs(),
         Round::Cone {
             radius_at_origin,
             half_angle,
         } => {
             let slope = det::tan(*half_angle);
-            (
-                reach(
-                    v.iter()
-                        .map(|h| (radius_at_origin + h * slope).abs())
-                        .fold(0.0, f64::max),
-                ),
-                0.0,
-            )
+            v.iter()
+                .map(|h| (radius_at_origin + h * slope).abs())
+                .fold(0.0, f64::max)
         }
-        Round::Sphere { radius } => (reach(radius.abs()), reach(radius.abs())),
         Round::Torus {
             major_radius,
             minor_radius,
             ..
-        } => (
-            reach(major_radius.abs() + minor_radius.abs()),
-            reach(minor_radius.abs()),
-        ),
+        } => major_radius.abs() + minor_radius.abs(),
     }
 }
 
@@ -429,9 +479,54 @@ fn reaches(s: &Round, v: [f64; 2], tolerance: f64) -> (f64, f64) {
 /// turn then has a form past one turn (a NURBS that covers part of its surface twice); a whole
 /// turn has a form of four quarters from the one it starts in, which ends short of the face's
 /// seam, so the seam's second use lies off the form. [`turned`] puts its start on a quarter line.
+/// A whole turn's start is on a quarter line only as its seam circle's is ([`conic`], no
+/// tolerance reach): its seam is a whole-turn circle on the same grid, whose form needs a fifth
+/// quarter whenever it starts off the line, however close.
+///
+/// A face short of a turn on four quarters has a form of a whole turn, which closes on itself:
+/// its first quarter line and its last are one ruling, the form's seam. An end that lies within
+/// the tolerance's reach of that seam and not on it ([`quarters`] puts it on the line) leaves the
+/// face's boundary a sliver from the seam. Beside it (the end inside the four quarters), an edge
+/// lies within the tolerance of the seam and not on it. Across it (the end outside), its arcs,
+/// labelled on the face's frame, have forms of a fifth quarter cut to the arc ([`cut_to`]), whose
+/// sliver span is that end's: when the span's chord on the face's widest circle is within the
+/// check's pole tolerance ([`POLE`]), its control points coincide (a pole inside the curve), on
+/// every circle of the face. Such a face counts five, as one that starts off a quarter line does,
+/// and [`turned`] puts it on four quarters clear of the seam; a wider sliver across the seam keeps
+/// its frame and its arcs' cut forms. An end within rounding of the line is on it. With no
+/// tolerance, no end is put on a line it is off, so the count is the quarters the face needs.
 #[must_use]
 pub fn turn_quarters(s: &Round, [u, v]: [[f64; 2]; 2], tolerance: f64) -> Option<usize> {
-    Some(quarters(u, reaches(s, v, tolerance).0)?.1)
+    let whole = u[1] - u[0] >= TAU * (1.0 - 1e-9);
+    let reach = if whole {
+        0.0
+    } else {
+        reaches(s, v, tolerance).0
+    };
+    let (q0, n) = quarters(u, reach)?;
+    if whole || n != 4 {
+        return Some(n);
+    }
+    let widest = widest_radius(s, v);
+    // An end put on the form's seam from a sliver off it: `out` is the side past the four
+    // quarters.
+    let off_seam = |a: f64, line: f64, out: f64| {
+        let off = a - line * FRAC_PI_2;
+        if on_quarter_line(a, reach) != line * FRAC_PI_2 || (off / FRAC_PI_2).abs() <= SLACK {
+            false
+        } else if off * out < 0.0 {
+            true
+        } else {
+            2.0 * widest * det::sin(0.5 * off.abs()) <= POLE
+        }
+    };
+    Some(
+        if off_seam(u[0], q0, -1.0) || off_seam(u[1], q0 + 4.0, 1.0) {
+            5
+        } else {
+            4
+        },
+    )
 }
 
 /// `frame` turned by `angle` about its own axis (its x and y axes turned right-handed about z): a
@@ -688,19 +783,44 @@ fn affine(matrix: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
     )
 }
 
-/// A revolution's frame: the origin and unit axis, x the radial direction of the profile's
-/// first control point off the axis (angle zero), y = axis × x.
+/// [`revolution_axes`] as arrays: the frame's point, x, y and the unit axis. The kernel's
+/// evaluator builds a placed revolution's frame here too, so the app's forms and the kernel's
+/// start the revolution at the same point and angle.
+#[must_use]
+pub fn revolution_axes_of(
+    h: &[[f64; 4]],
+    origin: [f64; 3],
+    axis: [f64; 3],
+) -> Option<[[f64; 3]; 4]> {
+    let (o, x, y, k) = revolution_axes(h, origin, axis)?;
+    Some([arr(o), arr(x), arr(y), arr(k)])
+}
+
+/// A revolution's frame: a point of the axis and the unit axis, x the radial direction of the
+/// profile's first control point off the axis (angle zero), y = axis × x.
+///
+/// The point is the axis point nearest the profile's first control point, not `origin`, and x
+/// is made square to the axis a second time. A record's origin is the foot of the world origin
+/// on the axis, which for a part placed far out lies far along the axis from the profile
+/// (206 000 mm for a ball moved to (1e5, -2e5, 5e4)): there the radial part of a control
+/// point's offset carries the rounding of the whole offset, x leans along the axis by about
+/// 1e-12, and every ring is pushed off the axis by that lean times the distance along it,
+/// leaving the poles a small circle. Moving the point along the axis changes nothing else: each
+/// control point keeps its height along the axis and its radial part.
 fn revolution_axes(
     h: &[[f64; 4]],
     origin: [f64; 3],
     axis: [f64; 3],
 ) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
     let (o, k) = (v3(origin), v3(axis).normalized()?);
+    let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    let along = h.first().map_or(0.0, |h| (point(h) - o).dot(k));
+    let o = if along.is_finite() { o + k * along } else { o };
     let x = h.iter().find_map(|h| {
-        let d = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]) - o;
+        let d = point(h) - o;
         let r = d - k * d.dot(k);
         if r.len() > 1e-12 * (1.0 + d.len()) {
-            r.normalized()
+            (r - k * r.dot(k)).normalized()
         } else {
             None
         }
@@ -797,4 +917,188 @@ pub fn circle_tube_on_grid(
     let turn = det::atan2(ax.dot(by), ax.dot(bx));
     let off = turn - (turn / FRAC_PI_2).round() * FRAC_PI_2;
     Some(off.abs() <= 1e-9)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cylinder face short of a turn whose boundary needs the four quarters of one turn has a form
+    /// that closes on itself, its seam on the quarter line the face starts or ends on. Radius 10 at a
+    /// tolerance of 1e-7 mm reaches 1e-8 rad. A 300 degree face that starts within that reach of the
+    /// line at 0 and not on it lay beside the form's seam (after the line) or across it (before), its
+    /// arcs' cut forms starting with a span of that sliver whose chord, at most 1e-7 mm, is within the
+    /// check's pole tolerance (1e-6 mm, test #15): it counts five quarters, so its frame is turned
+    /// ([`turned`]), as one starting farther off the line does, and so does one whose end lies
+    /// a sliver past the line four quarters on. A start on the line or a rounding off it counts four;
+    /// a face on three quarters, whose form does not close, three. At a tolerance of 0.02 mm (reach
+    /// 2e-3 rad) a sliver across the seam whose span's chord 2 r sin(d / 2) is over the pole tolerance
+    /// keeps its frame (its arcs' cut forms are sound): the sliver of chord exactly the pole tolerance
+    /// is d = 2 asin(1e-6 / 20); half of it counts five, twice it four, and so does 1e-4 rad. With no
+    /// tolerance a face counts the quarters it needs, a sliver off the line or not.
+    #[test]
+    fn a_face_short_of_a_turn_a_sliver_off_its_whole_turn_forms_seam_needs_its_frame_turned() {
+        let cylinder = Round::Cylinder { radius: 10. };
+        let v = [0., 2.];
+        let (sweep, short) = (5. * TAU / 6., 5. * TAU / 9.);
+        let pole = 2. * det::asin(1e-6 / 20.);
+        for (u, tol, quarters, what) in [
+            ([0., sweep], 1e-7, 4, "on the line"),
+            (
+                [-1e-14, -1e-14 + sweep],
+                1e-7,
+                4,
+                "a rounding before the line",
+            ),
+            ([1e-14, 1e-14 + sweep], 1e-7, 4, "a rounding after the line"),
+            ([1e-10, 1e-10 + sweep], 1e-7, 5, "1e-10 after the line"),
+            ([-1e-10, -1e-10 + sweep], 1e-7, 5, "1e-10 before the line"),
+            ([-5e-9, -5e-9 + sweep], 1e-7, 5, "5e-9 before the line"),
+            (
+                [-3e-8, -3e-8 + sweep],
+                1e-7,
+                5,
+                "past the reach before the line",
+            ),
+            (
+                [TAU / 12., TAU + 1e-10],
+                1e-7,
+                5,
+                "ending 1e-10 past the line",
+            ),
+            ([-1e-10, -1e-10 + short], 1e-7, 3, "three quarters"),
+            (
+                [-pole / 2., -pole / 2. + sweep],
+                0.02,
+                5,
+                "a pole's sliver before the line",
+            ),
+            (
+                [-2. * pole, -2. * pole + sweep],
+                0.02,
+                4,
+                "twice a pole's sliver before the line",
+            ),
+            ([-1e-4, -1e-4 + sweep], 0.02, 4, "1e-4 before the line"),
+            (
+                [TAU / 12., TAU + 1e-4],
+                0.02,
+                4,
+                "ending 1e-4 past the line",
+            ),
+            ([1e-4, 1e-4 + sweep], 0.02, 5, "1e-4 after the line"),
+            (
+                [1e-10, 1e-10 + sweep],
+                0.,
+                4,
+                "1e-10 after the line, no tolerance",
+            ),
+            (
+                [-1e-10, -1e-10 + sweep],
+                0.,
+                5,
+                "1e-10 before the line, no tolerance",
+            ),
+        ] {
+            assert_eq!(
+                turn_quarters(&cylinder, [u, v], tol),
+                Some(quarters),
+                "{what}: {u:?}"
+            );
+            // Turned to start on the line, it needs four.
+            if quarters == 5 {
+                assert_eq!(
+                    turn_quarters(&cylinder, [[0., u[1] - u[0]], v], tol),
+                    Some(4),
+                    "{what} turned: {u:?}"
+                );
+            }
+        }
+    }
+
+    /// A ball of radius 10 stretched 1.25 times along its axis (1, 2, 2) / 3 and centred at
+    /// (1e5, -2e5, 5e4), as a placed revolution's record holds it: the meridian's five control
+    /// points (south pole, corner, equator, corner, north pole) in the half-plane of
+    /// (2, 1, -2) / 3, and the record's origin the foot of the world origin on the axis,
+    /// 200 000 / 3 mm along it from the centre. The frame starts at the axis point nearest the
+    /// profile's first control point, the south pole, and its x axis, the equator's direction
+    /// (2, 1, -2) / 3, is square to the axis to the rounding of one unit vector. Before, the
+    /// frame's point was the record's origin and x leaned along the axis.
+    #[test]
+    fn a_revolution_far_from_the_origin_starts_its_frame_beside_its_profile() {
+        let k = Vec3::new(1.0, 2.0, 2.0) * (1.0 / 3.0);
+        let e = Vec3::new(2.0, 1.0, -2.0) * (1.0 / 3.0);
+        let c = Vec3::new(1e5, -2e5, 5e4);
+        let w = FRAC_1_SQRT_2;
+        let meridian = [
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, w),
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, w),
+            (0.0, 1.0, 1.0),
+        ];
+        let profile: Vec<[f64; 4]> = meridian
+            .iter()
+            .map(|&(a, z, wt)| {
+                let p = c + e * (10.0 * a) + k * (12.5 * z);
+                [p.x * wt, p.y * wt, p.z * wt, wt]
+            })
+            .collect();
+        let origin = c - k * c.dot(k);
+        let [o, x, y, axis] = revolution_axes_of(&profile, arr(origin), arr(k)).unwrap();
+        let (o, x, y, axis) = (v3(o), v3(x), v3(y), v3(axis));
+        let south = c - k * 12.5;
+        assert!(
+            (o - south).len() < 1e-9,
+            "frame point {o:?} against the south pole {south:?}"
+        );
+        assert!(
+            x.dot(axis).abs() <= 4.0 * f64::EPSILON,
+            "x leans along the axis by {}",
+            x.dot(axis)
+        );
+        assert!((x - e).len() < 1e-9, "x {x:?} against {e:?}");
+        assert!((y - axis.cross(x)).len() < 1e-15);
+        // The app's frame of the same record, placed by the identity, is this frame.
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let [fo, fx, _] = revolution_frame(&profile, arr(origin), arr(k), &identity).unwrap();
+        assert!((v3(fo) - o).len() < 1e-9 && (v3(fx) - x).len() < 1e-9);
+    }
+
+    #[test]
+    fn params_returns_nan_without_panicking_on_nan_quarter() {
+        let bad = params([0.0, 1.0], (f64::NAN, 1));
+        assert!(bad.iter().all(|v| v.is_nan()));
+        assert_eq!(params([0.0, FRAC_PI_2], (0.0, 1)), [0.0, 1.0]);
+    }
+
+    /// A plane leaning `lean` = 2·10⁻⁷ against the axis of a cylinder of radius 300 cuts an ellipse
+    /// with radii (300 / lean, 300). Its piece over 110 mm of the axis keeps the ends it is given,
+    /// and its middle lies on the ellipse: about the ellipse's centre, (x / rx)² + (y / ry)² = 1.
+    #[test]
+    fn a_short_piece_of_a_very_long_ellipse() {
+        let radii = [1.5e9, 300.0];
+        // near the angle π / 3, where x = rx cos t falls by rx sin t per radian
+        let t0 = std::f64::consts::FRAC_PI_3;
+        let t1 = t0 + 110.0 / (radii[0] * det::sin(t0));
+        let at = |t: f64| [radii[0] * det::cos(t), radii[1] * det::sin(t), 0.0];
+        let frame = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let arc = conic_piece(&frame, radii, [at(t0), at(t1)]).unwrap();
+        let [p, q, r] = arc.homogeneous[..] else {
+            panic!("one arc");
+        };
+        assert_eq!([p, r], [at(t0), at(t1)].map(|a| [a[0], a[1], a[2], 1.0]));
+        // the point half way along a quadratic: the control points by 1, 2 and 1
+        let w = 0.25 * p[3] + 0.5 * q[3] + 0.25 * r[3];
+        let [x, y] = [0, 1].map(|i| (0.25 * p[i] + 0.5 * q[i] + 0.25 * r[i]) / w);
+        let off = (x / radii[0]) * (x / radii[0]) + (y / radii[1]) * (y / radii[1]) - 1.0;
+        assert!(off.abs() < 1e-9, "{off}");
+        assert!(conic_piece(&frame, radii, [at(t0), at(t0)]).is_none());
+        assert!(conic_piece(&frame, radii, [at(0.0), at(3.0)]).is_none());
+    }
 }

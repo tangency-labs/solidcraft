@@ -2,74 +2,139 @@
 use crate::tool_form::{Field, render};
 use crate::ui_kit as kit;
 use crate::weld_figures::paint_size_figure;
-use egui::{Align, FontId, Layout, Rect, RichText, Sense, Ui, pos2, vec2};
-use solidcraft_panel_layout::form::weld::SizeSection;
+use cad_geom::det::DetMath;
+use egui::{FontId, Rect, RichText, Sense, TextFormat, Ui, pos2, vec2};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_text::tr_by_id as tr;
+use solidcraft_ui_intent::form::weld::SizeSection;
+
+/// A row's label: what the value is in words, then (for a size) the letter the sketch shows.
+fn row_label(ui: &Ui, t: &Tokens, words: &str, letter: Option<&str>, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width;
+    job.append(
+        solidcraft_ui_text::tr_label(words),
+        0.0,
+        TextFormat { font_id: FontId::proportional(t.font_label), color: t.form_ink, ..Default::default() },
+    );
+    if let Some(letter) = letter {
+        job.append(
+            solidcraft_ui_text::tr_by_id(&format!("ui.weld.dim.{letter}")),
+            t.space_4,
+            TextFormat { font_id: FontId::monospace(t.font_label), color: t.form_ink, italics: true, ..Default::default() },
+        );
+    }
+    ui.painter().layout_job(job)
+}
+
+/// The sketch on top when there is one, then one row per value: its label on the left, its box
+/// and its unit in one column on the right, so the numbers line up under each other.
 pub(super) fn size(ui: &mut Ui, section: SizeSection<'_>) {
     let t = &Tokens::get();
-    let SizeSection { figure, geometry: figure_state, mut rows, focus: focus_dimension, selected } = section;
-    let fw = 2.0 * t.form_label_width + t.space_24;
-    let column_width = (ui.available_width() - fw - t.space_12).max(0.0);
-    let row_gap = t.space_6 + t.space_2 / 2.0;
+    let SizeSection { sketch, mut rows, focus: focus_dimension, reveal } = section;
+    // only the Size section (the one with the sketch) publishes its geometry
+    let sketched = sketch.is_some();
+    let width = ui.available_width().max(0.0);
+    let figure_width = if sketched { width.min(t.form_card_width - t.space_24).max(0.0) } else { 0.0 };
+    let figure_height = figure_width * 120.0 / 176.0;
+    let units: Vec<_> =
+        rows.iter().map(|row| ui.painter().layout_no_wrap(row.unit.to_owned(), FontId::proportional(t.font_body), t.form_dim)).collect();
+    let unit_width = units.iter().map(|unit| unit.size().x).fold(0.0, f32::max);
+    let box_width = (t.form_label_width + t.space_24).min(width * 0.4);
+    let label_width = (width - box_width - unit_width - 2.0 * t.space_6).max(0.0);
+    let labels: Vec<_> = rows.iter().map(|row| row_label(ui, t, row.label, row.letter, label_width)).collect();
     let hints: Vec<_> = rows
         .iter()
-        .map(|row| row.hint.map(|id| ui.painter().layout(tr(id).into(), FontId::proportional(t.font_small), t.form_dim, column_width)))
+        .map(|row| {
+            row.hint.map(|id| ui.painter().layout(solidcraft_ui_text::tr_by_id(id).into(), FontId::proportional(t.font_body), t.form_dim, width))
+        })
         .collect();
-    let heights: Vec<_> = hints.iter().map(|hint| t.control_height + hint.as_ref().map_or(0.0, |g| t.space_2 + g.size().y)).collect();
-    let fields_height = heights.iter().sum::<f32>() + row_gap * rows.len().saturating_sub(1) as f32;
-    let figure_height = fw * 120.0 / 176.0;
-    let (body, _) = ui.allocate_exact_size(vec2(ui.available_width(), figure_height.max(fields_height)), Sense::hover());
-    solidcraft_ui_registry::publish_rect("weld:size:content", body);
-    let fr = Rect::from_min_size(pos2(body.left(), body.center().y - figure_height / 2.0), vec2(fw, figure_height));
-    let mut figure_ui = super::groups::region(ui, fr, "figure");
-    let painted = paint_size_figure(&mut figure_ui, t, figure, &figure_state, fw);
-    solidcraft_ui_registry::publish_rect("weld:size:figure", painted.response.rect);
-    if let Some(letter) = painted.focus {
-        *focus_dimension = Some(letter);
-        *selected = Some(letter);
+    let row_gap = t.space_6;
+    let figure_gap = if sketched && !rows.is_empty() { t.space_8 } else { 0.0 };
+    // (where the row starts, its height, the height of its first line) for every row, before
+    // anything is drawn: the sketch on top needs to know which box holds the keyboard
+    let mut slots = Vec::with_capacity(rows.len());
+    let mut rows_height = 0.0;
+    for (index, (label, hint)) in labels.iter().zip(&hints).enumerate() {
+        let line = t.control_height.max(label.size().y);
+        let height = line + hint.as_ref().map_or(0.0, |galley| t.space_2 + galley.size().y);
+        if index > 0 {
+            rows_height += row_gap;
+        }
+        slots.push((rows_height, height, line));
+        rows_height += height;
     }
-    let column = Rect::from_min_size(pos2(fr.right() + t.space_12, body.center().y - fields_height / 2.0), vec2(column_width, fields_height));
-    solidcraft_ui_registry::publish_rect("weld:size:column", column);
-    let mut y = column.top();
-    for (index, row) in rows.iter_mut().enumerate() {
-        let height = heights.get(index).copied().unwrap_or(t.control_height);
-        let rect = Rect::from_min_size(pos2(column.left(), y), vec2(column_width, height));
-        let label_width = t.space_24 + t.space_16 + t.space_6;
-        let mut letter = super::groups::region(ui, Rect::from_min_size(rect.min, vec2(label_width, t.control_height)), ("letter", row.name));
-        letter.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.label(
-                RichText::new(solidcraft_ui_text::tr_by_id(&format!("ui.weld.dim.{}", row.name)))
-                    .font(FontId::monospace(t.font_body))
-                    .italics()
-                    .color(t.form_dim),
-            );
+    let (body, _) = ui.allocate_exact_size(vec2(width, figure_height + figure_gap + rows_height), Sense::hover());
+    if reveal {
+        ui.scroll_to_rect(body, Some(egui::Align::Center));
+    }
+    let column = Rect::from_min_size(pos2(body.left(), body.top() + figure_height + figure_gap), vec2(width, rows_height));
+    // (the whole row, its box, the height of its first line)
+    let slots: Vec<(Rect, Rect, f32)> = slots
+        .into_iter()
+        .map(|(offset, height, line)| {
+            let row = Rect::from_min_size(pos2(column.left(), column.top() + offset), vec2(width, height));
+            let left = (row.right() - unit_width - t.space_6 - box_width).max(row.left());
+            let field = Rect::from_min_size(pos2(left, row.top() + (line - t.control_height) / 2.0), vec2(box_width, t.control_height));
+            (row, field, line)
+        })
+        .collect();
+    if let Some((figure, mut geometry)) = sketch {
+        solidcraft_ui_registry::publish_rect("weld:size:content", body);
+        // the size being typed (or about to be) is drawn stronger in the sketch
+        let typing = ui
+            .memory(|memory| memory.focused())
+            .and_then(|id| ui.ctx().read_response(id))
+            .filter(|response| response.layer_id == ui.layer_id())
+            .map(|response| response.rect.center());
+        geometry.highlight = (*focus_dimension).or_else(|| {
+            let at = typing?;
+            rows.iter().zip(&slots).find(|(_, (_, field, _))| field.contains(at)).and_then(|(row, _)| row.letter)
         });
-        let field = Rect::from_min_max(pos2(rect.left() + label_width + t.space_6, y), pos2(rect.right(), y + t.control_height));
+        let area = Rect::from_min_size(pos2(body.center().x - figure_width / 2.0, body.top()), vec2(figure_width, figure_height));
+        let mut figure_ui = super::groups::region(ui, area, "figure");
+        let painted = paint_size_figure(&mut figure_ui, t, figure, &geometry, figure_width);
+        solidcraft_ui_registry::publish_rect("weld:size:figure", painted.response.rect);
+        if let Some(letter) = painted.focus {
+            *focus_dimension = Some(letter);
+        }
+        solidcraft_ui_registry::publish_rect("weld:size:column", column);
+    }
+    for (index, (row, (rect, field, line))) in rows.iter_mut().zip(slots.iter().copied()).enumerate() {
+        // the label: a click on it goes to its box, like a click on its letter in the sketch
+        let label_rect = Rect::from_min_max(rect.min, pos2((field.left() - t.space_6).max(rect.left()), rect.top() + line));
+        let named = ui.interact(label_rect, ui.make_persistent_id(("size_label", row.name)), Sense::click());
+        named.widget_info(|| {
+            let name = row.letter.map_or_else(|| row.label.to_owned(), |letter| format!("{} {letter}", row.label));
+            egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), name)
+        });
+        if named.clicked() {
+            *focus_dimension = Some(row.name);
+        }
+        if let Some(label) = labels.get(index) {
+            ui.painter().galley(pos2(rect.left(), rect.top() + (line - label.size().y) / 2.0), label.clone(), t.form_ink);
+        }
         let mut field_ui = super::groups::region(ui, field, row.name);
         let focus = *focus_dimension == Some(row.name);
         render(
             &mut field_ui,
             [Field::accessory(
                 row.name,
-                crate::tool_form::Accessory::Dimension {
-                    label: None,
-                    value: row.value,
-                    placeholder: "",
-                    unit: if row.name == "n" { tr!("ui.weld.unit.count") } else { tr!("ui.weld.mm") },
-                    focus,
-                },
+                crate::tool_form::Accessory::Dimension { label: None, value: &mut *row.value, placeholder: row.placeholder, unit: "", focus },
             )],
         );
-        solidcraft_ui_registry::publish_rect(&format!("weld:size:input:{index}"), field);
         if focus {
             *focus_dimension = None;
         }
-        if let Some(galley) = hints.get(index).and_then(Option::as_ref) {
-            ui.painter().galley(pos2(rect.left(), y + t.control_height + t.space_2), galley.clone(), t.form_dim);
+        if let Some(unit) = units.get(index) {
+            ui.painter().galley(pos2(field.right() + t.space_6, field.center().y - unit.size().y / 2.0), unit.clone(), t.form_dim);
         }
-        solidcraft_ui_registry::publish_rect(&format!("weld:size:row:{index}"), rect);
-        y += height + row_gap;
+        if let Some(hint) = hints.get(index).and_then(Option::as_ref) {
+            ui.painter().galley(pos2(rect.left(), rect.top() + line + t.space_2), hint.clone(), t.form_dim);
+        }
+        if sketched {
+            solidcraft_ui_registry::publish_rect(&format!("weld:size:input:{index}"), field);
+            solidcraft_ui_registry::publish_rect(&format!("weld:size:row:{index}"), rect);
+        }
     }
 }
 
@@ -100,7 +165,7 @@ fn texture(ui: &mut Ui, texture: Option<usize>, t: &Tokens) {
             .map(|i| {
                 let phase = i as f32 / 8.0;
                 pos2(
-                    x + if texture == Some(3) { 0.0 } else { (phase * std::f32::consts::PI).sin() * t.space_3 },
+                    x + if texture == Some(3) { 0.0 } else { (phase * std::f32::consts::PI).det_sin() * t.space_3 },
                     bead.top() + t.space_2 + phase * (bead.height() - t.space_4),
                 )
             })
@@ -145,6 +210,36 @@ pub(super) fn spot_looks(ui: &mut Ui, labels: &[&str], selected: &mut usize) {
     }
 }
 
+/// A weld symbol's reference line, drawn between the two sides' fields: the arrow at its left end,
+/// down to the joint, the tail's fork at its right, and the identification line dashed below or
+/// above it (`dashed_below`).
+pub(super) fn reference_line(ui: &mut Ui, dashed_below: Option<bool>) {
+    let t = &Tokens::get();
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 2.0), Sense::hover());
+    if rect.width() <= t.space_24 * 4.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let stroke = egui::Stroke::new(t.space_2 * 0.75, t.form_ink);
+    let y = rect.center().y;
+    let (left, right) = (rect.left() + t.space_24 * 1.5, rect.right() - t.space_24);
+    painter.line_segment([pos2(left, y), pos2(right, y)], stroke);
+    // the arrow, down to the joint
+    let tip = pos2(rect.left() + t.space_4, rect.bottom() - t.space_2);
+    painter.line_segment([pos2(left, y), tip], stroke);
+    let back = vec2(left - tip.x, y - tip.y).normalized() * t.space_8;
+    let across = vec2(-back.y, back.x) * 0.4;
+    painter.add(egui::Shape::convex_polygon(vec![tip, tip + back + across, tip + back - across], t.form_ink, egui::Stroke::NONE));
+    // the tail
+    for up in [-1.0, 1.0] {
+        painter.line_segment([pos2(right, y), pos2(right + t.space_12, y + up * t.space_8)], stroke);
+    }
+    if let Some(below) = dashed_below {
+        let off = if below { t.space_6 } else { -t.space_6 };
+        painter.extend(egui::Shape::dashed_line(&[pos2(left, y + off), pos2(right, y + off)], stroke, t.space_8, t.space_4));
+    }
+}
+
 pub(super) fn texture_row(ui: &mut Ui, label: &str, pattern: Option<usize>, note: &str) {
     use crate::tool_form::{Content, Report};
     let t = &Tokens::get();
@@ -168,7 +263,7 @@ fn spot_thumbnail(ui: &Ui, rect: Rect, index: usize, t: &Tokens) {
         let mut points: Vec<_> = (0..=16)
             .map(|i| {
                 let q = i as f32 / 16.0;
-                at(left + (right - left) * q, (1.0 - q).powi(2) * y + 2.0 * (1.0 - q) * q * control_y + q.powi(2) * y)
+                at(left + (right - left) * q, (1.0 - q).det_powi(2) * y + 2.0 * (1.0 - q) * q * control_y + q.det_powi(2) * y)
             })
             .collect();
         points.push(at(left, y));

@@ -31,6 +31,14 @@ fn start(s: &mut Session) -> JobId {
     serde_json::from_value(started["job"].clone()).unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// The status of `job`, a raster job, as its replies give it: without `options`, which a raster
+/// job doesn't take (#30303).
+fn raster_status(s: &mut Session, job: JobId) -> Value {
+    let mut status = json!(s.render_jobs_mut().status(job).unwrap_or_else(|e| panic!("{e}")));
+    status.as_object_mut().and_then(|status| status.remove("options")).unwrap_or_else(|| panic!("{status}"));
+    status
+}
+
 /// `params` run as `id` in Warn: the reply, which must match `schema` and have no warnings.
 fn reply(s: &mut Session, id: &str, params: Value, schema: &schemars::Schema) -> Value {
     let r = s.execute(id, &params).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
@@ -111,15 +119,15 @@ fn strict_keeps_todays_errors() {
 }
 
 /// #12836: Regrade Linear Master without `presentation` and Export Render Image without `path`
-/// are refused by the check itself: in strict with the check's "is required", where the
-/// handler says serde's "missing field".
+/// are refused by the check itself: in strict with the check's "is required", which the
+/// handler's own refusal says too.
 #[test]
 fn a_key_left_out_is_refused_by_the_check() {
     for (id, p, key) in [("render.result.regrade", json!({}), "presentation"), ("render.export", json!({"format": "png"}), "path")] {
         let messages: Vec<String> = crate::schema::issues(id, &p).into_iter().map(|i| i.message).collect();
         assert_eq!(messages, [format!("`{key}` is required")], "{id} {p}");
         let error = |level: ParamCheck| crate::schema::tests::session_at(level).execute(id, &p).err().map(|e| e.to_string());
-        assert!(error(ParamCheck::Off).is_some_and(|e| e.ends_with(&format!("missing field `{key}`"))), "{id}: {:?}", error(ParamCheck::Off));
+        assert!(error(ParamCheck::Off).is_some_and(|e| e.ends_with(&format!("`{key}` is required"))), "{id}: {:?}", error(ParamCheck::Off));
         assert!(error(ParamCheck::Strict).is_some_and(|e| e.ends_with(&format!("`{key}` is required"))), "{id}: {:?}", error(ParamCheck::Strict));
     }
 }
@@ -201,7 +209,7 @@ fn render_job_commands_reply_with_their_schemas() {
 
     let progress = output_schema_for::<RenderProgress>();
     let state = reply(&mut s, "render.status", json!({"job": job}), &progress);
-    let mut before = json!(s.render_jobs_mut().status(job).unwrap_or_else(|e| panic!("{e}")));
+    let mut before = raster_status(&mut s, job);
     before["queue"] = json!(s.render_queue_state());
     assert_eq!(state, before);
     assert_eq!((&state["progress"]["phase"], &state["frame"]["width"]), (&json!("completed"), &json!(16)), "{state}");
@@ -225,7 +233,7 @@ fn render_job_commands_reply_with_their_schemas() {
 
     let cancelled = output_schema_for::<RenderCancelled>();
     let finished = reply(&mut s, "render.cancel", json!({"job": job}), &cancelled);
-    assert_eq!(finished, json!(s.render_jobs_mut().status(job).unwrap_or_else(|e| panic!("{e}"))));
+    assert_eq!(finished, raster_status(&mut s, job));
     assert_eq!(finished["progress"]["phase"], "completed", "a finished job is left as it is");
     let running = start(&mut s);
     let stopping = reply(&mut s, "render.cancel", json!({"job": running}), &cancelled);

@@ -3,6 +3,7 @@
 //! orthonormalised; a scale, shear or mirror is refused with the reason (a mirror is
 //! `solid.mirror`'s, not a placement's).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_doc::{IDENTITY, Mat};
 
@@ -102,10 +103,31 @@ pub fn rigid(v: &Value, tolerance: f64, cmd: &str) -> Result<Mat> {
     if numbers.iter().any(|x| !x.is_finite()) {
         return Err(bad(cmd, "matrix must contain finite numbers"));
     }
+    rigid_numbers(&numbers, tolerance, cmd)
+}
+
+/// [`rigid`] on the matrix's finite numbers, row by row. A 4×4 whose fourth row is not
+/// `0, 0, 0, 1` is refused; when it is a placement written column-major (as `component.list`'s
+/// `transform` is: the translation in the fourth row), the refusal says so instead of calling it
+/// projective. It is still refused: a rotation alone reads the same both ways, so the layout
+/// can't be told from the numbers.
+fn rigid_numbers(numbers: &[f64], tolerance: f64, cmd: &str) -> Result<Mat> {
     let at = |row: usize, col: usize| numbers.get(row * 4 + col).copied().unwrap_or(0.0);
     if numbers.len() == 16 {
         let last = [at(3, 0), at(3, 1), at(3, 2), at(3, 3) - 1.0];
         if last.iter().any(|x| x.abs() > tolerance) {
+            // The transpose's fourth row is this fourth column: checked first, so the call
+            // below never comes back here.
+            let column = [at(0, 3), at(1, 3), at(2, 3), at(3, 3) - 1.0];
+            let transposed: Vec<f64> = (0..16).map(|i| at(i % 4, i / 4)).collect();
+            if column.iter().all(|x| x.abs() <= tolerance) && rigid_numbers(&transposed, tolerance, cmd).is_ok() {
+                return Err(bad(
+                    cmd,
+                    "matrix is column-major (its translation is in the fourth row), as component.list's transform is: a matrix here is \
+                     row-major, its translation in the last entry of each of the first three rows; transpose it, or pass \
+                     occurrence.properties' placement matrix, which is row-major",
+                ));
+            }
             return Err(bad(cmd, "matrix is not affine: its fourth row must be 0, 0, 0, 1 (a projective transform is not a placement)"));
         }
     }
@@ -196,7 +218,7 @@ pub fn axis_angle(m: &Mat) -> (solidcraft_kernel::api::record::Vec3, f64) {
     use solidcraft_kernel::api::record::Vec3;
     let skew = Vec3::new(m[1][2] - m[2][1], m[2][0] - m[0][2], m[0][1] - m[1][0]);
     let cosine = ((m[0][0] + m[1][1] + m[2][2] - 1.0) * 0.5).clamp(-1.0, 1.0);
-    let angle = (skew.len() * 0.5).atan2(cosine);
+    let angle = (skew.len() * 0.5).det_atan2(cosine);
     if cosine > -0.999999 {
         return (if skew.len() > 0.0 { skew / skew.len() } else { Vec3::Z }, angle);
     }

@@ -2,6 +2,7 @@
 //! (#15705), its cross-section a profile laid square to the line (`section_axes`) and run
 //! from one end to the other.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -783,6 +784,8 @@ fn corner_ends(
     crossing: Option<&Plan>,
     coped: bool,
 ) -> Result<(CornerEnds, Vec<Fit>)> {
+    // The frame's type as chosen, and as it cuts.
+    let plain = finish.0;
     let finish = (finish.0.coped(coped), finish.1, finish.2);
     // A design file is hostile input: the command checks the list, a file may not.
     if overrides.len() > MAX_MEMBERS {
@@ -822,7 +825,9 @@ fn corner_ends(
         let k = at.get(&pair(a, b)).ok_or_else(|| DocError::Invalid("A corner override is not at a corner of the frame".into()))?;
         if let Some(f) = finishes.get_mut(*k) {
             // An Auto override on a frame that isn't Auto is the frame's own type, with its own Flip.
-            *f = (if o.corner == CornerType::Auto { finish.0 } else { o.corner.coped(coped) }, o.flip, o.gap);
+            // Its own Coped, else the frame's.
+            let kind = if o.corner == CornerType::Auto { plain } else { o.corner };
+            *f = (kind.coped(o.coped.unwrap_or(coped)), o.flip, o.gap);
         }
     }
     // Each member's cut ends, and each Coped Butt's (T, U): U loses T's filled shape once every plane cut is made.
@@ -874,7 +879,7 @@ fn crowded(segments: &[(String, Vec3, Vec3)], planes: &[MemberPlane], drawn: &[u
         pair.sort_unstable();
         corners.push(Corner { point, ends: pair });
         for (j, e) in rest.iter().enumerate() {
-            fits.push(Fit { member: e.0, at_start: e.1, against: ends.iter().take(j + 2).map(|e| e.0).collect(), gap: None });
+            fits.push(Fit { member: e.0, at_start: e.1, against: ends.iter().take(j + 2).map(|e| e.0).collect(), gap: None, coped: None });
         }
     }
     fits.sort_by_key(|f| place(f.member));
@@ -944,7 +949,7 @@ pub(crate) fn tees(
             against.extend(near.map(|e| e.0));
             against.sort_by_key(|&k| place(k));
             against.dedup();
-            Fit { member: m, at_start, against, gap: None }
+            Fit { member: m, at_start, against, gap: None, coped: None }
         })
         .collect()
 }
@@ -1220,7 +1225,7 @@ fn orders(corner: CornerType, (segments, planes, drawn, sketch_x): Lines, record
         .iter()
         .map(|r| {
             let lines: Vec<String> = r.lines().map(str::to_string).collect();
-            Override { members: if laid_pair { laid(&lines) } else { lines }, corner: r.kind, flip: false, gap: 0.0 }
+            Override { members: if laid_pair { laid(&lines) } else { lines }, corner: r.kind, flip: false, gap: 0.0, coped: r.coped }
         })
         .collect();
     let (plan, matched) = if corner.is_none() {
@@ -1303,7 +1308,7 @@ fn overrides(corner: CornerType, lines: Lines, records: &[CornerOverride], gaps:
                 Some((_, frame)) => frame,
                 None => 0.0,
             };
-            Ok(Override { members, corner: r.kind, flip, gap })
+            Ok(Override { members, corner: r.kind, flip, gap, coped: r.coped })
         })
         .collect()
 }
@@ -1333,6 +1338,7 @@ pub fn default_orders(doc: &Document, st: &ModelState, f: &Feature, sets: &[Vec<
             members: set.iter().map(|l| MemberRef { feature: None, line: l.clone() }).collect(),
             kind: CornerType::Auto,
             gap: None,
+            coped: None,
         })
         .collect();
     Ok(orders(*corner, (&segments, &planes, &drawn, sketch_x), &records, true))
@@ -1754,15 +1760,17 @@ fn auto_ends(
                 add_corner(&mut out, &c, false, (angled, None), segments, regions, placed, g)?;
             }
             (CornerType::Auto, Joint::Mitre) => add_corner(&mut out, &c, false, cuts(CornerType::Mitre)?, segments, regions, placed, g)?,
-            (CornerType::Auto, _) if coped => add_corner(&mut out, &c, true, cuts(CornerType::CopedButt)?, segments, regions, placed, g)?,
+            (CornerType::Auto, _) if ac.coped.unwrap_or(coped) => {
+                add_corner(&mut out, &c, true, cuts(CornerType::CopedButt)?, segments, regions, placed, g)?
+            }
             (CornerType::Auto, _) => {
                 // A butt: the long tube runs through, cut as stage 1's T; the short one is cut to fit against it.
                 let (mut through, _) = cuts(CornerType::Butt)?;
                 through.truncate(1);
                 add_corner(&mut out, &c, true, (through, None), segments, regions, placed, g)?;
-                fits.push(Fit { member: ac.short.0, at_start: ac.short.1, against: vec![ac.long.0], gap: ac.gap });
+                fits.push(Fit { member: ac.short.0, at_start: ac.short.1, against: vec![ac.long.0], gap: ac.gap, coped: ac.coped });
             }
-            (kind, _) => add_corner(&mut out, &c, kind.flips(), cuts(kind.coped(coped))?, segments, regions, placed, g)?,
+            (kind, _) => add_corner(&mut out, &c, kind.flips(), cuts(kind.coped(ac.coped.unwrap_or(coped)))?, segments, regions, placed, g)?,
         }
     }
     // Members in no group plane, chained: mitred, or as their override says, by stage 1's rules.
@@ -1771,7 +1779,18 @@ fn auto_ends(
         let (Some(pa), Some(pb)) = (end(ch.a), end(ch.b)) else { continue };
         let c = Corner { point: (pa + pb) * 0.5, ends: [ch.a, ch.b] };
         let g = ch.gap.unwrap_or(gap);
-        let cuts = frame_corners::corner_cuts(ch.kind.coped(coped), ch.flip, g, &c, segments, &length, placed, regions, sketch_x, drawn)?;
+        let cuts = frame_corners::corner_cuts(
+            ch.kind.coped(ch.coped.unwrap_or(coped)),
+            ch.flip,
+            g,
+            &c,
+            segments,
+            &length,
+            placed,
+            regions,
+            sketch_x,
+            drawn,
+        )?;
         add_corner(&mut out, &c, ch.kind.flips(), cuts, segments, regions, placed, g)?;
     }
     let mut place = vec![usize::MAX; segments.len()];
@@ -1826,7 +1845,8 @@ type AutoBuilt = (Vec<Option<Traced>>, Vec<bool>, Vec<[Option<CutEnd>; 2]>);
 /// end it finishes and the id of the member it fits, `corner_start:<member>:face:<k>` (`corner_end:…`). A piece cut
 /// where tubes cross (`crossed`) keeps what lies past them ([`frame_multi_trim::fit_piece_end`]); with nothing left it has
 /// no body, and `dropped` says so. `coped`: each tool is its member's real shape ([`member_tool`]). Each fit stands off
-/// by its weld gap ([`Fit::gap`], else the frame's `gap`), its tools grown by it.
+/// by its weld gap ([`Fit::gap`], else the frame's `gap`), its tools grown by it. Each member's ends are fitted in
+/// turn, the members side by side; the first fit to fail in `fits`' order is the error.
 fn fit_members(
     segments: &[(String, Vec3, Vec3)],
     regions: &[Region2],
@@ -1837,49 +1857,88 @@ fn fit_members(
     (coped, gap): (bool, f64),
 ) -> Result<()> {
     let no_member = |m: usize| DocError::Invalid(format!("no member {m}"));
-    // Each member's tool for each gap, by the gap's bits.
-    let mut tools: HashMap<(usize, u64), kernel::Body> = HashMap::new();
+    // Each member's tool for each gap, by the gap's bits, and for each Coped.
+    let mut tools: HashMap<(usize, u64, bool), kernel::Body> = HashMap::new();
     let gap_of = |f: &Fit| f.gap.unwrap_or(gap);
+    let coped_of = |f: &Fit| f.coped.unwrap_or(coped);
     for f in fits {
         for &t in &f.against {
-            if let std::collections::hash_map::Entry::Vacant(slot) = tools.entry((t, gap_of(f).to_bits())) {
-                slot.insert(member_tool(segments, regions, placed, ends, t, coped, gap_of(f))?.body);
+            if let std::collections::hash_map::Entry::Vacant(slot) = tools.entry((t, gap_of(f).to_bits(), coped_of(f))) {
+                slot.insert(member_tool(segments, regions, placed, ends, t, coped_of(f), gap_of(f))?.body);
             }
         }
     }
     // A point in the section's material (a tube's wall, not its bore).
     let inside = regions.first().map(|r| r.interior_point()).ok_or_else(|| DocError::Invalid("the member profile has no area".into()))?;
+    // Each fit's member's middle, placed here: the fits run on other threads.
+    let middles: Vec<Option<Vec3>> =
+        fits.iter().map(|f| segments.get(f.member).map(|(_, a, b)| placed(f.member, (*a + *b) * 0.5).to_world(inside))).collect();
+    // A fit changes only its own member's body, and its tools come from the cut ends, not from the members: each
+    // member's ends are fitted in turn, the members side by side.
+    let mut members: Vec<usize> = Vec::new();
     for f in fits {
-        if dropped.get(f.member) == Some(&true) {
-            continue;
+        if !members.contains(&f.member) {
+            members.push(f.member);
         }
-        let (id, a, b) = segments.get(f.member).ok_or_else(|| no_member(f.member))?;
-        let (end, toward) = if f.at_start { (*a, *a - *b) } else { (*b, *b - *a) };
-        let middle = placed(f.member, (*a + *b) * 0.5).to_world(inside);
-        let end_role = if f.at_start { "corner_start" } else { "corner_end" };
-        let named: Vec<Traced> = f
-            .against
-            .iter()
-            .filter_map(|&t| {
-                let (body, line) = (tools.get(&(t, gap_of(f).to_bits()))?, &segments.get(t)?.0);
-                let roles = (0..body.face_count()).map(|k| vec![format!("{end_role}:{line}:face:{k}")]).collect();
-                Some(Traced::made(body.clone(), Some(roles)))
-            })
-            .collect();
-        let against: Vec<&Traced> = named.iter().collect();
-        let slot = out.get_mut(f.member).ok_or_else(|| no_member(f.member))?;
-        let member = slot.take().ok_or_else(|| no_member(f.member))?;
-        let crossing = crossed.get(f.member) == Some(&true);
-        let fit = || {
-            if crossing {
-                frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, gap_of(f), id)
-            } else {
-                frame_multi_trim::fit_end(&member, end, toward, middle, &against, gap_of(f), id).map(Some)
+    }
+    let (made, gone): (&[Option<Traced>], &[bool]) = (&*out, &*dropped);
+    // Member m's body and whether it was dropped once its fits are made, or its first fit that failed (its place in
+    // `fits`) and why.
+    let fit_ends_of = |&m: &usize| -> std::result::Result<(Option<Traced>, Option<bool>), (usize, DocError)> {
+        let mut body = made.get(m).cloned().flatten();
+        let mut is_dropped = gone.get(m).copied();
+        for (i, f) in fits.iter().enumerate().filter(|(_, f)| f.member == m) {
+            if is_dropped == Some(true) {
+                continue;
             }
-        };
-        *slot = fit().or_else(|_| frame_multi_trim::with_exact_reach(fit))?;
-        if let (true, None, Some(d)) = (crossing, slot.as_ref(), dropped.get_mut(f.member)) {
-            *d = true;
+            let (Some((id, a, b)), Some(middle)) = (segments.get(m), middles.get(i).copied().flatten()) else { return Err((i, no_member(m))) };
+            let (end, toward) = if f.at_start { (*a, *a - *b) } else { (*b, *b - *a) };
+            let end_role = if f.at_start { "corner_start" } else { "corner_end" };
+            let named: Vec<Traced> = f
+                .against
+                .iter()
+                .filter_map(|&t| {
+                    let (body, line) = (tools.get(&(t, gap_of(f).to_bits(), coped_of(f)))?, &segments.get(t)?.0);
+                    let roles = (0..body.face_count()).map(|k| vec![format!("{end_role}:{line}:face:{k}")]).collect();
+                    Some(Traced::made(body.clone(), Some(roles)))
+                })
+                .collect();
+            let against: Vec<&Traced> = named.iter().collect();
+            let member = body.take().ok_or_else(|| (i, no_member(m)))?;
+            let crossing = crossed.get(m) == Some(&true);
+            let fit = || {
+                if crossing {
+                    frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, gap_of(f), id)
+                } else {
+                    frame_multi_trim::fit_end(&member, end, toward, middle, &against, gap_of(f), id).map(Some)
+                }
+            };
+            body = fit().or_else(|_| frame_multi_trim::with_exact_reach(fit)).map_err(|e| (i, e))?;
+            if let (true, None, Some(d)) = (crossing, body.as_ref(), is_dropped.as_mut()) {
+                *d = true;
+            }
+        }
+        Ok((body, is_dropped))
+    };
+    let fitted = kernel::map_on_threads(&members, FIT_THREADS, fit_ends_of);
+    let mut done = Vec::new();
+    let mut failed: Option<(usize, DocError)> = None;
+    for (&m, result) in members.iter().zip(fitted) {
+        match result.unwrap_or_else(|| Err((usize::MAX, DocError::Invalid(format!("fitting member {m} failed"))))) {
+            Ok(fitted) => done.push((m, fitted)),
+            Err((i, e)) if failed.as_ref().is_none_or(|(first, _)| i < *first) => failed = Some((i, e)),
+            Err(_) => {}
+        }
+    }
+    if let Some((_, e)) = failed {
+        return Err(e);
+    }
+    for (m, (body, gone)) in done {
+        if let Some(slot) = out.get_mut(m) {
+            *slot = body;
+        }
+        if let (Some(d), Some(gone)) = (dropped.get_mut(m), gone) {
+            *d = gone;
         }
     }
     Ok(())
@@ -2306,15 +2365,26 @@ fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, s
     }
     // A group's profile point on its lines and its turn about them.
     let place = |g: &frame::MemberGroup| -> Result<(Vec2, f64)> {
-        let at = match g.locate {
-            Some([x, y]) => {
+        // The command never saves both. The last release does when it edits a member with an `offset`
+        // it can't read: the `locate` it wrote is the newer choice.
+        let at = match (g.locate, g.offset) {
+            (Some([x, y]), _) => {
                 // A design file is hostile input: the command checks the point, a file may not.
                 if !(frame::within_profile_size(x) && frame::within_profile_size(y)) {
                     return Err(DocError::Invalid(format!("frame member `locate` must be two finite lengths within {} mm", frame::MAX_PROFILE_SIZE)));
                 }
                 located_point(origin, mirror, [x, y])
             }
-            None => frame::anchor_point(&regions, g.anchor),
+            (None, Some([a, b])) => {
+                if !(frame::within_offset(a) && frame::within_offset(b)) {
+                    return Err(DocError::Invalid(format!(
+                        "frame member `offset` must be two finite lengths within {} mm",
+                        2.0 * frame::MAX_PROFILE_SIZE
+                    )));
+                }
+                frame::anchor_point(&regions, g.anchor) - Vec2::new(a, b)
+            }
+            (None, None) => frame::anchor_point(&regions, g.anchor),
         };
         let turn = match &g.angle {
             Some(e) => val(vals, e, Kind::Angle)?,
@@ -2356,7 +2426,7 @@ fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, s
 /// The profile point on the line of a member a Rotate step turns `t` (radians) further (#15070): the profile turns
 /// about `centre`, which stays where it was, so the point on the line moves from `at`.
 pub(super) fn turned_at(at: Vec2, centre: Vec2, t: f64) -> Vec2 {
-    let (c, s) = (t.cos(), t.sin());
+    let (c, s) = (t.det_cos(), t.det_sin());
     let d = centre - at;
     centre - Vec2::new(c * d.x + s * d.y, c * d.y - s * d.x)
 }

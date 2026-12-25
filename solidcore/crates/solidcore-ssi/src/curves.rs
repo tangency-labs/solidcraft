@@ -827,6 +827,22 @@ fn toward_pole(e: &Node, x: &Node, y: Option<&Node>, s: usize, d: usize) -> Opti
     Some(cx - (cy - cx) * rx / (ry - rx))
 }
 
+/// Drops ONLY strictly bit-identical consecutive nodes (`p` and both surface UVs equal) for
+/// `exact_certified` coincidence boundary runs — never proximity-deduplicating by `link`.
+fn dedup_exact_identical(run: Vec<Node>) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::with_capacity(run.len());
+    for n in run {
+        if out
+            .last()
+            .is_some_and(|m: &Node| m.p == n.p && m.uv == n.uv)
+        {
+            continue;
+        }
+        out.push(n);
+    }
+    out
+}
+
 /// The run without nodes that repeat the one before (a zero-length chord).
 fn dedup(run: Vec<Node>, link: f64) -> Vec<Node> {
     let tiny = link * 1e-6;
@@ -1034,6 +1050,7 @@ impl Fit {
         domains: &Domains,
         run: &[Node],
         periodic: bool,
+        exact_certified: bool,
     ) -> Result<Self, Error> {
         let mut t = Vec::with_capacity(run.len());
         let mut length = 0.0;
@@ -1057,57 +1074,94 @@ impl Fit {
         let mut duv: [Vec<[f64; 2]>; 2] = Default::default();
         let mut at_nodes: f64 = 0.0;
         for (i, n) in run.iter().enumerate() {
-            let jets = [pair.jet(0, n.uv[0])?, pair.jet(1, n.uv[1])?];
-            for j in &jets {
-                at_nodes = at_nodes.max(norm(sub(n.p, j[0])));
-            }
-            let normal = |j: &[[f64; 3]; 3]| {
-                let c = cross(j[1], j[2]);
-                let l = norm(c);
-                (l > 0.0).then(|| scale(c, 1.0 / l))
-            };
             let chord = chord_x.get(i).copied().unwrap_or([0.0; 3]);
-            let speed = norm(chord);
-            let along = match (normal(&jets[0]), normal(&jets[1])) {
-                (Some(na), Some(nb)) => {
-                    let c = cross(na, nb);
-                    let sin = norm(c);
-                    if sin > SIN_CROSSING {
-                        let dir = scale(c, 1.0 / sin);
-                        let dir = if dot(dir, chord) < 0.0 {
-                            scale(dir, -1.0)
+            let jets = match (pair.jet(0, n.uv[0]), pair.jet(1, n.uv[1])) {
+                (Ok(j0), Ok(j1)) => Some([j0, j1]),
+                (Err(e), _) | (_, Err(e)) if !exact_certified => return Err(e),
+                _ => {
+                    // For `exact_certified` coincidence boundaries (e.g. a small square
+                    // translated to `x = 2^50` where `BSplineSurface::evaluate` fails with
+                    // `TangentsVanish`), fall back to exact point evaluation + Bessel chords
+                    // (cross-product `nA × nB` vanishes identically on coincident surfaces).
+                    let p0 = pair.point(0, n.uv[0])?;
+                    let p1 = pair.point(1, n.uv[1])?;
+                    at_nodes = at_nodes.max(norm(sub(n.p, p0))).max(norm(sub(n.p, p1)));
+                    None
+                }
+            };
+            if let Some(jets) = jets {
+                for j in &jets {
+                    at_nodes = at_nodes.max(norm(sub(n.p, j[0])));
+                }
+                let normal = |j: &[[f64; 3]; 3]| {
+                    let c = cross(j[1], j[2]);
+                    let l = norm(c);
+                    (l > 0.0).then(|| scale(c, 1.0 / l))
+                };
+                let speed = norm(chord);
+                let along = match (normal(&jets[0]), normal(&jets[1])) {
+                    (Some(na), Some(nb)) => {
+                        let c = cross(na, nb);
+                        let sin = norm(c);
+                        if sin > SIN_CROSSING {
+                            let dir = scale(c, 1.0 / sin);
+                            let dir = if dot(dir, chord) < 0.0 {
+                                scale(dir, -1.0)
+                            } else {
+                                dir
+                            };
+                            (speed > 0.0 && dot(dir, chord) >= COS_AGREE * speed)
+                                .then(|| scale(dir, speed))
                         } else {
-                            dir
-                        };
-                        (speed > 0.0 && dot(dir, chord) >= COS_AGREE * speed)
-                            .then(|| scale(dir, speed))
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let d = along.unwrap_or(chord);
+                let d = if d.iter().all(|x| x.is_finite()) {
+                    d
+                } else {
+                    [0.0; 3]
+                };
+                dx.push(d);
+                for (s, j) in jets.iter().enumerate() {
+                    let fallback = chord_uv
+                        .get(s)
+                        .and_then(|c| c.get(i))
+                        .copied()
+                        .unwrap_or([0.0; 2]);
+                    let q = pull_back(j[1], j[2], d).unwrap_or(fallback);
+                    let q = if q.iter().all(|x| x.is_finite()) {
+                        q
                     } else {
-                        None
+                        [0.0; 2]
+                    };
+                    if let Some(list) = duv.get_mut(s) {
+                        list.push(q);
                     }
                 }
-                _ => None,
-            };
-            let d = along.unwrap_or(chord);
-            let d = if d.iter().all(|x| x.is_finite()) {
-                d
             } else {
-                [0.0; 3]
-            };
-            dx.push(d);
-            for (s, j) in jets.iter().enumerate() {
-                let fallback = chord_uv
-                    .get(s)
-                    .and_then(|c| c.get(i))
-                    .copied()
-                    .unwrap_or([0.0; 2]);
-                let q = pull_back(j[1], j[2], d).unwrap_or(fallback);
-                let q = if q.iter().all(|x| x.is_finite()) {
-                    q
+                let d = if chord.iter().all(|x| x.is_finite()) {
+                    chord
                 } else {
-                    [0.0; 2]
+                    [0.0; 3]
                 };
-                if let Some(list) = duv.get_mut(s) {
-                    list.push(q);
+                dx.push(d);
+                for s in 0..2 {
+                    let fallback = chord_uv
+                        .get(s)
+                        .and_then(|c| c.get(i))
+                        .copied()
+                        .unwrap_or([0.0; 2]);
+                    let q = if fallback.iter().all(|x| x.is_finite()) {
+                        fallback
+                    } else {
+                        [0.0; 2]
+                    };
+                    if let Some(list) = duv.get_mut(s) {
+                        list.push(q);
+                    }
                 }
             }
         }
@@ -1227,19 +1281,40 @@ fn lift(uv: [f64; 2]) -> [f64; 3] {
     [uv[0], uv[1], 0.0]
 }
 
+/// Exact-chart midpoint realization supplied by a certified terminal construction.
+/// Parameters are paired in operand order; no unconstrained proximity join.
+type TerminalMidpoint<'a> = dyn Fn([[f64; 2]; 2], [[f64; 2]; 2]) -> Option<CurvePoint> + 'a;
+
 /// One run as a 3D curve, its two UV curves, its type and its measured deviation, the
 /// spans over `tol` halved (each new node settled) for up to [`MAX_REFINE`] rounds.
+#[allow(clippy::too_many_arguments)]
 fn build_run(
     pair: &Pair<'_>,
     domains: &Domains,
     run: Vec<Node>,
     periodic: bool,
     kind: CurveKind,
+    exact_certified: bool,
+    terminal_midpoint: Option<&TerminalMidpoint<'_>>,
     tol: f64,
     out: &mut SurfaceIntersection,
 ) -> Result<(), Error> {
     let mut run = run;
-    let mut fit = Fit::new(pair, domains, &run, periodic)?;
+    let mut fit = Fit::new(pair, domains, &run, periodic, exact_certified)?;
+    let check_strict_t = |t: &[f64]| -> Result<(), Error> {
+        if exact_certified
+            && (t.len() < 2
+                || !t
+                    .windows(2)
+                    .all(|w| matches!(w, [a, b] if a.is_finite() && b.is_finite() && b > a)))
+        {
+            return Err(Error::Unsupported(
+                "certified exact boundary run could not be parameterized",
+            ));
+        }
+        Ok(())
+    };
+    check_strict_t(&fit.t)?;
     for _ in 0..MAX_REFINE {
         let mut over = Vec::new();
         for i in 0..run.len().saturating_sub(1) {
@@ -1252,13 +1327,25 @@ fn build_run(
         }
         // from the back, so earlier spans keep their indices
         for &i in over.iter().rev() {
-            if let Some(m) = fit.middle(pair, domains, &run, i) {
+            let middle = if let Some(realize) = terminal_midpoint {
+                let (a, b) = (run.get(i), run.get(i + 1));
+                match (a, b) {
+                    (Some(a), Some(b)) => realize(a.uv, b.uv)
+                        .map(|q| Node::of(&q))
+                        .filter(|m| between(m, a, b)),
+                    _ => None,
+                }
+            } else {
+                fit.middle(pair, domains, &run, i)
+            };
+            if let Some(m) = middle {
                 run.insert(i + 1, m);
             }
         }
         // the new nodes next to a pole at an end place its coordinate along the edge
         run = at_poles(domains, run);
-        fit = Fit::new(pair, domains, &run, periodic)?;
+        fit = Fit::new(pair, domains, &run, periodic, exact_certified)?;
+        check_strict_t(&fit.t)?;
     }
     let deviation = fit.deviation(pair)?;
     out.curves_3d.push(bspline(3, &fit.x, &fit.dx, &fit.t)?);
@@ -1309,6 +1396,49 @@ fn touch(pair: &Pair<'_>, q: &CurvePoint, out: &mut SurfaceIntersection) -> Resu
     Ok(())
 }
 
+/// Fit guarded terminal equator runs without proximity joining or deduplication.
+/// The caller already split periodic seams and proved these are physical
+/// terminals; no isolated tiny run can be discarded by the general link scale.
+pub(crate) fn build_terminal_open(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    patches: [&Patch; 2],
+    runs: &[Vec<CurvePoint>],
+    terminal_midpoint: &TerminalMidpoint<'_>,
+    tol: f64,
+) -> Result<SurfaceIntersection, Error> {
+    let domains = Domains::of(patches)?;
+    let pair = Pair {
+        k,
+        surfaces,
+        domain: domains.domain,
+    };
+    let mut out = SurfaceIntersection::default();
+    for run in runs {
+        if run.len() < 2
+            || !run.windows(2).all(|p| match p {
+                [a, b] => norm(sub(b.p, a.p)) > 0.0,
+                _ => false,
+            })
+        {
+            return Err(Error::Unsupported("degenerate terminal equator run"));
+        }
+        let nodes = run.iter().map(Node::of).collect();
+        build_run(
+            &pair,
+            &domains,
+            nodes,
+            false,
+            CurveKind::Crossing,
+            false,
+            Some(terminal_midpoint),
+            tol,
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
 /// The intersection `ssi` found between `patches` (made from `surfaces` by
 /// [`crate::patch::patch`]) as solidcore's intersection curves. `link` is the distance
 /// (absolute) within which two points are one, and `tol` the deviation the spans are
@@ -1334,12 +1464,38 @@ pub fn build(
     };
     let mut out = SurfaceIntersection::default();
     for curve in &found.curves {
-        let pieces: Vec<Vec<Node>> = runs(&pair, curve, &domains, tol)
-            .into_iter()
-            .map(|run| dedup(pair.at_knots(&domains, at_poles(&domains, run)), link))
-            .flat_map(|run| at_corners(&run))
-            .filter(|run| run.len() > 1)
-            .collect();
+        let raw_runs = runs(&pair, curve, &domains, tol);
+        let pieces: Vec<Vec<Node>> = if curve.exact_certified {
+            let mut exact_pieces = Vec::new();
+            for run in raw_runs {
+                let nodes = dedup_exact_identical(pair.at_knots(&domains, at_poles(&domains, run)));
+                let mut produced = 0usize;
+                for piece in at_corners(&nodes) {
+                    if piece.len() > 1 {
+                        exact_pieces.push(piece);
+                        produced += 1;
+                    }
+                }
+                if produced == 0 {
+                    return Err(Error::Unsupported(
+                        "certified exact boundary run could not be represented",
+                    ));
+                }
+            }
+            if exact_pieces.is_empty() {
+                return Err(Error::Unsupported(
+                    "certified exact boundary curve could not be represented",
+                ));
+            }
+            exact_pieces
+        } else {
+            raw_runs
+                .into_iter()
+                .map(|run| dedup(pair.at_knots(&domains, at_poles(&domains, run)), link))
+                .flat_map(|run| at_corners(&run))
+                .filter(|run| run.len() > 1)
+                .collect()
+        };
         let periodic = curve.closed
             && pieces.len() == 1
             && pieces.first().is_some_and(|r| match (r.first(), r.last()) {
@@ -1347,7 +1503,17 @@ pub fn build(
                 _ => false,
             });
         for run in pieces {
-            build_run(&pair, &domains, run, periodic, curve.kind, tol, &mut out)?;
+            build_run(
+                &pair,
+                &domains,
+                run,
+                periodic,
+                curve.kind,
+                curve.exact_certified,
+                None,
+                tol,
+                &mut out,
+            )?;
         }
     }
     for q in &found.points {

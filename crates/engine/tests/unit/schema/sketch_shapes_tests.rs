@@ -132,7 +132,6 @@ fn strict_keeps_todays_errors() {
         ("sketch.circle.center", json!({"center": [0, 0], "radius": 1, "through": null})),
         ("sketch.circle.center", json!({"center": [0, 0], "radius": 1, "id": "a]"})),
         ("sketch.circle.two_point", json!({"p0": "l1.end", "p1": [1, 1]})),
-        ("sketch.circle.two_point", json!({"p0": [0, 0], "p1": ["1", 1]})),
         ("sketch.circle.two_point", json!({"p0": [0, 0], "p1": [0, 0]})),
         ("sketch.circle.three_point", json!({"p0": [0, 0], "p1": [1, 0], "p2": [2, 0]})),
         ("sketch.circle.three_point", json!({"p0": [0, 0], "p1": 5, "p2": [2, 3]})),
@@ -170,7 +169,6 @@ fn strict_keeps_todays_errors() {
         ("sketch.polygon.edge", json!({"p0": [0, 0], "p1": ["5", 0]})),
         ("sketch.slot.center_to_center", json!({"p1": [10, 0], "width": 4})),
         ("sketch.slot.center_to_center", json!({"p0": "l1.end", "p1": [10, 0], "width": 4})),
-        ("sketch.slot.center_to_center", json!({"p0": ["1", 0], "p1": [10, 0], "width": 4})),
         ("sketch.slot.center_to_center", json!({"p0": [0, 5], "p1": [10, 5]})),
         ("sketch.slot.center_to_center", json!({"p0": [0, 5], "p1": [10, 5], "width": 0})),
         ("sketch.slot.center_to_center", json!({"p0": [0, 5], "p1": [10, 5], "width": -2})),
@@ -220,7 +218,7 @@ fn replies_match_the_output_schema_and_forms_are_accepted() {
         ("sketch.arc.center_point", json!({"center": [0, 40], "start": [5, 40], "end": [0, 45]})),
         ("sketch.arc.center_point", json!({"center": [0, 50], "start": [5, 50], "end": [0, 55], "clockwise": true, "id": "arc_two"})),
         ("sketch.arc.center_point", json!({"center": [0, 60], "start": [5, 60], "sweep": 90})),
-        ("sketch.arc.center_point", json!({"center": [0, 70], "start": [5, 70], "sweep": -45, "end": [0, 75]})),
+        ("sketch.arc.center_point", json!({"center": [0, 70], "start": [5, 70], "sweep": -45})),
         ("sketch.slot.center_to_center", json!({"p0": [0, 100], "p1": [20, 100], "width": 6})),
         ("sketch.slot.center_to_center", json!({"p0": {"x": 0, "y": 120}, "p1": {"x": 20, "y": 120}, "width": 0.5, "connect": false})),
         ("sketch.slot.overall", json!({"p0": [0, 140], "p1": [20, 140], "width": 6})),
@@ -445,7 +443,7 @@ fn sorted_keys(v: &Value) -> Option<Vec<&str>> {
 /// not as one of too few (10 000 points read "a line needs 2 or more points").
 #[test]
 fn a_line_of_too_many_points_says_how_many() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
     let points: Vec<[f64; 2]> = (0..10_001).map(|i| [f64::from(i), 0.0]).collect();
     let e = s.execute("sketch.line", &json!({"points": points})).unwrap_err().to_string();
