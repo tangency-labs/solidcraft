@@ -2268,10 +2268,12 @@ pub struct OnFace<'s> {
 /// Not the fork's (solidcraft#32838): some of the edges may be curved (a slab whose end is an
 /// arc), where the straight ones alone decide the size. The programme over the straight edges
 /// bounds the depth of every point of a face that lies on the inner side of each of them, so
-/// where a point it finds deepest is clear of the curved edges' balls too, its depth is the
-/// face's. `None` where a curved edge is nearer at each such point, or where the face passes a
-/// straight edge's line by more than the fit margin (a disc on a narrow neck: the neck's sides
-/// say nothing of the disc).
+/// where a point it finds deepest lies on the face, clear of the curved edges' balls too, its
+/// depth is the face's. `None` where a curved edge is nearer at each such point, where each is off
+/// the face (in a deep notch, or past the arc of a short slab), where the straight edges' lines
+/// leave the face open (sides that part toward an arc: it is ever deeper that way,
+/// `lines_close`), or where the face passes a straight edge's line by more than the fit margin (a
+/// disc on a narrow neck: the neck's sides say nothing of the disc).
 ///
 /// # Errors
 ///
@@ -2316,8 +2318,8 @@ pub fn polygon_fit(
     }
     // t (ax x + ay y + b) is edge i's ball radius at (x, y)
     let mut lines: Vec<[f64; 4]> = Vec::new();
-    // the curved edges' blends, by index in `on`
-    let mut curved: Vec<usize> = Vec::new();
+    // the curved edges, each with its blend by index in `on`
+    let mut curved: Vec<(EdgeId, usize)> = Vec::new();
     for (&e, &(pa, pb)) in edges.iter().zip(&ends) {
         let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
         let half = curve.evaluate_point(k, edge::interval(target, e)?.evaluate(0.5))?;
@@ -2340,7 +2342,7 @@ pub fn polygon_fit(
             let Some(blend) = blend else {
                 return Ok(None);
             };
-            curved.push(blend);
+            curved.push((e, blend));
             continue;
         }
         // the in-plane unit normal of the line, toward the face's middle
@@ -2376,13 +2378,21 @@ pub fn polygon_fit(
         };
         lines.push([ax, ay, b, rho / d_in]);
     }
+    // with curved edges, the outline in the plane's frame as chords, each with whether its edge
+    // is curved
+    let mut outline: Vec<([f64; 2], [f64; 2], bool)> = Vec::new();
     if !curved.is_empty() {
         // the face on the inner side of every straight edge's line, to within the fit margin
         const SAMPLES: u32 = 32;
+        let mut reach: f64 = 0.0;
+        let mut tolerance: f64 = 0.0;
         for &e in &edges {
             let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
             let ivl = edge::interval(target, e)?;
             let margin = 1000.0 * edge::tolerance(target, e)?;
+            tolerance = tolerance.max(edge::tolerance(target, e)?);
+            let is_curved = curved.iter().any(|&(c, _)| c == e);
+            let mut last: Option<[f64; 2]> = None;
             for i in 0..=SAMPLES {
                 let t = f64::from(i) / f64::from(SAMPLES);
                 let p = curve.evaluate_point(k, ivl.evaluate(t))? - at;
@@ -2393,7 +2403,15 @@ pub fn polygon_fit(
                 {
                     return Ok(None);
                 }
+                if let Some(last) = last {
+                    outline.push((last, [px, py], is_curved));
+                }
+                last = Some([px, py]);
+                reach = reach.max((at + x * px + y * py).distance(middle));
             }
+        }
+        if !lines_close(&lines, 2.0 * reach, tolerance) {
+            return Ok(None);
         }
     }
     // max rho with rho <= t_i (a_i . q + b_i): the best vertex of the programme
@@ -2460,13 +2478,17 @@ pub fn polygon_fit(
     if curved.is_empty() {
         return Ok(Some(best));
     }
-    // the bound is the face's where a deepest point of it is as deep from the curved edges: none
-    // of their balls through that point is smaller
+    // the bound is the face's where a deepest point of it is on the face and as deep from the
+    // curved edges: none of their balls through that point is smaller. (A point off the face, on
+    // the far side of a curved edge, has no ball of that edge at all.)
     let least = best * (1.0 - 1.0e-9);
     for &[_, qx, qy] in vertices.iter().filter(|&&[rho, ..]| rho >= least) {
+        if !inside_outline(&outline, [qx, qy]) {
+            continue;
+        }
         let q = at + x * qx + y * qy;
         let mut clear = true;
-        for &i in &curved {
+        for &(_, i) in &curved {
             let Some(o) = on.get_mut(i) else {
                 return Ok(None);
             };
@@ -2480,6 +2502,51 @@ pub fn polygon_fit(
         }
     }
     Ok(None)
+}
+
+/// Whether the depth under `lines` ([`polygon_fit`]'s, `[ax, ay, b, t]` with `(ax, ay)` a unit
+/// normal into the face) has a greatest value: no direction leads away from all of them. That is
+/// where their normals leave no half plane empty: two opposed, to within `tolerance` over the
+/// face's width `reach`, or three that turn all the way round.
+fn lines_close(lines: &[[f64; 4]], reach: f64, tolerance: f64) -> bool {
+    let cross = |p: &[f64; 4], q: &[f64; 4]| p[0] * q[1] - p[1] * q[0];
+    let dot = |p: &[f64; 4], q: &[f64; 4]| p[0] * q[0] + p[1] * q[1];
+    lines.iter().any(|p| {
+        lines.iter().any(|q| {
+            let turn = cross(p, q);
+            if dot(p, q) < 0.0 && turn.abs() * reach <= tolerance {
+                return true;
+            }
+            turn > 0.0 && lines.iter().any(|r| cross(q, r) > 0.0 && cross(r, p) > 0.0)
+        })
+    })
+}
+
+/// Whether `q` lies inside the closed outline of `chords` (a chord's ends, and whether it is one
+/// of a curved edge), by the chords a ray from it crosses: an odd number, a hole's outline counted
+/// with the rest. `false` too where `q` is so near a curved edge's chord (in the circle on it)
+/// that it may lie between the chord and the curve.
+fn inside_outline(chords: &[([f64; 2], [f64; 2], bool)], q: [f64; 2]) -> bool {
+    // the ray in a skewed frame, so that a corner level with `q` in the plane's own (the middle
+    // of a slab's end) is not on it
+    const SKEW: f64 = 0.377;
+    let to = |p: [f64; 2]| {
+        let (u, v) = (p[0] - q[0], p[1] - q[1]);
+        [u, v + SKEW * u]
+    };
+    let mut inside = false;
+    for &(start, end, curved) in chords {
+        if curved
+            && (start[0] - q[0]) * (end[0] - q[0]) + (start[1] - q[1]) * (end[1] - q[1]) <= 0.0
+        {
+            return false;
+        }
+        let ([u0, v0], [u1, v1]) = (to(start), to(end));
+        if (v0 > 0.0) != (v1 > 0.0) && u0 + (u1 - u0) * (v0 / (v0 - v1)) > 0.0 {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 /// The circle-top fit of `CreateFilletBrep` after `FacesOutlastTheirBlends` for one

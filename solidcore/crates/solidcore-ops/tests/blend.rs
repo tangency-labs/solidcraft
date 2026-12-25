@@ -40397,6 +40397,78 @@ fn rounds_using_up_a_top_with_an_arc_past_the_half_circle_name_a_size_that_build
     }
 }
 
+/// Faces with an arc for an end that the size their straight edges alone give does not take whole
+/// as its limit (tangency-labs/solidcraft#32838).
+///
+/// A slab 1 x 6 with an end bulging by 1: its straight edges are 3 from the point `(-2, 3)`, past
+/// the arc, while the top is no deeper than 1 (half its 2 mm along the middle). Rounds and
+/// chamfers at 3 are past its limit and refused, the slab as it was.
+///
+/// Sides that part from a straight end 4 wide (x = 20) to an arc 16 wide (x = 0): the point as far
+/// from the end as from both sides is `d = 2 / tan((90 deg - atan 0.3) / 2)` = 2.68806 deep, but the
+/// top is deeper toward the arc. What a round of 2.6881 uses up is the end's edge, not the top, and
+/// the refusal says so and names a size that builds.
+#[test]
+fn a_top_with_an_arc_end_is_not_at_its_limit_off_the_face_or_where_its_sides_part() {
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let (b, top) = slab_with_an_arc_end(1.0, 6.0, 15.0, 1.0);
+        let before = volume(&b);
+        let refused = blend(&b, kind, &top, &[3.0], &[], Corners::Filled);
+        assert!(refused.is_err(), "{kind:?}: {refused:?}");
+        assert_eq!(b.counts().unwrap(), [6, 12, 8], "{kind:?}");
+        assert!(rel(volume(&b), before) < 1e-12, "{kind:?}");
+    }
+
+    // the arc from (0, 8) through (-3, 0) to (0, -8)
+    let radius = (64.0 + 9.0) / 6.0;
+    let centre = radius - 3.0;
+    let line = |start: [f64; 2], end: [f64; 2]| Curve::Line {
+        start: [start[0], start[1], 0.0],
+        end: [end[0], end[1], 0.0],
+    };
+    let profile = [
+        line([0.0, -8.0], [20.0, -2.0]),
+        line([20.0, -2.0], [20.0, 2.0]),
+        line([20.0, 2.0], [0.0, 8.0]),
+        Curve::Arc {
+            center: [centre, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [-centre / radius, 8.0 / radius, 0.0],
+            radius,
+            start: 0.0,
+            end: 2.0 * 8.0_f64.atan2(centre),
+        },
+    ];
+    let b = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        15.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let top = [
+        edge_at(&b, [10.0, -5.0, 15.0]),
+        edge_at(&b, [20.0, 0.0, 15.0]),
+        edge_at(&b, [10.0, 5.0, 15.0]),
+        edge_at(&b, [-3.0, 0.0, 15.0]),
+    ];
+    let refused = blend(&b, Blend::Round, &top, &[2.6881], &[], Corners::Filled);
+    let Err(Error::TooLarge {
+        size: named,
+        builds: true,
+        why: Some(solidcore_ops::RoomReason::CornersTakeWholeEdge),
+        ..
+    }) = refused
+    else {
+        panic!("{refused:?}")
+    };
+    assert!(named > 2.6 && named < 2.6881, "{named}");
+    blend(&b, Blend::Round, &top, &[named], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
 /// Two chamfers on a rib's top edges at half its width meet on one line, the top gone (a
 /// roof). A part per billion over that size is the same coincidence and builds the same roof;
 /// main refused it as the bands overlapping. Volume `L W H - L s^2`, two triangles `s^2 / 2`
