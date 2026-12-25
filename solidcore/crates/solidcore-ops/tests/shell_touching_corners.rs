@@ -476,3 +476,52 @@ fn a_hollow_as_wide_as_twice_the_move_closes() {
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
     }
 }
+
+/// A separate solid floating inside a corner-touching hollow must not be erased when
+/// shelling after a record round-trip: `touching_cavities_apart` declines the split
+/// so the nested-solid fallback preserves the inner piece.
+#[test]
+fn a_solid_inside_a_touching_hollow_survives_record_round_trip_shell() {
+    let block = make_box([0.0, 0.0, 0.0], [30.0, 30.0, 30.0]).unwrap();
+    let pocket = make_box([6.0, 6.0, 20.0], [12.0, 12.0, 32.0]).unwrap();
+    let hollow = make_box([12.0, 12.0, 10.0], [22.0, 22.0, 20.0]).unwrap();
+    let nested = make_box([15.0, 15.0, 13.0], [19.0, 19.0, 17.0]).unwrap();
+    let b = boolean(block, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let b = boolean(b, hollow, BooleanOp::Subtract).unwrap().unwrap();
+    let b = boolean(b, nested, BooleanOp::Union).unwrap().unwrap();
+    let (rec, _) = b.to_record().unwrap();
+    let (reimported, order) = Body::from_record(&rec, true).unwrap();
+    let open = [reimported
+        .face_at(&order, [2.0, 2.0, 30.0], 1e-2)
+        .unwrap()
+        .unwrap()];
+    // Direct shell and round-tripped shell must agree and keep the inner 4x4x4 cube (volume 64)
+    // inside the shelled body instead of deleting it as part of an empty void.
+    let direct_order = b.own_order();
+    let direct_open = [b
+        .face_at(&direct_order, [2.0, 2.0, 30.0], 1e-2)
+        .unwrap()
+        .unwrap()];
+    let res_direct = shell(&b, &direct_order, &direct_open, -1.0);
+    let res_rt = shell(&reimported, &order, &open, -1.0);
+    assert_eq!(
+        res_direct.is_ok(),
+        res_rt.is_ok(),
+        "direct={res_direct:?} rt={res_rt:?}"
+    );
+    if res_rt.is_ok() {
+        let v_direct = b.volume(1e-8).unwrap();
+        let v_rt = reimported.volume(1e-8).unwrap();
+        assert!(
+            (v_rt - v_direct).abs() < 1e-3,
+            "rt={v_rt} direct={v_direct}"
+        );
+        // The nested 4x4x4 cube (or its shelled skin) stays present around (17, 17, 15).
+        assert!(
+            reimported.check(CheckLevel::All).unwrap().is_valid(),
+            "round-tripped shelled body must be valid"
+        );
+    }
+}

@@ -27,18 +27,21 @@ use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::mass::enclosure::{faces_volume_sign, VolumeSign};
 use crate::topology::brep::p1::edges;
-use crate::topology::shell::{region_post_insert_shell, shell_move_faceuses, ShellType};
+use crate::topology::shell::{
+    is_inner_shell_of, region_post_insert_shell, shell_move_faceuses, ShellType, SM_FALSE,
+};
 use crate::topology::{edge, Brep, FaceId, FaceuseId, Region, Shell, ShellId};
 
 /// A copy of `b`, its ids kept, with every closed hollow that the infinite region's shells hold
 /// in a void region of its own ([module](self)); `None` for a body without one, and for one
 /// whose split shells do not each have exactly one proved outer part (as when two solids
-/// touch at a point) and proved hollows for the rest.
+/// touch at a point) and proved hollows for the rest, or where another solid lies inside an
+/// extracted hollow.
 ///
 /// # Errors
 ///
 /// Those of the copy and the topology walk; a defect or cancellation of a volume's sign.
-pub fn touching_cavities_apart(k: &Kernel, b: &Brep) -> Result<Option<Brep>> {
+pub fn touching_cavities_apart(k: &mut Kernel, b: &Brep) -> Result<Option<Brep>> {
     let parts = outside_parts(b)?;
     if parts.is_empty() {
         return Ok(None);
@@ -62,6 +65,7 @@ pub fn touching_cavities_apart(k: &Kernel, b: &Brep) -> Result<Option<Brep>> {
             return Ok(None);
         }
     }
+    let mut extracted = Vec::with_capacity(hollows.len());
     for part in hollows {
         let region = copy.add_region_record(Region::new())?;
         copy.region_mut(region)?.set_is_void(1);
@@ -72,8 +76,30 @@ pub fn touching_cavities_apart(k: &Kernel, b: &Brep) -> Result<Option<Brep>> {
         region_post_insert_shell(&mut copy, region, shell)?;
         let uses: Vec<FaceuseId> = part.uses.iter().map(|&(_, fu)| fu).collect();
         shell_move_faceuses(&mut copy, part.shell, shell, &uses)?;
+        extracted.push((part.shell, shell));
     }
     copy.refresh_cached_topology();
+    // If another separate solid lies inside an extracted hollow, record round-tripping
+    // left that solid's outside shell in the infinite region instead of the hollow's void.
+    // Decline the split so callers keep their nested-solid fallback instead of treating
+    // the hollow as an empty void and erasing the enclosed piece.
+    if let Some(outside) = copy.infinite_region() {
+        let remaining = copy.region(outside)?.shells.clone();
+        if remaining.len() > 1 {
+            for &(owner_shell, hollow_shell) in &extracted {
+                for &other in &remaining {
+                    if other == owner_shell {
+                        continue;
+                    }
+                    match is_inner_shell_of(k, &mut copy, other, Some(hollow_shell)) {
+                        Ok(SM_FALSE) => {}
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Ok(_) | Err(_) => return Ok(None),
+                    }
+                }
+            }
+        }
+    }
     Ok(Some(copy))
 }
 
