@@ -16058,6 +16058,7 @@ fn a_post_barely_proud_of_a_blocks_side_shells() {
 /// The volume is the block's under its mean height and the post's over it, less the inset's:
 /// the top's offset lies its distance over the slope's cosine below it.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_post_barely_proud_under_a_sloping_top_still_shells() {
     use crate::sweep::{extrude, Curve, DraftCorner};
     all_fixes();
