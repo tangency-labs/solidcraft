@@ -2015,16 +2015,11 @@ fn solve(
     }
     let fairing = stations.iter().map(Station::order).max().unwrap_or(1).max(1) + 1;
     let energy: Vec<Vec<(usize, usize, f64)>> = quilt.patches.iter().map(|p| energy(p, fairing)).collect::<SplineResult<_>>()?;
-    let own = energy
-        .iter()
-        .enumerate()
-        .flat_map(|(p, e)| e.iter().filter(move |(x, y, _)| x == y).map(move |(x, _, e)| (p, *x, *e)))
-        .filter(|(p, x, _)| quilt.terms(*p, *x).is_some())
-        .map(|(_, _, e)| 3.0 * e);
+    let own = own_energies(&quilt, &energy);
     // The energy the fairing's weight is a share of, over the three coordinates.
     let energy_scale = match weigh.0 {
-        Weigh::Sum | Weigh::Refined => own.sum::<f64>(),
-        Weigh::Typical(times) => match solidcore_nurbs::form_fill::typical_energy(own.collect()) {
+        Weigh::Sum | Weigh::Refined => own.iter().sum::<f64>(),
+        Weigh::Typical(times) => match solidcore_nurbs::form_fill::typical_energy(own) {
             Some(typical) => typical / times,
             None => return invalid("no narrow spans to weigh apart"),
         },
@@ -2285,6 +2280,13 @@ fn gram(s: &Space, m: usize) -> SplineResult<Vec<Vec<Vec<f64>>>> {
         }
     }
     Ok(g)
+}
+
+/// The energy each free control point has by itself, over the three coordinates: the diagonal of
+/// the patches' `energy`.
+fn own_energies(quilt: &Quilt, energy: &[Vec<(usize, usize, f64)>]) -> Vec<f64> {
+    let entries = energy.iter().enumerate().flat_map(|(p, e)| e.iter().map(move |entry| (p, entry)));
+    entries.filter(|(p, (x, y, _))| x == y && quilt.terms(*p, *x).is_some()).map(|(_, (_, _, e))| 3.0 * e).collect()
 }
 
 /// The free points minimising the weighted rows' squares plus a vanishing multiple of the
@@ -2637,7 +2639,8 @@ fn joined(quilt: &Quilt, moved: &mut std::collections::BTreeMap<usize, Vec3>, fa
         patch.net.fill(Vec3::ZERO);
     }
     let energy: Vec<Vec<(usize, usize, f64)>> = change.patches.iter().map(|p| energy(p, fairing)).collect::<SplineResult<_>>()?;
-    let by = least_squares(&change, &rows, &energy, JOIN_FAIRING, Vec3::ZERO)?;
+    let sum = own_energies(&change, &energy).iter().sum::<f64>();
+    let by = least_squares(&change, &rows, &energy, sum, JOIN_FAIRING, Vec3::ZERO, (Weigh::Sum, &std::cell::Cell::new(0.0)))?;
     for (v, d) in moved.values_mut().zip(by) {
         *v += d;
     }
