@@ -6,7 +6,7 @@
 //! over the kernel's body. Moved unchanged from solidcore's adapter (`step_in`),
 //! which re-exports them; reading a file and checking its parts stay the kernel's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -254,6 +254,9 @@ pub struct StepImport<B, C> {
     pub warnings: Vec<String>,
     /// The same, by kind and part, with what came in of the file's parts: for a summary in words.
     pub report: ImportReport<C>,
+    /// The shapes of each part the file gives several of, with those it names as alternatives
+    /// left out; empty for a file that names none.
+    pub representations: Vec<PartShape>,
     /// FILE_SCHEMA (e.g. `AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`, `AP242_…`).
     pub schema: String,
     /// FILE_NAME originating system.
@@ -276,6 +279,49 @@ pub struct StepImport<B, C> {
     pub time_stamp: String,
     /// FILE_NAME authorization.
     pub authorization: String,
+}
+
+impl<B, C> StepImport<B, C> {
+    /// Whether `saved`, the product tree a design kept of an earlier import of this file, holds a
+    /// shape this import leaves out as an alternative: a design made before alternatives were read
+    /// has a body for each shape, and keeps them. A tree from before [`StepNode::items`] tells
+    /// only by its number of bodies, and a design that kept no tree is older still.
+    pub fn leaves_out_a_shape_of(&self, saved: &[StepNode]) -> bool {
+        fn nodes(tree: &[StepNode]) -> Vec<&StepNode> {
+            let mut out: Vec<&StepNode> = tree.iter().collect();
+            let mut at = 0;
+            while let Some(node) = out.get(at) {
+                out.extend(&node.children);
+                at += 1;
+            }
+            out
+        }
+        let left_out: BTreeSet<u64> = self.representations.iter().filter(|s| !s.used).flat_map(|s| s.items.iter().copied()).collect();
+        if left_out.is_empty() {
+            return false;
+        }
+        let saved = nodes(saved);
+        if saved.iter().any(|n| n.items.len() != n.bodies.len()) {
+            let count = |nodes: &[&StepNode]| nodes.iter().map(|n| n.bodies.len()).sum::<usize>();
+            return count(&saved) > count(&nodes(&self.tree));
+        }
+        saved.is_empty() || saved.iter().flat_map(|n| &n.items).any(|item| left_out.contains(item))
+    }
+}
+
+/// One shape of a part the file gives several shapes of, such as its exact solid and a mesh of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartShape {
+    /// The part's name in the file.
+    pub part: String,
+    /// The shape's own name in the file (`LOD_1`); empty when it has none.
+    pub name: String,
+    /// It holds triangles only, no exact geometry.
+    pub tessellated: bool,
+    /// The part's bodies were read from it; `false`: it was left out.
+    pub used: bool,
+    /// The STEP items its bodies are read from.
+    pub items: Vec<u64>,
 }
 
 /// A body read from a STEP file. `B` is the kernel's body.

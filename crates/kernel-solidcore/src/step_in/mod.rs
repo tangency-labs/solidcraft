@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use solidcore_step::read::R;
-use solidcore_step::tessellated;
+use solidcore_step::{alternative, tessellated};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -31,7 +31,7 @@ pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
 /// solidcore names them too.
 pub use solidcraft_kernel_api::import::{
-    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
+    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, PartShape, StepMetadata, StepNode,
 };
 pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
@@ -68,6 +68,8 @@ fn declared_open(ex: &Exchange, item: u64) -> bool {
 pub use solidcraft_kernel_api::import_records::{MAX_ASSEMBLY_DEPTH, MAX_BODIES, MAX_VISITS};
 /// Most planned solids converted in one go (bounds the geometry held at once).
 const MAX_WINDOW: usize = 64;
+/// Representations and items looked at, in all, for parts that came in as exact and mesh bodies.
+const MAX_NOTE_WORK: usize = 1 << 22;
 /// Work limit for the extra representation walks used to find template products and
 /// items that are converted exactly once. On reaching it, use the ordinary import walk.
 const MAX_CLOSURE_WORK: usize = 1 << 16;
@@ -320,6 +322,11 @@ fn dress(paints: &checks::Paints, body: Body, item: u64, face_origin: &[u64]) ->
     dress_with(&paints.colors, &paints.color_names, &paints.opacity, body, item, face_origin)
 }
 
+/// Whether any of `shape`'s items is one of `read`.
+fn came_in(shape: &alternative::Shape, read: &HashSet<u64>) -> bool {
+    shape.items.iter().any(|item| read.contains(item))
+}
+
 struct MappedItem {
     rep: u64,
     origin: u64,
@@ -403,6 +410,9 @@ struct Reader {
     /// solid is converted and none of them gave a body, the triangles come in after all
     /// ([`Reader::plan_fallbacks`]).
     shown_exactly: HashMap<u64, Vec<u64>>,
+    /// The parts the file gives alternative shapes of. The items of the shapes left out are in
+    /// `shown_exactly`, each with its part's definition, which stands for the part's other shapes.
+    alternatives: Vec<alternative::Part>,
     /// The planned solid each one planned again stands for: its body goes in that one's place.
     again: HashMap<usize, usize>,
     /// Items the file converts exactly once (see `index`): keeping their parts would hold a
@@ -471,6 +481,9 @@ struct Reader {
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities as closed surface bodies (`true`)
     /// rather than legacy solids (`false`, for designs saved before #35269).
     pub(super) closed_surface_models: bool,
+    /// Read every shape of a part as bodies, those the file names as alternatives too
+    /// ([`step_import_of_design`]).
+    every_shape: bool,
 }
 
 impl Reader {
@@ -500,6 +513,7 @@ impl Reader {
             walk_owner: None,
             unreadable: HashMap::new(),
             shown_exactly: HashMap::new(),
+            alternatives: Vec::new(),
             again: HashMap::new(),
             once: HashSet::new(),
             shown: HashMap::new(),
@@ -530,6 +544,7 @@ impl Reader {
             read_parts: Vec::new(),
             bodies_cut: false,
             closed_surface_models: true,
+            every_shape: false,
         }
     }
 
@@ -690,6 +705,14 @@ impl Reader {
         }
         self.solid_items = solid_items;
         self.shown_exactly = tessellated::shown_exactly(ex, &faced, item_reps.keys().copied()).into_iter().collect();
+        if !self.every_shape {
+            self.alternatives = alternative::read(ex);
+        }
+        for part in &self.alternatives {
+            for item in &part.left_out {
+                self.shown_exactly.entry(*item).or_default().push(part.definition);
+            }
+        }
         self.unreadable.extend(self.shown_exactly.keys().map(|item| (*item, None)));
         // An INVISIBILITY record names styled items, representations or layers; a representation
         // hides every item it lists, including the representations it is linked to, and a layer
@@ -1147,15 +1170,19 @@ impl Reader {
         if !(2..=limit).contains(&roots.len()) || !self.children.is_empty() {
             return HashSet::new();
         }
+        let unused: HashSet<u64> =
+            self.alternatives.iter().flat_map(|p| &p.shapes).filter(|s| !s.used).flat_map(|s| s.representations.iter().copied()).collect();
         let mut products = Vec::new();
         let mut work = roots.len();
         for &pd in roots {
             let Some(reps) = self.pd_reps.get(&pd).filter(|reps| !reps.is_empty()) else { continue };
-            let shapes = self.rep_closure(reps);
+            let mut shapes = self.rep_closure(reps);
             work += shapes.len();
             if work > limit {
                 return HashSet::new();
             }
+            // A mapping places the shape in use: the part's alternatives are not mapped.
+            shapes.retain(|rep| !unused.contains(rep));
             products.push((pd, shapes));
         }
         let Some(sources) = self.mapped_shapes(products.iter().flat_map(|(_, shapes)| shapes.iter().copied()), &mut work) else {
@@ -1303,27 +1330,104 @@ impl Reader {
         self.convert_window(single, None)
     }
 
+    /// The items a body was read from.
+    fn read_items(&self) -> HashSet<u64> {
+        self.bodies.iter().map(|b| b.source_item).collect()
+    }
+
     /// Plan the tessellations whose exact body gave none, each instance of them again: the
-    /// triangles are then all there is of the part. Whether there is any; only once for each.
+    /// triangles are then all there is of the part. So is the next best of a part's shapes where
+    /// the one before it gave no body. Whether there is any; only once for each.
     fn plan_fallbacks(&mut self) -> bool {
-        let read: HashSet<u64> = self.bodies.iter().map(|b| b.source_item).collect();
-        let lost: HashSet<u64> =
-            self.shown_exactly.iter().filter(|(_, by)| !by.iter().any(|item| read.contains(item))).map(|(item, _)| *item).collect();
-        self.shown_exactly.retain(|item, _| !lost.contains(item));
-        self.unreadable.retain(|item, _| !lost.contains(item));
-        let again: Vec<(usize, Planned)> = self
-            .plan
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| lost.contains(&p.item))
-            .map(|(i, p)| (i, Planned { item: p.item, units: p.units, batch: p.batch }))
-            .collect();
-        let any = !again.is_empty();
-        for (i, planned) in again {
-            self.again.insert(self.plan.len(), i);
-            self.plan.push(planned);
+        loop {
+            let mut read = self.read_items();
+            let shown: Vec<u64> = self.alternatives.iter().filter(|p| p.shapes.iter().any(|s| came_in(s, &read))).map(|p| p.definition).collect();
+            read.extend(shown);
+            let mut lost: HashSet<u64> =
+                self.shown_exactly.iter().filter(|(_, by)| !by.iter().any(|item| read.contains(item))).map(|(item, _)| *item).collect();
+            for part in &self.alternatives {
+                let Some(at) = part.shapes.iter().position(|s| came_in(s, &lost)) else { continue };
+                let next: HashSet<u64> = part.shapes.iter().skip(at).take(1).flat_map(|s| s.items.iter().copied()).collect();
+                for item in part.shapes.iter().skip(at + 1).flat_map(|s| &s.items).filter(|item| !next.contains(item)) {
+                    lost.remove(item);
+                }
+            }
+            if lost.is_empty() {
+                return false;
+            }
+            self.shown_exactly.retain(|item, _| !lost.contains(item));
+            self.unreadable.retain(|item, _| !lost.contains(item));
+            let again: Vec<(usize, Planned)> = self
+                .plan
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| lost.contains(&p.item))
+                .map(|(i, p)| (i, Planned { item: p.item, units: p.units, batch: p.batch }))
+                .collect();
+            let any = !again.is_empty();
+            for (i, planned) in again {
+                self.again.insert(self.plan.len(), i);
+                self.plan.push(planned);
+            }
+            if any {
+                return true;
+            }
         }
-        any
+    }
+
+    /// The shapes of each part the file gives alternatives of, and which came in. `selected`: only
+    /// one body occurrence was read, so only the part it is of is told.
+    fn representations(&self, selected: bool) -> Vec<PartShape> {
+        let read = self.read_items();
+        let parts = self.alternatives.iter().filter(|p| !selected || p.shapes.iter().any(|s| came_in(s, &read)));
+        parts
+            .flat_map(|p| p.shapes.iter().map(|s| (self.product_name(p.definition), s)))
+            .map(|(part, s)| PartShape { part, name: s.name.clone(), tessellated: s.tessellated, used: came_in(s, &read), items: s.items.clone() })
+            .collect()
+    }
+
+    /// Say where a part's exact shape came in though the file calls a mesh its main one, and where
+    /// a part came in as closed exact and mesh bodies that nothing in the file says are the same
+    /// shape. Such a part may be made of both, so both stay.
+    fn note_shapes(&mut self) {
+        let read = self.read_items();
+        let mut notes = Vec::new();
+        for part in &self.alternatives {
+            let exact = part.shapes.iter().any(|s| s.alternative && !s.tessellated && came_in(s, &read));
+            let mesh = part.shapes.iter().any(|s| !s.alternative && s.tessellated && !came_in(s, &read));
+            if exact && mesh {
+                let name = self.product_name(part.definition);
+                notes.push(format!(
+                    "part '{name}': the file gives a mesh as its main shape and an exact shape as an alternative; the exact shape was imported"
+                ));
+            }
+        }
+        // A mesh in the place of an exact body that could not be read is not one more.
+        let in_place: HashSet<u64> = self.again.keys().filter_map(|i| self.plan.get(*i)).map(|p| p.item).collect();
+        let (meshes, exact): (HashSet<u64>, HashSet<u64>) =
+            self.bodies.iter().filter(|b| b.closed).map(|b| b.source_item).partition(|item| self.ex.get(*item).is_some_and(tessellated::is_item));
+        if meshes.iter().any(|item| !in_place.contains(item)) && !exact.is_empty() {
+            let mut parts: Vec<(&u64, &Vec<u64>)> =
+                self.pd_reps.iter().filter(|(pd, _)| self.ex.get(**pd).is_some_and(|e| e.name() == "PRODUCT_DEFINITION")).collect();
+            parts.sort();
+            let mut work = 0;
+            for (pd, reps) in parts {
+                let reps = self.rep_closure(reps);
+                let items: Vec<u64> = reps.iter().filter_map(|r| self.reps.get(r)).flat_map(|(items, _)| items.iter().copied()).collect();
+                work += reps.len() + items.len();
+                if work > MAX_NOTE_WORK {
+                    break;
+                }
+                let is_exact = |item: &u64| solidcore_step::topology::items(&self.ex, *item).iter().any(|i| exact.contains(i));
+                if items.iter().any(|item| meshes.contains(item) && !in_place.contains(item)) && items.iter().any(is_exact) {
+                    let name = self.product_name(*pd);
+                    notes.push(format!("part '{name}' came in as an exact body and a mesh body, and both count towards its mass; if they show the same shape, delete one of them"));
+                }
+            }
+        }
+        for note in notes {
+            self.warn(note);
+        }
     }
 
     fn convert_window(&mut self, single: bool, mut queue: Option<&mut parallel::Queue>) -> bool {
@@ -2270,7 +2374,44 @@ pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Re
 /// entities stay closed surface bodies (`closed_surface_models == true`) or keep the legacy solid
 /// reading (`false`, for designs saved before #35269).
 pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_with_workers(text, parallel::workers(), body_index, closed_surface_models)
+    step_import_selection_with_workers(text, parallel::workers(), body_index, ReadMode { closed_surface_models, ..ReadMode::default() })
+}
+
+/// The STEP text a design keeps, read as the design was made from it: `saved` is the product tree
+/// it kept of its import. A design made before the reader knew alternative shapes has a body for
+/// each shape of a part, and gets them all again; any other read is
+/// [`step_import_selection_shared_mode`]'s. `workers`: at most so many threads (`None`: as many as
+/// there are).
+pub fn step_import_of_design(
+    text: &str,
+    workers: Option<usize>,
+    body_index: Option<usize>,
+    closed_surface_models: bool,
+    saved: &[StepNode],
+) -> Result<std::sync::Arc<StepImport>> {
+    let workers = workers.unwrap_or_else(parallel::workers);
+    let mode = ReadMode { closed_surface_models, every_shape: false };
+    let imp = step_import_selection_with_workers(text, workers, body_index, mode)?;
+    // A body the design selected is read whichever shape it is of.
+    if body_index.is_some() || !imp.leaves_out_a_shape_of(saved) {
+        return Ok(imp);
+    }
+    step_import_selection_with_workers(text, workers, None, ReadMode { every_shape: true, ..mode })
+}
+
+/// What a read takes for bodies, where designs hold what an earlier reader took.
+#[derive(Clone, Copy)]
+struct ReadMode {
+    /// [`Reader::closed_surface_models`].
+    closed_surface_models: bool,
+    /// [`Reader::every_shape`].
+    every_shape: bool,
+}
+
+impl Default for ReadMode {
+    fn default() -> Self {
+        Self { closed_surface_models: true, every_shape: false }
+    }
 }
 
 /// [`step_import_shared`] with at most `workers` inner worker threads for solid conversion and
@@ -2284,7 +2425,7 @@ pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<std
 /// entities stay closed surface bodies (`closed_surface_models == true`) or keep the legacy solid
 /// reading (`false`, for designs saved before #35269).
 pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, closed_surface_models: bool) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_with_workers(text, workers, None, closed_surface_models)
+    step_import_selection_with_workers(text, workers, None, ReadMode { closed_surface_models, ..ReadMode::default() })
 }
 
 /// A cache-hit import refreshed to the time stamp of the file being read now: the geometry is
@@ -2324,21 +2465,16 @@ fn pinned_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn step_import_selection_with_workers(
-    text: &str,
-    workers: usize,
-    body_index: Option<usize>,
-    closed_surface_models: bool,
-) -> Result<std::sync::Arc<StepImport>> {
+fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Option<usize>, mode: ReadMode) -> Result<std::sync::Arc<StepImport>> {
     let pinned = pinned_text(text);
-    let (key, heal) = (text_key_mode(pinned.as_ref(), body_index, closed_surface_models), crate::heals_tolerance_defects());
+    let (key, heal) = (text_key_mode(pinned.as_ref(), body_index, mode), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
         return Ok(with_file_time_stamp(imp, text));
     }
     let _span = solidcraft_profile::span("import", "step.import");
     // The same bytes read under the same settings by this build before, checked: taken as kept
     // ([`store`]), not read again.
-    let stored = store::find(pinned.as_ref(), body_index, heal, closed_surface_models);
+    let stored = store::find(pinned.as_ref(), body_index, heal, mode);
     // The pinned copy is for the keys alone: let go of it before the file is read.
     drop(pinned);
     if let Some((store, stored_key)) = &stored
@@ -2348,16 +2484,7 @@ fn step_import_selection_with_workers(
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    LiveReading::with_selection_mode_options(
-        text,
-        workers.max(1),
-        cfg!(target_arch = "wasm32"),
-        body_index,
-        Some(key),
-        stored,
-        closed_surface_models,
-    )?
-    .finish_shared()
+    LiveReading::with_selection_mode_options(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored, mode)?.finish_shared()
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -2367,17 +2494,20 @@ fn recent(key: ImportKey, heal: bool) -> Option<Arc<StepImport>> {
 
 /// The cache key of a STEP text and selection: a whole read and a selected one are apart.
 fn text_key(text: &str, body_index: Option<usize>) -> ImportKey {
-    text_key_mode(text, body_index, true)
+    text_key_mode(text, body_index, ReadMode::default())
 }
 
-/// The cache key of a STEP text, selection, and closed-surface-model mode: a whole read, a
-/// selected one, and a legacy solid read are kept apart.
-fn text_key_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> ImportKey {
+/// The cache key of a STEP text, selection, and mode: a whole read, a selected one, a legacy
+/// solid read, and one of every shape are kept apart.
+fn text_key_mode(text: &str, body_index: Option<usize>, mode: ReadMode) -> ImportKey {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    if !closed_surface_models {
+    if !mode.closed_surface_models {
         "legacy-closed-surface-solid".hash(&mut h);
+    }
+    if mode.every_shape {
+        "every-shape".hash(&mut h);
     }
     (h.finish(), text.len(), body_index)
 }
@@ -2478,7 +2608,7 @@ pub fn step_import(text: &str) -> Result<StepImport> {
 fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
     let heal = crate::heals_tolerance_defects();
-    let stored = store::find(text, None, heal, true);
+    let stored = store::find(text, None, heal, ReadMode::default());
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
@@ -2555,7 +2685,7 @@ impl StepReading {
         if let Some(imp) = recent(key, heal) {
             return Ok(StepReading { state: ReadingState::Cached(with_file_time_stamp(imp, text)) });
         }
-        let stored = store::find(pinned.as_ref(), body_index, heal, true);
+        let stored = store::find(pinned.as_ref(), body_index, heal, ReadMode::default());
         // The pinned copy is for the keys alone: let go of it before the file is read.
         drop(pinned);
         if let Some((store, stored_key)) = &stored
@@ -2622,7 +2752,7 @@ impl LiveReading {
         key: Option<ImportKey>,
         stored: Option<(Arc<dyn ImportStore>, String)>,
     ) -> Result<LiveReading> {
-        Self::with_selection_mode_options(text, workers, single, body_index, key, stored, true)
+        Self::with_selection_mode_options(text, workers, single, body_index, key, stored, ReadMode::default())
     }
 
     fn with_selection_mode_options(
@@ -2632,7 +2762,7 @@ impl LiveReading {
         body_index: Option<usize>,
         key: Option<ImportKey>,
         stored: Option<(Arc<dyn ImportStore>, String)>,
-        closed_surface_models: bool,
+        mode: ReadMode,
     ) -> Result<LiveReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
         let watch = crate::watch::current();
@@ -2644,7 +2774,7 @@ impl LiveReading {
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
-        rd.closed_surface_models = closed_surface_models;
+        (rd.closed_surface_models, rd.every_shape) = (mode.closed_surface_models, mode.every_shape);
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
         // The figures the file states for its parts are about whole parts: a read of one body
@@ -2676,12 +2806,15 @@ impl LiveReading {
         for pd in roots.into_iter().filter(|pd| !templates.contains(pd)) {
             tree.push(rd.node(pd, identity, identity, &[], None, 0, &mut Vec::new()));
         }
+        // The alternatives of a template left out above stay out with it.
+        let unplaced: HashSet<u64> =
+            rd.alternatives.iter().filter(|p| templates.contains(&p.definition)).flat_map(|p| p.left_out.iter().copied()).collect();
         // Solids outside any product structure (bare geometry files).
         let mut loose: Vec<u64> = rd
             .reps
             .iter()
             .flat_map(|(r, (items, _))| items.iter().map(move |i| (*r, *i)))
-            .filter(|(_, i)| !rd.used_items.contains(i))
+            .filter(|(_, i)| !rd.used_items.contains(i) && !unplaced.contains(i))
             .filter(|(_, i)| ex.get(*i).is_some_and(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e)))
             .map(|(r, _)| r)
             .collect();
@@ -2830,6 +2963,8 @@ impl LiveReading {
             rd.remap_node(n);
         }
         rd.check_stated();
+        rd.note_shapes();
+        let representations = rd.representations(self.body_index.is_some());
         // A product whose only solid failed stays, so the tree still says where that solid was.
         tree.retain(|n| !n.bodies.is_empty() || !n.left_out.is_empty() || !n.children.is_empty());
         let ex = rd.ex.clone();
@@ -2904,6 +3039,7 @@ impl LiveReading {
             tree,
             warnings,
             report,
+            representations,
             schema: ex.schemas.join(", "),
             system: ex.originating_system.clone(),
             preprocessor: ex.preprocessor.clone(),

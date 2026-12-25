@@ -942,3 +942,110 @@ fn a_bar_with_tiny_rounds_saved_open_by_0_70_0_becomes_a_solid() {
     let got = bar["volume_mm3"].as_f64().unwrap();
     assert!((got - volume).abs() < 1e-8, "{got} against {volume}");
 }
+
+/// The mesh of a 10 mm cube as triangles, a shape `LOD_1` of the part whose exact shape `text`
+/// holds, its ids from #9000 on; with `named`, the file names it an alternative of that shape.
+fn with_cube_mesh(text: &str, named: bool) -> String {
+    let ids = |line: &str| -> Vec<u64> {
+        line.split('#').skip(1).map(|t| t.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()).collect()
+    };
+    let rep = ids(text.lines().find(|l| l.contains("=ADVANCED_BREP_SHAPE_REPRESENTATION(")).unwrap());
+    let given = text.lines().filter(|l| l.contains("SHAPE_DEFINITION_REPRESENTATION(") && !l.contains("CONTEXT_DEPENDENT")).map(ids);
+    let shape = given.into_iter().find(|i| i[2] == rep[0]).unwrap()[1];
+    let context = rep.last().unwrap();
+    let points = "(0.,0.,0.),(10.,0.,0.),(10.,10.,0.),(0.,10.,0.),(0.,0.,10.),(10.,0.,10.),(10.,10.,10.),(0.,10.,10.)";
+    let triangles = "(1,3,2),(1,4,3),(5,6,7),(5,7,8),(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,4,8),(3,8,7),(4,1,5),(4,5,8)";
+    let name = if named { "#9005=NAME_ATTRIBUTE('alternative shape representation',#9004);\n" } else { "" };
+    let mesh = format!(
+        "#9000=COORDINATES_LIST('',8,({points}));\n#9001=TRIANGULATED_FACE('',#9000,8,(),$,(),({triangles}));\n#9002=TESSELLATED_SOLID('',(#9001),$);\n\
+         #9003=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#9002),#{context});\n#9004=SHAPE_DEFINITION_REPRESENTATION(#{shape},#9003);\n{name}"
+    );
+    let end = text.rfind("ENDSEC;").unwrap();
+    format!("{}{mesh}{}", &text[..end], &text[end..])
+}
+
+/// The bodies' number, their volume in mm³ and their mass in g.
+fn weighed(s: &mut Session) -> (usize, f64, f64) {
+    let m = run(s, "inspect.measure", json!({}));
+    (m["bodies"].as_array().unwrap().len(), m["total"]["volume_mm3"].as_f64().unwrap(), m["total"]["mass_g"].as_f64().unwrap())
+}
+
+/// #36644: a 10 mm cube given as an exact solid and as a mesh the file names an alternative of it
+/// weighs what the cube alone weighs, and the reply lists both shapes. Without the name both come
+/// in and a warning says that both count.
+#[test]
+fn a_part_with_an_alternative_mesh_weighs_once() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-shapes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], "Cube").unwrap();
+    let listed =
+        json!([{"part": "Cube", "kind": "exact", "status": "used"}, {"part": "Cube", "name": "LOD_1", "kind": "tessellated", "status": "left_out"}]);
+    let path = dir.join("cube.step").to_string_lossy().to_string();
+    let mut alone = 0.0;
+    for (text, bodies, representations) in
+        [(exact.clone(), 1, Value::Null), (with_cube_mesh(&exact, true), 1, listed), (with_cube_mesh(&exact, false), 2, Value::Null)]
+    {
+        std::fs::write(&path, text).unwrap();
+        for command in ["file.insert_step", "doc.open"] {
+            let mut s = Session::default();
+            let reply = run(&mut s, command, json!({"path": path}));
+            assert_eq!(reply["representations"], representations, "{command}: {reply}");
+            let warned = reply["warnings"].to_string().contains("came in as an exact body and a mesh body, and both count towards its mass");
+            assert_eq!(warned, bodies == 2, "{command}: {reply}");
+            let (count, volume, mass) = weighed(&mut s);
+            if alone == 0.0 {
+                alone = mass;
+            }
+            println!("{command}: {count} bodies, {volume:.3} mm3, {mass:.4} g, {}", reply["warnings"]);
+            assert_eq!(count, bodies, "{command}: {reply}");
+            assert!(
+                (volume - 1000.0 * bodies as f64).abs() < 1e-6 && (mass - alone * bodies as f64).abs() < 1e-9,
+                "{command}: {volume} mm3, {mass} g"
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A design made of such a file when each shape came in as a body keeps both when it is opened and
+/// rebuilt; the file inserted again gives one.
+#[test]
+fn a_design_with_both_shapes_of_a_part_keeps_them() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-both-shapes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], "Cube").unwrap();
+    // The file without the name is read as it was read with the name before the reader knew it:
+    // the design then holds the bodies, tree and names an older one has.
+    let path = dir.join("cube.step");
+    std::fs::write(&path, with_cube_mesh(&exact, false)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let named = with_cube_mesh(&exact, true);
+    let feature = s.doc.features[0].id;
+    let Some(solidcraft_doc::FeatureKind::Import { step, .. }) = s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) else { panic!("an import") };
+    *step = named.as_str().into();
+    let design = dir.join("older.sc").to_string_lossy().to_string();
+    run(&mut s, "file.save_as", json!({"path": design, "cache": false}));
+    std::fs::remove_file(&path).unwrap();
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": design}));
+    opened.settle_recheck(true);
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let before = weighed(&mut opened);
+    assert_eq!(before.0, 2);
+    assert!((before.1 - 2000.0).abs() < 1e-6, "{before:?}");
+    run(&mut opened, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [50, 0, 0]}));
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(weighed(&mut opened), before);
+
+    // The same file inserted into the open design is read by today's rule.
+    std::fs::write(&path, named).unwrap();
+    let reply = run(&mut opened, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!(reply["bodies"].as_array().map(Vec::len), Some(1), "{reply}");
+    let after = weighed(&mut opened);
+    assert!(after.0 == 3 && (after.1 - 3000.0).abs() < 1e-6, "{after:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

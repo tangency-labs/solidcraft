@@ -39,6 +39,13 @@ A part bought in, such as a circuit board's 3D model, never moves inside, and it
 
 A solid no closed B-rep can be made of comes in as open surfaces of its faces, with no volume, so clearance and interference checks do not see it. `file.insert_step` (with or without `split_to_files`) lists each such body in `surface_bodies`, as `{name, reason?}` with the reason the import gives; the key is absent when every body is a solid. A face whose loop encloses no (u, v) area and whose neighbours coincide along its sides (a face of no width or no size) is left out instead, the faces beside it meeting where it was, and the solid stays closed, with a note saying how many faces were left out (naming the face for a face of no size or of several coincident pairs of edges).
 
+A STEP file can give one part several shapes: the exact solid and one or more meshes of it, for programs that only display the part. Where the file names a shape as an alternative (`NAME_ATTRIBUTE('alternative shape representation', …)`, as the CAx-IF recommended practices for alternative shapes describe), the part comes in once, so its mass counts once. The exact shape comes in where there is one, else the mesh that is the part's main shape. `file.insert_step` and `doc.open` list every shape of such a part in `representations`, as `{part, name?, kind, status}`: `name` is the shape's name in the file (`LOD_1`), `kind` is `exact` or `tessellated`, and `status` is `used` or `left_out`. The key is absent when the file names no alternatives.
+
+- Where the file calls the mesh the main shape and the exact one the alternative, the exact one still comes in, and a warning says so.
+- Where no body can be made of the shape chosen, the part's next shape comes in instead.
+- A closed mesh and an exact solid of one part that the file neither names as alternatives nor links to each other both come in, because a part may be made of both. A warning names the part and says that both count towards its mass; delete one if they show the same shape.
+- A design saved before this keeps the bodies it has: each shape stays a body when the design is opened. Insert the file again to get one.
+
 The Browser reuses body, sketch and construction-plane membership, child lists and resolved placements while the
 camera moves. Large assemblies keep their tree open without resolving every part and
 folder again on each frame. Geometry edits, assembly changes and uncaptured or reverted

@@ -16,6 +16,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             tree: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
+            representations: Vec::new(),
             schema: String::new(),
             system: String::new(),
             preprocessor: String::new(),
@@ -4406,6 +4407,188 @@ fn ap242_tessellation_stands_in_for_an_exact_solid_that_cannot_be_read() {
         assert!(rel(measure(&imp.bodies[0].body).unwrap().volume, 6.0) < 1e-12);
         assert_eq!(imp.tree[0].bodies, [0]);
         assert!(imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+    }
+}
+
+const CENTIMETRES: &str = "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.))";
+/// The part's exact shape: the cube #101, given by #61.
+const EXACT: &str = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+/// The same part as triangles: the mesh `LOD_1` #770, given by #761, and `LOD_2` #790, given by #764.
+const LOD_1: &str = "#760=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#770),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#54,#760);\n";
+const LOD_2: &str = "#763=TESSELLATED_SHAPE_REPRESENTATION('LOD_2',(#790),#20);\n#764=SHAPE_DEFINITION_REPRESENTATION(#54,#763);\n";
+const LOD_1_IS_ALTERNATIVE: &str = "#762=NAME_ATTRIBUTE('alternative shape representation',#761);\n";
+const LOD_2_IS_ALTERNATIVE: &str = "#765=NAME_ATTRIBUTE('alternative shape representation',#764);\n";
+
+/// An AP242 part 'Block', a cube of side 1 in `unit`, given by those of its `shapes` listed: an
+/// exact solid, a mesh of 12 triangles and a coarser one (a tetrahedron, a sixth of the cube).
+fn shaped_block(unit: &str, shapes: &[&str]) -> String {
+    let mesh = BOX_FACES.replace(",2.,", ",1.,").replace(",3.)", ",1.)");
+    tessellated_plate(unit, "TESSELLATED_SOLID('',(#781,#782,#783),$)")
+        .replace("'Plate'", "'Block'")
+        .replace("#760=TESSELLATED_SHAPE_REPRESENTATION('',(#770),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#54,#760);\n", "")
+        .replace(BOX_FACES, &mesh)
+        .replace(
+            TAIL,
+            &format!(
+                "{}#790={TETRAHEDRON};\n#771=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n{}{TAIL}",
+                cube_entities(),
+                shapes.concat()
+            ),
+        )
+}
+
+/// Each of the import's bodies: whether it is a mesh, and its volume.
+fn kinds_and_volumes(imp: &StepImport) -> Vec<(bool, f64)> {
+    imp.bodies.iter().map(|b| (b.body.is_mesh(), measure(&b.body).unwrap().volume)).collect()
+}
+
+/// Each shape the import lists: its name, whether it is a mesh, whether it came in.
+fn listed(imp: &StepImport) -> Vec<(&str, bool, bool)> {
+    assert!(imp.representations.iter().all(|s| s.part == "Block"), "{:?}", imp.representations);
+    imp.representations.iter().map(|s| (s.name.as_str(), s.tessellated, s.used)).collect()
+}
+
+const BOTH_COUNT: &str =
+    "part 'Block' came in as an exact body and a mesh body, and both count towards its mass; if they show the same shape, delete one of them";
+
+/// #36644: a part the file gives as an exact solid and as a mesh it names an alternative comes in
+/// once. Of meshes alone the main one does. A mesh and a solid with nothing to say that they are
+/// the same shape both come in, and the import says that both count.
+#[test]
+fn a_part_with_alternative_shapes_comes_in_once() {
+    let linked = LOD_1.replace("#770", "#772") + "#772=TESSELLATED_SOLID('',(#781,#782,#783),#101);\n";
+    for (unit, side) in [(CENTIMETRES, 10.0_f64), (INCHES, 25.4)] {
+        let (exact, mesh) = ((false, side.det_powi(3)), (true, side.det_powi(3)));
+        let used = ("", false, true);
+        let cases: [(&[&str], &[(bool, f64)], &[(&str, bool, bool)], &[&str]); 7] = [
+            (&[EXACT], &[exact], &[], &[]),
+            (&[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE], &[exact], &[used, ("LOD_1", true, false)], &[]),
+            (
+                &[EXACT, LOD_1, LOD_2, LOD_1_IS_ALTERNATIVE, LOD_2_IS_ALTERNATIVE],
+                &[exact],
+                &[used, ("LOD_1", true, false), ("LOD_2", true, false)],
+                &[],
+            ),
+            (&[EXACT, &linked], &[exact], &[], &[]),
+            (&[LOD_1, LOD_2, LOD_2_IS_ALTERNATIVE], &[mesh], &[("LOD_1", true, true), ("LOD_2", true, false)], &[]),
+            (&[EXACT, LOD_1], &[mesh, exact], &[], &[BOTH_COUNT]),
+            // An attribute of no shape changes nothing.
+            (&[EXACT, LOD_1, "#762=NAME_ATTRIBUTE('alternative shape representation',#999);\n"], &[mesh, exact], &[], &[BOTH_COUNT]),
+        ];
+        for (shapes, bodies, representations, warnings) in cases {
+            let imp = step_import(&shaped_block(unit, shapes)).unwrap();
+            let got = kinds_and_volumes(&imp);
+            let mut want = bodies.to_vec();
+            let mut sorted = got.clone();
+            want.sort_by_key(|(mesh, _)| *mesh);
+            sorted.sort_by_key(|(mesh, _)| *mesh);
+            assert_eq!(sorted.len(), want.len(), "{shapes:?}: {:?}", imp.warnings);
+            assert!(sorted.iter().zip(&want).all(|(a, b)| a.0 == b.0 && rel(a.1, b.1) < 1e-9), "{shapes:?}: {got:?}");
+            assert_eq!(listed(&imp), representations, "{shapes:?}");
+            assert_eq!(imp.warnings, warnings, "{shapes:?}");
+            assert_eq!(imp.report.parts, bodies.len(), "a shape left out is no part that failed: {shapes:?}");
+            assert!(imp.bodies.iter().all(|b| b.closed));
+        }
+    }
+}
+
+/// The exact shape comes in also where the file calls the mesh the main one, and the import says so.
+#[test]
+fn an_exact_alternative_comes_in_for_a_mesh_that_is_the_main_shape() {
+    let exact_is_alternative = "#62=NAME_ATTRIBUTE('alternative shape representation',#61);\n";
+    let imp = step_import(&shaped_block(CENTIMETRES, &[EXACT, exact_is_alternative, LOD_1])).unwrap();
+    assert_eq!(kinds_and_volumes(&imp).iter().map(|(mesh, _)| *mesh).collect::<Vec<_>>(), [false]);
+    assert_eq!(listed(&imp), [("", false, true), ("LOD_1", true, false)]);
+    assert_eq!(
+        imp.warnings,
+        ["part 'Block': the file gives a mesh as its main shape and an exact shape as an alternative; the exact shape was imported"]
+    );
+    assert_eq!(imp.report.issues[0].kind, IssueKind::File);
+}
+
+/// Where the shape that stands for a part gives no body, the next best does, and only that one.
+#[test]
+fn the_next_shape_stands_in_for_one_that_cannot_be_read() {
+    let all = [EXACT, LOD_1, LOD_2, LOD_1_IS_ALTERNATIVE, LOD_2_IS_ALTERNATIVE];
+    let no_solid = shaped_block(CENTIMETRES, &all)
+        .replace("(#101),#20", "(#102),#20")
+        .replace(TAIL, &format!("#102=MANIFOLD_SOLID_BREP('',#103);\n#103=CLOSED_SHELL('',());\n{TAIL}"));
+    let no_mesh = no_solid.replace("TESSELLATED_SOLID('',(#781,#782,#783),$)", "TESSELLATED_SOLID('',(),$)");
+    for workers in [1, 8] {
+        for (text, source, name) in [(&no_solid, 770, "LOD_1"), (&no_mesh, 790, "LOD_2")] {
+            let imp = step_import_with_workers(text, workers).unwrap();
+            assert_eq!(imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>(), [source], "{:?}", imp.warnings);
+            assert_eq!(imp.representations.iter().filter(|s| s.used).map(|s| s.name.as_str()).collect::<Vec<_>>(), [name]);
+            assert!(imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+            assert!(!imp.warnings.iter().any(|w| w.contains("both count")), "{:?}", imp.warnings);
+        }
+    }
+}
+
+/// A part placed twice, each time once, at its two places; its own body numbers stay those of
+/// the file's bodies, so one chosen by its number is read whichever shape it is of.
+#[test]
+fn a_part_with_alternative_shapes_is_placed_once_at_each_place() {
+    let mesh = format!("{LOD_1}{LOD_1_IS_ALTERNATIVE}#770=TESSELLATED_SOLID('',(#781,#782,#783),$);\n");
+    let text = two_instance_assembly().replace(TAIL, &format!("{BOX_FACES}{mesh}{TAIL}"));
+    let imp = step_import(&text).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let boxes: Vec<_> = imp.bodies.iter().map(|b| measure(&b.body).unwrap()).collect();
+    assert_eq!(boxes.len(), 2);
+    assert!(boxes.iter().all(|m| rel(m.volume, 1000.0) < 1e-9));
+    assert!(boxes[0].bbox.min.dist(Vec3::ZERO) < 1e-9 && boxes[1].bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-9);
+    let places: Vec<_> = imp.tree[0].children.iter().map(|n| (n.bodies.as_slice(), n.items.as_slice(), n.left_out.len())).collect();
+    assert_eq!(places, [(&[0][..], &[101][..], 1), (&[1][..], &[101][..], 1)]);
+    assert_eq!(listed(&imp), [("", false, true), ("LOD_1", true, false)], "listed once for the part, not for each place");
+    let mut read = Vec::new();
+    for index in 0..4 {
+        let one = step_import_selection_shared(&text, Some(index)).unwrap();
+        assert_eq!(one.bodies.len(), 1);
+        assert_eq!(one.representations.iter().filter(|s| s.used).count(), 1);
+        read.push(one.bodies[0].source_item);
+    }
+    read.sort();
+    assert_eq!(read, [101, 101, 770, 770]);
+}
+
+/// A design keeps what it was made with: one saved when each shape of a part was a body of its
+/// own is read again with all of them, known by the items its product tree lists, or, before it
+/// listed them, by the number of bodies. A design made now reads as a new import does.
+#[test]
+fn a_design_saved_with_every_shape_as_a_body_keeps_them() {
+    let text = shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE]);
+    let now = step_import_shared(&text).unwrap();
+    // The same file without the name is read as 0.71.0 read it with the name.
+    let then = step_import(&shaped_block(CENTIMETRES, &[EXACT, LOD_1])).unwrap();
+    assert_eq!((now.bodies.len(), then.bodies.len()), (1, 2));
+    let mut unnamed = then.tree.clone();
+    unnamed[0].items.clear();
+    let read = |saved: &[StepNode], index| step_import_of_design(&text, None, index, true, saved).unwrap();
+    for saved in [&then.tree, &unnamed, &Vec::new()] {
+        let kept = read(saved, None);
+        assert_eq!(kept.tree, then.tree);
+        assert!(kept.bodies.iter().zip(&then.bodies).all(|(a, b)| a.source_item == b.source_item && a.body.is_mesh() == b.body.is_mesh()));
+    }
+    let mut unnamed = now.tree.clone();
+    unnamed[0].items.clear();
+    for saved in [&now.tree, &unnamed] {
+        assert_eq!(read(saved, None).tree, now.tree);
+    }
+    assert_eq!(read(&then.tree, Some(0)).bodies.len(), 1);
+    // The two reads are kept apart between runs, each with the shapes it lists.
+    use std::sync::atomic::Ordering;
+    let store = Arc::new(MemoryStore::default());
+    for hits in [0, 2] {
+        super::forget_recent_step_imports();
+        let (one, every) = super::with_import_store(store.clone(), || {
+            let one = step_import_shared(&text).unwrap();
+            one.report.checks.wait();
+            (one, read(&then.tree, None))
+        });
+        every.report.checks.wait();
+        store.wait_for(2);
+        assert_eq!((one.bodies.len(), every.bodies.len(), store.hits.load(Ordering::SeqCst)), (1, 2, hits));
+        assert_eq!((listed(&one), listed(&every)), (listed(&now), vec![("", false, true), ("LOD_1", true, true)]));
     }
 }
 
