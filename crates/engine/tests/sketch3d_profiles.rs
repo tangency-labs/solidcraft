@@ -297,14 +297,22 @@ fn refuses_parts_of_curves(curves: &[&[[f64; 2]]], pick: impl Fn(&mut Session, &
     assert_eq!(s.doc.to_json(), saved, "nothing changed");
 }
 
-/// Two splines that share both ends and cross between them: the sketch's one flat loop is a lobe
-/// of the figure eight, from x = −20 to the crossing at x = 4. The two whole curves close too, as
-/// the whole figure, which is no section: refused where the section names only the sketch.
+/// Two splines that share both ends and cross between them: the sketch's two flat loops are the
+/// lobes of the figure eight, on either side of the crossing at x = 4 (#39730). The two whole curves
+/// close too, as the whole figure, which is no section: each lobe is refused, and a section that
+/// names only the sketch asks which.
 #[test]
 fn a_solid_loft_refuses_a_lobe_of_two_curves_that_cross() {
     let up = [[-20.0, 0.0], [-8.0, 8.0], [4.0, 0.0], [8.0, -4.0], [12.0, 0.0]];
     let down = up.map(|[x, y]: [f64; 2]| [x, -y]);
-    refuses_parts_of_curves(&[&up, &down], |_, name| json!({ "sketch": name }), "flat 3D loop of Lo through w1, w2");
+    for lobe in [0, 1] {
+        refuses_parts_of_curves(&[&up, &down], |_, name| json!({ "sketch": name, "profiles_3d": [lobe] }), "flat 3D loop of Lo through w1, w2");
+    }
+    let mut s = crate::session();
+    flat_sketch(&mut s, "Lo", 0.0, &[&up, &down]);
+    flat_sketch(&mut s, "Hi", 30.0, &[&up, &down]);
+    let e = s.execute("solid.loft", &json!({ "sections": [{ "sketch": "Lo" }, { "sketch": "Hi" }], "operation": "new" })).unwrap_err().to_string();
+    assert!(e.contains("2 flat 3D loops: pick one"), "{e}");
 }
 
 /// One closed spline that crosses itself: its lobe is refused, not lofted as the whole curve.
