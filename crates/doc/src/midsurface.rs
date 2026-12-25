@@ -4746,17 +4746,26 @@ fn join_flat(
         let (side_a, side_b) = (owners(fa), owners(fb));
         // At an outside corner no sheet may reach the edge. If a face is shared (a divided
         // tray's bottom), use the edges between the inside faces to tell which pairs meet.
-        // Without such an edge to go by, still try every candidate.
+        // Only drop a candidate when one of its pairs already has an inside-face mate across
+        // this edge: a compartment with an internal chamfer has no inside-face edge on either
+        // pair, so its candidate is kept and still reports an unmade joint.
         let inside = |i: usize, face: &usize| pairs.get(i).filter(|p| p.is_flat())?.faces.into_iter().find(|f| f != face);
         let meet_inside = |(a, b)| {
             let (Some(x), Some(y)) = (inside(a, fa), inside(b, fb)) else { return false };
             borders.get(x).is_some_and(|neighbours| neighbours.contains(&y))
         };
         let candidates = side_a.iter().flat_map(|ia| side_b.iter().map(move |ib| (*ia, *ib)));
-        let by_inside = on_edge.is_empty() && (side_a.len() > 1 || side_b.len() > 1) && candidates.clone().any(meet_inside);
+        let by_inside = on_edge.is_empty() && (side_a.len() > 1 || side_b.len() > 1);
+        let keep_candidate = |(ia, ib): (usize, usize)| {
+            if !by_inside || meet_inside((ia, ib)) {
+                return true;
+            }
+            let a_has_mate = side_b.iter().any(|&b| b != ia && meet_inside((ia, b)));
+            let b_has_mate = side_a.iter().any(|&a| a != ib && meet_inside((a, ib)));
+            !a_has_mate && !b_has_mate
+        };
         // The two pairs meeting, and whether only the pieces of a cut sheet do.
-        let mut meeting: Vec<(usize, usize, bool)> =
-            candidates.filter(|&pair| !by_inside || meet_inside(pair)).map(|(ia, ib)| (ia, ib, false)).collect();
+        let mut meeting: Vec<(usize, usize, bool)> = candidates.filter(|&pair| keep_candidate(pair)).map(|(ia, ib)| (ia, ib, false)).collect();
         // A wall whose foot is another edge end for end (its other face starts and stops with it)
         // is no owner of this one, though it runs beside a piece of the floor cut here for it: a
         // wall thicker on one side, then on the other. Each such wall meets its pieces.
