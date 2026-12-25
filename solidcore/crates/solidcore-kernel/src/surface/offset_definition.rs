@@ -50,6 +50,7 @@ use crate::blend::fillet_section::recertify::transform_rounding;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::Point2;
@@ -306,6 +307,16 @@ impl OffsetDefinition {
     #[must_use]
     pub const fn base(&self) -> &Surface {
         &self.base
+    }
+
+    /// The box of the base's parameters that the net's box `domain` stands over (the map is
+    /// affine along each parameter, so two opposite corners give it).
+    pub(crate) fn base_box(&self, domain: &Extent2d) -> Extent2d {
+        let corner = |u: f64, v: f64| self.map.base_uv(Point2::new(u, v));
+        Extent2d::from_points(
+            corner(domain.u_min(), domain.v_min()),
+            corner(domain.u_max(), domain.v_max()),
+        )
     }
 
     /// The signed distance along the base's NURB normal.
