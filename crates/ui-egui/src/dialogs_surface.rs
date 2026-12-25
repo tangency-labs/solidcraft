@@ -1652,9 +1652,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             if (tapers && (*taper_present || tapered)) || (*taper_kept && *taper_present) {
                 p["taper"] = json!(taper);
             }
-            // The rule goes with the taper; one the feature has stays with it either way.
+            // The rule goes with a taper that leans, as its row shows; one the feature has stays.
             if let Some(rule) = corner
-                && (*corner_saved || p.get("taper").is_some())
+                && (*corner_saved || (taper_leans(taper) && p.get("taper").is_some()))
             {
                 p["corner"] = json!(rule);
             }

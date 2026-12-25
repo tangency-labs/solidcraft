@@ -372,10 +372,10 @@ fn surface_extrude_taper_corners_show_with_a_taper() {
 }
 
 /// The second distance has its own drag arrow, the other way from the first, and both begin at
-/// the Start offset.
+/// the Start offset. A short arrow is drawn longer than its distance, so both are 10 mm or more.
 #[test]
 fn surface_extrude_two_sides_has_a_second_arrow_from_the_start() {
-    let mut h = walls(json!({"distance":"10 mm","distance2":"4 mm","start_offset":"3 mm"}));
+    let mut h = walls(json!({"distance":"10 mm","distance2":"14 mm","start_offset":"3 mm"}));
     open(&mut h);
     let near = |h: &mut Harness, handle: &str, z: f64| {
         let tip = h.at(&json!({"world":[5,5,z]})).unwrap();
@@ -383,9 +383,9 @@ fn surface_extrude_two_sides_has_a_second_arrow_from_the_start() {
         assert!((at[0] - tip[0]).abs() < 1.0 && (at[1] - tip[1]).abs() < 1.0, "{handle}: {at:?} expected {tip:?}");
     };
     near(&mut h, "arrow", 13.0);
-    near(&mut h, "arrow2", -1.0);
+    near(&mut h, "arrow2", -11.0);
     ok(&mut h);
-    assert_heights(&h, -1.0, 13.0);
+    assert_heights(&h, -11.0, 13.0);
 }
 
 /// In an inch design the new lengths start in inches and what is typed is saved in them.
