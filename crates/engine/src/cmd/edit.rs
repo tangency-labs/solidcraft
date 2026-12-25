@@ -573,6 +573,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         part: snap.part,
         numbers: snap.numbers.clone(),
         steps: snap.steps,
+        active_switch: snap.active_switch.clone(),
         section: snap.section.as_ref().map(|_| s.section_state()),
         evaluated: if snap.part.is_none() && s.keep_step_evaluations() && solidcraft_doc::step_evaluation_bytes() > 0 {
             s.model.kept_evaluation()
@@ -634,9 +635,17 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         s.set_section_state(section);
     }
     s.doc = snap.doc;
+    // A step that switched components (making one activates it) takes the session back to the
+    // component it was made in, and Redo on to the new one, unless it has moved on since.
+    if let Some(switch) = snap.active_switch.as_ref().filter(|_| snap.part.is_none()) {
+        let (now, then) = if cmd == "edit.undo" { (&switch.to, &switch.from) } else { (&switch.from, &switch.to) };
+        if (s.active_component, &s.active_occurrence_path) == (now.0, &now.1) && (then.0 == 0 || s.doc.components.iter().any(|c| c.id == then.0)) {
+            (s.active_component, s.active_occurrence_path) = then.clone();
+        }
+    }
     if is_model_step {
         let before_model = s.model.state();
-        s.remap_control_nets(&old_s_doc, &before_model, &explicit_renames);
+        s.remap_inspection_bodies(&old_s_doc, &before_model, &explicit_renames);
     }
     s.active_sketch = snap.active_sketch;
     s.sketching_view = snap.sketching_view;
@@ -2614,7 +2623,7 @@ fn picks_past_marker(cmd: &str, name: &str, what: &str) -> EngineError {
 
 /// A copy of the design with the history marker just before the feature `id`, where it is further
 /// back: what `id` is made on can be read there. `None` where the design itself has it.
-pub(super) fn built_to(s: &Session, id: u64) -> Option<Session> {
+pub(crate) fn built_to(s: &Session, id: u64) -> Option<Session> {
     let at = s.doc.feature_index(id)?;
     if s.doc.marker.is_none_or(|marker| marker >= at) {
         return None;
@@ -2937,6 +2946,21 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.model.state_before(id);
         nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
         nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
+    }
+    // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
+    // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
+    if let Some(path) = nf.kind.edge_path() {
+        if f.kind.edge_path() != Some(path) || sets_path(set, "path_edges") {
+            // Past the history marker the edges cannot be named: the points alone are read, as before.
+            if unbuilt_before {
+                nf.edge_names.clear();
+            } else {
+                s.flush_deferred_edits();
+                nf.edge_names = solidcraft_doc::edge_path_names(&s.doc, &s.model.state_before(id), nf.component, &nf.kind);
+            }
+        }
+    } else if f.kind.edge_path().is_some() {
+        nf.edge_names.clear();
     }
     // A patch's or a boundary surface's edges picked anew: their names now (#33103). An edit of
     // anything else leaves the names alone, the picks being where the edges were, not where they are.
@@ -5571,6 +5595,45 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
     Ok(())
 }
 
+/// The copies of a pattern of components edited by the placements picked (#34928), listing by
+/// listing in the edit's order: the old block of copies of the same component copied from the same
+/// placement, with its ids and joints, or for a placement the pattern did not copy before the block
+/// `placed` for it, the copies the edit's own constructor placed. `None` when the edit both adds a
+/// placement and changes how many copies each has, so that the blocks differ in length: every copy
+/// is then the constructor's, as when the pattern's components change.
+fn edited_pattern_copies(
+    doc: &solidcraft_doc::Document,
+    (before, was_seeded, copies): (&[u64], &[u64], &[u64]),
+    (after, seeds, placed): (&[u64], &[u64], &[u64]),
+) -> Option<Vec<u64>> {
+    let per = copies.len().checked_div(before.len())?;
+    let placed_per = placed.len().checked_div(after.len())?;
+    let source = |components: &[u64], seeds: &[u64], listing: usize| doc.pattern_seed_at(components, seeds, listing).map(|o| o.id);
+    let block = |of: &[u64], listing: usize, per: usize| {
+        let start = listing.saturating_mul(per);
+        of.get(start..start.saturating_add(per)).map(<[u64]>::to_vec)
+    };
+    let mut used = vec![false; before.len()];
+    let mut edited = Vec::with_capacity(after.len().saturating_mul(per));
+    for (listing, component) in after.iter().enumerate() {
+        let old = source(after, seeds, listing).and_then(|seed| {
+            (0..before.len())
+                .find(|old| used.get(*old) == Some(&false) && before.get(*old) == Some(component) && source(before, was_seeded, *old) == Some(seed))
+        });
+        match old {
+            Some(old) => {
+                if let Some(slot) = used.get_mut(old) {
+                    *slot = true;
+                }
+                edited.extend(block(copies, old, per)?);
+            }
+            None if placed_per == per => edited.extend(block(placed, listing, per)?),
+            None => return None,
+        }
+    }
+    Some(edited)
+}
+
 /// Give `new` the values of `old` at the places `kept` names (JSON pointers into the definition):
 /// what was sent back as `timeline.inspect` printed it stays exactly as saved, expressions too.
 fn keep_saved_values(old: &FeatureKind, new: &mut FeatureKind, kept: &Value) -> std::result::Result<(), String> {
@@ -6312,6 +6375,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(parameters) = params.as_object_mut() {
         parameters.remove("name");
     }
+    // An edit of a pattern of components that sends the placements picked (as the Pattern window
+    // does for one that copies from placements it names) copies from those alone (#34928).
+    let picked_placements = params.get("occurrences").and_then(Value::as_array).is_some_and(|paths| !paths.is_empty());
     trial.redefining = Some(id);
     // A fillet or chamfer is built once, in place, by the trial's evaluation below: its
     // constructor only makes the feature (its picks are read from the model before it), instead
@@ -6352,11 +6418,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     super::features::check_changed_values(&s.doc, &old.kind, &new.kind, cmd)?;
     let shown_by_join = newly_shown_by_join(s, &trial, &model_before, idx);
-    // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
-    // each old seed whose component stays in the new list. A component it copied from two of its
-    // placements (#34451) is named once, and stays listed once for each of them.
+    // A pattern of components redefined by component name (as scripts and older windows send it)
+    // keeps each old seed whose component stays in the new list. A component it copied from two of
+    // its placements (#34451) is named once, and stays listed once for each of them. One redefined
+    // by the placements picked copies from those.
     if let (FeatureKind::Pattern { seeds, components: before, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) =
         (&old.kind, &mut new.kind)
+        && !picked_placements
         && copied_from.is_empty()
         && !seeds.is_empty()
         && trial.doc.is_component_pattern(made)
@@ -6403,15 +6471,34 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *to = *was;
         *to_ref = was_ref.clone();
     }
-    if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
+    if let FeatureKind::Pattern { components, occurrences, seeds: was_seeded, .. } = &old.kind
         && !occurrences.is_empty()
     {
         let made_is_comp_pattern = trial.doc.is_component_pattern(made);
         let removed = match &mut new.kind {
-            FeatureKind::Pattern { components: after, occurrences: copies, .. } if made_is_comp_pattern && after == components => {
-                // The constructor built a temporary pattern. Rebuild the edited feature with
-                // its original placements so a spacing or count edit keeps its surviving ids.
-                std::mem::replace(copies, occurrences.clone())
+            FeatureKind::Pattern { components: after, occurrences: copies, seeds, .. } if made_is_comp_pattern => {
+                // The constructor built a temporary pattern. Rebuild the edited feature with its
+                // original placements so a spacing or count edit keeps its surviving ids. Given
+                // the placements picked, each listing still copied from the same placement keeps
+                // its copies, one newly picked takes the constructor's, and one no longer picked
+                // loses its own (#34928).
+                let edited = if picked_placements {
+                    edited_pattern_copies(
+                        &trial.doc,
+                        (components.as_slice(), was_seeded.as_slice(), occurrences.as_slice()),
+                        (after.as_slice(), seeds.as_slice(), copies.as_slice()),
+                    )
+                } else {
+                    (*after == *components).then(|| occurrences.clone())
+                };
+                match edited {
+                    Some(edited) => {
+                        let stay: std::collections::HashSet<u64> = edited.iter().copied().collect();
+                        let temporary = std::mem::replace(copies, edited);
+                        temporary.into_iter().chain(occurrences.iter().copied()).filter(|copy| !stay.contains(copy)).collect::<Vec<u64>>()
+                    }
+                    None => occurrences.clone(),
+                }
             }
             _ => occurrences.clone(),
         };

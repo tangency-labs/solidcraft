@@ -2327,6 +2327,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             part: None,
             numbers: Vec::new(),
             section,
+            active_switch: None,
             evaluated: None,
         });
         s.trim_undo_history();
@@ -3104,8 +3105,28 @@ fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
     draw_reply(out, info)
 }
 
+/// Whether a radius and a diameter given for one circle name the same size, to 1e-4 of it (the
+/// sketch's own point tolerance scaled by the size), so a diameter rounded to four or five
+/// figures still agrees.
+fn radius_and_diameter_agree(radius: f64, diameter: f64) -> bool {
+    (2.0 * radius - diameter).abs() <= 1e-4 * diameter.abs().max((2.0 * radius).abs()).max(1e-9)
+}
+
+fn radius_and_diameter_differ(cmd: &str, radius: f64, diameter: f64) -> crate::EngineError {
+    bad(
+        cmd,
+        format!(
+            "`radius` {radius} is a diameter of {}, not the `diameter` {diameter}: give `radius` or `diameter`, not two sizes that differ",
+            2.0 * radius
+        ),
+    )
+}
+
 pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
     let r = match (num(p, "radius"), num(p, "diameter")) {
+        // Both numbers: the radius is used, so a diameter that is not twice it would be dropped
+        // without a word. Refused when they differ.
+        (Some(r), Some(d)) if !radius_and_diameter_agree(r, d) => return Err(radius_and_diameter_differ(cmd, r, d)),
         (Some(r), _) => r,
         // `radius` wins over `diameter` whatever its form, so a bad one is not passed over.
         (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, format!("`radius` {}", number_problem(p.get("radius"))))),
@@ -3135,6 +3156,15 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     }
     let (v, e) = length_expr(s, p, key, cmd)?;
     let r = if key == "diameter" { v / 2.0 } else { v };
+    // A `diameter` typed as an expression beside a `radius` typed as one is dropped: both read in
+    // the design's unit, so they must say the same size. (A number beside an expression has no
+    // common unit to compare in here.)
+    if radius_given && p.get("diameter").is_some_and(Value::is_string) {
+        let d = length_expr(s, p, "diameter", cmd)?.0;
+        if !radius_and_diameter_agree(r, d) {
+            return Err(radius_and_diameter_differ(cmd, r, d));
+        }
+    }
     if r >= 1e8 {
         return Err(bad(cmd, "radius must be less than 1e8"));
     }

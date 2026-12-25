@@ -55,15 +55,15 @@ fn strict_keeps_todays_errors() {
 }
 
 /// #12783: Save Render Settings without `name` or `set` is refused by the check itself, before
-/// the handler runs: in strict with the check's "is required", where the handler says serde's
-/// "missing field". The first key left out, in the struct's order, is the one named either way.
+/// the handler runs: in strict with the check's "is required", which the handler's own refusal
+/// says too. The first key left out, in the struct's order, is the one named either way.
 #[test]
 fn a_key_left_out_is_refused_by_the_check() {
     for (p, key) in [(json!({}), "name"), (json!({"set": {}}), "name"), (json!({"name": "Studio"}), "set")] {
         let messages: Vec<String> = crate::schema::issues("render.settings.set", &p).into_iter().map(|i| i.message).collect();
         assert_eq!(messages, [format!("`{key}` is required")], "{p}");
         let error = |level: ParamCheck| studio(level).execute("render.settings.set", &p).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(error(ParamCheck::Off).ends_with(&format!("missing field `{key}`")), "{p}: {}", error(ParamCheck::Off));
+        assert!(error(ParamCheck::Off).ends_with(&format!("`{key}` is required")), "{p}: {}", error(ParamCheck::Off));
         assert!(error(ParamCheck::Strict).ends_with(&format!("`{key}` is required")), "{p}: {}", error(ParamCheck::Strict));
     }
 }
