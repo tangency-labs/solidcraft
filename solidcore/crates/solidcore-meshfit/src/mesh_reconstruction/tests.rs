@@ -3216,19 +3216,21 @@ fn a_post_through_a_plate_is_united_with_it() {
     }
 }
 
-/// The same plate and posts kept apart, as they were built before they were united: each keeps
-/// its own volume, shared or not, and only parts that share some are said to overlap.
+/// The same plate and posts kept apart, as they were built before facets were united: a post out
+/// of both sides counts the 2 mm it shares with the plate twice, and only that is said to overlap.
+/// A post that ends 1 mm above the plate's underside is a boss, which the certified planes hold as
+/// one solid, before and since: it counts the 1 mm they share once.
 #[test]
 fn a_post_through_a_plate_stays_its_own_shell_when_asked() {
     let plate = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
     let outline = circular_points(Vec2::ZERO, 6., 12, 0.);
-    for (what, lift, height, shared) in [
+    for (what, lift, counted, shared) in [
         ("out of both sides", -1., 8., true),
-        ("ending inside the plate", 1., 8., true),
+        ("ending inside the plate", 1., 7., false),
         ("clear of the plate", 3., 8., false),
     ] {
         let mut mesh = plate.clone();
-        add_shell(&mut mesh, &prism(&[&outline], height), lift);
+        add_shell(&mut mesh, &prism(&[&outline], 8.), lift);
         let mut k = Kernel::default();
         let result = super::convert(
             &mut k,
@@ -3242,7 +3244,7 @@ fn a_post_through_a_plate_stays_its_own_shell_when_asked() {
         assert_eq!(result.overlapping, shared, "{what}");
         let mut body = result.body;
         let volume = native::volume(&mut k, &mut body).unwrap().unwrap();
-        let expected = 800. + 108. * height;
+        let expected = 800. + 108. * counted;
         assert!((volume - expected).abs() < 1e-6, "{what}: {volume}");
     }
 }

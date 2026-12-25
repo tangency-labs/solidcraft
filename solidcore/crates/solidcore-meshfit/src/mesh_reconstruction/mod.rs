@@ -177,6 +177,26 @@ pub fn reconstruct_with_diagnostics(
     )
 }
 
+/// [`reconstruct_with_diagnostics`] of a mesh a repair changed: [`Strips::LeaveOpen`].
+///
+/// # Errors
+/// As [`reconstruct`].
+pub fn reconstruct_leaving_strips_open(
+    k: &mut Kernel,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+) -> std::result::Result<MeshReconstruction, ReconstructionError> {
+    convert(
+        k,
+        positions,
+        triangles,
+        tolerance,
+        Strips::LeaveOpen,
+        Overlaps::Unite,
+    )
+}
+
 /// What becomes of the sides that strips of zero-area triangles leave open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strips {
