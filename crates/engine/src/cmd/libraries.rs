@@ -391,7 +391,7 @@ fn entry_list(s: &mut Session, p: &Value) -> Result<Value> {
         .set()
         .libraries()
         .find(|(l, _)| l.id() == Some(request.library.as_str()))
-        .ok_or_else(|| bad(cmd, format!("no library {} is listed", request.library)))?;
+        .ok_or_else(|| bad(cmd, format!("no library {:?} is listed", request.library)))?;
     let entries = library
         .entries()
         .iter()
