@@ -9037,3 +9037,60 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
 }
+
+#[test]
+fn feature_body_selection_finger_joint_body_features() {
+    let mut s = crate::session();
+    let box_a = s.execute("solid.box", &json!({"length": 100, "width": 3, "height": 50, "body_name": "A", "operation": "new"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let box_b = s
+        .execute("solid.box", &json!({"corner": [20, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "B", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    // 1. Pure body_features (no `bodies` key): joins A and B.
+    let fj = s.execute("solid.finger_joint", &json!({"body_features": [box_a, box_b], "count": 3})).unwrap()["feature"].as_u64().unwrap();
+    assert!(
+        matches!(
+            &s.doc.feature(fj).unwrap().kind,
+            solidcraft_doc::FeatureKind::FingerJoint { bodies, body_features, .. }
+                if bodies.is_empty() && body_features.iter().map(|id| id.0).collect::<Vec<_>>() == [box_a, box_b]
+        ),
+        "expected empty explicit bodies and both feature ids"
+    );
+    assert!(s.doc.feature(fj).unwrap().kind.has_feature_body_inputs());
+    assert_eq!(s.doc.feature(fj).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![box_a, box_b]);
+
+    // Save/reload round-trip preserves body_features.
+    let json_doc = serde_json::to_string(&s.doc).unwrap();
+    let loaded: solidcraft_doc::Document = serde_json::from_str(&json_doc).unwrap();
+    assert!(matches!(
+        &loaded.feature(fj).unwrap().kind,
+        solidcraft_doc::FeatureKind::FingerJoint { bodies, body_features, .. }
+            if bodies.is_empty() && body_features.iter().map(|id| id.0).collect::<Vec<_>>() == [box_a, box_b]
+    ));
+
+    // Suppressing one referenced feature leaves < 2 resolved bodies -> feature error naming it.
+    s.execute("timeline.suppress", &json!({"feature": box_b, "suppressed": true})).unwrap();
+    let err = s.model.result(fj).unwrap().error.clone().expect("expected error when < 2 bodies remain");
+    assert!(err.contains("suppressed"), "expected suppressed reason in error: {err}");
+    s.execute("timeline.suppress", &json!({"feature": box_b, "suppressed": false})).unwrap();
+    assert!(s.model.result(fj).unwrap().error.is_none(), "error should clear after unsuppress");
+
+    // 2. Mixed explicit body + upstream pattern feature: growing the pattern cuts the new copy too.
+    let mut s2 = crate::session();
+    s2.execute("solid.box", &json!({"length": 100, "width": 3, "height": 50, "body_name": "A", "operation": "new"})).unwrap();
+    s2.execute("solid.box", &json!({"corner": [20, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "B", "operation": "new"}))
+        .unwrap();
+    let pat = s2.execute("solid.pattern.rectangular", &json!({"bodies": ["B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let fj2 = s2.execute("solid.finger_joint", &json!({"bodies": ["A"], "body_features": [pat], "count": 3})).unwrap()["feature"].as_u64().unwrap();
+    assert!(s2.model.result(fj2).unwrap().error.is_none());
+    let vol_2 = solidcraft_kernel::measure(&s2.model.state().body("A").unwrap().body).unwrap().volume;
+    s2.execute("timeline.edit", &json!({"feature": pat, "set": {"pattern.count1": 3}})).unwrap();
+    assert!(s2.model.result(fj2).unwrap().error.is_none());
+    let vol_3 = solidcraft_kernel::measure(&s2.model.state().body("A").unwrap().body).unwrap().volume;
+    assert!(vol_3 < vol_2 - 1e-3, "expected 3rd patterned board to also cut A: before={vol_2}, after={vol_3}");
+}

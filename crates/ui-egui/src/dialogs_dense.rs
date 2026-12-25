@@ -3553,6 +3553,43 @@ mod tests {
     }
 
     #[test]
+    fn feature_body_selection_finger_joint_dialog() {
+        let mut h = Harness::new();
+        let box_a = h.app.run("solid.box", json!({"length":100,"width":3,"height":50,"body_name":"A","operation":"new"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let box_b = h
+            .app
+            .run("solid.box", json!({"corner":[48.5,-48.5,0],"length":3,"width":100,"height":50,"body_name":"B","operation":"new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.session.selection.clear();
+        h.app.start("solid.finger_joint");
+        let mut dialog = h.app.dialog.take().unwrap();
+        assert_eq!(dialog.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
+
+        // Mixed body + feature pick.
+        dialog.inputs[0].items = vec![Sel::Body { name: "A".into() }, Sel::Feature { id: box_b }];
+        let cmds = apply_commands(&h.app, &dialog).unwrap();
+        assert_eq!(cmds[0].0, "solid.finger_joint");
+        assert_eq!(cmds[0].1["bodies"], json!(["A"]));
+        assert_eq!(cmds[0].1["body_features"], json!([box_b]));
+
+        // Feature-only picks omit `bodies`.
+        dialog.inputs[0].items = vec![Sel::Feature { id: box_a }, Sel::Feature { id: box_b }];
+        let cmds = apply_commands(&h.app, &dialog).unwrap();
+        assert!(cmds[0].1.get("bodies").is_none());
+        assert_eq!(cmds[0].1["body_features"], json!([box_a, box_b]));
+
+        // Apply and verify Edit Feature restores both mixed picks.
+        let id = h.app.run("solid.finger_joint", json!({"bodies":["A"],"body_features":[box_b],"count":3})).unwrap()["feature"].as_u64().unwrap();
+        let edit = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        assert_eq!(edit.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
+        assert_eq!(edit.inputs[0].items, vec![Sel::Body { name: "A".into() }, Sel::Feature { id: box_b }]);
+    }
+
+    #[test]
     fn common_forms_fit_both_layouts_and_scales_and_pin_footer_at_small_heights() {
         for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
             for scale in [1.0, 2.0] {

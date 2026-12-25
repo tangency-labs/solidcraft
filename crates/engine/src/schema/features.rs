@@ -97,6 +97,10 @@ pub struct FingerJointParams {
     /// Two to 32 distinct body names in processing order. Default: the selected bodies.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// Upstream features whose live created bodies are joined, tracked across rebuilds as their
+    /// body counts change. Combined with `bodies` when both are given.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList>,
     /// The number of alternating finger/slot pairs, producing 2 * count + 1 segments. Default: 3.
     #[serde(default)]
     #[schemars(range(min = 1, max = 64))]
