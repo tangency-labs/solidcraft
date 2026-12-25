@@ -1232,6 +1232,11 @@ What the port does today:
   on the other wall into a face of that wall. The piece takes the class of the point three
   intersection tolerances off it, away from the other wall (nearer than a strip's: the other
   operand can be a thin pipe).
+  The proof gives a class only where every face of either wall that lies in the band beside the
+  other wall is proved: one piece read by it beside another read by the radial sector can leave
+  the sliver between them open. An edge both operands share across the band, such as the end of a
+  ring cut in two, must be shared from one crossing to the other. And both operands must be
+  solids: a split slices with an open wall, and wants the pieces on both sides of it.
   Two walls whose axes part by more than a hundredth of the contact tolerance over their own size
   do not cross in circles and are left to the radial sector, and so is a ball whose poles are off
   the axis (its seam runs at a slant past the other wall's).

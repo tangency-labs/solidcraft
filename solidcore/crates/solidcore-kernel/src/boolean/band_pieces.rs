@@ -40,11 +40,22 @@
 //! point lies beside it everywhere.
 //!
 //! Where the walls' seams lie at one angle, a hair apart, the intersection can pair one half of
-//! the band's seam with a stretch of the other wall's, and neither the other half nor the
-//! torus's seam circle. The two walls are then joined along that stretch, in the middle of the
-//! thin band, and no choice of faces leaves a solid: where an edge across the band is one of
-//! the common edges, every edge of `f`'s operand in the band must be ([`paired_in_part`]), or
-//! `f` is left to the radial sector, as before.
+//! the band's seam with a stretch of the other wall's, and not the other half. The two walls are
+//! then joined along that stretch, in the middle of the thin band, and no choice of faces leaves
+//! a solid: where an edge across the band is one of the common edges, the edge that runs on from
+//! it across the band must be too ([`paired_in_part`]), or `f` is left to the radial sector, as
+//! before. (The end of a ring cut in two is common all across the band, though the ring's seam
+//! circle, which runs along the band's middle, never is.)
+//!
+//! **All or none.** The pieces of the two walls bound one thin sliver together. One read by its
+//! proof beside another read by the radial sector can leave that sliver open, where the sector
+//! reads them all alike. So a piece takes its class from the proof only where every face of
+//! either wall that lies in the band beside the other wall is proved too
+//! ([`Between::all_proved`]).
+//!
+//! **Solids only.** A sheet has no material, so the bands of a solid and a sheet bound no sliver:
+//! a split slices with an open wall, whichever body that is from, and wants the pieces on both
+//! sides of it. Without a solid region in both operands no piece is proved.
 //!
 //! **The class** is that of the point three intersection tolerances (and under half the smaller
 //! radius) off that point of `f` along `u`, on the side away from the other wall: clear of that
@@ -61,6 +72,7 @@
 //! runs at a slant past the other wall's, and the body check can refuse the band it bounds.
 
 use crate::boolean::merge::p4::points_in_face;
+use crate::boolean::wall_strips::has_solid_region;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, xsect_tol_3d, SmallTopoType};
@@ -69,7 +81,7 @@ use crate::math::{det, Point3, Vec3};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::p4 as face4;
-use crate::topology::{edge, Brep, EdgeId, FaceId};
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 /// How far two axes may part over the walls' own size and still be one, in contact tolerances:
 /// a hundredth of the least depth of a band, so that the walls cross in circles.
@@ -78,6 +90,13 @@ const COAXIAL: f64 = 0.01;
 /// How far off the piece the witness lies, in intersection tolerances: clear of the other wall,
 /// and no further, since the other operand can be a thin pipe.
 const WITNESS_STEP: f64 = 3.0;
+
+/// How near a crossing, in half chords, an edge's points may all lie and not reach into the band.
+const CLEAR: f64 = 0.9;
+
+/// How far round the axis from an edge across the band the wall beside it is asked for, in
+/// intersection tolerances: clear of the edge.
+const STEP_ROUND: f64 = 10.0;
 
 /// An axis: a point of it and its unit direction.
 #[derive(Clone, Copy)]
@@ -92,6 +111,12 @@ impl Axis {
         let v = p - self.origin;
         let h = v.dot(self.direction);
         ((v - h * self.direction).length(), h)
+    }
+
+    /// The way from the axis to `p`, square to the axis.
+    fn radial(&self, p: Point3) -> Vec3 {
+        let v = p - self.origin;
+        v - v.dot(self.direction) * self.direction
     }
 
     /// Whether the axis through `p` along the unit `direction` is this one, to within `tol` at
@@ -286,79 +311,217 @@ impl Band {
     }
 }
 
+/// One operand of the merge: its B-rep and those of its edges that are paired with an edge of
+/// the other operand.
+#[derive(Clone, Copy)]
+pub(crate) struct Operand<'a> {
+    pub brep: &'a Brep,
+    pub common: &'a [EdgeId],
+}
+
+/// The thin band of two walls and where it lies.
+struct Between {
+    axis: Axis,
+    band: Band,
+    /// The arcs of the wall asked for and of the wall beside it.
+    arcs: [Arc; 2],
+    /// Whether the wall asked for lies further along the band's `u` than the other.
+    out: bool,
+}
+
+impl Between {
+    /// The thin band between the walls `own` and `wall`, where they are coaxial and cross past
+    /// touching by a hair (the module's proof); `None` otherwise.
+    fn of(k: &Kernel, own: &SurfaceKind, wall: &SurfaceKind) -> Option<Self> {
+        let contact = contact_tol_3d(k);
+        let deep = (contact, 2.0 * xsect_tol_3d(k, SmallTopoType::NormalSize));
+        let axis = own_axis(own).or_else(|| own_axis(wall))?;
+        let mine = meridian(own, &axis, COAXIAL * contact)?;
+        let theirs = meridian(wall, &axis, COAXIAL * contact)?;
+        let (band, first) = match (mine, theirs) {
+            (Meridian::Circle { centre, radius }, other) => {
+                (Band::of(centre, radius, other, deep)?, true)
+            }
+            (other, Meridian::Circle { centre, radius }) => {
+                (Band::of(centre, radius, other, deep)?, false)
+            }
+            _ => return None,
+        };
+        let [a, b] = band.arcs;
+        Some(Self {
+            axis,
+            arcs: if first { [a, b] } else { [b, a] },
+            out: first == band.first_out,
+            band,
+        })
+    }
+
+    /// The point at `t`, the height `height` along `u`, in the direction `out` from the axis.
+    fn at(&self, t: f64, height: f64, out: Vec3) -> Point3 {
+        let (radius, up) = self.band.point(t, height);
+        self.axis.origin + radius * out + up * self.axis.direction
+    }
+
+    /// Where face `f` of `own` is proved to be a piece of the band beside face `g` of
+    /// `opposite` (the module's proof): the `t` of its middle and the direction from the axis
+    /// to it.
+    ///
+    /// # Errors
+    ///
+    /// Those of the queries of the faces, edges, vertices and curves.
+    fn proved(
+        &self,
+        k: &Kernel,
+        own: Operand<'_>,
+        f: FaceId,
+        opposite: &Brep,
+        g: FaceId,
+    ) -> Result<Option<(f64, Vec3)>> {
+        let contact = contact_tol_3d(k);
+        let [arc, beside] = &self.arcs;
+        let Some((middle, out)) = piece(k, own.brep, f, &self.axis, &self.band, arc)? else {
+            return Ok(None);
+        };
+        let on = |arc: &Arc| [self.at(middle, arc.at(middle), out)];
+        let proved = points_in_face(k, own.brep, f, &on(arc), contact)?
+            && points_in_face(k, opposite, g, &on(beside), contact)?
+            && !paired_in_part(k, own, &self.axis, &self.band, arc)?;
+        Ok(proved.then_some((middle, out)))
+    }
+
+    /// Whether every face of `own` is proved to be a piece of the band ([`Self::proved`]), or
+    /// has nothing of the band beside a wall of `opposite` ([`Self::beside`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the queries of the faces, edges, vertices and curves.
+    fn all_proved(&self, k: &Kernel, own: Operand<'_>, opposite: &Brep) -> Result<bool> {
+        let coaxial = COAXIAL * contact_tol_3d(k);
+        for f in bp1::faces(own.brep, None)? {
+            let Some(mine) = own.brep.face(f)?.surface.as_ref().map(Surface::kind) else {
+                continue;
+            };
+            if meridian(mine, &self.axis, coaxial).is_none() {
+                continue;
+            }
+            let (mut beside, mut proved) = (false, false);
+            for g in bp1::faces(opposite, None)? {
+                let Some(wall) = opposite.face(g)?.surface.as_ref().map(Surface::kind) else {
+                    continue;
+                };
+                let Some(between) = Self::of(k, mine, wall) else {
+                    continue;
+                };
+                proved = between.proved(k, own, f, opposite, g)?.is_some();
+                if proved {
+                    break;
+                }
+                beside = beside || between.beside(k, own.brep, f, opposite, g)?;
+            }
+            if beside && !proved {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether face `f` of `b` lies in the band beside face `g` of `opposite` next to an edge of
+    /// it that lies in the band, clear of the two circles the walls cross in: a point of `f` a
+    /// step off the edge's middle, to either side, whose foot on the other wall lies in `g`. (A
+    /// face beyond a crossing has that circle for an edge and none further in. The wall that
+    /// runs on past the end of a cut ring's band has the end for an edge, and no ring beside
+    /// it.)
+    ///
+    /// # Errors
+    ///
+    /// Those of the queries of the faces, edges, vertices and curves.
+    fn beside(&self, k: &Kernel, b: &Brep, f: FaceId, opposite: &Brep, g: FaceId) -> Result<bool> {
+        let contact = contact_tol_3d(k);
+        let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+        let [arc, other] = &self.arcs;
+        for e in face4::edges(b, f, None, false, None)? {
+            let Some(([s, m, z], middle)) = edge_in_band(k, b, e, &self.axis, &self.band, arc)?
+            else {
+                continue;
+            };
+            if m.abs() >= CLEAR * self.band.half {
+                continue;
+            }
+            let radial = self.axis.radial(middle);
+            let distance = radial.length();
+            if distance <= 0.0 {
+                continue;
+            }
+            let out = radial / distance;
+            for side in [-1.0, 1.0] {
+                let (t, out) = if (z - s).abs() > 2.0 * reach {
+                    // across the band: a step round the axis
+                    let turned = out
+                        + (side * STEP_ROUND * reach / distance) * self.axis.direction.cross(out);
+                    (m, turned / turned.length())
+                } else {
+                    (m + side * (1.0 - CLEAR) * self.band.half, out)
+                };
+                if points_in_face(k, b, f, &[self.at(t, arc.at(t), out)], contact)?
+                    && points_in_face(k, opposite, g, &[self.at(t, other.at(t), out)], contact)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// Where face `f` of `source` is a piece of the thin band along which its wall and a coaxial
-/// wall of `opposite` cross past touching by a hair (the module's proof): the point whose class
-/// it takes, three intersection tolerances off the piece on the side away from that wall;
-/// `None` where it is not proved to be one. `common` is `source`'s edges that are paired with
-/// an edge of `opposite`.
+/// wall of `opposite` cross past touching by a hair, and so is every other face of either wall
+/// that lies in that band (the module's proof): the point whose class it takes, three
+/// intersection tolerances off the piece on the side away from that wall; `None` where that is
+/// not proved, or where an operand is a sheet, which has no material for the bands of the two
+/// walls to bound.
 ///
 /// # Errors
 ///
-/// Those of the queries of the faces, edges, vertices and curves.
+/// Those of the queries of the regions, faces, edges, vertices and curves.
 pub(crate) fn piece_witness(
     k: &Kernel,
-    source: &Brep,
+    source: Operand<'_>,
     f: FaceId,
-    opposite: &Brep,
-    common: &[EdgeId],
+    opposite: Operand<'_>,
 ) -> Result<Option<Point3>> {
-    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
-    let contact = contact_tol_3d(k);
-    let Some(own) = source.face(f)?.surface.as_ref().map(Surface::kind) else {
+    // (a split slices with an open wall)
+    if !has_solid_region(source.brep)? || !has_solid_region(opposite.brep)? {
+        return Ok(None);
+    }
+    let Some(own) = source.brep.face(f)?.surface.as_ref().map(Surface::kind) else {
         return Ok(None);
     };
-    let deep = (contact, 2.0 * reach);
-    for g in bp1::faces(opposite, None)? {
-        let Some(wall) = opposite.face(g)?.surface.as_ref().map(Surface::kind) else {
+    for g in bp1::faces(opposite.brep, None)? {
+        let Some(wall) = opposite.brep.face(g)?.surface.as_ref().map(Surface::kind) else {
             continue;
         };
-        let Some(axis) = own_axis(own).or_else(|| own_axis(wall)) else {
+        let Some(between) = Between::of(k, own, wall) else {
             continue;
         };
-        let (Some(mine), Some(theirs)) = (
-            meridian(own, &axis, COAXIAL * contact),
-            meridian(wall, &axis, COAXIAL * contact),
-        ) else {
+        let Some((middle, out)) = between.proved(k, source, f, opposite.brep, g)? else {
             continue;
         };
-        let (band, first) = match (mine, theirs) {
-            (Meridian::Circle { centre, radius }, other) => {
-                (Band::of(centre, radius, other, deep), true)
-            }
-            (other, Meridian::Circle { centre, radius }) => {
-                (Band::of(centre, radius, other, deep), false)
-            }
-            _ => continue,
-        };
-        let Some(band) = band else {
-            continue;
-        };
-        let [arc, beside] = if first {
-            band.arcs
-        } else {
-            [band.arcs[1], band.arcs[0]]
-        };
-        let Some((middle, out)) = piece(k, source, f, &axis, &band, &arc)? else {
-            continue;
-        };
-        let at = |height: f64| {
-            let (radius, up) = band.point(middle, height);
-            axis.origin + radius * out + up * axis.direction
-        };
-        if !points_in_face(k, source, f, &[at(arc.at(middle))], contact)?
-            || !points_in_face(k, opposite, g, &[at(beside.at(middle))], contact)?
-            || paired_in_part(k, source, common, &axis, &band, &arc)?
-        {
-            continue;
-        }
-        let step = (WITNESS_STEP * reach).min(0.5 * band.radius);
-        let step = if first == band.first_out { step } else { -step };
+        let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+        let step = (WITNESS_STEP * reach).min(0.5 * between.band.radius);
+        let step = if between.out { step } else { -step };
+        let [arc, _] = between.arcs;
         let height = arc.at(middle) + step;
         // a band nearer the axis than the step has no witness on its own side of the axis
-        if band.point(middle, height).0 <= 0.0 {
+        if between.band.point(middle, height).0 <= 0.0 {
             continue;
         }
-        return Ok(Some(at(height)));
+        // the pieces fit together only where they are all read alike
+        let Some(beside) = Between::of(k, wall, own) else {
+            continue;
+        };
+        let all = between.all_proved(k, source, opposite.brep)?
+            && beside.all_proved(k, opposite, source.brep)?;
+        return Ok(all.then(|| between.at(middle, height, out)));
     }
     Ok(None)
 }
@@ -393,34 +556,45 @@ fn edge_in_band(
     Ok(within(middle).map(|m| ([s, m, z], middle)))
 }
 
-/// Whether an edge across `band` from one of its circles to another is one of the `common`
-/// edges while another edge of `b` in the band, on `arc`, is not (the module's note on seams at
-/// one angle).
+/// Whether an edge of `b` across `band` is one of its common edges while the edge that runs on
+/// from it across the band, on `arc` in the same half plane, is not (the module's note on seams
+/// at one angle).
 ///
 /// # Errors
 ///
 /// Those of the queries of the edges, their vertices and curves.
 fn paired_in_part(
     k: &Kernel,
-    b: &Brep,
-    common: &[EdgeId],
+    own: Operand<'_>,
     axis: &Axis,
     band: &Band,
     arc: &Arc,
 ) -> Result<bool> {
     let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
-    let (mut across, mut alone) = (false, false);
-    for e in bp1::edges(b, None)? {
-        let Some(([s, _, z], _)) = edge_in_band(k, b, e, axis, band, arc)? else {
+    // the edges across the band: whether each is common, its ends' vertices and its middle
+    let mut across = Vec::new();
+    for e in bp1::edges(own.brep, None)? {
+        let Some(([s, _, z], middle)) = edge_in_band(k, own.brep, e, axis, band, arc)? else {
             continue;
         };
-        if !common.contains(&e) {
-            alone = true;
-        } else if (z - s).abs() > 2.0 * reach {
-            across = true;
+        if (z - s).abs() > 2.0 * reach {
+            let ends = edge::start_end_vertices(own.brep, e)?;
+            across.push((own.common.contains(&e), [ends.0, ends.1], middle));
         }
     }
-    Ok(across && alone)
+    let runs_on = |a: &[Option<VertexId>; 2], b: &[Option<VertexId>; 2]| {
+        a.iter().any(|v| v.is_some() && b.contains(v))
+    };
+    // (two edges from one point of the band's thin width lie in one half plane where their
+    // middles lie at one angle about the axis)
+    Ok(across.iter().any(|(common, ends, middle)| {
+        *common
+            && across.iter().any(|(other, others, at)| {
+                !other
+                    && runs_on(ends, others)
+                    && axis.radial(*middle).distance(axis.radial(*at)) <= 4.0 * reach
+            })
+    }))
 }
 
 /// Where every edge of face `f` lies in `band`, on `arc` (the module's proof): the `t` midway
@@ -457,8 +631,7 @@ fn piece(
                 let (centre, normal, size) = (position.origin(), position.z_axis(), c.x_radius());
                 if axis.is(centre, normal, size, reach) {
                     // a circle about the axis
-                    let v = middle - axis.origin;
-                    let v = v - v.dot(axis.direction) * axis.direction;
+                    let v = axis.radial(middle);
                     let length = v.length();
                     if out.is_none() && length > 0.0 {
                         out = Some(v / length);

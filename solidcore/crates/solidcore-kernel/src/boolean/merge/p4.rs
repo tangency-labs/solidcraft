@@ -77,7 +77,7 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
-use crate::boolean::band_pieces::piece_witness;
+use crate::boolean::band_pieces::{piece_witness, Operand};
 use crate::boolean::wall_strips::strip_witness;
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
@@ -1818,7 +1818,7 @@ fn classify_edge_faces(
                 other,
                 source_face,
                 primary,
-                &state.other_edges,
+                [&state.other_edges, &state.edges],
             )?
         } else {
             strip_region(
@@ -1827,7 +1827,7 @@ fn classify_edge_faces(
                 primary,
                 source_face,
                 other,
-                &state.edges,
+                [&state.edges, &state.other_edges],
             )?
         };
         if let Some(r) = strip {
@@ -2829,7 +2829,7 @@ fn witness(
 /// where `f` is no such strip, or the point finds no region. A band between the two circles two
 /// coaxial surfaces of revolution cross in is read the same way (#29896, #34750), and so is
 /// a piece of one, split by a wall's own seam circle or by the walls' seams ([`piece_witness`],
-/// #31836); `common` is `source`'s common edges.
+/// #31836); `common` is the common edges of `source` and of `opposite`.
 ///
 /// # Errors
 ///
@@ -2841,11 +2841,20 @@ fn strip_region(
     source: &Brep,
     f: FaceId,
     opposite: &mut Brep,
-    common: &[EdgeId],
+    common: [&[EdgeId]; 2],
 ) -> Result<Option<RegionId>> {
     let mut witness = strip_witness(source_k, source, f, opposite)?;
     if witness.is_none() {
-        witness = piece_witness(source_k, source, f, opposite, common)?;
+        let [own, others] = common;
+        let source = Operand {
+            brep: source,
+            common: own,
+        };
+        let opposite = Operand {
+            brep: opposite,
+            common: others,
+        };
+        witness = piece_witness(source_k, source, f, opposite)?;
     }
     let Some(witness) = witness else {
         return Ok(None);
@@ -3284,7 +3293,7 @@ fn classify_remaining(
                 kernels.other(),
                 &*kernels.primary,
                 marks.1,
-                &state.other_edges,
+                [&state.other_edges[..], &state.edges[..]],
             )
         } else {
             (
@@ -3294,7 +3303,7 @@ fn classify_remaining(
                 &*kernels.primary,
                 kernels.other(),
                 marks.0,
-                &state.edges,
+                [&state.edges[..], &state.other_edges[..]],
             )
         };
         // The pass only reads `opposite`, so one query (and its cache) serves every face;
