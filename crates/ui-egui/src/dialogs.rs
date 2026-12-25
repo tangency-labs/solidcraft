@@ -2504,7 +2504,7 @@ impl Dialog {
 
     fn sync_material(&mut self, s: &Session) {
         let Kind::Material { index, editor } = &mut self.kind else { return };
-        let bodies = self.inputs.first().map(|input| input.items.body_names()).unwrap_or_default();
+        let bodies = self.inputs.first().map(|input| resolve_sel_body_names(&s.doc, &s.model.state(), &input.items)).unwrap_or_default();
         editor.sync_selection(&s.doc, &bodies, index);
     }
 

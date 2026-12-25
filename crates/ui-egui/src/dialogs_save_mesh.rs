@@ -493,7 +493,11 @@ pub(crate) fn body_picks(app: &SolveApp, visible: bool) -> Vec<Sel> {
 /// sent. A face picked into it becomes the print face of its body, in place of the one it had; a
 /// face taken out of it clears its body's. When the bodies change, it shows their print faces.
 fn sync_print_face(app: &mut SolveApp, k: &mut SaveMesh, inputs: &mut [SelInput]) {
-    let bodies = crate::dialogs::resolve_sel_body_names(&app.session.doc, &app.session.model.state(), crate::selection::items(inputs, 0));
+    let bodies = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     let Some(input) = inputs.get_mut(1) else { return };
     match k.shown.take() {
         Some((shown_bodies, shown)) if shown_bodies == bodies && shown != input.items => {
@@ -848,7 +852,11 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
 
 /// [`commands`] resolving any upstream feature picks in `inputs[0]` against the active design.
 pub fn commands_in(app: &SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
-    let names = crate::dialogs::resolve_sel_body_names(&app.session.doc, &app.session.model.state(), crate::selection::items(inputs, 0));
+    let names = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     commands_for_names(k, names)
 }
 
@@ -991,7 +999,11 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
         return Ok(());
     }
     let (format, ext) = FORMATS.get(k.format).map_or(("stl", "stl"), |f| (f.1, f.2));
-    let bodies = crate::dialogs::resolve_sel_body_names(&app.session.doc, &app.session.model.state(), crate::selection::items(inputs, 0));
+    let bodies = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     let default_name = crate::export_name::default_for_bodies(app, &bodies);
     let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
     if !app.policy.locks("save_mesh_format") {
