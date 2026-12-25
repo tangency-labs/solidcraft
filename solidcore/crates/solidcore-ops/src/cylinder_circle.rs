@@ -1,7 +1,9 @@
-//! [`solidcore::surface::cylinder_circle`] on plain numbers.
+//! [`solidcore::surface::cylinder_circle`] on plain numbers and recognition of a section
+//! bounded by a chord in a record.
 
 use solidcore::geom::vector3d::Vec3;
 use solidcore::surface::cylinder_circle as cc;
+use solidcore_record::brep::{Brep, Edge};
 
 fn vec(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -159,6 +161,122 @@ impl Cylinder {
         self.kernel()
             .round_side(&pts, vec(a), vec(b), tol)
             .map(|(c, out)| (arr(c), arr(out)))
+    }
+}
+
+/// Whether a closed loop already proved planar (unit normal `normal`) is a cylinder section
+/// closed by one straight chord on a plane. Both joins must be sharp by more than `angle_deg`.
+/// Cylinder normals are square to the axis, so the axis's angle above the loop's plane bounds
+/// the angle to *every* wall normal from below, even across a seam. Call on a validated record.
+#[must_use]
+pub fn sharp_segment(
+    record: &Brep,
+    edges: &[u32],
+    normal: [f64; 3],
+    tol: f64,
+    angle_deg: f64,
+) -> bool {
+    use crate::datum::{edge_line, face_analytic, Analytic};
+    use crate::measure::angle_between_deg;
+
+    if !(tol.is_finite() && tol > 0.0 && (0.0..90.0).contains(&angle_deg)) {
+        return false;
+    }
+    let mut chord = None;
+    let mut wall = None;
+    for &id in edges {
+        let Some(edge) = record.edges.get(id as usize) else {
+            return false;
+        };
+        let [side] = edge.uses.as_slice() else {
+            return false;
+        };
+        match face_analytic(record, side.face as usize) {
+            Ok(Analytic::Plane { point, normal: n }) => {
+                let angle = angle_between_deg(normal, n);
+                if chord.is_some()
+                    || !(angle > angle_deg && angle < 180.0 - angle_deg)
+                    || edge_line(record, id as usize).is_err()
+                {
+                    return false;
+                }
+                chord = Some((edge, point, n));
+            }
+            Ok(Analytic::Cylinder {
+                origin,
+                axis,
+                radius,
+            }) => {
+                let cylinder = Cylinder {
+                    origin,
+                    axis,
+                    radius,
+                };
+                let common = wall.get_or_insert(cylinder);
+                if !(radius > tol
+                    && (angle_between_deg(normal, axis) - 90.0).abs() > angle_deg
+                    && common.same_cylinder(&cylinder, tol)
+                    && common.holds_section(edge, tol))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    let (Some((edge, point, n)), Some(wall)) = (chord, wall) else {
+        return false;
+    };
+    let Ok(line) = crate::eval_curve::ExactCurve::read(edge.parameters()) else {
+        return false;
+    };
+    let [Some(a), Some(b)] = edge.interval.map(|t| line.point(t)) else {
+        return false;
+    };
+    wall.on_wall(a.into(), tol)
+        && wall.on_wall(b.into(), tol)
+        && !wall.runs_along_axis(a.into(), b.into(), tol)
+        && cad_geom::plane_geom::farthest_from_plane(point.into(), n.into(), [a, b])
+            .is_some_and(|(d, _, _)| d <= tol)
+}
+
+impl Cylinder {
+    /// The whole curved edge must lie on the cylinder. Its ends alone also fit a chord.
+    fn holds_section(&self, edge: &Edge, tol: f64) -> bool {
+        use solidcore::curve::from_parameters::from_parameters;
+        use solidcore::surface::implicit::{curve_off_bound, Implicit};
+        use solidcore_record::brep::Curve;
+
+        let parameters = edge.parameters();
+        if !matches!(
+            parameters,
+            Curve::Circle { .. }
+                | Curve::Ellipse { .. }
+                | Curve::Spline { .. }
+                | Curve::RationalSpline { .. }
+        ) {
+            return false;
+        }
+        let Ok(curve) = solidcore_convert::curve(parameters) else {
+            return false;
+        };
+        let support = Implicit::Cone {
+            origin: vec(self.origin),
+            axis: vec(self.axis),
+            radius: self.radius,
+            tan_angle: 0.0,
+        };
+        crate::session::run("cylinder_circle::holds_section", |k| {
+            let made = from_parameters(k, &curve, edge.interval)?;
+            let Some(form) = made.curve.b_spline_base() else {
+                return Ok(None);
+            };
+            if form.degree()? < 2 {
+                return Ok(None);
+            }
+            curve_off_bound(form, &support)
+        })
+        .is_ok_and(|bound| bound.is_some_and(|d| d <= tol))
     }
 }
 
