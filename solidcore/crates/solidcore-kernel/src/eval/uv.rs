@@ -594,6 +594,47 @@ mod tests {
     }
 
     #[test]
+    fn proportional_ring_weights_preserve_the_net_and_wrap_both_ways() {
+        let knots = vec![0., 0., 0., 0.25, 0.5, 0.75, 1., 1., 1.];
+        let EvalSurface::Nurbs(ring) = ring([0.; 4], knots.clone()) else {
+            panic!("a spline")
+        };
+        let ctrl = ring.ctrl();
+        for (factor, scale) in [(1. + 1e-6, 1.), (0.5, 8.), (2., 0.125)] {
+            let mut net = ctrl.to_vec();
+            for (i, h) in net.iter_mut().enumerate() {
+                let w = if i % 6 == 5 { factor * scale } else { scale };
+                *h = h.map(|x| x * w);
+            }
+            let s = EvalSurface::nurbs(
+                [2, 1],
+                [knots.clone(), vec![0., 0., 1., 1.]],
+                [6, 2],
+                net.clone(),
+            );
+            let EvalSurface::Nurbs(kept) = &s else {
+                unreachable!()
+            };
+            assert_eq!(kept.ctrl(), net.as_slice());
+            let dom = domain(&s);
+            assert_eq!(dom.period, [Some(1.), None]);
+            for (u, outside) in [(0.02, 1.02), (0.98, -0.02)] {
+                let p = s.derivs(u, 0.4).unwrap().0;
+                assert!(s.derivs(outside, 0.4).unwrap().0.dist(p) < 1e-12);
+                let uv = project(&s, &dom, p, Some([1. - u, 0.4]), 1e-9).unwrap();
+                assert!((unwrap(uv[0], u, dom.period[0]) - u).abs() < 1e-9);
+                assert!((uv[1] - 0.4).abs() < 1e-9);
+            }
+            // Keep the Cartesian endpoint fixed but spoil the common ratio.
+            net[5] = net[5].map(|x| x * (1. + 2e-9));
+            assert_eq!(
+                closed([2, 1], &[knots.clone(), vec![0., 0., 1., 1.]], [6, 2], &net),
+                [false; 2]
+            );
+        }
+    }
+
+    #[test]
     fn a_spline_closed_on_itself_is_periodic_over_its_knot_interval() {
         let clamped = || vec![0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0];
         let s = ring([0.0; 4], clamped());
