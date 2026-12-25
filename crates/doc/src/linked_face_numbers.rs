@@ -107,7 +107,9 @@ pub struct Carried {
 ///
 /// A face keeps its number when one face of the new version, and no other, lies on its surface and
 /// over it. When none does, the face at its place in the file takes the number, if that one is new
-/// and a surface of the same kind that faces the same way: a wall the new version moved.
+/// and a surface of the same kind that faces the same way: a wall the new version moved. So does
+/// the only face of the new version that is new, wherever it stands in the file, for the only one
+/// of the old that is not found.
 ///
 /// `None` when the kernel can't say which faces lie on each other (a mesh body, a failed query).
 pub fn carry(old: &Body, was: &FaceNumbers, old_numbers: &[Option<usize>], new: &Body) -> Option<Carried> {
@@ -129,6 +131,13 @@ pub fn carry(old: &Body, was: &FaceNumbers, old_numbers: &[Option<usize>], new: 
         if let Some(slot) = found.map(|(k, _)| k).or_else(place).and_then(|k| numbers.get_mut(k)) {
             *slot = Some(number);
         }
+    }
+    // One face each that nothing matches: the wall that moved, now at another place in the file.
+    if let ([face], [new_face]) = (unmet(&met.by_old).as_slice(), unmet(&met.by_new).as_slice())
+        && let Some(slot) = numbers.get_mut(*new_face).filter(|slot| slot.is_none())
+        && met.same_way(old, *face, new, *new_face)
+    {
+        *slot = old_numbers.get(*face).copied().flatten();
     }
     let mut parted = Vec::new();
     for (a, b, between) in met.parted(old, new) {
@@ -177,9 +186,7 @@ impl Met {
                 by_new.push((o, true));
             }
         }
-        let left =
-            |rows: &[Vec<(usize, bool)>]| -> Vec<usize> { rows.iter().enumerate().filter(|(_, row)| row.is_empty()).map(|(k, _)| k).collect() };
-        let (left_old, left_new) = (left(&met.by_old), left(&met.by_new));
+        let (left_old, left_new) = (unmet(&met.by_old), unmet(&met.by_new));
         if left_old.is_empty() || left_new.is_empty() {
             return Some(met);
         }
@@ -275,6 +282,11 @@ impl Met {
             _ => false,
         }
     }
+}
+
+/// The faces of one version that meet none of the other.
+fn unmet(rows: &[Vec<(usize, bool)>]) -> Vec<usize> {
+    rows.iter().enumerate().filter(|(_, row)| row.is_empty()).map(|(face, _)| face).collect()
 }
 
 /// The faces each face of `body` shares an edge with.
@@ -472,6 +484,22 @@ mod tests {
         let carried = carry(&old, &FaceNumbers::default(), &numbered(&old), &new).unwrap();
         assert_eq!(carried.numbers, FaceNumbers::default());
         assert_eq!(carried.changed, [face_at(&old, [60.0, 12.0, 5.0])]);
+    }
+
+    /// The wall that moved is at another place in the file, where one that did not move stands: it is
+    /// the only new face, for the only one not found.
+    #[test]
+    fn a_wall_that_moved_and_changed_places_in_the_file_is_the_one_left() {
+        let (old, new) = (block([0.0; 3], [60.0, 24.0, 10.0]), block([0.0; 3], [80.0, 24.0, 10.0]));
+        let (end, side) = (face_at(&old, [60.0, 12.0, 5.0]), face_at(&old, [30.0, 0.0, 5.0]));
+        // The old file listed the end where the new one lists the side, and the other way round.
+        let mut faces: Vec<usize> = (0..old.face_count()).collect();
+        faces.swap(end, side);
+        let by_face: Vec<_> = faces.iter().copied().map(Some).collect();
+        let carried = carry(&old, &FaceNumbers::default(), &by_face, &new).unwrap();
+        assert_eq!(carried.numbers.of(face_at(&new, [80.0, 12.0, 5.0])), side, "{carried:?}");
+        assert_eq!(carried.numbers.of(face_at(&new, [30.0, 0.0, 5.0])), end, "{carried:?}");
+        assert_eq!(carried.changed, [side]);
     }
 
     /// The block is longer and a step is cut into it whose wall stands where it ended. The wall lies

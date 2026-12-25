@@ -87,7 +87,8 @@ feature keeps the number each face goes by (`Feature::link_face_numbers`): `<k>`
 in the file only until the order changes. The numbers are saved with the digest of the file and are
 ignored beside any other. A body the new file renames is known by the faces it shares with the old
 one, or by being the only one left. A face that is new gets a number no face had. A wall that
-moved is found by its place, if the face there is new too, of the same kind and faces the same way;
+moved is found by its place, if the face there is new too, of the same kind and faces the same way,
+or by being the only new face where one old face is not found;
 the reply of Update Links names the features and joints on it. So it does for a face that no longer
 borders one it bordered and that is still there, unless a new face (a round) lies between the two, and
 for a feature on an edge whose two faces are still there but share no edge any more. Where the kernel can't measure the
