@@ -708,6 +708,33 @@ fn a_large_circle_tangent_to_a_spline_is_not_left_on_its_end() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The same with a spline that is free to move, beside a line that is held and one that isn't: they
+/// touch, and the tangent takes one freedom (#39670).
+#[test]
+fn a_free_spline_tangent_to_a_line_through_its_end_touches_it() {
+    for held in [true, false] {
+        for (a, b) in [(v(-5.0, -30.0), v(5.0, 30.0)), (v(-20.0, -5.0), v(40.0, 10.0)), (v(85.0, -40.0), v(75.0, 40.0))] {
+            let mut sk = Sketch::new();
+            let s = held_control_spline(&mut sk, &[v(0.0, 0.0), v(20.0, 40.0), v(60.0, 40.0), v(80.0, 0.0)]);
+            for p in &mut sk.points {
+                p.fixed = false;
+            }
+            let l = sk.add_line(a, b, None, None, None).unwrap();
+            let CurveKind::Line { a: from, b: to } = sk.curves[l].kind else { panic!("a line") };
+            sk.points[from].fixed = held;
+            sk.points[to].fixed = held;
+            let free = solve(&mut sk).dof;
+            sk.add_constraint(ConstraintKind::Tangent { a: l, b: s }, None).unwrap();
+            let rep = solve(&mut sk);
+            let (p, q) = line_pts(&sk, l);
+            let along = (q - p).normalized().unwrap();
+            let miss = touch_miss(&sk, s, |x| along.cross(x - p), |_, u| along.cross(u));
+            assert!(rep.ok() && miss < 1e-3, "held {held}, {a:?} {b:?}: {miss} mm from touching, {rep:?}");
+            assert_eq!(rep.dof + 1, free, "held {held}, {a:?} {b:?}");
+        }
+    }
+}
+
 /// A line that follows an open spline at its very end touches it: the tangent keeps it there and
 /// takes one freedom, there and just beside it (#39670).
 #[test]
