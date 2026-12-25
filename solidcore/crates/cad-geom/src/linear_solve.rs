@@ -41,6 +41,17 @@ pub struct Bounds {
     pub rounding: f64,
 }
 
+/// A closed range of `x`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Band {
+    /// The value in the middle.
+    pub middle: f64,
+    /// How far the ends are from it.
+    pub half: f64,
+    /// How far they are from each other.
+    pub width: f64,
+}
+
 /// Whether coefficients that were added up cancel but for rounding: 0.1 + 0.2 - 0.3 is 5.6e-17 in
 /// doubles and 0 on paper.
 #[must_use]
@@ -110,6 +121,19 @@ impl Bounds {
             (Some(self.middle()), Some(self.middle()))
         } else {
             (self.min, self.max)
+        })
+    }
+
+    /// The same as a band. `None` when no `x` serves the whole range or a side of it is open.
+    #[must_use]
+    pub fn band(&self) -> Option<Band> {
+        let (min, max) = self.one_for_all()?;
+        let (min, max) = min.zip(max)?;
+        let width = max - min;
+        Some(Band {
+            middle: f64::midpoint(min, max),
+            half: width / 2.0,
+            width,
         })
     }
 
@@ -187,7 +211,7 @@ mod tests {
         };
         assert!(near(min, 0.25) && near(max, 0.25) && min <= max);
         let none = at((0.39, 0.61), -1.0, Some(0.15), Some(0.35));
-        assert_eq!(none.one_for_all(), None);
+        assert_eq!((none.one_for_all(), none.band()), (None, None));
         assert!(near(none.short_by(), 0.02) && near(none.middle(), 0.25));
     }
 
@@ -203,10 +227,26 @@ mod tests {
         assert_eq!((b.max, b.min), (Some(-5.0), Some(-4.0)));
     }
 
+    /// 0.75 to 1 less x in 0 to 0.5: x from 0.5 to 0.75.
+    #[test]
+    fn a_window_wider_than_the_rest_leaves_a_band() {
+        let b = at((0.75, 1.0), -1.0, Some(0.0), Some(0.5));
+        let (middle, half, width) = (0.625, 0.125, 0.25);
+        assert_eq!(
+            b.band(),
+            Some(Band {
+                middle,
+                half,
+                width
+            })
+        );
+    }
+
     #[test]
     fn an_open_side_stays_open_and_changes_ends_with_the_sign() {
         let b = at((3.0, 4.0), 2.0, Some(1.0), None);
         assert_eq!(b.one_for_all(), Some((Some(-1.0), None)));
+        assert_eq!(b.band(), None);
         assert_eq!(b.missing(-3.0, -2.0), (0.0, 1.0));
         let b = at((3.0, 4.0), -2.0, Some(1.0), None);
         assert_eq!(b.one_for_all(), Some((None, Some(1.0))));

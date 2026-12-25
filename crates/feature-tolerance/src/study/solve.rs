@@ -4,7 +4,7 @@
 //! [`solve`] changes no study. The maths is [`cad_geom::linear_solve`]'s. Whether a choice works is
 //! decided by the same check as [`super::evaluate`], so the two never disagree.
 
-use cad_geom::linear_solve::{self, Bounds, Rest, Window};
+use cad_geom::linear_solve::{self, Band, Bounds, Rest, Window};
 use thiserror::Error;
 
 use super::{
@@ -101,6 +101,9 @@ pub struct Missing {
 pub struct Tolerance {
     /// The lowest and the highest actual size the variable may have. `None` when there is none.
     pub sizes: Option<(Option<f64>, Option<f64>)>,
+    /// The same with both ends closed: the nominal size that uses them best and the ± tolerance it
+    /// leaves. `None` when there is none or nothing limits it on one side.
+    pub band: Option<Band>,
     /// How much wider the other variables alone are than the requirement allows, 0 when not.
     pub short_by: f64,
 }
@@ -228,11 +231,14 @@ pub fn solve(study: &Study, closing: usize, variable: usize, find: Find, adjust:
             // Of one assembly nothing varies but the setting error.
             let error = Rest { min: own.to_min, max: own.to_max, rounding: whole.rounding };
             let one = linear_solve::bounds(error, c, window).ok_or_else(overflow)?;
-            Ok(Solution::Travel(travel(bounds(solved.limits)?, one, c, &sizes, adjust)))
+            // From one assembly to the next only the others vary: the setting error widens what each
+            // asks for, but not how far that moves.
+            let all = Bounds { slide: bounds(Limits::default())?.slide, ..bounds(solved.limits)? };
+            Ok(Solution::Travel(travel(all, one, c, &sizes, adjust)))
         }
         Find::Tolerance => {
             let bounds = bounds(Limits::default())?;
-            Ok(Solution::Tolerance(Tolerance { sizes: bounds.one_for_all(), short_by: bounds.short_by() * c.abs() }))
+            Ok(Solution::Tolerance(Tolerance { sizes: bounds.one_for_all(), band: bounds.band(), short_by: bounds.short_by() * c.abs() }))
         }
     }
 }
@@ -252,7 +258,8 @@ pub fn deciding(study: &Study, closing: usize, variable: usize, find: Find) -> R
 fn setting(bounds: Bounds, c: f64, choices: Vec<Choice>, adjust: Option<&Adjust>) -> Setting {
     let values = bounds.one_for_all();
     let ends = match adjust {
-        Some(&Adjust::Travel { from, to, .. }) => Some((from, to)),
+        // The last step need not reach `to`.
+        Some(&Adjust::Travel { from, to, .. }) => Some((from, choices.last().map_or(to, |last| last.size))),
         _ => None,
     };
     let missing = ends.filter(|_| values.is_some()).map(|(from, to)| bounds.missing(from, to));

@@ -115,11 +115,14 @@ fn a_tolerance_is_what_the_others_leave() {
         let variables = vec![Variable::new("Housing", 30.0, Limits::symmetric(0.3)), Variable::new("Insert", 29.6, Limits::symmetric(insert))];
         tolerance(&study(variables, &[1.0, -1.0], min, max), 0)
     };
-    assert!(is(closed(of(0.4, Some(0.0), Some(1.0)).sizes), 30.0, 30.2));
+    let left = of(0.4, Some(0.0), Some(1.0));
+    assert!(is(closed(left.sizes), 30.0, 30.2));
+    assert!(left.band.is_some_and(|b| near(b.middle, 30.1) && near(b.half, 0.1) && near(b.width, 0.2)), "{left:?}");
     let none = of(0.6, Some(0.0), Some(1.0));
-    assert!(none.sizes.is_none() && near(none.short_by, 0.2));
-    let Some((Some(min), None)) = of(0.4, Some(0.0), None).sizes else { panic!() };
-    assert!(near(min, 30.0));
+    assert!(none.sizes.is_none() && none.band.is_none() && near(none.short_by, 0.2));
+    let open = of(0.4, Some(0.0), None);
+    let Some((Some(min), None)) = open.sizes else { panic!() };
+    assert!(near(min, 30.0) && open.band.is_none());
 }
 
 /// 10 ±1 less 0.5 x the part keeps 0.9 to 1.1 from 2 x 8.1 to 2 x 9.9; set to ±0.1 it is off by 0.05
@@ -135,6 +138,27 @@ fn fractions_and_the_setting_error_count() {
     assert!(is(at(0.1, -0.5).way, 16.1, 19.9));
     let none = at(0.3, -0.5);
     assert!(none.way.is_none() && near(none.short_by, 0.1));
+}
+
+/// 10 ±1 less a stop set to ±0.1 keeps 0.5 to 1.5: a space of 9 takes it from 7.6 to 8.4 and one of
+/// 11 from 9.6 to 10.4. 7.5 serves none, the others all of them.
+#[test]
+fn the_setting_error_does_not_add_assemblies() {
+    let s = less_part((10.0, 1.0), 0.1, 0.5, 1.5);
+    let t = travel(&s, 1, Some(&Adjust::Choices(vec![7.5, 8.4, 9.2, 10.0])));
+    assert_eq!(t.choices, [(7.5, false), (8.4, true), (9.2, true), (10.0, true)]);
+    assert_eq!(t.missing, Some(Missing { low: 0.0, high: 0.0, between: 0.0 }));
+}
+
+/// 10 less a part must leave 9, so the part is 1. In steps of 0.6 from 0 it goes no higher than 0.6.
+#[test]
+fn a_travel_ends_at_its_last_step() {
+    let s = less_part((10.0, 0.0), 0.0, 9.0, 9.0);
+    let found = |step| setting(&s, 1, Some(&Adjust::Travel { from: 0.0, to: 1.0, step }));
+    let stepped = found(Some(0.6));
+    let (low, high) = stepped.missing.unwrap();
+    assert!(low == 0.0 && near(high, 0.4) && stepped.best.is_none(), "{stepped:?}");
+    assert_eq!((found(None).missing, found(None).best), (Some((0.0, 0.0)), Some(1.0)));
 }
 
 #[test]

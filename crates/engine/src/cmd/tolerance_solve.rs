@@ -93,14 +93,12 @@ fn answer(solution: Solution) -> (bool, f64, SolveAnswer) {
             };
             (short_by <= 0.0 && missing.is_none_or(|m| m == nothing), short_by, answer)
         }
-        Solution::Tolerance(Tolerance { sizes: left, short_by }) => {
-            let closed = left.and_then(|(min, max)| min.zip(max));
-            let width = closed.map(|(min, max)| max - min);
+        Solution::Tolerance(Tolerance { sizes: left, band, short_by }) => {
             let answer = SolveAnswer::Tolerance {
                 sizes: left.map(sizes),
-                width,
-                nominal: closed.map(|(min, max)| f64::midpoint(min, max)),
-                tolerance: width.map(|w| w / 2.0),
+                width: band.map(|b| b.width),
+                nominal: band.map(|b| b.middle),
+                tolerance: band.map(|b| b.half),
             };
             (left.is_some(), short_by, answer)
         }
