@@ -896,9 +896,9 @@ pub fn brep_bounding_box(k: &Kernel, brep: &Brep, tight: bool) -> Result<Extent3
 
 /// Not upstream: a box every point of the B-rep lies in, without a solved extremum: the loose
 /// box ([`brep_bounding_box`] not tight) widened by the surface box of each face that is linear
-/// in one direction ([`crate::query::face::p1::linear_face_surface_box`]), which the loose box
-/// holds only by its edges and so can miss where such a face bulges between interior knots. For
-/// culling rays, where a box that misses part of a face drops its hits (#30729).
+/// in one direction ([`crate::query::face::p1::linear_face_surface_box`]). For culling rays, where a
+/// box that misses part of a face drops its hits (#30729): the loose box missed such a face where
+/// it bulges between interior knots until it took that in itself (#40382).
 ///
 /// # Errors
 ///
@@ -922,8 +922,7 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
     crate::query::face::p1::calculate_bounding_box(k, brep, face, false)
 }
 
-/// The loose box of `face` ([`face_bounding_box`]), with the surface's where the face can bulge out
-/// of its edges at a crease inside it (#40376), grown by the face's tolerance, and at least
+/// The loose box of `face` ([`face_bounding_box`]) grown by the face's tolerance, and at least
 /// [`crate::geom::tol::ZONE_TOL_3D`], the zone tolerance the closest-point solve works to (not
 /// upstream). A point further than `r` from this box is further than `r` from the face by any
 /// distance [`closest_to_members`] measures to it, so the box can rule a face out of a nearest
@@ -933,8 +932,7 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
 ///
 /// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
 pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
-    let loose = face_bounding_box(k, brep, face, false)?;
-    let mut x = crate::query::face::p1::with_creases(k, brep, face, loose)?;
+    let mut x = face_bounding_box(k, brep, face, false)?;
     x.expand_absolute(face_reach_tolerance(brep, face)?);
     Ok(x)
 }
@@ -1820,12 +1818,12 @@ fn status_is_no_answer<T>(r: Result<T>) -> Result<Option<T>> {
 /// failure of the pass), and `None` where no point of face `f` comes within `reach` of that
 /// point. A cancellation, an unported stage and every other error fail the whole call.
 ///
-/// Not upstream. A face lies inside its own box ([`face_bounding_box`], with the surface's where
-/// the face can bulge out of its edges at a crease, #40376), so a point that box does not hold
-/// within `reach` is further than `reach` from the face, and the face is not solved on. A caller
-/// that keeps only distances within `reach` therefore reads what [`face_closest_point_in_shape`]
-/// gives face by face, including the nearest face to each point whenever that distance is within
-/// `reach`. The box is the kernel's own, never an approximation of the face.
+/// Not upstream. A face lies inside its own box ([`face_bounding_box`]), so a point that box does
+/// not hold within `reach` is further than `reach` from the face, and the face is not solved on.
+/// A caller that keeps only distances within `reach` therefore reads what
+/// [`face_closest_point_in_shape`] gives face by face, including the nearest face to each point
+/// whenever that distance is within `reach`. The box is the kernel's own, never an approximation
+/// of the face.
 ///
 /// The faces' shapes are made while the B-rep can be read, then the solver's objects once for the
 /// whole pass, where a caller looping [`face_closest_point`] makes both again for every face.
@@ -1849,8 +1847,7 @@ pub fn faces_closest_distances_within(
     // the solver's objects below hold it for the rest of the pass.
     let mut work = Vec::new();
     for (fi, face) in faces.iter().enumerate() {
-        let loose = face_bounding_box(&*k, brep, *face, false)?;
-        let box3 = crate::query::face::p1::with_creases(&*k, brep, *face, loose)?;
+        let box3 = face_bounding_box(&*k, brep, *face, false)?;
         let near: Vec<usize> = points
             .iter()
             .enumerate()
@@ -1903,10 +1900,9 @@ const MIRROR_REACH_TOLERANCES: f64 = 10.0;
 const MIRROR_REACH_FLOOR: f64 = 0.05;
 
 /// For [`mirrored_vertex_off_boundary`], a box the whole of `face` lies in, and the face's loose
-/// box ([`face_bounding_box`]) where that one can miss part of the face, `None` elsewhere. The
-/// loose box of a face linear in one direction holds only its edges and vertices, and such a face
-/// can bulge past them between interior knots, so its surface box
-/// ([`crate::query::face::p1::linear_face_surface_box`]) is added. A plane has nothing to bulge.
+/// box ([`face_bounding_box`]) for a face linear in one direction, `None` elsewhere. Such a face is
+/// boxed by its surface too ([`crate::query::face::p1::linear_face_surface_box`]): its loose box
+/// missed it where it bulges between interior knots until #40382. A plane has nothing to bulge.
 pub(crate) fn mirror_face_boxes(
     k: &Kernel,
     brep: &Brep,

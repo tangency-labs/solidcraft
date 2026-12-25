@@ -596,8 +596,9 @@ const NORMAL_BOX: BoundingBoxRequest = BoundingBoxRequest {
 /// upstream): with `tight`, `CalculateTightBoundingBox`. Otherwise, when the face's
 /// surface is linear in U or V, the union of its vertex points (each expanded by the
 /// vertex tolerance) and its edge curve boxes over the edge intervals (each expanded by
-/// the edge tolerance); else the surface's box over the face's UV domain, expanded by
-/// the face tolerance.
+/// the edge tolerance), with the surface's box where the face has a crease inside that direction
+/// and can bulge out of its edges (not upstream, tangency-labs/solidcraft#40382); else the
+/// surface's box over the face's UV domain, expanded by the face tolerance.
 ///
 /// # Errors
 ///
@@ -794,6 +795,13 @@ fn loose_face_box(
                 }
             }
         }
+        // Not upstream (tangency-labs/solidcraft#40382): but where such a face has a crease
+        // inside it, it can bulge out of its edges, and its surface's box is taken too. Boxed by
+        // its edges alone, a cut, a join or a clearance whose tool met only the bulge passed the
+        // face over, and nothing said so.
+        if let Some(crease) = probe(crease_box(k, b, f))?.flatten() {
+            face_box = face_box.union(&crease);
+        }
     } else {
         // Get the bounding box of the surface
         face_box = surface_box(k, surface, &fp2::uv_domain(b, f)?, fp2::tolerance(b, f)?)?;
@@ -805,11 +813,11 @@ fn loose_face_box(
 
 /// Not upstream: for a face whose surface is linear in one direction, the box of the surface over
 /// its UV domain (for a B-spline, its control net), grown by the face tolerance; `None` for any
-/// other face. [`calculate_bounding_box`] boxes such a face by its vertices and edges alone,
-/// which holds it only when the linear direction is one span: with an interior knot there, the
-/// surface can bulge between its edges (#30729 review: a quadratic-by-linear net raised at its
-/// middle control point reaches z = 1 while its edges stay at z = 0). The control net holds every
-/// point of the surface, so a box that must hold the whole face takes this one too.
+/// other face. The control net holds every point of the surface. ([`calculate_bounding_box`] holds
+/// the whole of such a face too since #40382; it boxed it by its vertices and edges alone, which a
+/// surface with a crease inside that direction can bulge out of, #30729 review: a
+/// quadratic-by-linear net raised at its middle control point reaches z = 1 while its edges stay at
+/// z = 0.)
 ///
 /// # Errors
 ///
@@ -826,9 +834,9 @@ pub fn linear_face_surface_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option
     surface_box(k, surface, &fp2::uv_domain(b, f)?, fp2::tolerance(b, f)?).map(Some)
 }
 
-/// Not upstream (tangency-labs/solidcraft#40376): the box of the surface of a face that can lie
-/// outside [`calculate_bounding_box`]'s loose box, which boxes a face linear in one direction by its
-/// edges alone; `None` for every other face, whose loose box holds it.
+/// Not upstream (tangency-labs/solidcraft#40376, #40382): the box of the surface of a face linear in
+/// one direction that its edges need not hold; `None` for every other face.
+/// [`calculate_bounding_box`]'s loose box takes it in, so that it holds the whole of every face.
 ///
 /// Such a face runs straight from edge to edge, so its edges hold it, unless the surface has a
 /// crease ([`creased_inside`]) in that direction inside the face: there it can bulge. One straight
@@ -840,7 +848,7 @@ pub fn linear_face_surface_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option
 ///
 /// [`SolidError::InvalidInput`] for a face without surface; those of the surface's degree, knots
 /// and box, and of the face's UV domain.
-pub(crate) fn crease_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+fn crease_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
     let surface = fp2::surface(b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "face without surface"))?;
     if matches!(
@@ -939,20 +947,6 @@ fn creased_inside(
         }
     }
     Ok(false)
-}
-
-/// Not upstream (#40376): `loose`, the loose box of `f` ([`calculate_bounding_box`]), with the
-/// face's [`crease_box`] where it has one, so that it holds the whole face. Where that box cannot
-/// be made, `loose` as it is.
-///
-/// # Errors
-///
-/// A cancellation.
-pub(crate) fn with_creases(k: &Kernel, b: &Brep, f: FaceId, loose: Extent3d) -> Result<Extent3d> {
-    Ok(match probe(crease_box(k, b, f))?.flatten() {
-        Some(crease) => loose.union(&crease),
-        None => loose,
-    })
 }
 
 /// (not upstream) The value of a step of a proof that is only ever a saving (a box that rules a
@@ -2219,7 +2213,7 @@ mod tests {
     /// It reaches z = h at the middle (the quadratic weight 1/2 there, the crease's own 1) while
     /// its four edges stay at z = 0. Beside it a twisted sheet from -1 to 2 in x and y and from
     /// -1 to 0.5 in z, whose box holds the creased face's edges, so by them the face was passed
-    /// over and the body's box ended at the sheet's 0.5. By hand the body's box runs from -1 to 2
+    /// over and the body's box ended at the sheet's 0.5 (#40376). By hand the body's box runs from -1 to 2
     /// in x and y and in z from -1 to 1 for h = 1, from -3 to 0.5 for h = -3; with the axes turned
     /// round and moved, the same box turned and moved. The face's reach box holds the bulge and a
     /// point on it is found within reach.
@@ -2303,7 +2297,6 @@ mod tests {
     #[test]
     fn a_face_without_a_crease_inside_keeps_its_box() {
         use crate::geom::tol::USE_DEFAULT;
-        use crate::query::api_queries::{face_reach_box, face_reach_tolerance};
         use crate::topology::brep::p3::new_brep;
         let bent = |i: u32, j: u32| {
             let (x, y) = (f64::from(i) / 2.0, f64::from(j) / 2.0);
@@ -2361,12 +2354,31 @@ mod tests {
         ];
         for (i, f) in faces.into_iter().enumerate() {
             assert!(crease_box(&k, &b, f).unwrap().is_none(), "face {i}");
-            let mut loose = calculate_bounding_box(&k, &b, f, false).unwrap();
-            loose.expand_absolute(face_reach_tolerance(&b, f).unwrap());
-            let reach = face_reach_box(&k, &b, f).unwrap();
+            let loose = calculate_bounding_box(&k, &b, f, false).unwrap();
+            let mut want = Extent3d::new();
+            if i == 0 {
+                // linear in neither direction: its surface's box
+                let whole = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+                let surface = fp2::surface(&b, f).unwrap().unwrap();
+                want = surface_box(&k, surface, &whole, fp2::tolerance(&b, f).unwrap()).unwrap();
+            } else {
+                for v in crate::topology::face::p4::vertices(&b, f, None, false, None).unwrap() {
+                    let mut at = Extent3d::from_point(vertex::point(&b, v).unwrap());
+                    at.expand_absolute(vertex::tolerance(&b, v).unwrap());
+                    want = want.union(&at);
+                }
+                for e in topology_traverser::face_edges(&b, f).unwrap() {
+                    let curve = edge::curve(&b, e).unwrap().unwrap();
+                    let ivl = edge::interval(&b, e).unwrap();
+                    let boxes = curve.calculate_bounding_box(&k, &ivl, NORMAL_BOX, true);
+                    let mut along = boxes.unwrap().normal.unwrap();
+                    along.expand_absolute(edge::tolerance(&b, e).unwrap());
+                    want = want.union(&along);
+                }
+            }
             assert!(
-                reach.min() == loose.min() && reach.max() == loose.max(),
-                "face {i}: {reach:?} for {loose:?}"
+                loose.min() == want.min() && loose.max() == want.max(),
+                "face {i}: {loose:?} for {want:?}"
             );
         }
     }
@@ -2374,9 +2386,9 @@ mod tests {
     /// #30729 review: a face quadratic in U and linear in V with an interior V knot at 0.5, its
     /// 3 x 3 net flat at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5)
     /// (the quadratic Bernstein weights 1/4, 1/2, 1/4 times the middle V column) while its
-    /// four boundary curves stay at z = 0. The loose box, made of the edges and vertices of a
-    /// face linear in one direction, misses that point; the ray box holds it through the
-    /// surface's own box. On the old ray box (the loose one) a pick ray at z = 0.5 is culled.
+    /// four boundary curves stay at z = 0. The ray box holds that point through the surface's
+    /// own box, and so does the loose box since #40382; made of the edges and vertices alone, it
+    /// stopped at z = 0, and a pick ray at z = 0.5 was culled.
     #[test]
     fn the_ray_box_holds_a_linear_face_that_bulges_between_interior_knots() {
         use crate::geom::object::Shape;
@@ -2426,8 +2438,8 @@ mod tests {
             create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
         let loose = calculate_bounding_box(&k, &b, face, false).unwrap();
         assert!(
-            loose.max_at(2) < 0.5,
-            "the loose box stops at its edges: {loose:?}"
+            loose.max_at(2) >= 1.0,
+            "the loose box holds the bulge at z = 1: {loose:?}"
         );
         let ray = crate::query::api_queries::brep_ray_box(&k, &b).unwrap();
         assert!(
@@ -2443,10 +2455,10 @@ mod tests {
             "{ray:?}"
         );
         // #34228 review: the same face in the mirror check, with a reach of 0.05. The top of the
-        // bulge (0.5, 0.5, 1) is on the face, outside its loose box: not proved off. So is
-        // (0.5, 0.5, 1.8), which the control net's box (z to 2) holds and the face does not
-        // reach: the solve's far answer is not used outside the loose box. (0.5, 0.5, 5) is
-        // outside both boxes: proved off.
+        // bulge (0.5, 0.5, 1) is on the face: not proved off. (0.5, 0.5, 1.8) is not, 0.8 above
+        // it, but in the control net's box (z to 2): proved off by the solve, whose far answer
+        // counts since the loose box holds the point (#40382). (0.5, 0.5, 5) is outside both
+        // boxes: proved off.
         let id = BrepId::from_index(0);
         let boxes = [mirror_face_boxes(&k, &b, face).unwrap()];
         let shapes = [Some(
@@ -2455,7 +2467,7 @@ mod tests {
         let query = BrepQuery::of_brep(&b);
         let identity = query.effective_identity();
         let objects = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
-        for (z, off) in [(1.0, false), (1.8, false), (5.0, true)] {
+        for (z, off) in [(1.0, false), (1.8, true), (5.0, true)] {
             let point = Point3::new(0.5, 0.5, z);
             let proved =
                 mirror_image_off_faces(&k, &[(id, face)], &boxes, &shapes, &objects, point, 0.05);

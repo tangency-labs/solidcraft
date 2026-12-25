@@ -9016,3 +9016,85 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
 }
+
+/// The heights above y = 0, 0.1 … 10 of [`creased_lens`]'s top along its middle control points: an arch
+/// `2 sin(π y / 10)`, to six decimals.
+fn arch_heights() -> Vec<f64> {
+    (0..=100u32).map(|j| (2e6 * (std::f64::consts::PI * f64::from(j) / 100.0).det_sin()).round() / 1e6).collect()
+}
+
+/// #40382: a solid over the square 0…10 with a flat bottom at z = 0, its top one face, quadratic in x
+/// and straight in y between 99 slight creases (at most 1.1 degrees, which the kernel's check
+/// allows). Its height at (10 u, y) is `2 u (1 - u) h(y)`, `h` straight between [`arch_heights`]: its
+/// four edges lie at z = 0 and it bulges to z = 1.
+fn creased_lens() -> Session {
+    let heights = arch_heights();
+    let row = |x: f64, share: f64| -> Vec<[f64; 3]> { heights.iter().zip(0u32..).map(|(h, j)| [x, f64::from(j) / 10.0, h * share]).collect() };
+    let mut s = crate::session();
+    let top = json!({"control_points": [row(0.0, 0.0), row(5.0, 1.0), row(10.0, 0.0)], "degree": {"u": 2, "v": 1}});
+    let base = json!({"control_points": [[[0, 0, 0], [0, 10, 0]], [[10, 0, 0], [10, 10, 0]]], "degree": {"u": 1, "v": 1}});
+    for (command, params) in [
+        ("surface.from_net", json!({"net": top, "body_name": "Top"})),
+        ("surface.from_net", json!({"net": base, "body_name": "Base"})),
+        ("surface.stitch", json!({"bodies": ["Top", "Base"], "body_name": "Lens"})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    s
+}
+
+/// The lens's volume under its top from x = `x0` to `x1` and from `y` in tenths of a mm `y0` to `y1`:
+/// the integral of `2 u (1 - u)` over u is `u² - 2 u³ / 3`, that of `h` its trapezoids.
+fn under_the_arch(x0: f64, x1: f64, y0: usize, y1: usize) -> f64 {
+    let across = |x: f64| {
+        let u = x / 10.0;
+        u * u * (1.0 - 2.0 / 3.0 * u)
+    };
+    let heights = arch_heights();
+    let along: f64 = heights[y0..=y1].windows(2).map(|h| (h[0] + h[1]) / 2.0 / 10.0).sum();
+    10.0 * (across(x1) - across(x0)) * along
+}
+
+/// #40382: a tool that meets a face only where it bulges out of its edges. The face's box, made of
+/// its edges, passed it over: the cut took nothing, the join counted the common part twice, the
+/// intersect was refused as empty, the split as beside the body, and of two tools in one cut the one
+/// over the bulge was left out with no word. The tool is the box 4…6 x 4…6 from z = 0.8 up, whose
+/// bottom lies wholly in the lens (0.91 high at its corners).
+#[test]
+fn a_tool_that_meets_only_a_faces_bulge_is_not_passed_over() {
+    let whole = under_the_arch(0.0, 10.0, 0, 100);
+    let common = under_the_arch(4.0, 6.0, 40, 60) - 0.8 * 4.0;
+    let tool = json!({"corner": [4, 4, 0.8], "length": 2, "width": 2, "height": 2.2, "operation": "new", "body_name": "Tool"});
+    let volumes = |s: &Session| {
+        let mut v: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let near = |got: &[f64], want: f64| got.len() == 1 && (got[0] - want).abs() < 1e-6 * want;
+    assert!(near(&volumes(&creased_lens()), whole), "the lens, {whole}: {:?}", volumes(&creased_lens()));
+    for (operation, want) in [("cut", whole - common), ("join", whole + 8.8 - common), ("intersect", common)] {
+        let mut s = creased_lens();
+        s.execute("solid.box", &tool).unwrap();
+        s.execute("solid.combine", &json!({"target": "Lens", "tools": ["Tool"], "operation": operation}))
+            .unwrap_or_else(|e| panic!("{operation}: {e}"));
+        assert!(near(&volumes(&s), want), "{operation}, {want}: {:?}", volumes(&s));
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{operation}");
+    }
+
+    // a second tool, right through the lens at y = 1…2, was always cut
+    let mut s = creased_lens();
+    s.execute("solid.box", &tool).unwrap();
+    s.execute("solid.box", &json!({"corner": [4, 1, -1], "length": 2, "width": 1, "height": 4, "operation": "new", "body_name": "Through"})).unwrap();
+    s.execute("solid.combine", &json!({"target": "Lens", "tools": ["Through", "Tool"], "operation": "cut"})).unwrap();
+    let want = whole - common - under_the_arch(4.0, 6.0, 10, 20);
+    assert!(near(&volumes(&s), want), "two tools, {want}: {:?}", volumes(&s));
+
+    // By a plane at half its height: two pieces. Over each y the top is above the plane between
+    // u = 1/2 ± √(1 - 1/h) / 2, so the upper piece's section is known there; integrated over y in
+    // fine steps it holds 9.49390 mm³.
+    let mut s = creased_lens();
+    s.execute("solid.split_body", &json!({"body": "Lens", "plane": {"origin": [0, 0, 0.5], "normal": [0, 0, 1]}})).unwrap();
+    let pieces = volumes(&s);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert!((pieces[0] - 9.49390).abs() < 1e-3 && (pieces[0] + pieces[1] - whole).abs() < 1e-6 * whole, "{pieces:?} for {whole}");
+}

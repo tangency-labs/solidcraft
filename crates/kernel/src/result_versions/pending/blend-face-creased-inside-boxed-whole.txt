@@ -1,0 +1,1 @@
+blend: a face that bulges out of its edges at creases inside it is boxed whole, so a round or chamfer beside its bulge finds it (#40382)
