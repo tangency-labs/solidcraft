@@ -1,0 +1,1 @@
+offset: Delete Face rebuilds corner rounds under multiple later rounds or a later window without capping a later round's corner patch
