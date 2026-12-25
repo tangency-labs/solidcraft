@@ -1289,7 +1289,12 @@ mod imp {
             in_path_plane_check(plane, path)?;
         }
         let runs = smooth_runs(path)?;
-        if runs.len() > 1 {
+        let closing_corner = !translate
+            && path.len() >= 2
+            && path.first().zip(path.last()).is_some_and(|(f, l)| {
+                l.end().dist(f.start()) <= 1e-6 && f.tangents().zip(l.tangents()).is_some_and(|((t0, _), (_, t1))| t1.dot(t0) < (1e-3f64).det_cos())
+            });
+        if runs.len() > 1 || closing_corner {
             return cornered(plane, pieces, path, &runs, translate);
         }
         let (brep, [_, middle, last]) = swept_open(plane, pieces, path, translate)?;
@@ -1519,14 +1524,27 @@ mod imp {
         (behind / m.cos_half) * 1.1 + section_span * 1e-3 + 1e-6
     }
 
-    /// What a mitre cuts away: a box on the `+cut_normal` side of the plane through `at` square
-    /// to the unit `cut_normal`, fitted tightly in the corner's orthonormal frame
-    /// `(cut_normal, axis, cut_normal × axis)` around the corner section (`pieces` in
+    /// The oriented box of [`mitre_cutter`] on the `+n` (`+cut_normal`) side of the plane
+    /// through `at`, in the corner's orthonormal frame `(u, v, n) = (axis, n × axis, cut_normal)`.
+    #[derive(Clone, Copy)]
+    struct MitreBox {
+        at: Vec3,
+        u: Vec3,
+        v: Vec3,
+        n: Vec3,
+        u0: f64,
+        u1: f64,
+        v0: f64,
+        v1: f64,
+        depth: f64,
+    }
+
+    /// The oriented box [`mitre_cutter`] extrudes for a corner section (`pieces` in
     /// `(origin, x, y)`) swept along `dir` over both the forward `lead` and the inner-side
     /// crossing back to the mitre plane. Sizing in the corner frame keeps an out-of-plane profile
     /// offset along `axis` from bloating the box across the path's plane (#13543, #23185).
     #[allow(clippy::too_many_arguments)]
-    fn mitre_cutter(
+    fn mitre_cutter_box(
         origin: Vec3,
         x: Vec3,
         y: Vec3,
@@ -1537,7 +1555,7 @@ mod imp {
         axis: Vec3,
         lead: f64,
         adjacent_arc: Option<(Vec3, Vec3, f64)>,
-    ) -> Result<Brep> {
+    ) -> MitreBox {
         let n = cut_normal;
         let u = axis;
         let v = n.cross(u);
@@ -1592,12 +1610,74 @@ mod imp {
         let pad_v = 0.05 * (v_max - v_min).max(0.0) + 0.05 * (lead + back) + arc_pad_v + 1e-3;
         let pad_n = 0.05 * n_max.max(0.0) + arc_pad_n + 1e-3;
 
-        let (u0, u1) = (u_min - pad_u, u_max + pad_u);
-        let (v0, v1) = (v_min - pad_v, v_max + pad_v);
-        let depth = n_max + pad_n;
-        let c = [at + u * u0 + v * v0, at + u * u1 + v * v0, at + u * u1 + v * v1, at + u * u0 + v * v1];
+        MitreBox { at, u, v, n, u0: u_min - pad_u, u1: u_max + pad_u, v0: v_min - pad_v, v1: v_max + pad_v, depth: n_max + pad_n }
+    }
+
+    /// What a mitre cuts away: the solid of [`mitre_cutter_box`].
+    #[allow(clippy::too_many_arguments)]
+    fn mitre_cutter(
+        origin: Vec3,
+        x: Vec3,
+        y: Vec3,
+        pieces: &[Piece],
+        at: Vec3,
+        dir: Vec3,
+        cut_normal: Vec3,
+        axis: Vec3,
+        lead: f64,
+        adjacent_arc: Option<(Vec3, Vec3, f64)>,
+    ) -> Result<Brep> {
+        let b = mitre_cutter_box(origin, x, y, pieces, at, dir, cut_normal, axis, lead, adjacent_arc);
+        let c = [b.at + b.u * b.u0 + b.v * b.v0, b.at + b.u * b.u1 + b.v * b.v0, b.at + b.u * b.u1 + b.v * b.v1, b.at + b.u * b.u0 + b.v * b.v1];
         let rect: Vec<Curve> = (0..4).map(|i| Curve::Line { start: p(c[i]), end: p(c[(i + 1) % 4]) }).collect();
-        Brep::extrude(&rect, p(n), depth, 0.0, DraftCorner::default(), true).map_err(|e| failed("mitre", e))
+        Brep::extrude(&rect, p(b.n), b.depth, 0.0, DraftCorner::default(), true).map_err(|e| failed("mitre", e))
+    }
+
+    /// Whether the profile carried along `route[range]` enters the interior of `cutter` (the
+    /// oriented box of a corner mitre at the other end of the same run). Used so an unreached
+    /// smooth run is split off from its corner stretch only when the mitre box would otherwise
+    /// cut into distant segments of the same run (#40044).
+    fn segments_overlap_mitre_box(
+        plane: &Plane,
+        pieces: &[Piece],
+        route: &[crate::PathSeg],
+        range: std::ops::Range<usize>,
+        cutter: &MitreBox,
+    ) -> bool {
+        const TOL: f64 = 1e-6;
+        let mut before = 0.0;
+        for (idx, s) in route.iter().enumerate() {
+            let len = seg_len(s);
+            if range.contains(&idx) {
+                for step in 0..=4 {
+                    let along = before + len * (f64::from(step) / 4.0);
+                    let Some(m) = carried_along(route, along) else {
+                        return false;
+                    };
+                    let pl = placed(plane, &m);
+                    let sn_max = reach_along(pl.origin, pl.x, pl.y, pieces, cutter.at, cutter.n);
+                    if sn_max <= TOL {
+                        continue;
+                    }
+                    let sn_min = -reach_along(pl.origin, pl.x, pl.y, pieces, cutter.at, -cutter.n);
+                    if sn_min >= cutter.depth - TOL {
+                        continue;
+                    }
+                    let su_max = reach_along(pl.origin, pl.x, pl.y, pieces, cutter.at, cutter.u);
+                    let su_min = -reach_along(pl.origin, pl.x, pl.y, pieces, cutter.at, -cutter.u);
+                    if su_max <= cutter.u0 + TOL || su_min >= cutter.u1 - TOL {
+                        continue;
+                    }
+                    let sv_max = reach_along(pl.origin, pl.x, pl.y, pieces, cutter.at, cutter.v);
+                    let sv_min = -reach_along(pl.origin, pl.x, pl.y, pieces, cutter.at, -cutter.v);
+                    if sv_max > cutter.v0 + TOL && sv_min < cutter.v1 - TOL {
+                        return true;
+                    }
+                }
+            }
+            before += len;
+        }
+        false
     }
 
     /// Center, axis, and sweep angle of `s` when it is a circular arc, else `None`.
@@ -1760,6 +1840,48 @@ mod imp {
         Ok(out)
     }
 
+    /// One end mitre applied to a smooth run's corner stretch before the run's parts join.
+    #[derive(Clone, Copy)]
+    struct RunMitre {
+        mitre: CornerMitre,
+        /// Unit tangent pointing into the cut lead (`-t0` at entry, `+t1` at exit).
+        dir: Vec3,
+        /// Outward normal of the half-space to remove (`-m.normal` at entry, `+m.normal` at exit).
+        cut_normal: Vec3,
+        /// Straight lead length added along `dir`.
+        lead: f64,
+        /// Adjacent arc specification when the corner segment is an arc.
+        adjacent_arc: Option<(Vec3, Vec3, f64)>,
+        /// Route index separating the corner stretch from the rest of the run: exclusive end for
+        /// entry (`0..split`), inclusive start for exit (`split..route.len()`).
+        split: usize,
+        /// Route index of the run's first (entry) or last (exit) path segment, excluding leads.
+        corner_seg: usize,
+    }
+
+    /// Entry and exit mitres for one smooth run in [`swept_run_mitred`].
+    #[derive(Clone, Copy, Default)]
+    struct RunMitres {
+        entry: Option<RunMitre>,
+        exit: Option<RunMitre>,
+    }
+
+    fn apply_run_mitre(piece: &Brep, corner_pose: &Plane, pieces: &[Piece], m: RunMitre) -> Result<Brep> {
+        let cut = mitre_cutter(
+            corner_pose.origin,
+            corner_pose.x,
+            corner_pose.y,
+            pieces,
+            m.mitre.at,
+            m.dir,
+            m.cut_normal,
+            m.mitre.axis,
+            m.lead,
+            m.adjacent_arc,
+        )?;
+        combined(piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")
+    }
+
     /// [`swept`] turning with `route`, made whole where the profile reaches past the centre of a
     /// bend ([`bends_reached`]): there the route is swept in parts and the parts joined. Each
     /// stretch between such bends is swept as one; at each such bend the profile is cut along the
@@ -1769,10 +1891,77 @@ mod imp {
     /// then the stretches join one another. The sweep along a closed path whose sides meet comes
     /// out filled. Moved only (`translate`), the profile never turns about a bend.
     fn swept_run(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
+        swept_run_mitred(plane, pieces, route, translate, RunMitres::default())
+    }
+
+    /// [`swept_run`] with optional entry and exit mitres cut from their own corner stretches
+    /// before the run's stretches join. Cutting a mitre from the whole of a multi-segment run
+    /// that turns through round corners lets the mitre box reach across the body and remove
+    /// material from distant segments of the same run (#40044).
+    fn swept_run_mitred(
+        plane: &Plane,
+        pieces: &[Piece],
+        route: &[crate::PathSeg],
+        translate: bool,
+        mitres: RunMitres,
+    ) -> Result<(Brep, [Affine; 3])> {
         let reached = if translate { Vec::new() } else { bends_reached(plane, pieces, route) };
-        if !reached.iter().any(|r| *r) {
-            return swept(plane, pieces, route, translate);
+        let route_len: f64 = route.iter().map(seg_len).sum();
+        let entry_split = mitres.entry.and_then(|m| {
+            let s = m.split;
+            if !(s > 0 && s < route.len()) {
+                return None;
+            }
+            let entry_pose = moved_plane(plane, m.dir * -m.lead);
+            let cutter = mitre_cutter_box(
+                entry_pose.origin,
+                entry_pose.x,
+                entry_pose.y,
+                pieces,
+                m.mitre.at,
+                m.dir,
+                m.cut_normal,
+                m.mitre.axis,
+                m.lead,
+                m.adjacent_arc,
+            );
+            segments_overlap_mitre_box(plane, pieces, route, s..route.len(), &cutter).then_some(s)
+        });
+        let exit_split = mitres.exit.and_then(|m| {
+            let s = m.split;
+            if !(s > 0 && s < route.len()) {
+                return None;
+            }
+            let end_affine = carried_along(route, route_len)?;
+            let exit_pose = moved_plane(&placed(plane, &end_affine), m.dir * -m.lead);
+            let cutter = mitre_cutter_box(
+                exit_pose.origin,
+                exit_pose.x,
+                exit_pose.y,
+                pieces,
+                m.mitre.at,
+                m.dir,
+                m.cut_normal,
+                m.mitre.axis,
+                m.lead,
+                m.adjacent_arc,
+            );
+            segments_overlap_mitre_box(plane, pieces, route, 0..s, &cutter).then_some(s)
+        });
+        if !reached.iter().any(|r| *r) && entry_split.is_none() && exit_split.is_none() {
+            let (mut brep, motions) = swept(plane, pieces, route, translate)?;
+            if let Some(m) = mitres.entry {
+                let entry_pose = moved_plane(plane, m.dir * -m.lead);
+                brep = apply_run_mitre(&brep, &entry_pose, pieces, m)?;
+            }
+            if let Some(m) = mitres.exit {
+                let exit_pose = moved_plane(&placed(plane, &motions[2]), m.dir * -m.lead);
+                brep = apply_run_mitre(&brep, &exit_pose, pieces, m)?;
+            }
+            return Ok((brep, motions));
         }
+        let entry_on_bend = mitres.entry.is_some_and(|m| reached.get(m.corner_seg).copied().unwrap_or(false));
+        let exit_on_bend = mitres.exit.is_some_and(|m| reached.get(m.corner_seg).copied().unwrap_or(false));
         let mut pose = *plane;
         let mut total = IDENTITY;
         // The motion half way along the first stretch, else half way round the first bend.
@@ -1781,6 +1970,7 @@ mod imp {
         // Each part ranked: 0 a stretch, 1 a bend's side nearer the path, 2 its other side.
         let mut groups: Vec<Vec<(u8, Brep)>> = Vec::new();
         let mut lead: Vec<(u8, Brep)> = Vec::new();
+        let mut exit_bend_sides: Vec<(u8, Brep)> = Vec::new();
         let mut i = 0;
         while let Some(seg) = route.get(i) {
             if reached.get(i).copied().unwrap_or(false) {
@@ -1797,31 +1987,68 @@ mod imp {
                         sides.push((rank, turned));
                     }
                 }
-                match groups.last_mut() {
-                    Some(g) => g.extend(sides),
-                    None => lead.extend(sides),
+                if exit_on_bend && mitres.exit.is_some_and(|m| m.corner_seg == i && i + 1 < route.len()) {
+                    exit_bend_sides.extend(sides);
+                } else {
+                    match groups.last_mut() {
+                        Some(g) => g.extend(sides),
+                        None => lead.extend(sides),
+                    }
                 }
                 bend_middle.get_or_insert_with(|| affine_after(&affine_turned(center, k, angle * 0.5), &total));
                 pose = turned_plane(&pose, center, k, angle);
                 total = affine_after(&affine_turned(center, k, angle), &total);
                 i += 1;
             } else {
-                let j = i + reached.iter().skip(i).take_while(|r| !**r).count();
+                let mut j = i + reached.iter().skip(i).take_while(|r| !**r).count();
+                if let Some(s) = entry_split
+                    && i < s
+                    && s < j
+                {
+                    j = s;
+                }
+                if let Some(s) = exit_split
+                    && i < s
+                    && s < j
+                {
+                    j = s;
+                }
                 let stretch = route.get(i..j).ok_or_else(|| KernelError::Internal("path stretch".into()))?;
-                let (brep, [_, mid, last]) = swept(&pose, pieces, stretch, false)?;
+                let (mut brep, [_, mid, last]) = swept(&pose, pieces, stretch, false)?;
+                let next_pose = placed(&pose, &last);
+                if i == 0
+                    && !entry_on_bend
+                    && let Some(m) = mitres.entry
+                {
+                    let entry_pose = moved_plane(&pose, m.dir * -m.lead);
+                    brep = apply_run_mitre(&brep, &entry_pose, pieces, m)?;
+                }
+                if j == route.len()
+                    && !exit_on_bend
+                    && let Some(m) = mitres.exit
+                {
+                    let exit_pose = moved_plane(&next_pose, m.dir * -m.lead);
+                    brep = apply_run_mitre(&brep, &exit_pose, pieces, m)?;
+                }
                 middle.get_or_insert_with(|| affine_after(&mid, &total));
-                groups.push(vec![(0, brep)]);
-                pose = placed(&pose, &last);
+                let mut group = vec![(0, brep)];
+                if j == route.len() && !exit_bend_sides.is_empty() {
+                    group.append(&mut exit_bend_sides);
+                }
+                groups.push(group);
+                pose = next_pose;
                 total = affine_after(&last, &total);
                 i = j;
             }
         }
         // Sides of bends the route starts with join the stretch they meet: the last, round a
         // closed route, else the first.
-        let closed = match (route.first(), route.last()) {
-            (Some(f), Some(l)) => l.end().dist(f.start()) <= 1e-6,
-            _ => false,
-        };
+        let closed = mitres.entry.is_none()
+            && mitres.exit.is_none()
+            && match (route.first(), route.last()) {
+                (Some(f), Some(l)) => l.end().dist(f.start()) <= 1e-6,
+                _ => false,
+            };
         match (closed, groups.last_mut()) {
             (true, Some(g)) => g.append(&mut lead),
             _ => match groups.first_mut() {
@@ -1840,6 +2067,20 @@ mod imp {
                 acc = combined(&acc, &b, solidcraft_smlib::BooleanOp::Union, "sweep bend")?;
             }
             joined.push(acc);
+        }
+        if entry_on_bend
+            && let Some(m) = mitres.entry
+            && let Some(first) = joined.first_mut()
+        {
+            let entry_pose = moved_plane(plane, m.dir * -m.lead);
+            *first = apply_run_mitre(first, &entry_pose, pieces, m)?;
+        }
+        if exit_on_bend
+            && let Some(m) = mitres.exit
+            && let Some(last) = joined.last_mut()
+        {
+            let exit_pose = moved_plane(&pose, m.dir * -m.lead);
+            *last = apply_run_mitre(last, &exit_pose, pieces, m)?;
         }
         let brep = joined_runs(joined)?;
         let middle = middle.or(bend_middle).unwrap_or(IDENTITY);
@@ -1973,7 +2214,31 @@ mod imp {
                     route.push(crate::PathSeg::Line { a: b1, b: b1 + t1 * post });
                 }
                 let from = moved_plane(&pose, t0 * -pre);
-                let (mut piece, [_, middle, last_affine]) = swept_run(&from, pieces, &route, false)?;
+                let lead = usize::from(pre > 0.0);
+                let collinear_line = |s: &crate::PathSeg, dir: Vec3| matches!(*s, crate::PathSeg::Line { a, b } if (b - a).normalized().is_some_and(|d| d.dot(dir) >= (1e-3f64).det_cos()));
+                let entry_segs = if collinear_line(first, t0) { segs.iter().take_while(|s| collinear_line(s, t0)).count() } else { 1 };
+                let exit_segs = if collinear_line(last, t1) { segs.iter().rev().take_while(|s| collinear_line(s, t1)).count() } else { 1 };
+                let run_mitres = RunMitres {
+                    entry: entry.map(|m| RunMitre {
+                        mitre: m,
+                        dir: -t0,
+                        cut_normal: -m.normal,
+                        lead: pre,
+                        adjacent_arc: arc_spec(first),
+                        split: if entry_segs == segs.len() { route.len() } else { lead + entry_segs },
+                        corner_seg: lead,
+                    }),
+                    exit: exit.map(|m| RunMitre {
+                        mitre: m,
+                        dir: t1,
+                        cut_normal: m.normal,
+                        lead: post,
+                        adjacent_arc: arc_spec(last),
+                        split: if exit_segs == segs.len() { 0 } else { lead + segs.len() - exit_segs },
+                        corner_seg: lead + segs.len() - 1,
+                    }),
+                };
+                let (piece, [_, middle, last_affine]) = swept_run_mitred(&from, pieces, &route, false, run_mitres)?;
                 let exit_pose = moved_plane(&placed(&from, &last_affine), t1 * -post);
                 // Each wall is known by its piece's middle half way along the stretch of the run
                 // that point keeps between the mitres: a point standing `s` ahead of the path
@@ -1986,16 +2251,7 @@ mod imp {
                     let at = carried_along(&route, pre + 0.5 * run_length - ahead).map_or_else(|| apply(&middle, q), |m| apply(&m, q));
                     Seed { at, piece }
                 }));
-                let lead = usize::from(pre > 0.0);
                 inside.extend(segment_seeds(&from, pieces, &route, lead..lead + segs.len(), false));
-                if let Some(m) = entry {
-                    let cut = mitre_cutter(pose.origin, pose.x, pose.y, pieces, m.at, -t0, -m.normal, m.axis, pre, arc_spec(first))?;
-                    piece = combined(&piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")?;
-                }
-                if let Some(m) = exit {
-                    let cut = mitre_cutter(exit_pose.origin, exit_pose.x, exit_pose.y, pieces, m.at, t1, m.normal, m.axis, post, arc_spec(last))?;
-                    piece = combined(&piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")?;
-                }
                 (piece, exit_pose)
             };
             parts.push(piece);

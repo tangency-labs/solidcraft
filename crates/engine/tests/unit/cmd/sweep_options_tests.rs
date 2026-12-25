@@ -1208,3 +1208,32 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     assert!(ok(&s), "the fillet still finds its edge");
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }
+
+/// #40044: sweeping a wide rectangle round a closed path with three round corners and one sharp
+/// corner builds the full solid (32,401.57 mm³), not a notched one (29,725.42 mm³).
+#[test]
+fn sweep_round_closed_path_with_round_and_sharp_corners_keeps_full_volume() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [66.21, 0]], "ids": ["p0"], "infer": false}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [66.21, 0], "through": [71.54158513, 2.20841487], "end": [73.75, 7.54], "id": "p1"}));
+    run(&mut s, "sketch.line", json!({"points": [[73.75, 7.54], [73.75, 59.69]], "ids": ["p2"], "infer": false}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [73.75, 59.69], "through": [71.54158513, 65.02158513], "end": [66.21, 67.23], "id": "p3"}));
+    run(&mut s, "sketch.line", json!({"points": [[66.21, 67.23], [7.54, 67.23]], "ids": ["p4"], "infer": false}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [7.54, 67.23], "through": [2.20841487, 65.02158513], "end": [0, 59.69], "id": "p5"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 59.69], [0, 0]], "ids": ["p6"], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [33.105, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [33.279, 0], [33.279, 6.59], [0, 6.59]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": "Prof", "path_sketch": "Path", "path": ["p0", "p1", "p2", "p3", "p4", "p5", "p6"], "operation": "new", "body_name": "S"}),
+    );
+    let m = measure(&s, "S");
+    let exact = ((73.75 * 67.23 - 3.0 * (1.0 - PI / 4.0) * 7.54 * 7.54) - (73.75 - 2.0 * 33.279) * (67.23 - 2.0 * 33.279)) * 6.59;
+    assert!((m.volume - exact).abs() <= 1e-3, "got {} vs exact {exact}", m.volume);
+}

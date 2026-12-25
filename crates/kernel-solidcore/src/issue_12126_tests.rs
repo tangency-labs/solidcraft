@@ -196,3 +196,144 @@ fn a_profile_touching_the_centre_of_a_bend_is_swept_whole() {
     assert_eq!(crate::smlib_sweeps::UNION_LOAD.with(std::cell::Cell::get), 0, "a profile touching the axis takes no unions");
     close(volume(&b), 320.0 + FRAC_PI_2 / 2.0 * 4.0 * 4.0 * 4.0, "line then bend as tight as the profile");
 }
+
+/// #40044: round a closed path with both round and sharp corners, a smooth run curves through the
+/// round corners and comes back near its start at a sharp corner. Cutting that corner's mitre box
+/// from the whole multi-segment run carved material out of earlier/later segments of the same run.
+#[test]
+fn a_wide_profile_round_a_closed_path_with_round_and_sharp_corners_keeps_its_volume() {
+    let (w, h, r, pw, ph) = (73.75, 67.23, 7.54, 33.279, 6.59);
+    let corner_loss = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    let exact = ((w * h - 3.0 * corner_loss) - (w - 2.0 * pw) * (h - 2.0 * pw)) * ph;
+
+    let base = vec![
+        PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(w - r, 0.0, 0.0) },
+        PathSeg::Arc { a: Vec3::new(w - r, 0.0, 0.0), center: Vec3::new(w - r, r, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 },
+        PathSeg::Line { a: Vec3::new(w, r, 0.0), b: Vec3::new(w, h - r, 0.0) },
+        PathSeg::Arc { a: Vec3::new(w, h - r, 0.0), center: Vec3::new(w - r, h - r, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 },
+        PathSeg::Line { a: Vec3::new(w - r, h, 0.0), b: Vec3::new(r, h, 0.0) },
+        PathSeg::Arc { a: Vec3::new(r, h, 0.0), center: Vec3::new(r, h - r, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 },
+        PathSeg::Line { a: Vec3::new(0.0, h - r, 0.0), b: Vec3::new(0.0, 0.0, 0.0) },
+    ];
+    let plane = Plane { origin: Vec3::new(33.105, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let prof = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(pw, 0.0), Vec2::new(pw, ph), Vec2::new(0.0, ph)]), holes: vec![] };
+
+    // Split on p0 at the profile's plane (as `from_profile_on_closed_path` does): previously lost
+    // 2,676.15 mm³ (29,725.42 mm³ instead of 32,401.57 mm³).
+    let mut split = vec![PathSeg::Line { a: Vec3::new(33.105, 0.0, 0.0), b: Vec3::new(w - r, 0.0, 0.0) }];
+    split.extend_from_slice(&base[1..]);
+    split.push(PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(33.105, 0.0, 0.0) });
+    let b = sweep(&plane, &prof, &split).unwrap();
+    assert_eq!((b.shell_count(), b.face_count(), b.validity()), (1, 13, Vec::<String>::new()));
+    assert!((volume(&b) - exact).abs() <= 1e-4, "split: got {} vs exact {exact}", volume(&b));
+
+    // Every cyclic starting segment of the closed path gives the same exact solid (rot 1..6
+    // previously lost 31.05 or 51.76 mm³).
+    for rot in 0..base.len() {
+        let mut rotated = base[rot..].to_vec();
+        rotated.extend_from_slice(&base[..rot]);
+        let b = sweep(&plane, &prof, &rotated).unwrap();
+        assert_eq!((b.shell_count(), b.face_count(), b.validity()), (1, 13, Vec::<String>::new()), "rot={rot}");
+        assert!((volume(&b) - exact).abs() <= 1e-4, "rot={rot}: got {} vs exact {exact}", volume(&b));
+    }
+
+    // A narrow profile (width < r) split close to the sharp corner must not be notched by the
+    // exit mitre either.
+    let narrow_w = 5.0;
+    let narrow_plane = Plane { origin: Vec3::new(3.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let narrow_prof = Region2 {
+        outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(narrow_w, 0.0), Vec2::new(narrow_w, ph), Vec2::new(0.0, ph)]),
+        holes: vec![],
+    };
+    let mut near_split = vec![PathSeg::Line { a: Vec3::new(3.0, 0.0, 0.0), b: Vec3::new(w - r, 0.0, 0.0) }];
+    near_split.extend_from_slice(&base[1..]);
+    near_split.push(PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(3.0, 0.0, 0.0) });
+    let ri = r - narrow_w;
+    let narrow_exact =
+        ((w * h - 3.0 * corner_loss) - ((w - 2.0 * narrow_w) * (h - 2.0 * narrow_w) - 3.0 * (1.0 - std::f64::consts::FRAC_PI_4) * ri * ri)) * ph;
+    let b = sweep(&narrow_plane, &narrow_prof, &near_split).unwrap();
+    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()));
+    assert!((volume(&b) - narrow_exact).abs() <= 1e-3, "narrow near corner: got {} vs exact {narrow_exact}", volume(&b));
+
+    // Starting directly at the sole sharp corner with a profile reaching outward (-3..10): the
+    // closing sharp corner must be mitred cleanly so the outer corner is not missing.
+    let out_prof =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(-3.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 4.0), Vec2::new(-3.0, 4.0)]), holes: vec![] };
+    let ro = r + 3.0;
+    let out_exact = (((w + 6.0) * (h + 6.0) - 3.0 * (1.0 - std::f64::consts::FRAC_PI_4) * ro * ro) - (w - 20.0) * (h - 20.0)) * 4.0;
+    let b = sweep(&plane, &out_prof, &base).unwrap();
+    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()));
+    assert!((volume(&b) - out_exact).abs() <= 1e-3, "outward at closing corner: got {} vs exact {out_exact}", volume(&b));
+
+    // Mixed 1, 2, and 3 round corners with rectangle, trapezoid, triangle, and stepped wide
+    // profiles (covering both leading and trailing sharp corners relative to the profile split).
+    let cases: [([bool; 4], f64, f64, f64, f64, f64, usize); 6] = [
+        ([false, true, true, true], 67.0, 53.6, 10.81, 24.43, 6.0, 3), // stepped
+        ([true, true, true, false], 46.6, 42.7, 3.15, 15.86, 5.0, 2),  // triangle
+        ([false, true, true, true], 66.9, 69.2, 12.23, 31.33, 4.5, 1), // trapezoid
+        ([true, true, false, false], 60.0, 50.0, 6.0, 22.0, 5.0, 0),   // 2 round corners, rect
+        ([true, false, false, false], 55.0, 48.0, 5.5, 20.0, 4.0, 0),  // 1 round corner, rect
+        ([true, true, true, false], 50.0, 44.0, 6.0, 25.0, 4.0, 0),    // filled (hole closed)
+    ];
+    for (rd, cw, ch, cr, cpw, cph, kind) in cases {
+        let k_round = rd.iter().filter(|&&b| b).count() as f64;
+        let [r0, r1, r2, r3] = rd.map(|b| if b { cr } else { 0.0 });
+        let mid_x = 0.5 * (r3 + (cw - r0));
+        let mut p = vec![PathSeg::Line { a: Vec3::new(mid_x, 0.0, 0.0), b: Vec3::new(cw - r0, 0.0, 0.0) }];
+        if rd[0] {
+            p.push(PathSeg::Arc { a: Vec3::new(cw - r0, 0.0, 0.0), center: Vec3::new(cw - cr, cr, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 });
+        }
+        p.push(PathSeg::Line { a: Vec3::new(cw, r0, 0.0), b: Vec3::new(cw, ch - r1, 0.0) });
+        if rd[1] {
+            p.push(PathSeg::Arc { a: Vec3::new(cw, ch - r1, 0.0), center: Vec3::new(cw - cr, ch - cr, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 });
+        }
+        p.push(PathSeg::Line { a: Vec3::new(cw - r1, ch, 0.0), b: Vec3::new(r2, ch, 0.0) });
+        if rd[2] {
+            p.push(PathSeg::Arc { a: Vec3::new(r2, ch, 0.0), center: Vec3::new(cr, ch - cr, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 });
+        }
+        p.push(PathSeg::Line { a: Vec3::new(0.0, ch - r2, 0.0), b: Vec3::new(0.0, r3, 0.0) });
+        if rd[3] {
+            p.push(PathSeg::Arc { a: Vec3::new(0.0, r3, 0.0), center: Vec3::new(cr, cr, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 });
+        }
+        p.push(PathSeg::Line { a: Vec3::new(r3, 0.0, 0.0), b: Vec3::new(mid_x, 0.0, 0.0) });
+
+        let cplane = Plane { origin: Vec3::new(mid_x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let (pts, width_at): (Vec<Vec2>, Box<dyn Fn(f64) -> f64>) = match kind {
+            0 => (vec![Vec2::new(0.0, 0.0), Vec2::new(cpw, 0.0), Vec2::new(cpw, cph), Vec2::new(0.0, cph)], Box::new(move |_| cpw)),
+            1 => {
+                let top = cpw * 0.55;
+                (
+                    vec![Vec2::new(0.0, 0.0), Vec2::new(cpw, 0.0), Vec2::new(top, cph), Vec2::new(0.0, cph)],
+                    Box::new(move |z| cpw + (top - cpw) * (z / cph)),
+                )
+            }
+            2 => (vec![Vec2::new(0.0, 0.0), Vec2::new(cpw, 0.0), Vec2::new(0.0, cph)], Box::new(move |z| cpw * (1.0 - z / cph))),
+            _ => {
+                let (sw, sh) = (cpw * 0.5, cph * 0.5);
+                (
+                    vec![Vec2::new(0.0, 0.0), Vec2::new(cpw, 0.0), Vec2::new(cpw, sh), Vec2::new(sw, sh), Vec2::new(sw, cph), Vec2::new(0.0, cph)],
+                    Box::new(move |z| if z < sh { cpw } else { sw }),
+                )
+            }
+        };
+        let cprof = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
+        let outer_area = cw * ch - k_round * (1.0 - std::f64::consts::FRAC_PI_4) * cr * cr;
+        let slice_area = |d: f64| {
+            let hole = if 2.0 * d >= cw.min(ch) {
+                0.0
+            } else if d >= cr {
+                (cw - 2.0 * d) * (ch - 2.0 * d)
+            } else {
+                let r_in = cr - d;
+                (cw - 2.0 * d) * (ch - 2.0 * d) - k_round * (1.0 - std::f64::consts::FRAC_PI_4) * r_in * r_in
+            };
+            outer_area - hole
+        };
+        let n = 400;
+        let dz = cph / f64::from(n);
+        let want: f64 = (0..n).map(|i| slice_area(width_at((f64::from(i) + 0.5) * dz)) * dz).sum();
+        let b = sweep(&cplane, &cprof, &p).unwrap();
+        assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "rd={rd:?} kind={kind}");
+        close(volume(&b), want, &format!("rd={rd:?} kind={kind}"));
+    }
+}
