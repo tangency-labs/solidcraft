@@ -3898,9 +3898,9 @@ fn blend_impl(
         )
     };
     // a chamfer beside a sliver of a spline face's knots, refused: some build only with that
-    // face's derivatives as they were before #35734 (tangency-labs/solidcraft#40024)
+    // face's derivatives from the basis functions there too (tangency-labs/solidcraft#40024)
     let made = if kind == Blend::Chamfer {
-        or_differenced_otherwise(body, DifferencedSpans::None, |sliver| sliver, tried)
+        or_differenced_otherwise(body, DifferencedSpans::None, |_, sliver| sliver, tried)
     } else {
         tried()
     };
@@ -12982,35 +12982,35 @@ fn fillet_variable_impl(
     })
 }
 
-/// A variable round by `attempt` ([`law_corners_or_as_before`]), and where it is refused once more
-/// with the derivatives of the spline faces beside it from the differences of their control points
-/// on every span ([`DifferencedSpans::Every`], tangency-labs/solidcraft#40024): on a closed edge
-/// some rounds build only so. A round that builds the first way is not touched.
+/// A variable round by `attempt` ([`law_corners_or_as_before`]), and where one of a whole closed
+/// edge is refused ([`Error::LawCornerWhereItCloses`]) once more with the derivatives of the spline
+/// faces beside it from the differences of their control points on every span
+/// ([`DifferencedSpans::Every`], tangency-labs/solidcraft#40024): some build only so. A round that
+/// builds the first way is not touched. Another refusal is not tried again: of 210 rounds of an
+/// open edge none built so, and those refusals are to come early (#26784, #32976).
 ///
 /// # Errors
 /// Those of `attempt`, and of the first try where both are refused.
 fn or_with_differences<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
-    or_differenced_otherwise(
-        body,
-        DifferencedSpans::Every,
-        |_| true,
-        || law_corners_or_as_before(body, &attempt),
-    )
+    let closes = |e: &Error, _: bool| matches!(e, Error::LawCornerWhereItCloses { .. });
+    or_differenced_otherwise(body, DifferencedSpans::Every, closes, || {
+        law_corners_or_as_before(body, &attempt)
+    })
 }
 
-/// `attempt`, a blend of `body`, and where it is refused and `again` says so, given whether a
-/// station of it was on a sliver of a spline face's knots, once more with the derivatives of those
-/// faces from the differences of their control points on the spans `spans`
-/// ([`crate::session::differencing`]). Where that is refused too, the first refusal is the answer. A
-/// size only tried to see what fits is tried once, and so is a blend that is part of one tried this
-/// way: the whole is tried again, not each part of it.
+/// `attempt`, a blend of `body`, and where it is refused and `again` says so, given the refusal and
+/// whether a station of it was on a sliver of a spline face's knots, once more with the derivatives
+/// of those faces from the differences of their control points on the spans `spans`
+/// ([`crate::session::differencing`]). Where that is refused too, the first refusal is the answer.
+/// A size only tried to see what fits is tried once, and so is a blend that is part of one tried
+/// this way: the whole is tried again, not each part of it.
 ///
 /// # Errors
 /// Those of `attempt`; a cancellation, a stop for fuel or a body changed meanwhile at once.
 fn or_differenced_otherwise<T>(
     body: &Body,
     spans: DifferencedSpans,
-    again: impl FnOnce(bool) -> bool,
+    again: impl FnOnce(&Error, bool) -> bool,
     attempt: impl Fn() -> Result<T>,
 ) -> Result<T> {
     if estimated_sizes() || crate::session::is_differencing() {
@@ -13026,7 +13026,7 @@ fn or_differenced_otherwise<T>(
             | Error::Argument
             | Error::Unsupported(_)),
         ) => return Err(e),
-        Err(e) if again(sliver) => e,
+        Err(e) if again(&e, sliver) => e,
         other => return other,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
