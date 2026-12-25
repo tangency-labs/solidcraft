@@ -648,9 +648,9 @@ pub struct CopiedFeatureResult {
     pub created_bodies: Vec<String>,
     /// The material this cut kept of what it removed (`Feature::keep_removed`), by name.
     pub kept_bodies: Vec<String>,
-    /// The pieces this join split off its targets, by name (`ModelState::split_off`). Each counts
-    /// as made by the feature that made its target, so it is not in `created_bodies`.
-    pub split_bodies: Vec<String>,
+    /// The pieces this join split off its targets (`cmd::clipboard::split_off`). Each counts as made
+    /// by the feature that made its target, so it is not in `created_bodies`.
+    pub split_bodies: Vec<(String, String)>,
     /// The single body changed by this feature on the full source model, if uniquely identified.
     pub edited_body: Option<String>,
     /// Slim state just after this feature, keeping only externally-transferred bodies needed when
@@ -841,7 +841,7 @@ impl CopiedModel {
                             has_error: r.error.is_some(),
                             created_bodies,
                             kept_bodies,
-                            split_bodies: r.state.split_off(f.id).to_vec(),
+                            split_bodies: cmd::clipboard::split_off(&r.state, f.id),
                             edited_body,
                             external_after,
                             external_before,
@@ -2135,6 +2135,9 @@ pub struct Session {
     /// For each Surface Chamfer in [`Self::clipboard`], the feature that made the surface whose frame
     /// its `up` is in, and the way from that frame to the one the surface was made in (#38421).
     pub(crate) clipboard_ups: std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
+    /// For each join in [`Self::clipboard`], the pieces it had split off its targets as it was
+    /// copied (`cmd::clipboard::split_off`).
+    pub(crate) clipboard_splits: std::collections::BTreeMap<u64, Vec<(String, String)>>,
     /// The design [`Self::clipboard`] was copied from, as it was then: what its bodies have been
     /// renamed to since is read from the two designs (#39383).
     pub(crate) clipboard_doc: Option<Arc<Document>>,
@@ -3250,6 +3253,7 @@ impl Session {
             history_traversals: 0,
             clipboard: Vec::new(),
             clipboard_ups: Default::default(),
+            clipboard_splits: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -7466,6 +7470,7 @@ impl Session {
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
             clipboard_ups: self.clipboard_ups.clone(),
+            clipboard_splits: self.clipboard_splits.clone(),
             clipboard_doc: self.clipboard_doc.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
@@ -7758,6 +7763,7 @@ impl Session {
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
             clipboard_ups: Default::default(),
+            clipboard_splits: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
