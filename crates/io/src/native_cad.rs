@@ -718,6 +718,12 @@ pub struct CadmpegOptions {
     pub root_name: Option<String>,
     /// OpenUSD: each placement of a component placed once is named after the component.
     pub component_names: bool,
+    /// OpenUSD: the stage has Y up, the design turned to stand in it, as phone viewers and game
+    /// engines have it; Z up, as the design has it, when physics is written.
+    pub y_up: bool,
+    /// OpenUSD: the colour (sRGB) of a material for each body with no look and no colour, so a
+    /// viewer does not show it in a look of its own; `None` writes such a body with no material.
+    pub default_colour: Option<[u8; 3]>,
     /// STEP: omit the trailing `:1`, `:2`, ... occurrence index suffix on exported assembly
     /// occurrence names (#31153).
     pub omit_instance_suffix: bool,
@@ -818,7 +824,7 @@ mod convert {
 
     /// The design history of a FreeCAD file (`name`), rebuilt.
     pub(super) fn design(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        super::design::rebuild(&history(name, bytes)?)
+        super::design::rebuild(&history(name, bytes)?, name)
     }
 
     /// The sketches of a FreeCAD file (`name`) alone.
