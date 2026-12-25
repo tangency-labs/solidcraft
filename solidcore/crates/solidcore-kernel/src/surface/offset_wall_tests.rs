@@ -585,6 +585,49 @@ fn a_sheet_whose_kept_bound_is_only_stated_is_proved_before_its_wall_is_related(
     }
 }
 
+/// #38600: a face trimmed out of a larger sheet and its thickened copy. The face lies on the whole
+/// sheet `S` (40 long in u) and keeps its whole box, its trim at u = 0.3. The copy is `S + 2 n` of
+/// the part from 0.3 to 1, its net the certified offset of that part, and keeps that definition.
+/// The two boxes' patches end 0.3 x 40 = 12 mm apart, past the budget of 0.04, but over the base's
+/// box the copy is proved 2 from the face. A copy that keeps no definition has no box to go by,
+/// and one whose base is another surface gives none: neither is proved.
+#[test]
+fn a_sheet_made_from_a_part_of_a_faces_surface_is_proved_over_that_part() {
+    let k = Kernel::default();
+    let whole = sheet(&k, 0.0, false, None);
+    let SurfaceKind::BSpline(form) = whole.surface.kind() else {
+        panic!("a spline record is a B-spline");
+    };
+    let part = extract_patch(form.gw_nurb().unwrap(), Rectangle::new(0.3, 1.0, 0.0, 1.0)).unwrap();
+    let made = certified_offset(&k, &part, 2.0, 1e-4).unwrap();
+    let copy = |base: Option<&Surface>| {
+        let mut surface = Surface::from(BSplineSurface::from_gw_nurb(&made.surface));
+        if let Some(base) = base {
+            surface.set_offset_definition(
+                OffsetDefinition::new(base.clone(), 2.0, made.bound).unwrap(),
+            );
+        }
+        FaceSurface {
+            surface,
+            uv_domain: Extent2d::from_bounds(0.3, 0.0, 1.0, 1.0),
+            trims: true,
+            scale: [1.0, 1.0],
+        }
+    };
+    // the copy lies along the face's +n, so its material does and its outward normal is -n
+    let face = Side {
+        face: &whole,
+        outward: -1.0,
+    };
+    let bound = |b: &FaceSurface| offset_bound(&k, &face, b, 2.0, 0.04).unwrap();
+    let base = Surface::from(BSplineSurface::from_gw_nurb(&part));
+    let proved = bound(&copy(Some(&base))).unwrap();
+    assert!(proved > 0.0 && proved <= 0.04, "{proved}");
+    assert_eq!(bound(&copy(None)), None);
+    let elsewhere = sheet(&k, 1.0, false, None).surface;
+    assert_eq!(bound(&copy(Some(&elsewhere))), None);
+}
+
 /// A net refined to another's knots is made only within the cap on its control points, checked
 /// before anything is made: a bicubic patch (4 × 4) given the nine interior knots of a net broken
 /// at every tenth in u holds 13 × 4 = 52 points, refined at a cap of 52 and not at 51.

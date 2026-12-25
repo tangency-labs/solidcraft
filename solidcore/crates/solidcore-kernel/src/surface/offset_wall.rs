@@ -841,6 +841,13 @@ pub fn offset_relation(
 /// wall's relation ([`offset_relation`]) and a built sheet's distance from the offset it stands
 /// for both read it.
 ///
+/// The two boxes must name the same part of the wall, or the patches' ends lie farther apart than
+/// any budget. A trimmed face keeps its whole surface and that surface's box (a loft cut by a
+/// plane), and a sheet made from that face ends at its trims. So where the boxes prove nothing
+/// and `b` keeps an offset definition, `a`'s patch is taken over the box of the definition's base
+/// instead ([`base_box`]): the part of `a`'s surface the sheet was made from. The bound is then of
+/// that part, proved in the same way.
+///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a `depth` or `budget` that is not finite and positive; the
 /// kernel's cancellation.
@@ -862,7 +869,55 @@ pub fn offset_bound(
     if !(kept_bound_proved(sa) && kept_bound_proved(sb)) {
         return Ok(None);
     }
-    let (Some(pa), Some(pb)) = (patch(k, sa, &a.face.uv_domain), patch(k, sb, &b.uv_domain)) else {
+    if let Some(bound) = patch_offset_bound(k, a, &a.face.uv_domain, b, depth, budget)? {
+        return Ok(Some(bound));
+    }
+    match base_box(k, sa, sb) {
+        Some(box_) => patch_offset_bound(k, a, &box_, b, depth, budget),
+        None => Ok(None),
+    }
+}
+
+/// The natural box of the base of the offset definition `sheet` keeps, where the base is a part of
+/// `s` in `s`'s own parameters: the two give one point (within the zone tolerance) at the box's
+/// corners, the middles of its sides and its centre, the check [`patch`] makes. It only names the
+/// part of `s` the proof is asked of. `None` where `sheet` keeps no definition, or its base is
+/// another surface or runs its parameters another way.
+fn base_box(k: &Kernel, s: &Surface, sheet: &Surface) -> Option<Extent2d> {
+    let base = definition(sheet)?.base();
+    let form = as_b_spline(k, base).ok()??;
+    let net = form.gw_nurb()?;
+    let box_ = Extent2d::from_bounds(
+        *net.u_knots().first()?,
+        *net.v_knots().first()?,
+        *net.u_knots().last()?,
+        *net.v_knots().last()?,
+    );
+    let zone = k.tolerances.zone_tol_3d;
+    let mid = box_.mid();
+    for u in [box_.u_min(), mid.x, box_.u_max()] {
+        for v in [box_.v_min(), mid.y, box_.v_max()] {
+            let uv = Point2::new(u, v);
+            match (s.evaluate_point(k, uv), form.evaluate_point(uv)) {
+                (Ok(x), Ok(y)) if x.distance(y) <= zone => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(box_)
+}
+
+/// [`offset_bound`] with `a`'s patch taken over `box_`.
+fn patch_offset_bound(
+    k: &Kernel,
+    a: &Side<'_>,
+    box_: &Extent2d,
+    b: &FaceSurface,
+    depth: f64,
+    budget: f64,
+) -> Result<Option<f64>> {
+    let (sa, sb) = (&a.face.surface, &b.surface);
+    let (Some(pa), Some(pb)) = (patch(k, sa, box_), patch(k, sb, &b.uv_domain)) else {
         return Ok(None);
     };
     // into the material: against the outward normal, which is the form's own where outward is 1
