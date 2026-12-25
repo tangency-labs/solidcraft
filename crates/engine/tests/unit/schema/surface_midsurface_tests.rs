@@ -1461,6 +1461,7 @@ fn a_plate_is_covered_once_inside_cells_nested_frames_and_a_tube() {
     ] {
         let (area, warning) = midsurface_area(&mut plate_with(more), "Part", json!({}));
         assert!((area - want).abs() < want * 1e-4, "{what}: {area}, not {want}; {warning}");
+        assert!(!warning.contains("filled over"), "{what}: {warning}");
     }
 }
 

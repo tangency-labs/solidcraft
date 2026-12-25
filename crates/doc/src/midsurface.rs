@@ -2210,9 +2210,11 @@ fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Resu
 /// Whether flat pair `inner` lies in an opening that flat pair `outer`, in the same halfway plane,
 /// is filled over: the part of a plate inside a closed frame of walls standing on it, beside the
 /// part outside. The faces outside the frame and inside it are two, side by side; only the filling
-/// lays one pair over the other.
+/// lays one pair over the other. A pair whose faces have no part in common (with a frame on each side
+/// of the plate, one face outside it and one inside) is all filling, and has no `filled` of its own.
 fn stands_in(inner: &Pair, outer: &Pair, tol: f64) -> bool {
-    if inner.round.is_some() || outer.round.is_some() || outer.filled.is_empty() {
+    let filling = if outer.filled.is_empty() && outer.filled_over > 0.0 { &outer.shared } else { &outer.filled };
+    if inner.round.is_some() || outer.round.is_some() || filling.is_empty() {
         return false;
     }
     same_direction(inner.mid.outward, outer.mid.outward)
@@ -2220,7 +2222,7 @@ fn stands_in(inner: &Pair, outer: &Pair, tol: f64) -> bool {
         && in_frame(inner, &outer.frame, tol * 100.0).is_some_and(|on| {
             on.first().is_some_and(|r| {
                 let at = r.interior_point();
-                outer.filled.iter().any(|o| o.contains(at))
+                filling.iter().any(|o| o.contains(at))
             })
         })
 }
