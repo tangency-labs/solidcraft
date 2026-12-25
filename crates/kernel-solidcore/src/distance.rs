@@ -969,9 +969,9 @@ fn share_material(a: &Body, b: &Body) -> Result<bool> {
     let one_place = (1e-6 * a.size().max(b.size()) + 1e-6).max(a.tolerance()).max(b.tolerance());
     for (first, second) in [(a, b), (b, a)] {
         let shared = crate::validating(crate::Validation::EachStep, || crate::boolean(first, second, crate::BoolOp::Intersect)).0;
-        match shared.and_then(|part| part.map(|p| crate::measure_mass(&p)).transpose()) {
+        match shared.and_then(|part| part.map(|p| crate::measure_mass(&p).map(|m| (m, p))).transpose()) {
             // A thin part's area is twice its face's, so it is `2 volume / area` thick.
-            Ok(Some(part)) if 2.0 * part.volume > one_place * part.area => match misread(&part, a, b) {
+            Ok(Some((part, body))) if 2.0 * part.volume > one_place * part.area => match misread(&part, &body, a, b) {
                 None => return Ok(true),
                 Some(why) => log::debug!("overlap: {why}"),
             },
@@ -983,13 +983,34 @@ fn share_material(a: &Body, b: &Body) -> Result<bool> {
     Ok(disjoint == Some(false))
 }
 
-/// Why `part`, measured as what `a` and `b` share, can't be theirs, or can't be checked.
-fn misread(part: &crate::MassMeasure, a: &Body, b: &Body) -> Option<String> {
+/// Why `shared`, measured as `part`, can't be what `a` and `b` share, or can't be checked. One as
+/// big as the smaller of them is looked at itself: what they share has all its material in both.
+fn misread(part: &crate::MassMeasure, shared: &Body, a: &Body, b: &Body) -> Option<String> {
     let (Ok(ma), Ok(mb)) = (crate::measure_mass(a), crate::measure_mass(b)) else {
         return Some("not checked: one of the two solids could not be measured".into());
     };
-    overlap_out_of_bounds(part.volume, &part.bbox, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox))
-        .or_else(|| whole_body_overlap_contradicted(part.volume, part.centroid, (ma.volume, mb.volume), a, b))
+    if let Some(why) = overlap_out_of_bounds(part.volume, &part.bbox, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox)) {
+        return Some(why);
+    }
+    let whole = part.volume >= ma.volume.abs().min(mb.volume.abs()) * WHOLE_BODY_SHARE;
+    match whole.then(|| material_in_both(shared, a, b)).flatten() {
+        Some(true) => None,
+        Some(false) => Some("not checked: the shared part has material outside one of the two bodies; the boolean misread this pair".into()),
+        None => whole_body_overlap_contradicted(part.volume, part.centroid, (ma.volume, mb.volume), a, b),
+    }
+}
+
+/// Whether the points taken in the material of `shared` all lie inside both `a` and `b` (`true`),
+/// or one lies outside either (`false`). `None` when they can't tell: there are none, one lies on
+/// a face, or the kernel fails.
+fn material_in_both(shared: &Body, a: &Body, b: &Body) -> Option<bool> {
+    let points = shared.material_points(WHOLE_BODY_PROBE_FACES).ok()?;
+    let mut classes = a.classify_points(&points).ok()?;
+    classes.extend(b.classify_points(&points).ok()?);
+    if classes.contains(&PointClass::Outside) {
+        return Some(false);
+    }
+    (!classes.is_empty() && classes.iter().all(|&c| c == PointClass::Inside)).then_some(true)
 }
 
 /// Why a shared part of this volume and box can't be that of two bodies of these volumes and
@@ -1018,6 +1039,9 @@ pub fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3),
 /// How many of the smaller body's faces [`whole_body_overlap_contradicted`] probes under at most.
 pub const WHOLE_BODY_PROBE_FACES: usize = 64;
 
+/// The share of the smaller body's volume from which an overlap claims the whole of it.
+const WHOLE_BODY_SHARE: f64 = 1.0 - 1e-3;
+
 /// Verifies a claimed whole-body overlap (`volume >= 0.999 * min(va, vb)`) via exact point
 /// classification: if the boolean claims that essentially all of the smaller body sits inside the
 /// other body, at least one point in the smaller body's material must not classify strictly
@@ -1032,16 +1056,15 @@ pub const WHOLE_BODY_PROBE_FACES: usize = 64;
 /// measured overlap's own `centroid` is also checked: it speaks against the claim if it lies
 /// strictly inside the smaller body yet strictly outside the other body.
 ///
-/// Such points alone do not refuse an overlap that is short of the whole smaller body: they may
-/// lie in just the part it leaves out, such as a thin bore of the other body through a ball's
-/// centre. It is refused when the ball about one of them that the bodies surely do not share
-/// ([`unshared_about`]) is bigger than what the overlap leaves out.
+/// Such points do not refuse an overlap that is short of the whole smaller body when they may lie
+/// in just the part it leaves out, such as a thin bore of the other body through a ball's centre
+/// ([`centre_left_out`]).
 ///
 /// When no material point can be sampled (or `material_points` fails), the pair is reported as not
 /// checked rather than silently accepted.
 pub fn whole_body_overlap_contradicted(volume: f64, centroid: Vec3, (va, vb): (f64, f64), a: &Body, b: &Body) -> Option<String> {
     let smaller_vol = va.abs().min(vb.abs());
-    if !smaller_vol.is_finite() || smaller_vol <= 0.0 || volume < smaller_vol * (1.0 - 1e-3) {
+    if !smaller_vol.is_finite() || smaller_vol <= 0.0 || volume < smaller_vol * WHOLE_BODY_SHARE {
         return None;
     }
     let (inner, outer) = if va.abs() <= vb.abs() { (a, b) } else { (b, a) };
@@ -1075,18 +1098,8 @@ pub fn whole_body_overlap_contradicted(volume: f64, centroid: Vec3, (va, vb): (f
         && centroid.is_finite()
         && inner.classify_point(centroid).ok() == Some(PointClass::Inside)
         && outer.classify_point(centroid).ok() == Some(PointClass::Outside);
-    let mut outside = if all_outside { interior } else { Vec::new() };
-    if centroid_outside {
-        outside.push(centroid);
-    }
-    if outside.is_empty() {
-        return None;
-    }
-    // The volume the overlap leaves out of the smaller body: nothing, to the accuracy of the
-    // measured volumes, or enough to hold every ball that is surely not shared (twice as much for
-    // rounding: a closed ball-shaped void is just such a ball). A ball that can't be found refuses.
-    let left_out = (smaller_vol - volume).max(0.0);
-    if left_out <= 1e-9 * smaller_vol || outside.iter().any(|&p| unshared_about(p, inner, outer).is_none_or(|ball| ball > 2.0 * left_out)) {
+    let may_be_left_out = centroid_outside && centre_left_out(centroid, smaller_vol - volume, inner, outer);
+    if (all_outside || centroid_outside) && !may_be_left_out {
         return Some(
             "not checked: the shared part equals the whole smaller body, yet its interior points classify outside the other body; the boolean misread this pair"
                 .into(),
@@ -1095,16 +1108,20 @@ pub fn whole_body_overlap_contradicted(volume: f64, centroid: Vec3, (va, vb): (f
     None
 }
 
-/// The volume of the largest ball about `p`, a point inside `inner` and outside `outer`, that
-/// reaches no face of either: all of it lies in `inner` and none in `outer`. `None` when a
-/// distance can't be found.
-fn unshared_about(p: Vec3, inner: &Body, outer: &Body) -> Option<f64> {
-    let mut radius = f64::INFINITY;
-    for body in [inner, outer] {
+/// Whether `centre`, inside `inner` and outside `outer`, may lie in just the volume `left_out` of
+/// `inner` that their overlap leaves out. A face of `outer` must then lie in the material of
+/// `inner`, so nearer than any of `inner` (none does for a pin in its bore), and the ball up to
+/// it, which they surely do not share, must fit in `left_out`: twice as much, for rounding, as a
+/// closed ball-shaped void is just such a ball. `false` too when nothing is left out, to the
+/// accuracy of measured volumes, or a distance can't be found.
+fn centre_left_out(centre: Vec3, left_out: f64, inner: &Body, outer: &Body) -> bool {
+    let to_faces = |body: &Body| {
         let faces: Vec<usize> = (0..body.face_count()).collect();
-        radius = radius.min(point_closest(p, body, Members::Faces(&faces)).ok()??.distance);
-    }
-    Some(4.0 / 3.0 * std::f64::consts::PI * radius.det_powi(3))
+        point_closest(centre, body, Members::Faces(&faces)).ok().flatten().map(|d| d.distance)
+    };
+    let (Some(to_inner), Some(to_outer)) = (to_faces(inner), to_faces(outer)) else { return false };
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * to_outer.det_powi(3);
+    to_outer < to_inner * (1.0 - 1e-6) && ball <= 2.0 * left_out
 }
 
 /// Bound the penetration of two placed solids. The box check distinguishes

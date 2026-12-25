@@ -168,6 +168,12 @@ fn a_tube_coped_round_another_stands_off_by_its_gap() {
     }
 }
 
+/// Why a part of this volume and centre can't be what `a` and `b` share, as Interference asks.
+fn by_measures(volume: f64, centre: Vec3, a: &Body, b: &Body) -> Option<String> {
+    let of = |body: &Body| crate::measure_mass(body).unwrap().volume;
+    whole_body_overlap_contradicted(volume, centre, (of(a), of(b)), a, b)
+}
+
 /// A solid all but wholly in another that leaves out only a thin bore or a small void there shares
 /// the rest with it, though its centre and the points taken in it may lie in just that part. A ball
 /// of radius 10 less a bore of radius r through its centre is 4/3 π (100 - r²)^(3/2) mm³, a cube of
@@ -190,36 +196,56 @@ fn a_shared_part_that_leaves_out_a_thin_bore_is_an_overlap() {
         ("a cube", bored(&cube(20.0), z, 0.05), cube(10.0), 8000.0 - 20.0 * pi * 0.0025),
         ("a ball about a void", less(&cube(20.0), &round(0.4)), round(10.0), 4.0 / 3.0 * pi * (1000.0 - 0.064)),
     ] {
-        let part = crate::boolean(&outer, &inner, crate::BoolOp::Intersect).unwrap().unwrap();
-        let part = crate::measure_mass(&part).unwrap();
+        let shared = crate::boolean(&outer, &inner, crate::BoolOp::Intersect).unwrap().unwrap();
+        let part = crate::measure_mass(&shared).unwrap();
         assert!((part.volume - want).abs() < 1e-6, "{what}: {} for {want}", part.volume);
-        // All of the smaller solid can't be shared: its centre lies in the bore.
-        let all = crate::measure_mass(&inner).unwrap();
+        let all = crate::measure_mass(&inner).unwrap().volume;
         for (a, b) in [(&outer, &inner), (&inner, &outer)] {
-            assert_eq!(misread(&part, a, b), None, "{what}");
-            assert!(misread(&all, a, b).is_some(), "{what}: the whole of it");
+            assert_eq!(misread(&part, &shared, a, b), None, "{what}");
+            // By its measures alone too, but not all of the smaller solid: its centre lies in the bore.
+            assert_eq!(by_measures(part.volume, part.centroid, a, b), None, "{what}");
+            assert!(by_measures(all, part.centroid, a, b).is_some(), "{what}: the whole of it");
             assert_eq!(first_overlap(&[a, b]).unwrap(), Some([0, 1]), "{what}");
         }
     }
 }
 
-/// A misread boolean that hands back a pin seated in its bore (#21553), or a screw whose head sits
-/// free in a counterbore, is still refused when the part measures up to 0.05 % or 0.005 % short of
-/// the whole: the ball about its centre reaching the nearest face, 5 mm (524 mm³) for the pin and
-/// over 2 mm (33 mm³) for the screw, is not shared, while the claim leaves out 0.4 and 0.02 mm³.
+/// A misread boolean that hands back a solid seated in its bore or pocket (#21553), or a screw whose
+/// head sits free in a counterbore, is still refused when the part measures 0.05 % (the screw:
+/// 0.005 %) short of the whole, by its own material and by its measures alone. The centre of the
+/// washer and of the tube lies in their hole. That of the offset tube lies 0.05 inside its wall: its
+/// hole, 10 x 10 about x = 3.7875 in 20 x 20, puts it at -100 x 3.7875 / 300 = -1.2625, and the hole
+/// starts at -1.2125. No face of the seat lies nearer, so it is not in a bore of the seat.
 #[test]
 fn a_misread_part_a_little_short_of_the_whole_is_not_an_overlap() {
     let rod = |z: f64, r: f64, h: f64| cylinder(v(0.0, 0.0, z), v(0.0, 0.0, 1.0), r, h).unwrap();
     let less = |body: &Body, tool: &Body| crate::boolean(body, tool, crate::BoolOp::Cut).unwrap().unwrap();
-    let plate = box_solid(v(-20.0, -20.0, 0.0), v(20.0, 20.0, 16.0)).unwrap();
+    // A block about the Z axis moved by `x`, from `z` up.
+    let block = |x: f64, wide: f64, deep: f64, z: f64, high: f64| {
+        box_solid(v(x - wide / 2.0, -deep / 2.0, z), v(x + wide / 2.0, deep / 2.0, z + high)).unwrap()
+    };
+    let plate = block(0.0, 40.0, 40.0, 0.0, 16.0);
     let screw = crate::boolean(&rod(2.0, 2.5, 8.0), &rod(10.0, 4.25, 5.0), crate::BoolOp::Union).unwrap().unwrap();
     let tapped = less(&less(&plate, &rod(-1.0, 2.1, 18.0)), &rod(10.0, 6.0, 7.0));
-    for (what, body, seat, short) in [("a pin", rod(3.0, 5.0, 10.0), less(&plate, &rod(-1.0, 5.0, 18.0)), 5e-4), ("a screw", screw, tapped, 5e-5)] {
+    let washer = less(&rod(10.0, 8.0, 1.6), &rod(9.0, 4.2, 4.0));
+    let counterbored = less(&less(&plate, &rod(-1.0, 3.0, 18.0)), &rod(10.0, 8.5, 7.0));
+    let tube = less(&block(0.0, 60.0, 25.0, 10.0, 238.0), &block(0.0, 55.0, 20.0, 9.0, 240.0));
+    let sleeve = less(&block(0.0, 100.0, 60.0, 0.0, 260.0), &block(0.0, 61.0, 26.0, 10.0, 260.0));
+    let offset_tube = less(&block(0.0, 20.0, 20.0, 5.0, 10.0), &block(3.7875, 10.0, 10.0, 4.0, 12.0));
+    let pocketed = less(&plate, &block(0.0, 22.0, 22.0, 5.0, 12.0));
+    for (what, body, seat, short) in [
+        ("a pin", rod(3.0, 5.0, 10.0), less(&plate, &rod(-1.0, 5.0, 18.0)), 5e-4),
+        ("a screw", screw, tapped, 5e-5),
+        ("a washer", washer, counterbored, 5e-4),
+        ("a tube", tube, sleeve, 5e-4),
+        ("an offset tube", offset_tube, pocketed, 5e-4),
+    ] {
         for share in [1.0, 1.0 - short] {
             let mut part = crate::measure_mass(&body).unwrap();
             part.volume *= share;
             for (a, b) in [(&seat, &body), (&body, &seat)] {
-                assert!(misread(&part, a, b).is_some(), "{what}, {share} of it");
+                assert!(misread(&part, &body, a, b).is_some(), "{what}, {share} of it");
+                assert!(by_measures(part.volume, part.centroid, a, b).is_some(), "{what}, {share} of it by its measures");
             }
         }
     }
@@ -305,7 +331,7 @@ fn a_misread_shared_part_is_not_taken_for_an_overlap() {
         ("a pin in full material", pin(5.0), block(0.0), pin(5.0), true),
     ] {
         for (first, second) in [(&a, &b), (&b, &a)] {
-            let why = misread(&whole(&part), first, second);
+            let why = misread(&whole(&part), &part, first, second);
             assert_eq!(why.is_none(), theirs, "{what}: {why:?}");
         }
     }

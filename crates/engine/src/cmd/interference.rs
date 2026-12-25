@@ -1115,10 +1115,10 @@ pub(crate) fn impossible_overlap_cached(
 /// Why a shared part of `a` and `b` measured as `m` can't be theirs: a part shared by two bodies
 /// is no bigger than the smaller one, lies inside both of their boxes, and — when it claims to
 /// equal the entire smaller body — cannot have every sampled interior point of that body classify
-/// strictly outside the other body, unless what it leaves out can hold those points. A boolean
+/// strictly outside the other body, unless its centre lies in what the part leaves out. A boolean
 /// that misreads a pin seated in its bore or a disk seated in a pocket can hand back a whole body
-/// (#21553); that is reported as not checked, never as an overlap. `None`: the part fits (or a body can't be measured, and the overlap stands as
-/// measured).
+/// (#21553); that is reported as not checked, never as an overlap. `None`: the part fits (or a
+/// body can't be measured, and the overlap stands as measured).
 #[allow(dead_code)]
 pub(crate) fn impossible_overlap(m: &solidcraft_kernel::MassMeasure, a: &Body, b: &Body) -> Option<String> {
     let (ma, mb) = (solidcraft_kernel::measure_mass(a).ok()?, solidcraft_kernel::measure_mass(b).ok()?);
