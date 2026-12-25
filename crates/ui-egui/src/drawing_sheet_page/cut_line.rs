@@ -400,7 +400,7 @@ mod tests {
         // The corner dragged past the first end turns the line towards its arrows.
         let past = half().reshape(Grip::End(0), Vec2::new(90.0, 50.0), Vec2::new(15.0, 0.0), NONE);
         let why = past.release().unwrap_err();
-        assert!(why.contains("turns away from its arrows"), "{why}");
+        assert!(why.contains("must turn away from its arrows"), "{why}");
         let onto = half().reshape(Grip::End(2), Vec2::new(100.0, 40.0), Vec2::new(0.0, 10.0), NONE);
         assert!(onto.release().unwrap_err().contains("0.5 mm"), "an end on its corner: {:?}", onto.release());
     }
