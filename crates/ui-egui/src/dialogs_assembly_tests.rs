@@ -6698,6 +6698,8 @@ fn interference_window_copies_its_results() {
 /// points as their picks. Ruled, Match, Fair, Morph and Surface Sweep went the same way, and
 /// Ruled and Morph also keep a direction, which is stored in the component's frame. So did the stored points the form shows no pick for: a Blend's seam and
 /// align points, a Patch's point off the faces and an Extend's up-to point off its target.
+/// Surface Extrude to a point, Rib, Web and the planes along a path, tangent and in the middle did
+/// it too (#40140).
 #[test]
 fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
@@ -6731,7 +6733,72 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
         p[key] = points;
         h.app.run("surface.blend", p).unwrap()["feature"].as_u64().unwrap()
     }
+    fn rib(h: &mut crate::scenario::Harness, command: &'static str) -> u64 {
+        h.app.run("sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 30], [60, 30]], "ids": ["a"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run(command, json!({"sketch": "R", "curves": ["a"], "thickness": 3, "draft": "2 deg", "pull": [0, 0, 1]})).unwrap()["feature"]
+            .as_u64()
+            .unwrap()
+    }
     let cases: Vec<(&str, Make)> = vec![
+        (
+            "surface.extrude to a point in the air",
+            Box::new(|h| {
+                sketch(h, "S", json!("XY"), [0, 0], [40, 40]);
+                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [20, 15, 30]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "surface.extrude to a face",
+            Box::new(move |h| {
+                block(h);
+                sketch(h, "S", json!("XY"), [5, 5], [15, 15]);
+                h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [30, 20, 20]})).unwrap()["feature"].as_u64().unwrap()
+            }),
+        ),
+        (
+            "solid.rib",
+            Box::new(move |h| {
+                block(h);
+                rib(h, "solid.rib")
+            }),
+        ),
+        (
+            "solid.web",
+            Box::new(move |h| {
+                block(h);
+                rib(h, "solid.web")
+            }),
+        ),
+        (
+            "construct.plane.tangent",
+            Box::new(move |h| {
+                h.app.run("solid.cylinder", json!({"base": [10, 10, 0], "diameter": 20, "height": 20, "body_name": "Cyl"})).unwrap();
+                run("construct.plane.tangent", json!({"face": {"face": [20, 10, 10]}, "at": [20, 10, 10]}))(h)
+            }),
+        ),
+        (
+            "construct.plane.midplane",
+            Box::new(move |h| {
+                block(h);
+                run("construct.plane.midplane", json!({"a": {"face": [0, 20, 10]}, "b": {"face": [60, 20, 10]}}))(h)
+            }),
+        ),
+        (
+            "construct.plane.along_path",
+            Box::new(move |h| {
+                block(h);
+                run("construct.plane.along_path", json!({"path": {"edge": [30, 40, 20]}, "t": 0.25}))(h)
+            }),
+        ),
+        (
+            "construct.point.along_path",
+            Box::new(move |h| {
+                block(h);
+                run("construct.point.along_path", json!({"path": {"edge": [30, 40, 20]}, "t": 0.25}))(h)
+            }),
+        ),
         ("surface.blend seam", Box::new(|h| blend(h, "seam", json!([[40, 10, 0], [50, 10, 0]])))),
         ("surface.blend align", Box::new(|h| blend(h, "align", json!([[45, 20, 0], [45, 20, 0]])))),
         (
@@ -6980,6 +7047,33 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
         }
     }
     assert!(failed.is_empty(), "after an unchanged OK:\n{}", failed.join("\n"));
+}
+
+/// Edit Feature of a Surface Extrude to a point in a moved part doesn't take the face of another
+/// part that lies where the point would be without the move.
+#[test]
+fn edit_surface_extrude_in_a_moved_part_leaves_another_parts_face_alone() {
+    let mut h = crate::scenario::Harness::new();
+    // Its top holds [20, 15, 30], the point as the moved part saves it.
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 5, "corner": [0, 0, 25], "body_name": "Other"})).unwrap();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 15, 5]})).unwrap();
+    h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let made = h.app.run("surface.extrude", json!({"sketch": "S", "profiles": [0], "to": [120, 30, 35]})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    let to = |app: &SolveApp| match &app.session.doc.feature(id).unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::SurfaceExtrude { extent, .. } => extent.to.unwrap().0,
+        other => panic!("{other:?}"),
+    };
+    let saved = Vec3::new(20.0, 15.0, 30.0);
+    assert!((to(&h.app) - saved).len() < 1e-9, "{:?}", to(&h.app));
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    assert!((to(&h.app) - saved).len() < 1e-6, "after an unchanged OK: {:?}", to(&h.app));
 }
 
 /// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
