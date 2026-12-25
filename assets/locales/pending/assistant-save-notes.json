@@ -1,0 +1,74 @@
+{
+  "en": {
+    "cmd.design_notes.clear": "Delete Saved Notes",
+    "cmd.design_notes.list": "List Saved Notes",
+    "cmd.design_notes.record": "Save Notes",
+    "ui.agent_chat_delete_notes": "Delete saved notes ({count})",
+    "ui.agent_chat_notes_deleted": "Saved notes deleted. Save the design to take them out of its file.",
+    "ui.agent_chat_save_notes": "Save notes",
+    "ui.agent_chat_save_notes_tip": "Keep a note in the design each time the Assistant changes it: the time, your request, and the features and parameters it changed. Notes are saved in the design file and go with it when you share it."
+  },
+  "ar": {
+    "cmd.design_notes.clear": "حذف الملاحظات المحفوظة",
+    "cmd.design_notes.list": "سرد الملاحظات المحفوظة",
+    "cmd.design_notes.record": "حفظ الملاحظات",
+    "ui.agent_chat_delete_notes": "حذف الملاحظات المحفوظة ({count})",
+    "ui.agent_chat_notes_deleted": "حُذفت الملاحظات المحفوظة. احفظ التصميم لإزالتها من ملفه.",
+    "ui.agent_chat_save_notes": "حفظ الملاحظات",
+    "ui.agent_chat_save_notes_tip": "احتفظ بملاحظة في التصميم كلما غيّره المساعد: الوقت وطلبك والميزات والمعاملات التي غيّرها. تُحفظ الملاحظات في ملف التصميم وتنتقل معه عند مشاركته."
+  },
+  "de": {
+    "cmd.design_notes.clear": "Gespeicherte Notizen löschen",
+    "cmd.design_notes.list": "Gespeicherte Notizen auflisten",
+    "cmd.design_notes.record": "Notizen speichern",
+    "ui.agent_chat_delete_notes": "Gespeicherte Notizen löschen ({count})",
+    "ui.agent_chat_notes_deleted": "Gespeicherte Notizen gelöscht. Speichern Sie den Entwurf, um sie auch aus der Datei zu entfernen.",
+    "ui.agent_chat_save_notes": "Notizen speichern",
+    "ui.agent_chat_save_notes_tip": "Bei jeder Änderung durch den Assistenten eine Notiz im Entwurf speichern: die Uhrzeit, Ihre Anfrage und die geänderten Merkmale und Parameter. Die Notizen stehen in der Entwurfsdatei und werden mit ihr weitergegeben."
+  },
+  "he": {
+    "cmd.design_notes.clear": "מחיקת ההערות השמורות",
+    "cmd.design_notes.list": "הצגת רשימת ההערות השמורות",
+    "cmd.design_notes.record": "שמירת הערות",
+    "ui.agent_chat_delete_notes": "מחיקת ההערות השמורות ({count})",
+    "ui.agent_chat_notes_deleted": "ההערות השמורות נמחקו. יש לשמור את התכן כדי להסיר אותן מהקובץ.",
+    "ui.agent_chat_save_notes": "שמירת הערות",
+    "ui.agent_chat_save_notes_tip": "שמירת הערה בתכן בכל פעם שהעוזר משנה אותו: השעה, הבקשה שלך והפיצ'רים והפרמטרים ששונו. ההערות נשמרות בקובץ התכן ועוברות איתו כשמשתפים אותו."
+  },
+  "ja": {
+    "cmd.design_notes.clear": "保存したメモを削除",
+    "cmd.design_notes.list": "保存したメモを一覧表示",
+    "cmd.design_notes.record": "メモを保存",
+    "ui.agent_chat_delete_notes": "保存したメモを削除 ({count})",
+    "ui.agent_chat_notes_deleted": "保存したメモを削除しました。ファイルからも取り除くには、デザインを保存してください。",
+    "ui.agent_chat_save_notes": "メモを保存",
+    "ui.agent_chat_save_notes_tip": "アシスタントがデザインを変更するたびに、日時、依頼内容、変更したフィーチャーとパラメータをメモとしてデザインに保存します。メモはデザインファイルに保存され、ファイルを共有すると一緒に渡されます。"
+  },
+  "ko": {
+    "cmd.design_notes.clear": "저장된 메모 삭제",
+    "cmd.design_notes.list": "저장된 메모 목록",
+    "cmd.design_notes.record": "메모 저장",
+    "ui.agent_chat_delete_notes": "저장된 메모 삭제 ({count})",
+    "ui.agent_chat_notes_deleted": "저장된 메모를 삭제했습니다. 파일에서도 없애려면 디자인을 저장하세요.",
+    "ui.agent_chat_save_notes": "메모 저장",
+    "ui.agent_chat_save_notes_tip": "어시스턴트가 디자인을 바꿀 때마다 시간, 요청 내용, 바뀐 피처와 매개변수를 메모로 디자인에 저장합니다. 메모는 디자인 파일에 저장되며 파일을 공유하면 함께 전달됩니다."
+  },
+  "vi": {
+    "cmd.design_notes.clear": "Xóa ghi chú đã lưu",
+    "cmd.design_notes.list": "Liệt kê ghi chú đã lưu",
+    "cmd.design_notes.record": "Lưu ghi chú",
+    "ui.agent_chat_delete_notes": "Xóa ghi chú đã lưu ({count})",
+    "ui.agent_chat_notes_deleted": "Đã xóa các ghi chú đã lưu. Hãy lưu bản thiết kế để gỡ chúng khỏi tệp.",
+    "ui.agent_chat_save_notes": "Lưu ghi chú",
+    "ui.agent_chat_save_notes_tip": "Lưu một ghi chú vào bản thiết kế mỗi khi Trợ lý thay đổi nó: thời gian, yêu cầu của bạn, cùng các tính năng và tham số đã thay đổi. Ghi chú được lưu trong tệp thiết kế và đi kèm khi bạn chia sẻ tệp."
+  },
+  "zh": {
+    "cmd.design_notes.clear": "删除已保存的笔记",
+    "cmd.design_notes.list": "列出已保存的笔记",
+    "cmd.design_notes.record": "保存笔记",
+    "ui.agent_chat_delete_notes": "删除已保存的笔记 ({count})",
+    "ui.agent_chat_notes_deleted": "已删除保存的笔记。保存设计后，文件中也不再包含它们。",
+    "ui.agent_chat_save_notes": "保存笔记",
+    "ui.agent_chat_save_notes_tip": "每当助手更改设计时，在设计中保存一条笔记：时间、你的请求，以及它更改的特征和参数。笔记保存在设计文件中，分享文件时会一并带上。"
+  }
+}
