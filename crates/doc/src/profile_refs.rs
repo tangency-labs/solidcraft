@@ -1,4 +1,5 @@
 //! Exact profile references through analytic offset topology transitions.
+use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
