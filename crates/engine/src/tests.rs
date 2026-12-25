@@ -2554,6 +2554,7 @@ mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
 mod join_beside_chamfered_bore;
 mod join_copies_saved;
+mod join_pieces_copied;
 mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
