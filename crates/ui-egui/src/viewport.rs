@@ -30380,7 +30380,8 @@ mod tests {
         let around_far = [[110.0, 15.0], [110.0, 85.0], [130.0, 85.0], [130.0, 15.0], [112.0, 15.0]];
         h.step(&json!({"drag": path(&around_far), "steps": 6})).unwrap();
         assert_eq!(fixed(&h), [true, false, true], "the lasso fixes the line in it");
-        // Other tools take no box.
+        // Other tools take no box: the same box that Fix took does nothing for Parallel.
+        h.call("ui.set", json!({"lassoSelect": false}));
         h.app.start("sketch.constraint.parallel");
         h.frames(2);
         h.step(&json!({"drag": path(&[[10.0, 10.0], [90.0, 90.0]])})).unwrap();
