@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::hatch::Pattern;
 use solidcraft_engine::doc::drawing::{Drawing, FillPaint};
 use solidcraft_engine::doc::{WholeProfileBoundary, ids};
-use solidcraft_engine::drawing_scene::{self, FillTarget, NO_FILL_REGION, SketchState, UNCERTIFIED_FILL_REGION};
+use solidcraft_engine::drawing_scene::{self, FillTarget, NO_FILL_REGION, SketchState, TOO_MANY_HOLES, UNCERTIFIED_FILL_REGION};
 use solidcraft_engine::geom::paper::line::LineKind;
 use solidcraft_engine::geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_theme::Tokens;
@@ -114,11 +114,13 @@ fn typed_pen(typed: &str, empty: f64) -> Result<f64, String> {
     if typed.trim().is_empty() { Ok(empty) } else { super::parts_list::millimetres(typed) }
 }
 
-/// Why nothing can be filled at a point, in the app's language where the engine names the reason.
+/// Why a shape can't be found or filled, in the app's language where the engine names the reason.
 fn refusal(why: String) -> String {
     match why.as_str() {
         NO_FILL_REGION => tr!("ui.drawing_fill_tool.no_shape").to_string(),
         UNCERTIFIED_FILL_REGION => tr!("ui.drawing_fill_tool.not_whole").to_string(),
+        // A command's refusal names the command and the fill before its reason.
+        _ if why.ends_with(TOO_MANY_HOLES) => tr!("ui.drawing_fill_tool.too_many_holes").to_string(),
         _ => why,
     }
 }
@@ -200,7 +202,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
                 Ok(_) => {
                     close_panel(app);
                 }
-                Err(error) => app.set_status(error, true),
+                Err(error) => app.set_status(refusal(error), true),
             }
         }
         _ => {}
@@ -241,7 +243,7 @@ fn change_shape(app: &mut SolveApp, drawing: &Drawing, fill: u64, sketch: u64, b
     if drawing.fills.iter().any(|other| other.id != fill && other.sketch == sketch && other.boundary == *boundary) {
         return Err(tr!("ui.drawing_fill_tool.taken").to_string());
     }
-    app.run("drawing.fill.edit", json!({"fill": ids::encode(fill), "boundary": boundary_param(boundary)}))?;
+    app.run("drawing.fill.edit", json!({"fill": ids::encode(fill), "boundary": boundary_param(boundary)})).map_err(refusal)?;
     stop_picking(app);
     Ok(())
 }
@@ -304,7 +306,7 @@ pub(crate) fn on_sheet(
                     Some(fill) => ("drawing.fill.edit", json!({"fill": ids::encode(fill.id), "paint": paint})),
                     None => ("drawing.sketch.fill", json!({"sketch": ids::encode(sketch), "boundary": boundary_param(&boundary), "paint": paint})),
                 };
-                app.run(command, params).map(|_| ())
+                app.run(command, params).map(|_| ()).map_err(refusal)
             }
             (Err(why), _) | (_, Err(why)) => Err(why),
         };

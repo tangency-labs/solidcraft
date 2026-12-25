@@ -856,6 +856,43 @@ fn the_hatch_card_says_what_it_needs() {
     assert!(fills(&h).is_empty(), "a width that isn't one makes no fill");
 }
 
+/// A shape with too many holes to hatch says so in the card's words, at the click and at a solid fill's OK, and
+/// takes a solid fill.
+#[test]
+fn a_shape_with_too_many_holes_to_hatch_takes_a_solid_fill() {
+    use solidcraft_engine::doc::drawing::FillPaint;
+    let mut h = sketching(Place::Sheet);
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [130, 130]})).unwrap();
+    for n in 0..100 {
+        let center = [16.0 + 12.0 * f64::from(n % 10), 16.0 + 12.0 * f64::from(n / 10)];
+        h.app.run("sketch.circle.center", json!({"center": center, "radius": 3})).unwrap();
+    }
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.hatch"));
+    h.frames_after_preview(4);
+    let said = |h: &Harness| h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    let choose = |h: &mut Harness, pattern: &str| {
+        let row = tr!("ui.drawing_fill_tool.pattern");
+        h.run(&json!([{"click": {"handle": "drawing:fill:pattern"}}, {"frames": 3}, {"click": {"handle": format!("dialog:{row}:{pattern}")}}, {"frames": 3}]))
+            .unwrap();
+    };
+    let at = on_page(&mut h, 22.0, 22.0);
+    h.run(&json!([{"click": at}, {"frames": 60}])).unwrap();
+    assert!(fills(&h).is_empty());
+    assert_eq!(said(&h), tr!("ui.drawing_fill_tool.too_many_holes"));
+    choose(&mut h, tr!("ui.drawing_fill_tool.solid"));
+    h.run(&json!([{"click": at}, {"frames": 60}, {"key": "Escape"}, {"frames": 60}])).unwrap();
+    assert!(matches!(fills(&h)[..], [(_, _, FillPaint::Solid)]), "{:?}", fills(&h));
+
+    // Its own card refuses the pattern the same way, and stays open.
+    h.app.status = None;
+    h.run(&json!([{"click": at}, {"frames": 60}])).unwrap();
+    choose(&mut h, tr!("ui.drawing_fill_tool.lines"));
+    h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
+    h.frames_after_preview(4);
+    assert_eq!(said(&h), tr!("ui.drawing_fill_tool.too_many_holes"));
+    assert!(matches!(fills(&h)[..], [(_, _, FillPaint::Solid)]), "{:?}", fills(&h));
+}
+
 /// The Sheet Sketch button on a sheet with a view waits for a click: on the view, lit under the
 /// pointer, the sketch is the view's; beside it, or over it with Ctrl held, the sheet's. Esc and the
 /// right button put the tool away with nothing made. A selected view, or a sheet with no views,

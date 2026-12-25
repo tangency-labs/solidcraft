@@ -21,6 +21,7 @@
     "ui.drawing_fill_tool.pick_shape": "Click inside another closed shape of the same sketch. Esc keeps the one it has.",
     "ui.drawing_fill_tool.solid": "Solid color",
     "ui.drawing_fill_tool.taken": "Another fill has that shape. Pick a different one.",
+    "ui.drawing_fill_tool.too_many_holes": "Too many holes or curves to hatch in one shape. Use a solid fill, or split the shape.",
     "ui.drawing_sheet_sketch_tool.outline": "That line is the outline of a curved face. Pick an edge.",
     "ui.drawing_sheet_sketch_tool.pick": "Click a view to sketch on it, or the sheet beside it. Hold {key} to sketch on the sheet over a view."
   },
@@ -46,6 +47,7 @@
     "ui.drawing_fill_tool.pick_shape": "انقر داخل شكل مغلق آخر من الرسم نفسه. اضغط Esc للإبقاء على الشكل الحالي.",
     "ui.drawing_fill_tool.solid": "لون مصمت",
     "ui.drawing_fill_tool.taken": "هناك تعبئة أخرى لهذا الشكل. اختر شكلًا مختلفًا.",
+    "ui.drawing_fill_tool.too_many_holes": "في هذا الشكل ثقوب أو منحنيات أكثر مما يمكن تهشيره. استخدم تعبئة بلون مصمت أو قسّم الشكل.",
     "ui.drawing_sheet_sketch_tool.outline": "هذا الخط هو الحد الظاهري لوجه منحنٍ. اختر حافة.",
     "ui.drawing_sheet_sketch_tool.pick": "انقر على مسقط للرسم عليه، أو على الورقة بجانبه. اضغط مع الاستمرار على {key} للرسم على الورقة فوق مسقط."
   },
@@ -71,6 +73,7 @@
     "ui.drawing_fill_tool.pick_shape": "יש ללחוץ בתוך צורה סגורה אחרת של אותה סקיצה. Esc משאיר את הצורה הנוכחית.",
     "ui.drawing_fill_tool.solid": "צבע אחיד",
     "ui.drawing_fill_tool.taken": "לצורה הזאת כבר יש מילוי אחר. יש לבחור צורה אחרת.",
+    "ui.drawing_fill_tool.too_many_holes": "בצורה הזאת יש יותר מדי חורים או עקומות לקווקוו. יש להשתמש במילוי בצבע אחיד או לפצל את הצורה.",
     "ui.drawing_sheet_sketch_tool.outline": "הקו הזה הוא קו המתאר של פאה מעוקלת. יש לבחור מקצוע.",
     "ui.drawing_sheet_sketch_tool.pick": "יש ללחוץ על מבט כדי לשרטט עליו, או על הגיליון לצידו. יש להחזיק {key} כדי לשרטט על הגיליון מעל מבט."
   },
@@ -96,6 +99,7 @@
     "ui.drawing_fill_tool.pick_shape": "同じスケッチの別の閉じた形状の内側をクリックしてください。Esc で今の形状のままにします。",
     "ui.drawing_fill_tool.solid": "単色",
     "ui.drawing_fill_tool.taken": "その形状には別の塗りつぶしがあります。ほかの形状を選択してください。",
+    "ui.drawing_fill_tool.too_many_holes": "この形状は穴または曲線が多すぎるため、ハッチングできません。単色で塗りつぶすか、形状を分割してください。",
     "ui.drawing_sheet_sketch_tool.outline": "この線は曲面の輪郭です。エッジを選択してください。",
     "ui.drawing_sheet_sketch_tool.pick": "スケッチするビュー、またはその横のシートをクリックします。{key} を押しながらクリックすると、ビューの上でもシートにスケッチします。"
   },
@@ -121,6 +125,7 @@
     "ui.drawing_fill_tool.pick_shape": "Nhấp vào bên trong một hình khép kín khác của cùng phác thảo. Nhấn Esc để giữ hình hiện tại.",
     "ui.drawing_fill_tool.solid": "Màu đặc",
     "ui.drawing_fill_tool.taken": "Hình đó đã có vùng tô khác. Hãy chọn hình khác.",
+    "ui.drawing_fill_tool.too_many_holes": "Hình này có quá nhiều lỗ hoặc đường cong để tô gạch. Hãy tô màu đặc hoặc chia nhỏ hình.",
     "ui.drawing_sheet_sketch_tool.outline": "Đường này là đường bao của một mặt cong. Hãy chọn một cạnh.",
     "ui.drawing_sheet_sketch_tool.pick": "Nhấp vào một hình chiếu để phác thảo trên đó, hoặc vào tờ bản vẽ bên cạnh. Giữ {key} để phác thảo trên tờ bản vẽ ở chỗ có hình chiếu."
   },
@@ -146,6 +151,7 @@
     "ui.drawing_fill_tool.pick_shape": "在同一草图的另一个封闭形状内单击。按 Esc 保留当前形状。",
     "ui.drawing_fill_tool.solid": "纯色",
     "ui.drawing_fill_tool.taken": "该形状已有其他填充。请选择别的形状。",
+    "ui.drawing_fill_tool.too_many_holes": "此形状的孔或曲线过多，无法填充剖面线。请使用纯色填充，或拆分该形状。",
     "ui.drawing_sheet_sketch_tool.outline": "该线是曲面的轮廓。请选择一条边。",
     "ui.drawing_sheet_sketch_tool.pick": "单击视图可在其上绘制草图，单击视图旁的图纸则在图纸上绘制。按住 {key} 可在视图处的图纸上绘制。"
   },
@@ -171,6 +177,7 @@
     "ui.drawing_fill_tool.pick_shape": "Klicken Sie in eine andere geschlossene Form derselben Skizze. Mit Esc bleibt die jetzige Form.",
     "ui.drawing_fill_tool.solid": "Vollfarbe",
     "ui.drawing_fill_tool.taken": "Diese Form hat schon eine andere Füllung. Wählen Sie eine andere Form.",
+    "ui.drawing_fill_tool.too_many_holes": "Diese Form hat zu viele Löcher oder Kurven für eine Schraffur. Füllen Sie sie mit einer Vollfarbe oder teilen Sie die Form auf.",
     "ui.drawing_sheet_sketch_tool.outline": "Diese Linie ist der Umriss einer gekrümmten Fläche. Wählen Sie eine Kante.",
     "ui.drawing_sheet_sketch_tool.pick": "Klicken Sie auf eine Ansicht, um darauf zu skizzieren, oder auf das Blatt daneben. Halten Sie {key} gedrückt, um über einer Ansicht auf dem Blatt zu skizzieren."
   },
@@ -196,6 +203,7 @@
     "ui.drawing_fill_tool.pick_shape": "같은 스케치의 다른 닫힌 형상 안쪽을 클릭하세요. Esc를 누르면 지금 형상을 유지합니다.",
     "ui.drawing_fill_tool.solid": "단색",
     "ui.drawing_fill_tool.taken": "그 형상에는 이미 다른 채우기가 있습니다. 다른 형상을 선택하세요.",
+    "ui.drawing_fill_tool.too_many_holes": "이 형상은 구멍이나 곡선이 너무 많아 해칭할 수 없습니다. 단색으로 채우거나 형상을 나누세요.",
     "ui.drawing_sheet_sketch_tool.outline": "이 선은 곡면의 윤곽선입니다. 모서리를 선택하세요.",
     "ui.drawing_sheet_sketch_tool.pick": "스케치할 뷰 또는 그 옆의 시트를 클릭하세요. 뷰 위에서도 시트에 스케치하려면 {key} 키를 누른 채 클릭하세요."
   },
@@ -224,6 +232,7 @@
     "ui.drawing_fill_tool.pick_shape": "उसी स्केच की किसी दूसरी बंद आकृति के अंदर क्लिक करें। Esc दबाने पर मौजूदा आकृति बनी रहती है।",
     "ui.drawing_fill_tool.solid": "ठोस रंग",
     "ui.drawing_fill_tool.taken": "उस आकृति में पहले से दूसरा भराव है। कोई और आकृति चुनें।",
+    "ui.drawing_fill_tool.too_many_holes": "इस आकृति में हैच करने के लिए बहुत ज़्यादा छेद या वक्र हैं। ठोस रंग से भरें, या आकृति को बाँट दें।",
     "ui.drawing_sheet_sketch_tool.outline": "वह रेखा एक वक्र फलक की बाहरी रेखा है। कोई किनारा चुनें।",
     "ui.drawing_sheet_sketch_tool.pick": "किसी दृश्य पर स्केच बनाने के लिए उस पर क्लिक करें, या उसके बगल में शीट पर। दृश्य के ऊपर भी शीट पर स्केच बनाने के लिए {key} दबाए रखें।"
   }

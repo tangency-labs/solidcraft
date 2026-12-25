@@ -127,7 +127,7 @@ use crate::title_block_text::{self, CellText, Set};
 use crate::{EngineError, Result, Session};
 
 pub mod fill;
-pub use fill::{FillTarget, NO_FILL_REGION, UNCERTIFIED_FILL_REGION, fill_profile_at, fill_under};
+pub use fill::{FillTarget, NO_FILL_REGION, TOO_MANY_HOLES, UNCERTIFIED_FILL_REGION, fill_profile_at, fill_under};
 #[path = "drawing_scene_images.rs"]
 mod images;
 #[path = "drawing_scene_kept.rs"]

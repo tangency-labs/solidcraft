@@ -2542,6 +2542,28 @@ fn a_closed_shape_of_any_curves_takes_a_hatch() {
     }
 }
 
+/// A shape with more holes than a hatch takes is refused in plain words, saves nothing, and takes a solid fill.
+#[test]
+fn a_shape_with_too_many_holes_to_hatch_says_so() {
+    let (mut s, _, _, made) = sheet_editor();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10, 10],"p1":[130, 130]}));
+    for n in 0..100 {
+        let center = [16.0 + 12.0 * f64::from(n % 10), 16.0 + 12.0 * f64::from(n / 10)];
+        run(&mut s, "sketch.circle.center", json!({"center":center,"radius":3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let inspected = run(&mut s, "drawing.fill.profiles", json!({"sketch":made["sketch"]}));
+    let boundaries = inspected["fill_profiles"]["boundaries"].as_array().unwrap();
+    let boundary = boundaries.iter().find(|boundary| boundary["holes"].as_array().unwrap().len() == 100).unwrap();
+    let painted = |paint: Value| json!({"sketch":made["sketch"],"boundary":boundary,"paint":paint});
+    let steps = s.undo.len();
+    let why = refused(&mut s, "drawing.sketch.fill", painted(json!({"kind":"builtin_hatch","pattern":"lines_45","pen_width_mm":0.25})));
+    assert!(why.ends_with(crate::drawing_scene::TOO_MANY_HOLES) && !why.contains("budget"), "{why}");
+    assert_eq!((s.undo.len(), open_one(&s).fills.len()), (steps, 0));
+    run(&mut s, "drawing.sketch.fill", painted(json!({"kind":"solid"})));
+    assert_eq!(open_one(&s).fills.len(), 1);
+}
+
 /// A sheet's sketch a person opened and finished with nothing drawn in it goes, as a model's does. One a
 /// script made stays, and so does one that a fill was made for.
 #[test]

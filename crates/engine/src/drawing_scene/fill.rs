@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use cad_values::{Region2, Seg2, Vec2};
+use solidcraft_doc::drawing::hatch::Invalid;
 use solidcraft_doc::drawing::{Drawing, FillPaint, FillPick, ResolvedSketchFill, SheetFillProfile, SheetFillProfiles};
 use solidcraft_doc::ids;
 use solidcraft_geom::Similarity2;
@@ -66,6 +67,20 @@ pub(crate) fn sized(drawing: &Drawing, view: u64, region: &Region2) -> std::resu
     Ok(crate::drawing_view::similar(region, &place))
 }
 
+/// What a hatch says of a shape with more holes or edges than the line clipping takes.
+pub const TOO_MANY_HOLES: &str = "Too many holes or curves to hatch in one shape. Use a solid fill, or split the shape.";
+
+/// Why a pattern's marks can't be made: in plain words where the shape has too much in it.
+fn unhatched(why: Invalid) -> String {
+    match why.0 {
+        // The clipping's limits on a shape, in the words it refuses them with.
+        "too many region holes" | "input piece budget exhausted" | "geometry work budget exhausted" | "boundary event budget exhausted" => {
+            TOO_MANY_HOLES.to_string()
+        }
+        _ => why.to_string(),
+    }
+}
+
 /// The paint of `resolved`, whose region is on paper: a view's comes through [`on_paper`] first.
 pub fn paper_group(drawing: &Drawing, resolved: &ResolvedSketchFill) -> Result<Group> {
     let error = |message: String| {
@@ -96,7 +111,7 @@ pub fn paper_group(drawing: &Drawing, resolved: &ResolvedSketchFill) -> Result<G
             // with its view. A boundary with any curve is followed by straight sides, as a section's is.
             let curved = resolved.region.loops().flat_map(|ring| &ring.segs).any(|seg| !matches!(seg, Seg2::Line { .. }));
             let followed = curved.then(|| crate::drawing_view::polygonal(&resolved.region));
-            let marks = pattern.pattern.marks(followed.as_ref().unwrap_or(&resolved.region)).map_err(|e| error(e.to_string()))?;
+            let marks = pattern.pattern.marks(followed.as_ref().unwrap_or(&resolved.region)).map_err(|e| error(unhatched(e)))?;
             // Count the complete result before growing paper item storage. D6's
             // 40,000-mark cap does not by itself bound four-record filled dots.
             let records = marks.iter().try_fold(1usize, |count, mark| {
