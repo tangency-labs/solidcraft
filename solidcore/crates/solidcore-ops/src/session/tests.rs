@@ -1430,7 +1430,8 @@ fn an_operation_refused_or_wrong_with_a_step_past_a_side_is_done_again_without()
     // (an operation around it is told, for it took the step too)
     for step in [true, false] {
         let around = StepsPastSides::default();
-        stepping_past_sides(around.clone(), || run(step, [Ok(1), Ok(2)]));
+        let (answer, tries, _) = stepping_past_sides(around.clone(), || run(step, [Ok(1), Ok(2)]));
+        assert!(matches!(answer, Ok(1)) && tries == 1);
         assert_eq!(around.any(), step);
     }
 }
