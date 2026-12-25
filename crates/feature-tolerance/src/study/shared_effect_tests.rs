@@ -22,6 +22,7 @@ fn pair(b: f64, sign: f64, shared_effects: Vec<SharedEffect>) -> Study {
             requirement: Some(Requirement { min: Some(-0.05), max: None }),
         }],
         shared_effects,
+        ..Study::default()
     }
 }
 

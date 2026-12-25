@@ -3,7 +3,6 @@
 use super::super::{
     ClosingDimension, ClosingResult, Equation, Limits, Linear, NormalSpread, Process, Requirement, SharedEffect, Study, Term, Variable, evaluate,
 };
-use super::*;
 
 /// 30 ±0.3 less 29.6 ±0.4, whose means drift by `share`: 0.4, required from 0 to 1.
 fn gap(share: f64) -> Study {
