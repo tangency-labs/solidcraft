@@ -49,6 +49,7 @@
 //! [`past_corner`]): out of that face, where the face may grow alone with the side running on
 //! free past the corner, or into it, where it may not.
 
+use solidcore::curve::curve::Curve;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::edge_closest_point;
@@ -57,13 +58,16 @@ pub use solidcore::query::edge_turn::PastCorner;
 /// Why the kernel refuses an extension as too far ([`Error::TooFar`]).
 pub use solidcore::surface::extend::ExtendRefusal;
 use solidcore::surface::extend::{Continuity, Extended};
+use solidcore::surface::reach::curves_on_sides;
 use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::sheet::{merged_faces, one_surface, sheet_of, sheet_on, Pieces};
 use solidcore::topology::brep::side_extend::extended_side;
 use solidcore::topology::brep::trim_extend::corner::corner_distances;
-use solidcore::topology::brep::trim_extend::curved::extend_trim_on_surface;
+use solidcore::topology::brep::trim_extend::curved::{
+    extend_trim_on_surface, extend_trim_past_the_sides_told,
+};
 use solidcore::topology::brep::trim_extend::extend_trim;
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
 use solidcore::topology::{Brep, EdgeId, FaceId};
@@ -248,7 +252,8 @@ fn near(b: &Brep) -> f64 {
 }
 
 /// The side of `surf`'s face box `dom` that `picked` runs along all of, each side not collapsed
-/// a side of the face (on its `edges`).
+/// a side of the face (on its `edges`), and each of the `edges` on a side ([`curves_on_sides`]:
+/// a slit running in from a side may pass between the side's samples).
 fn grown_side(
     k: &Kernel,
     b: &Brep,
@@ -259,11 +264,12 @@ fn grown_side(
     on: f64,
 ) -> solidcore::Result<Result<BoxSide>> {
     let mut grow = None;
+    let mut sides = Vec::new();
     for s in BoxSide::ALL {
         match collapsed(k, surf, dom, s, on)? {
             Err(e) => return Ok(Err(e)),
             Ok(true) => continue,
-            Ok(false) => {}
+            Ok(false) => sides.push(s),
         }
         if !on_edges(k, b, surf, dom, s, edges, on)? {
             return Ok(Err(Error::Unsupported(NOT_A_SIDE)));
@@ -271,6 +277,18 @@ fn grown_side(
         if on_edges(k, b, surf, dom, s, &[picked], on)? {
             grow = Some(s);
         }
+    }
+    let mut curves = Vec::new();
+    for &e in edges {
+        let edge = b.edge(e)?;
+        // an edge with no curve is a point, on the sides that meet there
+        if let Some(curve) = edge.curve.as_ref() {
+            let curve: &Curve = curve;
+            curves.push((curve, edge.interval));
+        }
+    }
+    if !curves_on_sides(k, surf, dom, &sides, &curves, on)? {
+        return Ok(Err(Error::Unsupported(NOT_A_SIDE)));
     }
     Ok(grow.ok_or(Error::Unsupported(NOT_ALL_OF_A_SIDE)))
 }
@@ -498,7 +516,7 @@ fn one_face(
                 return Ok(Err(Error::Unsupported(FLAT_RUN_OFF_OF_A_TRIMMED_EDGE)))
             }
             Err(e) if trimmed_within(&e) => {
-                return Ok(curved_trim_grown(k, b, f, picked, how, distance)?.map(plain))
+                return Ok(curved_trim_grown(k, b, f, picked, how, distance, true)?.map(plain))
             }
             Err(e) => return Ok(Err(e)),
         };
@@ -551,7 +569,9 @@ fn all_along(
     // that built on main (measured at the middle) must still build. Which route builds is not
     // known before trying (a fold, a surface that cannot be continued under the trim, a
     // geodesic that does not settle); its refusal is kept in the note, typed, not dropped.
-    let why = match curved_trim_grown(k, b, f, picked, how, distance) {
+    // The surface is continued past the sides told at first only: where the trim passes another,
+    // the box route below made the sheet before this route could, and later steps rely on it.
+    let why = match curved_trim_grown(k, b, f, picked, how, distance, false) {
         Ok(Ok(r)) => return Ok(Ok(plain(r))),
         Err(e) if e.is_cancelled() => return Err(e),
         Ok(Err(why)) => why,
@@ -600,8 +620,10 @@ fn trim_grown(
 /// ([`extend_trim_on_surface`]): the edge, on its outer loop, moved `distance` outward across the
 /// surface, its neighbours carried on along the geodesics leaving their ends along their
 /// tangents, the surface continued as `how` says past the sides of its box the new trim crosses.
-/// An offset or geodesic not within a tenth of the tolerance is `Unsupported` with its own
-/// reason (not the box route's `NotExact`: no distance is too far for it).
+/// `further`: also past a side only found crossed once the others are continued
+/// ([`extend_trim_past_the_sides_told`] without). An offset or geodesic not within a tenth of the
+/// tolerance is `Unsupported` with its own reason (not the box route's `NotExact`: no distance is
+/// too far for it).
 fn curved_trim_grown(
     k: &mut Kernel,
     b: &Brep,
@@ -609,6 +631,7 @@ fn curved_trim_grown(
     picked: EdgeId,
     how: Continuity,
     distance: f64,
+    further: bool,
 ) -> solidcore::Result<Result<Brep>> {
     // the trim grows past an edge of its outer loop, not of a hole
     if !face_p4::edges(b, f, None, true, None)?.contains(&picked) {
@@ -618,7 +641,12 @@ fn curved_trim_grown(
     if distance <= b.tolerance() {
         return Ok(Err(Error::NoEffect));
     }
-    let made = match extend_trim_on_surface(k, b, f, picked, distance, how) {
+    let grown = if further {
+        extend_trim_on_surface(k, b, f, picked, distance, how)
+    } else {
+        extend_trim_past_the_sides_told(k, b, f, picked, distance, how)
+    };
+    let made = match grown {
         Ok(made) => made,
         Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
         Err(SolidError::NotConverged { .. }) => {

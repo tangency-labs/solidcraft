@@ -1233,7 +1233,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         described.push(describe(s, &world, x).ok_or_else(|| match (missing_point(&world, x), freeform_curve(s, &world, x)) {
             (Some(why), _) => bad(cmd, why),
             (None, Some(kind)) => bad(cmd, format!("this sketch {kind} can't be measured: its exact length can't be found")),
-            (None, None) => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+            (None, None) => match x {
+                Sel::Body { name } if world.body(name).is_none() => bad(cmd, format!("no body named '{name}'")),
+                _ => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+            },
         })?);
     }
     let is_axis = |i: usize| matches!(sels.get(i), Some(Sel::Axis { .. }));

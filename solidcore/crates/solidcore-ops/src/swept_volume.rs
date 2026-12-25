@@ -2126,6 +2126,26 @@ fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body
     upright_along(body, &surfaces, point, axis, start, tangent, path)
 }
 
+/// What [`swept_volume_moved`] and [`swept_volume_framed`] make.
+#[derive(Debug)]
+pub struct Swept {
+    /// The swept solid.
+    pub body: Body,
+    /// The narrow slits of the swept volume that `body` may have filled. Empty where none is.
+    pub closed: Vec<ClosedSlit>,
+}
+
+/// A narrow slit of a swept volume that the solid may have filled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosedSlit {
+    /// A point in it, in the plane the prism's section is read in (the slit runs the prism's
+    /// height); `None` where the look gave up, and it may be anywhere along the section's outline.
+    pub at: Option<[f64; 3]>,
+    /// How far the solid's outline may be off there. A slit deeper than this is at most twice this
+    /// wide; a shallower one can be of any width.
+    pub off: f64,
+}
+
 /// The swept volume of `body` under `moves`, a motion made of simple ones done together
 /// ([`Moves`]: a turn and a slide that roll a wheel, a turn carried round by another turn):
 /// everything it passes through. `body` is unchanged.
@@ -2142,8 +2162,10 @@ fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body
 /// to a ten-millionth of the motion's size, and extruded ([`crate::prism::extrude_planar_regions`]).
 ///
 /// A slit in that region narrower than 40 ten-millionths of the motion's size and no deeper than
-/// about twice that may be closed up **without a refusal or any other sign** (on a 10 mm part,
-/// some 1e-4 mm wide and 2e-4 mm deep). A caller such a slit matters to must look for it.
+/// about twice that may be closed up (on a 10 mm part, some 1e-4 mm wide and 2e-4 mm deep), and so
+/// may one of any width that is no deeper than 20 ten-millionths. Where it may have been,
+/// [`Swept::closed`] says so ([`kernel::planar::closed_slits`]): only what lies
+/// within 10 ten-millionths of the motion's size of the outline goes unsaid.
 ///
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a body that is not one closed solid, one other than
@@ -2154,14 +2176,17 @@ fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body
 ///   move sweeps only itself, and is returned as itself);
 /// - [`Error::Cancelled`] and [`Error::OutOfFuel`], asked for all the while the region is built;
 /// - those of [`Body::to_record`].
-pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
+pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Swept> {
     let rigid = moves.rigid().map_err(refused)?;
     let (record, _) = body.to_record()?;
     if let Some((centre, radius)) = ball_of(&record) {
         let tolerance = kernel::moves::tolerance(&rigid, centre, radius);
         let (path, _error) =
             kernel::moves::path(rigid.moves(), centre, tolerance).map_err(refused)?;
-        return swept_volume_along_curve(body, &[sweep_curve(&path)?]);
+        return Ok(Swept {
+            body: swept_volume_along_curve(body, &[sweep_curve(&path)?])?,
+            closed: Vec::new(),
+        });
     }
     // a prism moved in the plane of its section: that section's swept region, extruded
     swept_prism(body, &record, &rigid, unsupported_moved)
@@ -2177,7 +2202,7 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
 /// normal) sweeps its section's region, extruded between its ends, as under
 /// [`swept_volume_moved`]: the region's loops built from its corners' paths and its edges'
 /// envelopes, fitted to a ten-millionth of the motion's size. A very thin, shallow slit in that
-/// region may be closed up without a refusal or any other sign, as there.
+/// region may be closed up, and [`Swept::closed`] then says so, as there.
 ///
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a body that is not one closed solid, one other than
@@ -2185,7 +2210,7 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
 ///   a line or NURBS, does not lie in a plane square to `up` or whose tangent vanishes, loops
 ///   that do not close;
 /// - those of [`Body::to_record`] and [`crate::prism::extrude_planar_regions`].
-pub fn swept_volume_framed(body: &Body, path: &crate::sweep::Curve, up: [f64; 3]) -> Result<Body> {
+pub fn swept_volume_framed(body: &Body, path: &crate::sweep::Curve, up: [f64; 3]) -> Result<Swept> {
     let (degree, knots, points) = match path {
         crate::sweep::Curve::Line { start, end } => (
             1,
@@ -2222,7 +2247,7 @@ fn swept_prism(
     record: &Record,
     moves: &dyn kernel::moves::Rigid,
     unsupported: fn() -> Error,
-) -> Result<Body> {
+) -> Result<Swept> {
     // the prism is read from its planes and one end's corners: with a wall missing they are the
     // same, and it would be swept as if it were filled
     if !(one_material(record) && body.is_manifold_solid()?) {
@@ -2268,6 +2293,16 @@ fn swept_prism(
             crate::cancel::is_cancelled()
         })
         .map_err(refused)?;
+    let closed = kernel::planar::closed_slits(moves, plane, &polygon, tolerance, &loops, &|| {
+        crate::cancel::is_cancelled()
+    })
+    .map_err(refused)?
+    .into_iter()
+    .map(|s| ClosedSlit {
+        at: s.at.map(|q| plane.lift(q)),
+        off: s.off,
+    })
+    .collect();
     let v2 = |p: [f64; 2]| solidcore_record::Vec2 { x: p[0], y: p[1] };
     let loop2 = |lp: &[kernel::planar::Seg]| solidcore_record::Loop2 {
         segs: lp
@@ -2322,7 +2357,10 @@ fn swept_prism(
     if on_ends != 2 * loops.len() {
         return Err(Error::Unsupported(NOT_EXTRUDED));
     }
-    read_back(swept)
+    Ok(Swept {
+        body: read_back(swept)?,
+        closed,
+    })
 }
 
 fn unsupported_moved() -> Error {
