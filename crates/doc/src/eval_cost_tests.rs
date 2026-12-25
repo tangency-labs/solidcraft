@@ -4185,7 +4185,8 @@ fn a_step_that_weighs_a_joined_or_placed_body_leaves_other_materials_alone() {
     let names = ["B", "C (Part:2)", "B (Part:2)"];
     let steps = names.map(|name| {
         let def = crate::construct::PointDef::MassCenter { bodies: vec![name.into()] };
-        doc.add_feature(FeatureKind::ConstructionPoint { def }, Some(name)).unwrap()
+        // Not named after its body: a feature called `B` has the Combine that uses body `B` built again.
+        doc.add_feature(FeatureKind::ConstructionPoint { def }, None).unwrap()
     });
     let evaluate = |model: &mut Model, doc: &Document| {
         let ((), work) = measure(|| model.evaluate(doc));
