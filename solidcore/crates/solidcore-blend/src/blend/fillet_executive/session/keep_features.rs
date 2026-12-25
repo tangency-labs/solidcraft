@@ -1104,6 +1104,53 @@ fn domain_from_trims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<()> {
     face::p2::set_uv_domain(b, f, &found.domain)
 }
 
+/// Not the fork's: whether the fillet face `f` on `sheet` turns through at most a quarter turn
+/// between its two rail edges (`n0 · n1 >= 0`). An edge-contact concave round over an overhanging
+/// step whose radius is smaller than the step's height curls past 90°, which the unholed merge
+/// refuses so callers carry the wall on past its top instead; keeping holes here on such a round
+/// would sew the edge-contact round instead of taking that fallback.
+fn rails_within_quarter_turn(
+    k: &Kernel,
+    pseudo: &Brep,
+    sheet: &mut Brep,
+    f: FaceId,
+    rails: [EdgeId; 2],
+    on_tol: f64,
+) -> Result<bool> {
+    let Some(c0) = edge::curve(pseudo, rails[0])? else {
+        return Ok(false);
+    };
+    let Some(c1) = edge::curve(pseudo, rails[1])? else {
+        return Ok(false);
+    };
+    let ivl0 = c0.natural_interval();
+    let ivl1 = c1.natural_interval();
+    for frac in [0.5, 0.25, 0.75] {
+        let p0 = c0.evaluate_point(k, ivl0.evaluate(frac))?;
+        let p1 = c1.evaluate_point(k, ivl1.evaluate(frac))?;
+        if p0.is_undef() || p1.is_undef() {
+            continue;
+        }
+        let (Some(uv0), Some(uv1)) = (
+            face_parameters_at_point(k, sheet, f, p0, on_tol)?,
+            face_parameters_at_point(k, sheet, f, p1, on_tol)?,
+        ) else {
+            continue;
+        };
+        let Some(surface) = face::p2::surface(sheet, f)? else {
+            return Ok(false);
+        };
+        let n0 = surface.evaluate_normal(k, uv0, Side::Left, Side::Left)?;
+        let n1 = surface.evaluate_normal(k, uv1, Side::Left, Side::Left)?;
+        let (l0, l1) = (n0.length(), n1.length());
+        if !l0.is_finite() || !l1.is_finite() || l0 <= EFF_ZERO_SQRT || l1 <= EFF_ZERO_SQRT {
+            continue;
+        }
+        return Ok((n0 / l0).dot(n1 / l1) >= -1.0e-6);
+    }
+    Ok(false)
+}
+
 /// The owner of each face's surface, edge's curve and edge use's UV trim curve in `b`, with
 /// the producer key recorded for it.
 type GeometryOwners = Vec<(EntityRef, Option<ObjectRef>, Option<ObjectRef>)>;
@@ -1268,6 +1315,8 @@ impl FilletSession<'_> {
         // of its blended edge behind (cliff overflow onto that face's far edge)
         let mut chamfers: Vec<bool> = Vec::new();
         let mut edge_overflowed: Vec<bool> = Vec::new();
+        let mut solver_blended_faces: Vec<Vec<FaceId>> = Vec::new();
+        let mut solver_rail_pairs: Vec<Vec<(FaceId, [EdgeId; 2])>> = Vec::new();
         for &solver in &solvers {
             let FilletObject::Solver(id) = solver else {
                 return Err(invalid("object is not a solver"));
@@ -1280,20 +1329,24 @@ impl FilletSession<'_> {
                 eu1::edge(self.objects.target, eu)?.ok_or_else(|| null_defect(SOLVER_EDGE))?;
             blended_edges.push(blended);
             let blended_faces = edge::faces(self.objects.target, blended, None)?;
-            let (mut own, mut rail_faces) = (Vec::new(), Vec::new());
+            let (mut own, mut rail_faces, mut rail_pairs) = (Vec::new(), Vec::new(), Vec::new());
             for &g in &base.fillet_geoms {
                 let geom = self.objects.pseudo.geom(g)?;
+                let mut sheet_face = None;
                 if let Some(FilletSurfaceStorage::ManagedFace { body, face }) = geom.fillet_surface
                 {
                     if Some(body.key) == sheet_key {
                         own.push(face);
+                        sheet_face = Some(face);
                     }
                 }
                 if geom.fillet_geom_type() != FilletGeomType::Default {
                     continue;
                 }
-                for ii in 0..2 {
+                let mut pair = [None; 2];
+                for (ii, slot) in pair.iter_mut().enumerate() {
                     let Some(rail) = geom.rail(ii) else { continue };
+                    *slot = Some(rail);
                     let Some(f) = self.objects.pseudo.fillet_edge(rail)?.original_face() else {
                         continue;
                     };
@@ -1304,21 +1357,17 @@ impl FilletSession<'_> {
                         rail_faces.push(f);
                     }
                 }
+                if let (Some(face), [Some(r0), Some(r1)]) = (sheet_face, pair) {
+                    rail_pairs.push((face, [r0, r1]));
+                }
             }
             let overflowed =
                 !rail_faces.is_empty() && blended_faces.iter().any(|f| !rail_faces.contains(f));
-            let mut covers = rail_faces.clone();
-            for f in blended_faces {
-                if !supports.contains(&f) {
-                    supports.push(f);
-                }
-                if !covers.contains(&f) {
-                    covers.push(f);
-                }
-            }
-            rounds.push((own.clone(), covers));
+            rounds.push((own.clone(), rail_faces.clone()));
             rail_rounds.push((own, rail_faces));
             edge_overflowed.push(overflowed);
+            solver_blended_faces.push(blended_faces);
+            solver_rail_pairs.push(rail_pairs);
             chamfers.push(
                 base.fsg
                     .as_ref()
@@ -1343,6 +1392,49 @@ impl FilletSession<'_> {
                 Err(_) => false,
             };
         }
+        let on_tol = 10.0 * tol;
+        // not the fork's: an edge-contact concave round whose section stays within 90° between its
+        // rails keeps holes on the face it overflowed; one curling past 90° (radius smaller than an
+        // overhanging step's height) is left to the merge, which refuses it just as without a hole
+        {
+            let pseudo = self.objects.pseudo.brep();
+            let sheet_ref = self
+                .objects
+                .intermediate
+                .as_mut()
+                .ok_or_else(|| null_defect(INTERMEDIATE))?;
+            for ((((overflowed, &adds), rail_pairs), blended_faces), (_, covers)) in edge_overflowed
+                .iter_mut()
+                .zip(&concave)
+                .zip(&solver_rail_pairs)
+                .zip(&solver_blended_faces)
+                .zip(&mut rounds)
+            {
+                if !*overflowed || !adds {
+                    *overflowed = false;
+                    continue;
+                }
+                let mut within_quarter = !rail_pairs.is_empty();
+                for &(face, rails) in rail_pairs {
+                    if !rails_within_quarter_turn(k, pseudo, sheet_ref, face, rails, on_tol)? {
+                        within_quarter = false;
+                        break;
+                    }
+                }
+                if within_quarter {
+                    for &f in blended_faces {
+                        if !supports.contains(&f) {
+                            supports.push(f);
+                        }
+                        if !covers.contains(&f) {
+                            covers.push(f);
+                        }
+                    }
+                } else {
+                    *overflowed = false;
+                }
+            }
+        }
         // not the fork's: support faces of concave rounds that overflowed a face of their blended
         // edge onto its far edge: holes in those faces are kept here because carrying the wall on
         // past its far edge would change the edge-contact round
@@ -1353,7 +1445,6 @@ impl FilletSession<'_> {
             .filter(|((_, &adds), &overflowed)| adds && overflowed)
             .flat_map(|(((_, covers), _), _)| covers.iter().copied())
             .collect();
-        let on_tol = 10.0 * tol;
         // A crease off a planar wall is exact; any other is fitted, within a tenth of the
         // fillet's tolerance, as the fillet's own fitted sections are.
         let crease_tol = 0.1 * tol;

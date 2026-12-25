@@ -447,3 +447,69 @@ fn a_low_step_with_a_wall_hole_matches_rounds_first_when_foot_is_rounded_first()
         assert!((got - ref_vol).abs() < 1e-4, "{name}: {got} vs {ref_vol}");
     }
 }
+
+/// An overhanging step (wall leaning 0.7 mm out over the floor, height 4.1) with a through hole
+/// of radius 0.6 in the wall. When the foot round's radius (3.813) is smaller than the step's
+/// height, the unholed part takes the carried-wall round with a narrow bevel up to the top face
+/// (6,140.455 mm³ with rounds first, 6,140.342 mm³ on main with the hole first) rather than the
+/// edge-contact round (6,136.049 mm³): the hole must not switch which round the step gets. When
+/// the foot radius is at least the step height (4.2 >= 4.1), the unholed part gets the
+/// edge-contact round and the holed part keeps the hole open on that same round.
+#[test]
+fn an_overhanging_step_with_a_wall_hole_keeps_the_unholed_foot_round() {
+    let build = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "A"}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [22.052, 0], [22.052, 14.1], [8.352, 14.1], [9.052, 10], [0, 10], [0, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "A", "distance": 22, "operation": "new", "body_name": "P"}));
+    };
+    let hole = json!({"base": [10.159, -20, 12.1607], "radius": 0.6, "height": 60, "axis": [0, 1, 0], "operation": "cut", "targets": ["P"]});
+    let top = json!({"edges": [[20.3, 8.352, 14.1]], "body": "P", "radius": 0.82});
+
+    // Foot radius 3.813 < step height 4.1: stays on the unholed carried-wall round (~6140.455 mm³),
+    // not the edge-contact round (~6136.049 mm³). The ~0.11 mm³ difference at the hole is older.
+    let foot_small = json!({"edges": [[20.3, 9.052, 10]], "body": "P", "radius": 3.813});
+    let mut reference = Session::default();
+    build(&mut reference);
+    run(&mut reference, "solid.fillet", foot_small.clone());
+    run(&mut reference, "solid.fillet", top.clone());
+    run(&mut reference, "solid.cylinder", hole.clone());
+    let ref_small = volume(&mut reference);
+    assert!((ref_small - 6_140.455).abs() < 1e-2, "ref_small: {ref_small}");
+
+    let mut s = Session::default();
+    build(&mut s);
+    run(&mut s, "solid.cylinder", hole.clone());
+    run(&mut s, "solid.fillet", foot_small);
+    run(&mut s, "solid.fillet", top.clone());
+    let got_small = volume(&mut s);
+    assert!((got_small - ref_small).abs() < 0.15, "got_small: {got_small} vs ref {ref_small}");
+
+    // Foot radius 4.2 >= step height 4.1: unholed part gets the edge-contact round, and a bore
+    // square to the leaning wall matches rounds-first-then-hole tightly.
+    let foot_large = json!({"edges": [[20.3, 9.052, 10]], "body": "P", "radius": 4.2});
+    let norm = 4.1_f64.hypot(0.7);
+    let (c, sn) = (4.1 / norm, 0.7 / norm);
+    let normal_hole = json!({
+        "base": [10.159, 8.702 - 20.0 * c, 12.05 - 20.0 * sn],
+        "radius": 0.6,
+        "height": 60,
+        "axis": [0, c, sn],
+        "operation": "cut",
+        "targets": ["P"]
+    });
+    let mut reference = Session::default();
+    build(&mut reference);
+    run(&mut reference, "solid.fillet", foot_large.clone());
+    run(&mut reference, "solid.fillet", top.clone());
+    run(&mut reference, "solid.cylinder", normal_hole.clone());
+    let ref_large = volume(&mut reference);
+
+    let mut s = Session::default();
+    build(&mut s);
+    run(&mut s, "solid.cylinder", normal_hole);
+    run(&mut s, "solid.fillet", foot_large);
+    run(&mut s, "solid.fillet", top);
+    let got_large = volume(&mut s);
+    assert!((got_large - ref_large).abs() < 1e-4, "got_large: {got_large} vs ref {ref_large}");
+}
