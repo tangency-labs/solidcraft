@@ -1273,6 +1273,16 @@ refusal can build the shell without them
 (`OffsetFailure::LoopGapOpen`) are refused at once there, without the rules. A shell that builds
 without the rules therefore keeps its result. No other operation takes them.
 
+**The end of an edge that is asked** (`Kernel::edge_ends`, solidcraft#39058). Where the offset of an
+edge is trimmed, a neighbour of the edge's second face that runs on smoothly from the edge is not
+cut against. Upstream asks that at the edge's far end (`trim_extended_edge`,
+`other_base_vertex`). Some lofted tubes and rounds of varying radius are refused so and build asked
+at the end being trimmed; walls beside a ball or a loft are moved or refused asked there (#38780). So
+the shell is asked at the far end, and one refused in every way above is made once more asked at the
+near end (`session::asking_at_near_ends`), and only where some edge's two ends gave different answers
+(`session::noting_edge_ends`): what builds without it keeps its body, and a shell whose ends agree
+costs nothing more.
+
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
 the edge below the floor belong to the spline alone. When the inward parallel of the old ruling
