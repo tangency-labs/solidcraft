@@ -66,6 +66,7 @@ use solidcraft_doc::drawing::view::{
     Beside, DetailBoundary, Diagonal, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace, check_hidden_bodies,
     check_occurrence_paths, check_overlays, check_pose, kept_turn, turn_sin_cos,
 };
+use solidcraft_doc::drawing::weld::WeldAnnotation;
 use solidcraft_doc::drawing::{Owner, SheetSketch};
 use solidcraft_doc::drawing_view::{
     Exploded, HiddenBodies, HiddenBody, JointPose, Looking, MAX_OVERLAYS, MAX_POSE_JOINTS, OccurrencePaths, Pose, Shows, StudyStep, TangentEdges,
@@ -243,7 +244,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "sheet: id or name; ",
             "position_mm?: [x, y] for the copy's centre (default the sheet's centre); ",
             "with_linked?: the views lined up with it copied too, lined up with the copy (true), or not (false); ",
-            "needed when it has any → {view: the copy, sheet, views: [the copies, its first], outside?: [those whose boundary leaves the sheet's drawing space or lies over its title block]}. A copy follows none of the views it was copied from: a projected view copied alone becomes a base view, looking the way it did, with the settings it had. Each view's dimensions, balloons, notes, sketches, centre marks, centre lines and feature control frames are copied with it, with ids of their own. Datum features are not: a datum letter names one feature. One undo step.",
+            "needed when it has any → {view: the copy, sheet, views: [the copies, its first], outside?: [those whose boundary leaves the sheet's drawing space or lies over its title block]}. A copy follows none of the views it was copied from: a projected view copied alone becomes a base view, looking the way it did, with the settings it had. Each view's dimensions, balloons, notes, sketches, centre marks, centre lines, feature control frames and manual weld annotations are copied with it, with ids of their own. Datum features are not: a datum letter names one feature. One undo step.",
         )),
     CommandSpec::new(BASE, "Base View", crate::checked!("drawing.view.base", base)).begins_edit()
         .icon("new")
@@ -1134,7 +1135,7 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     Ok(d.view(id).map(|after| changed_fields(&before, after)).unwrap_or_default())
 }
 
-/// The notes, balloons, feature control frames, datum features and placed symbols on view `id` of
+/// The notes, balloons, feature control frames, datum features, weld annotations and placed symbols on view `id` of
 /// `d`, turned `degrees` anticlockwise about its centre with it: their places (and a face's leader
 /// end) are paper offsets from that centre, so they stay where they were on its picture. A note or a
 /// symbol on the sheet stays.
@@ -1170,6 +1171,11 @@ fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
         let datum = Arc::make_mut(datum);
         datum.at = turned(datum.at);
         turned_end(&mut datum.controls);
+    }
+    for weld in d.weld_annotations.iter_mut().filter(|weld| weld.view == id) {
+        let weld = Arc::make_mut(weld);
+        weld.at = turned(weld.at);
+        turned_end(&mut weld.controls);
     }
     // A placed symbol's place on a view is a paper offset from its centre too; its own angle stays.
     for placed in d.placed_symbols.iter_mut().filter(|placed| placed.anchor.view() == Some(id)) {
@@ -1595,9 +1601,10 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let originals: Vec<u64> = std::iter::once(id).chain(linked.into_iter().filter(|_| with_linked)).collect();
-    // Each view's dimensions, balloons, notes, centre marks, centre lines, sketches, placed symbols
-    // and feature control frames are part of what it shows, so they are copied with it. Its datum
-    // features stay: a second one with the same letter would name a second feature.
+    // Each view's dimensions, balloons, notes, centre marks, centre lines, sketches, placed symbols,
+    // feature control frames and manual weld annotations are part of what it shows, so they are
+    // copied with it. Its datum features stay: a second one with the same letter would name a second
+    // feature.
     let measured: Vec<u64> = record.dimensions.iter().filter(|d| originals.contains(&d.view)).map(|d| d.id).collect();
     let ballooned: Vec<u64> = record.balloons.iter().filter(|b| originals.contains(&b.view)).map(|b| b.id).collect();
     let marked: Vec<u64> = record.centre_marks.iter().filter(|m| originals.contains(&m.view)).map(|m| m.id).collect();
@@ -1607,6 +1614,7 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let sketched: Vec<u64> = record.sketches.iter().filter(|k| k.owner.view().is_some_and(|v| originals.contains(&v))).map(|k| k.id).collect();
     let placed: Vec<u64> = record.placed_symbols.iter().filter(|p| p.anchor.view().is_some_and(|v| originals.contains(&v))).map(|p| p.id).collect();
     let framed: Vec<u64> = record.feature_frames.iter().filter(|f| originals.contains(&f.view)).map(|f| f.id).collect();
+    let welded: Vec<u64> = record.weld_annotations.iter().filter(|w| originals.contains(&w.view)).map(|w| w.id).collect();
     let mut copies = (0..originals.len()
         + measured.len()
         + ballooned.len()
@@ -1616,7 +1624,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
         + noted.len()
         + sketched.len()
         + placed.len()
-        + framed.len())
+        + framed.len()
+        + welded.len())
         .map(|_| record.allocate_id(&mut s.ids))
         .collect::<solidcraft_doc::Result<Vec<u64>>>()
         .map_err(|e| bad(COPY, e.to_string()))?;
@@ -1628,7 +1637,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let mut note_copies = circle_copies.split_off(circled.len());
     let mut sketch_copies = note_copies.split_off(noted.len());
     let mut placed_copies = sketch_copies.split_off(sketched.len());
-    let frame_copies = placed_copies.split_off(placed.len());
+    let mut frame_copies = placed_copies.split_off(placed.len());
+    let weld_copies = frame_copies.split_off(framed.len());
     let copy_of = |old: u64| originals.iter().position(|o| *o == old).and_then(|i| copies.get(i)).copied();
     let sheet = s.edit_drawing(COPY, |d| {
         let (sheet, middle) = sheet_named(d, &request.sheet, COPY)?;
@@ -1787,6 +1797,15 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         d.feature_frames.add(copied);
+        let copied: Vec<Arc<WeldAnnotation>> = welded
+            .iter()
+            .zip(&weld_copies)
+            .filter_map(|(old, new)| {
+                let original = d.weld_annotation(*old)?;
+                Some(Arc::new(WeldAnnotation { id: *new, view: copy_of(original.view)?, ..original.clone() }))
+            })
+            .collect();
+        d.weld_annotations.add(copied);
         Ok(sheet)
     })?;
     let first = copies.first().copied().unwrap_or_default();
