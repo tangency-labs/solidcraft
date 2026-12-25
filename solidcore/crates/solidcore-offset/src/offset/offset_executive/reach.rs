@@ -434,7 +434,7 @@ pub(super) fn carries_round(k: &Kernel, b: &mut Brep, moved: &[FaceId]) -> Resul
 ///   over the plane, which then meets it twice, once on each side of the lip. A net that is a torus
 ///   is carried on round its tube ([`carried_on_by_margin`]) and not straight, so its edge is always
 ///   one of these;
-/// - beside a flat face that stays, where the wall that moves leans over it ([`stands_past`]).
+/// - beside a flat face, moved or not, where the wall that moves leans over it ([`stands_past`]).
 ///
 /// There only a meeting proved about a still root counts, as before #36371 ([`plane_net_piece`]),
 /// and a wall that is a torus is read as one where that proves nothing
@@ -463,6 +463,14 @@ pub(super) fn walls_not_followed(
         for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
             for beside in edge::faces(b, e, None)? {
                 if moved.contains(&beside) {
+                    // (each of the two comes round as `face`: once the flat one is first)
+                    match stands_past(k, b, e, [face, beside]) {
+                        Ok(false) => {}
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Ok(true) | Err(_) => {
+                            found.insert(e);
+                        }
+                    }
                     continue;
                 }
                 let followed = match (plane, surface_of(beside)) {
@@ -489,7 +497,9 @@ pub(super) fn walls_not_followed(
 /// Whether the plane `(origin, normal)` cuts the face `wall`, held as a net that is no torus,
 /// back along itself from its edge `e`: `wall` leaves the edge towards one side of the plane at
 /// each of [`SMOOTH_AT`], the same one, and the whole edge lies on the other, to the body's
-/// tolerance. `false` for a wall held as anything else.
+/// tolerance. `false` for a wall held as anything else, and for one that would carry on, even
+/// from the end of its net (a sweep's flat end moved out): a wall that leans over the plane can end
+/// there too, and an earlier operation can have trimmed the net to that edge.
 ///
 /// # Errors
 ///

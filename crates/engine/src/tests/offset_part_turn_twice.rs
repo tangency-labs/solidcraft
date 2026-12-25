@@ -161,3 +161,23 @@ fn a_leaning_wall_moved_after_the_end_keeps_its_lip() {
         Err(e) => assert!(e.to_string().contains("one move in place of several"), "{e}"),
     }
 }
+
+/// The same with the end, the wall and the bottom moved in together by 3 mm after the end: the wall's
+/// circle, now of radius 0.98, still stands past both flat ends. The lips stay, or the move is
+/// refused; with the upper one cut off it would be 366.93.
+#[test]
+fn a_leaning_wall_moved_with_its_ends_keeps_its_lips() {
+    let turn = 219.17_f64;
+    let half = turn * std::f64::consts::PI / 360.0;
+    let at = |r: f64, z: f64| json!([r * cad_geom::det::cos(half), r * cad_geom::det::sin(half), z]);
+    let mut s = revolved([11.16, 15.879, 10.623, 7.681], turn);
+    run(&mut s, "solid.transform_face", json!({"face": at(3.0, 0.0), "translate": [0, 0, 0.5346]}));
+    let faces = [at(3.0, 0.5346), at(15.879, 3.8405), at(3.0, 7.681)];
+    match s.execute("solid.offset_face", &json!({"faces": faces, "distance": -3})) {
+        Ok(_) => {
+            let volume = volume(&mut s);
+            assert!((volume - 402.89).abs() < 1e-2, "{volume}");
+        }
+        Err(e) => assert!(e.to_string().contains("one move in place of several"), "{e}"),
+    }
+}
