@@ -394,6 +394,157 @@ fn a_chamfer_over_a_closed_boss_cuts_nothing_open() {
     }
 }
 
+/// A step 40 long with its wall's foot blended by 8, over a boss 3 from the wall whose top is 1 over the
+/// floor at z = 10, and a hole 3 wide and 4 deep across the blend's far side.
+mod under_a_blend_of_8 {
+    use super::*;
+
+    /// A cylinder of the boss: whether it is joined or cut, its x on the boss's middle line, the z it starts
+    /// at, its height and its radius.
+    pub(super) type Cylinder = (bool, f64, f64, f64, f64);
+
+    /// How high the round (or else the chamfer) stands over the floor, `y` from the wall.
+    fn height(round: bool, y: f64) -> f64 {
+        if y >= 8.0 {
+            0.0
+        } else if round {
+            8.0 - (64.0 - (8.0 - y) * (8.0 - y)).sqrt()
+        } else {
+            8.0 - y
+        }
+    }
+
+    /// The part's volume with the boss covered, by hand: the step with the whole blend, less the hole
+    /// across it, from its bottom up to the blend.
+    pub(super) fn covered(round: bool) -> f64 {
+        let strips = 20_000_u32;
+        // the hole runs from 6 to 10 from the wall, and the blend ends 8 from it
+        let over_hole: f64 =
+            (0..strips).map(|i| 3.0 * height(round, 6.0 + 2.0 * (f64::from(i) + 0.5) / f64::from(strips)) * 2.0 / f64::from(strips)).sum();
+        let section = if round { (1.0 - PI / 4.0) * 64.0 } else { 32.0 };
+        40.0 * (300.0 + 120.0 + section) - 3.0 * 4.0 * 4.0 - over_hole
+    }
+
+    /// What a bore of `radius` straight over the boss's middle line takes out of the blend, from the floor up.
+    pub(super) fn bore(round: bool, radius: f64) -> f64 {
+        let strips = 20_000_u32;
+        (0..strips)
+            .map(|i| {
+                let across = radius * (2.0 * (f64::from(i) + 0.5) / f64::from(strips) - 1.0);
+                height(round, 3.0 + across) * 2.0 * (radius * radius - across * across).sqrt() * 2.0 * radius / f64::from(strips)
+            })
+            .sum()
+    }
+
+    /// The part before the blend, the cuts of its `boss` along `axis`.
+    pub(super) fn step(boss: &[Cylinder], axis: [f64; 3]) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+        for &(join, x, from, height, radius) in boss {
+            let (operation, axis) = if join { ("join", [0.0, 0.0, 1.0]) } else { ("cut", axis) };
+            run(&mut s, "solid.cylinder", json!({"base": [x, -13, from], "axis": axis, "radius": radius, "height": height, "operation": operation}));
+        }
+        run(&mut s, "solid.box", json!({"corner": [24, -20, 6], "length": 3, "width": 4, "height": 40, "operation": "cut"}));
+        s
+    }
+
+    pub(super) fn blend(s: &mut Session, round: bool) -> std::result::Result<(), String> {
+        let made = if round {
+            s.execute("solid.fillet", &json!({"edges": [[3, -10, 10]], "radius": 8}))
+        } else {
+            s.execute("solid.chamfer", &json!({"edges": [[3, -10, 10]], "distance": 8}))
+        };
+        made.map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// #40740: a boss that is closed on top is covered whole, whatever is hollow in it or under it: a hole
+/// from below that ends inside it, a closed space, or a hole that goes on up out of a wider one. The
+/// blend was left open in a shaft down to the boss's top, with no message. A bore that comes out of the
+/// boss still goes on up, also beside one that does not.
+#[test]
+fn a_boss_that_is_closed_on_top_is_covered_whole() {
+    use under_a_blend_of_8::{Cylinder, blend, bore, covered, step};
+    let disc = |radius: f64| PI * radius * radius;
+    let boss = (true, 10.0, 9.0, 2.0, 1.0);
+    // the cylinders, how much of the part they leave hollow up to the floor and inside the boss, and the
+    // radius of the bore that goes on up through the blend from the floor
+    let cases: [(&str, &[Cylinder], f64, f64); 7] = [
+        ("a hole from below", &[boss, (false, 10.0, 0.0, 10.5, 0.5)], disc(0.5) * 10.5, 0.0),
+        ("a closed space", &[(true, 10.0, 9.0, 1.5, 1.0), (false, 10.0, 9.5, 1.0, 0.5), (true, 10.0, 10.5, 0.5, 1.0)], disc(0.5), 0.0),
+        ("a hole from below to the boss's top", &[boss, (false, 10.0, 0.0, 11.0, 0.5)], disc(0.5) * 10.0, 0.5),
+        ("a bore beside a hole from below", &[boss, (false, 10.4, 0.0, 30.0, 0.25), (false, 9.6, 0.0, 10.5, 0.25)], disc(0.25) * 20.5, 0.25),
+        (
+            "a bore beside a closed space",
+            &[(true, 10.0, 9.0, 1.5, 1.0), (false, 9.6, 9.5, 1.0, 0.25), (true, 10.0, 10.5, 0.5, 1.0), (false, 10.4, 9.5, 30.0, 0.25)],
+            disc(0.25) * 1.5,
+            0.25,
+        ),
+        ("over a wider hole from below", &[boss, (false, 10.0, 0.0, 9.0, 3.0), (false, 10.0, 8.0, 2.5, 0.5)], disc(3.0) * 9.0 + disc(0.5) * 1.5, 0.0),
+        (
+            "over a wider hole that ends just under the floor",
+            &[boss, (false, 10.0, 0.0, 9.9, 3.0), (false, 10.0, 8.0, 2.5, 0.5)],
+            disc(3.0) * 9.9 + disc(0.5) * 0.6,
+            0.0,
+        ),
+    ];
+    for (what, cylinders, hollow, open) in cases {
+        for round in [false, true] {
+            let mut s = step(cylinders, [0.0, 0.0, 1.0]);
+            blend(&mut s, round).unwrap_or_else(|e| panic!("{what}, round {round}: {e}"));
+            let through = if open > 0.0 { bore(round, open) } else { 0.0 };
+            let (made, want) = (volume(&mut s), covered(round) - hollow - through);
+            assert!((made - want).abs() < 1e-5, "{what}, round {round}: {made} against {want}");
+        }
+    }
+}
+
+/// #40740: the same where the hole from below runs at an angle, which left a pit over the whole boss, and
+/// where it leaves only 1e-5 of the boss's top, which was refused and may be. Both add to the part what the
+/// blend adds over a solid boss.
+#[test]
+fn a_boss_over_a_slanted_or_nearly_open_hole_from_below_is_covered_whole() {
+    use under_a_blend_of_8::{blend, covered, step};
+    let boss = (true, 10.0, 9.0, 2.0, 1.0);
+    let solid = 40.0 * 420.0 - 48.0 + PI;
+    for round in [false, true] {
+        let mut s = step(&[boss, (false, 7.4, 0.0, 10.7, 0.4)], [0.25, 0.0, 1.0]);
+        let before = volume(&mut s);
+        blend(&mut s, round).unwrap_or_else(|e| panic!("slanted, round {round}: {e}"));
+        let (made, want) = (volume(&mut s), before + covered(round) - solid);
+        assert!((made - want).abs() < 1e-5, "slanted, round {round}: {made} against {want}");
+
+        let mut s = step(&[boss, (false, 10.0, 0.0, 10.99999, 0.5)], [0.0, 0.0, 1.0]);
+        let before = volume(&mut s);
+        let blended = blend(&mut s, round).is_ok();
+        let (made, want) = (volume(&mut s), if blended { before + covered(round) - solid } else { before });
+        assert!((made - want).abs() < 1e-4, "nearly open, round {round}, blended {blended}: {made} against {want}");
+    }
+}
+
+/// `chamfer-cut-open-over-a-closed-boss-0.72.0.sc`, saved by SolidCraft 0.72.0 (`solidcraft-cli run
+/// --save`): a chamfer of 8 over a boss with a hole from below that ends inside it, left open in a shaft
+/// of radius 0.5 from the boss's top at z = 11 up to 15. Opened, it is shown as saved. The rebuild says
+/// it came out differently and keeps the saved one. Undo shows the rebuild, with the boss covered whole.
+#[test]
+fn a_chamfer_0_72_0_cut_open_over_a_closed_boss_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-cut-open-over-a-closed-boss-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let whole = under_a_blend_of_8::covered(false) - PI * 0.25 * 10.5;
+    let saved = volume(&mut s);
+    assert!((saved - (whole - PI * 0.25 * 4.0)).abs() < 1e-5, "as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - whole).abs() < 1e-5, "rebuilt: {rebuilt} against {whole}");
+}
+
 /// `fillet-closed-space-under-a-tube-0.72.0.sc` and `chamfer-closed-space-under-a-tube-0.72.0.sc`, saved
 /// by SolidCraft 0.72.0 (`solidcraft-cli run --save`): the part of the tests above with a bore that ends
 /// 0.2 below the floor and a round or a chamfer of 5, which left that 0.2 as a closed space and filled
