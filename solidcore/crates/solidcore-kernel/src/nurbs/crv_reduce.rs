@@ -674,6 +674,7 @@ mod work {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
     use crate::nurbs::math::NOW;
 
     /// A cubic chain of `pieces` Bezier pieces along a helix of radius 3, three turns and 20 long,
@@ -681,8 +682,8 @@ mod tests {
     fn helix(pieces: usize) -> Curve {
         let w = 6.0 * std::f64::consts::PI;
         let h = 1.0 / pieces as f64;
-        let at = |t: f64| [3.0 * (w * t).cos(), 3.0 * (w * t).sin(), 20.0 * t];
-        let slope = |t: f64| [-3.0 * w * (w * t).sin(), 3.0 * w * (w * t).cos(), 20.0];
+        let at = |t: f64| [3.0 * det::cos(w * t), 3.0 * det::sin(w * t), 20.0 * t];
+        let slope = |t: f64| [-3.0 * w * det::sin(w * t), 3.0 * w * det::cos(w * t), 20.0];
         let point = |[x, y, z]: [f64; 3]| CPoint::new(x, y, z, NOW);
         let (mut points, mut knots) = (vec![point(at(0.0))], vec![0.0; 4]);
         for k in 0..pieces {
