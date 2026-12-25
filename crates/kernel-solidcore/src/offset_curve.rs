@@ -1470,8 +1470,7 @@ fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: 
         }
     }
     Err(KernelError::Invalid(
-        "offset curve: the side of the curve the point is on can't be told: a small offset of the curve leaves the face's surface on both sides"
-            .into(),
+        "offset curve: the side of the curve the point is on can't be told: no small offset of the curve can be made on either side".into(),
     ))
 }
 
