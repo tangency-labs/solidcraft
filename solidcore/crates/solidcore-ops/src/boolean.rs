@@ -31,7 +31,7 @@ use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
-use solidcore::query::boundary_points::boundary_points;
+use solidcore::query::boundary_points::{beside, boundary_points};
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
@@ -307,18 +307,14 @@ fn between(body: &Body, points: &[(usize, [f64; 3])], clear: f64) -> Result<Vec<
     if points.is_empty() || clear <= 0.0 {
         return Ok(Vec::new());
     }
-    let beside = points.iter().flat_map(|(_, [x, y, z])| {
-        [-clear, clear]
-            .into_iter()
-            .flat_map(move |d| [[x + d, *y, *z], [*x, y + d, *z], [*x, *y, z + d]])
-    });
-    let placed = body.locate_points(&beside.collect::<Vec<_>>())?;
+    let sides: Vec<_> = points.iter().flat_map(|(_, p)| beside(*p, clear)).collect();
+    let placed = body.locate_points(&sides)?;
     let both = |at: &[Result<PointLocation>]| {
         let any = |l: PointLocation| at.iter().any(|p| p.as_ref().is_ok_and(|p| *p == l));
         any(PointLocation::Inside) && any(PointLocation::Outside)
     };
-    let sides = points.iter().zip(placed.chunks(6));
-    Ok(sides
+    let placed = points.iter().zip(placed.chunks(6));
+    Ok(placed
         .filter(|(_, at)| both(at))
         .map(|((i, _), _)| *i)
         .collect())
