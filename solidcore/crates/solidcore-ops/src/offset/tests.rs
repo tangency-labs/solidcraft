@@ -8176,6 +8176,7 @@ fn round_topped(r: f64, half: f64, floor: f64) -> Body {
 /// edge than the edge's own, and the top grew over both walls. Each step up adds the wall's
 /// section times the step, and the part stays as wide as it was. From 1.1 c to 5 c, for tops near
 /// a half circle (c well under h) and flat ones (c over h), and back down again.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn a_round_top_moves_up_past_its_own_axis() {
     all_fixes();
@@ -8220,14 +8221,17 @@ fn a_round_top_moves_up_past_its_own_axis() {
 
 /// solidcraft#39008, on a closed edge: a ball's cap on a round pin, moved up past the ball's
 /// centre. The pin's side meets the ball in two circles, and the lower was nearer. A dome that
-/// has not left its rim behind is built; past it the part is right or refused, never wrong.
+/// has not left its rim behind is built. Moved further than its ball's radius, the old pole is
+/// nearer the ball's other one, where its seam then ended: up to that radius every move is built,
+/// and past it the part is right or refused, never wrong.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn a_domed_pins_dome_moves_up_past_its_own_centre() {
     all_fixes();
-    for (r, h) in [(8.2_f64, 8.0_f64), (9.0, 8.0), (14.0, 8.0)] {
+    for (r, h) in [(8.2_f64, 8.0_f64), (9.0, 8.0), (14.0, 8.0), (20.0, 8.0)] {
         let c = (r * r - h * h).sqrt();
         let floor = 0.5 * c;
-        for step in [0.9, 1.1, 2.0, 5.0] {
+        for step in [0.9, 1.1, 1.5, 2.0, 3.0, 5.0] {
             let ball = make_sphere([0.0; 3], r).unwrap();
             let pin = make_cylinder([0.0, 0.0, floor], h, 3.0 * r).unwrap();
             let b = crate::boolean::boolean(ball, pin, crate::BooleanOp::Intersect)
@@ -8247,7 +8251,7 @@ fn a_domed_pins_dome_moves_up_past_its_own_centre() {
                 [0.0, 0.0, 1.0],
                 0.0,
             );
-            if step > 1.0 && moved.is_err() {
+            if step * c > r && moved.is_err() {
                 continue;
             }
             assert!(moved.unwrap());
@@ -8311,6 +8315,7 @@ fn a_turned_groove_moves_down_past_the_height_of_its_ends() {
 /// past the height of the ball's centre over its rim. Two circles of the ball lie on the pin's
 /// side; at just twice that height the wrong one comes to lie on the old rim. With `z` the rim's
 /// height, V = pi 400 z less the ball's cap below the rim.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn a_pins_hollow_end_moves_down_past_its_rim() {
     all_fixes();

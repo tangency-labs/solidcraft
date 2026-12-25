@@ -631,8 +631,6 @@ fn meets_elsewhere<O: ClassObject>(
     edgeuse: O,
     operation: &'static str,
 ) -> Result<SolidError> {
-    dg_log(&format!("only elsewhere, {operation}")); // DIAG
-    if dg_off('d') { return Ok(failed(operation, OffsetFailure::ExtendedEdgeUntrimmed)); } // DIAG
     let face = brep
         .edgeuse_face(edgeuse)?
         .and_then(|face| brep.topology_entity(face));
@@ -1680,13 +1678,12 @@ fn bends_the_other_way<O: ClassObject + Copy>(
     Ok(false)
 }
 
-fn dg_off(c: char) -> bool { std::env::var("SC39008_OFF").is_ok_and(|v| v.contains(c)) } // DIAG
-fn dg_log(m: &str) { if std::env::var("SC39008_LOG").is_ok() { eprintln!("SC39008 {m}"); } } // DIAG
-/// (not upstream, solidcraft#39008) The direction at `point`, an end of the edge of `edgeuse`,
-/// in which `uv` runs on the face's surface as it stood: a tangent edge's or a seam's own UV
-/// curve carried on past its span `own`, whose lift onto the new surface is the edge's offset
-/// at the same parameters, so the two directions correspond. `None` where the span does not
-/// end at `point` within `tolerance`, or ends there twice (a closed edge).
+/// (not upstream, solidcraft#39008) Where the edge of `edgeuse` has its end `point` on `uv`, and the
+/// direction there in which `uv` runs on the face's surface as it stood: a tangent edge's or a
+/// seam's own UV curve carried on past its span `own`, whose lift onto the new surface is the
+/// edge's offset at the same parameters, so the two directions, and the two ends, correspond.
+/// `None` where the span does not end at `point` within `tolerance`, or ends there twice (a closed
+/// edge); no direction where the curve stands still there.
 fn stood_along<O: ClassObject>(
     k: &Kernel,
     brep: &mut impl OffsetBrep<O>,
@@ -1695,14 +1692,14 @@ fn stood_along<O: ClassObject>(
     own: &Extent1d,
     point: Point3,
     tolerance: f64,
-) -> Result<Option<Vec3>> {
+) -> Result<Option<(f64, Option<Vec3>)>> {
     let Some(face) = brep.edgeuse_face(edgeuse)? else {
         return Ok(None);
     };
     let Some(surface) = brep.face_surface(face)? else {
         return Ok(None);
     };
-    let mut direction = None;
+    let mut end = None;
     for (t, left) in [(own.min(), false), (own.max(), true)] {
         let d = curve_of(brep, uv)?.evaluate(k, t, 1, left, true)?;
         let &[at, slope, ..] = d.as_slice() else {
@@ -1715,13 +1712,13 @@ fn stood_along<O: ClassObject>(
             left,
         )?;
         if distance(here, point) <= tolerance {
-            if direction.is_some() {
+            if end.is_some() {
                 return Ok(None);
             }
-            direction = Some(du * slope.x + dv * slope.y);
+            end = Some((t, (du * slope.x + dv * slope.y).unitize().ok()));
         }
     }
-    Ok(direction.and_then(|d| d.unitize().ok()))
+    Ok(end)
 }
 
 /// (not upstream, solidcraft#39008) The sign that turns the natural normal of `edgeuse`'s face
@@ -1883,7 +1880,7 @@ fn runs_at<O: ClassObject>(
     let tolerance = brep.brep_tolerance(edge)?;
     for (of, uv) in uses.into_iter().zip(uvs) {
         if let (Some(of), Some(uv)) = (of, uv) {
-            if let Some(along) = stood_along(k, brep, of, uv, &own, point, tolerance)? {
+            if let Some((_, Some(along))) = stood_along(k, brep, of, uv, &own, point, tolerance)? {
                 return Ok(Some((along, Runs::Itself)));
             }
         }
@@ -2000,7 +1997,6 @@ fn crosses_the_other_way<O: ClassObject + SolutionObject>(
         return Ok(false);
     };
     let now = crossing.dot(new) * along.signum() * along_use;
-    if turned_over(was, now, sine) { dg_log(&format!("curve was {was:.4} now {now:.4}")); if dg_off('a') { return Ok(false); } } // DIAG
     Ok(turned_over(was, now, sine))
 }
 
@@ -7381,7 +7377,6 @@ impl OffsetGeometryCreation {
                     i as f64,
                     sine,
                 )?;
-                let runs = if dg_off('k') { None } else { runs }; // DIAG
                 let mut on_kept = self.end_on_kept_tangent_edge(
                     k,
                     brep,
@@ -7773,7 +7768,6 @@ impl OffsetGeometryCreation {
                     sine,
                 )?
             };
-            let along = along.filter(|(_, r)| !(dg_off('s') && matches!(r, Runs::Itself))); // DIAG
             // (not upstream, #39008) a cut was no candidate because it is another corner
             let mut other_corner = false;
             for &(off_adj_eu, adj_eu) in &off_adj_eus {
@@ -7911,8 +7905,6 @@ impl OffsetGeometryCreation {
                             let t = sol.start.param(0)?;
                             let now = runs_now(k, brep, executive, runs, curve_3d, t)?
                                 .map(|along| along.dot(normal) * side);
-                            if now.is_some_and(|now| turned_over(was, now, sine)) { dg_log(&format!("corner {i} was {was:.4} now {now:?} t {t}")); } // DIAG
-                            let now = if dg_off('b') { None } else { now }; // DIAG
                             if now.is_some_and(|now| turned_over(was, now, sine)) {
                                 turned_away = true;
                                 continue;
@@ -8002,6 +7994,36 @@ impl OffsetGeometryCreation {
                     &collapsed_across,
                     &mut solutions,
                 )?;
+            }
+
+            // Not upstream (#39008): an end no other face comes to (a sphere's pole, where its seam
+            // ends) stays where it is on its own surface, whose parameters the move keeps. Nearest
+            // the old point the curve has the other pole, once the sphere has moved past its radius.
+            if solutions.is_empty()
+                && executive.is_local_operation()
+                && off_adj_eus.is_empty()
+                && tan_eus.is_empty()
+            {
+                if let Some(t) = Self::own_end(
+                    k,
+                    brep,
+                    [Some(base_edgeuse), other_base_edgeuse],
+                    [uv_curve_base, uv_curve_other_base],
+                    own_span,
+                    base_vertex,
+                )?
+                .filter(|t| i == 0 || !are_same(*t, trim_ivl.min()))
+                {
+                    trim_ivl.add_value(t);
+                    if let Some(end) = ends.get_mut(i) {
+                        *end = t;
+                    }
+                    if let Some(d) = dropped.get_mut(i) {
+                        *d = true;
+                    }
+                    dropped_vertices.push(base_vertex);
+                    continue;
+                }
             }
 
             let mut found = false;
@@ -8345,9 +8367,10 @@ impl OffsetGeometryCreation {
                         && !open_edge_ends_apart(brep, base_edge, 10.0 * tol)?);
                 // Not upstream (#39008): the edge leaves its start the way it did, against the
                 // direction its faces cross in ([`crosses_the_other_way`]), which names the arc
-                // however far the edge has moved. An edge found inverted runs against its order,
-                // and of an edge whose faces touch at its start nothing is told: there the arc
-                // whose middle is nearer the edge's is taken.
+                // however far the edge has moved. A seam or a tangent edge, whose faces touch, is
+                // its own UV curve carried on: it runs on from its start the way that curve does.
+                // An edge found inverted runs against its order, and of any other nothing is told:
+                // there the arc whose middle is nearer the edge's is taken.
                 let onward = match (other_base_edgeuse, uv_curve_base, uv_curve_other_base) {
                     (Some(other), Some(uv), Some(other_uv)) if !inverted => Self::runs_onward(
                         k,
@@ -8361,8 +8384,23 @@ impl OffsetGeometryCreation {
                     )?,
                     _ => None,
                 };
-                if onward.is_some_and(|o| (o != (ends[0] <= ends[1])) != (distance(out_mid, base_mid) < distance(in_mid, base_mid))) { dg_log(&format!("arc other_arc {other_arc} ends {ends:?} onward {onward:?} period {}", nat_ivl.length())); } // DIAG
-                let onward = if dg_off('c') { None } else { onward }; // DIAG
+                let onward = match (onward, own_span) {
+                    (None, Some(own)) if !inverted && executive.is_local_operation() => {
+                        match brep.edgeuse_vertex(base_edgeuse)? {
+                            Some(start) => Self::own_end(
+                                k,
+                                brep,
+                                [Some(base_edgeuse), other_base_edgeuse],
+                                [uv_curve_base, uv_curve_other_base],
+                                own_span,
+                                start,
+                            )?
+                            .map(|t| t <= own.min()),
+                            None => None,
+                        }
+                    }
+                    (told, _) => told,
+                };
                 let outside = match onward {
                     Some(onward) => onward != (ends[0] <= ends[1]),
                     None => distance(out_mid, base_mid) < distance(in_mid, base_mid),
@@ -8406,6 +8444,39 @@ impl OffsetGeometryCreation {
         } else {
             Ok(None)
         }
+    }
+
+    /// (not upstream, #39008) The parameter at which the edge of `uses` has its end `vertex` on the
+    /// UV curves `uvs` of its offset ([`stood_along`]), `own_span` the edge's own part of them;
+    /// `None` where it is not told.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`stood_along`].
+    fn own_end<O: ClassObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        uses: [Option<O>; 2],
+        uvs: [Option<O>; 2],
+        own_span: Option<Extent1d>,
+        vertex: O,
+    ) -> Result<Option<f64>> {
+        let (Some(own), Some(first)) = (own_span, uses[0]) else {
+            return Ok(None);
+        };
+        let edge = brep
+            .edgeuse_edge(first)?
+            .ok_or(dangling("edge use without edge"))?;
+        let point = brep.vertex_point(vertex)?;
+        let tolerance = brep.brep_tolerance(edge)?;
+        for (of, uv) in uses.into_iter().zip(uvs) {
+            if let (Some(of), Some(uv)) = (of, uv) {
+                if let Some((t, _)) = stood_along(k, brep, of, uv, &own, point, tolerance)? {
+                    return Ok(Some(t));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// (not upstream, #39008) Whether the edge of `uses` runs from its start, at `start` on
@@ -11253,7 +11324,6 @@ impl OffsetGeometryCreation {
         // (#22792) no branch was cut because a seam end waits for the boundaries at the
         // edge's far corner: the edge is mated again once every other edge is
         let pending = claim.is_none() && min_curve.is_none() && executive.take_periodic_pending();
-        if pending { dg_log("mate pending"); } // DIAG
         if pending {
             executive.note_pending_periodic_mate(edgeuse, other_edgeuse);
         }
