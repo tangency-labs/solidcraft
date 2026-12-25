@@ -265,6 +265,7 @@ pub use shape::turned_to_axis;
 pub use shape::unit_direction;
 pub use solver::Analysis;
 pub use solver::CONSISTENT;
+pub use solver::DrivenReadings;
 pub use solver::DrivingValues;
 pub use solver::Hold;
 pub use solver::MAX_COMPONENT_VARS;

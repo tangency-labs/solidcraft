@@ -3467,7 +3467,12 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         .filter_map(|&i| Some(from.get(i)?.dist(*to.get(i)?)))
         .chain(radii.iter().map(|(_, a, b)| (b - a).abs()))
         .fold(0.0_f64, f64::max);
-    let target = sk.clone();
+    let mut target = sk.clone();
+    // `sk` can come from a solve that is given up for this walk: the driven dimensions go on from
+    // what they read where the sketch was stored.
+    if target.constraints.iter().map(|c| &c.id).eq(stored.constraints.iter().map(|c| &c.id)) {
+        DrivenReadings::of(stored).restore(&mut target);
+    }
     // The walk's sketch at `t` of the way: the moved points and linked radii there, every other
     // point and every other circle's radius where the last solved step left them (a circle held
     // a distance from a linked circle that grows past it follows it, rather than starting each
@@ -4903,6 +4908,8 @@ fn solve_sensed(
         turns.iter().filter_map(|(arc, t)| if let Turn::Mirror { p, across } = t { Some((*arc, *p, *across)) } else { None }).collect();
     if !mirrors.is_empty() {
         let solved = sk.clone();
+        // The first solution is given up, and what the driven dimensions read there with it.
+        DrivenReadings::of(&start).restore(sk);
         for (arc, p, across) in &mirrors {
             mirror_arc(sk, *arc, *p, *across);
         }
@@ -5918,6 +5925,36 @@ pub fn keep_driven_angles_inside(sk: &mut Sketch) {
     for (c, _) in sk.constraints.iter_mut().zip(crossed).filter(|(_, crossed)| *crossed) {
         if let ConstraintKind::Angle { a, b, .. } = &mut c.kind {
             std::mem::swap(a, b);
+        }
+    }
+}
+
+/// What a sketch's driven dimensions read: their values and the order of their points and lines.
+/// They decide which way round the next solve reads an angle ([`keep_driven_angles_inside`]), so
+/// they belong to the pose they were measured in: whoever gives up a pose goes on from the
+/// readings before it, not from its own. Each is kept by its index in the sketch's constraints.
+#[derive(Clone, Debug, Default)]
+pub struct DrivenReadings(Vec<(usize, ConstraintKind)>);
+
+impl DrivenReadings {
+    pub fn of(sk: &Sketch) -> Self {
+        let mut readings = Self::default();
+        readings.take(sk);
+        readings
+    }
+
+    /// [`DrivenReadings::of`] into the buffer this one has.
+    pub fn take(&mut self, sk: &Sketch) {
+        self.0.clear();
+        self.0.extend(sk.constraints.iter().enumerate().filter(|(_, c)| c.driven).map(|(i, c)| (i, c.kind.clone())));
+    }
+
+    /// Puts them back into `sk`, the same sketch in another pose.
+    pub fn restore(&self, sk: &mut Sketch) {
+        for (i, kind) in &self.0 {
+            if let Some(c) = sk.constraints.get_mut(*i).filter(|c| c.driven) {
+                c.kind = kind.clone();
+            }
         }
     }
 }

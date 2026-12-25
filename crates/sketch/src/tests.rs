@@ -2854,6 +2854,40 @@ fn a_fillet_follows_its_corner_when_the_corner_mirrors() {
     assert!(sk.center(arc).unwrap().dist(v(35.0, 15.0)) < 1e-6, "{:?}", sk.center(arc));
 }
 
+/// #39568: the corner above mirrors in two solves, and the first is given up. A driven angle is
+/// read from a line at the end of the arc (from (60, 10)) to one at the far end of the vertical
+/// line (from (60, -20)). Before, the lines point at 166.0° and 111.8°, so it reads 305.8°, chosen
+/// that way round. The first solve moves only the far end, to (40, -20): 180° - 166.0° = 14.0°. The
+/// second has the arc's end at (40, 5) as well: 180° - 194.0° = 346.0°. An angle left at the 14.0°
+/// that was given up would have its lines swapped there and read 14.0°.
+#[test]
+fn a_driven_angle_above_half_a_turn_stays_when_a_corner_mirrors_in_two_solves() {
+    let (mut sk, _, arc, _, _, far2) = filleted_corner();
+    let CurveKind::Arc { b: tb, .. } = sk.curves[arc].kind else { panic!() };
+    let [a, b] = [(v(60.0, 10.0), tb), (v(60.0, -20.0), far2)].map(|(from, to)| {
+        let p = sk.add_point(from, None).unwrap();
+        sk.points[p].fixed = true;
+        sk.add_line_pts(p, to, None).unwrap()
+    });
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Angle { a, b, value: 305.8f64.to_radians(), flip: false }, None).unwrap();
+    sk.constraints[k].driven = true;
+    let reads = |sk: &Sketch| match sk.constraints[k].kind {
+        ConstraintKind::Angle { a, b, value, .. } => (a, b, value.to_degrees()),
+        _ => panic!("{:?}", sk.constraints[k]),
+    };
+    assert!(solve(&mut sk).ok());
+    assert!((reads(&sk).2 - 305.838).abs() < 1e-3, "{:?}", reads(&sk));
+    let q = sk.add_point(v(40.0, -20.0), None).unwrap();
+    sk.points[q].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: far2, q }, None).unwrap();
+    assert!(solve(&mut sk).ok());
+    assert!(sk.points[tb].pos.dist(v(40.0, 5.0)) < 1e-6, "the corner mirrored: {:?}", sk.points[tb].pos);
+    let (first, second, degrees) = reads(&sk);
+    assert_eq!((first, second), (a, b), "its lines keep their order");
+    assert!((degrees - 345.964).abs() < 1e-3, "{degrees}");
+}
+
 #[test]
 fn a_midpoint_on_a_fillet_stays_satisfied_when_the_corner_mirrors() {
     // The fillet carries a point at its middle. When the corner mirrors, the arc is stored the
