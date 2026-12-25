@@ -19217,6 +19217,44 @@ fn a_cavity_filled_by_the_growth_is_gone() {
     }
 }
 
+/// solidcraft#39494: a hollow solid whose outside shrinks past its middle leaves nothing, whatever
+/// its cavity grows to.
+#[test]
+fn a_hollow_solid_shrunk_past_its_middle_leaves_nothing() {
+    all_fixes();
+    let x = crate::boolean::boolean(
+        make_box([0.0; 3], [20.0, 10.0, 4.0]).unwrap(),
+        make_box([5.0, 3.0, 1.5], [10.0, 4.0, 1.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(offset_solid(&x, -2.5, true), Err(Error::Empty));
+    assert!(rel(volume(&x), 760.0) < 1e-12, "a refused body is as it was");
+}
+
+/// solidcraft#39494: only what is turned inside out goes. A 20 x 20 x 10 block with a rib 2 thick
+/// along its top, shrunk 1.5 rounded: the rib leaves nothing, the block its 17 x 17 x 7 and, under
+/// the rib, what lies 1.5 from both edges at the rib's foot: 1.5 - sqrt(1.5^2 - u^2) high at u in
+/// from either edge, u from 0 to 1, and 17 long. 2027.0812 in all, as 0.72.0 makes it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_thick_block_under_a_thin_rib_keeps_its_inset() {
+    all_fixes();
+    let x = crate::boolean::boolean(
+        make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]).unwrap(),
+        make_box([-1.0, -10.0, 10.0], [2.0, 20.0, 8.0]).unwrap(),
+        crate::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    offset_solid(&x, -1.5, true).unwrap();
+    let under = 1.5 - (0.5 * 1.25_f64.sqrt() + 1.125 * (2.0_f64 / 3.0).asin());
+    let want = 17.0 * 17.0 * 7.0 + 2.0 * 17.0 * under;
+    assert!(rel(volume(&x), want) < 1e-6, "{} vs {want}", volume(&x));
+    assert!(x.check(crate::CheckLevel::All).unwrap().is_valid());
+}
+
 /// solidcraft#33641 (found by SCX's truth catalogue, brett19): the block 40 x 30 x 20 less a
 /// blind hole r 5 about (c, c) from z = 10 up through the top, offset -2 with its edges rounded.
 /// The inset is the points at least 2 inside: the block inset, [2, 38] x [2, 28] x [2, 18], less

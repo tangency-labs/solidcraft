@@ -3486,7 +3486,9 @@ impl OffsetExecutive {
                 let cache = super::p1::make_original_brep_cache(kernel, original)?;
                 super::cavity::region_sides(kernel, original, &cache, &mut copy, lone, wall)
             })())?;
-            return Ok(sides.is_some_and(|s| s.turned()).then(Vec::new));
+            return Ok(sides
+                .is_some_and(super::cavity::RegionSides::turned)
+                .then(Vec::new));
         }
         if finite.is_empty() {
             return Ok(None);

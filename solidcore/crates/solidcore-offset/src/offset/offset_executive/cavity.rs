@@ -147,6 +147,7 @@ fn count_behind_ahead(
     for shell in shells {
         let faceuses = result.shell(shell)?.get_faceuses()?;
         for fu in faceuses {
+            kernel.check_cancelled(OP)?;
             let Some(f) = result.faceuse(fu)?.face else {
                 continue;
             };

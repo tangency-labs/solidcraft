@@ -1950,16 +1950,20 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             Err(e) => Err(e),
         };
         // (solidcore#3762) a sharp inset refused where a neck narrower than two insets joins
-        // two heads: each head's inset, the neck cut out first
-        let made = match made {
-            Err(e) if !e.is_cancelled() && !round && distance < 0.0 => {
-                match inset_cutting_necks(k, b, options) {
-                    Ok(Some(inset)) => Ok(inset),
-                    Err(again) if again.is_cancelled() => Err(again),
-                    _ => Err(e),
-                }
+        // two heads: each head's inset, the neck cut out first. So too where nothing was left
+        // (solidcraft#39494): the merge can close the neck, turned inside out, and not the heads
+        let nothing_made = match &made {
+            Err(e) => !e.is_cancelled(),
+            Ok(inset) => inset.face_list().is_empty(),
+        };
+        let made = if nothing_made && !round && distance < 0.0 {
+            match inset_cutting_necks(k, b, options) {
+                Ok(Some(inset)) => Ok(inset),
+                Err(again) if again.is_cancelled() => Err(again),
+                _ => made,
             }
-            made => made,
+        } else {
+            made
         };
         match made {
             Ok(made) => replace_closed(k, b, made, Expect::SOLID),
