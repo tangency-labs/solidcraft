@@ -219,6 +219,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.classify_points",
     // The same classification, then the closest point on every face, for each point asked.
     "inspect.distance_to_body",
+    // The nearest of every face to a point, then the values there.
+    "inspect.value_at",
     // Every hole of every body, and the screws fitted in them.
     "inspect.hole_stacks",
     "inspect.fastener_rationalize",

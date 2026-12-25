@@ -24,14 +24,15 @@ use crate::schema::inspect::{
     KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
     MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
     ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
-    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
-    SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
+    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceCurvature, SurfaceType,
+    SurfaceTypesParams, SurfaceTypesResult, SurfaceValue, TimelineEntry, TimelineSummary, ValueAtParams, ValueAtResult, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CLASSIFY_POINTS_CONTRACT: TypedContract<ClassifyPointsParams> = TypedContract::new();
 const DISTANCE_TO_BODY_CONTRACT: TypedContract<DistanceToBodyParams> = TypedContract::new();
+const VALUE_AT_CONTRACT: TypedContract<ValueAtParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
 const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
@@ -78,6 +79,19 @@ pub static COMMANDS: &[CommandSpec] = &[
             "body: name of a closed exact body; points: 1–256 world-space [x,y,z] in mm → results in input order: \
              {distance_mm (negative inside material, zero on the boundary at modelling tolerance, positive outside), \
              closest (world-space point on the trimmed surface), face (persistent name from model.faces)}",
+        ),
+    CommandSpec::new("inspect.value_at", "Value at Point", crate::checked!("inspect.value_at", value_at))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&VALUE_AT_CONTRACT)
+        .output(output_schema_for::<ValueAtResult>)
+        .params(
+            "body: name; at: [x,y,z] a world-space point on the body in mm (it may lie on the display mesh: it is moved to the nearest \
+             point of the exact faces; one farther off than 1 mm, or than 0.3 % of a large body's size, is refused); values: [draft, curvature] \
+             (at least one); pull?: X, Y, Z or [x,y,z] direction for draft (default +Z) → face (model.faces index), at (the point on the exact \
+             face), normal (outward), draft_deg? (90° less the angle between normal and pull: positive where the face looks along the pull), \
+             curvature? {max_per_mm, min_per_mm (positive round the material), min_radius_mm (null: flat)}, exact, note? (why a value asked for \
+             is left out: the tip of a cone has no normal). Mesh bodies refused",
         ),
     CommandSpec::new("inspect.face_kernel_info", "Face Kernel Info", crate::checked!("inspect.face_kernel_info", face_kernel_info))
         .icon("inspect")
@@ -1238,6 +1252,65 @@ fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
         results.push(BodyDistance { distance_mm, closest: hit.to.into(), face });
     }
     reply(cmd, DistanceToBodyResult { body: b.name.clone(), results, param_warnings: Vec::new() })
+}
+
+/// How far from a body's faces a point is still read as one on them, at least (mm).
+const VALUE_REACH: f64 = 1.0;
+
+/// `inspect.value_at`: the draft and the curvature of a body's surface at one point, from the
+/// exact face nearest it.
+fn value_at(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_doc::display_quality::DisplayQuality;
+    use solidcraft_kernel::{KernelError, Members, angle_between_deg, point_closest};
+
+    let cmd = "inspect.value_at";
+    let args: ValueAtParams = crate::schema::read(cmd, p)?;
+    if args.body.is_empty() || args.body.len() > 512 {
+        return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
+    }
+    if args.values.is_empty() {
+        return Err(bad(cmd, "`values` must name at least one of draft and curvature"));
+    }
+    let st = s.world_state()?;
+    let b = st.body(&args.body).ok_or_else(|| bad(cmd, format!("no body `{}`", args.body)))?;
+    let body = &b.body;
+    if body.is_mesh() {
+        return Err(bad(cmd, format!("`{}` is a mesh body: it has no exact faces to read a value from", b.name)));
+    }
+    let unread = || bad(cmd, format!("could not find the exact face of `{}` nearest the point", b.name));
+    let (_, face) = body.nearest_face(args.at.0).ok_or_else(unread)?;
+    let hit = point_closest(args.at.0, body, Members::Faces(&[face]))?.filter(|hit| hit.to.is_finite()).ok_or_else(unread)?;
+    // A point of the display mesh lies within the mesh's chord of its face, at any display quality.
+    let reach = DisplayQuality::Coarse.chord(body.size()).max(VALUE_REACH);
+    if !(hit.distance <= reach) {
+        return Err(bad(cmd, format!("the point is {:.3} mm from `{}`; give a point on it, at most {reach:.3} mm off", hit.distance, b.name)));
+    }
+    // Where the face has no direction (the tip of a cone) the kernel says so, and no value is made up.
+    let (normal, mut note) = match body.face_normal_at(face, hit.to) {
+        Ok(normal) => (Some(normal.ok_or_else(unread)?), None),
+        Err(KernelError::Invalid(why)) => (None, Some(why)),
+        Err(e) => return Err(e.into()),
+    };
+    let wants = |value| args.values.contains(&value);
+    let pull = args.pull.map_or(Vec3::Z, |direction| direction.0);
+    let draft_deg = normal.filter(|_| wants(SurfaceValue::Draft)).map(|n| 90.0 - angle_between_deg(n.into(), pull.into()));
+    let curvature = if normal.is_some() && wants(SurfaceValue::Curvature) {
+        let read = body.face_principal_curvatures_at(face, hit.to)?;
+        if read.is_none() {
+            note = Some("the face has no curvature at that point".into());
+        }
+        read
+    } else {
+        None
+    };
+    let curvature = curvature.map(|[max, min]| {
+        let tightest = max.abs().max(min.abs());
+        // `+ 0.0` turns a negative zero into a plain zero, here and in the normal.
+        SurfaceCurvature { max_per_mm: max + 0.0, min_per_mm: min + 0.0, min_radius_mm: (tightest > 1e-12).then(|| 1.0 / tightest) }
+    });
+    let normal = normal.map(|n| <[f64; 3]>::from(n).map(|c| c + 0.0));
+    let at = hit.to.into();
+    reply(cmd, ValueAtResult { body: b.name.clone(), face, at, normal, draft_deg, curvature, exact: true, note, param_warnings: Vec::new() })
 }
 
 fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {

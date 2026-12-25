@@ -148,6 +148,76 @@ pub struct BodyDistance {
     pub face: String,
 }
 
+/// Read the exact draft and curvature of a body's surface at one point.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ValueAtParams {
+    /// The body's name (1–512 UTF-8 bytes), including a placed copy's name for an occurrence.
+    #[schemars(length(min = 1, max = 512))]
+    pub body: String,
+    /// A world-space point on the body, in mm. It may lie on the display mesh: it is moved to the
+    /// nearest point of the exact faces first. A point farther from them than 1 mm, or than the
+    /// coarsest display mesh of a large body (0.3 % of its size), is refused.
+    pub at: super::types::Point3,
+    /// The values to read, at least one.
+    #[schemars(length(min = 1))]
+    pub values: Vec<SurfaceValue>,
+    /// The pull direction `draft` is measured to. Default +Z.
+    #[serde(default, deserialize_with = "super::types::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "super::types::AxisDir")]
+    pub pull: Option<super::types::AxisDir>,
+}
+
+/// A value `inspect.value_at` reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceValue {
+    Draft,
+    Curvature,
+}
+
+/// The exact values at one point of a body's surface.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ValueAtResult {
+    /// The body's world-space name.
+    pub body: String,
+    /// The face's index in model.faces. On an edge or a corner, one of the faces that meet there.
+    pub face: usize,
+    /// The point of the exact face the values are read at, in world-space mm.
+    pub at: [f64; 3],
+    /// Outward unit normal in world coordinates, away from material (on a surface body, to the
+    /// side the face looks to). Null where the face has none, such as the tip of a cone.
+    pub normal: Option<[f64; 3]>,
+    /// 90° less the angle between the normal and the pull direction, as Draft Analysis shades it:
+    /// positive where the face looks along the pull, negative where it looks against it. Left out
+    /// when not asked for, and where the face has no normal (`note` says so).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_deg: Option<f64>,
+    /// Left out when not asked for, and where the face has no curvature (`note` says so).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curvature: Option<SurfaceCurvature>,
+    /// Whether the values are the exact face's. Always true: a mesh body is refused.
+    pub exact: bool,
+    /// Why a value asked for is left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// The principal curvatures of a face at a point: positive where it bends round the material (a
+/// shaft), negative where it bends round the space outside (a bore).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SurfaceCurvature {
+    /// The larger of the two, in 1/mm.
+    pub max_per_mm: f64,
+    /// The smaller of the two, in 1/mm.
+    pub min_per_mm: f64,
+    /// The radius of the tighter bend, whichever way it goes. Null where the face is flat.
+    pub min_radius_mm: Option<f64>,
+}
+
 /// Exact point classes, in input order.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ClassifyPointsResult {

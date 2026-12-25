@@ -615,6 +615,7 @@ inspect.socket_reach .edge Point3
 inspect.thickness .edge_margin LengthExpr
 inspect.thickness .max LengthExpr
 inspect.thickness .min LengthExpr
+inspect.value_at .at Point3
 joint.edit .offset LengthExpr
 joint.edit .offset_x LengthExpr
 joint.edit .offset_y LengthExpr
