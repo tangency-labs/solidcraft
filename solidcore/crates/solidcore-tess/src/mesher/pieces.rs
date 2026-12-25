@@ -67,7 +67,7 @@ pub(crate) fn cut(
     for s in segments {
         let mut key = |e: End| -> Option<u32> {
             let mut point = |q: [f64; 2]| -> Option<u32> {
-                let bits = [q[0].to_bits(), q[1].to_bits()];
+                let bits = q.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
                 if let Some(&k) = points.get(&bits) {
                     return Some(k);
                 }
@@ -368,5 +368,40 @@ mod tests {
     fn no_segments_no_cut() {
         let b = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         assert!(cut(&b, &[std::ops::Range { start: 0, end: 4 }], &[], [1.0, 1.0], &|_, _, _, _| Vec::new()).is_none());
+    }
+
+    #[test]
+    fn a_cross_at_signed_zero_origin_unifies_center_node() {
+        let b = vec![
+            [-1.0, -1.0],
+            [0.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [-1.0, 1.0],
+            [-1.0, 0.0],
+        ];
+        let loops = [std::ops::Range { start: 0, end: 8 }];
+        let segs = [
+            Segment { a: End::Node(1), b: End::Point([0.0, 0.0]), count: None },
+            Segment { a: End::Node(3), b: End::Point([-0.0, 0.0]), count: None },
+            Segment { a: End::Node(5), b: End::Point([0.0, -0.0]), count: None },
+            Segment { a: End::Node(7), b: End::Point([-0.0, -0.0]), count: None },
+        ];
+        let Some((cut_uv, pieces)) = cut(&b, &loops, &segs, [1.0, 1.0], &|_, _, _, _| vec![0.5]) else {
+            panic!("cuts")
+        };
+        assert_eq!(cut_uv.len(), 5, "one unified center node plus four segment midpoints");
+        assert_eq!(
+            cut_uv.iter().filter(|q| q[0] == 0.0 && q[1] == 0.0).count(),
+            1,
+            "all four signed-zero origins must share one node"
+        );
+        assert_eq!(pieces.len(), 4);
+        let mut all = b.clone();
+        all.extend(cut_uv);
+        let total: f64 = pieces.iter().map(|p| area(&all, &p.ring)).sum();
+        assert!((total - 4.0).abs() < 1e-12, "{total}");
     }
 }

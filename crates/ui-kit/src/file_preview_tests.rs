@@ -43,15 +43,15 @@ fn a_blur_spreads_the_footprint_without_moving_it() {
 #[test]
 fn a_shrunk_picture_keeps_its_shape_and_averages_its_pixels() {
     let mut image = ColorImage::filled([512, 384], Color32::TRANSPARENT);
-    for (i, p) in image.pixels.iter_mut().enumerate() {
+    for (i, p) in image.pixels_mut().iter_mut().enumerate() {
         if i % 2 == 0 {
             *p = Color32::from_rgba_premultiplied(200, 100, 0, 200);
         }
     }
     let small = shrink(&image, 128);
-    assert_eq!(small.size, [128, 96]);
-    assert_eq!(small.pixels[0], Color32::from_rgba_premultiplied(100, 50, 0, 100));
-    assert_eq!(shrink(&small, 384).size, [128, 96], "never enlarged");
+    assert_eq!(small.resolution(), [128, 96]);
+    assert_eq!(small.pixels()[0], Color32::from_rgba_premultiplied(100, 50, 0, 100));
+    assert_eq!(shrink(&small, 384).resolution(), [128, 96], "never enlarged");
 }
 
 #[test]

@@ -12,7 +12,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 /// `cmd/motion_analysis.rs`'s tests: study `Push` takes it from 10 mm away until it touches A,
 /// and study `Through` 5 mm into A.
 fn rail() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let run = |s: &mut Session, id: &str, p: Value| {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     };
@@ -143,6 +143,7 @@ fn the_checks_take_what_the_schemas_allow() {
         ("motion.interference", json!({"study": "Push"}), true),
         ("motion.interference", json!({"study": "Push", "occurrences": ["A", "B"], "samples": 2, "budget_s": 86400}), true),
         ("motion.interference", json!({"study": "Push", "occurrences": ["A"], "against": ["B"]}), true),
+        ("motion.interference", json!({"study": "Push", "occurrences": ["A"], "against": "*"}), true),
         ("motion.interference", json!({"study": "Push", "contact_sets": true, "budget_s": null}), true),
         ("motion.interference", json!({"study": "Push", "samples": 1}), false),
         ("motion.interference", json!({"study": "Push", "budget_s": 0}), false),

@@ -16,7 +16,8 @@ use solidcraft_feature_cell_grid::data::CellGridSpec;
 pub const MAX_CUT_CELLS: usize = 1000;
 const _: () = assert!(MAX_CUT_CELLS < solidcraft_kernel::api::record::brep::MAX_SHELLS, "one shell per cell, and under the count the refusal names");
 
-/// Past this many cells the cut takes noticeable time, and the feature says so.
+/// Past this many cells the cut takes noticeable time, and the command that makes or edits the
+/// grid says so ([`FeatureResult::slow_cut_note`]).
 pub const SLOW_CUT_CELLS: usize = 100;
 
 /// The kernel's refusal of a cell grid, in its own words (as the kernel's error carried them
@@ -35,6 +36,7 @@ pub(crate) fn tools(
     f: &Feature,
     st: &ModelState,
     warning: &mut Option<String>,
+    cells: &mut usize,
 ) -> Result<Vec<Traced>> {
     let FeatureKind::CellGrid {
         sketch,
@@ -198,9 +200,7 @@ pub(crate) fn tools(
             plan.cells.len()
         )));
     }
-    if plan.cells.len() > SLOW_CUT_CELLS {
-        append_warning(warning, format!("{} cells: cutting more than {SLOW_CUT_CELLS} takes a while", plan.cells.len()));
-    }
+    *cells = plan.cells.len();
     for note in &plan.warnings {
         append_warning(warning, note.clone());
     }
@@ -261,17 +261,12 @@ fn group_by_targets(tools: Vec<Traced>, shown: &ModelState, scope: &[String]) ->
     if targets.len() < 2 || tools.len() < 2 {
         return Ok(vec![tools]);
     }
-    let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
     let mut met: Vec<Vec<usize>> = vec![Vec::new(); tools.len()];
     for (ti, target) in targets.iter().enumerate() {
-        let mut at = 0;
-        for chunk in bodies.chunks(1024) {
-            for (k, hit) in target.body.meets_each(chunk)?.into_iter().enumerate() {
-                if hit && let Some(m) = met.get_mut(at + k) {
-                    m.push(ti);
-                }
+        for (tool, hits) in tools.iter().zip(&mut met) {
+            if super::meets_for_modelling(&target.body, &tool.body)? {
+                hits.push(ti);
             }
-            at += chunk.len();
         }
     }
     let mut groups: BTreeMap<Vec<usize>, Vec<Traced>> = BTreeMap::new();
@@ -284,7 +279,7 @@ fn group_by_targets(tools: Vec<Traced>, shown: &ModelState, scope: &[String]) ->
 /// How far from the sketch plane the bodies named in `scope` reach, with a margin: the distance a
 /// through-all cell must go on either side to leave nothing. From each body's exact bounds, not
 /// from its display mesh.
-fn exact_reach(st: &ModelState, plane: &Plane, scope: &[String]) -> Result<f64> {
+pub(crate) fn exact_reach(st: &ModelState, plane: &Plane, scope: &[String]) -> Result<f64> {
     let mut far: f64 = 0.0;
     let mut any = false;
     for b in st.bodies.iter().filter(|b| scope.contains(&b.name)) {
@@ -351,4 +346,29 @@ fn refuse_free_form_cell(ss: &SolvedSketch) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raised_cells_group_by_each_contained_target_region() {
+        let cube = |origin: Vec3, span: f64| kernel::box_solid(origin, origin + Vec3::new(span, span, span)).unwrap();
+        let mut shown = ModelState::default();
+        let mut tools = Vec::new();
+        for (name, x) in [("A", 0.0), ("B", 40.0)] {
+            let remote = cube(Vec3::new(x, 20.0, 0.0), 5.0);
+            let inner = cube(Vec3::new(x + 2.0, 2.0, 2.0), 6.0);
+            let target = kernel::join_apart(&[remote, inner]).unwrap().unwrap();
+            assert_eq!(target.material_region_count(), 2);
+            shown.bodies.push(ModelBody::new(name.into(), target, 1));
+            tools.push(Traced::unnamed(cube(Vec3::new(x, 0.0, 0.0), 10.0)));
+        }
+
+        // Each cell encloses one region of a different target, without boundary contact.
+        // Packing them into one tool would join both targets to that tool.
+        let groups = group_by_targets(tools, &shown, &["A".into(), "B".into()]).unwrap();
+        assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    }
 }

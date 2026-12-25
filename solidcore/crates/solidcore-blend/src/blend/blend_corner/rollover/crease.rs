@@ -229,7 +229,15 @@ impl Piece {
                 b,
                 w1,
                 kappa,
-            } => ok(a) && ok(p1) && ok(b) && *w1 > 0.0 && *kappa > 0.0 && kappa.is_finite(),
+            } => {
+                ok(a)
+                    && ok(p1)
+                    && ok(b)
+                    && *w1 > 0.0
+                    && w1.is_finite()
+                    && *kappa > 0.0
+                    && kappa.is_finite()
+            }
         }
     }
 
@@ -595,6 +603,29 @@ mod tests {
             r2: 1.0,
         };
         assert!(fit_certified(&k, &planar(), r, 1e-9).is_err());
+        for (w1, kappa) in [
+            (f64::INFINITY, 1.0),
+            (f64::NAN, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (1.0, f64::INFINITY),
+        ] {
+            let bad_arc = Piece::Arc {
+                a: [0.0, 1.0],
+                p1: [0.5, 1.0],
+                b: [1.0, 1.0],
+                w1,
+                kappa,
+            };
+            assert!(!bad_arc.is_finite(), "w1={w1} kappa={kappa}");
+            assert!(
+                matches!(
+                    fit_certified(&k, &bad_arc, UNIT, 1e-9),
+                    Err(SolidError::InvalidInput { .. })
+                ),
+                "w1={w1} kappa={kappa}"
+            );
+        }
     }
 
     #[test]

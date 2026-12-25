@@ -123,7 +123,9 @@ pub struct ClickPoint(pub solidcraft_kernel::api::record::Vec2);
 
 impl<'de> Deserialize<'de> for ClickPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(ClickPoint).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(ClickPoint)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -480,7 +482,8 @@ pub struct GlyphsResult {
     pub glyphs: Vec<Glyph>,
     /// The degrees of freedom left.
     pub dof: usize,
-    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608).
+    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608) and
+    /// its infinite lines' points sliding along them counted (#28843).
     pub planar_dof: usize,
     /// Whether nothing is left free.
     pub fully_constrained: bool,

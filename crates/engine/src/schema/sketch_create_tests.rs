@@ -65,8 +65,8 @@ fn the_check_words_its_own_refusals() {
     for (p, message) in [
         (json!({"curve": 5, "at": [10, 6]}), "`curve` must be a spline id"),
         (json!({"curve": null, "at": [10, 6]}), "`curve` must be a spline id"),
-        (json!({"curve": "s1", "at": "nope"}), "`at` must be a point [x, y]"),
-        (json!({"curve": "s1", "at": [10]}), "`at` must be a point [x, y]"),
+        (json!({"curve": "s1", "at": "nope"}), "`at` must be a point [x, y] of numbers (each below 1e9 in size)"),
+        (json!({"curve": "s1", "at": [10]}), "`at` must be a point [x, y] of numbers (each below 1e9 in size)"),
         (json!({"curve": "s1", "at": [10, 6], "end": "middle"}), "`end` must be start or end"),
         (json!({"curve": "s1", "at": [10, 6], "end": 4}), "`end` must be start or end"),
     ] {
@@ -93,7 +93,7 @@ fn the_check_words_its_own_refusals() {
     assert_eq!(refusal(ParamCheck::Off, json!({"at": [10, 6]})), "invalid parameters for `sketch.spline.insert_point`: `curve` must be a spline id");
     assert_eq!(refusal(ParamCheck::Strict, json!({"at": [10, 6]})), "invalid parameters for `sketch.spline.insert_point`: `curve` is required");
     assert!(refusal(ParamCheck::Strict, json!([])).contains("parameters must be an object"));
-    assert!(refusal(ParamCheck::Off, json!([])).contains("`at` must be a point [x, y]"));
+    assert!(refusal(ParamCheck::Off, json!([])).contains("`at` must be a point [x, y] of numbers (each below 1e9 in size)"));
 }
 
 /// A real spline given a point between its neighbours, and a new end: the answer is the new point's
@@ -247,7 +247,7 @@ fn creation_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ControlPointSplineParams>(), &["construction", "control_polygon", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ControlPointDegreeSplineParams>(), &["construction", "control_polygon", "degree", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ConicParams>(), &["apex", "construction", "end", "rho", "sketch", "start"]);
-    assert_keys(input_schema_for::<BlendCurveParams>(), &["a", "b", "continuity", "sketch"]);
+    assert_keys(input_schema_for::<BlendCurveParams>(), &["a", "b", "construction", "continuity", "sketch"]);
     assert_keys(input_schema_for::<CenterlineParams>(), &["curves", "sketch", "value"]);
     assert_keys(input_schema_for::<InfiniteLineParams>(), &["curves", "sketch", "value"]);
     // The texts go into the sketch being edited; `sketch` only picks what `created` compares.
@@ -258,6 +258,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "angle",
             "at",
             "bold",
+            "color",
             "font",
             "height",
             "italic",
@@ -268,6 +269,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "sketch",
             "text",
             "text_expression",
+            "vertical_align",
         ],
     );
     assert_keys(
@@ -277,6 +279,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "angle",
             "at",
             "bold",
+            "color",
             "edits",
             "entity",
             "font",
@@ -291,6 +294,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "sketch",
             "text",
             "text_expression",
+            "vertical_align",
         ],
     );
     // Every command has a contract and an output schema, and the edit's items too.
@@ -321,6 +325,23 @@ fn creation_schemas_and_the_key_check_agree() {
 }
 
 /// The calls the handlers refuse before they look at a sketch: strict gives their messages.
+#[test]
+fn a_minor_radius_outside_the_limits_is_named_as_out_of_range_not_as_not_positive() {
+    for strict in [false, true] {
+        let level = if strict { ParamCheck::Strict } else { ParamCheck::Off };
+        let mut s = Session { param_check: level, ..Session::default() };
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap_or_else(|e| panic!("sketch.create: {e}"));
+        for r in [0.0, -3.0, 1e-10, 1e8, 1e12] {
+            let e = s.execute("sketch.ellipse", &json!({"center": [0, 0], "major": [10, 0], "minor_radius": r})).unwrap_err().to_string();
+            if r <= 0.0 {
+                assert!(e.contains("the minor radius must be positive"), "strict {strict}, {r}: {e}");
+            } else {
+                assert!(e.contains("the minor radius must be between 1e-9 and 1e8"), "strict {strict}, {r}: {e}");
+            }
+        }
+    }
+}
+
 #[test]
 fn strict_keeps_todays_errors_before_the_sketch() {
     let long = "x".repeat(solidcraft_sketch::MAX_TEXT_CHARS + 1);
@@ -441,6 +462,8 @@ fn strict_keeps_todays_errors_before_the_sketch() {
         ("sketch.text", json!({"at": at, "text": "x", "reverse": []})),
         ("sketch.text", json!({"at": at, "text": "x", "align": "up"})),
         ("sketch.text", json!({"at": at, "text": "x", "align": 5})),
+        ("sketch.text", json!({"at": at, "text": "x", "vertical_align": "left"})),
+        ("sketch.text", json!({"at": at, "text": "x", "vertical_align": 5})),
         ("sketch.text", json!({"at": at, "text": "x", "letter_spacing": "wide"})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": 0})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "1 - 1"})),
@@ -554,6 +577,7 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.edit_text", json!({"link": t, "font": false})),
         ("sketch.edit_text", json!({"link": t, "bold": "no"})),
         ("sketch.edit_text", json!({"link": t, "align": "middle"})),
+        ("sketch.edit_text", json!({"link": t, "vertical_align": "left"})),
         ("sketch.edit_text", json!({"link": t, "letter_spacing": true})),
         ("sketch.edit_text", json!({"link": t, "line_spacing": -1})),
         ("sketch.edit_text", json!({"link": t, "path": 3})),
@@ -610,7 +634,10 @@ fn keys_read_only_in_some_cases_are_checked_only_then() {
     ok("sketch.slot.arc_center", slot(json!({"sweep": 90, "end": "nowhere"})));
     ok("sketch.slot.arc_center", slot(json!({"sweep": 90, "end": null})));
     ok("sketch.slot.arc_center", slot(json!({"end": [0, 5]})));
-    assert_eq!(issues("sketch.slot.arc_center", slot(json!({"end": "nowhere"}))), ["`end` must be a point [x, y]"]);
+    assert_eq!(
+        issues("sketch.slot.arc_center", slot(json!({"end": "nowhere"}))),
+        ["`end` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(issues("sketch.slot.arc_center", slot(json!({"sweep": null, "end": [0, 5]}))), ["`sweep` must be finite degrees"]);
     // minor_radius wins over minor, an expression too, and a minor_radius that is neither a
     // number nor text is not read when there is a minor.
@@ -757,6 +784,9 @@ fn creation_replies_match_the_output_schema() {
     let expr = text(&mut s, json!({"text": "Param", "at": ["1 + 1", 230], "height": "tall", "angle": "30 deg"}));
     // An expression that names no parameter is the number it comes to.
     assert_eq!(expr["exprs"], json!({"height": "tall"}), "{expr}");
+    for word in ["baseline", "top", "middle", "center", "centre", "bottom", " TOP "] {
+        text(&mut s, json!({"text": "Up", "at": [0, 240], "vertical_align": word}));
+    }
     let on_path = text(&mut s, json!({"text": "Curve", "at": [0, 0], "path": "l1", "align": " RIGHT ", "reverse": true}));
     assert_eq!(on_path["guide"], json!("l1"), "{on_path}");
     let other = text(&mut s, json!({"text": "Other", "at": [0, 260]}));
@@ -949,6 +979,9 @@ fn the_creation_schemas_take_what_the_handlers_read() {
             (json!({"text": "x", "at": [0, 0]}), true),
             (json!({"text_expression": "'x'", "at": ["w / 2", "5"]}), true),
             (json!({"text": "x", "at": {"x": 1, "y": 2}, "height": "h", "angle": "30 deg", "align": "CENTRE", "path": ""}), true),
+            (json!({"text": "x", "at": [0, 0], "vertical_align": "middle"}), true),
+            (json!({"text": "x", "at": [0, 0], "vertical_align": " Centre "}), true),
+            (json!({"text": "x", "at": [0, 0], "vertical_align": 5}), false),
             (json!({"text": "x"}), false),
             (json!({"at": [0, 0]}), false),
             (json!({"text": "x", "at": [0, 0], "height": 0}), false),
@@ -959,6 +992,7 @@ fn the_creation_schemas_take_what_the_handlers_read() {
         &[
             (json!({"link": "j1", "text": "y"}), true),
             (json!({"entity": "n1", "at": [1, 2]}), true),
+            (json!({"link": "j1", "vertical_align": "bottom"}), true),
             (json!({"edits": [{"link": "j1"}, {"entity": "n1", "height": 4}], "live": false}), true),
             (json!({"edits": []}), false),
             (json!({"edits": [{"text": "y"}]}), false),
@@ -1044,4 +1078,55 @@ fn the_case_blind_patterns_say_what_the_handlers_read() {
         super::word_pattern(&["left", "right"]),
         format!("^[{0}]*([Ll][Ee][Ff][Tt]|[Rr][Ii][Gg][Hh][Tt])[{0}]*$", crate::schema::types::whitespace_class())
     );
+}
+
+/// Missing-glyph warnings on `sketch.text` and `sketch.edit_text` (single, batch, and live) match
+/// their output schemas when present and are omitted when clean.
+#[test]
+fn text_replies_with_or_without_warnings_match_their_output_schemas() {
+    let mut s = drawing(ParamCheck::Warn);
+    let clean = run(&mut s, "sketch.text", json!({"text": "AB", "at": [0, 60]}));
+    matches(output_schema_for::<TextResult>(), &clean);
+    assert!(clean.get("warnings").is_none(), "{clean}");
+    let link_a = clean["link"].as_str().unwrap_or_default().to_string();
+
+    let missing = run(&mut s, "sketch.text", json!({"text": "A \u{2161} B", "at": [0, 80]}));
+    matches(output_schema_for::<TextResult>(), &missing);
+    assert!(missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{missing}");
+    let link_b = missing["link"].as_str().unwrap_or_default().to_string();
+
+    let edit_missing = run(&mut s, "sketch.edit_text", json!({"link": link_a, "text": "A \u{2161} B"}));
+    matches(output_schema_for::<EditTextResult>(), &edit_missing);
+    assert!(edit_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{edit_missing}");
+
+    let edit_clean = run(&mut s, "sketch.edit_text", json!({"link": link_a, "text": "AB"}));
+    matches(output_schema_for::<EditTextResult>(), &edit_clean);
+    assert!(edit_clean.get("warnings").is_none(), "{edit_clean}");
+
+    let batch_missing = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": link_a, "text": "A \u{2161} B"}, {"link": link_b, "text": "AB"}]}));
+    matches(output_schema_for::<EditTextResult>(), &batch_missing);
+    assert!(batch_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{batch_missing}");
+
+    let batch_clean = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": link_a, "text": "AB"}, {"link": link_b, "text": "CD"}]}));
+    matches(output_schema_for::<EditTextResult>(), &batch_clean);
+    assert!(batch_clean.get("warnings").is_none(), "{batch_clean}");
+
+    let live_missing = run(&mut s, "sketch.edit_text", json!({"link": link_a, "text": "A \u{2161} B", "live": true}));
+    matches(output_schema_for::<EditTextResult>(), &live_missing);
+    assert!(live_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{live_missing}");
+}
+
+/// A size too large for the handlers is called so in strict too, with the handlers' own words
+/// (it said "must be a number").
+#[test]
+fn strict_names_a_size_that_is_too_large_as_the_handlers_do() {
+    let at = json!([0, 0]);
+    assert_strict_keeps_todays_errors_in_a_sketch(&[
+        ("sketch.circle.center", json!({"center": at, "radius": 1e12})),
+        ("sketch.circle.center", json!({"center": at, "diameter": 1e12})),
+        ("sketch.polygon.inscribed", json!({"center": at, "radius": 1e12, "sides": 6})),
+        ("sketch.polygon.circumscribed", json!({"center": at, "diameter": 1e12, "sides": 6})),
+        ("sketch.slot.overall", json!({"p0": at, "p1": [20, 0], "width": 1e12})),
+        ("sketch.offset", json!({"curves": ["c1"], "distance": 1e12})),
+    ]);
 }

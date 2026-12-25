@@ -2,7 +2,7 @@
 //! one JSON report, with exit code 1 when anything is found, so a script or a CI job can stop on it.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 /// A plate 100 x 60 x 10 mm with a 2 mm chamfer on its top front edge.
 fn plate() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::cli_support::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.chamfer", json!({"edges": [[50, 0, 10]], "distance": 2, "body": "Plate"}));
     s
@@ -62,7 +62,7 @@ fn without_chamfer(s: &mut Session) {
 }
 
 fn check(design: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).arg("check").arg(design).args(args).output().unwrap()
+    crate::cli_support::command().arg("check").arg(design).args(args).output().unwrap()
 }
 
 fn report(output: &Output) -> Value {

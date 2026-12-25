@@ -682,6 +682,49 @@ fn a_view_numbered_twice_keeps_its_first_numbering() {
     assert!(!recorded(&mut doc));
 }
 
+/// The views a step renumbered (#3874) are those numbered before and after it with other numbers:
+/// a view numbered for the first time isn't one unless a command numbered it on purpose, nor a view
+/// left as it was.
+#[test]
+fn renumbered_views_are_those_numbered_before_and_after_that_changed() {
+    let (mut doc, _) = three_parts();
+    let top = Request { view: View::FirstLevel, ..Request::default() };
+    let unnumbered = doc.clone();
+    assert!(numbered(&mut doc, Request::default(), RENUMBER));
+    assert_eq!(renumbered_views(&unnumbered, &doc, &[]), [], "numbered for the first time");
+    let on_purpose = [(0, View::PartsOnly)];
+    assert_eq!(renumbered_views(&unnumbered, &doc, &on_purpose), on_purpose, "numbered for the first time on purpose");
+    let flat = doc.clone();
+    assert!(numbered(&mut doc, top, RENUMBER));
+    assert_eq!(renumbered_views(&flat, &doc, &[]), [], "flat as it was, top new");
+    let both = doc.clone();
+    assert!(numbered(&mut doc, Request::default(), Numbering::Renumber { start: 10, step: 1, order: Order::List }));
+    assert_eq!(renumbered_views(&both, &doc, &[]), [(0, View::PartsOnly)]);
+    assert_eq!(renumbered_views(&doc, &doc, &on_purpose), [], "named but left as it was");
+}
+
+/// Putting back the views a step renumbered gives each the numbers the step's document has, or
+/// none, and leaves every other view as it is.
+#[test]
+fn put_back_restores_only_the_views_named() {
+    let (mut doc, _) = three_parts();
+    let top = Request { view: View::FirstLevel, ..Request::default() };
+    let ten = Numbering::Renumber { start: 10, step: 1, order: Order::List };
+    assert!(numbered(&mut doc, Request::default(), RENUMBER));
+    assert!(numbered(&mut doc, top, RENUMBER));
+    let before = doc.clone();
+    assert!(numbered(&mut doc, Request::default(), ten.clone()));
+    assert!(numbered(&mut doc, top, ten));
+    let after = doc.clone();
+    put_back(&mut doc, &before, &[(0, View::PartsOnly)]);
+    let shown = |doc: &Document, request| items(&listed(doc, request).unwrap());
+    assert_eq!(shown(&doc, Request::default()), shown(&before, Request::default()), "flat put back");
+    assert_eq!(shown(&doc, top), shown(&after, top), "top left as it is");
+    put_back(&mut doc, &Document::default(), &[(0, View::FirstLevel)]);
+    assert!(!listed(&doc, top).unwrap().numbered, "a view the step had no numbers for has none");
+    assert_eq!(shown(&doc, Request::default()), shown(&before, Request::default()));
+}
+
 #[test]
 fn a_row_keeps_its_number_through_a_part_number_edit() {
     let (mut doc, [(a, _), _, _]) = three_parts();
@@ -909,6 +952,57 @@ fn a_rows_quantity_adds_up_its_placements() {
     assert_eq!(of(&q, "Pack"), Some(Quantity::Pieces(16.0)));
 }
 
+/// The quantity column of a parts list is what one of the row above holds, as it is for a part
+/// without a typed quantity.
+#[test]
+fn a_parts_list_gives_a_typed_quantity_in_one_of_the_row_above() {
+    let mut doc = Document::default();
+    let (kit, _) = add(&mut doc, "Kit", 0);
+    place(&mut doc, kit, 0);
+    let (pack, _) = add(&mut doc, "Pack", kit);
+    set(&mut doc, pack, "bom_quantity", "4");
+    let (cable, _) = add(&mut doc, "Cable", kit);
+    set(&mut doc, cable, "bom_quantity", "1.5 m");
+    // Of one part number: a box of 4 and a loose one.
+    let (boxed, _) = add(&mut doc, "Box", kit);
+    let (loose, _) = add(&mut doc, "Loose", kit);
+    number(&mut doc, boxed, "K-1");
+    number(&mut doc, loose, "K-1");
+    set(&mut doc, boxed, "bom_quantity", "4");
+    let shown = |doc: &Document| -> Vec<(String, Option<String>)> {
+        let list = listed(doc, view(View::AllLevels)).unwrap();
+        let parts = crate::drawing::table::PartsList {
+            of: crate::drawing::SheetComponent::UNBOUND,
+            view: View::AllLevels,
+            group: Group::default(),
+            fold: false,
+            purchased_contents: false,
+            mass: Default::default(),
+            hardware: false,
+        };
+        parts.rows(&list, "mm").into_iter().map(|r| (r.fields["name"].clone(), r.fields.get("quantity").cloned())).collect()
+    };
+    let one = |name: &str, quantity: &str| (name.to_string(), Some(quantity.to_string()));
+    assert_eq!(shown(&doc), [one("Kit", "2"), one("Box; Loose", "5"), one("Cable", "1500.00 mm"), one("Pack", "4")]);
+}
+
+/// Two assemblies of one part number whose cables are different lengths have no one quantity.
+#[test]
+fn a_parts_list_leaves_out_a_quantity_that_differs_between_the_rows_above() {
+    let mut doc = Document::default();
+    for (name, length) in [("A", "1 m"), ("B", "2 m")] {
+        let (frame, _) = add(&mut doc, name, 0);
+        number(&mut doc, frame, "F-1");
+        let (cable, _) = add(&mut doc, &format!("Cable {name}"), frame);
+        number(&mut doc, cable, "C-1");
+        set(&mut doc, cable, "bom_quantity", length);
+    }
+    let list = listed(&doc, view(View::AllLevels)).unwrap();
+    let rows = list.rows_deep();
+    let cable = rows.iter().find(|(_, r)| r.part_number == "C-1").map(|(_, r)| (r.count, r.each, r.quantity, r.each_quantity));
+    assert_eq!(cable, Some((2, 1, Quantity::Length(3000.0), Some(Quantity::Unknown(Uncounted::Mixed)))));
+}
+
 #[test]
 fn a_virtual_component_holding_something_is_named() {
     let mut doc = Document::default();
@@ -1032,6 +1126,7 @@ fn sketched(doc: &mut Document, component: u64, extrude_suppressed: Option<bool>
             extent: serde_json::from_value(json!({"distance": "2"})).unwrap(),
             operation: crate::Operation::NewBody,
             targets: vec![],
+            target_features: Vec::new(),
         };
         let id = doc.add_feature(extrude, None).unwrap();
         let f = doc.feature_mut(id).unwrap();
@@ -1316,4 +1411,25 @@ fn parallel_bom_mass_matches_sequential_body_volumes_bit_for_bit() {
     assert!(matches!(par_bom.total.mass, Mass::Grams(g) if g > 0.0));
     assert_eq!(mass_bits(par_comp.0), mass_bits(seq_comp.0));
     assert_eq!(par_comp.1, seq_comp.1);
+}
+
+/// A body weighed while its watcher asked to stop (a bill of materials listed in a job that was
+/// cancelled) gets no volume, and keeps none: the next list, not stopped, weighs it, as a body
+/// shares its measure with every copy of the model.
+#[test]
+fn a_volume_a_cancel_stopped_is_measured_again() {
+    let mut doc = Document::default();
+    let (part, _) = add(&mut doc, "Part", 0);
+    boxed(&mut doc, part, false);
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let progress = std::sync::Arc::new(crate::progress::Progress::default());
+    progress.cancel();
+    let stopped = crate::progress::watch(progress, || state.bodies.iter().map(ModelBody::volume).collect::<Vec<_>>());
+    assert_eq!(stopped, vec![None]);
+    let mut tree = Tree::new(&doc, &state);
+    let bom = list(&mut tree, &Request { mass: true, ..Request::default() }).unwrap();
+    assert!(matches!(bom.total.mass, Mass::Grams(g) if g > 0.0), "{:?}", bom.total.mass);
+    assert!(state.bodies.iter().all(|b| b.volume().is_some_and(|v| (v - 1000.0).abs() < 1e-6)));
 }

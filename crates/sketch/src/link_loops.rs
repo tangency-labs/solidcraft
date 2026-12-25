@@ -1,7 +1,10 @@
 //! Conservative analytic boundary roles for associative face identity.
-//! Endpoint walks exclude support centres. Crossings/touches refuse before nesting.
+//! Endpoint walks exclude support centres. Crossings refuse before nesting; two loops may touch
+//! at a shared vertex, tangent there or not, or where a round curve is tangent to a curve of the
+//! other loop.
 use super::{LCurve, curve_points};
 use crate::{Shape, intersections};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
@@ -70,7 +73,9 @@ fn on(s: &Shape, p: Vec2, tol: f64) -> bool {
             t >= -tol / d.len().max(tol) && t <= 1.0 + tol / d.len().max(tol) && (a + d * t).dist(p) <= tol
         }
         Shape::Round { c, r, start, sweep } => {
-            (p.dist(c) - r).abs() <= tol && (sweep >= TAU - 1e-12 || ((p - c).angle() - start).rem_euclid(TAU) <= sweep + tol / r)
+            // A point a hair before the start reads as nearly a full turn past it (#38026).
+            let past = ((p - c).angle() - start).rem_euclid(TAU);
+            (p.dist(c) - r).abs() <= tol && (sweep >= TAU - 1e-12 || past <= sweep + tol / r || past >= TAU - tol / r)
         }
     }
 }
@@ -110,7 +115,35 @@ fn stable_intersections(a: &Shape, b: &Shape, tol: f64) -> Vec<Vec2> {
         _ => intersections(a, b),
     }
 }
-fn clear(a: &Shape, b: &Shape, shared: &[Vec2], tol: f64) -> bool {
+/// The one point where a round curve's circle only touches the line or circle of another curve,
+/// tangent to it without crossing: a hole whose circle touches the straight outer edge of its
+/// face (#34281). `None` when they are not tangent. The point can be off either curve's extent.
+fn tangent_point(a: &Shape, b: &Shape, tol: f64) -> Option<Vec2> {
+    match (*a, *b) {
+        (Shape::Line { a, b }, Shape::Round { c, r, .. }) | (Shape::Round { c, r, .. }, Shape::Line { a, b }) => {
+            cad_geom::sketch::line_touches_circle(a, b, c, r, tol)
+        }
+        (Shape::Round { c: ac, r: ar, .. }, Shape::Round { c: bc, r: br, .. }) => cad_geom::sketch::circles_touch(ac, ar, bc, br, tol),
+        _ => None,
+    }
+}
+/// Whether curves `a` and `b` of a face's boundary neither cross nor overlap. They may meet
+/// at the points in `shared` (ends of both), also where they are tangent there. `touch`: curves
+/// of two different loops, which may also meet at one point of tangency ([`tangent_point`]).
+fn clear(a: &Shape, b: &Shape, shared: &[Vec2], tol: f64, touch: bool) -> bool {
+    // A tangent pair meets nowhere else, and never overlaps: a line meets a circle twice at
+    // most, two circles that are not concentric too, and both of those meetings lie where the
+    // curves are less than `tol` apart. A sampled point of one curve that lies that close to the
+    // other is then near the point of tangency, not on an overlap, even when it is a long way
+    // from the point itself (a line's midpoint beside a nearly level hole).
+    // Tangent curves that end at one point meet at that corner and nowhere else (#38026). Their
+    // point of tangency is then the corner, give or take much more than `tol`: two circles that
+    // cross by a rounding error meet up to about the root of radius times `tol` away from it.
+    if let Some(p) = tangent_point(a, b, tol)
+        && (!shared.is_empty() || (touch && on(a, p, tol) && on(b, p, tol)))
+    {
+        return true;
+    }
     let allowed = |p: Vec2| {
         shared.iter().any(|q| {
             let joint_tol = 1e-7 + 128.0 * f64::EPSILON * (1.0 + p.len().max(q.len()));
@@ -131,6 +164,7 @@ fn clear(a: &Shape, b: &Shape, shared: &[Vec2], tol: f64) -> bool {
     }
     stable_intersections(a, b, tol).into_iter().all(|p| !on(a, p, tol) || !on(b, p, tol) || allowed(p))
 }
+
 fn contains(boundary: &Boundary, p: Vec2, tol: f64) -> Option<bool> {
     let mut crossings = 0;
     for shape in &boundary.shapes {
@@ -156,11 +190,11 @@ fn contains(boundary: &Boundary, p: Vec2, tol: f64) -> Option<bool> {
                     return None;
                 }
                 if y.abs() < 1.0 {
-                    let angle = y.asin();
+                    let angle = y.det_asin();
                     for theta in [angle, std::f64::consts::PI - angle] {
                         let off = (theta - start).rem_euclid(TAU);
                         if seam_only || off < sweep {
-                            let x = c.x + r * theta.cos();
+                            let x = c.x + r * theta.det_cos();
                             if (x - p.x).abs() <= tol {
                                 return None;
                             }
@@ -272,7 +306,7 @@ fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
                             }
                         }
                     }
-                    if !clear(a, b, &shared, tol) {
+                    if !clear(a, b, &shared, tol, i != j) {
                         return None;
                     }
                 }
@@ -318,6 +352,51 @@ pub(super) fn meets_at_corner(curves: &[LCurve], points: usize) -> bool {
         }
     }
     ends.iter().any(|n| *n > 2)
+}
+
+/// How deep the loop each curve of a face's boundary is on lies: 0 for the outer loop, 1 for a
+/// hole. `None` when the loops can't be told apart. One loop alone is the outer one whatever its
+/// curves are, also the free-form ones [`boundaries`] does not read.
+pub(super) fn depths(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<usize>> {
+    let mut depths = vec![0; curves.len()];
+    if let Some(loops) = boundaries(curves, pts) {
+        for loop_ in &loops {
+            for i in &loop_.curves {
+                *depths.get_mut(*i)? = loop_.depth;
+            }
+        }
+        return Some(depths);
+    }
+    one_chain(curves, pts.len()).then_some(depths)
+}
+
+/// Whether the curves hang together end to end. A circle or an ellipse has no ends, so it is a
+/// loop of its own.
+fn one_chain(curves: &[LCurve], points: usize) -> bool {
+    let ends = |curve: &LCurve| match *curve {
+        LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => Some([a, b]),
+        LCurve::Circle(..) | LCurve::Ellipse(..) => None,
+    };
+    let mut at = vec![Vec::new(); points];
+    for (i, curve) in curves.iter().enumerate() {
+        for p in ends(curve).into_iter().flatten() {
+            if let Some(here) = at.get_mut(p) {
+                here.push(i);
+            }
+        }
+    }
+    let mut reached = vec![false; curves.len()];
+    let mut pending = vec![0];
+    while let Some(i) = pending.pop() {
+        let (Some(seen), Some(curve)) = (reached.get_mut(i), curves.get(i)) else { continue };
+        if !std::mem::replace(seen, true) {
+            // Each point hands on its curves once.
+            for p in ends(curve).into_iter().flatten() {
+                pending.extend(at.get_mut(p).map(std::mem::take).unwrap_or_default());
+            }
+        }
+    }
+    reached.iter().all(|seen| *seen)
 }
 
 pub(super) fn valid(curves: &[LCurve], points: &[Vec2]) -> bool {

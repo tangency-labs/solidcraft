@@ -54,6 +54,25 @@ fn every_size_is_its_published_millimetres() {
         (ArchD, 609.6, 914.4),
         (ArchE, 914.4, 1219.2),
         (ArchE1, 762.0, 1066.8),
+        (A0x2, 1189.0, 1682.0),
+        (A0x3, 1189.0, 2523.0),
+        (A1x3, 841.0, 1783.0),
+        (A1x4, 841.0, 2378.0),
+        (A2x3, 594.0, 1261.0),
+        (A2x4, 594.0, 1682.0),
+        (A2x5, 594.0, 2102.0),
+        (A3x3, 420.0, 891.0),
+        (A3x4, 420.0, 1189.0),
+        (A3x5, 420.0, 1486.0),
+        (A3x6, 420.0, 1783.0),
+        (A3x7, 420.0, 2080.0),
+        (A4x3, 297.0, 630.0),
+        (A4x4, 297.0, 841.0),
+        (A4x5, 297.0, 1051.0),
+        (A4x6, 297.0, 1261.0),
+        (A4x7, 297.0, 1471.0),
+        (A4x8, 297.0, 1682.0),
+        (A4x9, 297.0, 1892.0),
     ];
     assert_eq!(expected.len(), PaperSize::ALL.len());
     for (size, short, long) in expected {
@@ -479,15 +498,21 @@ fn no_grid_reference_border_is_a_sliver_outside_the_drawing_border() {
             }
         }
     }
-    // 0, 1, 1.000001, 5 and 10 mm on all 40 sheets.
-    assert_eq!(laid_out, 200);
+    // 0, 1, 1.000001, 5 and 10 mm on every size in both orientations.
+    assert_eq!(laid_out, 5 * 2 * PaperSize::ALL.len());
 }
 
 #[test]
 fn names_round_trip_and_unknown_fields_are_refused() {
-    for (size, name) in
-        [(PaperSize::A0, "a0"), (PaperSize::A5, "a5"), (PaperSize::Letter, "letter"), (PaperSize::AnsiA, "ansi_a"), (PaperSize::ArchE1, "arch_e1")]
-    {
+    for (size, name) in [
+        (PaperSize::A0, "a0"),
+        (PaperSize::A5, "a5"),
+        (PaperSize::A0x2, "a0x2"),
+        (PaperSize::A4x9, "a4x9"),
+        (PaperSize::Letter, "letter"),
+        (PaperSize::AnsiA, "ansi_a"),
+        (PaperSize::ArchE1, "arch_e1"),
+    ] {
         assert_eq!(serde_json::to_value(size).unwrap(), serde_json::json!(name));
     }
     for size in PaperSize::ALL {
@@ -592,6 +617,8 @@ fn fields_tile_every_drawing_border_exactly() {
                     label_sides: LabelSides::Fixed(Sides::ALL),
                     zone_labels: true,
                     grid_border_mm: 0.0,
+                    zone_label_cap_mm: default_zone_label_cap_mm(),
+                    zone_label_min_cap_mm: default_zone_label_min_cap_mm(),
                     centring_mark_mm: None,
                     centring_mark_start: CentringMarkStart::SheetEdge,
                     trimming_mark_mm: None,
@@ -836,6 +863,23 @@ fn the_frame_writes_the_sheets_size_below_its_grid_reference_border() {
     for size in PaperSize::ALL {
         assert!(!size.label().is_empty() && size.label().len() <= 7, "{size:?}");
     }
+}
+
+#[test]
+fn a_border_profile_lays_out_its_own_zone_heights() {
+    let sheet = Sheet::standard(PaperSize::AnsiB, Orientation::Landscape);
+    let base = DrawingBorderProfile::iso();
+    let large = DrawingBorderProfile { grid_border_mm: 8.5, zone_label_cap_mm: 6.0, zone_label_min_cap_mm: 6.0, ..base };
+    let too_narrow = DrawingBorderProfile { grid_border_mm: 5.0, ..large };
+
+    let labels = large.layout(&sheet).unwrap().frame_labels();
+    assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+    assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == 6.0));
+    assert!(too_narrow.layout(&sheet).unwrap().frame_labels().iter().all(|label| label.align != LabelAlign::Centre));
+
+    let old = serde_json::to_value(base).unwrap();
+    assert!(old.get("zone_label_cap_mm").is_none() && old.get("zone_label_min_cap_mm").is_none());
+    assert_eq!(serde_json::from_value::<DrawingBorderProfile>(old).unwrap(), base);
 }
 
 /// A profile saved before had no labels and keeps printing none; the built-in one asks for them.

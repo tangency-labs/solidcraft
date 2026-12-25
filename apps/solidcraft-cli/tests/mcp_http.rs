@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -160,8 +160,7 @@ fn wait_for_listening_addr(stderr_path: &Path, child: &mut ChildGuard) -> Socket
 #[test]
 fn cli_mcp_http_rejects_non_loopback_address() {
     for addr in ["0.0.0.0:8765", "192.168.1.5:8765", "[::]:8765"] {
-        let out =
-            Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(["mcp", "--headless", "--http", addr]).stdin(Stdio::null()).output().unwrap();
+        let out = crate::cli_support::command().args(["mcp", "--headless", "--http", addr]).stdin(Stdio::null()).output().unwrap();
         assert!(!out.status.success(), "{addr} should be refused");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("loopback"), "{addr}: {stderr}");
@@ -174,7 +173,7 @@ fn cli_mcp_http_rejects_missing_or_wrong_token_and_shares_warm_session_across_cl
     let info_path = dir.path().join("mcp-info.json");
     let stderr_path = dir.path().join("stderr.log");
     let stderr_file = std::fs::File::create(&stderr_path).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    let child = crate::cli_support::command()
         .args(["mcp", "--headless", "--allow-any-path", "--http", "127.0.0.1:0", "--http-info-file"])
         .arg(&info_path)
         .env_remove("SOLIDCRAFT_MCP_TOKEN")
@@ -242,15 +241,59 @@ fn cli_mcp_http_rejects_missing_or_wrong_token_and_shares_warm_session_across_cl
 }
 
 #[test]
+fn http_session_designs_preserve_each_clients_model_and_save_path() {
+    let dir = TempDir::new("separate-designs");
+    let info_path = dir.path().join("mcp-info.json");
+    let child = crate::cli_support::command()
+        .args(["mcp", "--headless", "--http-session-designs", "--allow-path"])
+        .arg(dir.path())
+        .args(["--http", "127.0.0.1:0", "--http-info-file"])
+        .arg(&info_path)
+        .env_remove("SOLIDCRAFT_MCP_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard::new(child);
+    let (addr, token, _) = wait_for_info(&info_path, &mut guard);
+    let open = || {
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        post_mcp(addr, Some(&token), None, &init).header("mcp-session-id").unwrap().to_string()
+    };
+    let run = |session: &str, name: &str, arguments: Value| {
+        let req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+        let reply = post_mcp(addr, Some(&token), Some(session), &req).json();
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let make_box = |session: &str, length: u32| {
+        run(session, "execute", json!({"command":"solid.box","params":{"length":length,"width":20,"height":30}}));
+    };
+    let first = open();
+    make_box(&first, 10);
+    let a = dir.path().join("a.sc");
+    run(&first, "execute", json!({"command":"file.save_as","params":{"path":a}}));
+    let second = open();
+    assert_eq!(run(&second, "measure", json!({}))["body_count"], 0);
+    make_box(&second, 20);
+    let b = dir.path().join("b.sc");
+    run(&second, "execute", json!({"command":"file.save_as","params":{"path":b}}));
+    for (client, path, volume) in [(&first, a, 6000.0), (&second, b, 12000.0)] {
+        let measured = run(client, "measure", json!({}));
+        assert_eq!(measured["body_count"], 1);
+        assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-4);
+        let saved = run(client, "execute", json!({"command":"file.save","params":{}}));
+        assert_eq!(saved["path"], path.to_string_lossy().as_ref(), "{saved}");
+        assert!(path.is_file());
+    }
+}
+
+#[test]
 fn cli_mcp_http_accepts_token_file_and_env_var() {
     let dir = TempDir::new("token");
 
     // --http-token-file without --http is refused.
-    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
-        .args(["mcp", "--headless", "--http-token-file", "some.token"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let out = crate::cli_support::command().args(["mcp", "--headless", "--http-token-file", "some.token"]).stdin(Stdio::null()).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("require --http"));
 
@@ -261,7 +304,7 @@ fn cli_mcp_http_accepts_token_file_and_env_var() {
     let stderr_file = std::fs::File::create(&stderr_path).unwrap();
     let fixed_token = "fixed-file-token-0123456789abcdef";
     std::fs::write(&token_path, format!("{fixed_token}\n")).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    let child = crate::cli_support::command()
         .args(["mcp", "--headless", "--allow-any-path", "--http", "127.0.0.1:0", "--http-token-file"])
         .arg(&token_path)
         .arg("--http-info-file")
@@ -288,7 +331,7 @@ fn cli_mcp_http_accepts_token_file_and_env_var() {
 #[test]
 fn cli_mcp_http_requires_info_file_when_generating_token_and_allows_env_token_without_info_file() {
     // Generating a token without --http-info-file is refused so the token is never lost or printed to stderr.
-    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    let out = crate::cli_support::command()
         .args(["mcp", "--headless", "--http", "127.0.0.1:0"])
         .env_remove("SOLIDCRAFT_MCP_TOKEN")
         .stdin(Stdio::null())
@@ -305,7 +348,7 @@ fn cli_mcp_http_requires_info_file_when_generating_token_and_allows_env_token_wi
     let stderr_path = dir.path().join("stderr.log");
     let stderr_file = std::fs::File::create(&stderr_path).unwrap();
     let env_token = "env-bearer-token-0123456789abcdef";
-    let child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    let child = crate::cli_support::command()
         .args(["mcp", "--headless", "--allow-any-path", "--http", "127.0.0.1:0"])
         .env("SOLIDCRAFT_MCP_TOKEN", env_token)
         .stdin(Stdio::null())

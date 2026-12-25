@@ -97,10 +97,30 @@ pub fn faces_continue_within(
     tol: f64,
     region: &Extent3d,
 ) -> Result<Continues> {
-    use crate::query::same_surface::{same_surface, Analytic};
     if faces_continue(b, f, g, e)? == Continues::Proved {
         return Ok(Continues::Proved);
     }
+    planes_flush(b, f, g, tol, region)
+}
+
+/// Whether faces `f` and `g` of `b` are flush, with or without an edge between them: two planes
+/// within `tol` inside `region` ([`crate::query::same_surface::same_surface`]) with the outward
+/// sides of the two faces the same way round, as [`faces_continue_within`] compares planes whose
+/// definitions differ ([`Continues::Proved`]); anything else [`Continues::Undecided`]. Two pieces
+/// of a plate's face that a notch or slot splits apart (#24180 W19).
+///
+/// # Errors
+///
+/// Those of the topology; those of [`crate::query::same_surface::same_surface`] for a `tol` or a
+/// `region` it refuses.
+pub fn planes_flush(
+    b: &Brep,
+    f: FaceId,
+    g: FaceId,
+    tol: f64,
+    region: &Extent3d,
+) -> Result<Continues> {
+    use crate::query::same_surface::{same_surface, Analytic};
     let (Some(sf), Some(sg)) = (surface(b, f)?, surface(b, g)?) else {
         return Ok(Continues::Undecided);
     };
@@ -171,7 +191,7 @@ fn same_definition(a: &Surface, b: &Surface) -> bool {
 /// use on the void side where material is on one side only; for a sheet (material on
 /// neither side) its primary use, the upward one; `None` with material on both sides or a
 /// use missing.
-fn outward_orientation(b: &Brep, f: FaceId) -> Result<Option<OrientType>> {
+pub(crate) fn outward_orientation(b: &Brep, f: FaceId) -> Result<Option<OrientType>> {
     let (Some(x), Some(y)) = faceuses(b, f)? else {
         return Ok(None);
     };

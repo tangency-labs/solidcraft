@@ -10,6 +10,9 @@
 //! Input is hostile: a file browser hands over whatever file has the extension. Every read is
 //! bounded, and any problem (not a container, a missing or oversized part, a malformed picture or
 //! mesh) is `None`: the file browser then shows its generic icon or the picture alone.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -27,7 +30,7 @@ const CONTAINERS: &[&str] = &["solidcraft-container/1", "solvecraft-container/1"
 /// The largest design file looked at, as the app's own cap on a design (`io::max_design`).
 const MAX_FILE: u64 = 2 << 30;
 /// More entries than any design the app writes (docs/design-container.md, "Bounds").
-const MAX_ENTRIES: usize = 10_000;
+const MAX_ENTRIES: usize = 65_534;
 const MAX_CONTAINER_JSON: u64 = 4 << 10;
 /// The saved picture's own bound is 256 KiB; a later, larger picture still fits.
 const MAX_PICTURE: u64 = 8 << 20;

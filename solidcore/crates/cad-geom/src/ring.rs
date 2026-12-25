@@ -126,15 +126,34 @@ impl Planar for [f64; 2] {
 }
 
 impl<P: Planar> Ring<P> {
-    /// The area the ring encloses, positive when it runs counter-clockwise.
+    /// The area the ring encloses, positive when it runs counter-clockwise. Summed about the
+    /// first point, so that a small ring far from the origin keeps its digits.
     pub fn signed_area(&self) -> f64 {
+        let Some((ox, oy)) = self.first().map(|o| o.xy()) else {
+            return 0.0;
+        };
         0.5 * self
             .edges()
             .map(|(a, b)| {
                 let ((ax, ay), (bx, by)) = (a.xy(), b.xy());
+                let (ax, ay, bx, by) = (ax - ox, ay - oy, bx - ox, by - oy);
                 ax * by - ay * bx
             })
             .sum::<f64>()
+    }
+
+    /// Nonzero containment: directed crossings of a ray from `p` along +x.
+    /// Unlike even-odd containment, an area covered twice in the same direction stays inside.
+    pub fn contains_nonzero(&self, p: P) -> bool {
+        let (px, py) = p.xy();
+        let mut winding = 0i64;
+        for (a, b) in self.edges() {
+            let ((ax, ay), (bx, by)) = (a.xy(), b.xy());
+            if (ay > py) != (by > py) && px < ax + (py - ay) / (by - ay) * (bx - ax) {
+                winding += if by > ay { 1 } else { -1 };
+            }
+        }
+        winding != 0
     }
 
     /// Even-odd containment: whether a ray from `p` along +x crosses the ring an odd number of
@@ -157,8 +176,55 @@ impl Ring<Vec3> {
     /// its length the area it encloses when flat; `area_vector().dot(n)` is the area seen along
     /// the unit vector `n`, positive when the ring runs counter-clockwise about it.
     pub fn area_vector(&self) -> Vec3 {
-        self.edges().fold(Vec3::ZERO, |s, (a, b)| s + a.cross(*b)) * 0.5
+        // About the first point, as `signed_area`.
+        let Some(&o) = self.first() else {
+            return Vec3::ZERO;
+        };
+        self.edges()
+            .fold(Vec3::ZERO, |s, (a, b)| s + (*a - o).cross(*b - o))
+            * 0.5
     }
+}
+
+/// A mesh file's polygon seen flat and counter-clockwise, when a fan of triangles about its first
+/// corner does not fill it: a concave face, such as an L, whose fan covers the notch and folds back.
+/// The coordinates are two of the corners' own three, so nothing is rounded; the view is slanted
+/// when the polygon is, which moves no triangle across the outline.
+///
+/// `None` when the fan is right (every convex polygon, and a concave one whose first corner sees all
+/// the others), and for a polygon with fewer than four corners, no area or a corner not finite.
+#[must_use]
+pub fn outline_a_fan_leaves(polygon: &[Vec3]) -> Option<Vec<[f64; 2]>> {
+    let (&o, rest) = polygon.split_first()?;
+    if rest.len() < 3 {
+        return None;
+    }
+    let fan = || {
+        rest.iter()
+            .zip(rest.iter().skip(1))
+            .map(|(a, b)| (*a - o).cross(*b - o))
+    };
+    let normal = fan().fold(Vec3::ZERO, |s, n| s + n);
+    let whole = normal.dot(normal);
+    if !(whole > 0.0 && whole.is_finite()) {
+        return None;
+    }
+    // Rounding turns a triangle whose corners are in line by far less than this share of the face.
+    if fan().all(|n| n.dot(normal) >= -1e-9 * whole) {
+        return None;
+    }
+    let (x, y, z) = (normal.x.abs(), normal.y.abs(), normal.z.abs());
+    let flat = |p: &Vec3| {
+        let (u, v, up) = if z >= x && z >= y {
+            (p.x, p.y, normal.z)
+        } else if y >= x {
+            (p.z, p.x, normal.y)
+        } else {
+            (p.y, p.z, normal.x)
+        };
+        if up > 0.0 { [u, v] } else { [v, u] }
+    };
+    Some(polygon.iter().map(flat).collect())
 }
 
 /// [`Ring::edges`] of items held elsewhere, for a type that keeps a closed ring in a field of its
@@ -213,6 +279,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nonzero_contains_keeps_twice_covered_regions() {
+        let square = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
+        let twice: Ring<_> = square.into_iter().chain(square).collect();
+        assert!(!twice.contains([1.0, 1.0]));
+        assert!(twice.contains_nonzero([1.0, 1.0]));
+        assert!(!twice.contains_nonzero([3.0, 1.0]));
+        let reversed: Ring<_> = twice.iter().rev().copied().collect();
+        assert!(reversed.contains_nonzero([1.0, 1.0]));
+        let cancelled: Ring<_> = square.into_iter().chain(square.into_iter().rev()).collect();
+        assert!(!cancelled.contains_nonzero([1.0, 1.0]));
+    }
+
+    #[test]
     fn a_ring_closes_and_a_path_does_not() {
         assert_eq!(
             Ring::from([1, 2, 3]).edges().collect::<Vec<_>>(),
@@ -232,6 +311,56 @@ mod tests {
             vec![(&3, &1, &2), (&1, &2, &3), (&2, &3, &1)]
         );
         assert_eq!(Ring::<u8>::default().corners().count(), 0);
+    }
+
+    /// An L of area 3 in the planes across each axis and a slanted one, either way round, from each
+    /// of its corners: a fan fills it only from the outer corner and the notch's, which see all the
+    /// others. From the rest the outline comes back counter-clockwise with its corners in order.
+    #[test]
+    fn a_fan_leaves_the_outline_of_a_concave_polygon() {
+        let ell = [
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [1.0, 2.0],
+            [0.0, 2.0],
+        ];
+        let planes: [fn([f64; 2]) -> Vec3; 4] = [
+            |[u, v]| Vec3::new(u, v, 5.0),
+            |[u, v]| Vec3::new(v, 5.0, u),
+            |[u, v]| Vec3::new(5.0, u, v),
+            |[u, v]| Vec3::new(u, v, 0.5 * u + 0.25 * v),
+        ];
+        for place in planes {
+            for backwards in [false, true] {
+                for start in 0..ell.len() {
+                    let mut polygon: Vec<Vec3> = (0..ell.len())
+                        .map(|k| place(ell[(start + k) % 6]))
+                        .collect();
+                    if backwards {
+                        polygon[1..].reverse();
+                    }
+                    let outline = outline_a_fan_leaves(&polygon);
+                    assert_eq!(outline.is_some(), start % 3 != 0, "{start} {backwards}");
+                    if let Some(outline) = outline {
+                        assert_eq!(outline.len(), 6);
+                        assert_eq!(Ring::from(outline).signed_area(), 3.0);
+                    }
+                }
+            }
+        }
+        // Convex ones, a corner in line with its neighbours, too few corners, no area, not finite.
+        let flat = |points: &[[f64; 2]]| {
+            let points: Vec<Vec3> = points.iter().map(|p| Vec3::new(p[0], p[1], 0.0)).collect();
+            outline_a_fan_leaves(&points)
+        };
+        assert!(flat(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]).is_none());
+        assert!(flat(&[[0.0, 0.0], [0.1, 0.1], [0.3, 0.3], [0.0, 1.0]]).is_none());
+        assert!(flat(&[[0.0, 0.0], [2.0, 0.0], [0.5, 0.5]]).is_none());
+        assert!(flat(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]).is_none());
+        assert!(flat(&[[0.0, 0.0], [1.0, 0.0], [f64::NAN, 1.0], [0.0, 1.0]]).is_none());
+        assert!(flat(&[]).is_none());
     }
 
     #[test]
@@ -272,5 +401,19 @@ mod tests {
             }
         );
         assert!(Path::<Vec2>::default().bounds().is_empty());
+    }
+
+    /// A small ring far from the origin keeps its area: the sums run about its first point.
+    #[test]
+    fn a_ring_far_from_the_origin_keeps_its_area() {
+        for far in [1e3, 1e5, 1e7] {
+            let corners = [(0.0, 0.0), (0.01, 0.0), (0.01, 0.01), (0.0, 0.01)];
+            let square = Ring::from(corners.map(|(x, y)| Vec2::new(far + x, 0.7 * far + y)));
+            let area = square.signed_area();
+            assert!((area - 1e-4).abs() < 1e-10, "{far}: {area}");
+            let lifted = Ring::from(corners.map(|(x, y)| Vec3::new(far + x, 0.7 * far + y, far)));
+            let n = lifted.area_vector();
+            assert!(n.dist(Vec3::new(0.0, 0.0, 1e-4)) < 1e-10, "{far}: {n:?}");
+        }
     }
 }

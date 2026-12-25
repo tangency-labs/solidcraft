@@ -32,6 +32,7 @@ use std::sync::Arc;
 use solidcore::curve::curve::Curve;
 use solidcore::error::SolidError;
 use solidcore::geom::context::NotifyCallback;
+use solidcore::geom::global_solver::ran_past_branch_limit;
 use solidcore::geom::object::{NotifyOperation, ObjectRef};
 use solidcore::math::det;
 use solidcore::nurbs::b_spline_curve::p1::{
@@ -316,13 +317,14 @@ fn assert_open_pyramid_of(sides: u64, curves: &[Curve]) {
 /// solid pyramid: valid at Level 2, a manifold solid of `n + 1` faces, its volume the
 /// pyramid's `A z / 3` with `A = n R^2 sin(2 pi / n) / 2`. The volume is integrated to a
 /// relative accuracy of `1e-10`, and the apex height is within `1e-9` relative (checked
-/// above), so the volume is within `2e-9` relative of the closed form.
-fn assert_closed_pyramid(sides: u64) {
+/// above), so the volume is within `2e-9` relative of the closed form. Tapered to `height`
+/// (at or past the apex) with the end caps `caps`.
+fn assert_closed_pyramid(sides: u64, height: f64, caps: i32) {
     use solidcore::geom::attribute::{AttributeStore, ObjectKey};
     use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
     use solidcore::topology::brep::p2::is_manifold_solid;
     use solidcore::topology::brep::validation::{check_brep, CheckLevel};
-    let sweeps::TaperExtrude::Solid(mut b) = tangent_taper(sides, HEIGHT, 1) else {
+    let sweeps::TaperExtrude::Solid(mut b) = tangent_taper(sides, height, caps) else {
         panic!("the {sides}-gon's pyramid is refused");
     };
     let mut k = Kernel::default();
@@ -355,7 +357,7 @@ fn assert_closed_pyramid(sides: u64) {
 fn the_tangent_rule_closes_the_octagon_at_its_apex() {
     within_budget(std::time::Duration::from_secs(300), || {
         assert_open_pyramid(8);
-        assert_closed_pyramid(8);
+        assert_closed_pyramid(8, HEIGHT, 1);
     });
 }
 
@@ -364,25 +366,17 @@ fn the_tangent_rule_closes_the_octagon_at_its_apex() {
 fn the_tangent_rule_closes_the_16_gon_at_its_apex() {
     within_budget(std::time::Duration::from_secs(300), || {
         assert_open_pyramid(16);
-        assert_closed_pyramid(16);
+        assert_closed_pyramid(16, HEIGHT, 1);
     });
 }
 
-/// A pyramid whose apex lands on the far end would pinch the far end to a point: still
-/// refused where the walls close, at a corner of the polygon.
+/// A pyramid whose apex lands on the far end closes there: the same solid pyramid, capped at
+/// the polygon with no section left at the far end to cap. It was refused at a corner of the
+/// polygon.
 #[test]
-fn an_apex_on_the_far_end_is_still_refused() {
+fn an_apex_on_the_far_end_closes_there() {
     within_budget(std::time::Duration::from_secs(300), || {
-        let result = tangent_taper(8, apex_z(8), 3);
-        let sweeps::TaperExtrude::Refused(refusal) = result else {
-            panic!("built: {result:?}");
-        };
-        assert_eq!(refusal.reason, sweeps::TaperCornerRefusal::WallCloses);
-        let r = det::hypot(refusal.corner.x, refusal.corner.y);
-        assert!(
-            (r - RADIUS).abs() < 1e-9 * RADIUS && refusal.corner.z.abs() < 1e-12,
-            "{refusal:?}"
-        );
+        assert_closed_pyramid(8, apex_z(8), 3);
     });
 }
 
@@ -572,6 +566,38 @@ fn an_open_arc_drafted_past_its_centre_is_not_the_whole_cone() {
                 let p = b.vertex(v).unwrap().point;
                 assert!(p.distance(apex) > 1e-6, "a vertex at the apex: {p:?}");
             }
+        }
+    });
+}
+
+/// #13766 (panic fuzz `body_queries:18284262140922664241`): a taper extrude of an ellipse far
+/// from the origin (centre x = 1e15, radii 0.95 and 6.73) at 36 degrees, here to a height of
+/// 1e12: the fuzz case's own 1e100 is refused before its offset is trimmed. The offset,
+/// `1e12 tan 36°`, is about 7e11, and a curve/curve solve that trims the offset
+/// pieces runs past `MAX_SOLVE_BRANCHES`. Such a solve gave no answer, which is not the same
+/// as finding none: the trim skipped the pair and went on, and each later solve of these
+/// pieces ran for up to about a minute, so the case ran for minutes. The trim now ends with
+/// that solve's refusal, after its first solve (about two seconds in the `goldens` profile).
+#[test]
+fn an_offset_trim_whose_solve_runs_past_the_branch_bound_is_refused() {
+    within_budget(std::time::Duration::from_secs(120), || {
+        let mut k = Kernel::default();
+        let centre = Point3::new(1e15, 4.550_510_229_637_899, 2.526_888_586_419_885_6);
+        let ellipse = Curve::from(
+            curves::create_ellipse(&k, centre, 0.952_436_106_859_052_4, 6.732_762_202_420_514)
+                .unwrap(),
+        );
+        let r = sweeps::create_taper_extrude_with_corner(
+            &mut k,
+            &[Some(&ellipse)],
+            1e12,
+            36.158_182_534_827_5,
+            3,
+            sweeps::OffsetCornerType::LinearExtension,
+        );
+        match r {
+            Err(e) => assert!(ran_past_branch_limit(&e), "refused for another reason: {e}"),
+            Ok(_) => panic!("a body was built from an offset trim whose solve gave no answer"),
         }
     });
 }

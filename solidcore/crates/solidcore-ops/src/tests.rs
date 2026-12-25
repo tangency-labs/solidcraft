@@ -40,22 +40,35 @@ fn a_failed_feature_lookup_leaves_ring_removal_unmatched() {
 fn an_unmatched_ring_does_not_export_the_input_for_history() {
     use solidcore::curve::line::Line;
     use solidcore::geom::extent1d::Extent1d;
-    use solidcore::topology::brep::p5::create_wire_edge_from_curve;
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::topology::brep::p2::ArenaNotifyState;
+    use solidcore::topology::brep::p3::make_wire_edge_vertex;
     use solidcore::{Kernel, Vec3};
 
     let body = make_box([0.0; 3], [1.0; 3]).unwrap();
     let (_, order) = body.to_record().unwrap();
     let mut brep = body.into_inner();
-    // The box faces keep their indices. The separate wire is valid in the kernel,
-    // but the record exporter cannot represent it.
-    let line = Line::create_canonical(Vec3::new(4.0, 4.0, 4.0), Vec3::new(1.0, 0.0, 0.0));
-    create_wire_edge_from_curve(
+    // The box faces keep their indices. A wire edge from a box corner lies in the box's own
+    // shell: valid in the kernel, but the record cannot carry a wire edge embedded in a face
+    // shell (a separate wire shell it can).
+    let corner = brep.vertex_list()[0];
+    let start = brep.vertex(corner).unwrap().point;
+    let away = start - Vec3::new(0.5, 0.5, 0.5);
+    let line = Line::create_canonical(start, away);
+    let mut state = ArenaNotifyState::new(&brep);
+    make_wire_edge_vertex(
         &mut Kernel::default(),
         &mut brep,
+        &mut state.env(None),
+        None,
+        corner,
         line.into(),
-        Extent1d::from_min_max(0.0, 1.0),
+        &Extent1d::from_min_max(0.0, 1.0),
+        OrientType::Same,
+        start + away,
     )
     .unwrap();
+    brep.refresh_cached_topology();
     let body = Body::new(brep);
     assert!(body.to_record().is_err());
     assert!(crate::trim::remove_ring_groove(&body, &order, &[0])
@@ -239,6 +252,75 @@ fn the_largest_gap_of_a_record_is_measured_past_its_tolerance() {
     );
 }
 
+/// Patches along every free edge of a flat sheet only double it (#39294). Patches along some of
+/// its edges do not, nor does the patch that is an open box's missing top, nor one that joins two
+/// sheets in two planes; joined in one plane, both are doubled. The sheets are a box's faces with
+/// the other faces' uses of their edges taken away.
+#[test]
+fn patches_double_a_sheet_only_where_they_close_all_of_it_in_one_plane() {
+    use crate::record_check::sheet_doubled_by;
+    use solidcore_record::brep::Brep as Record;
+    use std::slice::from_ref;
+
+    all_fixes();
+    let (lo, hi) = ([0.0; 3], [20.0, 20.0, 10.0]);
+    let (record, _) = make_box(lo, hi).unwrap().to_record().unwrap();
+    let edges_of = |f: usize| -> Vec<usize> {
+        let used = |e: &usize| record.edges[*e].uses.iter().any(|u| u.face as usize == f);
+        (0..record.edges.len()).filter(used).collect()
+    };
+    let height = |e: usize| {
+        let ends = record.edges[e].vertices;
+        ends.map(|v| record.vertices[v as usize].point[2])
+    };
+    let level = |z: f64| {
+        (0..record.faces.len())
+            .find(|&f| {
+                let mut ends = edges_of(f).into_iter().flat_map(height);
+                ends.all(|h| (h - z).abs() < 1e-9)
+            })
+            .unwrap()
+    };
+    let (bottom, top) = (level(0.0), level(10.0));
+    let only = |faces: &[usize]| {
+        let mut r = record.clone();
+        for e in &mut r.edges {
+            e.uses.retain(|u| faces.contains(&(u.face as usize)));
+        }
+        r
+    };
+    let doubled = |r: &Record, patches: &[Vec<usize>]| sheet_doubled_by(r, patches, lo, hi);
+
+    let (sheet, rim) = (only(&[top]), edges_of(top));
+    assert_eq!(rim.len(), 4);
+    let whole = doubled(&sheet, from_ref(&rim)).unwrap();
+    assert_eq!(whole, Some(vec![top]));
+    let halves = [rim[..2].to_vec(), rim[2..].to_vec()];
+    assert_eq!(doubled(&sheet, &halves).unwrap(), Some(vec![top]));
+    assert_eq!(doubled(&sheet, &halves[..1]).unwrap(), None);
+    assert_eq!(doubled(&sheet, &[]).unwrap(), None);
+
+    let walls: Vec<usize> = (0..record.faces.len()).filter(|&f| f != top).collect();
+    assert_eq!(doubled(&only(&walls), from_ref(&rim)).unwrap(), None);
+
+    let mut two = only(&[bottom, top]);
+    let rims = [edges_of(bottom), rim];
+    let lowest = bottom.min(top);
+    assert_eq!(doubled(&two, &rims).unwrap(), Some(vec![lowest]));
+    let across = rims.concat();
+    assert_eq!(across.len(), 8);
+    assert_eq!(doubled(&two, from_ref(&across)).unwrap(), None);
+    two.faces[bottom].surface = two.faces[top].surface.clone();
+    let both = Some(vec![lowest, bottom.max(top)]);
+    assert_eq!(doubled(&two, from_ref(&across)).unwrap(), both);
+
+    let past = vec![record.edges.len()];
+    assert!(matches!(
+        doubled(&sheet, from_ref(&past)),
+        Err(Error::Argument)
+    ));
+}
+
 #[test]
 fn a_box_has_no_flat_corners() {
     all_fixes();
@@ -321,7 +403,7 @@ fn a_local_check_tests_the_gaps_of_the_edges_it_is_given() {
     assert!(!local.is_valid(), "{local}");
     let pass = |test: u32| {
         local.text.lines().any(|l| {
-            l.starts_with(&format!("SmBrep::Test #{test} ")) && l.ends_with("[owner SmEdgeuse]")
+            l.starts_with(&format!("SmBrep::Test #{test} ")) && l.contains("[owner SmEdgeuse]")
         })
     };
     assert!(pass(4), "the edge/face gap: {local}");
@@ -330,6 +412,92 @@ fn a_local_check_tests_the_gaps_of_the_edges_it_is_given() {
         .check_local(&order, &[], &[apart], CheckLevel::Basic)
         .unwrap();
     assert!(r.is_valid(), "edge {apart}: {r}");
+}
+
+/// The lines of a local check of a moved edge whose owner is an edge use end with the edge's
+/// `[edge N]`, N the index the body gives that edge.
+#[test]
+fn a_local_check_names_the_edge_of_an_edge_use_owner() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    with_body("move an edge", &b, |k, br| {
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        Ok(())
+    })
+    .unwrap();
+    let local = b.check_local(&order, &[], &[0], CheckLevel::Basic).unwrap();
+    let tag = format!("[edge {}]", moved.index());
+    let lines: Vec<&str> = local
+        .text
+        .lines()
+        .filter(|l| l.starts_with("SmBrep::Test #4 ") && l.contains("[owner SmEdgeuse]"))
+        .collect();
+    assert!(!lines.is_empty(), "{local}");
+    for l in lines {
+        assert!(l.ends_with(&tag), "{l}");
+    }
+}
+
+/// The check of a body it takes ([`Body::check_scoped_taken`]), run on that body with no copy of
+/// it, reports what [`Body::check`] of the same body reports, on a valid body and on one that
+/// fails, its lines naming the same edges.
+#[test]
+fn a_taken_check_reports_what_the_check_on_a_copy_reports() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let valid = make_box([0.0; 3], [10.0; 3]).unwrap();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        let taken = valid
+            .copy()
+            .unwrap()
+            .check_scoped_taken(level, crate::check::ValidityScope::Body)
+            .unwrap();
+        assert!(taken.is_valid(), "{level:?}: {taken}");
+    }
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    with_body("move an edge", &b, |k, br| {
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        Ok(())
+    })
+    .unwrap();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        // two copies of the body, numbered alike: one checked as `check` checks (on a copy of
+        // it), the other taken
+        let copied = b.copy().unwrap().check(level).unwrap();
+        let taken = b
+            .copy()
+            .unwrap()
+            .check_scoped_taken(level, crate::check::ValidityScope::Body)
+            .unwrap();
+        assert!(!copied.is_valid(), "{level:?}: {copied}");
+        assert_eq!(taken, copied, "{level:?}");
+        assert!(taken.text.contains("[edge "), "{level:?}: {taken}");
+    }
 }
 
 /// A vertex whose tolerance is below the body's fails the check with its numbered line; a

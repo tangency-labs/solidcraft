@@ -51,6 +51,30 @@ pub fn fit_step(size: f64) -> f64 {
     det::powf(10.0, det::log10(size).floor() - 3.0)
 }
 
+/// (not upstream, SolidCraft #27832) The candidate of [`largest_that_fits`] for a blend asked
+/// at `size` (a multiple of [`fit_step`]) that lies next under the open bound `bound`: the
+/// size that search ends on where every size under the bound builds and none at or past it
+/// does. Under the bound by more than rounding, so a bound that is itself a candidate (3, for a
+/// round asked at 3.5) gives the one before it (2.999). `None` where it is not past `past` (an
+/// estimate of the largest that fits, taken a margin under the bound) by more than rounding,
+/// not under `size`, or no size at all (a bound within a step of 0, or not finite).
+///
+/// For a refusal that names a size: the kernel's estimate is the bound less a fixed margin
+/// (`fit_margin`, a thousand tolerances), which is wider than the search's step for most
+/// sizes, so the search, started from the estimate, climbs past it. A refusal that builds
+/// this size instead names the one the search builds.
+#[must_use]
+pub fn candidate_under(bound: f64, size: f64, past: f64) -> Option<f64> {
+    if !(bound.is_finite() && bound > 0.0 && size.is_finite() && size > 1e-6) {
+        return None;
+    }
+    let q = fit_step(size);
+    // `n as f64 * q` is the search's own candidate, bit for bit
+    let n = (bound / q * (1.0 - 1e-9)).floor();
+    let candidate = n * q;
+    (n >= 1.0 && candidate > past * (1.0 + 1e-9) && candidate < size).then_some(candidate)
+}
+
 /// The largest size n·q below `size` (q: [`fit_step`], three significant digits of it) at which
 /// `blend` builds, over at most `budget` blends. `refusal` says how a candidate failed. A
 /// candidate refused ([`FitRefusal::TooLarge`] or [`FitRefusal::Failed`]) narrows the search: a size that does not build is not one
@@ -222,3 +246,96 @@ pub fn largest_that_fits<B, E>(
         tried,
     })
 }
+
+/// How many sizes [`largest_that_fits_near`] tries down from an estimate that does not build before
+/// it leaves the estimate: 2, 6 and 14 steps under the first.
+const NEAR_REFUSALS: usize = 4;
+
+/// The widest step up from a size built near an estimate ([`largest_that_fits_near`]); past it the
+/// estimate said nothing, and the rest is bisected.
+const NEAR_CLIMB: u64 = 8;
+
+/// (not upstream, solidcraft#38239) [`largest_that_fits`], started at `near`: where the caller works
+/// out from the faces that the largest size lies next under it. The size of the search's grid next
+/// under `near` is tried first, then sizes 2, 6 and 14 steps under that while they are refused, and
+/// from the first that builds up to the nearest one refused: up by 1, 2, 4 and 8 steps where none is
+/// refused yet, then by halves. A size a few steps under a good estimate is found in three blends or
+/// so, where halving the whole grid takes up to fourteen.
+///
+/// The size found is held to what [`largest_that_fits`] holds it to: it was built, and the next step
+/// up was refused (or is the size asked). So `near` decides nothing but where the search starts.
+/// Where every size under the largest that fits builds, both end on the same size. Where none of the
+/// sizes tried near the estimate builds, or it gives no size on the grid under `size`, the search
+/// is [`largest_that_fits`] as it stands, with its whole `budget`.
+///
+/// # Errors
+/// As [`largest_that_fits`].
+pub fn largest_that_fits_near<B, E>(
+    size: f64,
+    near: Option<f64>,
+    budget: usize,
+    blend: impl Fn(f64) -> Result<B, E>,
+    refusal: impl Fn(&E) -> FitRefusal,
+) -> Result<FitSearch<B, E>, E> {
+    let mut tried = 0;
+    if let Some(first) = near.and_then(|near| candidate_under(near, size, 0.0)) {
+        let q = fit_step(size);
+        // the sizes n q, as `largest_that_fits` has them: `refused` is refused, or the size asked
+        let asked = (size / q).ceil() as u64;
+        let mut refused = asked;
+        let mut at = (first / q).round() as u64;
+        let mut attempt = |n: u64| match blend(n as f64 * q) {
+            Ok(built) => {
+                tried += 1;
+                Ok(Some(built))
+            }
+            Err(e) if refusal(&e) == FitRefusal::Stop => Err(e),
+            Err(_) => {
+                tried += 1;
+                Ok(None)
+            }
+        };
+        let mut best = None;
+        let mut down = 2;
+        for _ in 0..NEAR_REFUSALS {
+            if at == 0 || at >= refused {
+                break;
+            }
+            if let Some(built) = attempt(at)? {
+                best = Some((at, built));
+                break;
+            }
+            refused = at;
+            at = at.saturating_sub(down);
+            down *= 2;
+        }
+        if let Some((mut lo, mut built)) = best {
+            let mut climb = (refused == asked).then_some(1);
+            while refused - lo > 1 {
+                let n = match climb {
+                    Some(step) => lo.saturating_add(step).min(refused - 1),
+                    None => lo + (refused - lo) / 2,
+                };
+                if let Some(b) = attempt(n)? {
+                    (lo, built) = (n, b);
+                    climb = climb.map(|step| step * 2).filter(|&s| s <= NEAR_CLIMB);
+                } else {
+                    refused = n;
+                    climb = None;
+                }
+            }
+            return Ok(FitSearch {
+                found: Some((lo as f64 * q, built)),
+                smallest_refused: None,
+                tried,
+            });
+        }
+    }
+    let mut search = largest_that_fits(size, None, budget, blend, refusal)?;
+    search.tried += tried;
+    Ok(search)
+}
+
+#[cfg(test)]
+#[path = "fit_search_tests.rs"]
+mod tests;

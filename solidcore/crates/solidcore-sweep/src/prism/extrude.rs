@@ -21,17 +21,18 @@ use std::f64::consts::{PI, TAU};
 use super::profile::{axes, curve_on_frame, gamma, halves, point_of, Region2, Seg2, H2};
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
+use crate::geom::certified::unit;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
-use crate::sweep::api_brep::create_linear_sweep;
+use crate::sweep::api_brep::{create_linear_sweep, create_linear_sweep_to_cap};
 use crate::topology::Brep;
 
 const OP: &str = "prism::extrude::extrude_region";
 
 /// The solid of `region` (in `frame`'s coordinates) from level `lo` to level `hi` above the
-/// frame: its loops' curves placed on the frame at `lo` ([`curve_on_frame`]) and swept along the
-/// frame's normal by `hi - lo`, capped at both ends.
+/// frame: its loops' curves placed at `lo` ([`curve_on_frame`]) and swept along
+/// the normal to `hi`, capped at both ends.
 ///
 /// # Errors
 ///
@@ -54,18 +55,25 @@ pub fn extrude_region(
         .flat_map(|lp| &lp.segs)
         .map(|s| curve_on_frame(k, frame, lo, s))
         .collect::<Result<Vec<_>>>()?;
-    let refs: Vec<_> = curves.iter().map(Some).collect();
     let (_, _, _, n) = axes(frame);
-    create_linear_sweep(k, &refs, n, hi - lo, true)
+    if hi.abs() < lo.abs() {
+        // Place the near cap directly, rather than recovering it by subtracting
+        // and adding the distant start level. Keep the sweep direction and face
+        // order: saved face references and section-segment names depend on them.
+        let end_curves = region
+            .loops()
+            .flat_map(|lp| &lp.segs)
+            .map(|s| curve_on_frame(k, frame, hi, s))
+            .collect::<Result<Vec<_>>>()?;
+        create_linear_sweep_to_cap(k, (curves, end_curves), n, hi - lo)
+    } else {
+        let refs: Vec<_> = curves.iter().map(Some).collect();
+        create_linear_sweep(k, &refs, n, hi - lo, true)
+    }
 }
 
-/// Positive and negative wing `(start, end)` intervals for a symmetric-offset extrude with
-/// clearance `gap` on each side of the symmetry plane and `half` distance per wing.
-#[must_use]
-pub fn symmetric_offset_intervals(gap: f64, half: f64) -> [(f64, f64); 2] {
-    let gap = gap.abs();
-    [(gap, gap + half), (-gap - half, -gap)]
-}
+/// Positive and negative wing `(start, end)` intervals for a symmetric-offset extrude: cad-geom's.
+pub use cad_geom::extrude::symmetric_offset_intervals;
 
 /// Probe points along both wings of a symmetric-offset extrude for auto-operation detection
 /// (cut vs join), given the sketch-plane offset `start`, total extent `d`, and `near_limit`.
@@ -95,6 +103,14 @@ const OP_RISE: &str = "prism::extrude::plane_rise";
 const OP_GAP: &str = "prism::extrude::plane_gap";
 const OP_RAISED: &str = "prism::extrude::plane_raised";
 const OP_SLAB: &str = "prism::extrude::slab_sides";
+const OP_HALVES: &str = "prism::extrude::half_planes_about";
+
+/// How far off a plane a turn's axis may lie and the plane still hold it ([`half_planes_about`]):
+/// the axis within this angle (radians) of the plane, its origin within this distance (mm) of it.
+/// A sketch line or a placement from a solve is only as exact as the solve: SolidCraft's sketch
+/// solver accepts a solution with residuals up to 1e-6 mm (`ACCEPT` in its `solver.rs`), so an
+/// axis it holds on a plane can lie that far off it.
+pub const HOLDS_AXIS: f64 = 1e-6;
 
 /// Halvings of a free-form span past which [`span_extremes`] refuses: at 2^-60 of the span's
 /// parameter a piece's enclosure has long reached its rounding (it shrinks to about a quarter
@@ -187,6 +203,34 @@ pub fn level_on_plane(frame: &Frame, point: Point3, plane: &Frame) -> Result<f64
         ));
     }
     Ok(level)
+}
+
+/// A point on each half of `plane` either side of the line through `origin` along `axis`: where
+/// a turn about that line can end on the plane, one unit off the line square to it in the plane
+/// (`origin ± m̂ × â`, `m` the plane's normal `x × y`). A revolve To a plane stops at whichever it
+/// reaches first; that is the caller's to choose, by the turn's own direction.
+///
+/// # Errors
+///
+/// `InvalidInput` for an axis or a plane with no direction (not finite, or not longer than
+/// `1e-12`), and for a plane that does not hold the line: the axis more than [`HOLDS_AXIS`]
+/// radians off the plane, or `origin` more than [`HOLDS_AXIS`] from it.
+pub fn half_planes_about(origin: Point3, axis: Vec3, plane: &Frame) -> Result<[Point3; 2]> {
+    let (p, _, _, n) = axes(plane);
+    let (Some(a), Some(m)) = (unit(axis), unit(n)) else {
+        return Err(SolidError::invalid_input(
+            OP_HALVES,
+            "an axis or a plane with no direction",
+        ));
+    };
+    if !(a.dot(m).abs() <= HOLDS_AXIS && (origin - p).dot(m).abs() <= HOLDS_AXIS) {
+        return Err(SolidError::invalid_input(
+            OP_HALVES,
+            "the plane does not hold the axis",
+        ));
+    }
+    let across = m.cross(a);
+    Ok([origin + across, origin - across])
 }
 
 /// The least and the most level of `plane` above `frame` over the outer loops of `regions` (in
