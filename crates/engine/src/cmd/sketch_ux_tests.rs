@@ -3338,21 +3338,24 @@ fn a_length_that_is_a_parameter_keeps_its_first_point() {
         assert_at(&s, "p6", 50.0 + w, 0.0);
     }
 
-    // A rectangle centred on the Y axis must still grow both ways, and the free one drawn before
-    // it keeps its corner all the same.
-    let mut s = new_sketch();
-    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
-    let free = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 20], "p1": [70, 30]}));
-    let centred = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, 0], "p1": [10, 10]}));
-    run(&mut s, "sketch.constraint.symmetry", json!({"a": "p5", "b": "p6", "line": "y"}));
-    for side in [&free["sides"]["bottom"], &centred["sides"]["bottom"]] {
-        run(&mut s, "sketch.dimension", json!({"entities": [side], "value": "w"}));
+    // A rectangle centred on the Y axis must still grow both ways, and a free one keeps its corner
+    // all the same, whichever of the two was dimensioned first.
+    for centred_first in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        let free = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 20], "p1": [70, 30]}));
+        let centred = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, 0], "p1": [10, 10]}));
+        run(&mut s, "sketch.constraint.symmetry", json!({"a": "p5", "b": "p6", "line": "y"}));
+        let (free, centred) = (&free["sides"]["bottom"], &centred["sides"]["bottom"]);
+        for side in if centred_first { [centred, free] } else { [free, centred] } {
+            run(&mut s, "sketch.dimension", json!({"entities": [side], "value": "w"}));
+        }
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
+        assert_at(&s, "p1", 50.0, 20.0);
+        assert_at(&s, "p2", 80.0, 20.0);
+        assert_at(&s, "p5", -15.0, 0.0);
+        assert_at(&s, "p6", 15.0, 0.0);
     }
-    run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
-    assert_at(&s, "p1", 50.0, 20.0);
-    assert_at(&s, "p2", 80.0, 20.0);
-    assert_at(&s, "p5", -15.0, 0.0);
-    assert_at(&s, "p6", 15.0, 0.0);
 }
 
 /// #7912: a dimension can measure a model edge: the edge is projected into the sketch and the
