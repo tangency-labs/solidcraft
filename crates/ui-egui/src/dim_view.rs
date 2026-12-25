@@ -1719,16 +1719,14 @@ fn dimension_value_or_definition(
 /// when either is refused the design goes back to the checkpoint taken first. With configurations
 /// chosen beside the value, each row and the value go to those ([`scoped_change`]).
 fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, String> {
-    let renames = solidcraft_engine::doc::expr::definition(&e.expr).is_some();
-    // The value first: one that no configuration can take is refused before a row changes.
-    let (command, value) = scoped_change(app, value_change(app, &e.param, &e.expr), renames, e.scope.as_ref())?;
+    let (command, value) = scoped_change(app, value_change(app, &e.param, &e.expr), e.scope.as_ref());
     let scoped = command != "parameters.change";
     let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
     let unchanged = e.driven.is_none() && app.session.doc.param(&e.param).is_some_and(|p| p.expr.trim() == e.expr.trim());
     let rows = if scoped {
         changes.into_iter().try_for_each(|(name, expression)| {
-            let (command, row) = scoped_change(app, json!({"name": name, "expression": expression}), false, e.scope.as_ref())?;
+            let (command, row) = scoped_change(app, json!({"name": name, "expression": expression}), e.scope.as_ref());
             app.run(command, row).map(|_| ()).map_err(|err| shown_error(command, &err))
         })
     } else {
@@ -1803,20 +1801,15 @@ fn value_change(app: &SolveApp, param: &str, typed: &str) -> serde_json::Value {
 
 /// The command, and its parameters, for `change` (a `parameters.change` of one parameter) in the
 /// configurations chosen beside the value (`scope`), or in the design alone when none was chosen.
-/// Text that also names the parameter (`renames`) has no value for a configuration: refused.
 pub(crate) fn scoped_change(
     app: &SolveApp,
     change: serde_json::Value,
-    renames: bool,
     scope: Option<&solidcraft_engine::doc::config::ConfigEditScope>,
-) -> Result<(&'static str, serde_json::Value), String> {
+) -> (&'static str, serde_json::Value) {
     let Some(scope) = scope.filter(|_| !app.session.doc.configs.rows.is_empty()) else {
-        return Ok(("parameters.change", change));
+        return ("parameters.change", change);
     };
-    if renames {
-        return Err(tr!("config.scope.names_value").to_string());
-    }
-    Ok(("config.scoped_edit", json!({ "param": change["name"], "expression": change["expression"], "scope": scope })))
+    ("config.scoped_edit", json!({ "param": change["name"], "expression": change["expression"], "scope": scope }))
 }
 
 /// A value whose `parameters.change` computes off the window thread (#29138): its box waits,
@@ -3739,18 +3732,13 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                 // The rebuild computes off the window thread when it takes a while, as the
                 // parameter table's change does (#29138): the box waits, closed, for the outcome.
                 let serial = crate::operations::serial();
-                let renames = solidcraft_engine::doc::expr::definition(&submitted).is_some();
-                match scoped_change(app, value_change(app, &e.param, &submitted), renames, e.scope.as_ref()) {
-                    Err(refused) => Err(refused),
-                    Ok((command, change)) => {
-                        let result = app.run_heavy_as(command, change, serial);
-                        if app.heavy_waiting(serial) {
-                            app.dim_waiting.push(Waiting { serial, command, edit: e });
-                            return;
-                        }
-                        result.map_err(|err| shown_error(command, &err))
-                    }
+                let (command, change) = scoped_change(app, value_change(app, &e.param, &submitted), e.scope.as_ref());
+                let result = app.run_heavy_as(command, change, serial);
+                if app.heavy_waiting(serial) {
+                    app.dim_waiting.push(Waiting { serial, command, edit: e });
+                    return;
                 }
+                result.map_err(|err| shown_error(command, &err))
             };
             answered(app, e, result);
         }
@@ -3913,11 +3901,17 @@ fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, S
             // A new dimension defines its parameter; an edited one renames its own (#4071).
             // The sentence comes from the catalog, so it reads in the interface language (#8863).
             let named = reply.get("renamed").and_then(|r| r.get("to")).and_then(serde_json::Value::as_str);
-            let status = match (reply.get("defined").and_then(serde_json::Value::as_str), named) {
+            let mut status = match (reply.get("defined").and_then(serde_json::Value::as_str), named) {
                 (Some(name), _) => tr!("sketch.dimension_applied_defined", name = name),
                 (None, Some(name)) => tr!("sketch.dimension_applied_renamed", name = name),
                 (None, None) => tr!("sketch.dimension_applied").to_string(),
             };
+            // A negative value for this configuration turned the sketch they all share.
+            let turned: Vec<&str> =
+                reply.get("also_turned").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+            if !turned.is_empty() {
+                status = tr!("config.scope.also_turned", applied = &status, rows = &turned.join(", "));
+            }
             // A tool that stays on asks for its next picks again, as the other sketch tools
             // do once they finish; the confirmation alone read as the tool having ended,
             // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
@@ -4462,34 +4456,31 @@ mod tests {
     }
 
     /// A value typed with configurations chosen goes to those; with none chosen it changes the
-    /// design alone. Text that names the parameter too is refused for configurations.
+    /// design alone. Text that names the parameter too renames it for both.
     #[test]
     fn a_typed_value_goes_to_the_chosen_configurations() {
         use solidcraft_engine::doc::config::ConfigEditScope;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.run("parameters.add", json!({"name": "W", "expression": "10 mm"})).unwrap();
-        let sent = |app: &SolveApp, typed: &str, scope: Option<&ConfigEditScope>| {
-            let renames = solidcraft_engine::doc::expr::definition(typed).is_some();
-            scoped_change(app, value_change(app, "W", typed), renames, scope)
-        };
+        let sent = |app: &SolveApp, typed: &str, scope: Option<&ConfigEditScope>| scoped_change(app, value_change(app, "W", typed), scope);
         let this = ConfigEditScope::ThisConfiguration;
-        assert_eq!(sent(&app, "20", Some(&this)).unwrap().0, "parameters.change", "no configurations");
+        assert_eq!(sent(&app, "20", Some(&this)).0, "parameters.change", "no configurations");
         app.run("config.row", json!({"name": "Small"})).unwrap();
         app.run("config.row", json!({"name": "Big", "from": "Small"})).unwrap();
         app.run("config.activate", json!({"row": "Small"})).unwrap();
         let all = ConfigEditScope::AllConfigurations;
-        assert_eq!(sent(&app, "20", None).unwrap().0, "parameters.change", "the design alone");
-        assert_eq!(sent(&app, "Width = 20", None).unwrap().0, "parameters.change", "the design alone, renamed");
-        assert!(sent(&app, "Width = 20", Some(&this)).is_err(), "names the parameter");
-        assert_eq!(sent(&app, "20", Some(&all)).unwrap().0, "config.scoped_edit");
+        assert_eq!(sent(&app, "20", None).0, "parameters.change", "the design alone");
+        assert_eq!(sent(&app, "Width = 20", None).0, "parameters.change", "the design alone, renamed");
+        assert_eq!(sent(&app, "Width = 20", Some(&this)).0, "config.scoped_edit", "named too");
+        assert_eq!(sent(&app, "20", Some(&all)).0, "config.scoped_edit");
         let value = |app: &SolveApp| app.session.doc.param_values().0["W"].v;
-        let (command, params) = sent(&app, "20", Some(&this)).unwrap();
+        let (command, params) = sent(&app, "20", Some(&this));
         app.run(command, params).unwrap();
         assert_eq!(value(&app), 20.0);
         app.run("config.activate", json!({"row": "Big"})).unwrap();
         assert_eq!(value(&app), 10.0);
         let small = app.session.doc.configs.rows.iter().find(|r| r.name == "Small").unwrap().id;
-        let (command, params) = sent(&app, "30", Some(&ConfigEditScope::Specify { rows: vec![small] })).unwrap();
+        let (command, params) = sent(&app, "30", Some(&ConfigEditScope::Specify { rows: vec![small] }));
         app.run(command, params).unwrap();
         assert_eq!(value(&app), 10.0);
         app.run("config.activate", json!({"row": "Small"})).unwrap();

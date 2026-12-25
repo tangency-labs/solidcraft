@@ -64,7 +64,11 @@ the other configurations keep the value they had:
 `all_configurations` is the default. The same choice is above the value in a dimension's or a
 feature's value box when the design has configurations. A value with a column starts on **This
 Configuration**; any other starts on **This Design Only**, which changes the value as usual and
-leaves the table alone.
+leaves the table alone. `name = value` also names the value, for every configuration.
+
+The configurations share each sketch. A negative value moves a dimension that measures to one side
+to its other side and is kept as a positive one; the configurations that keep their value move
+too, and the reply lists them in `also_turned`.
 
 ## Suppress one occurrence
 

@@ -106,38 +106,116 @@ fn a_value_that_leaves_a_configuration_with_a_loop_is_refused() {
     assert!(error.contains("Two"), "{error}");
 }
 
-/// A dimension measured to one side turns to the other side for a negative value when every
-/// configuration gets it. The sketch is shared, so for only some of them it is refused.
-#[test]
-fn a_negative_dimension_is_turned_for_all_and_refused_for_some() {
-    let mut s = crate::session();
-    run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    run(&mut s, "sketch.point", json!({"point": [20, 5], "id": "hole", "construction": true, "connect": false}));
-    run(&mut s, "sketch.circle.center", json!({"center": "hole", "diameter": 8}));
-    let side = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "hole"], "type": "horizontal", "value": 20}))["param"].clone();
-    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "hole"], "type": "vertical", "value": 5}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"distance": 5}));
-    three_rows(&mut s);
-    let middle = |s: &mut Session| {
+/// A part with a hole at `side` = 20 mm from the origin, in three configurations.
+fn plate_with_a_hole(s: &mut Session) -> String {
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.point", json!({"point": [20, 5], "id": "hole", "construction": true, "connect": false}));
+    run(s, "sketch.circle.center", json!({"center": "hole", "diameter": 8}));
+    let side = run(s, "sketch.dimension", json!({"entities": ["origin", "hole"], "type": "horizontal", "value": 20}))["param"].clone();
+    run(s, "sketch.dimension", json!({"entities": ["origin", "hole"], "type": "vertical", "value": 5}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"distance": 5}));
+    three_rows(s);
+    side.as_str().unwrap().to_string()
+}
+
+/// Where the middle of that hole is along X, in each configuration.
+fn middles(s: &mut Session) -> [f64; 3] {
+    let found = ROWS.map(|row| {
+        run(s, "config.activate", json!({"row": row}));
         let m = run(s, "inspect.measure", json!({}));
         let b = &m["bodies"][0]["bbox"];
-        (b["min"][0].as_f64().unwrap() + b["max"][0].as_f64().unwrap()) / 2.0
-    };
+        ((b["min"][0].as_f64().unwrap() + b["max"][0].as_f64().unwrap()) * 500.0).round() / 1000.0
+    });
+    run(s, "config.activate", json!({"row": "Default"}));
+    found
+}
+
+/// A dimension measured to one side turns to the other side for a negative value, as
+/// `parameters.change` does. The sketch is shared, so the configurations that keep their value
+/// turn too, and the reply names them. Only an edit that leaves the design out is refused.
+#[test]
+fn a_negative_dimension_turns_the_sketch_and_names_the_other_configurations() {
+    let mut s = crate::session();
+    let side = plate_with_a_hole(&mut s);
     let two = row_id(&s, "Two");
-    for scope in [json!({"mode": "this_configuration"}), json!({"mode": "specify", "rows": [two]})] {
-        let error = refused(&mut s, json!({"param": side, "expression": "-12 mm", "scope": scope}));
-        assert!(error.contains(side.as_str().unwrap()) && error.contains("positive"), "{error}");
-        assert!((middle(&mut s) - 20.0).abs() < 1e-3);
+    let error = refused(&mut s, json!({"param": side, "expression": "-12 mm", "scope": {"mode": "specify", "rows": [two]}}));
+    assert!(error.contains(&side) && error.contains("positive"), "{error}");
+    assert_eq!(middles(&mut s), [20.0; 3]);
+
+    let this = json!({"mode": "this_configuration"});
+    let reply = run(&mut s, "config.scoped_edit", json!({"param": side, "expression": "-12 mm", "scope": this}));
+    assert_eq!(reply["also_turned"], json!(["Two", "Three"]));
+    assert_eq!(s.doc.param_values().0[&side].v, 12.0, "kept as a positive value");
+    assert_eq!(middles(&mut s), [-12.0, -20.0, -20.0]);
+    // A second negative value turns it back; a positive one turns nothing.
+    run(&mut s, "config.scoped_edit", json!({"param": side, "expression": "-14 mm", "scope": this}));
+    assert_eq!(middles(&mut s), [14.0, 20.0, 20.0]);
+    let reply = run(&mut s, "config.scoped_edit", json!({"param": side, "expression": "15 mm", "scope": this}));
+    assert!(reply["also_turned"].is_null());
+    assert_eq!(middles(&mut s), [15.0, 20.0, 20.0]);
+    // With the active one among those listed, then for every configuration.
+    let default = row_id(&s, "Default");
+    let some = json!({"mode": "specify", "rows": [default, two]});
+    let reply = run(&mut s, "config.scoped_edit", json!({"param": side, "expression": "-16 mm", "scope": some}));
+    assert_eq!(reply["also_turned"], json!(["Three"]));
+    assert_eq!(middles(&mut s), [-16.0, -16.0, -20.0]);
+    let reply = run(&mut s, "config.scoped_edit", json!({"param": side, "expression": "-12 mm", "scope": {"mode": "all_configurations"}}));
+    assert!(reply["also_turned"].is_null());
+    assert_eq!(middles(&mut s), [12.0; 3]);
+}
+
+/// `name = value` names the parameter for every configuration and gives the value to the ones
+/// asked for. What refers to it follows, one undo takes both back, and no change is listed.
+#[test]
+fn a_name_typed_with_the_value_renames_the_parameter() {
+    let mut s = crate::session();
+    let side = plate_with_a_hole(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "twice", "expression": format!("{side} * 2")}));
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let this = json!({"mode": "this_configuration"});
+    let reply = run(&mut s, "config.scoped_edit", json!({"param": side, "expression": "Offset = 24 mm", "scope": this}));
+    assert_eq!((&reply["renamed"]["from"], &reply["renamed"]["to"]), (&json!(side), &json!("Offset")));
+    assert_eq!(s.doc.param_values().0["twice"].v, 48.0);
+    assert_eq!(run(&mut s, "config.update_from_design", json!({"row": "Default"}))["not_captured"], json!([]));
+    assert_eq!(middles(&mut s), [24.0, 20.0, 20.0]);
+    // A name in use is refused, and so is a name without a value.
+    for (text, why) in [("twice = 5", "already"), ("Other =", "needs a value")] {
+        let error = refused(&mut s, json!({"param": "Offset", "expression": text, "scope": this}));
+        assert!(error.contains(why), "{error}");
+        assert!(s.doc.param("Offset").is_some());
     }
-    // With a column, then for every configuration.
-    run(&mut s, "config.scoped_edit", json!({"param": side, "expression": "15 mm", "scope": {"mode": "specify", "rows": [two]}}));
-    run(&mut s, "config.scoped_edit", json!({"param": side, "expression": "-12 mm", "scope": {"mode": "all_configurations"}}));
-    for row in ROWS {
-        run(&mut s, "config.activate", json!({"row": row}));
-        let x = middle(&mut s);
-        assert!((x + 12.0).abs() < 1e-3, "{row}: {x}");
-    }
+    // A name given together with a negative value, then taken back in one step.
+    run(&mut s, "config.scoped_edit", json!({"param": "Offset", "expression": "Reach = -18 mm", "scope": this}));
+    assert_eq!(middles(&mut s), [-18.0, -20.0, -20.0]);
+    let mut s = crate::session();
+    let side = plate_with_a_hole(&mut s);
+    run(&mut s, "config.scoped_edit", json!({"param": side, "expression": "Offset = 24 mm", "scope": this}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.param("Offset").is_none() && s.doc.configs.columns.is_empty());
+    assert_eq!(middles(&mut s), [20.0; 3]);
+}
+
+/// A line's length grows from its first point, and a thousands separator is refused, both as with
+/// `parameters.change`.
+#[test]
+fn a_scoped_value_is_read_and_solved_as_a_plain_one() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 5], [30, 5]], "infer": false}));
+    let length = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 20}))["param"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    three_rows(&mut s);
+    let this = json!({"mode": "this_configuration"});
+    let mut plain = s.scratch();
+    run(&mut plain, "parameters.change", json!({"name": length, "expression": "30 mm"}));
+    run(&mut s, "config.scoped_edit", json!({"param": length, "expression": "30 mm", "scope": this}));
+    let points = |s: &Session| s.doc.sketch(s.doc.features[0].id).unwrap().points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    assert_eq!(points(&s), points(&plain));
+    assert!(points(&s).iter().any(|p| (p.x - 10.0).abs() < 1e-9 && (p.y - 5.0).abs() < 1e-9), "{:?}", points(&s));
+    let said = plain.execute("parameters.change", &json!({"name": length, "expression": "1 100"})).unwrap_err().to_string();
+    let error = refused(&mut s, json!({"param": length, "expression": "1 100", "scope": this}));
+    assert_eq!(error.split_once(": ").map(|e| e.1), said.split_once(": ").map(|e| e.1));
 }
 
 /// One value for a folder cannot keep "only `A` is suppressed" in the configurations the edit

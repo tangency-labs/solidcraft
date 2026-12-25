@@ -759,12 +759,10 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
     let given = edit.scope.is_some() && edit.scope != crate::browser::config_scope_start(app, &edit.input.name);
     if apply && (given || edit.text.trim() != edit.opened.trim()) {
         let text = typed(app, &edit.input, &edit.text);
-        let renames = solidcraft_engine::doc::expr::definition(&text).is_some();
         let change = json!({ "name": edit.input.name, "expression": text });
-        let result = crate::dim_view::scoped_change(app, change, renames, edit.scope.as_ref())
-            .and_then(|(command, params)| app.run(command, params).map_err(|e| e.to_string()));
-        if let Err(e) = result {
-            app.set_status(e, true);
+        let (command, params) = crate::dim_view::scoped_change(app, change, edit.scope.as_ref());
+        if let Err(e) = app.run(command, params) {
+            app.set_status(e.to_string(), true);
         }
     }
 }

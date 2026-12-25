@@ -1776,7 +1776,7 @@ fn close(a: [f64; 2], b: [f64; 2]) -> bool {
 /// The box says what a value goes to, and that is what changes (#35434 review). A value with a
 /// column in the table starts on the active configuration; the design alone, every configuration
 /// or ticked ones are picked. The number need not change to give it to them, and a name typed
-/// with the value is refused.
+/// with the value names it in all of them.
 #[test]
 fn a_value_box_changes_what_its_choice_shows() {
     let mut h = line([20., 0.]);
@@ -1835,16 +1835,47 @@ fn a_value_box_changes_what_its_choice_shows() {
     open(&mut h);
     type_value(&mut h, "Width = 32");
     enter(&mut h);
-    assert!(crate::dim_view::editing(), "a refused value keeps the box open");
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(h.app.session.doc.param("d1").is_none(), "d1 is Width now");
+    assert!((length(&h, "Width") - 32.).abs() < 1e-9);
+    assert!(close(configured_values(&h, "Width"), [32., 28.]), "the active one has the value");
     let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-    assert!(said.contains("This Design Only"), "it says why: {said}");
-    assert!((length(&h, "d1") - 28.).abs() < 1e-9);
-    assert!(close(configured_values(&h, "d1"), [28., 28.]));
+    assert!(said.contains("Width"), "it says the name: {said}");
+}
+
+/// A negative value typed for the active configuration moves the point to the other side, where
+/// the sketch all configurations share puts the others too, and the status line names them.
+#[test]
+fn a_negative_value_for_this_configuration_turns_the_dimension() {
     crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[20, 5],"id":"hole","connect":false})).unwrap();
+    let made = h.app.run("sketch.dimension", json!({"entities":["origin","hole"],"type":"horizontal","value":20})).unwrap();
+    let side = made["param"].as_str().unwrap().to_string();
+    h.settle();
+    configured(&mut h, &side, "30 mm");
+    let at = |h: &Harness| {
+        let sketch = h.app.session.active_sketch.unwrap();
+        let sketch = h.app.session.doc.sketch(sketch).unwrap();
+        sketch.points[sketch.point_index("hole").unwrap()].pos.x
+    };
+    assert!((at(&h) - 20.).abs() < 1e-6);
+    crate::dim_view::edit_param(&h.app, &side);
+    h.frames(3);
+    assert!(h.widget("This Configuration").is_some(), "it starts on the active configuration");
+    type_value(&mut h, "-19");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!((at(&h) + 19.).abs() < 1e-6, "{}", at(&h));
+    assert!(close(configured_values(&h, &side), [19., 30.]), "the active one has the positive value");
+    let (said, failed) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
+    assert!(!failed && said.contains("Big Variant"), "it names the other one: {said}");
 }
 
 /// A parameter row changed in the dimension window goes to the configurations chosen there, with
-/// the dimension's own value, in one undo step; a name typed with the value refuses both.
+/// the dimension's own value, in one undo step, also with a name typed with the value.
 #[test]
 fn a_parameter_changed_in_the_dimension_window_goes_to_the_chosen_configurations() {
     let mut h = parameter_window("corner_r");
@@ -1874,10 +1905,10 @@ fn a_parameter_changed_in_the_dimension_window_goes_to_the_chosen_configurations
     type_in_row(&mut h, "corner_r", "9");
     h.step(&json!({"key":"Enter"})).unwrap();
     h.settle();
-    assert!(crate::dim_view::editing(), "a refused value keeps the window open");
-    assert!(close(configured_values(&h, "corner_r"), [8., 8.]), "no row changed either");
-    assert!((length(&h, "corner_r") - 8.).abs() < 1e-9);
-    crate::dim_view::cancel();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(close(configured_values(&h, "corner_r"), [9., 8.]), "the active one");
+    assert_eq!(h.app.session.doc.param("Width").unwrap().expr, "corner_r", "named, with its link");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one more undo step");
 }
 
 /// The value box of a feature gives its number to the configurations chosen, without the number

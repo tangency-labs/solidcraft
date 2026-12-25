@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 use solidcraft_doc::config::{MAX_COLUMNS, MAX_RULES, RowKey};
 
 use super::check::whole;
+use super::parameters::ParamRename;
 use crate::params::{self, MAX_STRING_LIST, json_brief};
 
 /// The configuration table: its columns, rows and rules, the active row, and whether the design
@@ -947,6 +948,23 @@ pub struct ConfigTableReply {
     pub param_warnings: Vec<String>,
 }
 
+/// What `config.scoped_edit` returns: the table, and what else the edit did.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigScopedEditReply {
+    #[serde(flatten)]
+    pub table: ConfigTable,
+    /// The parameter was given a name with its value (`name = expression`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<ParamRename>,
+    /// A negative value turned the dimension to its other side. The configurations share the
+    /// sketch, so these ones, which keep their value, turned too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_turned: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `config.table` returns: the full table by default, or its row and column names.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
@@ -1092,7 +1110,7 @@ pub struct ConfigScopedEditParams {
     #[serde(default, deserialize_with = "some_folder_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<FolderKey>")]
     pub folder: Option<FolderKey>,
-    /// New expression when targeting `param`.
+    /// New expression when targeting `param`. `name = expression` also names the parameter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,
     /// New suppression state when targeting `feature`, `joint`, or `folder`.
