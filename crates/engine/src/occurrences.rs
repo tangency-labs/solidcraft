@@ -606,21 +606,49 @@ impl Session {
         self.remap_hidden_bodies_map(previous, state, renames);
     }
 
-    pub(crate) fn remap_control_nets(
+    pub(crate) fn remap_inspection_bodies(
         &mut self,
         previous: &solidcraft_doc::Document,
         state: &solidcraft_doc::ModelState,
         renames: &std::collections::BTreeMap<String, String>,
     ) {
-        if self.control_nets.is_empty() {
+        self.rename_comb_bodies(renames);
+        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
+        if wanted.is_empty() {
             return;
         }
-        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
         let (names, _) = self.placed_body_renames(previous, state, renames, &wanted);
+        self.rename_control_nets(&names);
+    }
+
+    fn rename_control_nets(&mut self, names: &std::collections::BTreeMap<String, String>) {
         for k in &mut self.control_nets {
             if let Some(new) = names.get(k.body.as_str()) {
                 k.body.clone_from(new);
             }
+        }
+    }
+
+    fn rename_comb_bodies(&mut self, renames: &std::collections::BTreeMap<String, String>) {
+        if renames.is_empty() {
+            return;
+        }
+        if let Some(view) = &self.comb
+            && view.picks.iter().filter_map(|p| p.body_target()).any(|target| renames.contains_key(&target.body))
+        {
+            let mut picks = view.picks.clone();
+            for target in picks.iter_mut().filter_map(|p| p.body_target_mut()) {
+                if let Some(new) = renames.get(&target.body) {
+                    target.body.clone_from(new);
+                }
+            }
+            self.comb = Some(std::sync::Arc::new(crate::CombView {
+                picks,
+                density: view.density,
+                length: view.length,
+                fixed_scale: view.fixed_scale,
+                sampled: Default::default(),
+            }));
         }
     }
 
@@ -683,6 +711,7 @@ impl Session {
         state: &solidcraft_doc::ModelState,
         renames: &std::collections::BTreeMap<String, String>,
     ) {
+        self.rename_comb_bodies(renames);
         let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
         // The bodies Unisolate will hide again follow renames too (#8120).
         let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
@@ -742,11 +771,7 @@ impl Session {
                 name.clone_from(new);
             }
         }
-        for k in &mut self.control_nets {
-            if let Some(new) = names.get(k.body.as_str()) {
-                k.body.clone_from(new);
-            }
-        }
+        self.rename_control_nets(&names);
     }
 
     /// Every body's name in the placed design, by the body and the placement that shows it.
@@ -1563,6 +1588,16 @@ impl Session {
         }
     }
 
+    /// Is the sketch's own eye hidden here, independent of its folders and placement?
+    /// Without a path, use the placement where the sketch itself is drawn.
+    pub fn sketch_hidden(&self, id: u64, path: Option<&[u64]>) -> bool {
+        self.visibility.hidden_sketches.contains(&id)
+            || self.visibility.hidden_sketch_copies.get(&id).is_some_and(|paths| match path {
+                Some(path) => paths.contains(path),
+                None => paths.contains(&self.feature_path(self.doc.feature(id).map_or(0, |f| f.component))),
+            })
+    }
+
     /// Is the placement a sketch or construction feature is drawn at shown?
     pub fn feature_placement_visible(&self, id: u64) -> bool {
         if self.visibility.hidden_occurrences.is_empty() && self.visibility.hidden_folders.is_empty() {
@@ -2037,7 +2072,8 @@ impl Session {
         let shown = std::mem::take(&mut self.visibility.shown_component_origins);
         let opacity = self.visibility.opacity.clone();
         let disabled = std::mem::take(&mut self.visibility.disabled_occurrences);
-        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() && disabled.is_empty() {
+        let mut copies = std::mem::take(&mut self.visibility.hidden_sketch_copies);
+        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() && disabled.is_empty() && copies.is_empty() {
             return;
         }
         let inactive = self.doc.inactive_pattern_occurrences();
@@ -2051,9 +2087,14 @@ impl Session {
         let hidden = hidden.into_iter().filter(&kept).collect();
         let shown = shown.into_iter().filter(&kept).collect();
         let disabled = disabled.into_iter().filter(&kept).collect();
+        copies.retain(|id, paths| {
+            paths.retain(&kept);
+            !paths.is_empty() && self.doc.feature(*id).is_some()
+        });
         let mut pruned = (*opacity).clone();
         pruned.retain_placements(kept);
         self.visibility.hidden_occurrences = hidden;
+        self.visibility.hidden_sketch_copies = copies;
         self.visibility.shown_component_origins = shown;
         self.visibility.disabled_occurrences = disabled;
         if pruned != *opacity {
