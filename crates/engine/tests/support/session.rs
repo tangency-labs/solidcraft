@@ -3,10 +3,10 @@
 // family crates (crates/engine-*) are installed first (`solidcraft_engine_app::install`), and a
 // command lookup before that panics.
 
-/// Before every session: the commands, and an import cache of this process's own. In the user's
-/// folder a test could take the model that another test, or the app, kept for the same design
-/// (#39097).
-fn install() {
+/// Installs the command families, and keeps this process's reused imports in a folder of its own: the
+/// engine's `cfg!(test)` is false in a test binary of this crate, so without it every run writes its
+/// imports into the per-user data folder. The first call wins; later calls change nothing.
+fn install_commands() {
     solidcraft_engine_app::install();
     solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-engine-test-imports-{}", std::process::id())));
 }
@@ -14,14 +14,14 @@ fn install() {
 /// [`solidcraft_engine::Session::default`], with every command family installed.
 #[allow(dead_code)]
 pub(crate) fn session() -> solidcraft_engine::Session {
-    install();
+    install_commands();
     solidcraft_engine::Session::default()
 }
 
 /// [`solidcraft_engine::Session::new`], with every command family installed.
 #[allow(dead_code)]
 pub(crate) fn session_new(doc: solidcraft_doc::Document) -> solidcraft_engine::Session {
-    install();
+    install_commands();
     solidcraft_engine::Session::new(doc)
 }
 
@@ -32,6 +32,6 @@ pub(crate) fn session_opened_at(
     saved: Option<&solidcraft_doc::SavedModel>,
     path: Option<&str>,
 ) -> solidcraft_engine::Session {
-    install();
+    install_commands();
     solidcraft_engine::Session::opened_at(doc, saved, path)
 }

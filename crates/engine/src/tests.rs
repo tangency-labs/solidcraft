@@ -2467,6 +2467,8 @@ fn join_of_two_overlapping_rings_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod leaning_walls_joined_saved;
+
 /// A disc with a lobe on its rim, patterned six times about its centre: every copy shares the
 /// whole disc with the target, and joining them was refused as too much contact work (#1029).
 #[test]
@@ -2534,6 +2536,7 @@ mod fillet_thin_round_end_saved;
 mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
+mod flush_slot_cut_saved;
 mod foot_round_second_try;
 mod g2_setback_corner_saved;
 mod gltf_import;
@@ -2564,6 +2567,7 @@ mod loft_round_rims_import_saved;
 mod loft_spacing;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
+mod midsurface_stepped_wall_saved;
 mod mirror_placed;
 mod mirror_planes;
 mod narrow_bevelled_end_chamfer_saved;

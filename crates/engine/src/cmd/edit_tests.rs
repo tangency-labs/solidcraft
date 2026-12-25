@@ -1985,6 +1985,56 @@ fn edit_refuses_unknown_fields() {
     assert_eq!(def["combine"], json!(true), "{def}");
 }
 
+/// The limit on a number is on a number the file stores as a float: a field stored as an integer
+/// (an id, a counter such as a frame member's `next_pair`) keeps its large values, an integer given
+/// for a coordinate is checked, and a value nested deeper than the check reaches is refused, not
+/// left unchecked.
+#[test]
+fn the_number_limit_leaves_integer_fields_alone_and_refuses_what_it_cannot_reach() {
+    use super::refuse_numbers_beyond_the_file as check;
+    let before = json!({"next_pair": 5, "x": 1.5, "shape": {"count": 3}});
+    let run_check = |set: Value| check(&set, Some(&before), "F", &mut Vec::new(), "timeline.edit").map_err(|e| e.to_string());
+    assert!(run_check(json!({"next_pair": 1_000_000_001_u64, "shape": {"count": 4_000_000_000_u64}})).is_ok());
+    let e = run_check(json!({"x": 1_000_000_001_u64})).unwrap_err();
+    assert!(e.contains("`x`") && e.contains("1e9"), "{e}");
+    let e = run_check(json!({"new_field": 1_000_000_001_u64})).unwrap_err();
+    assert!(e.contains("`new_field`"), "{e}");
+    let mut nested = json!(1e10);
+    for _ in 0..40 {
+        nested = json!({ "base": nested });
+    }
+    let e = run_check(json!({ "plane": nested })).unwrap_err();
+    assert!(e.contains("nests deeper than a design file holds"), "{e}");
+}
+
+/// An edit that puts a number past what a design file holds (1e9 either way) is refused, naming the
+/// feature, the field and the number. A feature behind the history marker is not built, so nothing
+/// else meets the number: the edit was taken, and the design saved but did not open again. A built
+/// feature failed with "expected a string", which does not name the number.
+#[test]
+fn editing_a_feature_refuses_a_number_a_design_file_cannot_hold() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Base"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body", "name": "Other"}));
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    let reopens = |s: &Session| solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok();
+    let saved = s.doc.to_json();
+    // Behind the marker: not built, so the number was taken and the saved design did not open.
+    let e = s.execute("timeline.edit", &json!({"feature": "Other", "set": {"corner": [1e10, 0, 0]}})).unwrap_err().to_string();
+    assert!(e.contains("Other") && e.contains("`corner[0]`") && e.contains("1e10") && e.contains("1e9"), "{e}");
+    assert_eq!(s.doc.to_json(), saved, "the refused edit changed nothing");
+    // Built: the message names the field and the number, not "expected a string".
+    let e = s.execute("timeline.edit", &json!({"feature": "Base", "set": {"height": 1e10}})).unwrap_err().to_string();
+    assert!(e.contains("Base") && e.contains("`height`") && e.contains("1e10") && !e.contains("expected a string"), "{e}");
+    let e = s.execute("timeline.edit", &json!({"feature": "Other", "set": {"corner": [0, -1e300, 0]}})).unwrap_err().to_string();
+    assert!(e.contains("`corner[1]`") && e.contains("-1e300"), "{e}");
+    // The limit itself is a number a file holds.
+    run(&mut s, "timeline.edit", json!({"feature": "Other", "set": {"corner": [1e9, 0, 0]}}));
+    assert!(reopens(&s), "a corner at the limit opens again");
+    run(&mut s, "timeline.edit", json!({"feature": "Other", "set": {"corner": [30, 0, 0]}}));
+    assert!(reopens(&s));
+}
+
 /// `timeline.inspect` gives the names a feature follows its picks by in `pick_names`, as the
 /// design file stores them and the exported script writes them (#32268). `definition` keeps only
 /// what `timeline.edit` changes, and a fillet's and a chamfer's always give `tangent_chain`.
