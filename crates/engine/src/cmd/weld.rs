@@ -224,7 +224,11 @@ fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_
         let mut evaluated = serde_json::Map::new();
         for key in values.keys() {
             let expr = req_expr(cmd, size, key)?;
-            let value = if key == "n" { s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))? } else { length(s, cmd, &expr)? };
+            let value = if key == "n" {
+                super::features::typed_value(&s.doc, &expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?
+            } else {
+                length(s, cmd, &expr)?
+            };
             evaluated.insert(key.clone(), serde_json::json!(value));
         }
         raw.insert("size".into(), Value::Object(evaluated));
@@ -567,7 +571,7 @@ fn exact_coordinates(cmd: &str, item: &mut Value) -> Result<()> {
 /// `expr` as a length in millimetres, a bare number in the design's unit (an inch design's in
 /// inches), as the rest of the app reads it (item 18, ruling of 18 Dec).
 fn length(s: &Session, cmd: &str, expr: &str) -> Result<f64> {
-    s.doc.eval(&s.doc.with_design_unit(expr, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))
+    super::features::typed_value(&s.doc, &s.doc.with_design_unit(expr, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> {
@@ -625,7 +629,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     if let Some(spans) = raw.get_mut("spans") {
         for key in ["length_mm", "pitch_mm"] {
             let expr = req_expr(cmd, spans, key)?;
-            let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
+            let value = super::features::typed_value(&s.doc, &expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
             spans[key] = serde_json::json!(value);
         }
     }
@@ -650,7 +654,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     }
     if raw.contains_key("density") {
         let expr = req_expr(cmd, p, "density")?;
-        let value = s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?;
+        let value = super::features::typed_value(&s.doc, &expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?;
         raw.insert("density".into(), serde_json::json!(value));
     }
     if raw.contains_key("overlap") {
