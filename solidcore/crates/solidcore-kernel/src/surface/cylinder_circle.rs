@@ -1,6 +1,6 @@
 //! The circles and rulings of a cylinder that a gap in its face closes over.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 use cad_geom::interval::{sin_cos_certified, Ivl};
 
@@ -210,6 +210,8 @@ pub fn sharp_section_side(
     let Some(n) = unit(normal.to_array().map(Ivl::from)) else {
         return Ok(None);
     };
+    use std::f64::consts::PI;
+
     let radians = Ivl::from(angle_deg) * Ivl::checked(PI, PI) / Ivl::from(180.0);
     let limit = sin_cos_certified(radians).0.hi;
     let (AnalyticSupport::Plane { placement, .. } | AnalyticSupport::Cylinder { placement, .. }) =
