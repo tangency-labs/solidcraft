@@ -271,6 +271,8 @@ pub use solidcraft_kernel_api::op_values::{
     RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftPoint, SpaceLoftSection,
     Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
+/// Which side of a curve an offset on a face goes to.
+pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};

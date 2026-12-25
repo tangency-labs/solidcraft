@@ -573,9 +573,10 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     let sketch = feature_sketch(s, p, cmd)?;
     let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
     let axis = axis_param(s, sketch, p, cmd)?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    // An angle that is no number or expression is refused, as Revolve's is, not read as left out (a full turn).
+    let angle = super::features::optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-    let angle2 = expr(p, "angle2");
+    let angle2 = super::features::optional_expr(p, "angle2", cmd)?;
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
@@ -8155,6 +8156,82 @@ mod tests {
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((area(&cold, "Sleeve") - area(&s, "Sleeve")).abs() < 1e-9);
         assert!(s.execute("surface.offset", &json!({"distance": 1})).is_err());
+    }
+
+    /// `step` inserted into a design of its own, and the name of its first body.
+    #[cfg(feature = "solidcore")]
+    fn inserted(step: &str, tag: &str) -> (Session, String) {
+        let path = std::env::temp_dir().join(format!("solidcraft-offset-{tag}-{}.step", std::process::id()));
+        std::fs::write(&path, step).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_file(&path);
+        let body = s.world_state().unwrap().bodies.first().unwrap().name.clone();
+        (s, body)
+    }
+
+    /// #38549: a plate 20 x 10 x 3 whose far side is one cubic written with 19 control points, a
+    /// net close to the curve. The offset face's edge is fitted anew, and its net bulges past the
+    /// box the reader took round the file's, though the edge runs where it did: the top was
+    /// refused.
+    ///
+    /// The cubic's own control points are (0, 10), (20/3, 13), (40/3, 11), (20, 10): x runs evenly
+    /// along it, so the area under it is 20 (10 + 13 + 11 + 10) / 4 = 220, and a plane's offset
+    /// keeps its outline.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_surface_of_an_imported_flat_face_whose_side_has_a_fine_net() {
+        let (mut s, body) = inserted(include_str!("../tests/fixtures/plate-side-of-many-short-spans.step"), "fine-net");
+        for (name, z, distance) in [("In", 3.0, -1.0), ("Out", 3.0, 2.0), ("Under", 0.0, 1.0)] {
+            run(&mut s, "surface.offset", json!({"body": body, "faces": [[10, 5, z]], "distance": distance, "body_name": name}));
+            assert!((area(&s, name) - 220.0).abs() < 1e-6, "{name}: {}", area(&s, name));
+            let bb = solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox;
+            let at = if z > 0.0 { z + distance } else { z - distance };
+            assert!((bb.min.z - at).abs() < 1e-9 && (bb.max.z - at).abs() < 1e-9, "{name}: {bb:?}");
+        }
+    }
+
+    /// #38549: the issue's part, a flat plate running into the wall of a thickened loft. Its top
+    /// face offsets on the part and, at the same distances, on the part's own STEP file read back.
+    ///
+    /// The face is the 200 x 30 rectangle below y = 0 and the area between y = 0 and the wall's
+    /// spline. Integrating x' y along that spline, by its 46 control points as the file has them,
+    /// gives 5974.9645, together 11974.9645; a plane's offset keeps its outline.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_surface_of_a_plate_against_a_curved_wall_builds_on_its_step_import_too() {
+        let mut s = Session::default();
+        for (name, z, points) in [
+            ("Low", -5, json!([[-20, 28.185898033750316], [0, 30.0], [100, 35.8], [200, 29.6], [220, 27.705898033750316]])),
+            ("High", 30, json!([[-20, 27.90589803375032], [0, 30.0], [100, 37.2], [200, 32.4], [220, 30.785898033750318]])),
+        ] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(
+            &mut s,
+            "surface.loft",
+            json!({"sections": [{"sketch": "Low", "curves": ["s1"]}, {"sketch": "High", "curves": ["s1"]}], "body_name": "Fl"}),
+        );
+        run(&mut s, "surface.thicken", json!({"bodies": "Fl", "thickness": 4, "body_name": "Part"}));
+        for (corner, length, height) in [([-40, -60, -20], 300, 20), ([-40, -60, -20], 40, 80), ([200, -60, -20], 40, 80)] {
+            let cut = json!({"corner": corner, "length": length, "width": 200, "height": height, "operation": "cut", "targets": ["Part"]});
+            run(&mut s, "solid.box", cut);
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Web"}));
+        run(&mut s, "sketch.line", json!({"points": [[200, 28], [200, -30], [0, -30], [0, 28], [100, 34]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Web", "distance": 3, "operation": "join", "targets": ["Part"]}));
+
+        let step = solidcraft_kernel::step_export(&[&s.world_state().unwrap().body("Part").unwrap().body], "offset test").unwrap();
+        let (mut read, body) = inserted(&step, "curved-wall");
+        for (which, s, body) in [("the part", &mut s, "Part"), ("its import", &mut read, body.as_str())] {
+            for (name, distance) in [("In", -1.0), ("Near", -0.1), ("Out", 1.5)] {
+                run(s, "surface.offset", json!({"body": body, "faces": [[100, 0, 3]], "distance": distance, "body_name": name}));
+                assert!((area(s, name) - 11974.9645).abs() < 1e-3, "{which}, {distance}: {}", area(s, name));
+            }
+        }
     }
 
     /// The faces of a thickened spline wall offset, as the app builds it ("Certify geometry" off),
