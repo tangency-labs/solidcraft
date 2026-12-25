@@ -24718,3 +24718,88 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// A separate piece in a ball-shaped hollow, of a block and of a ball: its moved faces change the
+/// piece alone, and the hollow stays round it whole (#37791).
+#[test]
+fn a_piece_moved_in_a_balls_hollow_leaves_the_hollow_whole() {
+    fn op(a: &Body, b: Body, op: crate::BooleanOp) -> Body {
+        crate::boolean::boolean(a.copy().unwrap(), b, op)
+            .unwrap()
+            .unwrap()
+    }
+    all_fixes();
+    let sphere = |r: f64| 4.0 / 3.0 * PI * r * r * r;
+    let ball = |r: f64| make_sphere([0.0; 3], r).unwrap();
+    let block = make_box([-20.0; 3], [40.0; 3]).unwrap();
+    for (outside, solid, faces) in [(block, 64_000.0, 6), (ball(18.0), sphere(18.0), 1)] {
+        let hollowed = op(&outside, ball(12.0), crate::BooleanOp::Subtract);
+        for (what, piece, at, by, holds, own) in [
+            (
+                "a cube's side out",
+                make_box([-3.0; 3], [6.0; 3]).unwrap(),
+                [3.0, 0.5, 1.0],
+                3.0,
+                324.0,
+                6,
+            ),
+            (
+                "a cube's side in",
+                make_box([-3.0; 3], [6.0; 3]).unwrap(),
+                [3.0, 0.5, 1.0],
+                -2.0,
+                144.0,
+                6,
+            ),
+            (
+                "a ball grown",
+                make_sphere([1.0, 0.0, 0.0], 4.0).unwrap(),
+                [5.0, 0.0, 0.0],
+                2.0,
+                sphere(6.0),
+                1,
+            ),
+            (
+                "a ball shrunk",
+                make_sphere([1.0, 0.0, 0.0], 4.0).unwrap(),
+                [5.0, 0.0, 0.0],
+                -2.0,
+                sphere(2.0),
+                1,
+            ),
+            (
+                "a cylinder's end out",
+                make_cylinder([0.0, 0.0, -3.0], 3.0, 6.0).unwrap(),
+                [0.5, 0.5, 3.0],
+                2.0,
+                72.0 * PI,
+                3,
+            ),
+            (
+                "a cylinder's wall out",
+                make_cylinder([0.0, 0.0, -3.0], 3.0, 6.0).unwrap(),
+                [3.0, 0.0, 0.0],
+                2.0,
+                150.0 * PI,
+                3,
+            ),
+        ] {
+            let b = op(&hollowed, piece, crate::BooleanOp::Union);
+            let picked = through(&b, &order(&b), at);
+            offset_faces(&b, &order(&b), &[picked], by)
+                .unwrap_or_else(|e| panic!("{what}, outside {faces}: {e:?}"));
+            b.check_solid().unwrap();
+            let want = solid - sphere(12.0) + holds;
+            assert!(
+                rel(volume(&b), want) <= 1e-9,
+                "{what}, outside {faces}: {} not {want}",
+                volume(&b)
+            );
+            assert_eq!(
+                b.counts().unwrap()[0],
+                faces + 1 + own,
+                "{what}, outside {faces}"
+            );
+        }
+    }
+}
