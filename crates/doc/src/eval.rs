@@ -8230,7 +8230,7 @@ fn mass_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64 {
     };
     for chosen in crate::weigh::chosen(doc, st, f, names) {
         // One that is not there fails the step, whatever the materials are.
-        chosen.map(|c| (c.own, c.seen, c.joined, doc.density(c.own).to_bits(), doc.adds_mass(c.own))).hash(&mut h);
+        chosen.map(|c| (doc.density(&c.own).to_bits(), doc.adds_mass(&c.own), c.own, c.seen, c.joined)).hash(&mut h);
     }
     h.finish()
 }
