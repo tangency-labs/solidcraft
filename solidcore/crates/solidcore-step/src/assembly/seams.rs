@@ -3868,8 +3868,8 @@ impl Assembly<'_> {
         edge.interval = [start, start + (hi - lo)];
     }
 
-    /// The start vertices of the closed edges at the two ends of face `fi`, a whole wall round a cylinder, cone, sphere
-    /// or torus with no seam yet, where they are at one angle within their reach. `None` for any other face.
+    /// The start vertices of the closed edges at the two ends of face `fi`, a whole wall round a cylinder, cone, sphere,
+    /// torus or revolved surface with no seam yet, where they are at one angle within their reach. `None` for any other face.
     fn wall_starts(&self, fi: usize) -> R<Option<[u32; 2]>> {
         let Some(face) = self.faces.get(fi) else {
             return Ok(None);
@@ -3900,7 +3900,7 @@ impl Assembly<'_> {
 
     /// [`Self::wall_starts`] of `face` with the closed edges `a` and `b` at its ends.
     fn starts_of_wall(&self, face: &FaceB, [a, b]: [(u32, bool); 2]) -> R<Option<[u32; 2]>> {
-        let Some(ax) = axis(&face.surface).filter(|ax| matches!(ax.kind, Kind::Ruled | Kind::Sphere(_) | Kind::Torus { .. })) else {
+        let Some(ax) = axis(&face.surface).filter(|ax| matches!(ax.kind, Kind::Ruled | Kind::Sphere(_) | Kind::Torus { .. } | Kind::Revolved(_))) else {
             return Ok(None);
         };
         let ends = [self.start(a)?, self.start(b)?];
@@ -4013,10 +4013,16 @@ impl Assembly<'_> {
                 continue;
             }
             let own: Vec<(usize, [u32; 2])> = run.iter().filter(|(fi, _)| seamed.contains(fi)).copied().collect();
-            let remade = if self.at_one_angle(&run, &own)? { None } else { self.seats_without_seams(&run, &own)? };
+            // a revolved surface has its seam on a quarter line, whatever angle the walls beside it agree on
+            let on_quarter = run.iter().any(|(fi, _)| self.is_revolved(*fi));
+            let agree = !on_quarter && self.at_one_angle(&run, &own)?;
+            let mut remade = if agree || own.is_empty() { None } else { self.seats_without_seams(&run, &own, on_quarter)? };
+            // the file's seams stay when their ends do
+            remade = remade.filter(|seats| own.iter().flat_map(|(_, ends)| ends).any(|v| self.is_moved(seats, *v)));
             let remake = remade.is_some();
-            let Some(mut seats) = (if remake { remade } else { self.seats_at_one_angle(&run, &self.seam_ends)? }) else { continue };
-            seats.retain(|v, on| self.vpoint(*v).is_ok_and(|p| on.dist(p) > SEATED));
+            let Some(mut seats) = (if remake { remade } else { self.seats_at_one_angle(&run, &self.seam_ends, on_quarter)? }) else { continue };
+            let moved: HashSet<u32> = seats.keys().copied().filter(|v| self.is_moved(&seats, *v)).collect();
+            seats.retain(|v, _| moved.contains(v));
             let mut round = !seats.is_empty();
             for (fi, _) in &run {
                 round = round && self.both_wind_round_the_axis(*fi)?;
@@ -4035,6 +4041,15 @@ impl Assembly<'_> {
         Ok(())
     }
 
+    /// Vertex `v` has another place in `seats` than it is at.
+    fn is_moved(&self, seats: &BTreeMap<u32, Vec3>, v: u32) -> bool {
+        seats.get(&v).is_some_and(|on| self.vpoint(v).is_ok_and(|p| on.dist(p) > SEATED))
+    }
+
+    fn is_revolved(&self, fi: usize) -> bool {
+        self.faces.get(fi).and_then(|f| axis(&f.surface)).is_some_and(|ax| matches!(ax.kind, Kind::Revolved(_)))
+    }
+
     /// The ends of the seams of `own`, walls of `run`, are all at one angle.
     fn at_one_angle(&self, run: &[(usize, [u32; 2])], own: &[(usize, [u32; 2])]) -> R<bool> {
         let Some((_, [v, _])) = own.first() else { return Ok(true) };
@@ -4043,9 +4058,9 @@ impl Assembly<'_> {
     }
 
     /// [`Self::seats_at_one_angle`] with the seams of `own` taken out: only seams of other faces keep their ends.
-    fn seats_without_seams(&self, run: &[(usize, [u32; 2])], own: &[(usize, [u32; 2])]) -> R<Option<BTreeMap<u32, Vec3>>> {
+    fn seats_without_seams(&self, run: &[(usize, [u32; 2])], own: &[(usize, [u32; 2])], on_quarter: bool) -> R<Option<BTreeMap<u32, Vec3>>> {
         let own: HashSet<usize> = own.iter().map(|(fi, _)| *fi).collect();
-        self.seats_at_one_angle(run, &self.seam_ends_but_of(&own))
+        self.seats_at_one_angle(run, &self.seam_ends_but_of(&own), on_quarter)
     }
 
     /// Face `fi`, a wall with a seam of its own, is bounded by the closed edges at its ends alone. The seam it had.
@@ -4057,7 +4072,7 @@ impl Assembly<'_> {
 
     /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]), those in
     /// `stay` where they are; `None` when no angle tried is within reach of all of them.
-    fn seats_at_one_angle(&self, run: &[(usize, [u32; 2])], stay: &HashSet<u32>) -> R<Option<BTreeMap<u32, Vec3>>> {
+    fn seats_at_one_angle(&self, run: &[(usize, [u32; 2])], stay: &HashSet<u32>, on_quarter: bool) -> R<Option<BTreeMap<u32, Vec3>>> {
         let mut kept = BTreeMap::new();
         for v in run.iter().flat_map(|(_, ends)| ends).filter(|v| stay.contains(v)) {
             kept.insert(*v, self.vpoint(*v)?);
@@ -4077,7 +4092,8 @@ impl Assembly<'_> {
             }
         }
         starts.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // at the angle of one of them, the one nearest a quarter line first: nothing to do when none moves
+        // at the angle of one of them, the one nearest a quarter line first: nothing to do when none moves, unless the
+        // seams are to be `on_quarter` lines where those are within reach
         let mut at_own = None;
         for (_, _, v, _) in &starts {
             at_own = self.seated_along(run, BTreeMap::from([(*v, self.vpoint(*v)?)]))?;
@@ -4085,8 +4101,7 @@ impl Assembly<'_> {
                 break;
             }
         }
-        let moved = |seats: &BTreeMap<u32, Vec3>| seats.iter().any(|(v, on)| self.vpoint(*v).is_ok_and(|p| on.dist(p) > SEATED));
-        if at_own.as_ref().is_some_and(|seats| !moved(seats)) {
+        if !on_quarter && at_own.as_ref().is_some_and(|seats| !seats.keys().any(|v| self.is_moved(seats, *v))) {
             return Ok(at_own);
         }
         if let Some(&(off, fi, v, quarter)) = starts.first()

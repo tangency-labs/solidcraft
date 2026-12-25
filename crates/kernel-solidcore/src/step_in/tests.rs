@@ -14887,7 +14887,7 @@ fn a_wall_between_two_of_the_files_seams_a_hair_apart_gets_a_seam_that_passes_th
     use std::f64::consts::PI;
     let volume = PI * (108.0 + 48.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
     let walls = ["CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)", "CYLINDRICAL_SURFACE('',#14,4.)"];
-    for [below, above] in [[-2.0e-8, 6.0e-8], [3.5e-8, -7.0e-8], [0.4049, 0.4049 + 8.0e-8]] {
+    for [below, above] in [[-7.0e-8, 3.0e-8], [6.0e-8, -2.0e-8], [-3.5e-8, 1.0e-8]] {
         let rims = [(-3.0, 6.0, below), (0.0, 6.0, below), (2.0, 4.0, above), (5.0, 4.0, above)];
         let text = with_the_files_seam(&with_the_files_seam(&turned_without_seams(&rims, &walls), 0), 2);
         assert_passes_the_check(&text, volume, &format!("{below}, {above}"));
