@@ -1416,15 +1416,27 @@ fn an_assembly_flag_points_at_a_spot_of_its_part_that_no_other_body_covers() {
     let (found, middle, _) = spot(&f.app, false);
     assert_eq!(found, Some(middle), "nothing covers the plate's middle");
 
-    // A wall in front leaves only the plate's foot, below z = 6, to be seen.
-    f.app.run("solid.box", json!({"length": 40, "width": 5, "height": 60, "corner": [35, -20, 6], "operation": "new", "body_name": "Wall"})).unwrap();
+    // A wall in front leaves only the plate's foot to be seen: the lowest two of the nine rows of
+    // spots, the upper of them two points below the wall's edge.
+    let (row, lowest, wall_foot) = {
+        let proj = crate::viewport::projection(&f.app, rect);
+        let [foot, top] = [0.0, 30.0].map(|z| proj.to_screen(Vec3::new(55.0, 0.0, z)).unwrap());
+        let row = |k: f32| top.y + (foot.y - top.y) * (k + 0.5) / 9.0;
+        let (o, d) = proj.ray(egui::pos2(foot.x, row(7.0) - 2.0));
+        (row(7.0), row(8.0), (o + d * ((-20.0 - o.y) / d.y)).z)
+    };
+    f.app
+        .run("solid.box", json!({"length": 40, "width": 5, "height": 60, "corner": [35, -20, wall_foot], "operation": "new", "body_name": "Wall"}))
+        .unwrap();
     fit_once_shown(&mut f.app);
     look(&mut f.app, 0.0);
     assert_eq!(spot(&f.app, true).0, None, "a moving view casts no rays for a part it has no spot for");
     let (found, middle, height) = spot(&f.app, false);
     assert_ne!(found, Some(middle), "the wall covers the middle");
     let height = height.expect("the plate's foot is in view");
-    assert!((0.0..6.0).contains(&height), "the flag points at the plate below the wall, not at z = {height}");
+    assert!((0.0..wall_foot).contains(&height), "the flag points at the plate below the wall, not at z = {height}");
+    let at = found.unwrap();
+    assert!((at.y - lowest).abs() < 0.5, "{at:?}: the row at {row} lies against the wall's edge, the one at {lowest} is clear of it");
 
     // A moving view keeps the spot on the model; the view at rest looks again.
     look(&mut f.app, 0.02);

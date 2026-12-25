@@ -21,10 +21,13 @@ use crate::gpu::TriClass;
 
 /// Spots tried along each side of the part of a placement's box the view shows.
 const GRID: usize = 9;
-/// The rays one placement may need: its preferred spot, then the grid.
-const RAYS_EACH: usize = GRID * GRID + 1;
+/// The part is also looked for this far around a spot, in points, so that the dot painted there
+/// does not lie across the edge of another body.
+const CLEAR: f32 = 5.0;
+/// The rays one placement may need: its preferred spot and the grid, each with four beside it.
+const RAYS_EACH: usize = 5 * (GRID * GRID + 1);
 /// The rays one frame casts at most; the placements left over wait for the next frame.
-const RAYS_A_FRAME: usize = 6 * RAYS_EACH;
+const RAYS_A_FRAME: usize = 2 * RAYS_EACH;
 
 /// The spots found for one model state and view, by placement path. `None`: no spot was found.
 #[derive(Default)]
@@ -89,7 +92,8 @@ impl<'a> Finder<'a> {
 
     /// Where the view shows the placement at `path`, whose bodies are `own` (indices into the shown
     /// world): `prefer` when the part is seen there, else the nearest spot to it in `shown`, the
-    /// part of its box in view. `None` when no spot was found, or not yet.
+    /// part of its box in view. A spot with the part all around it goes before a nearer one at an
+    /// edge. `None` when no spot was found, or not yet.
     pub(crate) fn spot(&mut self, path: &[u64], own: &[usize], prefer: Pos2, shown: Rect) -> Option<Pos2> {
         // Wireframe draws no faces, so nothing covers the part.
         if self.app.ui.visual_style == 2 {
@@ -112,19 +116,25 @@ impl<'a> Finder<'a> {
         }
         spots.sort_by(|a, b| a.distance_sq(prefer).total_cmp(&b.distance_sq(prefer)));
         let mut found = None;
-        for spot in spots {
-            self.rays_left -= 1;
-            match self.look(own, spot) {
-                Seen::Part(at) => {
-                    found = Some((spot, at));
-                    break;
-                }
-                Seen::Other => {}
-                Seen::Waiting => {
-                    self.ctx.request_repaint_after(std::time::Duration::from_millis(32));
-                    return None;
+        'spots: for spot in spots {
+            let mut at = None;
+            for beside in [vec2(0.0, 0.0), vec2(CLEAR, 0.0), vec2(-CLEAR, 0.0), vec2(0.0, CLEAR), vec2(0.0, -CLEAR)] {
+                self.rays_left -= 1;
+                match self.look(own, spot + beside) {
+                    Seen::Part(point) => at = at.or(Some(point)),
+                    Seen::Other => {
+                        // The nearest spot at an edge is taken when none is clear of one.
+                        found = found.or(at.map(|at| (spot, at)));
+                        continue 'spots;
+                    }
+                    Seen::Waiting => {
+                        self.ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                        return None;
+                    }
                 }
             }
+            found = at.map(|at| (spot, at));
+            break;
         }
         self.keep(path, found.map(|(_, at)| at));
         found.map(|(spot, _)| spot)
