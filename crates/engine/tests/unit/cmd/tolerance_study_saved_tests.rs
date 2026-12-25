@@ -639,7 +639,7 @@ fn a_case_reads_a_drawing_dimension_in_its_pose() {
         json!({"drawing_dimension": {"drawing": drawing, "dimension": made["dimension"]}})
     };
     let turned = |degrees: f64| json!([{"joint": "Hinge", "values": [degrees]}]);
-    let (free, fixed) = (dimension(json!("designed")), dimension(turned(90.0)));
+    let (free, fixed, same) = (dimension(json!("designed")), dimension(turned(90.0)), dimension(turned(0.0)));
     exec(&mut s, "drawing.close", json!({}));
     let study = |from: &Value| {
         json!({
@@ -654,8 +654,11 @@ fn a_case_reads_a_drawing_dimension_in_its_pose() {
             ]
         })
     };
-    let e = refused(&mut s, "tolerance.study.create", study(&fixed));
-    assert!(e.contains("row 1 `reach`") && e.contains("its view keeps a configuration, position or exploded view of its own"), "{e}");
+    // Also a view whose own position is the design's: it would not follow the design.
+    for own in [&fixed, &same] {
+        let e = refused(&mut s, "tolerance.study.create", study(own));
+        assert!(e.contains("row 1 `reach`") && e.contains("its view keeps a configuration, position or exploded view of its own"), "{e}");
+    }
     exec(&mut s, "tolerance.study.create", study(&free));
     let placed = s.doc.occurrences.clone();
     let mut s = reopened(&s);
@@ -748,6 +751,54 @@ fn a_case_is_checked_like_the_study() {
     assert_eq!(gap(&in_case(&mut s, "Fit", "tight")).0, 1.5);
 }
 
+/// A requirement's limits slid past each other, and only its target is changed. In a case too that is no
+/// new mistake where they were crossed before, and one where the edit brings the crossing.
+#[test]
+fn a_new_target_is_checked_in_a_case_like_in_the_study() {
+    let mut s = crate::session();
+    exec(&mut s, "parameters.add", json!({"name": "most", "expression": "1 mm"}));
+    exec(&mut s, "config.configure", json!({"params": ["most"]}));
+    exec(&mut s, "config.row", json!({"name": "Low", "values": {"most": "-1 mm"}}));
+    let mut study = fit_with(length("30 mm"), json!([{"id": "exact", "changes": [{"variable": "insert", "limits": "exact"}]}]));
+    study["definition"]["measures"][0]["requirement"] = json!({"lower": "0 mm", "upper": "most"});
+    exec(&mut s, "tolerance.study.create", study);
+    let requirement = json!({"lower": "0 mm", "upper": "most", "target": "0.1 mm"});
+    let target = json!({"op": "edit_measure", "measure": "gap", "set": {"requirement": requirement}});
+    let low = json!({"op": "add_case", "case": {"id": "low", "configuration": "Low"}});
+    let e = refused(&mut s, "tolerance.study.edit", json!({"study": "Fit", "changes": [target, low]}));
+    assert!(e.contains("case `low`, measure `Assembly gap`: `requirement`: the lower limit (0) must be <= the upper limit (-1)"), "{e}");
+
+    exec(&mut s, "parameters.change", json!({"name": "most", "expression": "-1 mm"}));
+    edit(&mut s, "Fit", json!([target]));
+    exec(&mut s, "parameters.change", json!({"name": "most", "expression": "1 mm"}));
+    assert_eq!(in_case(&mut s, "Fit", "exact")["measures"][0]["target"], json!({"value": 0.1, "distance": 0.4}));
+}
+
+/// With its configuration gone, nothing can measure the drawing dimension a case had: it stays, and the
+/// case can still be edited. One that the edit gives it has to be in the design.
+#[test]
+fn a_case_without_its_configuration_takes_no_drawing_dimension_that_is_not_there() {
+    let (mut s, dimension) = linked_design();
+    exec(&mut s, "config.configure", json!({"params": ["span"]}));
+    exec(&mut s, "config.row", json!({"name": "Long", "values": {"span": "40 mm"}}));
+    let own = dimensioned(&mut s, json!({"configuration": "Long"}));
+    let measured = |from: &Value| json!([{"variable": "housing", "nominal": from}, {"variable": "insert", "limits": "exact"}]);
+    let case = json!([{"id": "long", "configuration": "Long", "changes": [{"variable": "housing", "nominal": own}]}]);
+    exec(&mut s, "tolerance.study.create", fit_with(length("30 mm"), case));
+    exec(&mut s, "config.row", json!({"name": "Long", "delete": true}));
+    let set = |set: Value| json!([{"op": "edit_case", "case": "long", "set": set}]);
+    edit(&mut s, "Fit", set(json!({"name": "XL"})));
+    edit(&mut s, "Fit", set(json!({"changes": measured(&own)})));
+    let mut gone = dimension.clone();
+    gone["drawing_dimension"]["dimension"] = json!(solidcraft_doc::ids::encode(7));
+    let e = refused(&mut s, "tolerance.study.edit", json!({"study": "Fit", "changes": set(json!({"changes": measured(&gone)}))}));
+    assert!(e.contains("case `XL`, row 1 `Housing span`: `nominal`: drawing `") && e.contains("dimension not found"), "{e}");
+    edit(&mut s, "Fit", set(json!({"changes": measured(&dimension)})));
+    // The span is 30 mm in the design, whose own row the case now takes: 30 - 29.5.
+    edit(&mut s, "Fit", set(json!({"configuration": "active"})));
+    assert_eq!(gap(&in_case(&mut s, "Fit", "long")), (0.5, 0.25));
+}
+
 #[test]
 fn a_refused_case_is_named() {
     let (mut s, _) = linked_design();
@@ -767,7 +818,15 @@ fn a_refused_case_is_named() {
         let e = refused(&mut s, "tolerance.study.create", fit_with(length("span"), cases));
         assert!(e.contains(why), "{why}: {e}");
     }
-    exec(&mut s, "tolerance.study.create", fit_with(length("span"), json!([{"id": "same"}])));
+    exec(&mut s, "tolerance.study.create", fit_with(length("span"), json!([{"id": "same", "name": "As drawn"}])));
+    for (set, why) in [
+        (json!({"configuration": "Shrt"}), "change 1, case `As drawn`, no configuration `Shrt`"),
+        (json!({"name": "Open", "pose": [{"joint": "Hinge", "values": [90]}]}), "change 1, case `As drawn`, "),
+    ] {
+        let changes = json!([{"op": "edit_case", "case": "same", "set": set}]);
+        let e = refused(&mut s, "tolerance.study.edit", json!({"study": "Fit", "changes": changes}));
+        assert!(e.contains(why), "{why}: {e}");
+    }
     let mut once = fit(length("span"));
     once["case"] = json!("same");
     for (command, p, why) in [

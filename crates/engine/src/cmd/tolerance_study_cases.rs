@@ -65,10 +65,12 @@ pub(super) fn add(s: &Session, t: &mut ToleranceStudy, input: &StudyCaseInput, a
 
 pub(super) fn edit(s: &Session, t: &mut ToleranceStudy, id: &str, set: &StudyCaseSet, cmd: &str) -> Result<()> {
     let at = case_at(t, id, cmd)?;
-    let StudyCaseSet { name, configuration: row, pose, changes: given } = set;
-    let row = row.as_ref().map(|c| configuration(s, c, cmd)).transpose()?;
-    let pose = pose.as_ref().map(|p| super::drawing_view::pose_of(s, p, cmd)).transpose()?;
     let Some(case) = t.cases.get_mut(at) else { return Err(bad(cmd, "the case was removed while it was read")) };
+    let StudyCaseSet { name, configuration: row, pose, changes: given } = set;
+    let place = case_place(at, case.shown_name());
+    let in_case = |e| at_place(e, &place, cmd);
+    let row = row.as_ref().map(|c| configuration(s, c, cmd)).transpose().map_err(in_case)?;
+    let pose = pose.as_ref().map(|p| super::drawing_view::pose_of(s, p, cmd)).transpose().map_err(in_case)?;
     if let Some(name) = name {
         case.name = Some(name.clone());
     }
@@ -110,11 +112,12 @@ pub(super) fn check(s: &Session, after: &ToleranceStudy, before: Option<&Toleran
         };
         match on_copy(s, case, CMD, on) {
             Ok((_, checked)) => checked.map_err(place)?,
-            // The design could not be put in this case before the edit either: what can be told without
-            // it is checked.
+            // The design could not be put in this case before the edit either. The drawing dimensions it
+            // had cannot be measured; everything else, a new dimension included, is checked on the design
+            // as it is.
             Err(_) if let Some((_, was)) = same_state => {
-                let before = Before { study: &unmeasured(was), on: s, pose: &designed };
-                super::tolerance_study_check::check(s, &unmeasured(&now), Some(&before), &designed).map_err(place)?;
+                let before = Before { study: was, on: s, pose: &designed };
+                super::tolerance_study_check::check(s, &unmeasured(&now, was), Some(&before), &designed).map_err(place)?;
             }
             Err(e) => return Err(place(e)),
         }
@@ -132,11 +135,13 @@ fn same_values(a: &ToleranceStudy, b: &ToleranceStudy) -> bool {
     variables(a) == variables(b) && measures(a) == measures(b)
 }
 
-/// The study with a value in place of each drawing dimension.
-fn unmeasured(t: &ToleranceStudy) -> ToleranceStudy {
+/// The study with a value in place of each drawing dimension that its variable had in `was` already.
+fn unmeasured(t: &ToleranceStudy, was: &ToleranceStudy) -> ToleranceStudy {
     let mut t = t.clone();
     for v in t.variables.iter_mut().filter(|v| v.nominal.text().is_none()) {
-        v.nominal = NominalSource::Expression("0 mm".into());
+        if was.variables.iter().any(|w| w.id == v.id && w.nominal == v.nominal) {
+            v.nominal = NominalSource::Expression("0 mm".into());
+        }
     }
     t
 }
