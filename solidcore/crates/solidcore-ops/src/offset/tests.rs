@@ -1511,6 +1511,77 @@ fn an_inset_by_the_rounds_radius_mates_across_rounds_that_meet_at_a_corner() {
     );
 }
 
+/// A body from the app (`data/shell_chain_of_thin_rounds_at_a_tangent_edge_from_the_app.brep`, the
+/// app's saved record of
+/// part of a user's puzzle cube: a block 18.67 square between y = 16.4 and 26.5, its upright
+/// edges rounded 5, its bottom two crossing cylinders of radius 18 about the z and x axes, one
+/// diagonal pair of their crossings rounded 5, all its bottom edges then rounded 0.5 in one
+/// tangent chain, and a hole of radius 1 down its middle). Shelled open at its top y = 26.5 by
+/// a wall t past 0.5, every 0.5 round collapses and its neighbours are mated across it. Where
+/// the chain runs from the round between an upright round and a diagonal round onto the round
+/// between that upright round and a bottom cylinder, the diagonal round and the cylinder are
+/// tangent along their edge, so the cylinder's inset met the curve between the upright's and
+/// the diagonal's insets only tangentially: that curve ended 0.1 short of the corner (at a
+/// wall of 1) and the shell built two inside-out slivers there, refused by the check; at 0.8
+/// and 0.95 it was refused outright. The corner lies on the upright's inset, a cylinder of
+/// radius 5 - t about the vertical line through (4.333, -4.333), and on the bottom
+/// cylinder's, radius 18 + t about the z axis on one side of the diagonal and the x axis on the
+/// other: the cavity has a vertex on both at each of the two corners, and the same topology at
+/// every such wall.
+#[test]
+#[allow(clippy::disallowed_methods)] // a face pick and vertex reads, not ops geometry
+fn a_shell_past_a_chain_of_thin_rounds_meets_at_the_corner_of_a_tangent_edge() {
+    all_fixes();
+    // the record as the app keeps it, its faces the app's last check passed over left
+    // unchecked, as the app reads it
+    let saved = solidcore_record::native::decode(include_bytes!(
+        "../../tests/data/shell_chain_of_thin_rounds_at_a_tangent_edge_from_the_app.brep"
+    ))
+    .unwrap();
+    let read = || {
+        Body::from_record_unchecked(&saved.solid, true, &[3, 7, 11, 15, 19, 20, 21, 25, 26, 27])
+            .unwrap()
+            .0
+    };
+    let mut counts = None;
+    for t in [0.6, 0.8, 1.0] {
+        let body = read();
+        let o = order(&body);
+        let open = face(&body, &o, |bx| {
+            (bx.min().y - 26.5).abs() < 1e-9 && (bx.max().y - 26.5).abs() < 1e-9
+        });
+        shell(&body, &o, &[open], -t).unwrap_or_else(|e| panic!("t {t}: {e}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t {t}: {}", report.text);
+        assert!(body.is_manifold_solid().unwrap(), "t {t}");
+        let here = body.counts().unwrap();
+        assert_eq!(*counts.get_or_insert(here), here, "t {t}");
+        let brep = body.kernel();
+        // a corner: on the upright's inset and the inset of the bottom cylinder about `axis`
+        // (2: z, 0: x), at the diagonal's end (x > 5, z < -5)
+        let corner = |p: Point3, axis: usize| {
+            let upright = ((p.x - 13.0 / 3.0).powi(2) + (p.z + 13.0 / 3.0).powi(2)).sqrt();
+            let off = if axis == 2 { p.x } else { p.z };
+            let bottom = (off * off + p.y * p.y).sqrt();
+            p.x > 5.0
+                && p.z < -5.0
+                && (upright - (5.0 - t)).abs() < 1e-6
+                && (bottom - (18.0 + t)).abs() < 1e-6
+        };
+        let points: Vec<Point3> = brep
+            .vertex_list()
+            .iter()
+            .map(|&v| brep.vertex(v).unwrap().point)
+            .collect();
+        for axis in [2, 0] {
+            assert!(
+                points.iter().any(|&p| corner(p, axis)),
+                "t {t}: no corner on the cylinder about axis {axis}"
+            );
+        }
+    }
+}
+
 /// The area two discs of radii `big` and `r`, centres `d` apart, share.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn discs_overlap(big: f64, r: f64, d: f64) -> f64 {
