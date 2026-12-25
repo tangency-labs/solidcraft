@@ -1847,6 +1847,86 @@ mod tests {
         assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
     }
 
+    /// An angle 10 by 10 with arms `1` thick, 10 high, its corner at `(at, at)`.
+    fn angle(at: f64) -> Body {
+        let arm = |size| make_box([at, at, 0.0], size).unwrap();
+        boolean(
+            arm([10.0, 1.0, 10.0]),
+            arm([1.0, 10.0, 10.0]),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    /// A plate `[-1, 29]` square under all the angles, which reach 0.5 into it.
+    fn plate_under() -> Body {
+        make_box([-1.0, -1.0, -2.0], [30.0, 30.0, 2.5]).unwrap()
+    }
+
+    /// solidcraft#39018: six angles, each lying in the crook of the one before with 1 between them, so
+    /// every one's box overlaps its neighbours' though none touches another. They are proved apart by
+    /// their faces and joined side by side, and take one boolean against the plate they stand in,
+    /// where every pair was a boolean. Each adds 19 x 9.5 above the plate. The same angles without
+    /// the plate take none.
+    #[test]
+    fn solids_apart_whose_boxes_overlap_are_joined_side_by_side() {
+        all_fixes();
+        let angles = || (0..6).map(|i| angle(2.0 * f64::from(i)));
+        let with_plate = || std::iter::once(plate_under()).chain(angles()).collect();
+        let v = same_as_paired_unions(with_plate, 1, 5);
+        let want = 2250.0 + 6.0 * 19.0 * 9.5;
+        assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
+        let v = same_as_paired_unions(|| angles().collect(), 0, 5);
+        assert!((v - 1140.0).abs() <= 1140e-9, "{v}");
+    }
+
+    /// solidcraft#39018: two of the angles pushed together until they touch, or stand 0.01 apart,
+    /// nearer than the proof looks, are united by a boolean as before; a cube far from both goes
+    /// beside them.
+    #[test]
+    fn solids_that_touch_or_nearly_touch_are_united_by_a_boolean_as_before() {
+        all_fixes();
+        for step in [1.0, 1.01] {
+            let bodies = || vec![angle(0.0), angle(step), cube([40.0, 0.0, 0.0])];
+            let v = same_as_paired_unions(bodies, 1, 1);
+            assert!((v - 381.0).abs() <= 381e-9, "{step}: {v}");
+        }
+    }
+
+    /// solidcraft#39018: a pin through a ring, inside a larger ring in the same plane: every box
+    /// overlaps or holds another, and nothing touches. Curved faces, and one body inside another's box.
+    #[test]
+    fn a_pin_and_two_rings_round_it_are_joined_without_a_boolean() {
+        all_fixes();
+        let bodies = || {
+            vec![
+                crate::make_torus([0.0; 3], 10.0, 2.0).unwrap(),
+                make_cylinder([0.0, 0.0, -10.0], 4.0, 20.0).unwrap(),
+                crate::make_torus([0.0; 3], 20.0, 2.0).unwrap(),
+            ]
+        };
+        let v = same_as_paired_unions(bodies, 0, 2);
+        let pi = std::f64::consts::PI;
+        let want = 2.0 * pi * pi * 4.0 * 30.0 + pi * 16.0 * 20.0;
+        assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
+    }
+
+    /// solidcraft#39018: a cube in a hollow lies apart from the walls but not outside the body: its
+    /// place among the regions is the boolean's to find, as before. Volume 6^3 - 4^3 + 1 + 1.
+    #[test]
+    fn a_solid_in_a_hollow_is_united_by_a_boolean_as_before() {
+        all_fixes();
+        let bodies = || {
+            let block = make_box([0.0; 3], [6.0; 3]).unwrap();
+            let hollow = make_box([1.0; 3], [4.0; 3]).unwrap();
+            let shell = boolean(block, hollow, BooleanOp::Subtract).unwrap();
+            vec![shell.unwrap(), cube([2.5; 3]), cube([20.0, 0.0, 0.0])]
+        };
+        let v = same_as_paired_unions(bodies, 1, 1);
+        assert!((v - 154.0).abs() <= 154e-9, "{v}");
+    }
+
     /// Four fins whose inner ends overlap each other inside a hub (#15913's shape): no pair is
     /// apart, so every union is a boolean, as before. The pairwise booleans are the reference.
     #[test]

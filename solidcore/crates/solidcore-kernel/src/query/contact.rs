@@ -69,6 +69,9 @@ use crate::topology::face::p2::faceuses;
 use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, EdgeuseId, FaceId, ShellId};
 use crate::{EntityRef, Result, SolidError};
 
+mod clear;
+pub(crate) use clear::{proved_clear, Clearance};
+
 const OP: &str = "query::contact::meets";
 
 /// The most piece pairs made for a distance-reporting answer.

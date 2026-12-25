@@ -67,7 +67,9 @@ level by level; two solids of a pair that are proved apart are put side by side 
 intersected (`boolean/apart.rs`): every shell's certified box lies farther than their intersection
 tolerance from every shell box of the other, so a boolean would pair none of their faces, and
 the second operand's topology is copied into the first (`MergeBrep`) with the boolean's operand
-preparation and union tail.
+preparation and union tail. In a list of three or more, solids whose boxes overlap are grouped as apart
+too where their faces' pieces prove it (`query/contact/clear.rs`), before any pair is chosen: ribs
+twisted round a core are joined side by side and meet the core in one boolean.
 
 **Out**, each with its own page:
 - Surface/surface intersection, its curves and their certification: [ssi.md](ssi.md).
