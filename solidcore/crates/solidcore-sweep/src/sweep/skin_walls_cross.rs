@@ -15,30 +15,38 @@
 //! piece over `[ua, ub]` has every control point of its first row below `c` and of its last row
 //! above, the points at `c` hold a path across that piece from the one end to the other: the
 //! height goes from below to above along every way from the first row to the last. The path lies in
-//! the hull of the piece's control points, so no further from the line through its ends than the
-//! furthest of them ([`strip`]).
+//! the hull of the piece's control points, and so does its image in the hull of theirs under any
+//! linear map: slid back along the way the wall leans, by as much as it leans from the height `c`,
+//! the control points come close to the path, which that slide leaves where it is. So the path is
+//! no further from the line through its ends than the furthest of the points so slid ([`strip`]).
 //!
 //! **The proof.** Two such paths, of two different pieces, have a point in common where the ends of
 //! each lie on both sides of the other's line, further from it than both paths may be from
 //! theirs ([`chords_cross`]): each then goes across the strip the other goes along. The two walls
 //! meet there at one height, away from any corner or edge they share (a shared end lies on both
-//! lines). Nothing is judged by a sampled shape alone: samples only say where to look, and a
-//! place looked at is refused if the proof holds there, else left. So a crossing between the
-//! heights looked at can be missed, and is then built as before; a skin whose walls stay apart is
-//! never refused.
+//! lines).
+//!
+//! **Where to look.** The skin is cut at [`HEIGHTS`] steps of height. Between two of them a piece's
+//! chord is taken to move straight from the one to the other, and two chords so moving cross from
+//! the time an end of one passes the other's line to the time an end does again: the roots of
+//! quadratics ([`crossing_time`]), so a crossing much shorter than a step is seen too. About such a
+//! time the pieces and the step are taken shorter and shorter, on the walls themselves, till the
+//! crossing is proved there or gone ([`proved`]). Nothing is judged by the chords alone: a place
+//! counts if the proof holds there, else not. So a crossing can be missed, and is then built as
+//! before; a skin whose walls stay apart is never refused.
 //!
 //! Every point and bound is taken from the surfaces as made, so nothing is assumed of how the skin
 //! spaces its walls along the profile: beside a tangent joint, on a wide arc or on a run of several
 //! pieces, where the judgement before the skin is made ([`crate::sweep::loft_sections`]) needs a
 //! margin.
-
 //!
 //! **How large.** Two walls that pass through each other cut a loop off the outline at that height,
 //! and the loop's width says how much of the part is wrong: four times its area over its
 //! length round, which of a narrow wedge is its height at the wide end. It is measured on the
 //! outline as sampled ([`loop_width`]): that they cross is proved, how far is not. Walls whose
 //! widest loop is wider than [`SLIVER_SHARE`] of the skin's size spoil the part, and the loft is
-//! refused. A narrower one is a sliver: the loft is made, and the sliver noted for the caller to say ([`take_loft_sliver`]).
+//! refused. A narrower one is a sliver: the loft is made, and the sliver noted for the caller to
+//! say ([`take_loft_sliver`]).
 
 use crate::error::Result;
 use crate::geom::extent2d::Extent2d;
@@ -50,10 +58,8 @@ use crate::sweep::loft_sections::crossing::chords_cross;
 
 const OP: &str = "sweep::skin_walls_cross::walls_cross";
 
-/// How many heights the walls are looked at, evenly from the first section to the last.
+/// Into how many steps of height the walls are cut, evenly from the first section to the last.
 const HEIGHTS: usize = 32;
-/// Where in its step each height lies: off the middle, where sections evenly spaced lie.
-const HEIGHT_OFFSET: f64 = 0.37;
 /// The fewest and the most pieces a wall's span along the profile is looked at in, and how many
 /// the walls of a skin have together, where that leaves each span between the two.
 const FEWEST_PIECES: usize = 2;
@@ -61,12 +67,16 @@ const MOST_PIECES: usize = 8;
 const PIECES: usize = 4096;
 /// The most spans a skin is judged with.
 const MOST_SPANS: usize = 8192;
-/// How many times two pieces are cut shorter about the place where they seem to cross, and the
-/// share of their length kept on either side of it.
-const CUTS: usize = 14;
+/// How many times two pieces and the heights about the place where they seem to cross are taken
+/// shorter, the share of a piece's length kept on either side of it, and the heights kept on either
+/// side as a multiple of the time the chords crossed.
+const CUTS: usize = 8;
 const KEPT: f64 = 0.2;
+const TIMES_KEPT: f64 = 2.0;
+/// The least time two chords are taken to cross for, as a share of the step.
+const LEAST_TIME: f64 = 1e-3;
 /// The most places looked at closely.
-const MOST_PLACES: usize = 64;
+const MOST_PLACES: usize = 256;
 /// The widest loop two walls that cross may cut off, as a share of the size of the skin (the diagonal
 /// of its box), for the loft to be made: ten times how far a mesh of the standard export quality may
 /// stand off a body of that size (`MeshQuality::Standard` of the app's export), 0.2 mm on 100 mm.
@@ -82,9 +92,9 @@ const SLIVER_SHARE: f64 = 2e-3;
 const LOOP_PARTS: usize = 6;
 const MOST_LOOP_PIECES: usize = 64;
 const CLEARLY_WIDER: f64 = 3.0;
-/// How often the bracket/// How often the bracket of `u` about a piece's points at a height is widened, twice as wide each
+/// How often the bracket of `u` about a piece's points at a height is widened, twice as wide each
 /// time, and its least width as a share of the wall's.
-const WIDENINGS: usize = 12;
+const WIDENINGS: usize = 24;
 const LEAST_BRACKET: f64 = 1e-7;
 /// The halvings that find where a line has a height: past the last bit of its parameter.
 const HALVINGS: usize = 60;
@@ -285,24 +295,43 @@ fn strip(wall: &BSplineSurface, v: (f64, f64), level: &Level, c: f64) -> Option<
     }
     let end = |v: f64| at_height(wall, v, level, c);
     let ((u0, p), (u1, q)) = (end(v.0)?, end(v.1)?);
+    // Between two ends at one `u` the height may still vary with the weights.
+    let mid = 0.5 * (v.0 + v.1);
+    let (um, _) = end(mid)?;
     let (_, way) = Vec3::from(q - p).length_and_unit()?;
     let way = Vec2::new(way.x, way.y);
-    let mut wide = (0.6 * (u1 - u0).abs()).max(LEAST_BRACKET * (hi - lo));
+    let (least, most) = (u0.min(u1).min(um), u0.max(u1).max(um));
+    let bow = (um - 0.5 * (u0 + u1)).abs();
+    let mut wide = (0.2 * (u1 - u0).abs())
+        .max(0.4 * bow)
+        .max(LEAST_BRACKET * (hi - lo));
     for _ in 0..WIDENINGS {
-        let (ua, ub) = ((u0.min(u1) - wide).max(lo), (u0.max(u1) + wide).min(hi));
+        let (ua, ub) = ((least - wide).max(lo), (most + wide).min(hi));
         let (rows, slack) = wall.piece_points(&Extent2d::from_bounds(ua, v.0, ub, v.1))?;
         let slack = 2.0 * slack;
         let under = rows.first()?.iter().all(|p| level.height(*p) < c - slack);
         let over = rows.last()?.iter().all(|p| level.height(*p) > c + slack);
         if under && over {
+            // How far the wall goes sideways for each unit of height, at the piece's middle.
+            let at = |u: f64| wall.evaluate_point(Vec2::new(u, mid)).ok();
+            let (from, to) = (at(ua)?, at(ub)?);
+            let lean = (level.flat(to) - level.flat(from))
+                * (1.0 / (level.height(to) - level.height(from)));
+            let size = Vec3::from(lean).length();
+            if !size.is_finite() {
+                return None;
+            }
             let off = rows
                 .iter()
                 .flatten()
-                .map(|r| cross2(way, level.flat(*r) - p).abs())
+                .map(|r| {
+                    let slid = level.flat(*r) - lean * (level.height(*r) - c);
+                    cross2(way, slid - p).abs()
+                })
                 .fold(0.0, f64::max);
             return Some(Strip {
                 ends: [p, q],
-                off: off + slack,
+                off: off + slack * (1.0 + size),
             });
         }
         wide *= 2.0;
@@ -323,16 +352,70 @@ fn met(p: [Vec2; 2], q: [Vec2; 2]) -> f64 {
     }
 }
 
-/// Where the pieces `a` and `b`, whose chords seem to cross at the height `c`, are proved to by
-/// more than `near`: on shorter and shorter pieces about that place.
+/// The longest time two chords cross for as they move, their ends each straight from `p[0]` to `p[1]`
+/// and from `q[0]` to `q[1]`, in the time from 0 to 1: its length and its middle.
+fn crossing_time(p: [[Vec2; 2]; 2], q: [[Vec2; 2]; 2]) -> Option<(f64, f64)> {
+    let at = |m: [[Vec2; 2]; 2], t: f64| {
+        let [[a0, b0], [a1, b1]] = m;
+        [a0 + (a1 - a0) * t, b0 + (b1 - b0) * t]
+    };
+    let mut times = vec![0.0, 1.0];
+    // The chords begin or cease to cross only where an end of one is on the other's line: a
+    // quadratic in the time, by its values at 0, 1/2 and 1.
+    let mut meets = |line: [[Vec2; 2]; 2], point: &dyn Fn(f64) -> Vec2| {
+        let side = |t: f64| {
+            let [a, b] = at(line, t);
+            cross2(b - a, point(t) - a)
+        };
+        let (from, half, to) = (side(0.0), side(0.5), side(1.0));
+        let a = 2.0 * (from + to - 2.0 * half);
+        let b = to - from - a;
+        let room = b * b - 4.0 * a * from;
+        if room >= 0.0 {
+            let r = -0.5 * (b + room.sqrt().copysign(b));
+            times.extend([r / a, from / r]);
+        }
+    };
+    for end in [0, 1] {
+        let of = |m: [[Vec2; 2]; 2], t: f64| {
+            let [a, b] = at(m, t);
+            if end == 0 {
+                a
+            } else {
+                b
+            }
+        };
+        meets(p, &|t| of(q, t));
+        meets(q, &|t| of(p, t));
+    }
+    times.retain(|t| (0.0..=1.0).contains(t));
+    times.sort_by(f64::total_cmp);
+    times
+        .iter()
+        .zip(times.iter().skip(1))
+        .map(|(from, to)| (to - from, 0.5 * (from + to)))
+        .filter(|&(long, mid)| long > 0.0 && chords_cross(at(p, mid), at(q, mid), 0.0))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// Where the pieces `a` and `b`, whose chords seem to cross at the height `c` for a range `long` of
+/// heights, are proved to by more than `near`: the height and the place, on shorter and shorter
+/// pieces about it.
 fn proved(
     walls: &[BSplineSurface],
     (mut a, mut b): (Piece, Piece),
     level: &Level,
-    c: f64,
+    (mut c, mut long): (f64, f64),
     near: f64,
-) -> Option<Vec2> {
-    let path = |p: Piece| strip(walls.get(p.wall)?, p.v, level, c);
+) -> Option<(f64, Vec2)> {
+    let path = |p: Piece, c: f64| strip(walls.get(p.wall)?, p.v, level, c);
+    let ends = |p: Piece, c: f64| -> Option<[Vec2; 2]> {
+        let wall = walls.get(p.wall)?;
+        Some([
+            at_height(wall, p.v.0, level, c)?.1,
+            at_height(wall, p.v.1, level, c)?.1,
+        ])
+    };
     let shorter = |p: Piece, t: f64| {
         let (v0, v1) = p.v;
         let (mid, half) = (v0 + (v1 - v0) * t, (v1 - v0) * KEPT);
@@ -342,13 +425,24 @@ fn proved(
         }
     };
     for _ in 0..CUTS {
-        let (pa, pb) = path(a).zip(path(b))?;
-        let (ta, tb) = (met(pa.ends, pb.ends), met(pb.ends, pa.ends));
-        if chords_cross(pa.ends, pb.ends, pa.off + pb.off + near) {
-            let [from, to] = pa.ends;
-            return Some(from + (to - from) * ta);
+        if let Some((pa, pb)) = path(a, c).zip(path(b, c)) {
+            if chords_cross(pa.ends, pb.ends, pa.off + pb.off + near) {
+                let [from, to] = pa.ends;
+                return Some((c, from + (to - from) * met(pa.ends, pb.ends)));
+            }
         }
-        (a, b) = (shorter(a, ta), shorter(b, tb));
+        let (low, high) = (
+            (c - TIMES_KEPT * long).max(0.0),
+            (c + TIMES_KEPT * long).min(level.top),
+        );
+        let (time, mid) = crossing_time(
+            [ends(a, low)?, ends(a, high)?],
+            [ends(b, low)?, ends(b, high)?],
+        )?;
+        c = low + (high - low) * mid;
+        long = (high - low) * time.max(LEAST_TIME);
+        let (on_a, on_b) = (ends(a, c)?, ends(b, c)?);
+        (a, b) = (shorter(a, met(on_a, on_b)), shorter(b, met(on_b, on_a)));
     }
     None
 }
@@ -471,6 +565,40 @@ fn in_order(walls: &[BSplineSurface], near: f64) -> Option<Vec<usize>> {
     (gap(last, &ends.first()?.0) <= 4.0 * near).then_some(order)
 }
 
+/// A piece's chord as it moves from one step of height to the next, and the box it moves in.
+struct Moving {
+    piece: usize,
+    /// The chord at the lower height and at the higher.
+    chords: [[Vec2; 2]; 2],
+    x: (f64, f64),
+    y: (f64, f64),
+}
+
+impl Moving {
+    /// `None` for a point that is not finite.
+    fn new(piece: usize, chords: [[Vec2; 2]; 2]) -> Option<Moving> {
+        let within = |of: &dyn Fn(Vec2) -> f64| {
+            chords
+                .iter()
+                .flatten()
+                .map(|p| of(*p))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                    (lo.min(v), hi.max(v))
+                })
+        };
+        let (x, y) = (within(&|p: Vec2| p.x), within(&|p: Vec2| p.y));
+        [x.0, x.1, y.0, y.1]
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(Moving {
+                piece,
+                chords,
+                x,
+                y,
+            })
+    }
+}
+
 /// Whether two of the walls `walls` of a loft's skin, or two parts of one, are proved to pass
 /// through each other (see the module notes) more than `near` deep, and whether that spoils the
 /// part. [`Crossing::None`] where they are not, and where the end sections are not
@@ -551,56 +679,98 @@ pub(crate) fn walls_cross(k: &Kernel, walls: &[BSplineSurface], near: f64) -> Re
             .find(|(a, b)| a.0 <= c && c < b.0)
             .map(|(a, b)| a.1 + (b.1 - a.1) * ((c - a.0) / (b.0 - a.0)))
     };
+    // Each piece's start and end at every step of height.
+    let steps: Vec<f64> = (0..=HEIGHTS)
+        .map(|i| level.top * (i as f64 / HEIGHTS as f64))
+        .collect();
+    let at_steps = |l: &Line| -> Option<Vec<Vec2>> {
+        let (first, last) = (l.first()?, l.last()?);
+        steps
+            .iter()
+            .map(|c| {
+                if *c <= first.0 {
+                    Some(first.1)
+                } else if *c >= last.0 {
+                    Some(last.1)
+                } else {
+                    on(l, *c)
+                }
+            })
+            .collect()
+    };
+    let moved: Option<Vec<[Vec<Vec2>; 2]>> = lines
+        .iter()
+        .map(|[start, end]| Some([at_steps(start)?, at_steps(end)?]))
+        .collect();
+    let Some(moved) = moved else {
+        return Ok(Crossing::None);
+    };
     let enough = sliver_width(walls).max(near);
     let mut widest: Option<Sliver> = None;
     let mut places = 0;
-    for i in 0..HEIGHTS {
+    for (i, (low, high)) in steps.iter().zip(steps.iter().skip(1)).enumerate() {
         k.check_cancelled(OP)?;
-        let c = level.top * (i as f64 + HEIGHT_OFFSET) / HEIGHTS as f64;
-        // The pieces' chords at this height, by where they start along the sections' long way.
-        let Some(starts) = lines
+        // Each piece's chord at both heights with the box it moves in, by where that starts along
+        // the sections' long way.
+        let mut chords: Vec<Moving> = moved
             .iter()
-            .map(|[start, _]| on(start, c))
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        let mut chords: Vec<(f64, f64, [Vec2; 2], usize, Piece)> = lines
-            .iter()
-            .zip(&pieces)
             .enumerate()
-            .filter_map(|(i, ([start, end], piece))| {
-                let (p, q) = (on(start, c)?, on(end, c)?);
-                Some((p.x.min(q.x), p.x.max(q.x), [p, q], i, *piece))
+            .filter_map(|(piece, [start, end])| {
+                Moving::new(
+                    piece,
+                    [
+                        [*start.get(i)?, *end.get(i)?],
+                        [*start.get(i + 1)?, *end.get(i + 1)?],
+                    ],
+                )
             })
             .collect();
-        chords.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (j, (_, reach, a, ia, pa)) in chords.iter().enumerate() {
-            for (from, _, b, ib, pb) in chords.iter().skip(j + 1) {
-                if from > reach {
+        chords.sort_by(|a, b| a.x.0.total_cmp(&b.x.0));
+        for (j, a) in chords.iter().enumerate() {
+            for b in chords.iter().skip(j + 1) {
+                if b.x.0 > a.x.1 {
                     break;
                 }
-                // Pieces one after the other share an end.
-                let beside = pa.wall == pb.wall && (pa.v.1 == pb.v.0 || pb.v.1 == pa.v.0);
-                if beside || !chords_cross(*a, *b, 0.0) {
+                if b.y.0 > a.y.1 || a.y.0 > b.y.1 {
                     continue;
                 }
-                if let Some(at) = proved(walls, (*pa, *pb), &level, c, near) {
-                    let both = (*ia.min(ib), *ia.max(ib));
-                    let width = loop_width(walls, &pieces, &starts, both, at, (&level, c), enough);
-                    if width > enough {
-                        return Ok(Crossing::Spoiled);
-                    }
-                    if widest.is_none_or(|s: Sliver| s.width < width) {
-                        widest = Some(Sliver {
-                            at: level.point(at, c),
-                            width,
-                        });
-                    }
+                let (Some(pa), Some(pb)) = (pieces.get(a.piece), pieces.get(b.piece)) else {
+                    continue;
+                };
+                // Pieces one after the other share an end.
+                let beside = pa.wall == pb.wall && (pa.v.1 == pb.v.0 || pb.v.1 == pa.v.0);
+                if beside {
+                    continue;
                 }
+                let Some((time, mid)) = crossing_time(a.chords, b.chords) else {
+                    continue;
+                };
                 places += 1;
-                if places >= MOST_PLACES {
+                if places > MOST_PLACES {
                     return Ok(widest.map_or(Crossing::None, Crossing::Sliver));
+                }
+                let step = high - low;
+                let about = (low + step * mid, step * time.max(LEAST_TIME));
+                let Some((c, at)) = proved(walls, (*pa, *pb), &level, about, near) else {
+                    continue;
+                };
+                let Some(starts) = lines
+                    .iter()
+                    .map(|[start, _]| on(start, c))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                let both = (a.piece.min(b.piece), a.piece.max(b.piece));
+                let width = loop_width(walls, &pieces, &starts, both, at, (&level, c), enough);
+                if width > enough {
+                    return Ok(Crossing::Spoiled);
+                }
+                if widest.is_none_or(|s: Sliver| s.width < width) {
+                    widest = Some(Sliver {
+                        at: level.point(at, c),
+                        width,
+                    });
                 }
             }
         }
@@ -609,8 +779,25 @@ pub(crate) fn walls_cross(k: &Kernel, walls: &[BSplineSurface], near: f64) -> Re
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Two chords 2 long, one lying still on the x axis about 0 and one square to it that goes
+    /// from 3 to its left to 3 to its right: they cross while it is over the first, for a third of
+    /// the time about its middle. Passing by above, they do not; still and crossing, they do all
+    /// the time.
+    #[test]
+    fn two_moving_chords_cross_while_one_is_over_the_other() {
+        let v = Vec2::new;
+        let still = [[v(-1.0, 0.0), v(1.0, 0.0)]; 2];
+        let square = |x: f64, y: f64| [v(x, y - 1.0), v(x, y + 1.0)];
+        let (time, mid) = crossing_time(still, [square(-3.0, 0.0), square(3.0, 0.0)]).unwrap();
+        assert!((time - 1.0 / 3.0).abs() < 1e-12 && (mid - 0.5).abs() < 1e-12);
+        assert!(crossing_time(still, [square(-3.0, 1.5), square(3.0, 1.5)]).is_none());
+        let (time, mid) = crossing_time(still, [square(0.2, 0.1); 2]).unwrap();
+        assert!((time, mid) == (1.0, 0.5));
+    }
 
     /// Four times the area over the length round: of a rectangle 10 by 0.1, 2 / 10.1; of a wedge 10
     /// long, nearly its height at the wide end, 0.1; either way round.
