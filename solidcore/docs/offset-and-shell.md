@@ -1177,6 +1177,13 @@ With faces left open, only a feature clear of the opening comes off (`clear_of`)
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
 
+Round bosses that overlap keep their hollows joined only while the wall leaves their insets
+crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
+each, which the offset cannot make: it keeps every face's loops. For bosses in a row or a tree,
+`shell_with_parted_columns` takes them off, shells the rest, joins them back on solid and cuts the
+columns out (solidcraft#18284). `parted_row` first proves that every point of a column is at least
+the wall from every face. A ring of bosses, and insets that just touch, stay refused.
+
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
 the edge below the floor belong to the spline alone. When the inward parallel of the old ruling

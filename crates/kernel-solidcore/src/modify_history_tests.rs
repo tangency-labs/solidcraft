@@ -1655,20 +1655,18 @@ mod smlib {
 
     /// #18284: a 100 × 100 × 50 block with two r 10 bosses on top, 18 apart, shelled closed.
     /// The bosses' insets, of radius 10 - t on the same axes, miss each other from
-    /// t = (10 + 10 - 18) / 2 = 1 (at 1 itself they touch along a line): the reflex edge where
-    /// the bosses' sides cross has no offset, and the kernel refuses the wall as parting the
-    /// bosses' insets, saying it must be thinner than 1. At 1 and 2 the hint says that and names
-    /// a thinner wall that builds (0.5, whose insets of 9.5 still cross); at 4 and 5, where
-    /// neither thinner wall it tries (half and a quarter) builds, the kernel's own words say
-    /// it. Never a largest wall of 1, which is refused, nor a face that curves too tightly, nor
-    /// a result that is not a solid.
+    /// t = (10 + 10 - 18) / 2 = 1. At 1 itself they touch along a line, which bounds no solid, and
+    /// the kernel refuses the wall as parting the bosses' insets, saying it must be thinner than
+    /// 1; the hint says that and names a thinner wall that builds (0.5, whose insets of 9.5 still
+    /// cross). Never a largest wall of 1, which is refused, nor a result that is not a solid. Past
+    /// 1 each boss holds a hollow of its own, π (10 - t)² by 20: the shell builds, with a cavity.
     #[test]
     fn a_closed_shell_of_crossing_bosses_says_how_thin_the_wall_must_be() {
         let block = box_solid(Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, 50.0, 50.0)).unwrap();
         let boss = |y: f64| cylinder(Vec3::new(20.0, y, 50.0), Vec3::Z, 10.0, 20.0).unwrap();
         let b = boolean(&block, &boss(-9.0), BoolOp::Union).unwrap().unwrap();
         let b = boolean(&b, &boss(9.0), BoolOp::Union).unwrap().unwrap();
-        let refusal = closed_shell_refusal(&b, 2.0);
+        let refusal = closed_shell_refusal(&b, 1.0);
         let parted = |r: &solidcore_ops::Error| {
             matches!(
                 r,
@@ -1679,22 +1677,22 @@ mod smlib {
             matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if parted(refusal)),
             "{refusal:?}"
         );
-        for t in [1.0, 2.0] {
-            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
-            let wall = crate::blend::trimmed_mm(t);
-            assert!(
-                e.contains(&format!(
-                    "shell: the kernel refused a wall of {wall} mm: the wall parts the insets of two bosses whose sides cross, so the walls do not \
-                     meet where the sides do; a wall there must be thinner than 1 mm; a wall of 0.5 mm builds"
-                )),
-                "{t}: {e}"
-            );
-        }
-        for t in [4.0, 5.0] {
-            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
-            assert!(e.ends_with("a wall must be thinner than 1"), "{t}: {e}");
-            assert!(!e.contains("largest wall that fits"), "{t}: {e}");
-            assert!(!e.contains("curves") && !e.contains("not a manifold solid") && !e.contains("do not close into a solid"), "{t}: {e}");
+        let e = offset_backend::shell(&b, &[], 1.0).unwrap_err().to_string();
+        assert!(
+            e.contains(
+                "shell: the kernel refused a wall of 1 mm: the wall parts the insets of two bosses whose sides cross, so the walls do not \
+                 meet where the sides do; a wall there must be thinner than 1 mm; a wall of 0.5 mm builds"
+            ),
+            "{e}"
+        );
+        assert!(!e.contains("largest wall that fits") && !e.contains("not a manifold solid"), "{e}");
+        for t in [2.0, 4.0, 5.0] {
+            let made = offset_backend::shell(&b, &[], t).unwrap();
+            assert!(made.validity().is_empty(), "{t}: {:?}", made.validity());
+            assert_eq!(made.shell_count(), 2, "{t}: an outside and a cavity");
+            let hollow = (100.0 - 2.0 * t) * (100.0 - 2.0 * t) * (50.0 - 2.0 * t) + 40.0 * std::f64::consts::PI * (10.0 - t) * (10.0 - t);
+            let got = made.measured_volume().unwrap();
+            assert!((got - (512_331.466_986_848_7 - hollow)).abs() < 1e-6, "{t}: {got}");
         }
     }
 
