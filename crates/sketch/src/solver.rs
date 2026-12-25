@@ -710,7 +710,7 @@ impl State<'_> {
         let segs = self.segs(f);
         if !segs.is_empty() {
             let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
-            return turning_gap(segs.len(), &at, &|i| segs.get(i).map_or(f64::INFINITY, piece_reach), other);
+            return turning_gap(segs.len(), &at, &|i| segs.get(i).map_or((f64::INFINITY, true), |seg| piece_bounds(seg, other)), other);
         }
         // A general weighted spline has no exact pieces: its record, from knot to knot.
         let CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(nurbs), .. } = &self.sk.curves.get(f)?.kind else { return None };
@@ -726,7 +726,7 @@ impl State<'_> {
                 _ => None,
             }
         };
-        turning_gap(breaks.len().saturating_sub(1), &at, &|_| f64::INFINITY, other)
+        turning_gap(breaks.len().saturating_sub(1), &at, &|_| (f64::INFINITY, true), other)
     }
     /// Where a point at share `at` of curve `c`'s length lies, with trial values.
     fn along(&self, c: usize, at: f64) -> Vec2 {
@@ -1021,26 +1021,49 @@ impl Touch {
     }
 }
 
-/// How far from its start a piece of a free-form curve can go: it stays among its control points.
-fn piece_reach(seg: &Seg2) -> f64 {
-    let far = |from: Vec2, to: &[Vec2]| to.iter().map(|p| p.dist(from)).fold(0.0, f64::max);
+/// The control points of a piece of a free-form curve, which it stays among and whose sides, one to the
+/// next, its direction stays between. `None` for a piece without such points.
+fn piece_controls(seg: &Seg2) -> Option<Vec<Vec2>> {
     match seg {
-        Seg2::Line { a, b } => a.dist(*b),
-        Seg2::Cubic { p0, p1, p2, p3 } => far(*p0, &[*p1, *p2, *p3]),
-        Seg2::Conic { a, apex, b, w } if *w >= 0.0 => far(*a, &[*apex, *b]),
-        Seg2::Bezier { n, p } => far(p[0], p.get(..=usize::from(*n)).unwrap_or(p)),
-        Seg2::Arc { .. } | Seg2::Conic { .. } => f64::INFINITY,
+        Seg2::Line { a, b } => Some(vec![*a, *b]),
+        Seg2::Cubic { p0, p1, p2, p3 } => Some(vec![*p0, *p1, *p2, *p3]),
+        Seg2::Conic { a, apex, b, w } if *w >= 0.0 => Some(vec![*a, *apex, *b]),
+        Seg2::Bezier { n, p } => p.get(..=usize::from(*n)).map(<[Vec2]>::to_vec),
+        Seg2::Arc { .. } | Seg2::Conic { .. } => None,
     }
+}
+
+/// What is known of a piece of a free-form curve beside `other` without walking it: how far from its
+/// start it can go, and whether the gap to `other` can turn on it. The gap's rate is linear in the point
+/// and in the direction there, so it keeps the sign it has for every control point with every side.
+fn piece_bounds(seg: &Seg2, other: Partner) -> (f64, bool) {
+    let Some(points) = piece_controls(seg) else { return (f64::INFINITY, true) };
+    let Some(first) = points.first() else { return (f64::INFINITY, true) };
+    let reach = points.iter().map(|p| p.dist(*first)).fold(0.0, f64::max);
+    let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+    for side in points.windows(2) {
+        let [a, b] = side else { continue };
+        for p in &points {
+            let rate = other.rate(*p, *b - *a);
+            (least, most) = (least.min(rate), most.max(rate));
+        }
+    }
+    (reach, !(least > 0.0 || most < 0.0))
 }
 
 /// [`touch_gap`] on the exact curve: `at(i, t)` is the point and the derivative of its piece `i`
 /// of `pieces` at `t` in 0..=1. The gap turns where its rate changes sign between two steps; there
 /// the turn is narrowed down on the curve itself, so the gap is exact however sharply it changes
-/// beside a small circle, and up to an open curve's very ends (#39671). `reach(i)` is a distance
+/// beside a small circle, and up to an open curve's very ends (#39671). `bounds(i)` gives a distance
 /// from piece `i`'s start that none of it is farther away than: moving by that much changes the gap by
-/// no more, so a piece that can't come as near as a turn already found is not walked. `None`: no
-/// exact curve.
-fn turning_gap(pieces: usize, at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>, reach: &dyn Fn(usize) -> f64, other: Partner) -> Option<Touch> {
+/// no more, so a piece that can't come as near as a turn already found is not walked. Nor is one
+/// `bounds(i)` says, beside that distance, the gap can't turn on ([`piece_bounds`]). `None`: no exact curve.
+fn turning_gap(
+    pieces: usize,
+    at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>,
+    bounds: &dyn Fn(usize) -> (f64, bool),
+    other: Partner,
+) -> Option<Touch> {
     let last = pieces.checked_sub(1)?;
     // Where the derivative vanishes (control points on one spot) the curve still has a direction,
     // that of the points beside it.
@@ -1065,10 +1088,11 @@ fn turning_gap(pieces: usize, at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>, r
     for i in 0..pieces {
         let (q, middle) = (at(i, 0.0)?.0, at(i, 0.5)?.0);
         length += q.dist(middle) + middle.dist(at(i, 1.0)?.0);
-        nearest.push((other.gap(q).abs() - reach(i), i));
+        let (reach, can_turn) = bounds(i);
+        nearest.push((other.gap(q).abs() - reach, i, can_turn));
     }
     nearest.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    for (least, i) in nearest {
+    for (least, i, can_turn) in nearest {
         if turn.get().is_some_and(|b| least > b.abs()) {
             break;
         }
@@ -1081,6 +1105,9 @@ fn turning_gap(pieces: usize, at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>, r
             && turns(other.rate(q0, d0), from.1)
         {
             take(other.gap(q));
+        }
+        if !can_turn {
+            continue;
         }
         for k in 1..=TURN_STEPS {
             let t = k as f64 / TURN_STEPS as f64;
@@ -1548,16 +1575,20 @@ enum Block<'a> {
 
 /// `blocks` with each Tangent held at a free-form curve's end or turn as [`Block::Touching`]: from a
 /// line at a steep angle through a spline's end, say, the one row of the Tangent has no slope that
-/// leads to the touch (#39670). `None` without such a Tangent.
-fn touching_blocks<'a>(sk: &Sketch, blocks: &[(Block<'a>, Vec<usize>)]) -> Option<Vec<(Block<'a>, Vec<usize>)>> {
+/// leads to the touch (#39670). `None` where every such Tangent is met at `x`: what is left unsolved is
+/// something else.
+fn touching_blocks<'a>(sk: &Sketch, lay: &Layout, x: &[f64], blocks: &[(Block<'a>, Vec<usize>)]) -> Option<Vec<(Block<'a>, Vec<usize>)>> {
     let freeform = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.is_freeform());
     let open = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.ends().is_some());
     let mut any = false;
+    let mut rows = Vec::new();
     let split = blocks.iter().map(|(block, vars)| {
         let block = match block {
             Block::User(_, ConstraintKind::Tangent { a, b }) if freeform(*a) != freeform(*b) => {
                 let (f, o) = if freeform(*a) { (*a, *b) } else { (*b, *a) };
-                any |= open(f);
+                rows.clear();
+                block_residuals(&State { sk, lay, x }, block, &mut rows);
+                any |= open(f) && !(max_abs(&rows) < ACCEPT);
                 if open(f) { Block::Touching { f, o } } else { copy_block(block) }
             }
             other => copy_block(other),
@@ -5647,7 +5678,7 @@ fn solve_inner(
             // A Tangent the solve left at a spline's end is solved once more with its touch as two
             // rows, and that touch is then judged by the Tangent's own.
             if !(residual < ACCEPT)
-                && let Some(touching) = touching_blocks(sk, &sub)
+                && let Some(touching) = touching_blocks(sk, &lay, &x, &sub)
             {
                 let left: Vec<f64> = vars.iter().filter_map(|v| x.get(*v).copied()).collect();
                 put_back(&mut x, vars, &start);
@@ -6417,7 +6448,7 @@ mod typed_dimension_tests {
 
 #[cfg(test)]
 mod touch_gap_tests {
-    use super::{CurveKind, Partner, Sketch, Vec2, piece_reach, touch_gap, turning_gap};
+    use super::{CurveKind, Partner, Sketch, Vec2, piece_bounds, touch_gap, turning_gap};
     use cad_geom::det::DetMath;
     use solidcraft_geom::prelude::*;
 
@@ -6445,8 +6476,8 @@ mod touch_gap_tests {
                 let from = Vec2::new(90.0 * (1.7 * k).det_sin(), 70.0 * (2.9 * k).det_cos());
                 let to = from + Vec2::new((0.37 * k).det_cos(), (0.37 * k).det_sin()) * 20.0;
                 for other in [Partner::Line(from, to), Partner::Round(from, 0.5 + 0.3 * k)] {
-                    let skipping = turning_gap(segs.len(), &at, &|i| piece_reach(&segs[i]), other).unwrap().turn.unwrap();
-                    let whole = turning_gap(segs.len(), &at, &|_| f64::INFINITY, other).unwrap().turn.unwrap();
+                    let skipping = turning_gap(segs.len(), &at, &|i| piece_bounds(&segs[i], other), other).unwrap().turn.unwrap();
+                    let whole = turning_gap(segs.len(), &at, &|_| (f64::INFINITY, true), other).unwrap().turn.unwrap();
                     assert!((skipping.abs() - whole.abs()).abs() < 1e-12, "periodic {periodic}, {k}: {skipping} {whole}");
                 }
             }
