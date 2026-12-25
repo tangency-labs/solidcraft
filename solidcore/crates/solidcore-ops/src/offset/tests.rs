@@ -24724,7 +24724,6 @@ fn a_shell_open_beside_a_short_flat_ends_the_next_wall_on_the_open_face_or_is_re
 #[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
 fn a_shell_open_beside_a_flat_whose_cavity_stops_before_the_end_is_built() {
     use crate::sweep::{extrude, Curve, DraftCorner};
-    use crate::OffsetRefusal;
     all_fixes();
     let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
         start: [a[0], a[1], 0.0],
