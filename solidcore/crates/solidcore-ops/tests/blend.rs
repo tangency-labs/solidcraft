@@ -20918,12 +20918,12 @@ fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_before(
     assert!((v - 59954.96849).abs() < 1e-4, "{v}");
 }
 
-/// A smooth radius law has no corners, so a round by it is split only where it does not build whole: the rim of a cylinder
-/// rounded from one radius through another at a middle point and back (solidcraft#39228). The law
-/// fitted along the rim's arc length is halved to pieces a hundred-thousandth of the rim long next
-/// to the middle point, and there rounding makes the slopes at its knots differ by more than the
-/// corner test allows. The round was split at those knots and left the rim's edges up to 0.0027 mm.
-/// The last two rims do not build whole, and are split there.
+/// The rim of a cylinder rounded from one radius through another at a middle point and back
+/// (solidcraft#39228). The law fitted along the rim's arc length is halved to pieces a
+/// hundred-thousandth of the rim long next to the middle point, and there rounding makes the slopes
+/// at its knots differ by more than the corner test allows. The round is split at those knots. The
+/// first six rims then left their edges by up to 0.0027 mm, and are built in one piece; the last
+/// three are sound as they are split.
 ///
 /// The volume is the cylinder's less, round the rim, the corner between the two faces and the
 /// circle of the radius `r` there: its area is (1 - pi/4) r^2 and its centroid lies
@@ -20931,8 +20931,7 @@ fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_before(
 /// angle. That circle is square to the rim where the ball's is tilted by the law's slope, which
 /// takes less than 3e-4 mm3 more here.
 #[test]
-fn a_smooth_variable_round_of_a_cylinder_rim_is_split_only_where_it_does_not_build_whole() {
-    use solidcore::blend::fillet_standard_solver::touch_circle::law_only_corners_found;
+fn a_smooth_variable_round_of_a_cylinder_rim_is_whole_only_where_its_pieces_leave_its_edges() {
     use std::f64::consts::PI;
     all_fixes();
     // the cylinder's radius and height, the round's radius at the seam, the middle point, and
@@ -20946,6 +20945,7 @@ fn a_smooth_variable_round_of_a_cylinder_rim_is_split_only_where_it_does_not_bui
         (26.76, 34.03, 3.0, (0.5, 3.015), false),
         (9.0, 34.0, 1.5, (0.7, 1.633), true),
         (7.52, 25.49, 1.0, (0.64, 1.106), true),
+        (20.68, 12.31, 0.5, (0.27, 0.563), true),
     ];
     let mut failures = Vec::new();
     for (radius, height, r0, (at, r1), is_split) in cases {
@@ -20958,12 +20958,12 @@ fn a_smooth_variable_round_of_a_cylinder_rim_is_split_only_where_it_does_not_bui
         let b = make_cylinder([0.0; 3], radius, height).unwrap();
         let rim = edge_at(&b, [0.0, radius, height]);
         let start = vertex_at(&b, [radius, 0.0, height]);
-        let split = law_only_corners_found();
         if let Err(e) = fillet_variable(&b, rim, start, 3, &knots, &radii) {
             failures.push(format!("{case}: {e:?}"));
             continue;
         }
-        if (law_only_corners_found() != split) != is_split {
+        // the wall, the two ends and the round
+        if (b.counts().unwrap()[0] > 4) != is_split {
             failures.push(format!("{case}: split is not {is_split}"));
         }
         let report = b.check(CheckLevel::All).unwrap();

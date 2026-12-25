@@ -84,6 +84,7 @@ use solidcore::blend::fillet_law::{ProofWork, RunOn};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::blend::fillet_standard_solver::touch_circle::smooth_law_knots_found;
 use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
@@ -108,12 +109,13 @@ use solidcore::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped, delete_face, DeleteFaceOptions};
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::brep::seam_turn::{join_across_seam, swept_ruling_split};
+use solidcore::topology::brep::validation::{check_brep_local, CheckLevel as KernelCheckLevel};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::outer_faceuse;
 use solidcore::topology::face::p4 as face4;
 use solidcore::topology::topology_traverser::Marks;
-use solidcore::topology::Snapshot;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
+use solidcore::topology::{NamingScheme, Snapshot};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
 use crate::body::{
@@ -12785,12 +12787,13 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
-        fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+    law_corners_or_as_before(body, |smooth| {
+        fillet_variable_chain_once(body, edges, start, degree, knots, radii, section, smooth)
     })
 }
 
 /// [`fillet_variable_chain_from_section`]'s one attempt.
+#[allow(clippy::too_many_arguments)] // [`fillet_variable_chain_from_section`]'s, and `smooth`
 fn fillet_variable_chain_once(
     body: &Body,
     edges: &[usize],
@@ -12799,6 +12802,7 @@ fn fillet_variable_chain_once(
     knots: &[f64],
     radii: &[f64],
     section: RoundSection,
+    smooth: &SmoothRound,
 ) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
@@ -12875,7 +12879,14 @@ fn fillet_variable_chain_once(
                         trim,
                         seam_split: false,
                     };
-                    if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
+                    let met = smooth_law_knots_found();
+                    let made = match reach.run(k, |k| pass_or_refuse(k, b, p))? {
+                        Ok(made) => made,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    if let Some(e) = smooth.refusal(k, b, &made.faces, met)? {
+                        // (another run-on is no remedy: the round is tried in one piece)
+                        curved.set(false);
                         return Ok(Err(e));
                     }
                     done(k, b, expect, contract)
@@ -12965,9 +12976,9 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
+    law_corners_or_as_before(body, |smooth| {
         fillet_variable_once(
-            body, order, edge, start, degree, knots, radii, contract, section,
+            body, order, edge, start, degree, knots, radii, contract, section, smooth,
         )
     })
 }
@@ -12980,41 +12991,131 @@ fn fillet_variable_impl(
 /// a corner 0.04 mm from the end of a 40 mm edge (1.5 to 2.99854 to 3, at 0.999) left a face on no
 /// piece, where the round as before builds.
 ///
-/// A round by a smooth law goes the other way: it is built whole, and where that failed, `attempt`
-/// again with the round split at the knots where the law's slopes differ by rounding. Some rounds
-/// of a cylinder's rim build only so (solidcraft#39228). Where that fails too, the first refusal is
-/// the fillet's. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
-fn law_corners_or_as_before<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
+/// A law fitted along its edge's arc length has no corners, but rounding can make its slopes differ
+/// at a knot, and the round is split there too. Split at knots hundred-thousandths of the edge
+/// apart it can come out off its own edges (solidcraft#39228), so such a round is taken only where
+/// its faces pass the body's check ([`smooth_round_sound`]). One that does not, or is refused, is
+/// built in one piece, held to the same check. Where neither is sound, the fillet's answer is the
+/// one it had without the check.
+///
+/// A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+fn law_corners_or_as_before<T>(
+    body: &Body,
+    attempt: impl Fn(&SmoothRound) -> Result<T>,
+) -> Result<T> {
     use solidcore::blend::fillet_standard_solver::touch_circle::{
-        law_only_corners_found, smooth_laws_left_whole, with_law_corners_as_before,
-        with_smooth_laws_split,
+        law_only_corners_found, with_law_corners_as_before, with_smooth_laws_whole,
     };
-    let (before, whole) = (law_only_corners_found(), smooth_laws_left_whole());
+    let (before, knots) = (law_only_corners_found(), smooth_law_knots_found());
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so
     let edits = body.edits_now();
-    let made = attempt();
+    let again = |f: &dyn Fn() -> Result<T>| crate::body::expecting_unchanged(body, edits, f);
+    let split = SmoothRound::held();
+    let mut made = attempt(&split);
+    if ended(&made) {
+        return made;
+    }
     let cornered = law_only_corners_found() != before;
-    match made {
-        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => {
-            return made
+    if smooth_law_knots_found() != knots {
+        let whole = again(&|| with_smooth_laws_whole(|| attempt(&SmoothRound::held())));
+        if ended(&whole) {
+            return whole;
         }
-        Err(_) if smooth_laws_left_whole() != whole => {
-            let split =
-                crate::body::expecting_unchanged(body, edits, || with_smooth_laws_split(&attempt));
-            if matches!(
-                split,
-                Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)
-            ) {
-                return split;
+        if split.unsound.get() {
+            made = again(&|| attempt(&SmoothRound::as_it_comes()));
+            if ended(&made) {
+                return made;
             }
         }
-        Err(_) => {}
     }
     if !cornered {
         return made;
     }
-    crate::body::expecting_unchanged(body, edits, || with_law_corners_as_before(&attempt))
+    again(&|| with_law_corners_as_before(|| attempt(&SmoothRound::as_it_comes())))
+}
+
+/// Whether a try's answer is the call's: it built, or was stopped.
+fn ended<T>(made: &Result<T>) -> bool {
+    matches!(
+        made,
+        Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)
+    )
+}
+
+/// How a try of a variable round takes one whose smooth law has knots with differing slopes
+/// ([`law_corners_or_as_before`]).
+struct SmoothRound {
+    /// Such a round is refused where its faces do not pass the body's check.
+    held: bool,
+    /// One was refused so.
+    unsound: std::cell::Cell<bool>,
+}
+
+impl SmoothRound {
+    fn held() -> Self {
+        Self {
+            held: true,
+            unsound: std::cell::Cell::new(false),
+        }
+    }
+
+    fn as_it_comes() -> Self {
+        Self {
+            held: false,
+            ..Self::held()
+        }
+    }
+
+    /// Why the round's `faces` in `b` are not taken, if so. `knots` is
+    /// `smooth_law_knots_found` before the round.
+    fn refusal(
+        &self,
+        k: &mut Kernel,
+        b: &Brep,
+        faces: &[FaceId],
+        knots: u64,
+    ) -> solidcore::Result<Option<Error>> {
+        if !self.held || smooth_law_knots_found() == knots || smooth_round_sound(k, b, faces)? {
+            return Ok(None);
+        }
+        self.unsound.set(true);
+        Ok(Some(Error::Unsupported(
+            "a smooth variable round that lies off its own edges",
+        )))
+    }
+}
+
+/// Whether the round's `faces` in `b` and their edges pass the tests [`Body::check`] runs of them
+/// ([`check_brep_local`]), the gaps between them included. Run on a copy. True for a body the
+/// check cannot read.
+fn smooth_round_sound(k: &mut Kernel, b: &Brep, faces: &[FaceId]) -> solidcore::Result<bool> {
+    if b.naming() == NamingScheme::Unknown {
+        return Ok(true);
+    }
+    let list = face_set(b);
+    let faces: Vec<FaceId> = faces.iter().copied().filter(|f| list.contains(f)).collect();
+    let mut edges: Vec<EdgeId> = Vec::new();
+    for &f in &faces {
+        for e in face4::edges(b, f, None, false, None)? {
+            if !edges.contains(&e) {
+                edges.push(e);
+            }
+        }
+    }
+    let (mut copy, map) = brep_copy_mapped(k, b)?;
+    let faces = crate::split::copies_of(&map, &faces, EntityRef::Face, |e| match e {
+        EntityRef::Face(f) => Some(f),
+        _ => None,
+    });
+    let edges = crate::split::copies_of(&map, &edges, EntityRef::Edge, |e| match e {
+        EntityRef::Edge(e) => Some(e),
+        _ => None,
+    });
+    let (Some(faces), Some(edges)) = (faces, edges) else {
+        return Ok(true);
+    };
+    Ok(check_brep_local(k, &mut copy, KernelCheckLevel::Level2, &faces, &edges)?.is_valid())
 }
 
 /// [`fillet_variable_impl`]'s one attempt.
@@ -13029,6 +13130,7 @@ fn fillet_variable_once(
     radii: &[f64],
     contract: Contract,
     section: RoundSection,
+    smooth: &SmoothRound,
 ) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
@@ -13201,8 +13303,15 @@ fn fillet_variable_once(
                         trim,
                         seam_split: false,
                     };
-                    if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
-                        return Ok(Err(named(e)));
+                    let met = smooth_law_knots_found();
+                    let made = match reach.run(k, |k| pass_or_refuse(k, b, p))? {
+                        Ok(made) => made,
+                        Err(e) => return Ok(Err(named(e))),
+                    };
+                    if let Some(e) = smooth.refusal(k, b, &made.faces, met)? {
+                        // (another run-on is no remedy: the round is tried in one piece)
+                        curved.set(false);
+                        return Ok(Err(e));
                     }
                     Ok(done(k, b, expect, contract)?.map_err(named))
                 })?
