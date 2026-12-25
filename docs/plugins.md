@@ -1202,14 +1202,16 @@ Declarative conditions run first, then the validated patch, then the same input 
 programmatic calls. The hook never edits: it runs as a read entry, with no edit command or file
 write grants, in a fresh sandbox. It reads the design with the read commands (`component.list`
 maps bodies to components) and the plugin's own data with `storage.get {}`. Its independent
-budgets are at most 10,000,000 fuel, 16 MiB memory and 250 ms, further capped by the entry's approved runtime limits and host ceilings.
+budgets are at most 16 MiB memory and 250 ms, and the fuel its entry asks for, further capped by the entry's approved runtime limits and host ceilings.
 Compilation and execution happen on the command worker, outside the window thread.
 
 The dialog debounces changes for 120 ms. It remains interactive while waiting and drops replies
-from older generations. Run uses the current fields: valid inputs remain runnable while the hook
-is pending, and an invalid or missing value keeps Run off. A user's edited field is
-never overwritten by the hook's `value` or `default`. A timeout, trap or error leaves the
-declarative fields in place with a quiet note.
+from older generations. Run pressed while the hook is pending waits for its reply and then sends
+the fields with the hook's values in them; Cancel gives up that run. An invalid or missing value
+keeps Run off. A user's edited field is never overwritten by the hook's `value` or `default`. A
+timeout, trap or error leaves the declarative fields in place with a quiet note. Run then says
+that the plugin did not send its values and runs nothing; pressed again, it sends the fields as
+shown.
 
 Scripts, `plugin.run` and namespaced MCP plugin tools call the same hook once before executing
 the entry. Tool schemas accept omitted keys for hook defaults; the original required fields are
@@ -1473,7 +1475,8 @@ A command entry that takes a while, such as computing a toolpath, declares `"job
   is a row in the operations panel at the bottom right of the view, named for the plugin and the
   entry ("Gears: Pocket"). The step the plugin reports with `control.progress(fraction, message)`
   is added to the name, and the fraction fills the row's bar. `ui.operations` lists it like any
-  other operation.
+  other operation. A run a docked panel asks for gets its row once it has been under way, waiting
+  or running, for half a second, so quick ones do not flash past.
 - **Cancelling.** The row's red X (or `ui.operations` with `cancel`) stops it. A `control.cancelled()`
   call made after cancelling returns true if the plugin reaches it. The host can stop the plugin
   between host calls, within a few milliseconds, before it reaches that call. Cleanup must not
@@ -1617,6 +1620,12 @@ It also adds panel shaders, which draw every see-through panel's background from
 it. See [plugin panels](plugin-panels.md).
 
 ## Docked panels
+
+Panel presses wait for a feature that is finishing to commit before the entry takes its design
+snapshot, including while Home or a clean view hides the feature dialog. The entry runs once
+against that finished design. Finishing the feature or the panel action preserves Home or the
+clean view if it is shown. A later change while the entry runs
+still refuses its result rather than applying it against a stale snapshot.
 
 Add `"ui@0.1"` alongside `"commands@0.2"`, declare `runtime.ui`, and target `panel-plugin` in
 `crates/craft-plugin/wit/plugin.wit`. The `panel-plugin` world includes `command-plugin`, bringing

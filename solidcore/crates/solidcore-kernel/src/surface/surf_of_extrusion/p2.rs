@@ -95,6 +95,7 @@ use crate::error::{ignore_status, ignored, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{approx_tol3d, is_zero};
 use crate::geom::vector2d::Point2;
@@ -104,6 +105,7 @@ use crate::intersect::point_class::{ClassGeometry, ClassObject, ClassObjectKind,
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQRT, PI};
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve::BoundingBoxRequest as CurveBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{
@@ -1875,6 +1877,50 @@ impl SurfOfExtrusion {
         // all done
         Ok(surf)
     }
+}
+
+/// The one tangent ruling of two B-spline walls that are exactly extrusions of
+/// parallel sweeps and touch only along a shared end of their profiles
+/// (`tangent_end`), over the part both sweeps cover. A body read back from its
+/// record holds its swept walls this way; the general intersection can find a
+/// false crossing beside such a ruling. `None` where that is not proved, or the
+/// sweeps share no more than a point.
+///
+/// # Errors
+///
+/// Those of the profiles' evaluations and of the line's construction.
+pub(crate) fn tangent_ruling(
+    k: &Kernel,
+    a: &Surface,
+    b: &Surface,
+    approx_tol_3d: Option<f64>,
+) -> Result<Option<ExtrusionIntersection>> {
+    use crate::surface::bspline_coincide::extrusion::{tangent_end, wall};
+    let tol = approx_tol_3d.map_or(EFF_ZERO_SQRT, |t| approx_tol3d(k, t));
+    let (Some((c, ea)), Some((d, eb))) = (wall(a), wall(b)) else {
+        return Ok(None);
+    };
+    let Some([s, t]) = tangent_end(&c, ea, &d, eb, tol) else {
+        return Ok(None);
+    };
+    let p = c.evaluate_point(k, s)?;
+    let q = d.evaluate_point(k, t)?;
+    // the other sweep, in multiples of this one from `p`
+    let start = line_closest_point(p, ea, q);
+    let end = start + eb.dot(ea) / ea.dot(ea);
+    let lo = start.min(end).max(0.0);
+    let hi = start.max(end).min(1.0);
+    if (hi - lo) * ea.length() < tol {
+        return Ok(None);
+    }
+    let line = BSplineCurve::create_line_segment(3, p + lo * ea, p + hi * ea)?;
+    let mut out = ExtrusionIntersection {
+        curves_3d: vec![Curve::from(line)],
+        curve_types: vec![TsectCurveType::Tangent],
+        ..ExtrusionIntersection::default()
+    };
+    out.finish_null_outputs();
+    Ok(Some(out))
 }
 
 /// The `SmCurveOrientType` of a stored code.
