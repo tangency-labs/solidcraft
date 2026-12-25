@@ -387,7 +387,8 @@ pub fn extend_trim_through(
 /// Returns `None` unless the outer loop is one circle made of several edges.
 ///
 /// # Errors
-/// An invalid distance, or the errors of reading, transforming and rebuilding the trim.
+/// An invalid distance, `Unsupported` if rounding erases the growth, or the errors of
+/// reading, transforming and rebuilding the trim.
 pub fn extend_circular_rim(
     k: &mut Kernel,
     b: &Brep,
@@ -447,17 +448,42 @@ pub fn extend_circular_rim(
         }
     }
 
+    // A positive distance may round away in r + d. This is a recognized rim:
+    // returning None would send its arcs through the individual-edge operation.
+    if factor == 1.0 {
+        return Err(unsupported(
+            "the extension is too small to change the radius",
+        ));
+    }
     let mut placement = Axis2Placement::IDENTITY;
     placement.set_origin(shift);
-    let scale = Vec3::new(factor, factor, factor);
+    let scale = Some(Vec3::new(factor, factor, factor));
     let mut moved = Vec::new();
+    let mut changed = false;
     for mut u in outer {
-        u.curve.transform(k, &placement, Some(scale))?;
+        // The general transform's approximate identity shortcut would discard
+        // representable growth. Carry the defining data and the net together.
+        let before = (!changed)
+            .then(|| u.curve.clone_for_evaluation())
+            .transpose()?;
+        match u.curve.kind_mut() {
+            CurveKind::BSpline(c) => c.transform_non_identity(&placement, scale)?,
+            CurveKind::Ellipse(c) => c.transform_non_identity(k, &placement, scale)?,
+            CurveKind::Hyperbola(c) => c.transform_non_identity(&placement, scale)?,
+            _ => return Err(unsupported("a circular boundary without a spline net")),
+        }
+        if let Some(before) = before {
+            changed = !u.curve.same_definition(&before);
+        }
         moved.push(NewCurve {
             from: Some(u.edge),
             orientation: u.orientation(),
             curve: u.curve,
         });
+    }
+    // Far from the origin the coordinates can still round back to the originals.
+    if !changed {
+        return Err(unsupported("the extension is too small to move the rim"));
     }
     let g = with_outer(k, surface, distance, &[], loops, moved, tol)?;
     build_checked(k, g).map(Some)

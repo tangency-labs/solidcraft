@@ -36,7 +36,8 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use super::profile::{axes, cross2, height, to_local, to_world, Loop2, Region2, Seg2};
 use super::read::{
-    circular_boundary, curved_rational_run, edge_run, planar_pieces, PlanarPiece, Run,
+    circle_through, circular_boundary, curved_rational_run, edge_run, planar_pieces, PlanarPiece,
+    Run,
 };
 use crate::eval::Frame;
 use crate::geom::vector3d::{Point3, Vec3};
@@ -458,6 +459,26 @@ fn joined(segments: &[Seg2], tol: f64) -> bool {
         .all(|(a, b)| a.end().distance(b.start()) <= 2.0 * tol)
 }
 
+/// When every edge reads as a chord, its start is the native curve's start in
+/// traversal order. From one start take the farthest start, then the one farthest
+/// off that line. On a finely split circle the baseline approaches a diameter
+/// and the altitude a radius. Two scans of the capped loop, one proposal.
+fn chord_circle(segments: &[Seg2], tol: f64, work: &mut usize) -> Option<(Point2, f64)> {
+    *work = work.checked_sub(segments.len().checked_mul(2)?)?;
+    let a = segments.first()?.start();
+    let starts = segments.iter().map(Seg2::start);
+    let b = starts
+        .clone()
+        .max_by(|p, q| p.distance_squared(a).total_cmp(&q.distance_squared(a)))?;
+    let base = b - a;
+    let area = |p: Point2| cross2(base, p - a).abs();
+    let c = starts.max_by(|p, q| area(*p).total_cmp(&area(*q)))?;
+    if !(area(c) > tol * base.length()) {
+        return None;
+    }
+    circle_through(a, b, c, tol)
+}
+
 /// The common circle of a planar loop in `frame`. The cap reader checks the native spans
 /// (including rational arcs) and their joins. `circle` checks one turn in one direction.
 pub(crate) fn loop_circle(
@@ -476,9 +497,9 @@ pub(crate) fn loop_circle(
     if segments.len() != edges.len() {
         return None;
     }
-    // The cap reader may give a shallow rational arc as its chord. Use the widest
-    // resolved arc to propose its circle, never the nearly collinear short arc.
-    let (center, radius, _) = segments
+    // Propose from the widest resolved arc, or from the loop's endpoints when
+    // every rational arc is shallow enough to read as its chord.
+    let widest = segments
         .iter()
         .filter_map(|s| match *s {
             Seg2::Arc {
@@ -489,7 +510,11 @@ pub(crate) fn loop_circle(
             } => Some((center, radius, sweep.abs())),
             _ => None,
         })
-        .max_by(|a, b| a.2.total_cmp(&b.2))?;
+        .max_by(|a, b| a.2.total_cmp(&b.2));
+    let (center, radius) = match widest {
+        Some((center, radius, _)) => (center, radius),
+        None => chord_circle(&segments, tol, &mut work)?,
+    };
     for (segment, &(edge, forward)) in segments.iter_mut().zip(edges) {
         if matches!(segment, Seg2::Line { .. }) {
             let run = edge_run(b, edge, forward)?;

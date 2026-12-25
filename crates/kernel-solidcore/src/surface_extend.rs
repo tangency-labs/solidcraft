@@ -3642,6 +3642,29 @@ mod tests {
     }
 
     #[test]
+    fn circular_rim_keeps_a_representable_growth_near_unit_scale() {
+        let r = 8.0;
+        let disc = split_disc(r, &[PI, PI], vec![]);
+        let picks = [Vec3::new(0.0, r, 0.0), Vec3::new(0.0, -r, 0.0)];
+        // 2048 ulps at r, yet the scale differs from one by only 4.55e-13.
+        let d = 2048.0 * f64::EPSILON * r;
+        let grown = extend_surface(&disc, &picks, &natural(d)).unwrap();
+        assert_eq!(grown.record().tolerance, disc.record().tolerance);
+        assert_eq!(grown.history().unwrap().faces[0].change, Change::Modified);
+        assert_eq!(edges(&grown), 2);
+        for i in 0..2 {
+            let middle = edge_middle(grown.record(), i).unwrap();
+            assert!((middle.dist(Vec3::ZERO) - (r + d)).abs() < 16.0 * f64::EPSILON * r, "{middle:?}");
+        }
+        // Below half an ulp the radius is unchanged. No modified face may be returned.
+        let form = disc.ops_body().unwrap();
+        assert!(matches!(
+            solidcore_ops::extend::extend_circular_rim_with_history(&form.0, &form.1, f64::EPSILON),
+            Err(solidcore_ops::Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
     fn circular_rim_in_unequal_arcs() {
         check_circular_rim(8.0, 3.0, &[FRAC_PI_2, 3.0 * FRAC_PI_2]);
     }
@@ -3668,6 +3691,56 @@ mod tests {
         let read = project_edges(record, &Plane::XY, &[edge], 0.1 * record.tolerance);
         assert!(matches!(read[0].as_deref(), Some([PlanarPiece::Seg(Seg2::Line { .. })])));
         check_rim_extension(&disc, 10.0, 5.0, &sweeps);
+    }
+
+    #[test]
+    fn circular_rim_with_only_shallow_rational_arcs() {
+        use solidcore_ops::extend::extend_circular_rim_with_history;
+        use solidcore_ops::spline_projection::{PlanarPiece, project_edges};
+
+        // The kernel takes half the record tolerance. Each chord is 6.54e-5 mm
+        // long (> 10 kernel tolerances). With h = pi/240 the middle control
+        // stands r sin²(h)/cos(h) = 4.28e-7 mm off it, inside the 5e-7 mm read.
+        let r = 0.0025;
+        let sweep = 2.0 * PI / 240.0;
+        let disc = split_disc(r, &[sweep; 240], vec![]);
+        let record = disc.record();
+        let all: Vec<_> = (0..240).collect();
+        assert_eq!(edges(&disc), all.len());
+        let form = disc.ops_body().unwrap();
+        let tol = form.0.tolerance().unwrap();
+        assert_eq!(tol, 0.5 * record.tolerance);
+        let read = project_edges(record, &Plane::XY, &all, 0.1 * tol);
+        let chords: Vec<_> = read
+            .iter()
+            .filter_map(|p| match p.as_deref() {
+                Some([PlanarPiece::Seg(Seg2::Line { a, b })]) => Some((*a, *b)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chords.len(), all.len());
+        let report = form.0.check(solidcore_ops::CheckLevel::Geometry).unwrap();
+        assert!(report.is_valid(), "{report}");
+        let (grown, history) = extend_circular_rim_with_history(&form.0, &form.1, r).unwrap().unwrap();
+        assert_eq!(grown.tolerance, record.tolerance);
+        assert_eq!(grown.edges.len(), all.len());
+        assert_eq!(grown.vertices.len(), all.len());
+        assert!(grown.vertices.iter().all(|v| (point_of(v).dist(Vec3::ZERO) - 2.0 * r).abs() < 1e-12));
+        let mut origins = BTreeSet::new();
+        for (new, from) in history.edges.iter().enumerate() {
+            assert_eq!(from.len(), 1);
+            assert!(origins.insert(from[0]));
+            let want = edge_middle(record, from[0]).unwrap() * 2.0;
+            assert!(edge_middle(&grown, new).unwrap().dist(want) < 1e-12);
+        }
+        assert_eq!(origins.len(), all.len());
+
+        // Same endpoints and weights, but all the middle controls now lie on
+        // their chords. Even a radial check of the whole polygon would pass.
+        let segs = chords.into_iter().map(|(a, b)| Seg2::Conic { a, apex: (a + b) * 0.5, b, w: (sweep / 2.0).det_cos() }).collect();
+        let polygon = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: vec![] }).unwrap();
+        let form = polygon.ops_body().unwrap();
+        assert!(extend_circular_rim_with_history(&form.0, &form.1, r).unwrap().is_none());
     }
 
     #[test]
