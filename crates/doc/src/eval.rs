@@ -5428,6 +5428,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+        // Saved embosses predating the warning that a profile runs past the picked side (#34357)
+        // rebuild once, so that a design that holds one says so.
+        "emboss-past-picked-side-34357".hash(&mut h);
     }
     if matches!(
         f.kind,

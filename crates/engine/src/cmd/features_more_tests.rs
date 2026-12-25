@@ -2185,6 +2185,27 @@ fn emboss_on_a_pipe_elbow_raises_only_the_picked_side() {
     assert!(e.contains("runs past the edge of the picked side"), "{e}");
     assert_eq!(classes(&s), [PointClass::Outside; 2]);
     assert_eq!(body_volume(&s, "Body1"), before);
+
+    // One that a rebuild took past the picked side keeps that fault through an edit, but cannot be
+    // given the other one: without its Target Face it would be a plate apart from the elbow.
+    let mut s = elbow(30.0, 60.0);
+    run(&mut s, "parameters.add", json!({"name": "up", "expression": "0 mm"}));
+    run(&mut s, "solid.emboss", json!({"sketch": "Sketch3", "depth": "1 mm", "face": inner, "offset_y": "up", "name": "Raised"}));
+    let warned = |s: &Session| s.model.results.iter().any(|r| r.name == "Raised" && r.warning.as_deref().is_some_and(|w| w.contains("picked side")));
+    assert!(!warned(&s));
+    run(&mut s, "parameters.change", json!({"name": "up", "expression": "12 mm"}));
+    assert!(warned(&s), "{:?}", s.model.results.last().map(|r| (&r.error, &r.warning)));
+    run(&mut s, "timeline.edit", json!({"feature": "Raised", "set": {"depth": "1.5 mm"}}));
+    let before = body_volume(&s, "Body1");
+    let e = s
+        .execute(
+            "timeline.redefine",
+            &json!({"feature": "Raised", "command": "solid.emboss", "params": {"sketch": "Sketch3", "depth": "1 mm", "offset_y": "up"}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("doesn't touch `Body1`"), "{e}");
+    assert_eq!(body_volume(&s, "Body1"), before);
 }
 
 #[test]

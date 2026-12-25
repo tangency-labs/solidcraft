@@ -489,15 +489,19 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
 /// Refuses the Emboss `id`, just made or edited and built, whose raised profile stands apart from the
 /// bodies it joins, or whose profile runs past the side picked and changes another one (#34357).
 /// `old` is the Emboss before the edit: one that was already so, as a design saved by an older
-/// version may hold, can still have its depth or its text changed.
+/// version may hold, can still have its depth or its text changed, but not be given the other fault.
 pub(super) fn refuse_emboss_apart(s: &Session, id: u64, old: Option<solidcraft_doc::Feature>) -> Result<()> {
-    let wrong = |s: &Session, id: u64| {
-        let FeatureKind::Emboss { deboss, .. } = s.doc.feature(id)?.kind else { return None };
-        let built = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped)?;
-        solidcraft_doc::emboss_past_picked_side(built)
-            .or_else(|| if deboss { None } else { solidcraft_doc::emboss_apart(&s.model.state_before(id), &built.state) })
+    // Each fault apart from the other: past the picked side, and apart from the bodies.
+    let faults = |s: &Session, id: u64| -> [Option<String>; 2] {
+        let Some(FeatureKind::Emboss { deboss, .. }) = s.doc.feature(id).map(|f| &f.kind) else { return [None, None] };
+        let Some(built) = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped) else { return [None, None] };
+        let apart = if *deboss { None } else { solidcraft_doc::emboss_apart(&s.model.state_before(id), &built.state) };
+        [solidcraft_doc::emboss_past_picked_side(built), apart]
     };
-    let Some(why) = wrong(s, id) else { return Ok(()) };
+    let mut new = faults(s, id);
+    if new.iter().all(Option::is_none) {
+        return Ok(());
+    }
     if let Some(mut old) = old {
         // Built again as it was, at its place: the model shown may not hold the steps before it.
         let old_id = old.id;
@@ -514,11 +518,16 @@ pub(super) fn refuse_emboss_apart(s: &Session, id: u64, old: Option<solidcraft_d
         before.model.cache = Default::default();
         before.model.results.iter_mut().filter(|r| r.id == old_id).for_each(|r| r.stale = true);
         before.refresh();
-        if wrong(&before, old_id).is_some() {
-            return Ok(());
+        for (new, old) in new.iter_mut().zip(faults(&before, old_id)) {
+            if old.is_some() {
+                *new = None;
+            }
         }
     }
-    Err(EngineError::Other(why))
+    match new.into_iter().flatten().next() {
+        Some(why) => Err(EngineError::Other(why)),
+        None => Ok(()),
+    }
 }
 
 /// The body and face an Emboss `face` point picks (#23361): the face of a target body nearest the
