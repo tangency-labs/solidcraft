@@ -50,10 +50,10 @@
 //! in length. [`sphere_zone`] takes the corner ball's centre and radius, which the fork's
 //! `sm_SphereZone` does not, and returns the zone as a [`BallPatch`] that keeps the
 //! sphere, where the fork returns a bare `SmBSplineSurface`; the net is the fork's bit for
-//! bit, but for weights outside a B-spline surface's range (#24765). The pieces are surfaces, each a round by its definition where it is one (not the
-//! fork's, whose pieces are skins, `SmBSplineSurface`; #430), so the fork's per-piece `SER`
-//! on a failed cast has no counterpart. No loop depends on input beyond the pieces and
-//! knots given.
+//! bit, but for weights outside a B-spline surface's range (#24765). The pieces are
+//! surfaces, each a round by its definition where it is one (not the fork's, whose pieces
+//! are skins, `SmBSplineSurface`; #430), so the fork's per-piece `SER` on a failed cast has
+//! no counterpart. No loop depends on input beyond the pieces and knots given.
 
 use crate::curve::curve::Curve;
 use crate::error::blend::trace::defect;
@@ -492,6 +492,7 @@ pub fn curve_between(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     /// #13790: a sphere zone whose two centers coincide is refused with a typed blend
     /// failure that keeps the `SM_ERR` status of the bare `Upstream` it replaced.
@@ -517,11 +518,11 @@ mod tests {
         // the middles of the two touch circles, `turn` radians either side of the plane that
         // halves the edge x of the box corner y = z = 20, on the ball of 2 about (0, 18, 18)
         let turn = 0.082_f64;
-        let across = 2.0 * turn.cos() * 0.5_f64.sqrt();
+        let across = 2.0 * det::cos(turn) * 0.5_f64.sqrt();
         let at = |x: f64| Vec3::new(x, across, across);
         let centre = Vec3::new(0.0, 18.0, 18.0);
         let (one, two) = (Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 2.0, 0.0));
-        let (first, second) = (at(-2.0 * turn.sin()), at(2.0 * turn.sin()));
+        let (first, second) = (at(-2.0 * det::sin(turn)), at(2.0 * det::sin(turn)));
         let k = Kernel::default();
         let zone = |size: f64| {
             let on = |p: Vec3| Point3::ZERO + (centre + p) * size;
