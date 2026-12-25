@@ -109,6 +109,42 @@ pub fn fit_point_spline_beziers_with_parameters(
     .map_err(status)
 }
 
+/// Optimize higher-order fit-point derivative tips under the requested continuity and distance bound.
+pub fn fit_point_spline_min_l1_handles(
+    fit_points: &[Vec2],
+    old_handle_tips: &[Vec<Vec2>],
+    seeded_handle_tips: &[Vec<Vec2>],
+    locked_higher_handles: &[Vec<bool>],
+    degree: usize,
+    continuity: usize,
+    parameters: &[f64],
+) -> Result<Vec<Vec<Vec2>>> {
+    let points = points(fit_points);
+    let old_tips: Vec<Vec<solidcore::math::Vec2>> = old_handle_tips
+        .iter()
+        .map(|row| row.iter().copied().map(vec2).collect())
+        .collect();
+    let seeded_tips: Vec<Vec<solidcore::math::Vec2>> = seeded_handle_tips
+        .iter()
+        .map(|row| row.iter().copied().map(vec2).collect())
+        .collect();
+    fit_kernel::fit_point_spline_min_l1_handles(
+        &points,
+        &old_tips,
+        &seeded_tips,
+        locked_higher_handles,
+        degree,
+        continuity,
+        parameters,
+    )
+    .map(|rows| {
+        rows.into_iter()
+            .map(|row| row.into_iter().map(record_vec2).collect())
+            .collect()
+    })
+    .map_err(status)
+}
+
 /// Derivatives encoded by one fit-point spline endpoint's derivative-handle tips.
 pub fn fit_point_spline_endpoint_derivatives(
     point: Vec2,

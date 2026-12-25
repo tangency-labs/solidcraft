@@ -252,7 +252,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SPLINE_CHANGE_DEGREE_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("curves: one or more editable polynomial fit-point spline ids; degree: 3, 5, 7 or 9. Newly added derivative handles use the average of the incoming and outgoing span derivatives at interior fit points, or the adjacent span derivative at an endpoint. Differentiability is adjusted to keep as many handles visible as possible. Returns the curve ids", sketch_target_doc!())),
+        .params(concat!("curves: one or more editable polynomial fit-point spline ids; degree: 3, 5, 7 or 9. On a degree increase, fit points and tangents stay fixed; higher-order handles satisfy continuity and minimize coordinate-wise L1 movement of existing higher-order handles. Each higher-order handle coordinate stays within 20 times the largest absolute coordinate offset of an existing handle from its fit point. Differentiability is adjusted to keep as many handles visible as possible. Returns the curve ids", sketch_target_doc!())),
     CommandSpec::new(
         "sketch.spline.change_differentiability",
         "Change Differentiability",

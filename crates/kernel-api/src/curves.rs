@@ -295,6 +295,17 @@ pub trait Curves: Backend {
         continuity: usize,
         parameters: &[f64],
     ) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>), CurveRefused>;
+    /// Higher-order handle tips with requested continuity and minimum L1 movement of old tips.
+    fn fit_point_spline_min_l1_handles(
+        &self,
+        points: &[Vec2],
+        old_handle_tips: &[Vec<Vec2>],
+        seeded_handle_tips: &[Vec<Vec2>],
+        locked_higher_handles: &[Vec<bool>],
+        degree: usize,
+        continuity: usize,
+        parameters: &[f64],
+    ) -> Result<Vec<Vec<Vec2>>, CurveRefused>;
     /// Derivatives encoded by one fit-point spline endpoint's derivative-handle tips.
     fn fit_point_spline_endpoint_derivatives(&self, point: Vec2, handle_tips: &[Vec2], at_final_point: bool) -> Result<Vec<Vec2>, CurveRefused>;
     /// Prepare an incremental interval search. A singular or non-isolated case may be unresolved.

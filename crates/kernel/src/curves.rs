@@ -404,6 +404,31 @@ pub fn fit_point_spline_beziers_with_parameters(
     }
 }
 
+pub fn fit_point_spline_min_l1_handles(
+    points: &[Vec2],
+    old_handle_tips: &[Vec<Vec2>],
+    seeded_handle_tips: &[Vec<Vec2>],
+    locked_higher_handles: &[Vec<bool>],
+    degree: usize,
+    continuity: usize,
+    parameters: &[f64],
+) -> Result<Vec<Vec<Vec2>>, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit_point_spline_min_l1_handles(
+            points,
+            old_handle_tips,
+            seeded_handle_tips,
+            locked_higher_handles,
+            degree,
+            continuity,
+            parameters,
+        ),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
 /// Derivatives encoded by one fit-point spline endpoint's derivative-handle tips.
 pub fn fit_point_spline_endpoint_derivatives(point: Vec2, handle_tips: &[Vec2], at_final_point: bool) -> Result<Vec<Vec2>, CurveRefused> {
     match which(OpKind::Curves) {

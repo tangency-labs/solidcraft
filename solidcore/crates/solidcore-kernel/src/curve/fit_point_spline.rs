@@ -33,6 +33,9 @@
 use crate::error::{geom::GeomFailure, topology::TopologyFailure};
 use crate::math::Vec2;
 use crate::{Result, SolidError};
+use microlp::{
+    ComparisonOp, OptimizationDirection, Problem, SolutionStatus, SolveOutcome, Variable,
+};
 
 #[path = "fit_spline_hits.rs"]
 mod hits;
@@ -52,6 +55,43 @@ type BezierChain = Vec<Vec<Vec2>>;
 
 fn bad<T>(reason: &'static str) -> Result<T> {
     Err(SolidError::invalid_input(OP, reason))
+}
+
+fn fit_point_matrix_entry_mut<T>(rows: &mut [Vec<T>], row: usize, column: usize) -> Result<&mut T> {
+    rows.get_mut(row)
+        .and_then(|values| values.get_mut(column))
+        .ok_or_else(|| {
+            SolidError::invalid_input(OP, "fit-point continuity matrix entry is missing")
+        })
+}
+
+fn fit_point_tensor_entry_mut<T>(
+    rows: &mut [Vec<Vec<T>>],
+    first: usize,
+    second: usize,
+    third: usize,
+) -> Result<&mut T> {
+    rows.get_mut(first)
+        .and_then(|values| values.get_mut(second))
+        .and_then(|values| values.get_mut(third))
+        .ok_or_else(|| {
+            SolidError::invalid_input(OP, "fit-point continuity tensor entry is missing")
+        })
+}
+
+fn fit_point_tensor_value<T: Copy>(
+    rows: &[Vec<Vec<T>>],
+    first: usize,
+    second: usize,
+    third: usize,
+) -> Result<T> {
+    rows.get(first)
+        .and_then(|values| values.get(second))
+        .and_then(|values| values.get(third))
+        .copied()
+        .ok_or_else(|| {
+            SolidError::invalid_input(OP, "fit-point continuity tensor entry is missing")
+        })
 }
 
 fn singular<T>(measure: f64) -> Result<T> {
@@ -1300,6 +1340,575 @@ pub fn fit_point_spline_beziers_with_parameters(
     Ok((spans, resolved_tips))
 }
 
+/// Choose higher-order derivative handles that satisfy the requested continuity while changing
+/// the old higher-order handles by the smallest coordinate-wise L1 amount. Fit points and first
+/// derivatives stay fixed. Each handle offset coordinate is bounded to twenty times the largest
+/// absolute offset coordinate across the existing handles.
+pub fn fit_point_spline_min_l1_handles(
+    points: &[Vec2],
+    old_handle_tips: &[Vec<Vec2>],
+    seeded_handle_tips: &[Vec<Vec2>],
+    locked_higher_handles: &[Vec<bool>],
+    degree: usize,
+    continuity: usize,
+    parameters: &[f64],
+) -> Result<Vec<Vec<Vec2>>> {
+    let m = degree_order(degree)?;
+    validate_points(points)?;
+    let intervals = validate_parameters(points, parameters)?;
+    if !(m..=degree - 1).contains(&continuity) {
+        return bad("fit-point spline continuity is outside the supported range");
+    }
+    let Some(old_order) = old_handle_tips.first().map(Vec::len) else {
+        return bad("old fit-point derivative rows are missing");
+    };
+    if old_order >= m
+        || old_handle_tips.len() != points.len()
+        || old_handle_tips
+            .iter()
+            .any(|row| row.len() != old_order || row.iter().any(|tip| !bounded(*tip)))
+        || seeded_handle_tips.len() != points.len()
+        || seeded_handle_tips
+            .iter()
+            .any(|row| row.len() != m || row.iter().any(|tip| !bounded(*tip)))
+        || locked_higher_handles.len() != points.len()
+        || locked_higher_handles.iter().any(|row| row.len() != m)
+    {
+        return bad("fit-point derivative rows do not match the old and new degrees");
+    }
+
+    let mut largest_old_coordinate: f64 = 0.0;
+    for (point, row) in points.iter().zip(old_handle_tips) {
+        for tip in row {
+            largest_old_coordinate = largest_old_coordinate
+                .max((tip.x - point.x).abs())
+                .max((tip.y - point.y).abs());
+        }
+    }
+    if !largest_old_coordinate.is_finite() {
+        return bad("old fit-point derivative handles are outside the numeric range");
+    }
+    let scale = if largest_old_coordinate > 0.0 {
+        largest_old_coordinate
+    } else {
+        1.0
+    };
+    let variable_count = points
+        .len()
+        .checked_mul(m.saturating_sub(1))
+        .ok_or_else(|| {
+            SolidError::invalid_input(OP, "fit-point derivative handle count overflow")
+        })?;
+    if variable_count == 0 {
+        return Ok(seeded_handle_tips.to_vec());
+    }
+
+    let mut derivatives = Vec::with_capacity(points.len());
+    for (point_index, (point, row)) in points.iter().copied().zip(seeded_handle_tips).enumerate() {
+        let at_final = point_index + 1 == points.len();
+        let mut values = Vec::with_capacity(m);
+        for order in 1..=m {
+            let tip = row.get(order - 1).copied().ok_or_else(|| {
+                SolidError::invalid_input(OP, "fit-point derivative slot is missing")
+            })?;
+            values.push(if order == 1 {
+                handle_derivative(point, tip, order, at_final)?
+            } else {
+                Vec2::ZERO
+            });
+        }
+        derivatives.push(values);
+    }
+
+    let chain_origin = fit_point_frame_origin(points)?;
+    let local_points: Vec<Vec2> = points.iter().map(|point| *point - chain_origin).collect();
+    let continuity_orders: Vec<usize> = (m + 1..=continuity).collect();
+    let equation_count = points
+        .len()
+        .saturating_sub(2)
+        .saturating_mul(continuity_orders.len());
+    let mut matrix = vec![vec![0.0; variable_count]; equation_count];
+    let mut right_hand_side = vec![[0.0; 2]; equation_count];
+
+    if equation_count > 0 {
+        let mut base_left = vec![vec![Vec2::ZERO; continuity_orders.len()]; intervals.len()];
+        let mut base_right = vec![vec![Vec2::ZERO; continuity_orders.len()]; intervals.len()];
+        let mut basis_start_at_start =
+            vec![vec![vec![0.0; continuity_orders.len()]; m.saturating_sub(1)]; intervals.len()];
+        let mut basis_start_at_end =
+            vec![vec![vec![0.0; continuity_orders.len()]; m.saturating_sub(1)]; intervals.len()];
+        let mut basis_end_at_start =
+            vec![vec![vec![0.0; continuity_orders.len()]; m.saturating_sub(1)]; intervals.len()];
+        let mut basis_end_at_end =
+            vec![vec![vec![0.0; continuity_orders.len()]; m.saturating_sub(1)]; intervals.len()];
+        for span_index in 0..intervals.len() {
+            let start = local_points
+                .get(span_index)
+                .copied()
+                .ok_or_else(|| SolidError::invalid_input(OP, "fit-point span start is missing"))?;
+            let end_index = span_index + 1;
+            let end = local_points
+                .get(end_index)
+                .copied()
+                .ok_or_else(|| SolidError::invalid_input(OP, "fit-point span end is missing"))?;
+            let start_derivatives = derivatives.get(span_index).ok_or_else(|| {
+                SolidError::invalid_input(OP, "fit-point span start derivatives are missing")
+            })?;
+            let end_derivatives = derivatives.get(end_index).ok_or_else(|| {
+                SolidError::invalid_input(OP, "fit-point span end derivatives are missing")
+            })?;
+            let interval = intervals.get(span_index).copied().ok_or_else(|| {
+                SolidError::invalid_input(OP, "fit-point span interval is missing")
+            })?;
+            let base_controls = hermite_controls_in_span_frame(
+                start,
+                end,
+                start_derivatives,
+                end_derivatives,
+                degree,
+                interval,
+            )?;
+            for (q_index, order) in continuity_orders.iter().copied().enumerate() {
+                *fit_point_matrix_entry_mut(&mut base_left, span_index, q_index)? =
+                    framed_global_endpoint_derivative(
+                        &base_controls,
+                        degree,
+                        order,
+                        false,
+                        interval,
+                    )?;
+                *fit_point_matrix_entry_mut(&mut base_right, span_index, q_index)? =
+                    framed_global_endpoint_derivative(
+                        &base_controls,
+                        degree,
+                        order,
+                        true,
+                        interval,
+                    )?;
+            }
+            for slot in 1..m {
+                let order = slot + 1;
+                let divisor = derivative_handle_divisor(order)?;
+                let start_basis = Vec2::new(scale * divisor, 0.0);
+                let mut start_values = vec![Vec2::ZERO; m];
+                let Some(value) = start_values.get_mut(slot) else {
+                    return bad("fit-point derivative slot is missing");
+                };
+                *value = start_basis;
+                let start_controls = hermite_controls_in_span_frame(
+                    Vec2::ZERO,
+                    Vec2::ZERO,
+                    &start_values,
+                    &vec![Vec2::ZERO; m],
+                    degree,
+                    interval,
+                )?;
+                for (q_index, derivative_order) in continuity_orders.iter().copied().enumerate() {
+                    *fit_point_tensor_entry_mut(
+                        &mut basis_start_at_start,
+                        span_index,
+                        slot - 1,
+                        q_index,
+                    )? = framed_global_endpoint_derivative(
+                        &start_controls,
+                        degree,
+                        derivative_order,
+                        false,
+                        interval,
+                    )?
+                    .x;
+                    *fit_point_tensor_entry_mut(
+                        &mut basis_start_at_end,
+                        span_index,
+                        slot - 1,
+                        q_index,
+                    )? = framed_global_endpoint_derivative(
+                        &start_controls,
+                        degree,
+                        derivative_order,
+                        true,
+                        interval,
+                    )?
+                    .x;
+                }
+
+                let end_sign = if end_index + 1 == points.len() && order % 2 == 1 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let mut end_values = vec![Vec2::ZERO; m];
+                let Some(value) = end_values.get_mut(slot) else {
+                    return bad("fit-point derivative slot is missing");
+                };
+                *value = Vec2::new(scale * divisor * end_sign, 0.0);
+                let end_controls = hermite_controls_in_span_frame(
+                    Vec2::ZERO,
+                    Vec2::ZERO,
+                    &vec![Vec2::ZERO; m],
+                    &end_values,
+                    degree,
+                    interval,
+                )?;
+                for (q_index, derivative_order) in continuity_orders.iter().copied().enumerate() {
+                    *fit_point_tensor_entry_mut(
+                        &mut basis_end_at_start,
+                        span_index,
+                        slot - 1,
+                        q_index,
+                    )? = framed_global_endpoint_derivative(
+                        &end_controls,
+                        degree,
+                        derivative_order,
+                        false,
+                        interval,
+                    )?
+                    .x;
+                    *fit_point_tensor_entry_mut(
+                        &mut basis_end_at_end,
+                        span_index,
+                        slot - 1,
+                        q_index,
+                    )? = framed_global_endpoint_derivative(
+                        &end_controls,
+                        degree,
+                        derivative_order,
+                        true,
+                        interval,
+                    )?
+                    .x;
+                }
+            }
+        }
+
+        for joint_index in 1..points.len() - 1 {
+            let previous_span = joint_index - 1;
+            let next_span = joint_index;
+            for (q_index, _) in continuity_orders.iter().enumerate() {
+                let equation = (joint_index - 1) * continuity_orders.len() + q_index;
+                let left = base_right
+                    .get(previous_span)
+                    .and_then(|row| row.get(q_index))
+                    .copied()
+                    .ok_or_else(|| {
+                        SolidError::invalid_input(
+                            OP,
+                            "fit-point left continuity derivative is missing",
+                        )
+                    })?;
+                let right = base_left
+                    .get(next_span)
+                    .and_then(|row| row.get(q_index))
+                    .copied()
+                    .ok_or_else(|| {
+                        SolidError::invalid_input(
+                            OP,
+                            "fit-point right continuity derivative is missing",
+                        )
+                    })?;
+                let rhs = right_hand_side.get_mut(equation).ok_or_else(|| {
+                    SolidError::invalid_input(OP, "fit-point continuity right-hand side is missing")
+                })?;
+                *rhs = [right.x - left.x, right.y - left.y];
+                for slot in 1..m {
+                    let previous_start_coefficient = fit_point_tensor_value(
+                        &basis_start_at_end,
+                        previous_span,
+                        slot - 1,
+                        q_index,
+                    )?;
+                    let previous_end_coefficient = fit_point_tensor_value(
+                        &basis_end_at_end,
+                        previous_span,
+                        slot - 1,
+                        q_index,
+                    )?;
+                    let next_start_coefficient = fit_point_tensor_value(
+                        &basis_start_at_start,
+                        next_span,
+                        slot - 1,
+                        q_index,
+                    )?;
+                    let next_end_coefficient =
+                        fit_point_tensor_value(&basis_end_at_start, next_span, slot - 1, q_index)?;
+                    let left_variable = (joint_index - 1) * (m - 1) + slot - 1;
+                    let joint_variable = joint_index * (m - 1) + slot - 1;
+                    let next_variable = (joint_index + 1) * (m - 1) + slot - 1;
+                    *fit_point_matrix_entry_mut(&mut matrix, equation, left_variable)? +=
+                        previous_start_coefficient;
+                    *fit_point_matrix_entry_mut(&mut matrix, equation, joint_variable)? +=
+                        previous_end_coefficient - next_start_coefficient;
+                    *fit_point_matrix_entry_mut(&mut matrix, equation, next_variable)? -=
+                        next_end_coefficient;
+                }
+            }
+        }
+    }
+
+    let mut normalized_matrix = Vec::with_capacity(equation_count);
+    let mut normalized_rhs_x = Vec::with_capacity(equation_count);
+    let mut normalized_rhs_y = Vec::with_capacity(equation_count);
+    for (row, rhs) in matrix.iter().zip(right_hand_side) {
+        let norm = row
+            .iter()
+            .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+        let [rhs_x, rhs_y] = rhs;
+        if norm == 0.0 {
+            if rhs_x.abs().max(rhs_y.abs()) > 1e-10 {
+                return bad("the requested spline continuity cannot be met with bounded handles");
+            }
+            continue;
+        }
+        let mut normalized = Vec::with_capacity(row.len());
+        for value in row {
+            normalized.push(*value / norm);
+        }
+        let x = rhs_x / norm;
+        let y = rhs_y / norm;
+        if normalized.iter().any(|value| !value.is_finite()) || !x.is_finite() || !y.is_finite() {
+            return bad("the continuity handle system is outside the numeric range");
+        }
+        normalized_matrix.push(normalized);
+        normalized_rhs_x.push(x);
+        normalized_rhs_y.push(y);
+    }
+
+    let mut x_bounds = Vec::with_capacity(variable_count);
+    let mut y_bounds = Vec::with_capacity(variable_count);
+    let mut old_targets = Vec::new();
+    let mut seed_targets = Vec::with_capacity(variable_count);
+    for (row_index, ((fit, seed_row), locked_row)) in points
+        .iter()
+        .copied()
+        .zip(seeded_handle_tips)
+        .zip(locked_higher_handles)
+        .enumerate()
+    {
+        let old_row = old_handle_tips.get(row_index).ok_or_else(|| {
+            SolidError::invalid_input(OP, "old fit-point derivative row is missing")
+        })?;
+        for (slot, seed) in seed_row.iter().copied().enumerate().skip(1) {
+            let variable = row_index * (m - 1) + slot - 1;
+            let seed_offset = (seed - fit) / scale;
+            if !finite(seed_offset) {
+                return bad("a seeded derivative handle is outside the numeric range");
+            }
+            seed_targets.push(seed_offset);
+            let was_existing = slot < old_order;
+            let target = if was_existing {
+                let old_tip = old_row.get(slot).copied().ok_or_else(|| {
+                    SolidError::invalid_input(OP, "old fit-point derivative slot is missing")
+                })?;
+                Some((old_tip - fit) / scale)
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                if !finite(target) {
+                    return bad("an old derivative handle is outside the numeric range");
+                }
+                old_targets.push((variable, target));
+            }
+            let locked = locked_row.get(slot).copied().ok_or_else(|| {
+                SolidError::invalid_input(OP, "fit-point handle lock row is incomplete")
+            })?;
+            let value = if locked {
+                target.ok_or_else(|| {
+                    SolidError::invalid_input(OP, "a new derivative handle cannot be locked")
+                })?
+            } else {
+                Vec2::ZERO
+            };
+            if locked {
+                x_bounds.push((value.x, value.x));
+                y_bounds.push((value.y, value.y));
+            } else {
+                let limit = 20.0 * largest_old_coordinate / scale;
+                x_bounds.push((-limit, limit));
+                y_bounds.push((-limit, limit));
+            }
+        }
+    }
+
+    let solved_x = solve_handle_axis_l1(
+        &normalized_matrix,
+        &normalized_rhs_x,
+        &x_bounds,
+        &old_targets,
+        &seed_targets,
+        0,
+    )?;
+    let solved_y = solve_handle_axis_l1(
+        &normalized_matrix,
+        &normalized_rhs_y,
+        &y_bounds,
+        &old_targets,
+        &seed_targets,
+        1,
+    )?;
+
+    let mut resolved = seeded_handle_tips.to_vec();
+    for (row_index, (fit, row)) in points.iter().copied().zip(&mut resolved).enumerate() {
+        for (slot, tip) in row.iter_mut().enumerate().skip(1) {
+            let variable = row_index * (m - 1) + slot - 1;
+            let x = solved_x.get(variable).copied().ok_or_else(|| {
+                SolidError::invalid_input(OP, "optimized x handle coordinate is missing")
+            })?;
+            let y = solved_y.get(variable).copied().ok_or_else(|| {
+                SolidError::invalid_input(OP, "optimized y handle coordinate is missing")
+            })?;
+            let offset = Vec2::new(x * scale, y * scale);
+            if !finite(offset)
+                || offset.x.abs() > 20.0 * largest_old_coordinate + 256.0 * f64::EPSILON * scale
+                || offset.y.abs() > 20.0 * largest_old_coordinate + 256.0 * f64::EPSILON * scale
+            {
+                return bad("the optimized derivative handle exceeds its coordinate bound");
+            }
+            *tip = fit + offset;
+            if !bounded(*tip) {
+                return bad("the optimized derivative handle is outside the supported range");
+            }
+        }
+    }
+
+    let (_, fitted_tips) = fit_point_spline_beziers_with_parameters(
+        points, &resolved, degree, continuity, parameters,
+    )?;
+    let tolerance = scale * 2e-7
+        + points.iter().fold(0.0_f64, |largest, point| {
+            largest.max(point.x.abs()).max(point.y.abs())
+        }) * 256.0
+            * f64::EPSILON;
+    let largest_resolved_mismatch = resolved
+        .iter()
+        .zip(&fitted_tips)
+        .flat_map(|(expected, actual)| {
+            expected
+                .iter()
+                .zip(actual)
+                .map(|(expected, actual)| expected.distance(*actual))
+        })
+        .fold(0.0_f64, f64::max);
+    if largest_resolved_mismatch > tolerance {
+        return bad("the optimized handles do not satisfy the requested spline continuity");
+    }
+    Ok(resolved)
+}
+
+fn solve_handle_axis_l1(
+    equations: &[Vec<f64>],
+    right_hand_side: &[f64],
+    bounds: &[(f64, f64)],
+    old_targets: &[(usize, Vec2)],
+    seed_targets: &[Vec2],
+    axis: usize,
+) -> Result<Vec<f64>> {
+    let first = solve_handle_axis_lp(
+        equations,
+        right_hand_side,
+        bounds,
+        old_targets,
+        None,
+        axis,
+        seed_targets,
+    )?;
+    let second = solve_handle_axis_lp(
+        equations,
+        right_hand_side,
+        bounds,
+        old_targets,
+        Some(first.1),
+        axis,
+        seed_targets,
+    )?;
+    Ok(second.0)
+}
+
+fn solve_handle_axis_lp(
+    equations: &[Vec<f64>],
+    right_hand_side: &[f64],
+    bounds: &[(f64, f64)],
+    old_targets: &[(usize, Vec2)],
+    primary_limit: Option<f64>,
+    axis: usize,
+    seed_targets: &[Vec2],
+) -> Result<(Vec<f64>, f64)> {
+    if equations.len() != right_hand_side.len() || bounds.len() != seed_targets.len() {
+        return bad("the continuity handle optimization system is incomplete");
+    }
+    let mut problem = Problem::new(OptimizationDirection::Minimize);
+    let variables: Vec<Variable> = bounds
+        .iter()
+        .map(|&(min, max)| problem.add_var(0.0, (min, max)))
+        .collect();
+    for (equation, rhs) in equations.iter().zip(right_hand_side) {
+        if equation.len() != variables.len() {
+            return bad("the continuity handle equation has an invalid width");
+        }
+        problem.add_constraint(
+            variables
+                .iter()
+                .copied()
+                .zip(equation.iter().copied())
+                .filter(|(_, coefficient)| *coefficient != 0.0),
+            ComparisonOp::Eq,
+            *rhs,
+        );
+    }
+
+    let mut old_errors = Vec::with_capacity(old_targets.len());
+    for &(index, target) in old_targets {
+        let variable = variables
+            .get(index)
+            .copied()
+            .ok_or_else(|| SolidError::invalid_input(OP, "an old handle variable is missing"))?;
+        let target = if axis == 0 { target.x } else { target.y };
+        let error = problem.add_var(
+            if primary_limit.is_none() { 1.0 } else { 0.0 },
+            (0.0, f64::INFINITY),
+        );
+        problem.add_constraint([(variable, 1.0), (error, -1.0)], ComparisonOp::Le, target);
+        problem.add_constraint([(variable, -1.0), (error, -1.0)], ComparisonOp::Le, -target);
+        old_errors.push(error);
+    }
+    if let Some(limit) = primary_limit {
+        if !old_errors.is_empty() {
+            problem.add_constraint(
+                old_errors.iter().copied().map(|variable| (variable, 1.0)),
+                ComparisonOp::Le,
+                limit + 1e-8,
+            );
+        }
+        for (index, seed) in seed_targets.iter().enumerate() {
+            let variable = variables.get(index).copied().ok_or_else(|| {
+                SolidError::invalid_input(OP, "a seeded handle variable is missing")
+            })?;
+            let target = if axis == 0 { seed.x } else { seed.y };
+            let error = problem.add_var(1.0, (0.0, f64::INFINITY));
+            problem.add_constraint([(variable, 1.0), (error, -1.0)], ComparisonOp::Le, target);
+            problem.add_constraint([(variable, -1.0), (error, -1.0)], ComparisonOp::Le, -target);
+        }
+    }
+
+    let outcome = problem.solve().map_err(|_| {
+        SolidError::invalid_input(OP, "the continuity-constrained handle optimization failed")
+    })?;
+    let solution = match outcome {
+        SolveOutcome::Solution(solution) if solution.status() == SolutionStatus::Optimal => {
+            solution
+        }
+        SolveOutcome::Solution(_) | SolveOutcome::Interrupted(_) => {
+            return bad("the continuity-constrained handle optimization did not reach an optimum");
+        }
+    };
+    let values = variables
+        .iter()
+        .map(|variable| solution.var_value(*variable))
+        .collect();
+    let objective = solution.objective();
+    Ok((values, objective))
+}
+
 fn continuity_blocks(
     degree: usize,
     continuity: usize,
@@ -1824,8 +2433,9 @@ fn solve_block_tridiagonal(
 #[cfg(test)]
 mod tests {
     use super::{
-        endpoint_derivative, fit_point_spline_beziers_with_parameters, global_endpoint_derivative,
-        handle_derivative, max_component,
+        endpoint_derivative, fit_point_spline_beziers_with_parameters,
+        fit_point_spline_min_l1_handles, global_endpoint_derivative, handle_derivative,
+        max_component,
     };
     use crate::math::Vec2;
 
@@ -1878,6 +2488,85 @@ mod tests {
         assert!(
             fit_point_spline_beziers_with_parameters(&points, &tips, 3, 2, &parameters).is_err(),
             "the fitter must not accept an inconsistent C2 solution when its true global derivative is unrepresentable"
+        );
+    }
+
+    #[test]
+    fn degree_increase_optimizes_higher_handles_inside_the_bound_and_keeps_tangents() {
+        let points = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 2.0),
+            Vec2::new(2.0, -1.0),
+            Vec2::new(4.0, 1.0),
+        ];
+        let old_tips: Vec<Vec<Vec2>> = points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| {
+                vec![
+                    *point + Vec2::new(0.2 + index as f64 * 0.03, -0.1),
+                    *point + Vec2::new(4.0 - index as f64 * 0.5, 3.0 + index as f64 * 0.2),
+                    *point + Vec2::new(-5.0 + index as f64 * 0.3, 7.0 - index as f64 * 0.4),
+                ]
+            })
+            .collect();
+        let mut seeded: Vec<Vec<Vec2>> = old_tips
+            .iter()
+            .zip(points)
+            .map(|(row, point)| vec![row[0], row[1], row[2], point])
+            .collect();
+        let locked = vec![vec![false; 4]; points.len()];
+        let first =
+            fit_point_spline_min_l1_handles(&points, &old_tips, &seeded, &locked, 9, 7, &[])
+                .unwrap();
+        let largest_old_coordinate = old_tips
+            .iter()
+            .zip(points)
+            .flat_map(|(row, point)| {
+                row.iter()
+                    .map(move |tip| (tip.x - point.x).abs().max((tip.y - point.y).abs()))
+            })
+            .fold(0.0_f64, f64::max);
+        for (point_index, row) in first.iter().enumerate() {
+            assert_eq!(
+                row[0], old_tips[point_index][0],
+                "degree changes preserve the tangent tip"
+            );
+            for tip in row {
+                assert!(
+                    (tip.x - points[point_index].x).abs() <= 20.0 * largest_old_coordinate + 1e-10
+                );
+                assert!(
+                    (tip.y - points[point_index].y).abs() <= 20.0 * largest_old_coordinate + 1e-10
+                );
+            }
+        }
+        let (_, resolved) =
+            fit_point_spline_beziers_with_parameters(&points, &first, 9, 7, &[]).unwrap();
+        for (actual, expected) in resolved.iter().flatten().zip(first.iter().flatten()) {
+            assert!(actual.distance(*expected) < 1e-6);
+        }
+
+        for (index, point) in points.iter().copied().enumerate() {
+            seeded[index][3] = point + Vec2::new(0.1 * (index as f64 + 1.0), -0.08);
+        }
+        let second =
+            fit_point_spline_min_l1_handles(&points, &old_tips, &seeded, &locked, 9, 7, &[])
+                .unwrap();
+        let old_l1 = |tips: &[Vec<Vec2>]| {
+            tips.iter()
+                .zip(&old_tips)
+                .flat_map(|(actual, old)| actual.iter().skip(1).zip(old.iter().skip(1)))
+                .map(|(actual, old)| (actual.x - old.x).abs() + (actual.y - old.y).abs())
+                .sum::<f64>()
+        };
+        assert!(
+            old_l1(&first) > 1e-5,
+            "the test data requires changing existing higher-order handles"
+        );
+        assert!(
+            (old_l1(&first) - old_l1(&second)).abs() < 1e-6,
+            "new-handle tie breaking does not worsen the old-handle L1 optimum"
         );
     }
 
@@ -1964,7 +2653,9 @@ mod tests {
         );
         assert!(
             max_component(moved_left.1 - moved_right.1)
-                <= left_acceleration_roundoff + right_acceleration_roundoff + expected_acceleration_roundoff,
+                <= left_acceleration_roundoff
+                    + right_acceleration_roundoff
+                    + expected_acceleration_roundoff,
             "translated cubic joint second derivatives differ beyond control-storage rounding: left {:?}, right {:?}",
             moved_left.1,
             moved_right.1,

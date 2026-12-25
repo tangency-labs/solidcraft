@@ -2042,7 +2042,7 @@ pub(crate) fn preview_curve(
                         control: !matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.fit_point_5"),
                         degree: match t.cmd {
                             "sketch.spline.control_point" => t.spline_degree,
-                            "sketch.spline.control_point_5" | "sketch.spline.fit_point_5" => 5,
+                            "sketch.spline.control_point_5" => 5,
                             _ => 3,
                         },
                         periodic,
@@ -2052,6 +2052,13 @@ pub(crate) fn preview_curve(
                     None,
                 )
                 .ok()?;
+            if t.cmd == "sketch.spline.fit_point_5" {
+                // The committed command starts from the existing cubic fit and converts it to a
+                // polynomial quintic. Preview that same degree increase so its natural handles
+                // and the curve they define match the command's result.
+                sk.convert_cubic_fit_point_spline_to_polynomial(curve).ok()?;
+                sk.change_fit_point_spline_degree(&[curve], 5).ok()?;
+            }
             if t.cmd == "sketch.spline.fit_point_5" && t.spline_tips.iter().any(Option::is_some) {
                 let handles = match &sk.curves.get(curve)?.kind {
                     CurveKind::Spline { handles, .. } => handles.clone(),

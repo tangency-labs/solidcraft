@@ -272,6 +272,28 @@ impl Curves for Solidcore {
         fit_projection::fit_point_spline_beziers_with_parameters(points, handle_tips, degree, continuity, parameters).map_err(refused)
     }
 
+    fn fit_point_spline_min_l1_handles(
+        &self,
+        points: &[Vec2],
+        old_handle_tips: &[Vec<Vec2>],
+        seeded_handle_tips: &[Vec<Vec2>],
+        locked_higher_handles: &[Vec<bool>],
+        degree: usize,
+        continuity: usize,
+        parameters: &[f64],
+    ) -> Result<Vec<Vec<Vec2>>, CurveRefused> {
+        fit_projection::fit_point_spline_min_l1_handles(
+            points,
+            old_handle_tips,
+            seeded_handle_tips,
+            locked_higher_handles,
+            degree,
+            continuity,
+            parameters,
+        )
+        .map_err(refused)
+    }
+
     fn fit_point_spline_endpoint_derivatives(&self, point: Vec2, handle_tips: &[Vec2], at_final_point: bool) -> Result<Vec<Vec2>, CurveRefused> {
         fit_projection::fit_point_spline_endpoint_derivatives(point, handle_tips, at_final_point).map_err(refused)
     }

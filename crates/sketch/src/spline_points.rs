@@ -395,6 +395,14 @@ impl Sketch {
             let parameters =
                 candidate.fit_point_parameters(curve_index).ok_or_else(|| SketchError::Invalid("the spline parameter values are invalid".into()))?;
             let new_order = usize::from(degree.saturating_sub(1)) / 2;
+            let old_handle_tips: Vec<Vec<Vec2>> = handles
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|handle| candidate.point(*handle).ok_or_else(|| SketchError::Invalid("missing spline derivative handle".into())))
+                        .collect()
+                })
+                .collect::<Result<_>>()?;
             let current_diff = candidate.curves.get(curve_index).map_or(0, |curve| curve.spline_differentiability());
             let degree_change = (i16::from(degree) - i16::from(old_degree)) / 2;
             let minimum_diff = degree.saturating_sub(1) / 2;
@@ -402,12 +410,20 @@ impl Sketch {
             let next_diff = u8::try_from((i16::from(current_diff) + degree_change).clamp(i16::from(minimum_diff), i16::from(maximum_diff)))
                 .map_err(|_| SketchError::Invalid("unsupported spline differentiability".into()))?;
             let mut rows = Vec::with_capacity(points.len());
+            let mut locked_higher_handles = vec![vec![false; new_order]; points.len()];
             for (row_index, old_row) in handles.iter().enumerate() {
                 let fit_id = *points.get(row_index).ok_or_else(|| SketchError::Invalid("incomplete spline derivative rows".into()))?;
                 let fit = candidate.point(fit_id).ok_or_else(|| SketchError::Invalid("missing fit point".into()))?;
                 let mut row = Vec::with_capacity(new_order);
                 for slot in 0..new_order {
                     if let Some(&handle) = old_row.get(slot) {
+                        let locked = candidate.points.get(handle).is_some_and(|point| point.fixed || point.link.is_some())
+                            || candidate.constraints.iter().any(|constraint| constraint.kind.refers_to_point(handle));
+                        if slot > 0
+                            && let Some(value) = locked_higher_handles.get_mut(row_index).and_then(|row| row.get_mut(slot))
+                        {
+                            *value = locked;
+                        }
                         row.push(handle);
                     } else {
                         let order = slot + 1;
@@ -444,6 +460,39 @@ impl Sketch {
                 }
                 removed.extend(old_row.iter().skip(new_order).copied());
                 rows.push(row);
+            }
+            if degree > old_degree {
+                let fit_points: Vec<Vec2> = points
+                    .iter()
+                    .map(|point| candidate.point(*point).ok_or_else(|| SketchError::Invalid("missing fit point".into())))
+                    .collect::<Result<_>>()?;
+                let seeded_tips: Vec<Vec<Vec2>> = rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|handle| candidate.point(*handle).ok_or_else(|| SketchError::Invalid("missing spline derivative handle".into())))
+                            .collect()
+                    })
+                    .collect::<Result<_>>()?;
+                let optimized = solidcraft_kernel::curves::fit_point_spline_min_l1_handles(
+                    &fit_points,
+                    &old_handle_tips,
+                    &seeded_tips,
+                    &locked_higher_handles,
+                    usize::from(degree),
+                    usize::from(next_diff),
+                    &parameters,
+                )
+                .map_err(|error| SketchError::Invalid(error.to_string()))?;
+                for (row, tips) in rows.iter().zip(optimized) {
+                    for (slot, tip) in tips.into_iter().enumerate().skip(1) {
+                        let handle = *row.get(slot).ok_or_else(|| SketchError::Invalid("optimized spline derivative slot is missing".into()))?;
+                        let Some(point) = candidate.points.get_mut(handle) else {
+                            return Err(SketchError::Invalid("optimized spline derivative point is missing".into()));
+                        };
+                        point.pos = tip;
+                    }
+                }
             }
             for point in &removed {
                 if candidate.points.get(*point).is_some_and(|point| point.fixed || point.link.is_some())
@@ -1832,6 +1881,60 @@ mod tests {
             _ => panic!("fit-point spline"),
         };
         (sketch, curve, fit, handle)
+    }
+
+    #[test]
+    fn increasing_polynomial_fit_spline_degree_keeps_fit_points_and_tangents_and_bounds_higher_handles() {
+        let mut sketch = Sketch::new();
+        let fit =
+            [v(0.0, 0.0), v(2.0, 3.0), v(5.0, -1.0), v(8.0, 2.0)].into_iter().map(|point| sketch.add_point(point, None).unwrap()).collect::<Vec<_>>();
+        let curve = sketch
+            .add_curve(CurveKind::Spline { pts: fit.clone(), control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, None)
+            .unwrap();
+        sketch.curves[curve].fit_parameters = Some(vec![0.0, 1.0, 2.0, 3.0]);
+        sketch.curves[curve].differentiability = Some(4);
+        sketch.add_spline_handles(curve).unwrap();
+        sketch.refresh_spline_derivative_cache().unwrap();
+
+        let old_rows = match &sketch.curves[curve].kind {
+            CurveKind::Spline { handles, .. } => handles.clone(),
+            _ => panic!("polynomial fit-point spline"),
+        };
+        let old_fit: Vec<Vec2> = fit.iter().map(|point| sketch.point(*point).unwrap()).collect();
+        let old_tangents: Vec<Vec2> = old_rows.iter().map(|row| sketch.point(row[0]).unwrap()).collect();
+        let mut largest_old_coordinate: f64 = 0.0;
+        for (row, point) in old_rows.iter().zip(&old_fit) {
+            for handle in row {
+                let offset = sketch.point(*handle).unwrap() - *point;
+                largest_old_coordinate = largest_old_coordinate.max(offset.x.abs()).max(offset.y.abs());
+            }
+        }
+
+        sketch.change_fit_point_spline_degree(&[curve], 7).unwrap();
+
+        let curve_data = &sketch.curves[curve];
+        assert_eq!(curve_data.spline_differentiability(), 5);
+        let new_rows = match &curve_data.kind {
+            CurveKind::Spline { degree: 7, handles, .. } => handles,
+            _ => panic!("degree-seven polynomial fit-point spline"),
+        };
+        for (index, point) in fit.iter().enumerate() {
+            assert_eq!(sketch.point(*point), Some(old_fit[index]), "fit points are preserved");
+            assert_eq!(sketch.point(new_rows[index][0]), Some(old_tangents[index]), "tangent handles are preserved");
+            for handle in new_rows[index].iter().skip(1) {
+                let offset = sketch.point(*handle).unwrap() - old_fit[index];
+                assert!(offset.x.abs() <= 20.0 * largest_old_coordinate + 1e-9);
+                assert!(offset.y.abs() <= 20.0 * largest_old_coordinate + 1e-9);
+            }
+        }
+        let segments = sketch.exact_segs(curve).unwrap();
+        for pair in segments.windows(2) {
+            let left = segment_derivatives(&pair[0], 5, true, 1.0).unwrap();
+            let right = segment_derivatives(&pair[1], 5, false, 1.0).unwrap();
+            for order in 0..5 {
+                assert!(left[order].dist(right[order]) < 1e-5, "degree change preserves C5 continuity through derivative {}", order + 1);
+            }
+        }
     }
 
     #[test]
