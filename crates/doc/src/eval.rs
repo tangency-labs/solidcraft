@@ -32262,7 +32262,10 @@ fn piece_number(name: &str, base: &str) -> Option<usize> {
 /// off a body are numbered from 1 on, in the order they were cut off, which need not be the order
 /// the model lists them in (#38720), while a body's copies are numbered from 2 on. So a 1 is a
 /// piece's number, and so are numbers no higher than there are names stored for the body's pieces
-/// (the 1 may have been renamed): as many copies would reach one more.
+/// (the 1 may have been renamed): as many copies would reach one more. A renamed copy among them
+/// would not: `Post`, `Post (2)`, `Chip` are three copies, or one with its two pieces. With one name
+/// stored for each copy they are the copies', unless the body they are numbered after is itself
+/// numbered as a copy (`Plate (3)`, `Plate (3) (2)`), as no copies are.
 /// `outside`: the names of the bodies the feature did not make.
 fn names_stored_after_split(body_names: &[String], made: &[(String, Option<String>)], outside: &[&str]) -> bool {
     let stored = |k: usize| body_names.get(k).map(|n| n.trim()).filter(|n| !n.is_empty());
@@ -32284,7 +32287,9 @@ fn names_stored_after_split(body_names: &[String], made: &[(String, Option<Strin
         *named += 1;
         *highest = number.max(*highest);
     }
-    pieces.values().any(|(named, highest)| (1..=*named).contains(highest))
+    let one_name_a_copy = body_names.len() == made.iter().filter(|(_, from)| from.is_none()).count();
+    let is_copy = |k: usize| stored(k).is_some_and(|name| outside.iter().any(|source| piece_number(name, source).is_some()));
+    pieces.iter().any(|(parent, (named, highest))| (1..=*named).contains(highest) && (!one_name_a_copy || is_copy(*parent)))
         || body_names.len() == made.len() && pieces.values().all(|(_, highest)| *highest == 0)
 }
 
@@ -43037,11 +43042,11 @@ mod body_name_tests {
     }
 
     /// Which stored names are those of a pattern's copies and their pieces, and which are older than
-    /// the cuts that split the copies: `X` and `Y` are copies of `Plate`, each split by two cuts, and
+    /// the cuts that split the copies: `X`, `Y` and `Z` are copies of `Plate`, each split by two cuts, and
     /// the model lists the piece of the second cut first (#38720).
     #[test]
     fn stored_names_of_split_copies_are_told_from_those_of_copies_alone() {
-        let made: Vec<(String, Option<String>)> = ["X", "Y"]
+        let made: Vec<(String, Option<String>)> = ["X", "Y", "Z"]
             .into_iter()
             .flat_map(|copy| {
                 [(copy.to_string(), None), (format!("{copy} (2)"), Some(copy.to_string())), (format!("{copy} (1)"), Some(copy.to_string()))]
@@ -43058,6 +43063,8 @@ mod body_name_tests {
         assert!(!after_split(&["Plate (2)", "Plate (3)", "Plate (4)"]));
         assert!(!after_split(&["Post", "Post (2)"]));
         assert!(!after_split(&["Post", "Post (2)", "Post (3)"]));
+        // The third of them is renamed.
+        assert!(!after_split(&["Post", "Post (2)", "Chip"]));
         // A copy of the second body it copies, `Plate`, among the names.
         assert!(!after_split(&["Post", "Post (2)", "Plate (2)"]));
     }
