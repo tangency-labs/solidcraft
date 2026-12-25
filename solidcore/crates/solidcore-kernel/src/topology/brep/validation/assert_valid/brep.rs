@@ -16,7 +16,8 @@
 //! only when fixing); `AssertValid` drops its maxima (upstream only prints them in a
 //! warning, which is omitted). `pOptMaxEdgeFaceGap` (always 0 upstream, see the pass)
 //! and the unused outputs are not returned. Not upstream (WR-679): the update grows a
-//! vertex past half its tolerance, not the whole. Edge-use marks are a local set.
+//! vertex past half its tolerance, not the whole, and a check allows that half the rounding
+//! of measuring the gap again ([`checked_half`]). Edge-use marks are a local set.
 //! `CollectRegions`' linear stack and result searches use companion sets (same order).
 //! `AssertValid` does not run `ContainsCoincidentTopology`, which is not ported: upstream
 //! folds in a result that is always true and leaves its report (test 15) commented out, so
@@ -286,6 +287,21 @@ pub(super) fn edge_tolerances(
         validate_and_update_body(k, b, &mut cx.rep, true, None, Some(&only), net_gaps)
     })
     .map(|(ok, _)| ok)
+}
+
+/// (not upstream) The gap a check takes at a vertex at `p` with tolerance `tolerance`: half of it
+/// (WR-679), and the rounding of measuring the gap again.
+///
+/// The update leaves a vertex at exactly twice the gap it measured, so nothing is left between
+/// the two. The same gap comes out some roundings of a coordinate wider once the body has moved,
+/// or an edge has been split and its end is evaluated on another curve, and that is no fault of
+/// the body. The rounding is the one [`crate::topology::vertex::cover_ends_and_faces`] gives a
+/// vertex it grows, 64 roundings of the coordinates' size (here with 1 added, for a vertex near
+/// the origin whose curves are not). It is never more than the other half, so no gap past the
+/// whole tolerance, upstream's own limit, is taken however far out the vertex lies.
+fn checked_half(tolerance: f64, p: Point3) -> f64 {
+    let half = tolerance / 2.0;
+    half + (crate::nurbs::math::gamma(64) * (1.0 + p.max_dimension())).min(half)
 }
 
 /// The outputs of `SmBrep::ValidateAndUpdateTolerances` (see
@@ -787,7 +803,17 @@ fn validate_and_update_body(
     // Not upstream (WR-679): a gap is bad past half the vertex tolerance, as the report
     // below checks them; upstream takes the whole tolerance, so it reports gaps between
     // the two as bad and never fixes them.
-    let bad_vertex_gap = |gap: Option<f64>, tol: f64| gap.is_some_and(|g| g > tol / 2.0);
+    // A check takes the rounding of measuring the gap again as well ([`checked_half`]); an
+    // update doesn't, so the tolerances it sets are what they were.
+    let bad_vertex_gap = |gap: Option<f64>, half: f64| gap.is_some_and(|g| g > half);
+    let half_of = |b: &Brep, v: VertexId| -> Result<f64> {
+        let v = b.vertex(v)?;
+        Ok(if validate_only {
+            checked_half(v.tolerance, v.point)
+        } else {
+            v.tolerance / 2.0
+        })
+    };
 
     // the marked edge uses (an unlocked mark): flat arena mask + overflow set
     let mut marked = MarkedEdgeuses::new(b);
@@ -964,8 +990,8 @@ fn validate_and_update_body(
                 (start_v, start_edge, start_face),
                 (end_v, end_edge, end_face),
             ] {
-                let tol = b.vertex(v)?.tolerance;
-                if bad_vertex_gap(edge_gap, tol) || bad_vertex_gap(face_gap, tol) {
+                let half = half_of(b, v)?;
+                if bad_vertex_gap(edge_gap, half) || bad_vertex_gap(face_gap, half) {
                     out.violated_or_updated = true;
                     grew_or_violated = true;
                     if !validate_only {
@@ -990,14 +1016,15 @@ fn validate_and_update_body(
             let face_tol = crate::topology::face::p2::tolerance(b, f)?;
             let start_tol = b.vertex(start_v)?.tolerance;
             let end_tol = b.vertex(end_v)?.tolerance;
+            let (start_half, end_half) = (half_of(b, start_v)?, half_of(b, end_v)?);
             let gaps = [
-                (0, start_edge, start_tol),
-                (1, start_face, start_tol),
-                (2, end_edge, end_tol),
-                (3, end_face, end_tol),
+                (0, start_edge, start_tol, start_half),
+                (1, start_face, start_tol, start_half),
+                (2, end_edge, end_tol, end_half),
+                (3, end_face, end_tol, end_half),
             ];
-            for (index, gap, tol) in gaps {
-                let mut ok = !need || gap.is_none_or(|g| g <= tol / 2.0);
+            for (index, gap, tol, half) in gaps {
+                let mut ok = !need || gap.is_none_or(|g| g <= half);
                 if !ok && rep.stitched {
                     // the zone it spans: the incident edge's (tests 0, 2) or face's (1, 3)
                     let (v, incident) = match index {
@@ -1302,4 +1329,34 @@ fn sub_topology(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
         rtn &= vertex::vertex(k, b, cx, v)?;
     }
     Ok(rtn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2⁻⁵², the spacing of the numbers from 1 to 2.
+    const STEP: f64 = f64::EPSILON;
+
+    /// By hand, for a vertex whose largest coordinate is 1 and a tolerance of 2⁻¹⁶: half is
+    /// 2⁻¹⁷, and 64 roundings (2⁻⁵³ each) of 1 + 1 are 64 steps of 2⁻⁵² and 5e-13 of a step
+    /// more. So a gap 64 steps past the half is taken and one 65 steps past it is not. The half
+    /// is a whole number of steps, so both gaps are exact.
+    #[test]
+    fn a_check_takes_64_roundings_past_half_the_tolerance() {
+        let half = 1.0 / 131_072.0;
+        let taken = checked_half(2.0 * half, Point3::new(-1.0, 0.5, 0.0));
+        assert!(half + 64.0 * STEP <= taken);
+        assert!(half + 65.0 * STEP > taken);
+    }
+
+    /// Where 64 roundings of the coordinates are more than half the tolerance (at 1e12 they
+    /// are 7e-3, over 5e-6), the whole tolerance is the most a check takes. No tolerance takes
+    /// no gap.
+    #[test]
+    fn a_check_never_takes_a_gap_past_the_whole_tolerance() {
+        let far = Point3::new(0.0, 1e12, 0.0);
+        assert_eq!(checked_half(1e-5, far), 1e-5);
+        assert_eq!(checked_half(0.0, far), 0.0);
+    }
 }
