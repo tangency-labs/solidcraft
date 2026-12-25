@@ -520,6 +520,11 @@ takes **Constant radius** and **Exact** fit. Its **Setback** is how far along ea
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
 
+Draft leans the faces you pick by an angle to the direction of pull, about the line where each one
+crosses the neutral plane. The angle is added to the wall's own slope: a wall that already leans 5°,
+drafted 2° more, ends at 7°. To end at a known slope, give the difference. With **Tangent** on, the
+angle is measured from the direction of pull instead.
+
 In **Modify → Draft**, turn on **Tangent** to fill an undercut under a round. Pick the curved
 face and a neutral plane that touches or cuts the part. Draft finds the reflect lines where
 the new walls meet the round at the requested slope. It extends those walls to the plane,
@@ -758,6 +763,13 @@ Scripts use `inspect.section`: a `plane` replaces the section, `add: true` adds 
 plane ids, `folder: false` and `folder: true` hide and show the Analysis folder, and `clear: true`
 removes them all. `offset` moves the cut against the plane's normal,
 so a positive offset cuts more away; `at` is a world coordinate on a named plane's axis.
+
+`inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
+from the exact faces, without showing a section or changing the one on show. For each body it
+lists the area, the perimeter and the number of separate regions, and each region's area,
+perimeter, centroid and holes. `bodies` names the bodies to measure; without it, every visible
+body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
+are listed in `unmeasured` with the reason, and are not part of the total.
 
 A design can keep several named sections and switch between them. In the Section Analysis
 dialog, **Saved sections** lists them: click one to show it in place of the section on show,

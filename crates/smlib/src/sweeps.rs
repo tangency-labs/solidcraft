@@ -44,7 +44,7 @@ pub enum DraftCorner {
 pub enum CornerRefusal {
     /// The continued curves do not meet (two parallel lines, two circles that part).
     Apart,
-    /// A wall closes before the far end: its neighbours meet across it, or its arc shrinks to its
+    /// A wall closes before or at the far end: its neighbours meet across it, or its arc shrinks to its
     /// centre.
     WallCloses,
     /// A curve there is neither a line nor an arc: its wall has no exact continuation.
@@ -289,6 +289,38 @@ impl Brep {
         tolerance: f64,
     ) -> Result<Vec<(Curve, [f64; 2])>> {
         core::sweep::project_curves(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
+    }
+
+    /// [`Brep::project_curves`], each curve with the parameters inside its interval, in order,
+    /// where it turns back at the outline of the face's surface seen along `direction`: between
+    /// two of them it lies on the near side of the face or on the far one.
+    #[allow(clippy::type_complexity)]
+    pub fn project_curves_with_turns(
+        &self,
+        face_point: [f64; 3],
+        pick_tolerance: f64,
+        curves: &[Curve],
+        direction: [f64; 3],
+        tolerance: f64,
+    ) -> Result<Vec<(Curve, [f64; 2], Vec<f64>)>> {
+        core::sweep::project_curves_with_turns(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
+    }
+
+    /// [`Brep::project_curves`] with each piece on the face continued past the face's edges on
+    /// the face's surface extended, untrimmed, until the curve ends or the projection turns
+    /// round the surface's outline: per piece, the face's curves, their continuation (`None`
+    /// where it cannot be made) and whether the continuation stops short of the curve's end at
+    /// the extension's limit. None on the face is [`Error::Empty`].
+    #[allow(clippy::type_complexity)]
+    pub fn project_curves_past_face(
+        &self,
+        face_point: [f64; 3],
+        pick_tolerance: f64,
+        curves: &[Curve],
+        direction: [f64; 3],
+        tolerance: f64,
+    ) -> Result<Vec<(Vec<(Curve, [f64; 2])>, Option<(Curve, [f64; 2])>, bool)>> {
+        core::sweep::project_curves_past_face(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
     }
 
     /// The section of the face nearest `face_point` by the plane through `plane_point` square to
