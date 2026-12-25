@@ -200,7 +200,164 @@ fn an_overflow_past_a_cylindrical_end_builds_at_its_named_size() {
     assert_one_sound_solid(&mut k, &mut b, want, bound / want);
 }
 
+// ---- an overflow the crease trim cannot build ------------------------------------------
+
+/// A 40 x 3 x 10 slab joined at its end x = 40 by a vertical cylinder of radius 4 about
+/// (40, 1.5), wider than the slab: the slab's top is a strip 3 wide that ends on the
+/// cylinder. #10843: a round of the front top edge wider than that strip runs past the
+/// strip's far edge (a cliff overflow) into the cylinder, which the crease trim does not
+/// build.
+fn slab_into_a_drum(k: &mut Kernel) -> Brep {
+    let slab = create_box(k, Point3::ZERO, 40.0, 3.0, 10.0).unwrap();
+    let drum = create_cylinder(k, Point3::new(40.0, 1.5, 0.0), 4.0, 10.0).unwrap();
+    boolean_union(k, slab, drum).unwrap()
+}
+
+/// Where the drum begins along the slab, at `y`: `40 - sqrt(16 - (y - 1.5)^2)`.
+fn drum_at(y: f64) -> f64 {
+    40.0 - (16.0 - (y - 1.5) * (y - 1.5)).sqrt()
+}
+
+/// The slab and drum rounded `r <= 3` along the front top edge: the slab, plus the drum's
+/// disc less the part over the slab (`x` from `drum_at(y)` to 40, `0 <= y <= 3`), 10 high,
+/// less the round's corner section (`r - sqrt(r^2 - (r - y)^2)` high at `y`) from `x = 0` to
+/// the drum.
+fn slab_into_a_drum_volume(r: f64) -> f64 {
+    let n = 4000;
+    let over_the_slab = simpson(|y| 40.0 - drum_at(y), 0.0, 3.0, n);
+    let removed = simpson(
+        |y| (r - (r * r - (r - y) * (r - y)).max(0.0).sqrt()) * drum_at(y),
+        0.0,
+        r,
+        n,
+    );
+    10.0 * (120.0 + 16.0 * PI - over_the_slab) - removed
+}
+
+const FRONT_TOP: Point3 = Point3::new(10.0, 0.0, 10.0);
+
+/// #10843: past r = 3 the round's rail on the top runs off the strip's far edge, and the
+/// crease trim refuses the piece it cannot build, a face of the round's sheet that lies on the
+/// body's boundary away from its creases (not the round's own face: the end the sheet has
+/// where the round meets the drum). The refusal names where the round beside it stays on its
+/// faces, the strip's width less the fit margin, as an overflow's refusals do
+/// (generic-blend.md §3.5). Without the size it was refused as not supported, with nothing to
+/// type in.
+#[test]
+fn an_overflow_into_a_wider_drum_names_where_the_round_stays_on_its_faces() {
+    for r in [3.1, 4.0, 5.0] {
+        let mut k = kernel();
+        let mut b = slab_into_a_drum(&mut k);
+        let want = 3.0 - margin(&k, &b, FRONT_TOP);
+        let r = blend(&mut k, &mut b, &[FRONT_TOP], r, 1);
+        assert_refused(r, NoRoomReason::RailLeavesFace, want);
+    }
+}
+
+/// The named size builds: one sound solid of the closed-form volume, within the fillet's
+/// tolerance (4e-5) over the round's section, (1 - pi/4) r^2, along the slab.
+#[test]
+fn an_overflow_into_a_wider_drum_builds_at_its_named_size() {
+    let mut k = kernel();
+    let mut b = slab_into_a_drum(&mut k);
+    let fit = 3.0 - margin(&k, &b, FRONT_TOP);
+    blend(&mut k, &mut b, &[FRONT_TOP], fit, 1).unwrap();
+    let want = slab_into_a_drum_volume(fit);
+    let bound = 40.0 * 4.0e-5 * (1.0 - PI / 4.0) * fit * fit;
+    assert_one_sound_solid(&mut k, &mut b, want, bound / want);
+}
+
+/// The slab of [`slab_into_a_drum`] joined to a drum of radius `drum` about (40, 1.5).
+fn slab_into_a_drum_of(k: &mut Kernel, drum: f64) -> Brep {
+    let slab = create_box(k, Point3::ZERO, 40.0, 3.0, 10.0).unwrap();
+    let c = create_cylinder(k, Point3::new(40.0, 1.5, 0.0), drum, 10.0).unwrap();
+    boolean_union(k, slab, c).unwrap()
+}
+
+/// [`slab_into_a_drum_volume`] for a drum of radius `drum`: the slab, plus the drum's disc
+/// less the part over the slab, 10 high, less the round's corner section from `x = 0` to the
+/// drum, which begins at `40 - sqrt(drum^2 - (y - 1.5)^2)`.
+fn slab_into_a_drum_of_volume(drum: f64, r: f64) -> f64 {
+    let n = 4000;
+    let at = |y: f64| 40.0 - (drum * drum - (y - 1.5) * (y - 1.5)).sqrt();
+    let over_the_slab = simpson(|y| 40.0 - at(y), 0.0, 3.0, n);
+    let removed = simpson(
+        |y| (r - (r * r - (r - y) * (r - y)).max(0.0).sqrt()) * at(y),
+        0.0,
+        r,
+        n,
+    );
+    10.0 * (120.0 + drum * drum * PI - over_the_slab) - removed
+}
+
+/// #10843: from a round of about 5.9 on (the drum of radius 4), and at 8 against a drum of
+/// radius 6, the corner where the round meets the drum fails before the overflow's trim
+/// ("Fillet Corner Error: Vertex Computation Failure"), which was refused with no size. The
+/// round's rail leaves the strip 3 wide at the cliff, so the refusal names where it stays on
+/// its faces, 3 less the fit margin, the size the overflow's refusals below name (the test
+/// above). Fails on the old call, which kept the corner's failure: "not refused with a size".
+#[test]
+fn an_overflow_into_a_wider_drum_whose_corner_fails_names_where_the_round_stays_on_its_faces() {
+    for (drum, r) in [
+        (3.0, 5.0),
+        (3.0, 8.0),
+        (4.0, 5.9),
+        (4.0, 6.0),
+        (4.0, 8.0),
+        (6.0, 8.0),
+    ] {
+        let mut k = kernel();
+        let mut b = slab_into_a_drum_of(&mut k, drum);
+        let want = 3.0 - margin(&k, &b, FRONT_TOP);
+        let got = blend(&mut k, &mut b, &[FRONT_TOP], r, 1);
+        assert_refused(got, NoRoomReason::RailLeavesFace, want);
+    }
+}
+
+/// The named size builds against the drum of radius 6 too: one sound solid of the
+/// closed-form volume, within the fillet's tolerance over the round's section along the
+/// slab, as [`an_overflow_into_a_wider_drum_builds_at_its_named_size`] for radius 4.
+#[test]
+fn an_overflow_into_a_drum_of_radius_6_builds_at_its_named_size() {
+    let mut k = kernel();
+    let mut b = slab_into_a_drum_of(&mut k, 6.0);
+    let fit = 3.0 - margin(&k, &b, FRONT_TOP);
+    blend(&mut k, &mut b, &[FRONT_TOP], fit, 1).unwrap();
+    let want = slab_into_a_drum_of_volume(6.0, fit);
+    let bound = 40.0 * 4.0e-5 * (1.0 - PI / 4.0) * fit * fit;
+    assert_one_sound_solid(&mut k, &mut b, want, bound / want);
+}
+
 // ---- a polygon face taken whole -------------------------------------------------------
+
+/// The slab 40 x 3 x 10 joined to a drum of radius 3, 4 or 6 at its end or, of radius 4, in its
+/// middle: every round of its front top edge up to the strip's width, 3, builds, and every
+/// larger one is refused naming that width less the fit margin, whichever of the overflow, the
+/// corner's vertex or the corner's edge on the drum fails first (#10843: none of the 36 named
+/// a size). 5.5 on the drum of radius 4 is the only one that fails at that edge.
+#[test]
+fn every_round_wider_than_a_strip_beside_a_drum_names_the_strip_s_width() {
+    for (drum, x) in [(3.0, 40.0), (4.0, 40.0), (6.0, 40.0), (4.0, 20.0)] {
+        for r in [2.5, 3.0, 3.1, 3.5, 4.0, 5.0, 5.5, 5.9, 6.0, 7.0, 8.0] {
+            let mut k = kernel();
+            let slab = create_box(&mut k, Point3::ZERO, 40.0, 3.0, 10.0).unwrap();
+            let c = create_cylinder(&mut k, Point3::new(x, 1.5, 0.0), drum, 10.0).unwrap();
+            let mut b = boolean_union(&mut k, slab, c).unwrap();
+            let want = 3.0 - margin(&k, &b, FRONT_TOP);
+            let made = blend(&mut k, &mut b, &[FRONT_TOP], r, 1);
+            let what = format!("r {r} beside a drum of {drum} at {x}");
+            if r <= 3.0 {
+                made.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(lumps(&b), 1, "{what}");
+                continue;
+            }
+            let (reason, size, kind) = refusal(made);
+            assert_eq!(reason, Some(NoRoomReason::RailLeavesFace), "{what}");
+            assert_eq!(kind, FitKind::Radius, "{what}");
+            assert!((size - want).abs() <= 1e-9, "{what}: {size}, not {want}");
+        }
+    }
+}
 
 /// The four top edges of the box `w x h x 10` (`w >= h`).
 fn top_edges(w: f64, h: f64) -> [Point3; 4] {

@@ -401,3 +401,26 @@ fn a_corner_failure_of_a_huge_round_is_too_large_and_a_reduced_one_builds() {
     assert!(radii.iter().all(|r| *r > 2.0 && *r < 10.0), "{radii:?}");
     assert!(made.validity().is_empty(), "{:?}", made.validity());
 }
+
+/// #10843: the slab 40 x 3 x 10 ending in a drum of radius 4 about (40, 1.5), its front top edge
+/// rounded. Past 3 the round's top rail leaves the strip 3 wide. At 5.5 the corner's edge where
+/// the round meets the drum's side face is not computed (`SmFilletEdge::CalcFilletIntSideFace`),
+/// which was refused naming no size, while 3.5, 5 and 5.9 name one. Each is now refused as too
+/// large naming a radius under 3, and that radius builds, as the app keeps it (its finish
+/// judge, which this path runs). On the old gate, which sized only a corner's vertex problems,
+/// 5.5 names no size.
+#[test]
+fn a_round_whose_corner_edge_misses_the_drum_names_a_radius_that_builds() {
+    let slab = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 3.0, 10.0)).unwrap();
+    let drum = cylinder(Vec3::new(40.0, 1.5, 0.0), Vec3::Z, 4.0, 10.0).unwrap();
+    let body = boolean(&slab, &drum, BoolOp::Union).unwrap().unwrap();
+    let edge = [Vec3::new(10.0, 0.0, 10.0)];
+    for r in [3.5, 5.0, 5.5, 5.9] {
+        let e = fillet(&body, &edge, r).map(|b| b.face_count()).unwrap_err();
+        let KernelError::TooLarge(why) = &e else { panic!("r {r}: {e:?}") };
+        let fit = crate::named_fit(why).unwrap_or_else(|| panic!("r {r}: names no size: {why}"));
+        assert!(fit > 2.9 && fit < 3.0, "r {r}: {why}");
+        let made = fillet(&body, &edge, fit).unwrap_or_else(|e| panic!("r {r}: {fit} does not build: {e:?}"));
+        assert!(made.validity().is_empty(), "r {r}: {:?}", made.validity());
+    }
+}

@@ -962,6 +962,9 @@ impl PreviewState {
             Ok(b) => b.error.as_deref(),
             Err(e) => Some(e.as_str()),
         };
+        // Not a size named only because the blend stays on its faces there: a larger one may build
+        // (#36093), so a drag does not stop at it.
+        let error = error.filter(|e| solidcraft_engine::kernel::stays_on_its_faces_at(e).is_none());
         if let (Some(setup), Some(fit)) = (setup, error.and_then(solidcraft_engine::kernel::named_blend_fit)) {
             self.fit = Some((setup, fit));
         }
@@ -3472,6 +3475,24 @@ mod tests {
         pv.clear();
         pv.poll(2, Some(7));
         assert_eq!(pv.largest_fit(), None);
+    }
+
+    /// #36093: a size named only because the round stays on its faces there is no most a drag may
+    /// reach, since larger ones build as well. The slab beside a drum took 0.475 mm so while 5.1 mm
+    /// and more built, and the arrow came back to 0.475.
+    #[test]
+    fn a_size_that_only_stays_on_its_faces_does_not_stop_a_drag() {
+        use solidcraft_engine::kernel::BlendFit;
+        for (note, cap) in [("", Some(BlendFit::Radius(0.475))), (", where it stays on its faces; a larger one may build too", None)] {
+            let mut pv = PreviewState::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            pv.running = Some((1, rx));
+            pv.running_stream_key = Some(7);
+            let why = format!("the fillet is larger than the faces beside its edges allow; it builds at a radius of 0.475 mm{note}");
+            tx.send(WorkerResult::settled(Err(why))).unwrap();
+            pv.poll(2, Some(7));
+            assert_eq!(pv.largest_fit(), cap, "{note:?}");
+        }
     }
 
     #[test]

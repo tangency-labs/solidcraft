@@ -1571,6 +1571,126 @@ fn meets_surface_of(
     Ok(false)
 }
 
+/// Where along `ivl` of `curve` (as parts of it, 0 to 1, ascending) [`least_over`] looks for the
+/// least ball first: [`STEPS`] even steps, and, on a curve of several pieces, the ends and the
+/// middle of each piece, so a dip as short as one piece shows between two even steps (#36093
+/// review). A curve that gives no pieces is looked at in even steps alone.
+///
+/// # Errors
+/// Those of the knots, where they are cancelled or unported.
+fn looked_at(k: &Kernel, curve: &crate::curve::curve::Curve, ivl: &Extent1d) -> Result<Vec<f64>> {
+    let mut at: Vec<f64> = (0..=STEPS).map(|j| j as f64 / STEPS as f64).collect();
+    let knots = match curve.knots(k, Some(ivl)) {
+        Ok((knots, _)) => knots,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    let length = ivl.max() - ivl.min();
+    if knots.len() > 2 && length > 0.0 {
+        for piece in knots.windows(2) {
+            if let [a, b] = piece {
+                for t in [*a, 0.5 * (a + b)] {
+                    at.push(smos_max(0.0, smos_min(1.0, (t - ivl.min()) / length)));
+                }
+            }
+        }
+        at.sort_by(f64::total_cmp);
+        at.dedup();
+    }
+    Ok(at)
+}
+
+/// The low places of `seen` (where and value, ascending in where), those below [`BIG_DOUBLE`] and
+/// no higher than their neighbours: each its value, itself, its neighbours, and how far down a dip
+/// beside it can go ([`least_over`]).
+fn low_places(seen: impl Iterator<Item = (f64, f64)>) -> Vec<(f64, f64, (f64, f64), f64)> {
+    let mut low = Vec::new();
+    let mut before: Option<(f64, f64)> = None;
+    let mut places = seen.peekable();
+    while let Some((t, v)) = places.next() {
+        let after = places.peek().copied();
+        let over = |side: Option<(f64, f64)>| side.map_or(0.0, |(_, s)| s - v);
+        let (left, right) = (over(before), over(after));
+        if v < BIG_DOUBLE && left >= 0.0 && right >= 0.0 {
+            let between = (before.map_or(t, |(s, _)| s), after.map_or(t, |(s, _)| s));
+            low.push((v, t, between, v - smos_max(left, right)));
+        }
+        before = Some((t, v));
+    }
+    low
+}
+
+/// The least of `f` near the places `at` (ascending) it is first asked at, with where: the lowest
+/// of them narrowed between its neighbours by 60 golden-section steps, as the fork does, and then
+/// (not the fork's, #36093 review) each other low place, one no higher than its neighbours, where
+/// a dip beside it can still go below the least so far. A dip that bends one way goes no further
+/// below its low place than the steeper of the two neighbours stands above it, which leaves the
+/// low places of a straight or evenly curved boundary unasked. Narrowed around the lowest place
+/// alone, the size a wavy edge allows was that of the wrong wave wherever a deeper one fell
+/// between two places.
+///
+/// The low places are those of the even steps, between the even steps beside them, and then those
+/// of all the places `at`: a place more, at a knot, narrows what is searched around a low step,
+/// and alone it could cut off the deeper dip that the steps find (#36093 review). So no place more
+/// makes the answer larger than the even steps' own. `None` where `f` is nowhere below
+/// [`BIG_DOUBLE`]. Pinned by
+/// `the_least_is_the_deepest_dip_s_though_another_looks_lower_at_first`,
+/// `a_place_more_beside_a_low_step_does_not_hide_the_deeper_dip` and
+/// `a_round_beside_a_wavy_edge_is_sized_by_its_deepest_wave`.
+///
+/// # Errors
+/// Those of `f`.
+fn least_over(at: &[f64], mut f: impl FnMut(f64) -> Result<f64>) -> Result<Option<(f64, f64)>> {
+    let mut seen = Vec::new();
+    for &t in at {
+        seen.push((t, f(t)?));
+    }
+    // (exact: [`STEPS`] is a power of two)
+    let even = |&(t, _): &(f64, f64)| (t * STEPS as f64).fract() == 0.0;
+    let mut low = low_places(seen.iter().copied().filter(even));
+    for place in low_places(seen.iter().copied()) {
+        if !low.contains(&place) {
+            low.push(place);
+        }
+    }
+    // (stable: of places equally low, the first along the edge first)
+    low.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let golden = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut best: Option<(f64, f64)> = None;
+    for (v, t, (mut a, mut b), reach) in low {
+        // (a gain within the rounding of the search is none)
+        if best.is_some_and(|(least, _)| !(reach < least - 1e-9 * least.abs())) {
+            continue;
+        }
+        let mut x1 = b - golden * (b - a);
+        let mut x2 = a + golden * (b - a);
+        let mut f1 = f(x1)?;
+        let mut f2 = f(x2)?;
+        for _ in 0..60 {
+            if f1 < f2 {
+                b = x2;
+                x2 = x1;
+                f2 = f1;
+                x1 = b - golden * (b - a);
+                f1 = f(x1)?;
+            } else {
+                a = x1;
+                x1 = x2;
+                f1 = f2;
+                x2 = a + golden * (b - a);
+                f2 = f(x2)?;
+            }
+        }
+        // where it is least: the least of the place and the two it was narrowed to
+        for (value, at) in [(v, t), (f1, x1), (f2, x2)] {
+            if best.is_none_or(|(least, _)| value < least) {
+                best = Some((value, at));
+            }
+        }
+    }
+    Ok(best)
+}
+
 /// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)`: the largest size at which this
 /// blend's rails stay on the faces it rolls on (`only`: on that face only): the least size
 /// of a ball, or of the solver's two offsets, that touches one face at a point of that
@@ -1720,50 +1840,10 @@ pub fn largest_size_on_its_faces(
                     },
                 )
             };
-            let mut least = BIG_DOUBLE;
-            let mut at = 0.0;
-            for j in 0..=STEPS {
-                let rho = rho_at(solver, j as f64 / STEPS as f64)?;
-                if rho < least {
-                    least = rho;
-                    at = j as f64 / STEPS as f64;
-                }
-            }
-            if !(least < BIG_DOUBLE) {
+            let looked = looked_at(k, &curve, &ivl)?;
+            let Some((least, least_at)) = least_over(&looked, |t| rho_at(solver, t))? else {
                 continue;
-            }
-            let step = 1.0 / STEPS as f64;
-            let (mut a, mut b) = (smos_max(0.0, at - step), smos_min(1.0, at + step));
-            let golden = 0.5 * (5.0_f64.sqrt() - 1.0);
-            let mut x1 = b - golden * (b - a);
-            let mut x2 = a + golden * (b - a);
-            let mut f1 = rho_at(solver, x1)?;
-            let mut f2 = rho_at(solver, x2)?;
-            for _ in 0..60 {
-                if f1 < f2 {
-                    b = x2;
-                    x2 = x1;
-                    f2 = f1;
-                    x1 = b - golden * (b - a);
-                    f1 = rho_at(solver, x1)?;
-                } else {
-                    a = x1;
-                    x1 = x2;
-                    f1 = f2;
-                    x2 = a + golden * (b - a);
-                    f2 = rho_at(solver, x2)?;
-                }
-            }
-            // where it is least: the boundary point of the least of the three
-            let mut least_at = at;
-            if f1 < least {
-                least = f1;
-                least_at = x1;
-            }
-            if f2 < least {
-                least = f2;
-                least_at = x2;
-            }
+            };
             if found.is_none_or(|(r, _, _, _)| least < r) {
                 let t = ivl.evaluate(smos_max(0.0, smos_min(1.0, least_at)));
                 found = Some((least, face, Some(curve.evaluate_point(k, t)?), e));
@@ -1776,8 +1856,7 @@ pub fn largest_size_on_its_faces(
     // not the fork's (#26589): whether the rail would roll over that edge (a smooth edge of
     // the face) rather than run off a cliff; an edge it cannot answer for (no radial mate, a
     // sheet's free edge) counts as not smooth, so the fit still returns its size as before
-    let smooth_bound =
-        test_manifold_tangent_rollover(k, target, bound, tangency).is_ok_and(|(rolls, _)| rolls);
+    let smooth_bound = smooth_bound_of(test_manifold_tangent_rollover(k, target, bound, tangency))?;
     Ok(Some(FaceFit {
         size,
         kind,
@@ -1785,6 +1864,15 @@ pub fn largest_size_on_its_faces(
         at,
         smooth_bound,
     }))
+}
+
+/// Whether the edge that bounds a rail is a smooth one, from the rollover test's answer
+/// (`(rolls, _)`): `false` where that test has none (an edge without a radial mate, a sheet's free
+/// edge), and its error where the caller must act on it ([`crate::error::ignored`]: a cancel, a
+/// preparation the kernel asks for, a call that is not ported), never taken for a bound that is not
+/// smooth (#36093 review).
+fn smooth_bound_of<T>(probe: Result<(bool, T)>) -> Result<bool> {
+    Ok(crate::error::ignored(probe)?.is_some_and(|(rolls, _)| rolls))
 }
 
 /// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): whether the
@@ -3373,7 +3461,83 @@ pub fn knife_chamfer_keeps_nothing(k: &Kernel, target: &Brep, e: EdgeId) -> Resu
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-    use super::{knife_chamfer_distance_through, root_between, root_of_halvings};
+    use super::{
+        knife_chamfer_distance_through, least_over, root_between, root_of_halvings, smooth_bound_of,
+    };
+    use crate::error::SolidError;
+
+    /// #36093 review: of two dips, the one that looks lower at the even steps (7 at 8 of 32) and a
+    /// deeper one whose bottom (6) lies halfway between two steps, where it looks 7.8 high: the
+    /// least is the deeper one's. The code before narrowed only round the lowest step and answered
+    /// 7. A straight or level boundary has one low place and is asked as often as before: the 33
+    /// steps, and 62 times to narrow.
+    #[test]
+    fn the_least_is_the_deepest_dip_s_though_another_looks_lower_at_first() {
+        type Shape = fn(f64) -> f64;
+        let steps: Vec<f64> = (0..=32).map(|j| f64::from(j) / 32.0).collect();
+        let dip = |t: f64, at: f64, deep: f64| {
+            let off = (t - at) * 32.0 / 0.75;
+            deep * (1.0 - off * off).max(0.0)
+        };
+        let wave = |t: f64| 10.0 - dip(t, 8.0 / 32.0, 3.0) - dip(t, 22.5 / 32.0, 4.0);
+        assert!(wave(22.0 / 32.0) > 7.7 && wave(23.0 / 32.0) > 7.7);
+        let (least, at) = least_over(&steps, |t| Ok(wave(t))).unwrap().unwrap();
+        assert!((least - 6.0).abs() < 1e-9, "{least}");
+        assert!((at - 22.5 / 32.0).abs() < 1e-6, "{at}");
+        let shapes: [(&str, Shape, f64); 3] = [
+            ("level", |_| 5.0, 5.0),
+            ("straight", |t| 5.0 + t, 5.0),
+            ("bowed", |t| 5.0 + (t - 0.4) * (t - 0.4), 5.0),
+        ];
+        for (what, shape, want) in shapes {
+            let asked = std::cell::Cell::new(0);
+            let (least, _) = least_over(&steps, |t| {
+                asked.set(asked.get() + 1);
+                Ok(shape(t))
+            })
+            .unwrap()
+            .unwrap();
+            assert!((least - want).abs() < 1e-9, "{what}: {least}");
+            assert_eq!(asked.get(), 33 + 62, "{what}");
+        }
+        assert_eq!(
+            least_over(&steps, |_| Ok(crate::math::BIG_DOUBLE)).unwrap(),
+            None
+        );
+    }
+
+    /// #36093 review: a boundary with two bottoms between the even steps 15 and 17 of 32, 7 at the
+    /// step between them and 6.99 at 0.515. The steps alone find 6.99. A knot at 0.5002, a hair
+    /// past the step, ended the search around that step there and the answer was 7. With the knot,
+    /// and with the middles of the two pieces it makes, the least is still 6.99; the dip is
+    /// searched once from the steps and once from the knot's side.
+    #[test]
+    fn a_place_more_beside_a_low_step_does_not_hide_the_deeper_dip() {
+        let wave = |t: f64| {
+            let z = (t - 0.5) / 0.015;
+            7.0 + 0.01 * z * z * (3.0 - 10.0 * z + 6.0 * z * z)
+        };
+        let steps: Vec<f64> = (0..=32).map(|j| f64::from(j) / 32.0).collect();
+        let more: [&[f64]; 3] = [&[], &[0.5002], &[0.2501, 0.5002, 0.7501]];
+        for (added, searched) in more.into_iter().zip([1, 2, 2]) {
+            let mut places = [steps.as_slice(), added].concat();
+            places.sort_by(f64::total_cmp);
+            let asked = std::cell::Cell::new(0);
+            let (least, at) = least_over(&places, |t| {
+                asked.set(asked.get() + 1);
+                Ok(wave(t))
+            })
+            .unwrap()
+            .unwrap();
+            assert!((least - 6.99).abs() < 1e-9, "{added:?}: {least}");
+            assert!((at - 0.515).abs() < 1e-6, "{added:?}: {at}");
+            assert!(
+                asked.get() <= places.len() + searched * 62,
+                "{added:?}: {}",
+                asked.get()
+            );
+        }
+    }
 
     /// The most points the replay of the halvings evaluates in these cases, inside a bracket
     /// of `4 EPSILON b`: one per halving that still splits its doubles, about `log2` of them.
@@ -3390,6 +3554,25 @@ mod tests {
             }
         }
         0.5 * (a + b)
+    }
+
+    /// #36093 review: an answer the rollover test does not have is a bound that is not smooth,
+    /// while a request to prepare a surface first, and a cancel, reach the caller. The code
+    /// before took the request for an edge that is not smooth: "assertion failed" on the second.
+    #[test]
+    fn a_rail_bound_passes_on_the_errors_the_caller_must_act_on() {
+        assert!(smooth_bound_of(Ok((true, ()))).unwrap());
+        assert!(!smooth_bound_of(Ok((false, ()))).unwrap());
+        let none: Result<(bool, ()), SolidError> = Err(SolidError::port_invariant(
+            "test",
+            "the edge has no radial mate",
+        ));
+        assert!(!smooth_bound_of(none).unwrap());
+        assert!(
+            smooth_bound_of::<()>(Err(SolidError::PreparationRequired { operation: "test" }))
+                .is_err()
+        );
+        assert!(smooth_bound_of::<()>(Err(SolidError::cancelled("test"))).is_err());
     }
 
     /// T-5606: the root of 40 halvings (`bands_meet_at`'s bisection) is that bisection's own,

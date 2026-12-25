@@ -4869,6 +4869,44 @@ mod tests {
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "applying the offered fit size builds a valid body");
     }
 
+    /// #36093 review: a size at which the round stays on its faces that the kernel worked out and did
+    /// not build, as for edges of different radii, is not offered: the dialog says only that the
+    /// round is too large. It offered it as a size that builds.
+    #[test]
+    fn a_size_on_its_faces_that_was_not_built_is_not_offered() {
+        crate::i18n::install();
+        let unbuilt = "not supported yet: the fillet is larger than the faces beside its edges allow; \
+                       the largest radius that fits is 0.475 mm, where it stays on its faces; a larger one may build too";
+        let plain = crate::dialogs::FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string());
+        assert_eq!(crate::dialogs::fillet_plain_error(unbuilt, false), Some(plain));
+    }
+
+    /// #36093: a size at which the round only stays on its faces is offered as one that builds, not
+    /// as the largest that fits: beside a drum 0.475 mm is named so while 5.1 mm and more build.
+    #[test]
+    fn a_size_that_only_stays_on_its_faces_is_not_called_the_largest() {
+        crate::i18n::install();
+        let refused = "not supported yet: the fillet is larger than the faces beside its edges allow; it builds at a radius of 0.475 mm";
+        let on_faces = format!("{refused}, where it stays on its faces; a larger one may build too");
+        let read = |why: &str| crate::dialogs::fillet_plain_error(why, false);
+        assert_eq!(read(refused), Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 0.475 }));
+        assert_eq!(read(&on_faces), Some(crate::dialogs::FilletRefusal::BuildsAt { size_mm: 0.475 }));
+
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 14, "width": 6, "height": 10, "corner": [14, 0, 0], "body_name": "Bar"})).unwrap();
+        h.app.session.selection = vec![edge_sel(&h.app.session, Vec3::new(14.0, 0.0, 5.0)).unwrap()];
+        h.step(&json!({"start": "solid.fillet"})).unwrap();
+        h.frames(3);
+        let mut dialog = h.app.dialog.take().unwrap();
+        dialog.refuse(&h.app, on_faces);
+        h.app.dialog = Some(dialog);
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:use_fit_size"}})).unwrap();
+        h.frames(3);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(&d.kind, Kind::Fillet { radius, .. } if radius == "0.475 mm"), "{:?}", d.kind);
+    }
+
     #[test]
     fn a_saved_smooth_patch_reopens_with_its_setback() {
         for (setbacks, field) in [

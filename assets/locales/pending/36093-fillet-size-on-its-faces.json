@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.fillet_error_too_large_builds_at": "The radius is too large for the faces beside these edges. It builds at {size}, and a larger one may build too.",
+    "ui.fillet_use_builds_at_tip": "Set the radius to this size, which builds."
+  },
+  "ar": {
+    "ui.fillet_error_too_large_builds_at": "نصف القطر كبير جدًا على الوجوه المجاورة لهذه الحواف. يُبنى عند {size}، وقد يُبنى مقاس أكبر أيضًا.",
+    "ui.fillet_use_builds_at_tip": "ضبط نصف القطر على هذا المقاس الذي يُبنى."
+  },
+  "de": {
+    "ui.fillet_error_too_large_builds_at": "Der Radius ist zu groß für die Flächen neben diesen Kanten. Mit {size} gelingt er, ein größerer Wert eventuell auch.",
+    "ui.fillet_use_builds_at_tip": "Setzt den Radius auf diesen Wert, mit dem er gelingt."
+  },
+  "he": {
+    "ui.fillet_error_too_large_builds_at": "הרדיוס גדול מדי עבור הפאות שליד הקצוות האלה. הוא נבנה בגודל {size}, וייתכן שגם גודל גדול יותר ייבנה.",
+    "ui.fillet_use_builds_at_tip": "מגדיר את הרדיוס לגודל הזה, שנבנה."
+  },
+  "ja": {
+    "ui.fillet_error_too_large_builds_at": "これらのエッジの隣の面に対して半径が大きすぎます。{size} なら作成でき、それより大きいサイズでも作成できる場合があります。",
+    "ui.fillet_use_builds_at_tip": "作成できるこのサイズに半径を設定します。"
+  },
+  "pl": {
+    "ui.fillet_error_too_large_builds_at": "Promień jest za duży dla ścian przy tych krawędziach. Przy {size} zaokrąglenie powstaje, a większe też może się udać.",
+    "ui.fillet_use_builds_at_tip": "Ustawia promień na ten rozmiar, przy którym zaokrąglenie powstaje."
+  },
+  "vi": {
+    "ui.fillet_error_too_large_builds_at": "Bán kính quá lớn so với các mặt bên cạnh những cạnh này. Có thể tạo được ở {size}, và kích thước lớn hơn cũng có thể tạo được.",
+    "ui.fillet_use_builds_at_tip": "Đặt bán kính thành kích thước này, là kích thước tạo được."
+  },
+  "zh": {
+    "ui.fillet_error_too_large_builds_at": "半径对这些边旁边的面来说太大。{size} 可以生成，更大的尺寸也可能可以生成。",
+    "ui.fillet_use_builds_at_tip": "将半径设为这个可以生成的尺寸。"
+  }
+}

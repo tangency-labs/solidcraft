@@ -1523,7 +1523,7 @@ fn fillet_as_fitted(
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each(body, edges, r, turn, kernel::named_fit(&why))? {
+            match kernel::fillet_max_each(body, edges, r, turn, kernel::leading_fit(&why))? {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
                 Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
                 None => Err(kernel::KernelError::TooLarge(why)),
@@ -1712,10 +1712,24 @@ fn with_largest_fit(
             kernel::without_fit_note(&e.to_string())
         )),
         Ok(kernel::FitSearch { found: None, smallest_refused: None, .. }) => kernel::KernelError::TooLarge(kernel::without_fit_note(&why)),
+        Err(e) if kernel::watch::cancelled() => e,
         Err(e) => {
             log::debug!("the largest {size} that fits: {e}");
             kernel::KernelError::TooLarge(format!("{}; a smaller {size} fails otherwise: {e}", kernel::without_fit_note(&why)))
         }
+    }
+}
+
+/// What a search for a size found, `None` where it ended with another failure. An evaluation
+/// cancelled meanwhile ends with the search's own error: the refusal the search was asked about would
+/// be read as the answer (#36093 review). Pinned by `a_search_cut_short_by_a_cancel_is_the_cancel`.
+fn search_or_cancel(
+    found: std::result::Result<kernel::FitSearch, kernel::KernelError>,
+) -> std::result::Result<Option<kernel::FitSearch>, kernel::KernelError> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if kernel::watch::cancelled() => Err(e),
+        Err(_) => Ok(None),
     }
 }
 
@@ -15327,6 +15341,27 @@ mod largest_fit_tests {
         let e = with_largest_fit(WHY.into(), "radius", || Err(kernel::KernelError::Failed("the corner".into()))).to_string();
         assert!(!e.contains("that fits is"), "{e}");
         assert!(e.contains("a smaller radius fails otherwise: "), "{e}");
+    }
+
+    /// #36093 review: a search ended by a cancelled evaluation says that it was cancelled, for a
+    /// blend refused as too large and for one that failed; without a cancel the first says what the
+    /// search met, and the second keeps its own failure. The refusal came back in its place.
+    #[test]
+    fn a_search_cut_short_by_a_cancel_is_the_cancel() {
+        struct Stopped;
+        impl kernel::watch::Watch for Stopped {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let stop = || kernel::KernelError::Failed("the search cancelled".into());
+        let both = || (with_largest_fit(WHY.into(), "radius", || Err(stop())), search_or_cancel(Err(stop())).map(|found| found.is_some()));
+        let (refused, failed) = both();
+        assert!(matches!(&refused, kernel::KernelError::TooLarge(why) if why.contains("a smaller radius fails otherwise")), "{refused}");
+        assert_eq!(failed, Ok(false));
+        let (refused, failed) = kernel::watch::watching(std::sync::Arc::new(Stopped), both);
+        assert_eq!((refused, failed), (stop(), Err(stop())));
     }
 
     /// #18545, #25053: a two-sided chamfer SMLib fails inside the blend (its status 1001) instead
@@ -37129,16 +37164,20 @@ fn chamfer_with(
     };
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, first) {
-            // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
-            // the blend as an operation instead of refusing it as too large (#18545): where a
-            // smaller scale of its sizes builds, it is refused naming that scale. The cause is
-            // read from the wrapper's error, never from the words (#25053).
-            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // SMLib can fail a two-sided chamfer too large for the faces beside its edges as an
+            // operation instead of refusing it as too large: inside the blend (#18545), or by a
+            // result that does not close (#36093). Where a smaller scale of its sizes builds, it is
+            // refused naming that scale; where none does, the failure stands. Which failure it is, is
+            // read from the wrapper's error and the error's kind, never from the words (#25053).
+            Err(e)
+                if (e.wrapper_operation_failed() || matches!(e, kernel::KernelError::Failed(_)))
+                    && EVAL_VALIDATION.get() != kernel::Validation::Off =>
+            {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
-                match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
-                    Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
+                match search_or_cancel(kernel::chamfer_sides_max_why(b, edges, d, s, first))? {
+                    Some(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
                         let fits = match s {
                             kernel::ChamferSide::Distance(_) => kernel::scale_fit_note(scale),
@@ -37151,15 +37190,20 @@ fn chamfer_with(
                     _ => return Err(e.into()),
                 }
             }
-            // A refusal as too large that names no fit: as for an equal chamfer, it names the
-            // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
-                let why = match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
-                    Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
+            // A refusal as too large that names no fit, or only the size at which the chamfer stays on
+            // its faces (#36093): as for an equal chamfer, it names the largest scale of its sizes that
+            // builds, or says that none tried builds (#19691).
+            Err(kernel::KernelError::TooLarge(why))
+                if (!kernel::names_largest_fit(&why) || kernel::stays_on_its_faces_at(&why).is_some())
+                    && EVAL_VALIDATION.get() != kernel::Validation::Off =>
+            {
+                let why = kernel::without_fit_note(&why);
+                let why = match search_or_cancel(kernel::chamfer_sides_max_why(b, edges, d, s, first))? {
+                    Some(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
                     },
-                    Ok(kernel::FitSearch {
+                    Some(kernel::FitSearch {
                         found: None,
                         smallest_refused: Some((at, e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))),
                         tried,
@@ -37168,7 +37212,7 @@ fn chamfer_with(
                         let tried = format!("no scale of its sizes tried builds ({tried} tried, down to {} times)", show_mm(at));
                         return Err(no_size_builds(&tried, e.failed_words().unwrap_or_default()).into());
                     }
-                    Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
+                    Some(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
                         "{why}; none of the {tried} scales of its sizes tried builds (the smallest, {} times: {})",
                         show_mm(at),
                         kernel::without_fit_note(&e.to_string())
@@ -37181,19 +37225,23 @@ fn chamfer_with(
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
             Err(kernel::KernelError::TooLarge(why)) => {
-                let hint = kernel::named_fit(&why);
+                let hint = kernel::leading_fit(&why);
                 return Err(with_largest_fit(why, "distance", || kernel::chamfer_max_why(b, edges, d, hint)).into());
             }
             // As the two-sided chamfer above: an equal chamfer wider than a face beside its edge
-            // (a window's rim in a wall thinner than the chamfer) can fail inside the blend,
-            // naming no size (#12906). Where a smaller distance builds, it is refused as
-            // too large naming that distance; where none does, the failure stands.
-            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // (a window's rim in a wall thinner than the chamfer) can fail inside the blend, naming
+            // no size (#12906), or give a result that does not close (#36093). Where a smaller
+            // distance builds, it is refused as too large naming that distance; where none does,
+            // the failure stands.
+            Err(e)
+                if (e.wrapper_operation_failed() || matches!(e, kernel::KernelError::Failed(_)))
+                    && EVAL_VALIDATION.get() != kernel::Validation::Off =>
+            {
                 if fit_left_to_certified_run() {
                     return Err(e.into());
                 }
-                match kernel::chamfer_max_why(b, edges, d, None) {
-                    Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
+                match search_or_cancel(kernel::chamfer_max_why(b, edges, d, None))? {
+                    Some(kernel::FitSearch { found: Some((largest, _)), .. }) => {
                         let fits = kernel::largest_fit_note("distance", largest);
                         return Err(
                             kernel::KernelError::TooLarge(format!("the chamfer is larger than the faces beside its edges allow; {fits}")).into()

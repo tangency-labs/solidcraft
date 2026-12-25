@@ -212,6 +212,36 @@ const INTERMEDIATE: &str = "the session has no intermediate body when the blend 
 const SOLVER_OFFSET: &str = "a solver that rolls a ball has no offset surface: the solver \
      set-up gives each rail the offset of its face's surface before the solver is loaded";
 
+/// Not the fork's (#10843): the rounds of the sheet's faces beside `s` across its edges, each
+/// once, in the order met: the rounds a cap or corner face of the sheet joins (#33398's
+/// continued walls, and the rounds an overflow piece of such a face comes from). A face beside
+/// it is read as its kept piece's round once its round's face is split (`piece_round`), else
+/// as its round's own face (`round_of`), as the crease walls read it (#36093 review).
+///
+/// # Errors
+/// Those of the topology reads.
+fn rounds_beside(
+    sheet: &Brep,
+    s: FaceId,
+    round_of: &BTreeMap<FaceId, usize>,
+    piece_round: &BTreeMap<FaceId, usize>,
+) -> Result<Vec<usize>> {
+    let mut rounds = Vec::new();
+    for e in face::p4::edges(sheet, s, None, false, None)? {
+        for nb in edge::faces(sheet, e, None)? {
+            if nb == s {
+                continue;
+            }
+            if let Some(&i) = piece_round.get(&nb).or_else(|| round_of.get(&nb)) {
+                if !rounds.contains(&i) {
+                    rounds.push(i);
+                }
+            }
+        }
+    }
+    Ok(rounds)
+}
+
 /// `smos_Max` of two doubles.
 fn smos_max(a: f64, b: f64) -> f64 {
     if a > b {
@@ -2592,8 +2622,10 @@ impl SessionObjects<'_> {
                                 "Fillet Error: a round ending where its edge runs on tangentially has no single section there",
                             )
                         } else {
+                            // (#10843) an overflow's end, as an open one the end face misses
+                            executive.note_fit_on_its_faces(k, self, *solver)?;
                             (
-                                NoRoomReason::CliffEndNotCut,
+                                NoRoomReason::CliffSectionEndNotCut,
                                 "Fillet Error: the narrow end's section plane does not cut a single section edge",
                             )
                         };
@@ -3250,22 +3282,14 @@ impl FilletSession<'_> {
                 if round_of.contains_key(&s) {
                     continue;
                 }
-                let mut adj = Vec::new();
-                for e in face::p4::edges(&sheet, s, None, false, None)? {
-                    for nb in edge::faces(&sheet, e, None)? {
-                        if nb == s {
-                            continue;
-                        }
-                        if let Some(&i) = round_of.get(&nb) {
-                            if solvers.get(i).is_some_and(|sol| {
-                                self.executive.continued_cliffs.contains_key(sol)
-                            }) && !adj.contains(&i)
-                            {
-                                adj.push(i);
-                            }
-                        }
-                    }
-                }
+                let adj: Vec<usize> = rounds_beside(&sheet, s, &round_of, &piece_round)?
+                    .into_iter()
+                    .filter(|&i| {
+                        solvers
+                            .get(i)
+                            .is_some_and(|sol| self.executive.continued_cliffs.contains_key(sol))
+                    })
+                    .collect();
                 if !adj.is_empty() {
                     adjacent_cliff_solvers.insert(s, adj);
                 }
@@ -3695,6 +3719,39 @@ impl FilletSession<'_> {
                             }
                         }
                     }
+                    // #10843 (generic-blend.md §3.5): an overflow the trim cannot build is
+                    // absent below the size at which the rails of the rounds it comes from
+                    // stay on their faces: the piece's own round, or the rounds beside this
+                    // piece of a cap or corner face of the sheet, read here, where the piece is
+                    // still there (#36093 review: not the rounds of what is left of `s` after the
+                    // split, nor of a piece deleted above). That size (open) is named, as the
+                    // other refusals of an overflow name it, when each of those rounds has one,
+                    // for those that are past it: a round within its size overflows for another
+                    // reason, which that size does not cure (#36093 review: 2.23 mm was named as
+                    // the largest that fits for a round of 1.792 mm). With none past, the refusal
+                    // stays as it was, and so it does where the rounds beside a cap are of
+                    // different sizes: the size of one is not known to build beside the others,
+                    // as in [`Self::size_overflow_not_trimmed`]. Pinned by `blend_room`'s
+                    // `a_round_within_the_size_its_rails_allow_is_not_told_that_size`
+                    let rounds = match round_of.get(&s) {
+                        Some(&i) => vec![i],
+                        None => rounds_beside(&sheet, p, &round_of, &piece_round)?,
+                    };
+                    let blends: Option<Vec<FilletObject>> =
+                        rounds.iter().map(|&i| solvers.get(i).copied()).collect();
+                    let sized = match blends {
+                        Some(blends) if !self.sizes_differ(&blends)? => {
+                            self.note_fits_of_blends_past(k, &blends)?
+                        }
+                        Some(_) | None => false,
+                    };
+                    if sized {
+                        return refuse_no_room(
+                            note,
+                            NoRoomReason::RailLeavesFace,
+                            super::BOUNDARY_OVERFLOW_SIZED,
+                        );
+                    }
                     return refuse(
                         note,
                         FilletErrorType::BadMerge,
@@ -3902,11 +3959,34 @@ impl FilletSession<'_> {
                         let face = FilletObject::Topology(FilletBody::Target, EntityRef::Face(f));
                         self.executive
                             .note_fit_on_face(k, &mut self.objects, face)?;
-                        return refuse_no_room(
-                            note,
-                            NoRoomReason::RailRunsPastFaceIntoMaterial,
-                            why,
-                        );
+                        // (#10843) nothing on `f` bounds the rails (a slab ending in a ball, the
+                        // rail past the sphere): the least size past which a blend leaves any
+                        // of its faces, below which no rail runs past a face's boundary at all.
+                        // Pinned by `blend_room`'s
+                        // `a_round_past_a_ball_at_its_end_names_where_it_stays_on_its_faces`
+                        let mut reason = NoRoomReason::RailRunsPastFaceIntoMaterial;
+                        if self.executive.fit_radius < 0.0 {
+                            let solvers = self.executive.solvers.clone();
+                            if let Some((limit, solver)) =
+                                FilletExecutive::least_round_past_its_faces(
+                                    k,
+                                    &mut self.objects,
+                                    &solvers,
+                                    true,
+                                    false,
+                                )?
+                            {
+                                self.executive.note_open_fit(
+                                    &self.objects,
+                                    true,
+                                    limit,
+                                    crate::blend::fillet_executive::FitKind::Radius,
+                                    solver,
+                                )?;
+                                reason = NoRoomReason::RailRunsPastUnboundedFace;
+                            }
+                        }
+                        return refuse_no_room(note, reason, why);
                     }
                     ExtendOutcome::Extended(made) => {
                         for ext in &made {

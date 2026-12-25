@@ -10,7 +10,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::math::CPoint;
 use crate::primitive::api_curves::create_line_segment;
-use crate::primitive::api_primitives::create_box;
+use crate::primitive::api_primitives::{create_box, create_cylinder};
 use crate::query::api_queries::edge_closest_point;
 use crate::sweep::api_brep::create_taper_extrude;
 
@@ -54,6 +54,41 @@ fn holds(room: Room, exact: f64, spread: f64) {
         exact - room.lower <= spread && room.upper - exact <= spread,
         "{room:?} vs {exact}"
     );
+}
+
+/// [`face_widths`] of a block with a pocket cut into its top beside the edge (#36093 review): the
+/// faces' whole widths, 9.946 and 16.752, not the 3.523 to the pocket, for a round and a chamfer
+/// alike at a right angle. At a wedge's corner of 60 degrees between two sides 10 long, a chamfer
+/// is as wide as the distance, 10, and a round of radius `10 tan(30)` reaches as far. The rim of a
+/// cylinder is no straight edge between planes: no widths.
+#[test]
+fn face_widths_are_the_faces_whole_extent_as_sizes_of_the_blend() {
+    let close = |got: Option<[f64; 2]>, want: [f64; 2]| {
+        let mut got = got.unwrap();
+        got.sort_by(f64::total_cmp);
+        let near = |(g, w): (&f64, &f64)| (g - w).abs() < 1e-9;
+        assert!(got.iter().zip(&want).all(near), "{got:?}, not {want:?}");
+    };
+    let mut k = Kernel::default();
+    let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 39.149, 9.946, 16.752).unwrap();
+    let at = Point3::new(11.7447, 3.523, 8.376);
+    let pocket = create_box(&mut k, at, 15.6596, 9.946, 16.752).unwrap();
+    let mut b = boolean_difference(&mut k, block, pocket).unwrap();
+    let e = edge_at(&k, &b, Point3::new(5.0, 0.0, 16.752));
+    for round in [true, false] {
+        close(face_widths(&k, &mut b, e, round).unwrap(), [9.946, 16.752]);
+    }
+
+    let up = 10.0 * 0.75_f64.sqrt();
+    let mut wedge = prism(&mut k, &[(0.0, 0.0), (10.0, 0.0), (5.0, up)], 20.0);
+    let e = edge_at(&k, &wedge, Point3::new(0.0, 0.0, 10.0));
+    close(face_widths(&k, &mut wedge, e, false).unwrap(), [10.0; 2]);
+    let r = 10.0 / 3.0_f64.sqrt();
+    close(face_widths(&k, &mut wedge, e, true).unwrap(), [r; 2]);
+
+    let mut c = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 10.0).unwrap();
+    let rim = edge_at(&k, &c, Point3::new(5.0, 0.0, 10.0));
+    assert_eq!(face_widths(&k, &mut c, rim, true).unwrap(), None);
 }
 
 /// The 30 x 20 x 10 box's top front edge: at right angles (tan 45 = 1) its band reaches
