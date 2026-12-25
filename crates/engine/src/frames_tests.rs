@@ -4031,6 +4031,21 @@ fn replace_face_goes_to_a_face_of_another_part_where_it_is_shown() {
     plate_fills(&s, [10.0, 0.0, 0.0], [160.0, 30.0, 10.0], "by name");
 }
 
+/// Two picks can be one point in their own frames. The frame of the pick there is that of the first one
+/// on a body: a pick in the air before it does not hide it. Asked for by its number, it is that pick's.
+#[test]
+fn a_pick_in_the_air_does_not_hide_the_frame_of_one_on_a_body_at_the_same_point() {
+    let p = Vec3::new(15.0, 10.0, 10.0);
+    let mut moved = solidcraft_doc::IDENTITY;
+    moved[3][0] = 50.0;
+    super::PICKS.with(|picks| picks.borrow_mut().clear());
+    super::remember(p, p, Vec::new(), solidcraft_doc::IDENTITY);
+    assert_eq!(super::picked_frame(p), None);
+    super::remember(p, Vec3::new(65.0, 10.0, 10.0), vec!["Body1".into()], moved);
+    assert_eq!(super::picked_frame(p), Some(moved));
+    assert_eq!((super::picked_frame_nth(p, 0), super::picked_frame_nth(p, 1)), (None, Some(moved)));
+}
+
 /// Two parts made alike, the twin moved 100 along x: a face or a corner of the one and the same of
 /// the other are at one point of their own parts. The plate's end goes from 40 to the twin's at 140,
 /// and doubled about the twin's corner (100, 0, 0) the plate runs from -100 to -20.

@@ -197,7 +197,7 @@ pub(super) fn faces_body(s: &Session, p: &Value, refs: &[Value], points: &[Vec3]
 /// from the placement it was picked on, or from the body with the face when it is given by name.
 /// `None` when the command did not pick it on a placed model.
 pub(super) fn faces_frame(s: &Session, p: &Value, refs: &[Value], points: &[Vec3]) -> Option<solidcraft_doc::Mat> {
-    let Some(name) = refs.first()?.as_str() else { return crate::frames::picked_frame(*points.first()?) };
+    let Some(name) = refs.first()?.as_str() else { return crate::frames::picked_frame_nth(*points.first()?, 0) };
     let st = s.model.state();
     let hit = solidcraft_doc::naming::locate_one(&st, str_(p, "body"), name).ok()?;
     let body = &st.bodies.get(hit.body)?.name;

@@ -1435,11 +1435,11 @@ pub(crate) fn picked_nth(point: Vec3, nth: usize) -> Option<Vec<String>> {
 /// The frame the running command's pick seen at `point` was taken into, when it was picked on a
 /// face: other world points that go with the pick (a hole's To Object point) go into it too.
 pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
-    picked_frame_nth(point, 0)
+    PICKS.with(|picks| picks.borrow().iter().find(|p| p.local == point && !p.bodies.is_empty()).map(|p| p.frame))
 }
 
-/// [`picked_frame`] for the running command's `nth` pick seen at `point` (counting from 0): two picks
-/// on parts placed apart can be the same point in their own frames.
+/// [`picked_frame`] of the running command's `nth` pick seen at `point` alone (counting from 0): two
+/// picks on parts placed apart can be the same point in their own frames.
 pub(crate) fn picked_frame_nth(point: Vec3, nth: usize) -> Option<Mat> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).filter(|p| !p.bodies.is_empty()).map(|p| p.frame))
 }
