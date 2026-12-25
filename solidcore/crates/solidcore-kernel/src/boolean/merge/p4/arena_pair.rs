@@ -1143,10 +1143,15 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                     _ => Vec::new(),
                 };
                 let mut slit_sibling = false;
+                let mut scratch = None;
                 'slit: for &tf in &topo_faces {
                     for &ff in &found_faces {
                         if crate::boolean::merge::coincident_edges::faces_are_slit_sides(
-                            k, b, tf, ff,
+                            k,
+                            b,
+                            tf,
+                            ff,
+                            &mut scratch,
                         )? {
                             slit_sibling = true;
                             break 'slit;
