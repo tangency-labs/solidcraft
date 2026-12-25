@@ -4697,7 +4697,9 @@ fn trim_dialog_takes_curves_several_keep_points_and_another_surface() {
     app.session.execute(&id, &p).unwrap();
     assert!((area(&app, "Floor") - 200.0).abs() < 1e-6 && app.session.world_state().unwrap().body("Wall").is_none());
     let fid = app.session.doc.features.last().unwrap().id;
-    let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
+    // Opened as Edit Feature does, before the trim: the point kept of the wall is found on the wall.
+    app.edit_feature(fid);
+    let back = app.dialog.take().unwrap();
     assert!(matches!(back.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { stitch: true, extend: false, project: 0, direction: None })));
     let counts: Vec<usize> = back.inputs.iter().map(|i| i.items.len()).collect();
     assert_eq!(counts, [1, 0, 1, 1, 1]);
