@@ -538,7 +538,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   by that curve. Beside a plane that a local operation keeps, a curved face moved along its
   normal carries their edge across the plane one way only, so a curve on the other side of the old
   edge is no candidate, however near (`way_across_kept_plane`): a plane meets a wall with a groove
-  beside it on both sides of the groove. Where only such a curve is found, the move is refused
+  beside it on both sides of the groove. A loop that runs round to the side the edge goes to, as a
+  cone's on a slanted plane, is one (`lies_the_other_way`). Where only a curve on the other side is
+  found, the move is refused
   (`OffsetFailure::FacesApart`).
 - **Tangent edges** are not mitred: their faces' offsets are tangent too. `extend_trim_edges`
   carries each face's trim onto its offset, and `trim_extended_edge` ends it where a neighbour's
