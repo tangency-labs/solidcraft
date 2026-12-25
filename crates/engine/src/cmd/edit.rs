@@ -2634,6 +2634,53 @@ pub(crate) fn built_to(s: &Session, id: u64) -> Option<Session> {
     Some(built)
 }
 
+/// For each face point of `kind`, the face name `f` saved for it: the point is one `f` already had,
+/// on the same body, and its face is still on `st`. Such a point sent again means that face, as it
+/// does for the window: another face, or none, may lie at the point by now. A face that is gone is
+/// picked again by the point (#16661). An extrude's To and From points are named anew.
+fn saved_face_names(st: &solidcraft_doc::ModelState, f: &Feature, kind: &FeatureKind) -> Vec<Option<String>> {
+    let points = kind.face_points();
+    if matches!(kind, FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. }) || kind.face_body() != f.kind.face_body() {
+        return vec![None; points.len()];
+    }
+    let old = f.kind.face_points();
+    points
+        .iter()
+        .enumerate()
+        .map(|(i, point)| {
+            let body = kind.face_slot_body(i);
+            let k = old.iter().enumerate().position(|(k, w)| w.dist(*point) < 1e-9 && f.kind.face_slot_body(k) == body)?;
+            let name = f.face_names.get(k).filter(|n| !n.is_empty())?;
+            let there = match body.or_else(|| kind.face_body()).and_then(|b| st.body(b)) {
+                Some(b) => solidcraft_doc::naming::face_on_body(b, name, *point).is_some(),
+                None => solidcraft_doc::naming::locate_face(st, name, *point).is_some(),
+            };
+            there.then(|| name.clone())
+        })
+        .collect()
+}
+
+/// `kind` as its new names are worked out. Offset Faces on every piece of a split face names the face
+/// itself (#29170), so a saved point that keeps its face is read where that face is now: from where it
+/// lay before, it could count as another piece and take in one that is not picked.
+fn at_saved_faces(st: &solidcraft_doc::ModelState, kind: &FeatureKind, kept: &[Option<String>]) -> FeatureKind {
+    let mut kind = kind.clone();
+    if let FeatureKind::OffsetFace { body, .. } = &kind {
+        let body = body.clone();
+        for (point, name) in kind.face_points_mut().into_iter().zip(kept) {
+            let Some(name) = name else { continue };
+            let on = match &body {
+                Some(b) => Some(b.0.clone()),
+                None => solidcraft_doc::naming::locate_face(st, name, *point).and_then(|hit| st.bodies.get(hit.body).map(|b| b.name.clone())),
+            };
+            if let Some((_, there)) = on.and_then(|b| solidcraft_doc::naming::face_pick_on_body(st, &b, name, *point)) {
+                *point = there;
+            }
+        }
+    }
+    kind
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -3206,9 +3253,27 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(picks_past_marker(cmd, &f.name, "picked faces"));
         } else {
             s.flush_deferred_edits();
-            nf.face_names = solidcraft_doc::face_point_names(&s.doc, &s.model.state_before(id), &nf.kind, nf.component)?;
-            nf.plain_face_names = false;
-            nf.piece_face_names = false;
+            let before = s.model.state_before(id);
+            let kept = saved_face_names(&before, &f, &nf.kind);
+            if kept.iter().all(Option::is_some) {
+                // Every point is a saved one whose face is there: the names stay as they were saved.
+                nf.face_names = kept.into_iter().flatten().collect();
+            } else {
+                let asked = at_saved_faces(&before, &nf.kind, &kept);
+                nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &asked, nf.component)?;
+                // Names saved in an older form are not mixed with ones made now. Offset Faces keeps
+                // the names just worked out: every piece of a split face picked names the face
+                // itself (#29170), and each kept point was read on its saved face above.
+                if !f.plain_face_names && !f.piece_face_names && !matches!(nf.kind, FeatureKind::OffsetFace { .. }) {
+                    for (name, saved) in nf.face_names.iter_mut().zip(kept) {
+                        if let Some(saved) = saved {
+                            *name = saved;
+                        }
+                    }
+                }
+                nf.plain_face_names = false;
+                nf.piece_face_names = false;
+            }
         }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving

@@ -15174,6 +15174,38 @@ fn offset_faces_on_some_strips_between_pattern_copies_still_ask_after_a_lower_co
     assert!(errors.iter().any(|e| e.contains("Skin") && e.contains("no longer exists as it was picked")), "{errors:?}");
 }
 
+/// Offset Faces on three of the four strips left between four pockets, then `timeline.edit` sends the
+/// three saved points with one on the fourth: every strip is picked, so the feature follows the
+/// whole side from then on, as when all four were picked at once (#29170). Keeping the three saved
+/// strip names, it asked for its faces again when the pattern's count changed.
+#[test]
+fn offset_faces_given_the_last_strip_by_an_edit_follows_the_whole_side() {
+    let at = |k: u32| {
+        let a = (20.0 + 20.0 * f64::from(k)).to_radians();
+        json!([20.0 * a.det_cos(), 20.0 * a.det_sin(), 5])
+    };
+    let fourth = json!([-20, 0, 5]);
+    let mut edited = Session::default();
+    ring_of_pockets(&mut edited, 4);
+    let id =
+        run(&mut edited, "solid.offset_face", json!({"faces": [at(0), at(1), at(2)], "distance": -0.3, "name": "Skin"}))["feature"].as_u64().unwrap();
+    let mut faces = run(&mut edited, "timeline.inspect", json!({"feature": id}))["definition"]["faces"].as_array().cloned().unwrap();
+    faces.push(fourth.clone());
+    run(&mut edited, "timeline.edit", json!({"feature": id, "set": {"faces": faces}}));
+    let mut fresh = Session::default();
+    ring_of_pockets(&mut fresh, 4);
+    run(&mut fresh, "solid.offset_face", json!({"faces": [at(0), at(1), at(2), fourth], "distance": -0.3, "name": "Skin"}));
+    for count in [4, 3, 6] {
+        for s in [&mut edited, &mut fresh] {
+            run(s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+        }
+        let errors: Vec<String> = edited.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "count {count}: {errors:?}");
+        let (got, want) = (volume(&mut edited), volume(&mut fresh));
+        assert!(rel(got, want) < 1e-9, "count {count}: {got} mm³, expected {want} mm³");
+    }
+}
+
 /// The ring of the tests above: r 20, 10 high, with `count` (parameter `n`) pockets r 2.5 cut
 /// through its side 20° apart, the first at 10°.
 fn ring_of_pockets(s: &mut Session, count: u32) {

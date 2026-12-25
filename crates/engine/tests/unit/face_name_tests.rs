@@ -1318,3 +1318,81 @@ fn a_faces_centroid_is_of_its_exact_area() {
     s.execute("solid.move", &json!({"bodies": ["Plate"], "translate": [200, 0, 0]})).unwrap();
     check(&mut s, 200.0);
 }
+
+/// Saved face points sent again by `timeline.edit` after an earlier change mean the faces the
+/// feature is on, as they do for its window. On a 100 × 80 × 20 box, a pick on the right face at
+/// (100, 70, 10): with the box then 130 wide and 70 deep, that point lies on the far face, and 70
+/// wide and 100 deep, on no face. The feature stays on the right face. It moved to the far face,
+/// or the edit was refused ("no face at").
+#[test]
+fn saved_face_points_sent_again_keep_a_feature_on_its_faces() {
+    let part = |width: &str, depth: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": width}));
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": depth}));
+        run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20}));
+        s
+    };
+    let measure = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"].clone();
+    let pick = json!([100, 70, 10]);
+    let cases = [
+        ("solid.shell", "faces", json!({"faces": [pick], "thickness": 2})),
+        ("solid.draft", "faces", json!({"faces": [pick], "angle": 5, "neutral": "XY"})),
+        ("solid.offset_face", "faces", json!({"faces": [pick], "distance": 3})),
+        ("surface.offset", "faces", json!({"faces": [pick], "distance": 5})),
+        ("solid.hole", "position", json!({"position": pick, "diameter": 5, "depth": 5})),
+    ];
+    for (cmd, field, params) in cases {
+        for (width, depth) in [("130", "70"), ("70", "100")] {
+            let mut s = part("100", "80");
+            let id = run(&mut s, cmd, params.clone())["feature"].as_u64().unwrap();
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+            let names = |s: &Session| s.doc.feature(id).map(|f| f.face_names.clone()).unwrap();
+            let (before, was) = (names(&s), measure(&mut s));
+            let saved = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"][field].clone();
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {field: saved}}));
+            assert_eq!(names(&s), before, "{cmd} {width} x {depth}");
+            assert_eq!(measure(&mut s), was, "{cmd} {width} x {depth}");
+            assert_eq!(shell_error(&s, id), None, "{cmd} {width} x {depth}");
+        }
+    }
+    // A second face picked where it is now: the first is still the right face.
+    let mut s = part("100", "80");
+    let id = run(&mut s, "solid.shell", json!({"faces": [pick], "thickness": 2}))["feature"].as_u64().unwrap();
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "130"}));
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "70"}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"faces": [pick, [40, 30, 20]]}}));
+    let mut fresh = part("130", "70");
+    run(&mut fresh, "solid.shell", json!({"faces": [[130, 35, 10], [40, 30, 20]], "thickness": 2}));
+    assert_eq!(measure(&mut s), measure(&mut fresh));
+    // A point the edit moved is its own pick: the right face's one pick moved to the top face.
+    let mut s = part("100", "80");
+    let id = run(&mut s, "solid.shell", json!({"faces": [pick], "thickness": 2}))["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"faces": [[40, 30, 20]]}}));
+    assert_eq!(s.doc.feature(id).map(|f| f.face_names.clone()), Some(vec!["F1:+z".to_string()]));
+}
+
+/// A top face split 50 mm along X, the piece before the split offset from a point at x = 45. With the
+/// split then at 40, that point lies on the other piece. Sent again beside a new point on the first
+/// piece, it still means the first piece, and the other piece stays where it is.
+#[test]
+fn a_saved_point_on_a_split_face_does_not_take_in_the_other_piece() {
+    let part = |at: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "P", "expression": at}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20}));
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": "P", "name": "Cut"}));
+        run(&mut s, "solid.split_face", json!({"faces": [[20, 40, 20]], "plane": "Cut"}));
+        s
+    };
+    let measure = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"].clone();
+    let (saved, fresh_pick) = (json!([45, 40, 20]), json!([10, 40, 20]));
+    let mut s = part("50");
+    let id = run(&mut s, "solid.offset_face", json!({"faces": [saved], "distance": 3}))["feature"].as_u64().unwrap();
+    run(&mut s, "parameters.change", json!({"name": "P", "expression": "40"}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"faces": [saved, fresh_pick]}}));
+    let mut want = part("40");
+    run(&mut want, "solid.offset_face", json!({"faces": [fresh_pick], "distance": 3}));
+    assert_eq!(measure(&mut s), measure(&mut want));
+}
