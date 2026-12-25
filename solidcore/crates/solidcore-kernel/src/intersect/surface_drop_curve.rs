@@ -1970,7 +1970,6 @@ impl<'s> SurfaceDropCurve<'s> {
             self.working_interval = Extent1d::from_min_max(min_t, max_t);
 
             // Drop Curve WorkingInterval to Surface WorkingUVDomain to AppoxTol
-            let mut unproved = None;
             let dropped = match surface.drop_trace_interval(
                 k,
                 &self.working_uv_domain,
@@ -1987,23 +1986,20 @@ impl<'s> SurfaceDropCurve<'s> {
             ) {
                 Ok(d) => Some((d.max_drop_to_surf, d.max_approx_dev, d.uv_curves)),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                // Not upstream: no trace of the interval could be proved inside the domain, the
-                // one with the fix-ups from before that proof (`TraceOptions::before`)
-                // included. The base tracer answers, as it did then, where it reaches the
-                // interval's end.
-                Err(e) if super::surface_drop_lib::boundary_moves::unproved_move(&e) => {
-                    unproved = Some(e);
-                    None
-                }
                 // A polygon or a domain that is not finite applies to the
                 // entire interval. The base tracer stops at the first
                 // boundary and could report just that prefix as success.
-                Err(e) if super::surface_drop_lib::boundary_moves::refused_projection(&e) => {
+                Err(e)
+                    if super::surface_drop_lib::boundary_moves::refused_projection(&e)
+                        && !super::surface_drop_lib::boundary_moves::unproved_move(&e) =>
+                {
                     // The base trace consumes this list on fallback. A refused
                     // interval must not supply a point for the next one.
                     self.base.curve_points.truncate(pending);
                     return Err(e);
                 }
+                // (also where no trace of the interval could be proved inside the domain, not
+                // even with the fix-ups from before that proof, `TraceOptions::before`)
                 Err(_) => None,
             };
 
@@ -2051,37 +2047,13 @@ impl<'s> SurfaceDropCurve<'s> {
                 // Direct drops publish their UV curves but leave their starts
                 // on the list. Interpolate only this interval, starting at its
                 // actual parameter: an empty list would reset it to zero.
-                let mut queued = core::mem::replace(&mut self.base.curve_points, vec![start]);
-                let made = [
-                    out.curves_3d.len(),
-                    out.uv_curves.len(),
-                    out.max_drop_dists.len(),
-                    out.deviations.len(),
-                ];
+                self.base.curve_points = vec![start];
                 // Its curve is not proved inside the domain: a prefix ending on the boundary,
                 // the part of a curve that leaves the face, can pass it by a rounding.
                 match trace_curve_base(self, k, start, &out.curves_3d) {
                     Ok(()) => flush_curve(k, &mut self.base, out, Some(self.curve))?,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => {}
-                }
-                if let Some(e) = unproved {
-                    // It stops at the first boundary and could report just that prefix.
-                    let whole = &self.working_interval;
-                    let near = |a: f64, b: f64| (a - b).abs() <= EFF_ZERO_SQRT * whole.length();
-                    let covers = matches!(out.uv_curves.get(made[1]..), Some([c])
-                        if near(c.natural_interval().min(), whole.min())
-                            && near(c.natural_interval().max(), whole.max()));
-                    if !covers {
-                        out.curves_3d.truncate(made[0]);
-                        out.uv_curves.truncate(made[1]);
-                        out.max_drop_dists.truncate(made[2]);
-                        out.deviations.truncate(made[3]);
-                        // (as before this call: what earlier drops left, without this start)
-                        queued.truncate(pending);
-                        self.base.curve_points = queued;
-                        return Err(e);
-                    }
                 }
             }
 
@@ -2798,13 +2770,43 @@ mod tests {
         let mut out = TraceOutput::default();
         t.trace_curve_2(k, first, &mut out).unwrap();
         assert_eq!(t.base.curve_points, [first]);
-        let cause = IntersectFailure::MoveNotProved { budget: 0. };
+        let cause = IntersectFailure::NotFinite;
         REFUSE_AFTER_PIECE.set(Some((0, cause)));
         let err = t.trace_curve_2(k, second, &mut out).unwrap_err();
         assert!(REFUSE_AFTER_PIECE.take().is_none());
         assert_eq!(err.intersect_failure(), Some(&cause));
         assert_eq!(out.uv_curves.len(), 1);
         assert_eq!(t.base.curve_points, [first]);
+    }
+
+    /// An interval no trace of which is proved inside the domain is left to the base tracer, whose
+    /// curve is taken also where it ends at the first boundary it meets.
+    #[test]
+    fn an_unproved_interval_takes_what_the_base_tracer_reaches() {
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        let k = &Kernel::default();
+        let s = arch();
+        // the curve leaves the domain half-way, at u = 0.5
+        let dom = Extent2d::from_bounds(0., 0., 0.5, 1.);
+        let c = segment(Vec3::new(0.25, 0.25, 0.375), Vec3::new(0.75, 0.75, 0.375));
+        let mut t = SurfaceDropCurve::new(k, &s, &dom, &c, &c.natural_interval()).unwrap();
+        t.curve_breaks = Some(vec![1.0]);
+        t.curve_knot_vector = Some(vec![0.0, 1.0]);
+        let mut p = TracePoint::zeroed();
+        t.compute_point_values_with_prev(k, Vec2::new(0.25, 0.25), &mut p, None)
+            .unwrap();
+        let id = t.base.new_point(p);
+        let mut out = TraceOutput::default();
+        let cause = IntersectFailure::MoveNotProved { budget: 0. };
+        REFUSE_AFTER_PIECE.set(Some((0, cause)));
+        t.trace_curve_2(k, id, &mut out).unwrap();
+        assert!(REFUSE_AFTER_PIECE.take().is_none());
+        assert_eq!(out.uv_curves.len(), 1);
+        let ivl = out.uv_curves[0].natural_interval();
+        assert!(
+            ivl.min() == 0.0 && (ivl.max() - 0.5).abs() < 1e-3,
+            "{ivl:?}"
+        );
     }
 
     #[test]
