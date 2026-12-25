@@ -11,7 +11,9 @@ use crate::model::{Result, SketchError};
 pub mod fallback;
 
 static DEFAULT_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/liberation-sans/LiberationSans-Regular.ttf"));
-static DRAWING_SYMBOL_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf"));
+/// The drawing symbols shared by paper text and the desktop and web interfaces.
+pub static DRAWING_SYMBOL_FONT: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf"));
 
 /// Family name of the built-in font (also what an empty or absent font name means).
 pub const DEFAULT_FONT_FAMILY: &str = "Liberation Sans";
@@ -77,7 +79,7 @@ impl FontData {
     }
 }
 
-/// The bundled paper fallback for depth, counterbore and countersink symbols.
+/// The bundled paper fallback for diameter, depth, counterbore and countersink symbols.
 pub(crate) fn drawing_symbols() -> FontData {
     FontData { bytes: FontBytes::Builtin(DRAWING_SYMBOL_FONT), index: 0, weight: None }
 }
@@ -237,6 +239,11 @@ pub fn find_family_in(dirs: &[PathBuf], name: &str) -> Result<Option<FontData>> 
 pub fn find_style_in(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> Result<Option<(FontData, bool, bool)>> {
     let want = normalize(name);
     if want.is_empty() {
+        return Ok(None);
+    }
+    // No folders to walk (the browser has none): nothing can be found. The search and the answer it keeps read the clock,
+    // and the browser's `std` has none: `Instant::now` panics there, so a named font stopped the page instead of being refused.
+    if dirs.is_empty() {
         return Ok(None);
     }
     let key = lookup_key(dirs, &want, bold, italic);
@@ -573,24 +580,30 @@ struct FaceNames {
 }
 
 /// A face named by its full or PostScript name: that face, whatever the style asked for.
-const FULL_NAME_SCORE: u32 = 40;
+const FULL_NAME_SCORE: u32 = 80;
 
 impl FaceNames {
     /// How well the face answers to a (normalised) name in a style: its full or PostScript
     /// name in that style, else its family's face of that style, else (lower) another face of
     /// the family, bold matching first, else its full name in another style (a regular face's
-    /// full name is often the family's: "Arial" is not the bold Arial); 0 no match.
+    /// full name is often the family's: "Arial" is not the bold Arial); 0 no match. Of two faces
+    /// in one style, the one whose own family it is comes first: Arial Narrow Bold gives "Arial"
+    /// too, as the typographic family it is a width of (#36607).
     fn score(&self, want: &str, bold: bool, italic: bool) -> u32 {
         use ttf_parser::name_id;
-        let style =
-            if self.bold == bold && self.italic == italic { 30 } else { 20 + 2 * u32::from(self.bold == bold) + u32::from(self.italic == italic) };
+        let style = if self.bold == bold && self.italic == italic {
+            60
+        } else {
+            40 + 4 * u32::from(self.bold == bold) + 2 * u32::from(self.italic == italic)
+        };
         self.names
             .iter()
             .filter(|(_, n)| n == want)
             .map(|(id, _)| match *id {
                 name_id::FULL_NAME | name_id::POST_SCRIPT_NAME if self.bold == bold && self.italic == italic => FULL_NAME_SCORE,
                 name_id::FULL_NAME | name_id::POST_SCRIPT_NAME => 10,
-                name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY => style,
+                name_id::FAMILY => style + 1,
+                name_id::TYPOGRAPHIC_FAMILY => style,
                 _ => 0,
             })
             .max()
@@ -1105,7 +1118,19 @@ fn read_font_stamped(path: &Path, known: Option<FileStamp>) -> std::result::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_testkit::named_font;
     use ttf_parser::name_id;
+
+    /// The browser has no font folders: a named font is not found, and nothing is searched or kept for it. The search reads the
+    /// clock (`Instant::now`), which panics in the browser's `std`; here the kept answer it leaves is what shows it ran.
+    #[test]
+    fn a_font_searched_for_in_no_folders_is_not_found_without_a_search() {
+        let name = "No Folders Test Sans";
+        assert!(find_style_in(&[], name, false, false).unwrap().is_none());
+        assert!(find_style_in(&[], name, true, true).unwrap().is_none());
+        let kept = lookups().lock().unwrap();
+        assert!(!kept.keys().any(|(_, kept_name, _, _)| *kept_name == normalize(name)), "a search ran for a font with no folders to look in");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1275,6 +1300,43 @@ mod tests {
             assert!(face.is_bold() && face.is_italic());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Arial Narrow's files give "Arial" as their typographic family, and the bold one comes
+    /// before arialbd.ttf in the folder: bold Arial was set in Arial Narrow Bold (#36607).
+    #[test]
+    fn a_family_in_a_style_is_its_own_face_not_a_narrow_one_of_the_wider_family() {
+        let root = std::env::temp_dir().join(format!("solidcraft-narrow-{}", std::process::id()));
+        let (both, narrow_only) = (root.join("both"), root.join("narrow"));
+        for dir in [&both, &narrow_only] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let styles = [("", false, false), ("Bold", true, false), ("Italic", false, true), ("Bold Italic", true, true)];
+        let file = |family: &str, style: &str| format!("{family} {style}.ttf");
+        for (style, bold, italic) in styles {
+            let full = |family: &str| format!("{family} {style}").trim().to_string();
+            let own = named_font(DEFAULT_FONT, &[(name_id::FAMILY, "Arial"), (name_id::FULL_NAME, &full("Arial"))], bold, italic).unwrap();
+            let narrow_names =
+                [(name_id::FAMILY, "Arial Narrow"), (name_id::FULL_NAME, &full("Arial Narrow")), (name_id::TYPOGRAPHIC_FAMILY, "Arial")];
+            let narrow = named_font(DEFAULT_FONT, &narrow_names, bold, italic).unwrap();
+            // Capitals sort before small letters, as ARIALNB.TTF does before arialbd.ttf.
+            std::fs::write(both.join(file("arial", style)), own).unwrap();
+            for dir in [&both, &narrow_only] {
+                std::fs::write(dir.join(file("ARIALN", style)), &narrow).unwrap();
+            }
+        }
+        let found = |dir: &PathBuf, family: &str, bold: bool, italic: bool| {
+            let (data, face_bold, face_italic) = find_style_in(std::slice::from_ref(dir), family, bold, italic).unwrap().expect(family);
+            assert_eq!((face_bold, face_italic), (bold, italic), "{family}");
+            data.path().unwrap().file_name().unwrap().to_string_lossy().into_owned()
+        };
+        for (style, bold, italic) in styles {
+            assert_eq!(found(&both, "Arial", bold, italic), file("arial", style));
+            assert_eq!(found(&both, "Arial Narrow", bold, italic), file("ARIALN", style));
+            // Without Arial itself, its narrow width still answers to the name.
+            assert_eq!(found(&narrow_only, "Arial", bold, italic), file("ARIALN", style));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

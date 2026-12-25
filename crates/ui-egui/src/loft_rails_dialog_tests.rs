@@ -795,7 +795,7 @@ fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
 }
 
 /// Sections made without picking profiles, from squares with round holes, keep that default as a
-/// rule (`drawn_material`) that follows their sketches (#33362). An unchanged edit keeps both; a
+/// rule (`drawn_material_filled`) that follows their sketches (#33362). An unchanged edit keeps both; a
 /// pick in one section's sketch, even of the region it has, saves that section as picked and
 /// leaves the other one the rule.
 #[test]
@@ -815,11 +815,11 @@ fn an_edit_keeps_the_default_profile_rule_section_by_section() {
         FeatureKind::Loft { sections, .. } => sections.iter().map(|s| s.profiles.clone()).collect::<Vec<_>>(),
         k => panic!("{k:?}"),
     };
-    assert_eq!(sections(&h), vec![ProfileSel::DrawnMaterial, ProfileSel::DrawnMaterial]);
+    assert_eq!(sections(&h), vec![ProfileSel::DrawnMaterialFilled, ProfileSel::DrawnMaterialFilled]);
     h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
     h.frames(8);
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    let rule = json!({"type": "drawn_material"});
+    let rule = json!({"type": "drawn_material_filled"});
     assert_eq!(commands[0].1["params"]["sections"], json!([{"sketch": low, "profiles": rule}, {"sketch": high, "profiles": rule}]));
     let plate = |h: &Harness, sketch: u64| {
         h.app.session.model.state().sketch(sketch).unwrap().profiles.iter().position(|p| !p.region.holes.is_empty()).unwrap()
@@ -870,6 +870,31 @@ fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
         ok(&mut h);
         assert_eq!(says(&h), sampled, "{body}");
     }
+}
+
+/// A loft with a section on a flat 3D sketch loop (#32026) opens no Loft dialog, which would
+/// drop the section: the status line says so and names what edits it, and the design is as it
+/// was.
+#[test]
+fn editing_a_loft_through_a_3d_sketch_loop_says_what_edits_it() {
+    let mut h = Harness::new();
+    for (name, z) in [("Lo", 0), ("Hi", 30)] {
+        h.app.run("sketch.create3d", json!({"name": name})).unwrap();
+        h.app.run("sketch.line3d", json!({"points": [[-10, -10, z], [10, -10, z], [10, 10, z], [-10, 10, z], [-10, -10, z]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app
+        .run("solid.loft", json!({"sections": [{"sketch": "Lo", "profiles_3d": [0]}, {"sketch": "Hi", "profiles_3d": [0]}], "operation": "new"}))
+        .unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let (text, _, error) = h.app.status.as_ref().expect("a status explains the missing editor");
+    assert!(text.contains("3D sketch loop") && text.contains("timeline.redefine"), "{text}");
+    assert!(!error, "an informational notice");
+    assert_eq!(h.app.session.doc.to_json(), before);
 }
 
 /// Click a widget the dialog publishes by its handle, then let the dialog draw again.
