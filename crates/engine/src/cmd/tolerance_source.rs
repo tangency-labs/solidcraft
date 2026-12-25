@@ -150,7 +150,7 @@ impl<'a> Sources<'a> {
             return no(StudyLinkState::Lost, format!("dimension not found; {}", self.repair));
         };
         if dimension.kind.is_angle() {
-            return unreadable("an angular dimension cannot supply a length".into());
+            return unreadable("an angular dimension cannot supply a length");
         }
         let view = drawing.resolve_view(dimension.view).or_else(|why| unreadable(why.to_string()))?;
         self.check_state(&view)?;
@@ -167,7 +167,7 @@ impl<'a> Sources<'a> {
             return unreadable(format!("repair the failing feature `{name}` before measuring this view"));
         }
         let resolved = from.doc.resolve_dimensions(&from.model, drawing, &[at.dimension]).or_else(|why| unreadable(why.to_string()))?;
-        let Some(resolved) = resolved.into_iter().next() else { return unreadable("dimension could not be read".into()) };
+        let Some(resolved) = resolved.into_iter().next() else { return unreadable("dimension could not be read") };
         if !matches!(resolved.status, Status::Ok | Status::Overridden) {
             let state = match resolved.status {
                 Status::Lost(..) => StudyLinkState::Lost,
@@ -195,11 +195,11 @@ impl<'a> Sources<'a> {
             },
             None if resolved.members.is_empty() => match resolved.measured {
                 Some(measured) => measured,
-                None => return unreadable("no current measurement".into()),
+                None => return unreadable("no current measurement"),
             },
-            None => return unreadable("a chain, baseline or ordinate requires an explicit member".into()),
+            None => return unreadable("a chain, baseline or ordinate requires an explicit member"),
         };
-        if measured.value.is_finite() { Ok(measured.value) } else { unreadable("measurement is not finite".into()) }
+        if measured.value.is_finite() { Ok(measured.value) } else { unreadable("measurement is not finite") }
     }
 }
 
