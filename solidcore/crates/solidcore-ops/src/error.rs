@@ -1154,7 +1154,9 @@ impl Error {
                 | OffsetRefusal::WallsMeetAcross { .. }
                 | OffsetRefusal::SheetFaceVanishes { .. }
                 | OffsetRefusal::SheetOffsetEmpty { .. }
-                | OffsetRefusal::DraftConeCloses => SOME_SIZE,
+                | OffsetRefusal::DraftConeCloses
+                | OffsetRefusal::DraftBeyondHinge { .. }
+                | OffsetRefusal::DraftLeansPastSquare { .. } => SOME_SIZE,
                 // no wall size helps (the face bends nowhere the kernel's sizing looked); the
                 // extension is the kernel's, not a size the caller asks
                 OffsetRefusal::NotCertified { .. }
@@ -1389,6 +1391,24 @@ pub enum OffsetRefusal {
     /// A drafted cone whose neutral plane is at or past its apex, so its radius on the neutral
     /// plane is not positive and there is no hinge circle.
     DraftNeutralPlanePastApex,
+    /// A drafted plane whose line on the neutral plane (its hinge) makes too small an angle
+    /// with the pull for the draft: no turn about it gives the face its own lean plus the
+    /// draft angle. `largest` is the largest draft angle it can turn by, radians, signed as
+    /// asked: an upper limit for the face, not shown to build the body.
+    DraftBeyondHinge {
+        /// The largest draft angle the face can turn by about its hinge, radians, signed as
+        /// asked.
+        largest: f64,
+    },
+    /// A drafted plane whose own lean plus the draft angle reaches a right angle to the pull,
+    /// so the face would tip past square to it. `largest` is the largest draft angle that
+    /// keeps it below, radians, signed as asked: an upper limit for the face, not shown to
+    /// build the body.
+    DraftLeansPastSquare {
+        /// The largest draft angle that keeps the face below square to the pull, radians,
+        /// signed as asked.
+        largest: f64,
+    },
     /// How far the surfaces beside an edge or at a vertex of the face must be extended to
     /// meet has no certified bound (a pair or corner of kinds it does not bound yet): refused
     /// before anything changed.
@@ -1698,6 +1718,16 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::DraftNeutralPlanePastApex => {
                 write!(f, "the neutral plane is at or past a drafted cone's apex")
             }
+            OffsetRefusal::DraftBeyondHinge { largest } => write!(
+                f,
+                "a drafted plane's line on the neutral plane is too near the pull for the draft \
+                 angle; the face can turn by at most {largest} rad"
+            ),
+            OffsetRefusal::DraftLeansPastSquare { largest } => write!(
+                f,
+                "a drafted plane's own lean plus the draft angle reaches a right angle to the \
+                 pull; a draft angle of at most {largest} rad keeps it below"
+            ),
             OffsetRefusal::ReachUncertified => {
                 write!(
                     f,
@@ -4381,6 +4411,14 @@ mod remedy_tests {
                 UNSUPPORTED,
             ),
             (offset(OffsetRefusal::DraftConeCloses), SOME_SIZE),
+            (
+                offset(OffsetRefusal::DraftBeyondHinge { largest: 0.1 }),
+                SOME_SIZE,
+            ),
+            (
+                offset(OffsetRefusal::DraftLeansPastSquare { largest: 0.2 }),
+                SOME_SIZE,
+            ),
             (offset(OffsetRefusal::DraftNeutralPlanePastApex), None),
             (offset(OffsetRefusal::ReachUncertified), UNSUPPORTED),
             (offset(OffsetRefusal::LoopGapUncertified), UNSUPPORTED),
