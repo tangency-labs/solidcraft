@@ -1,0 +1,1 @@
+offset: where two faces weave across each other within the tolerance along an edge, the side read at its middle stands if another point of the edge confirms it: a stitched Blend Surface with such an edge builds again, where it was refused since #38196 (#39766)
