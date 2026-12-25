@@ -1665,10 +1665,12 @@ fn compact_table_skip_rows_reveal_and_cell_selection_use_compact_height() {
     }
 }
 
-/// A cell that shows a number with a real minus sign copies it with the `-` a spreadsheet reads.
+/// A cell that shows a number with a real minus sign copies it with the `-` a spreadsheet reads. A
+/// name keeps its characters.
 #[test]
 fn a_copied_cell_writes_a_hyphen_for_its_minus_sign() {
-    for (shown, copied) in [("−40.5 mm", "-40.5 mm"), ("(−1, 2, −3) mm", "(-1, 2, -3) mm"), ("0.00 mm", "0.00 mm")] {
+    for (shown, copied) in [("−40.5 mm", "-40.5 mm"), ("(−1, 2, −3) mm", "(-1, 2, -3) mm"), ("0.00 mm", "0.00 mm"), ("Alloy−A", "Alloy−A")]
+    {
         let ctx = crate::test_support::context();
         let corner = std::cell::Cell::new(egui::Pos2::ZERO);
         let mut draw = |ui: &mut egui::Ui| {

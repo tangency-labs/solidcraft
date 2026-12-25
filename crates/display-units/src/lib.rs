@@ -152,12 +152,26 @@ pub fn typed(text: &str) -> Cow<'_, str> {
 /// A hyphen anywhere else stays (`10-20`, `1/4-20`, `ISO 7380-1`, `B-B`, `box/-x`), and so does
 /// everything in quotes or backticks.
 ///
-/// [`typed`] turns the text back.
+/// [`unshown`] turns the text back.
 pub fn shown(text: &str) -> Cow<'_, str> {
     if !text.contains('-') {
         return Cow::Borrowed(text);
     }
     rewritten(text, |cs, i, c| if c == '-' && starts_number(cs, i + 1) && follows_a_break(cs, i) { MINUS } else { c })
+}
+
+/// A finished text for people with the `-` of its negative numbers again, as a reply or the
+/// clipboard writes them: each minus sign where [`shown`] or [`Signed`] puts one, on a number or in
+/// its exponent. One in a name stays (`part−A`), where [`typed`], which reads a value, folds every
+/// minus.
+pub fn unshown(text: &str) -> Cow<'_, str> {
+    if !text.contains(MINUS) {
+        return Cow::Borrowed(text);
+    }
+    rewritten(text, |cs, i, c| {
+        let sign = c == MINUS && ((starts_number(cs, i + 1) && follows_a_break(cs, i)) || exponent_sign(cs, i));
+        if sign { '-' } else { c }
+    })
 }
 
 /// `text` with each character outside quotes replaced by what `with` gives for it (all characters,
@@ -252,7 +266,7 @@ fn follows_a_break(cs: &[char], i: usize) -> bool {
 mod tests {
     use std::borrow::Cow;
 
-    use super::{Signed, format_length, length_number, length_precision, shown, typed, unit_scale};
+    use super::{Signed, format_length, length_number, length_precision, shown, typed, unit_scale, unshown};
 
     #[test]
     fn signed_numbers_have_a_real_minus_and_none_on_a_rounded_zero() {
@@ -391,6 +405,7 @@ mod tests {
         ] {
             assert_eq!(shown(text), read, "{text}");
             assert_eq!(typed(&shown(text)), text, "{text}");
+            assert_eq!(unshown(&shown(text)), text, "{text}");
         }
         assert!(matches!(shown("5 mm"), Cow::Borrowed("5 mm")));
         // Every text of up to five of these characters comes back too, wherever its quotes are.
@@ -398,7 +413,35 @@ mod tests {
         for n in 0..marks.len().pow(5) {
             let text: String = (0..5).map(|place| marks[n / marks.len().pow(place) % marks.len()]).collect();
             assert_eq!(typed(&shown(&text)), text);
+            assert_eq!(unshown(&shown(&text)), text);
         }
+    }
+
+    #[test]
+    fn unshown_text_has_hyphens_on_its_numbers_and_keeps_its_names() {
+        for (text, read) in [
+            ("−5.00 mm", "-5.00 mm"),
+            ("(−5, 3,−2.5)", "(-5, 3,-2.5)"),
+            ("Y · −25.40 mm", "Y · -25.40 mm"),
+            ("−90…−45", "-90…-45"),
+            ("−1.5e−3 mm", "-1.5e-3 mm"),
+            ("Moved part−A by −5 mm", "Moved part−A by -5 mm"),
+            // Names and paths.
+            ("part−A", "part−A"),
+            ("/tmp/part−5/B−2.sc", "/tmp/part−5/B−2.sc"),
+            ("d1e−3", "d1e−3"),
+            ("10−20", "10−20"),
+            ("10–20 mm", "10–20 mm"),
+            ("the name \"−5\" at −5", "the name \"−5\" at -5"),
+            ("−", "−"),
+            ("", ""),
+        ] {
+            assert_eq!(unshown(text), read, "{text}");
+        }
+        for v in [-5.0, -1.5e-7, 2.5e-3] {
+            assert_eq!(unshown(&format!("({:.3e}, {:e})", Signed(v), Signed(v))), format!("({v:.3e}, {v:e})"));
+        }
+        assert!(matches!(unshown("-5 mm"), Cow::Borrowed("-5 mm")));
     }
 
     #[test]

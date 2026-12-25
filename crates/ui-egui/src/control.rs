@@ -246,10 +246,10 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
     .collect()
 }
 
-/// The status line as `ui.inspect` and a start report it: a minus sign the window shows is the `-`
-/// every reply writes.
+/// The status line as `ui.inspect` and a start report it: the minus sign the window shows on a
+/// number is the `-` every reply writes, and names keep their characters.
 fn status_state(app: &SolveApp) -> Option<Value> {
-    app.status.as_ref().map(|(text, _, error)| json!({"text": solidcraft_display_units::typed(text), "error": error}))
+    app.status.as_ref().map(|(text, _, error)| json!({"text": solidcraft_display_units::unshown(text), "error": error}))
 }
 
 /// What a start or an edit opened: the tool, the dialog and the windows. `pending` while it
@@ -3393,6 +3393,15 @@ pub(crate) mod tests {
         let status = hidden["result"]["modules"].as_array().unwrap().iter().find(|module| module["id"] == "status").unwrap();
         assert_eq!(status["visible"], false);
         assert_eq!(status["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
+    }
+
+    /// The status a reply reports writes its numbers with `-`; a name in it stays as it is (#40332).
+    #[test]
+    fn a_reported_status_has_hyphens_on_numbers_and_keeps_names() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.set_status("Opened /tmp/part−A.sc at X −5.00 mm", false);
+        let status = super::status_state(&app).unwrap();
+        assert_eq!(status, json!({"text":"Opened /tmp/part−A.sc at X -5.00 mm","error":false}));
     }
 
     #[test]
