@@ -1026,8 +1026,8 @@ mod tests {
         let network = Network::new(
             geometry,
             vec![
-                PathEdge { key: "left".into(), points: vec![Vec3::ZERO, Vec3::X * 10.0] },
-                PathEdge { key: "right".into(), points: vec![Vec3::Y * 20.0, Vec3::Y * 20.0 + Vec3::X * 10.0] },
+                PathEdge { key: "left".into(), points: vec![Vec3::ZERO, Vec3::X * 10.0], tangents: [None; 2] },
+                PathEdge { key: "right".into(), points: vec![Vec3::Y * 20.0, Vec3::Y * 20.0 + Vec3::X * 10.0], tangents: [None; 2] },
             ],
         )
         .unwrap();
@@ -1102,7 +1102,11 @@ mod tests {
             axes.to_vec(),
         ] {
             let network = Network::new(
-                directions.iter().enumerate().map(|(i, &d)| PathEdge { key: format!("edge{i}"), points: vec![Vec3::ZERO, d * 20.0] }).collect(),
+                directions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &d)| PathEdge { key: format!("edge{i}"), points: vec![Vec3::ZERO, d * 20.0], tangents: [None; 2] })
+                    .collect(),
             )
             .unwrap();
             let mut settings = PipeSettings { diameter: 2.0, ..Default::default() };
@@ -1117,9 +1121,9 @@ mod tests {
             assert!(built.cage.mesh(1).unwrap().normals.iter().all(|p| p.is_finite()));
         }
         let short = Network::new(vec![
-            PathEdge { key: "a".into(), points: vec![Vec3::ZERO, Vec3::X] },
-            PathEdge { key: "b".into(), points: vec![Vec3::ZERO, Vec3::Y] },
-            PathEdge { key: "c".into(), points: vec![Vec3::ZERO, Vec3::Z] },
+            PathEdge { key: "a".into(), points: vec![Vec3::ZERO, Vec3::X], tangents: [None; 2] },
+            PathEdge { key: "b".into(), points: vec![Vec3::ZERO, Vec3::Y], tangents: [None; 2] },
+            PathEdge { key: "c".into(), points: vec![Vec3::ZERO, Vec3::Z], tangents: [None; 2] },
         ])
         .unwrap();
         assert!(short.build(&PipeSettings::default()).is_err());
@@ -1130,7 +1134,7 @@ mod tests {
         use super::pipe_network::Network;
         use crate::kernel::api::Vec3;
         use solidcraft_feature_forms::pipe_network::PathEdge;
-        let edge = |key: &str, a: Vec3, b: Vec3| PathEdge { key: key.into(), points: vec![a, b] };
+        let edge = |key: &str, a: Vec3, b: Vec3| PathEdge { key: key.into(), points: vec![a, b], tangents: [None; 2] };
         let source = vec![edge("a", Vec3::ZERO, Vec3::X), edge("b", Vec3::X, Vec3::X * 10.0)];
         let network = Network::new(source.clone()).unwrap();
         assert_eq!(network.chains().len(), 1);
@@ -1168,7 +1172,7 @@ mod tests {
                 Vec3::new(a.det_cos(), a.det_sin(), 0.0)
             })
             .collect();
-        let closed = Network::new(vec![PathEdge { key: "circle".into(), points: circle }]).unwrap();
+        let closed = Network::new(vec![PathEdge { key: "circle".into(), points: circle, tangents: [None; 2] }]).unwrap();
         assert!(closed.chains()[0].closed);
         assert_eq!(closed.sample(0, 1).unwrap().len(), 4);
         assert!(network.sample(usize::MAX, 3).is_err());
@@ -1184,8 +1188,11 @@ mod tests {
         let mut paths =
             vec![vec![Vec3::X, -Vec3::X, Vec3::Y], vec![Vec3::X, Vec3::new(-0.5, 0.866025403784, 0.0), Vec3::new(-0.5, -0.866025403784, 0.0)]];
         for (id, directions) in paths.drain(..).enumerate() {
-            let source =
-                directions.iter().enumerate().map(|(i, &d)| PathEdge { key: format!("edge{i}"), points: vec![Vec3::ZERO, d * 20.0] }).collect();
+            let source = directions
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| PathEdge { key: format!("edge{i}"), points: vec![Vec3::ZERO, d * 20.0], tangents: [None; 2] })
+                .collect();
             let network = Network::new(source).unwrap();
             let built = network.build(&PipeSettings { diameter: 2.0, ..Default::default() }).unwrap();
             let definition = Definition {
@@ -1211,7 +1218,7 @@ mod tests {
                 Vec3::new(a.det_cos() * 10.0, a.det_sin() * 10.0, (2.0 * a).det_sin())
             })
             .collect();
-        let network = Network::new(vec![PathEdge { key: "closed".into(), points }]).unwrap();
+        let network = Network::new(vec![PathEdge { key: "closed".into(), points, tangents: [None; 2] }]).unwrap();
         let built = network.build(&PipeSettings { diameter: 1.0, path_samples: 16, ..Default::default() }).unwrap();
         let definition = Definition {
             imported: None,
@@ -1236,7 +1243,7 @@ mod tests {
         use solidcraft_feature_forms::VertexCrease;
         use solidcraft_feature_forms::pipe_network::{EndShape, PathEdge, PipeSettings};
         use std::collections::BTreeSet;
-        let edge = |key: &str, points: Vec<Vec3>| PathEdge { key: key.into(), points };
+        let edge = |key: &str, points: Vec<Vec3>| PathEdge { key: key.into(), points, tangents: [None; 2] };
         // One path 40 mm along +X, diameter 10: three intervals, so 4 rings of 8 points (0..32,
         // the start's ring 0..8 and the end's 24..32) and 24 side faces. A closed end adds a
         // 2 by 2 grid: its middle point and 4 faces, the start's grid first.
@@ -1305,7 +1312,7 @@ mod tests {
         use super::pipe_network::Network;
         use crate::kernel::api::Vec3;
         use solidcraft_feature_forms::pipe_network::{PathEdge, PipeSettings};
-        let edge = |key: &str, points: Vec<Vec3>| PathEdge { key: key.into(), points };
+        let edge = |key: &str, points: Vec<Vec3>| PathEdge { key: key.into(), points, tangents: [None; 2] };
         let closed = |edges: Vec<PathEdge>| -> Vec<bool> {
             let settings = PipeSettings { diameter: 2.0, ..Default::default() };
             Network::new(edges).unwrap().build(&settings).unwrap().segments.iter().map(|s| s.closed).collect()
@@ -1326,7 +1333,7 @@ mod tests {
         use super::pipe_network::Network;
         use crate::kernel::api::Vec3;
         use solidcraft_feature_forms::pipe_network::{EndShape, PathEdge, PipeSettings};
-        let line = Network::new(vec![PathEdge { key: "line".into(), points: vec![Vec3::ZERO, Vec3::X * 40.0] }]).unwrap();
+        let line = Network::new(vec![PathEdge { key: "line".into(), points: vec![Vec3::ZERO, Vec3::X * 40.0], tangents: [None; 2] }]).unwrap();
         for (start, end) in [(EndShape::Flat, EndShape::Point), (EndShape::Round, EndShape::Soft), (EndShape::Point, EndShape::Open)] {
             let built = line.build(&PipeSettings { start, end, ..Default::default() }).unwrap();
             let definition = Definition {
@@ -1349,6 +1356,94 @@ mod tests {
             let expected: &[&str] = if open { &["shell 0 is open, not closed", "volume 0"] } else { &[] };
             assert_eq!(body.validity(), expected, "{start:?} {end:?}");
             assert_eq!(body.shell_count(), 1, "{start:?} {end:?}");
+        }
+    }
+    // An arc of radius 100 about (100, 0, 0) from the origin, where it runs along +Y: a quarter
+    // to (100, 100, 0), where it runs along +X, or a half to (200, 0, 0), where it runs along -Y,
+    // as chords of 30° or of 15°. Three path samples take a quarter's rings to its points at
+    // 180°, 150°, 120° and 90° about the centre, from either set of chords, so the path's end
+    // pieces run 15° off the arc's directions. A ring of radius 5 square to such a piece reaches
+    // 5 sin 15° = 1.29410 past the plane square to the arc.
+    #[test]
+    fn network_pipe_ends_sit_square_to_their_curve_and_soft_ends_to_their_piece() {
+        use super::pipe_network::Network;
+        use crate::kernel::api::Vec3;
+        use solidcraft_feature_forms::pipe_network::{EndShape, PathEdge, PipeSettings};
+        let arc = |degrees: usize, step: usize| -> Vec<Vec3> {
+            let at = |i: usize| ((180 - i * step) as f64).to_radians();
+            (0..=degrees / step).map(|i| Vec3::new(100.0 + 100.0 * at(i).det_cos(), 100.0 * at(i).det_sin(), 0.0)).collect()
+        };
+        let far = Vec3::new(100.0, 100.0, 0.0);
+        let exact = |step| PathEdge { key: "arc".into(), points: arc(90, step), tangents: [Some(Vec3::Y), Some(Vec3::X)] };
+        let sampled = |step| PathEdge { key: "arc".into(), points: arc(90, step), tangents: [None; 2] };
+        let pipe = |shape: EndShape, path_samples| PipeSettings { diameter: 10.0, path_samples, start: shape, end: shape, ..Default::default() };
+        let cage = |edge: PathEdge, shape| Network::new(vec![edge]).unwrap().build(&pipe(shape, 3)).unwrap().cage;
+        // How far the ring at each end reaches past the plane square to the arc there.
+        let reach = |edge: PathEdge, shape| {
+            let cage = cage(edge, shape);
+            [(Vec3::ZERO, Vec3::Y), (far, Vec3::X)].map(|(centre, normal)| {
+                let ring: Vec<_> = cage.points.iter().map(|p| *p - centre).filter(|p| (p.length() - 5.0).abs() < 1e-9).collect();
+                assert_eq!(ring.len(), 8);
+                ring.iter().map(|p| p.dot(normal).abs()).fold(0.0, f64::max)
+            })
+        };
+        let near = |reach: [f64; 2], expected: f64| reach.iter().all(|r| (r - expected).abs() < 1e-5);
+        // A flat end with its curve's direction is square to the curve, however the curve is
+        // cut into points; without one it is square to the path's end piece, as before.
+        for step in [30, 15] {
+            assert!(reach(exact(step), EndShape::Flat).iter().all(|r| *r < 1e-9), "{step}");
+            assert!(near(reach(sampled(step), EndShape::Flat), 1.29410), "{step}");
+        }
+        // A soft or open end stays square to the path's own piece, and the curve's direction
+        // changes nothing of the cage; nor does it for a round or pointed end, which stays on
+        // the piece as it was built before ends took a direction.
+        for shape in [EndShape::Soft, EndShape::Open] {
+            for edge in [exact(30), exact(15), sampled(15)] {
+                assert!(near(reach(edge, shape), 1.29410), "{shape:?}");
+            }
+        }
+        for shape in [EndShape::Soft, EndShape::Open, EndShape::Round, EndShape::Point] {
+            assert_eq!(cage(exact(15), shape), cage(sampled(15), shape), "{shape:?}");
+        }
+        // A chain that runs a curve backwards takes its directions the other way round: a 40 mm
+        // line, which gives no directions, joins the arc at (100, 100, 0), stored towards the arc
+        // or away from it, with the arc stored from the origin or towards it. Whichever end the
+        // one chain is traced from, one of its two curves runs backwards, and the flat end at the
+        // origin lies in y = 0, square to the arc's Y there and not to its X at the other end.
+        let tail = |towards: bool| {
+            let mut points = vec![Vec3::new(140.0, 100.0, 0.0), far];
+            if !towards {
+                points.reverse();
+            }
+            PathEdge { key: "tail".into(), points, tangents: [None; 2] }
+        };
+        let back = PathEdge { key: "arc".into(), points: arc(90, 15).into_iter().rev().collect(), tangents: [Some(-Vec3::X), Some(-Vec3::Y)] };
+        for edges in [vec![tail(true), exact(15)], vec![back, tail(false)], vec![exact(15), tail(false)]] {
+            let network = Network::new(edges).unwrap();
+            assert_eq!(network.chains().len(), 1);
+            let cage = network.build(&pipe(EndShape::Flat, 5)).unwrap().cage;
+            let ring: Vec<_> = cage.points.iter().filter(|p| (p.length() - 5.0).abs() < 1e-9).collect();
+            assert_eq!(ring.len(), 8);
+            assert!(ring.iter().all(|p| p.y.abs() < 1e-9), "{ring:?}");
+        }
+        // A half circle as one straight piece along +X leaves both ends 90° off the piece, more
+        // than the 60° an end turns: a flat end stays square to the piece, as it is built without
+        // the arc's directions. On two pieces, 45° off, both rings lie in y = 0, square to the
+        // arc's +Y and -Y at (0, 0, 0) and (200, 0, 0).
+        let own = [Some(Vec3::Y), Some(-Vec3::Y)];
+        let flat = |tangents, path_samples| {
+            Network::new(vec![PathEdge { key: "half".into(), points: arc(180, 15), tangents }])
+                .unwrap()
+                .build(&pipe(EndShape::Flat, path_samples))
+                .unwrap()
+                .cage
+        };
+        assert_eq!(flat(own, 1), flat([None; 2], 1));
+        let square = flat(own, 2);
+        for centre in [Vec3::ZERO, Vec3::new(200.0, 0.0, 0.0)] {
+            let ring: Vec<_> = square.points.iter().filter(|p| ((**p - centre).length() - 5.0).abs() < 1e-9).collect();
+            assert_eq!(ring.len(), 8, "{centre:?}");
+            assert!(ring.iter().all(|p| p.y.abs() < 1e-9), "{ring:?}");
         }
     }
     #[test]

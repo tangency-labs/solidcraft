@@ -424,6 +424,211 @@ mod tests {
         assert!((1132.6 - 2.6..1133.9 + 2.6).contains(&area), "{area}");
     }
 
+    /// A pipe along a quarter arc about (`l`, 0): from the origin, where the arc runs along +Y,
+    /// to (`l`, `l`), where it runs along +X. The pipe starts at (`l`, `l`).
+    fn arc_pipe(l: f64, diameter: f64, density: usize, samples: usize, [start, end]: [&str; 2]) -> Session {
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Arc"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.arc.center_point", &json!({"center":[l,0],"start":[0,0],"end":[l,l],"clockwise":true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute(
+            "form.pipe",
+            &json!({"sketch":sketch,"diameter":diameter,"section_density":density,"path_samples":samples,"start":start,"end":end}),
+        )
+        .unwrap();
+        s
+    }
+    /// The points of the open Form's cage on the ring of `radius` about `centre`.
+    fn ring(s: &Session, centre: Vec3, radius: f64) -> Vec<Vec3> {
+        open_form(s).cage.points.into_iter().filter(|p| (p.dist(centre) - radius).abs() < 1e-6 * radius).collect()
+    }
+    /// How far `points` leave the plane through `centre` square to `normal`, at most.
+    fn off_plane(points: &[Vec3], centre: Vec3, normal: Vec3) -> f64 {
+        points.iter().map(|p| (*p - centre).dot(normal).abs()).fold(0.0, f64::max)
+    }
+    /// Finish the open Form at the default tolerance, or why that was refused.
+    fn finished(s: &mut Session) -> std::result::Result<(), String> {
+        let reply = s.execute("form.prototype.commit", &json!({"name":"Arc form"})).map_err(|e| e.to_string())?;
+        s.model.result(reply["feature"].as_u64().unwrap()).unwrap().error.as_ref().map_or(Ok(()), |e| Err(e.to_string()))
+    }
+
+    // The two arcs of the review of the pipe ends, where Finish refused a flat start with a
+    // failed kernel check: diameter 40 at two section segments and five path samples on a radius
+    // of 600, and diameter 400 at one and two on 3200.
+    //
+    // The arc leaves the origin along +Y and reaches (l, l) along +X, so a flat end's ring lies
+    // in y = 0 there and in x = l here, and the finished body ends on those planes. A soft end
+    // stays square to the path's piece as sampled: a quarter arc in n pieces has its first chord
+    // 45° / n off the arc's direction, so the ring of radius r reaches r sin(45° / n) past the
+    // plane: 20 sin 9° = 3.1287 and 200 sin 22.5° = 76.537.
+    #[test]
+    fn form_pipe_flat_ends_on_quarter_arcs_sit_square_to_the_arc_and_finish() {
+        for (l, diameter, density, samples, soft_reach) in [(600.0, 40.0, 2, 5, 3.1287), (3200.0, 400.0, 1, 2, 76.537)] {
+            let (radius, far) = (diameter * 0.5, Vec3::new(l, l, 0.0));
+            let mut s = arc_pipe(l, diameter, density, samples, ["flat", "flat"]);
+            let (here, there) = (ring(&s, far, radius), ring(&s, Vec3::ZERO, radius));
+            assert_eq!((here.len(), there.len()), (8 * density, 8 * density), "{l}");
+            assert!(off_plane(&here, far, Vec3::X) < 1e-9 * l, "{l}: {here:?}");
+            assert!(off_plane(&there, Vec3::ZERO, Vec3::Y) < 1e-9 * l, "{l}: {there:?}");
+            finished(&mut s).unwrap_or_else(|e| panic!("{l}: {e}"));
+            let bbox = measured(&mut s)["bodies"][0]["bbox"].clone();
+            let (low_y, high_x) = (bbox["min"][1].as_f64().unwrap(), bbox["max"][0].as_f64().unwrap());
+            assert!(low_y.abs() < 0.06 && (high_x - l).abs() < 0.06, "{l}: {bbox}");
+            // As reported: the start flat, at (l, l), and the end soft.
+            let mut s = arc_pipe(l, diameter, density, samples, ["flat", "soft"]);
+            assert!(off_plane(&ring(&s, far, radius), far, Vec3::X) < 1e-9 * l, "{l}");
+            let soft = off_plane(&ring(&s, Vec3::ZERO, radius), Vec3::ZERO, Vec3::Y);
+            assert!((soft - soft_reach).abs() < 1e-3 * radius, "{l}: {soft}");
+            finished(&mut s).unwrap_or_else(|e| panic!("{l}: {e}"));
+        }
+    }
+
+    // A flat end sits square to its path's own direction there, whatever the path is drawn as,
+    // and not to the first piece the path is sampled into.
+    #[test]
+    fn form_pipe_ends_take_their_direction_from_each_kind_of_path() {
+        let flat = |s: &Session, radius: f64, ends: [(Vec3, Vec3); 2]| {
+            for (centre, normal) in ends {
+                let points = ring(s, centre, radius);
+                assert_eq!(points.len(), 8, "{centre:?}");
+                assert!(off_plane(&points, centre, normal) < 1e-7, "{centre:?}: {points:?}");
+            }
+        };
+        // A control point spline of degree 3 on five points, two pieces: it leaves its first
+        // point towards the second, along +Y, and reaches its last from the fourth, along +X.
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Bend"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.spline.control_point", &json!({"points":[[0,0],[0,40],[20,80],[60,100],[100,100]],"degree":3})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("form.pipe", &json!({"sketch":sketch,"diameter":10,"start":"flat","end":"flat"})).unwrap();
+        flat(&s, 5.0, [(Vec3::ZERO, Vec3::Y), (Vec3::new(100.0, 100.0, 0.0), Vec3::X)]);
+        // A 3D arc: a quarter circle of radius 50 about (0, 10, 0) in the plane y = 10, from
+        // (50, 10, 0), where it runs along +Z, through 50 / √2 on both axes to (0, 10, 50),
+        // where it runs along -X.
+        let mut s = Session::default();
+        s.execute("sketch.create3d", &json!({"name":"Hoop"})).unwrap();
+        s.execute("sketch.arc3d", &json!({"start":[50,10,0],"through":[35.35533905932738,10,35.35533905932738],"end":[0,10,50]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let hoop = s.doc.find_feature("Hoop").unwrap().id;
+        s.execute("form.pipe", &json!({"sketch":hoop,"diameter":10,"start":"flat","end":"flat"})).unwrap();
+        flat(&s, 5.0, [(Vec3::new(50.0, 10.0, 0.0), Vec3::Z), (Vec3::new(0.0, 10.0, 50.0), Vec3::X)]);
+        // A body's edge: the rounded bottom edge of a quarter disc of radius 50 about the origin,
+        // from (50, 0, 0), where it runs along Y, to (0, 50, 0), where it runs along X.
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Quarter"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.line", &json!({"points":[[0,50],[0,0],[50,0]]})).unwrap();
+        s.execute("sketch.arc.center_point", &json!({"center":[0,0],"start":[50,0],"end":[0,50],"clockwise":false})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch":sketch,"distance":5,"body_name":"Wedge"})).unwrap();
+        let mesh = s.model.state().body("Wedge").unwrap().mesh();
+        let rounded: Vec<_> =
+            mesh.edges.iter().enumerate().filter(|(_, e)| e.len() > 2 && e.iter().all(|p| p.z.abs() < 1e-8)).map(|(i, _)| i).collect();
+        assert_eq!(rounded.len(), 1);
+        s.execute("form.pipe", &json!({"body":"Wedge","edges":rounded,"diameter":4,"start":"flat","end":"flat"})).unwrap();
+        flat(&s, 2.0, [(Vec3::new(50.0, 0.0, 0.0), Vec3::Y), (Vec3::new(0.0, 50.0, 0.0), Vec3::X)]);
+        // A body's spline edge: the bottom edge of the control point spline above, closed by a
+        // line and extruded, with the spline's directions at its ends.
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Lobe"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.spline.control_point", &json!({"points":[[0,0],[0,40],[20,80],[60,100],[100,100]],"degree":3})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[100,100],[0,0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch":sketch,"distance":5,"body_name":"Lobe"})).unwrap();
+        let mesh = s.model.state().body("Lobe").unwrap().mesh();
+        let curved: Vec<_> =
+            mesh.edges.iter().enumerate().filter(|(_, e)| e.len() > 2 && e.iter().all(|p| p.z.abs() < 1e-8)).map(|(i, _)| i).collect();
+        assert_eq!(curved.len(), 1);
+        s.execute("form.pipe", &json!({"body":"Lobe","edges":curved,"diameter":4,"start":"flat","end":"flat"})).unwrap();
+        flat(&s, 2.0, [(Vec3::ZERO, Vec3::Y), (Vec3::new(100.0, 100.0, 0.0), Vec3::X)]);
+    }
+
+    // A control point spline on four points, its two middle ones dragged onto its start or onto
+    // its end: the straight line from the origin to (100, 100, 0), along (1, 1, 0). The end they
+    // lie on reads as the sketch's X, 45° off the line, and a flat end square to X was tilted by
+    // that; both flat ends are square to the line. With all four on the origin the curve has no
+    // length, and there is no pipe along it.
+    #[test]
+    fn form_pipe_ends_sit_square_to_a_spline_with_its_control_points_dragged_together() {
+        let dragged = |moves: Value| {
+            let mut s = Session::default();
+            let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Dragged"})).unwrap()["sketch"].as_u64().unwrap();
+            s.execute("sketch.spline.control_point", &json!({"points":[[0,0],[0,40],[20,80],[100,100]],"degree":3})).unwrap();
+            let reply = s.execute("sketch.move_points", &json!({"moves":moves})).unwrap();
+            assert!(reply["moved"].as_array().unwrap().iter().all(|m| m["reached"] == true), "{reply}");
+            s.execute("sketch.finish", &json!({})).unwrap();
+            let made = s.execute("form.pipe", &json!({"sketch":sketch,"diameter":10,"start":"flat","end":"flat"})).map_err(|e| e.to_string());
+            (s, made)
+        };
+        let along = Vec3::new(std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2, 0.0);
+        for onto in [[0, 0], [100, 100]] {
+            let (s, made) = dragged(json!([{"near":[0,40],"to":onto},{"near":[20,80],"to":onto}]));
+            made.unwrap_or_else(|e| panic!("{onto:?}: {e}"));
+            for centre in [Vec3::ZERO, Vec3::new(100.0, 100.0, 0.0)] {
+                let points = ring(&s, centre, 5.0);
+                assert_eq!(points.len(), 8, "{onto:?} {centre:?}");
+                assert!(off_plane(&points, centre, along) < 1e-7, "{onto:?} {centre:?}: {points:?}");
+            }
+        }
+        let (s, made) = dragged(json!([{"near":[0,40],"to":[0,0]},{"near":[20,80],"to":[0,0]},{"near":[100,100],"to":[0,0]}]));
+        let refusal = made.unwrap_err();
+        assert!(refusal.contains("positive length"), "{refusal}");
+        assert!(s.forms_prototype.is_none());
+    }
+
+    // A 3D sketch curve kept as a traced intersection: where the plane z = 0 meets the cylinder
+    // of radius 50 about Z, a quarter circle from (50, 0, 0), where it runs along +Y, to
+    // (0, 50, 0), where it runs along -X, traced from a cubic Bézier leader. Its points are four
+    // on the circle, 30° apart, so its last segments lie 15° off the circle's ends. No command
+    // makes such a wire (two crossing cylinders give an exact spline), so the test puts the
+    // record and the points on a drawn wire in place of its fit points. The curve's ends read
+    // off the record as the circle's directions there, leaving it along -Y and -X. A Soft pipe
+    // of diameter 4 along it builds; a Flat one sampled as one piece, a chord 45° off the
+    // circle at both ends, has its end rings square to the circle, in y = 0 and x = 0.
+    #[test]
+    fn form_pipe_runs_along_a_traced_intersection_curve() {
+        use solidcraft_kernel::api::record::brep::{Curve, Frame, Surface};
+        use solidcraft_sketch::{WireCurve, WireEnd};
+        let mut s = Session::default();
+        s.execute("sketch.create3d", &json!({"name":"Traced"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let sketch = s.doc.find_feature("Traced").unwrap().id;
+        let (start, end) = (Vec3::new(50.0, 0.0, 0.0), Vec3::new(0.0, 50.0, 0.0));
+        let id = s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[start, end]).unwrap();
+        let k = 27.614_237_491_539_672; // 50 · 4 (√2 - 1) / 3, a Bézier's quarter circle
+        let traced = Curve::SurfaceIntersection {
+            surfaces: [
+                Box::new(Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] }),
+                Box::new(Surface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 50.0 }),
+            ],
+            leader: Box::new(Curve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                points: vec![[50.0, 0.0, 0.0], [50.0, k, 0.0], [k, 50.0, 0.0], [0.0, 50.0, 0.0]],
+            }),
+            tolerance: 1e-6,
+        };
+        let (c, h) = (43.301_270_189_221_93, 25.0); // 50 cos 30°, 50 sin 30°
+        let wires = &mut s.doc_mut().sketch_mut(sketch).unwrap().wires;
+        let wire = wires.iter_mut().find(|w| w.id == id).unwrap();
+        wire.fit.clear();
+        wire.pts = vec![start, Vec3::new(c, h, 0.0), Vec3::new(h, c, 0.0), end];
+        wire.exact = vec![WireCurve { curve: traced, interval: [0.0, 1.0] }];
+        s.refresh();
+        let wire = &s.doc.sketch(sketch).unwrap().wires[0];
+        assert!(matches!(wire.exact[0].curve, Curve::SurfaceIntersection { .. }));
+        for (end, leaving) in [(WireEnd::Start, Vec3::new(0.0, -1.0, 0.0)), (WireEnd::End, Vec3::new(-1.0, 0.0, 0.0))] {
+            let (_, direction) = wire.end_leaving(end).unwrap();
+            assert!(direction.dist(leaving) < 1e-9, "{end:?}: {direction:?}");
+        }
+        s.execute("form.pipe", &json!({"sketch":sketch,"curves":[id],"diameter":4,"start":"soft","end":"soft"})).unwrap();
+        assert!(!open_form(&s).cage.points.is_empty());
+        s.execute("form.pipe", &json!({"sketch":sketch,"curves":[id],"path_samples":1,"start":"flat","end":"flat"})).unwrap();
+        for (centre, normal) in [(start, Vec3::Y), (end, Vec3::X)] {
+            let points = ring(&s, centre, 2.0);
+            assert_eq!(points.len(), 8, "{centre:?}");
+            assert!(off_plane(&points, centre, normal) < 1e-7, "{centre:?}: {points:?}");
+        }
+    }
+
     /// An end changed on a pipe keeps what Finish makes: with Result set to Solid, an end made
     /// Open leaves an opening that Finish refuses, as it would any solid Form's, instead of
     /// turning the pipe into a surface. Setting Result to Surface finishes it as one.

@@ -41,15 +41,24 @@ pub struct Sweep {
     pub sharp_points: Vec<usize>,
 }
 
-/// Sweep a sampled path. A closed path has no ends, and `ends` is not read. An
-/// open path finishes each end as `ends` says; an open one is left for a
-/// junction to attach to it.
+/// The least cosine of the angle between an end's own direction and the sampled path's piece
+/// there for the end to turn to it: 60 degrees. The tube leaves an end turned off its piece that
+/// cosine of its diameter wide, half at the limit and nothing at 90 degrees, so past it the end
+/// stays square to its piece. A quarter arc sampled as one piece has its ends at 45.
+const END_TURN_COSINE: f64 = 0.5;
+
+/// Sweep a sampled path. A closed path has no ends, and neither `ends` nor
+/// `directions` is read. An open path finishes each end as `ends` says; an open
+/// one is left for a junction to attach to it. An end with one of `directions`,
+/// the direction there of the curve the samples were taken from, either way
+/// round and of any length, sits square to it ([`square_ends`]).
 pub fn tube(
     input: &[Vec3],
     radius: f64,
     density: usize,
     closed: bool,
     ends: [End; 2],
+    directions: [Option<Vec3>; 2],
 ) -> Result<Sweep> {
     if !(1..=12).contains(&density)
         || !(0.05..=5_000.0).contains(&radius)
@@ -95,7 +104,10 @@ pub fn tube(
     {
         return Err(bad("pipe sweep exceeds its control-cage budget"));
     }
-    let frames = frames(points, closed)?;
+    let mut frames = frames(points, closed)?;
+    if !closed {
+        square_ends(points, radius, &mut frames, directions)?;
+    }
     let mut cage = CageGeometry {
         points: Vec::new(),
         faces: Vec::new(),
@@ -275,6 +287,71 @@ pub(crate) fn transport(u: Vec3, a: Vec3, b: Vec3) -> Result<Vec3> {
 
 type Frame = (Vec3, Vec3, Vec3);
 
+/// Turn the ends of an open path square to their `directions` ([`squared`]). An end keeps its
+/// frame, square to the path's piece there, where turned it would not stay [`apart`] from the
+/// ring beside it: on a bend tighter than the tube's radius the two would cross. The ends of a
+/// path of one piece are beside each other, so they turn together or not at all.
+fn square_ends(
+    points: &[Vec3],
+    radius: f64,
+    frames: &mut [Frame],
+    directions: [Option<Vec3>; 2],
+) -> Result<()> {
+    let turned = |frame: Frame, along: Option<Vec3>| match along {
+        Some(along) => squared(frame, along),
+        None => Ok(frame),
+    };
+    let [start, end] = directions;
+    if let ([a, b], [first, last]) = (points, &mut *frames) {
+        let ends = [turned(*first, start)?, turned(*last, end)?];
+        if apart([*a, *b], ends, radius) {
+            [*first, *last] = ends;
+        }
+        return Ok(());
+    }
+    if let ([a, b, ..], [first, next, ..]) = (points, &mut *frames) {
+        let turned = turned(*first, start)?;
+        if apart([*a, *b], [turned, *next], radius) {
+            *first = turned;
+        }
+    }
+    if let ([.., a, b], [.., next, last]) = (points, frames) {
+        let turned = turned(*last, end)?;
+        if apart([*a, *b], [*next, turned], radius) {
+            *last = turned;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the rings of `radius` about two path points in a row, square to their frames'
+/// tangents s and t, each lie on their own side of the other's plane: a ring square to s
+/// reaches `radius` |s × t| along t, and the one square to t as far along s.
+fn apart([a, b]: [Vec3; 2], [(_, _, s), (_, _, t)]: [Frame; 2], radius: f64) -> bool {
+    let between = b - a;
+    radius * s.cross(t).len() < between.dot(s).min(between.dot(t))
+}
+
+/// An end's `frame`, square to the path's piece there, carried the shortest way to sit square to
+/// `along`, the curve's own direction there, either way round and of any length. The frame as it
+/// is where `along` has no length or its line lies more than [`END_TURN_COSINE`] off the piece.
+fn squared(frame: Frame, along: Vec3) -> Result<Frame> {
+    let (up, _, piece) = frame;
+    let Some(along) = <Vec3 as VecExt>::normalized(along) else {
+        return Ok(frame);
+    };
+    let tangent = if along.dot(piece) < 0.0 {
+        along * -1.0
+    } else {
+        along
+    };
+    if tangent.dot(piece) < END_TURN_COSINE {
+        return Ok(frame);
+    }
+    let up = transport(up, piece, tangent)?;
+    Ok((up, tangent.cross(up), tangent))
+}
+
 fn frames(points: &[Vec3], closed: bool) -> Result<Vec<Frame>> {
     let segments = points
         .iter()
@@ -443,7 +520,7 @@ mod end_shapes {
         let path: Vec<_> = (0..4)
             .map(|i| Vec3::new(10.0 * f64::from(i), 0.0, 0.0))
             .collect();
-        tube(&path, R, density, false, ends).unwrap()
+        tube(&path, R, density, false, ends, [None; 2]).unwrap()
     }
 
     fn near(a: Vec3, b: [f64; 3]) -> bool {
@@ -650,6 +727,171 @@ mod end_shapes {
         );
     }
 
+    /// A quarter arc of radius 100 about (100, 0, 0), from the origin, where it runs along +Y, to
+    /// (100, 100, 0), where it runs along +X, as three pieces of 30°: samples at 180°, 150°, 120°
+    /// and 90° about the centre. The first piece runs 15° off +Y towards +X, (sin 15°, cos 15°, 0),
+    /// and the last 15° short of +X.
+    ///
+    /// The first frame's `u` is the first piece × X = -Z (`frames`), and every turn of this path
+    /// is about Z, so `u` stays -Z at every station and after an end is turned to its direction.
+    /// `v` is the tangent × `u`: (-cos 15°, sin 15°, 0) at the start as sampled, Y × -Z = -X once
+    /// the start is square to +Y, and X × -Z = +Y once the end is square to +X.
+    fn quarter_arc() -> [Vec3; 4] {
+        let h = 50.0 * 3.0_f64.sqrt();
+        [[0.0, 0.0], [100.0 - h, 50.0], [50.0, h], [100.0, 100.0]]
+            .map(|[x, y]| Vec3::new(x, y, 0.0))
+    }
+
+    const OWN: [Option<Vec3>; 2] = [Some(Vec3::Y), Some(Vec3::X)];
+
+    #[test]
+    fn an_end_with_a_direction_sits_square_to_it_and_one_without_to_its_piece() {
+        let arc = quarter_arc();
+        let plain = tube(&arc, R, 1, false, [End::Flat; 2], [None; 2]).unwrap();
+        // As sampled: ring point 2 of the start lies along `v`, 5 (-cos 15°, sin 15°, 0), so the
+        // end's plane is tilted by the 15° of its piece.
+        assert!(near(
+            plain.cage.points[2],
+            [-4.829_629_131_445_341, 1.294_095_225_512_603_8, 0.0]
+        ));
+        // Neither its length matters nor whether it points along the path's travel or against it.
+        for directions in [OWN, OWN.map(|d| d.map(|d| d * -2.0))] {
+            let square = tube(&arc, R, 1, false, [End::Flat; 2], directions).unwrap();
+            let points = &square.cage.points;
+            // The start's ring and grid in the plane y = 0, the end's in x = 100, each 5 from
+            // its end of the path (the grid's middle on it).
+            for (ring, middle, centre, normal) in [
+                (0..8, 32, [0.0, 0.0, 0.0], Vec3::Y),
+                (24..32, 33, [100.0, 100.0, 0.0], Vec3::X),
+            ] {
+                let centre = Vec3::new(centre[0], centre[1], centre[2]);
+                assert!(near(points[middle], centre.to_array()));
+                for p in &points[ring] {
+                    assert!((*p - centre).dot(normal).abs() < 1e-12, "{p:?}");
+                    assert!((p.distance(centre) - R).abs() < 1e-12, "{p:?}");
+                }
+            }
+            // Ring point 0 lies along `u` = -Z and ring point 2 along `v`: -X at the start, +Y
+            // at the end.
+            assert!(near(points[0], [0.0, 0.0, -5.0]));
+            assert!(near(points[2], [-5.0, 0.0, 0.0]));
+            assert!(near(points[24], [100.0, 100.0, -5.0]));
+            assert!(near(points[26], [100.0, 105.0, 0.0]));
+            // Nothing else moves: the rings between the ends, the faces and the sharp rims.
+            assert_eq!(points[8..24], plain.cage.points[8..24]);
+            assert_eq!(square.cage.faces, plain.cage.faces);
+            assert_eq!(square.sharp_edges, plain.sharp_edges);
+            assert_eq!(square.tangents, [Vec3::Y, Vec3::X]);
+        }
+        // One end with a direction: the other stays as sampled.
+        let start = tube(&arc, R, 1, false, [End::Flat; 2], [OWN[0], None]).unwrap();
+        assert!(near(start.cage.points[2], [-5.0, 0.0, 0.0]));
+        assert_eq!(start.cage.points[8..32], plain.cage.points[8..32]);
+        // A point's tip and a round end's pole lie one radius out along the direction: back
+        // along -Y from the origin, on along +X from (100, 100, 0).
+        for end in [End::Point, End::Round] {
+            let shaped = tube(&arc, R, 1, false, [end; 2], OWN).unwrap();
+            assert!(near(shaped.cage.points[32], [0.0, -5.0, 0.0]), "{end:?}");
+            assert!(near(shaped.cage.points[33], [105.0, 100.0, 0.0]), "{end:?}");
+        }
+        // As sampled the tip lies back along the first piece: -5 (sin 15°, cos 15°, 0).
+        let tilted = tube(&arc, R, 1, false, [End::Point; 2], [None; 2]).unwrap();
+        assert!(near(
+            tilted.cage.points[32],
+            [-1.294_095_225_512_603_8, -4.829_629_131_445_341, 0.0]
+        ));
+    }
+
+    #[test]
+    fn an_end_direction_far_off_its_piece_or_without_length_leaves_the_end_on_its_piece() {
+        let arc = quarter_arc();
+        let shaped = |start: Option<Vec3>| {
+            tube(&arc, R, 1, false, [End::Flat, End::Soft], [start, None])
+                .unwrap()
+                .cage
+        };
+        let plain = shaped(None);
+        // The first piece runs 15° from +Y towards +X. A direction `off` degrees from +Y the
+        // other way is 15° + `off` from the piece: 59° is taken, 61° is not.
+        let turned =
+            |off: f64| Vec3::new(-det::sin(off.to_radians()), det::cos(off.to_radians()), 0.0);
+        // Taken: ring point 2 lies along `v` = t × -Z = (-cos 44°, -sin 44°, 0) for the
+        // direction t = (-sin 44°, cos 44°, 0).
+        let taken = shaped(Some(turned(44.0)));
+        assert!(near(
+            taken.points[2],
+            [-3.596_699_001_693_256, -3.473_291_852_294_986, 0.0]
+        ));
+        // Not taken, the end built as without a direction: 61° off, the arc's direction at
+        // its other end (+X, 75° off the first piece), no length, not a number.
+        for start in [
+            turned(46.0),
+            Vec3::X,
+            Vec3::ZERO,
+            Vec3::new(f64::NAN, 1.0, 0.0),
+        ] {
+            let cage = shaped(Some(start));
+            assert_eq!(cage.points, plain.points, "{start:?}");
+            assert_eq!(cage.faces, plain.faces, "{start:?}");
+        }
+    }
+
+    /// An arc about (4, 0, 0) from the origin, where it runs along Y, to (4, 4, 0), where it runs
+    /// along X, as one piece: its ends' own planes y = 0 and x = 4 meet at its centre, 4 from
+    /// both ends, so end rings of a larger radius square to the arc cross there.
+    #[test]
+    fn both_ends_of_a_piece_stay_on_it_where_turned_they_would_cross() {
+        let path = [Vec3::ZERO, Vec3::new(4.0, 4.0, 0.0)];
+        let points = |radius, directions| {
+            let sweep = tube(&path, radius, 1, false, [End::Flat; 2], directions).unwrap();
+            sweep.cage.points
+        };
+        let turned = points(3.9, OWN);
+        assert!(turned[..8].iter().all(|p| p.y.abs() < 1e-12), "{turned:?}");
+        assert!(turned[8..16].iter().all(|p| (p.x - 4.0).abs() < 1e-12));
+        for radius in [4.1, 5.0] {
+            assert_eq!(points(radius, OWN), points(radius, [None; 2]), "{radius}");
+        }
+        // The start alone turned: the end's plane, square to the piece, is x + y = 8 and meets
+        // y = 0 at (8, 0, 0), 8 from the start and 4 √2 = 5.657 from (4, 4, 0).
+        let start = [OWN[0], None];
+        assert!(points(5.6, start)[..8].iter().all(|p| p.y.abs() < 1e-12));
+        assert_eq!(points(5.7, start), points(5.7, [None; 2]));
+    }
+
+    /// A straight run along X to the origin, then a quarter arc about (0, 3, 0) to (3, 3, 0) as
+    /// one piece, its end 45° off the arc's direction Y there. The ring at the origin sits
+    /// halfway between the two pieces, 67.5° off Y, so its plane meets the end's own plane y = 3
+    /// at 3 / cos 22.5° = 3.247 from the origin: a larger ring reaches past the flat end. The end
+    /// ring reaches the plane at the origin only at a radius of 3 (1 + tan 22.5°) = 4.243.
+    #[test]
+    fn an_end_stays_on_its_piece_where_the_ring_beside_it_would_reach_past_it() {
+        let mut path = [
+            Vec3::new(-20.0, 0.0, 0.0),
+            Vec3::ZERO,
+            Vec3::new(3.0, 3.0, 0.0),
+        ];
+        let points = |path: &[Vec3], radius, directions| {
+            let sweep = tube(path, radius, 1, false, [End::Flat; 2], directions).unwrap();
+            sweep.cage.points
+        };
+        let flat = |ring: &[Vec3]| ring.iter().all(|p| (p.y - 3.0).abs() < 1e-12);
+        let end = [None, Some(Vec3::Y)];
+        assert!(flat(&points(&path, 3.2, end)[16..24]));
+        for radius in [3.3, 5.0] {
+            let plain = points(&path, radius, [None; 2]);
+            assert_eq!(points(&path, radius, end), plain, "{radius}");
+        }
+        // The same path run the other way.
+        path.reverse();
+        let start = [Some(Vec3::Y), None];
+        assert!(flat(&points(&path, 3.2, start)[..8]));
+        for radius in [3.3, 5.0] {
+            let plain = points(&path, radius, [None; 2]);
+            assert_eq!(points(&path, radius, start), plain, "{radius}");
+        }
+    }
+
     #[test]
     fn a_closed_path_has_no_ends_to_shape() {
         let square = [
@@ -660,9 +902,16 @@ mod end_shapes {
             [0.0, 0.0],
         ]
         .map(|[x, y]| Vec3::new(x, y, 0.0));
-        let plain = tube(&square, 1.0, 1, true, [End::Open; 2]).unwrap();
+        let plain = tube(&square, 1.0, 1, true, [End::Open; 2], [None; 2]).unwrap();
         for ends in [[End::Point, End::Flat], [End::Round, End::Soft]] {
-            let shaped = tube(&square, 1.0, 1, true, ends).unwrap();
+            // A direction is not read either: a loop has no end to turn. These lie 18° off the
+            // loop's direction at its first and last samples, the corners' mid-directions
+            // (1, -1, 0) / √2 and (-1, -1, 0) / √2, so an open path's ends would take them.
+            let turned = [
+                Some(Vec3::new(1.0, -0.5, 0.0)),
+                Some(Vec3::new(-0.5, -1.0, 0.0)),
+            ];
+            let shaped = tube(&square, 1.0, 1, true, ends, turned).unwrap();
             assert_eq!(shaped.cage.points, plain.cage.points);
             assert_eq!(shaped.cage.faces, plain.cage.faces);
             assert!(shaped.sharp_edges.is_empty() && shaped.sharp_points.is_empty());

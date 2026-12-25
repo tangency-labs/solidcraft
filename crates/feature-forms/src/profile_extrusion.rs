@@ -129,7 +129,7 @@ mod tests {
     use super::*;
 
     fn edge(key: &str, points: &[[f64; 2]]) -> PathEdge {
-        PathEdge { key: key.into(), points: points.iter().map(|&[x, y]| Vec3::new(x, y, 0.0)).collect() }
+        PathEdge { key: key.into(), points: points.iter().map(|&[x, y]| Vec3::new(x, y, 0.0)).collect(), tangents: [None; 2] }
     }
 
     /// No edge has pieces: each is a polyline.

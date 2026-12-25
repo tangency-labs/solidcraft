@@ -26,7 +26,15 @@ impl PipeGeometry for Solidcore {
         form_pipe::trim(points, start, end).map_err(refused)
     }
 
-    fn sweep(&self, points: &[Vec3], radius: f64, density: usize, closed: bool, ends: [PipeEnd; 2]) -> Result<SweptCage, PipeRefused> {
+    fn sweep(
+        &self,
+        points: &[Vec3],
+        radius: f64,
+        density: usize,
+        closed: bool,
+        ends: [PipeEnd; 2],
+        directions: [Option<Vec3>; 2],
+    ) -> Result<SweptCage, PipeRefused> {
         let ends = ends.map(|end| match end {
             PipeEnd::Open => form_pipe::End::Open,
             PipeEnd::Soft => form_pipe::End::Soft,
@@ -34,7 +42,7 @@ impl PipeGeometry for Solidcore {
             PipeEnd::Round => form_pipe::End::Round,
             PipeEnd::Point => form_pipe::End::Point,
         });
-        let sweep = form_pipe::sweep(points, radius, density, closed, ends).map_err(refused)?;
+        let sweep = form_pipe::sweep(points, radius, density, closed, ends, directions).map_err(refused)?;
         Ok(SweptCage {
             cage: CagePiece { points: sweep.cage.points, faces: sweep.cage.faces },
             ends: sweep.ends,

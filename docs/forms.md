@@ -548,6 +548,21 @@ to a surface. A closed loop has no ends, and an end at a junction joins the
 other segments there, so neither reads Start or End. The `form.pipe` command
 takes them as `start` and `end`: `soft`, `flat`, `round`, `point` or `open`.
 
+A Flat end sits square to the path's own direction at that end: the
+direction of the sketch curve, 3D sketch curve or CAD edge there, not of the
+first or last piece the path is sampled into, so a flat end on an arc is a
+flat face square to the arc. A 3D sketch curve the app knows only as points
+(one projected onto a face, say) gives the direction of its last segment.
+Soft, Open, Round and Point ends stay square to the sampled path's end
+piece, so a pipe with Soft ends keeps the cage it had.
+
+Where the path's own direction lies more than 60° off its first or last
+sampled piece, the end stays square to that piece, because turning it would
+narrow the tube to less than half. More path samples bring it square to the
+curve. An end also stays square to its piece where the path there bends
+tighter than the tube's radius: turned, the end would cut through the tube's
+next section.
+
 Form Extrude starts a Form from one closed, flat profile of sketch curves or
 CAD edges and moves it along the normal of its plane: a sketch's own normal,
 or for CAD edges the normal the loop runs anticlockwise about. A negative
