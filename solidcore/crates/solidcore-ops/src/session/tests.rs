@@ -1424,7 +1424,10 @@ fn an_operation_a_choice_came_into_is_done_again_with_it_made_otherwise() {
     // more did
     assert_eq!(run(true, false, true, &["l"]), gives("l", "l before,sl,l"));
     assert_eq!(run(true, true, false, &[]), gives(before, "l before,sl,s"));
-    assert_eq!(run(true, true, true, &[]), gives(before, "l before,sl,l,s"));
+    assert_eq!(
+        run(true, true, true, &[]),
+        gives(before, "l before,sl,l,sl before,s")
+    );
 }
 
 /// An operation that settles how it reads its contacts reads them by the choice it is done with, and

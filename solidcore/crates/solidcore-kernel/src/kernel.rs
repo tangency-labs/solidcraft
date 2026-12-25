@@ -727,14 +727,15 @@ impl ContactReadings {
     /// What an operation that failed as it was done before there was a choice, and with every choice
     /// as it is made by default, may succeed by: each choice that came into it, noted in these, made
     /// otherwise by itself. Two of them made otherwise at once built nothing that neither did alone,
-    /// over 2183 parts. The late steps are left out only where the curves in doubt then still differ
-    /// from those dropped before.
+    /// over 2183 parts. The late steps and the shared runs are each left out alone only where the other
+    /// came into it too: else that is what was done before there was a choice.
     #[must_use]
     pub fn other_choices(&self) -> Vec<Self> {
         let first = Self::default;
         let mut others = Vec::new();
         if self.late_steps.told() && self.chose_curves_apart() {
             others.push(first().with_late_steps(&LateSteps::left_out()));
+            others.push(first().with_doubtful_curves(DoubtfulCurves::SharedRuns));
         }
         if self.other_curves().any(|o| o == DoubtfulCurves::All) {
             others.push(first().with_doubtful_curves(DoubtfulCurves::All));
@@ -4054,7 +4055,7 @@ mod tests {
     /// choice that did is made otherwise by itself.
     #[test]
     fn each_choice_that_came_into_it_is_made_otherwise_alone() {
-        use DoubtfulCurves::{All, Measured};
+        use DoubtfulCurves::{All, Measured, SharedRuns};
         let ways = |note: &dyn Fn(&ContactReadings)| {
             let of = |r: ContactReadings| {
                 note(&r);
@@ -4076,7 +4077,7 @@ mod tests {
         };
         let late_alone = (true, false, Measured);
         let lens_alone = (false, true, Measured);
-        let all_alone = (false, false, All);
+        let (runs_alone, all_alone) = ((false, false, SharedRuns), (false, false, All));
         assert_eq!(ways(&|_| ()), (false, vec![]));
         assert_eq!(ways(&late), (true, vec![]));
         assert_eq!(ways(&|r| r.lenses().note()), (false, vec![lens_alone]));
@@ -4087,7 +4088,7 @@ mod tests {
                 r.note_shared_run_kept();
                 r.note_loose_end(true);
             }),
-            (true, vec![late_alone, all_alone, lens_alone])
+            (true, vec![late_alone, runs_alone, all_alone, lens_alone])
         );
         assert_eq!(ways(&|r| r.note_shared_run_kept()), (true, vec![]));
         assert_eq!(ways(&|r| r.note_loose_end(false)), (false, vec![all_alone]));
