@@ -19259,6 +19259,41 @@ pub fn blend_picks(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]
     out
 }
 
+fn chamfer_edge_vertices(body: &Body, edge: Vec3) -> Result<[u32; 2]> {
+    let edges = kernel::blend_edges(body, &[edge])?;
+    let [index] = edges.as_slice() else { return Err(DocError::Invalid("select one chamfer edge".into())) };
+    body.topology().edge_vertices(*index).ok_or_else(|| DocError::Invalid("the chamfer edge needs two endpoints".into()))
+}
+
+/// Name the end that takes profile position zero, before its coordinates can move.
+pub fn chamfer_start_vertex(st: &ModelState, body: &Option<crate::BodyName>, edge: Vec3, start: Vec3) -> Result<String> {
+    let index = blend_target(st, body, &[edge])?;
+    let mb = st.bodies.get(index).ok_or_else(|| DocError::Invalid("chamfer body not found".into()))?;
+    let [a, b] = chamfer_edge_vertices(&mb.body, edge)?;
+    let record = mb.body.try_record()?;
+    let point = |v: u32| record.vertices.get(v as usize).map(|p| Vec3::from(p.point));
+    let (Some(first), Some(last)) = (point(a), point(b)) else {
+        return Err(DocError::Invalid("chamfer endpoint not found".into()));
+    };
+    let v = if last.dist(start) < first.dist(start) { b } else { a };
+    crate::naming::vertex_name_index(mb)
+        .names
+        .get(v as usize)
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .ok_or_else(|| DocError::Invalid("chamfer endpoint has no persistent name".into()))
+}
+
+/// Locate the named start vertex, but only if it still belongs to this edge.
+pub fn named_chamfer_start(mb: &ModelBody, edge: usize, name: &str) -> Option<Vec3> {
+    let vertices = mb.body.topology().edge_vertices(edge)?;
+    let v = crate::naming::vertex_name_index(mb).find_exact(name)?;
+    if !vertices.iter().any(|id| *id as usize == v) {
+        return None;
+    }
+    mb.body.try_record().ok()?.vertices.get(v).map(|p| Vec3::from(p.point))
+}
+
 /// The stored pick sits on the axis of a round, not on an edge. The nearest edge within a
 /// quarter of the body is that round's tangency seam, which is a different edge (#775).
 fn pick_lies_on_a_round_axis(body: &Body, p: Vec3) -> bool {
@@ -20674,6 +20709,46 @@ fn blend_raw(
             gone = removed;
             used = u;
             (b, input)
+        }
+        FeatureKind::Chamfer { profile: Some(profile), distance2, angle, flip, .. } => {
+            let [edge] = edges else {
+                return Err(DocError::Invalid("a variable chamfer takes one straight edge".into()));
+            };
+            if angle.is_some() || profile.mid.len() > 98 {
+                return Err(DocError::Invalid("a variable chamfer takes no angle and at most 98 middle points".into()));
+            }
+            let two = distance2.is_some();
+            if two != profile.end_distance2.is_some() || profile.mid2.len() != if two { profile.mid.len() } else { 0 } {
+                return Err(DocError::Invalid("both chamfer sides need distances at the same profile positions".into()));
+            }
+            let length = |e: &Option<crate::Expr>| e.as_ref().map(|e| val(vals, e, Kind::Length)).transpose();
+            let end = val(vals, &profile.end_distance, Kind::Length)?;
+            let mut points = vec![(0.0, r, length(distance2)?.unwrap_or(r)), (1.0, end, length(&profile.end_distance2)?.unwrap_or(end))];
+            for (i, (position, expression)) in profile.mid.iter().enumerate() {
+                if !(*position > 0.0 && *position < 1.0) {
+                    return Err(DocError::Invalid("middle chamfer positions lie strictly between 0 and 1".into()));
+                }
+                let first = val(vals, expression, Kind::Length)?;
+                let second = profile.mid2.get(i).map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(first);
+                points.push((*position, first, second));
+            }
+            let options = kernel::VariableChamferOptions {
+                smooth: profile.smooth,
+                flip: *flip,
+                start_offset: length(&profile.start_offset)?.unwrap_or(0.0),
+                end_offset: length(&profile.end_offset)?.unwrap_or(0.0),
+                transition_length: length(&profile.transition_length)?,
+            };
+            let start = if let Some(name) = &profile.start_vertex {
+                let picked = kernel::blend_edges(&mb.body, &[*edge])?;
+                picked
+                    .first()
+                    .and_then(|e| named_chamfer_start(mb, *e, name))
+                    .ok_or_else(|| DocError::Invalid("the variable chamfer's start endpoint could not be re-found; pick the edge again".into()))?
+            } else {
+                profile.start.0
+            };
+            (kernel::chamfer_variable_two_distances(&mb.body, *edge, start, &points, &options)?, input)
         }
         FeatureKind::Chamfer { distance2, angle, flip, .. } => {
             // what an earlier chamfer on this thread noted is not this one's
@@ -34064,6 +34139,9 @@ fn replay_planned(
         let placements_per_copy = produced.as_ref().and_then(|(_, count)| placement_count.checked_div(*count)).unwrap_or(0);
         // A fillet or chamfer repeats at the copied edges.
         if let FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } = &src.kind {
+            if matches!(&src.kind, FeatureKind::Chamfer { profile: Some(_), .. }) {
+                return Err(DocError::Invalid("not supported yet: feature patterns of variable chamfers; pattern the finished body instead".into()));
+            }
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
@@ -39724,6 +39802,9 @@ fn eval_feature_kind(
         }
         FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. } => full_round::apply(st, f),
         FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } => {
+            if matches!(&f.kind, FeatureKind::Chamfer { profile: Some(_), .. }) && edges.len() != 1 {
+                return Err(DocError::Invalid("a variable chamfer takes one straight edge".into()));
+            }
             let r = val(vals, radius, Kind::Length)?;
             // A G2 corner is built by the corner construction alone, for a constant radius: any
             // other style (or a fitted radius) has no corner patch to repeat.
@@ -39803,7 +39884,7 @@ fn eval_feature_kind(
                 FeatureKind::Fillet { tangent_chain, style, .. } => {
                     *tangent_chain && !matches!(style, crate::FilletStyle::Variable { .. } | crate::FilletStyle::Spline { .. })
                 }
-                FeatureKind::Chamfer { tangent_chain, .. } => *tangent_chain,
+                FeatureKind::Chamfer { tangent_chain, profile, .. } => *tangent_chain && profile.is_none(),
                 _ => false,
             };
             let mut picks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(groups.len());
@@ -43616,6 +43697,7 @@ mod chain_tests {
                 distance2: None,
                 angle: None,
                 flip: false,
+                profile: None,
                 body: None,
                 tangent_chain: false,
                 measure: crate::ChamferMeasure::NEW,
@@ -43661,6 +43743,7 @@ mod chain_tests {
             distance2: None,
             angle: None,
             flip: false,
+            profile: None,
             body: None,
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,
@@ -43737,6 +43820,7 @@ mod chain_tests {
             distance2: None,
             angle: None,
             flip: false,
+            profile: None,
             body: None,
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,

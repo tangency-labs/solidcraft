@@ -3168,6 +3168,7 @@ fn a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
             overflow,
+            profile: None,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let mut m = Model::new();
@@ -3221,6 +3222,7 @@ fn a_chamfer_over_two_bodies_that_cannot_keep_an_edge_cuts_past_and_says_so() {
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
             overflow,
+            profile: None,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let mut m = Model::new();
@@ -10684,6 +10686,7 @@ fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
             distance2: None,
             angle: None,
             flip: false,
+            profile: None,
             body: None,
             tangent_chain: true,
             measure,

@@ -15,6 +15,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::form_maths::segment_direction;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -238,6 +239,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         // arrow runs along one of those faces, where the edge the distance sets is (#13527).
         Kind::Fillet { .. } if matches!(first, Sel::Edge { .. }) => {
             let Sel::Edge { body, index, .. } = first else { return None };
+            let at = chamfer_profile_span(app, d).map_or(at, |(start, _)| start);
             let along_face = chamfer_face_dirs(app, d, at).map(|(first_face, _)| first_face);
             (at, along_face.or_else(|| st.body(body).and_then(|b| blend_grow_dir(&b.mesh(), *index, at))))
         }
@@ -661,7 +663,7 @@ pub(crate) fn chamfer_face_dirs(app: &SolveApp, d: &Dialog, at: Vec3) -> Option<
     let [(n1, _), (n2, _)] = sides.as_slice() else { return None };
     let (t1, t2) = edge_face_dirs(&sides, at)?;
     // A chamfer with one distance measures it along both faces, so Flip does not move its arrow.
-    let flip = if *ctype == 0 { false } else { *flip };
+    let flip = *flip && (*ctype != 0 && (*ctype != 3 || d.extra.get("two_distances").and_then(serde_json::Value::as_bool) == Some(true)));
     let up = Vec3::new(1e-6, 1e-3, 1.0);
     Some(if (n2.dot(up) > n1.dot(up)) != flip { (t2, t1) } else { (t1, t2) })
 }
@@ -710,6 +712,109 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || weld_section_at(app, proj, p)
         || weld_corner_at(app, proj, p)
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
+        || app.dialog.as_ref().and_then(|dialog| chamfer_profile_span(app, dialog).map(|span| (dialog, span))).is_some_and(
+            |(dialog, (start, delta))| {
+                let positions = dialog
+                    .extra
+                    .get("mid")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|point| point.get(0).and_then(serde_json::Value::as_f64));
+                positions
+                    .chain([0.0, 1.0])
+                    .filter_map(|position| proj.to_screen(start + delta * position))
+                    .any(|point| chamfer_handle_rect(point).contains(p))
+            },
+        )
+}
+
+fn chamfer_handle_rect(point: Pos2) -> egui::Rect {
+    egui::Rect::from_center_size(point, vec2(20.0, 20.0))
+}
+
+fn chamfer_profile_span(app: &SolveApp, dialog: &Dialog) -> Option<(Vec3, Vec3)> {
+    if !matches!(dialog.kind, Kind::Fillet { chamfer: true, ctype: 3, .. }) {
+        return None;
+    }
+    let [edge] = dialog.inputs.first()?.items.as_slice() else { return None };
+    let (mut start, mut end) = crate::dialogs::chamfer_edge_ends(&app.session, edge)?;
+    if dialog.extra.get("swap_ends").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+        std::mem::swap(&mut start, &mut end);
+    }
+    Some((start, end - start))
+}
+
+fn chamfer_profile_handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, dialog: &mut Dialog) {
+    let Some((start, delta)) = chamfer_profile_span(app, dialog) else { return };
+    let tokens = Tokens::get();
+    let ids = crate::dialogs::chamfer_point_ids(&mut dialog.extra);
+    let mut selected = dialog.extra.get("_chamfer_selected").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let points: Vec<(u64, f64, Option<usize>)> = dialog
+        .extra
+        .get("mid")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .zip(ids)
+        .enumerate()
+        .filter_map(|(index, (point, id))| Some((id, point.get(0)?.as_f64()?, Some(index))))
+        .chain([(0, 0.0, None), (1, 1.0, None)])
+        .collect();
+    if let (Some(first), Some(last)) = (proj.to_screen(start), proj.to_screen(start + delta)) {
+        painter.line_segment([first, last], Stroke::new(3.0, tokens.accent));
+    }
+    for (id, position, index) in points {
+        let Some(point) = proj.to_screen(start + delta * position) else { continue };
+        crate::scenario::publish_handle(&format!("chamfer:point:{id}"), point);
+        let response = crate::motion::handle(
+            ui,
+            chamfer_handle_rect(point),
+            egui::Id::unique(("chamfer_point", id)),
+            if index.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() },
+        );
+        if response.clicked() || response.dragged() {
+            selected = id;
+            dialog.focus = false;
+        }
+        if response.dragged()
+            && let (Some(index), Some(pointer), Some(direction)) = (index, response.interact_pointer_pos(), segment_direction(delta))
+            && let Some(distance) = along(proj, pointer, start, direction)
+        {
+            crate::tool_modifiers::set_manipulator_dragging(true);
+            let percent = distance / delta.dist(Vec3::ZERO) * 100.0;
+            let percent = if crate::tool_modifiers::manipulator_free() { percent } else { (percent * 4.0).round() / 4.0 };
+            if let Some(value) = dialog
+                .extra
+                .get_mut("mid")
+                .and_then(serde_json::Value::as_array_mut)
+                .and_then(|points| points.get_mut(index))
+                .and_then(serde_json::Value::as_array_mut)
+                .and_then(|point| point.first_mut())
+            {
+                *value = serde_json::json!(percent.clamp(0.001, 99.999) / 100.0);
+            }
+        }
+        if response.drag_stopped() {
+            dialog.extra.insert("_chamfer_sort".into(), serde_json::json!(true));
+            ui.ctx().request_repaint();
+        }
+        painter.circle(point, 4.5, tokens.overlay, Stroke::new(2.0, tokens.accent));
+        if selected == id {
+            painter.circle_stroke(point, 8.5, Stroke::new(2.0, tokens.accent));
+        }
+        if selected == id || response.hovered() {
+            painter.text(
+                point + vec2(12.0, -14.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!("{:.2} %", position * 100.0),
+                egui::TextStyle::Body.resolve(ui.style()),
+                tokens.text,
+            );
+        }
+        response.backing_on_hover_text(format!("{}: {:.2} %", solidcraft_ui_text::tr_label("Position"), position * 100.0));
+    }
+    dialog.extra.insert("_chamfer_selected".into(), serde_json::json!(selected));
 }
 
 /// Quick measurement's open X, Y and Z distances (#24308): the measured line and its X, Y and Z
@@ -986,6 +1091,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     weld_corners_view(ui, painter, proj, &mut d);
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
+        && (!matches!(d.kind, Kind::Fillet { chamfer: true, ctype: 3, .. })
+            || d.extra.get("_chamfer_selected").and_then(serde_json::Value::as_u64).unwrap_or(0) == 0)
     {
         draw(app, ui, painter, proj, &mut d, base, bs, dir);
     } else if matches!(d.kind, Kind::PathPlane { .. }) {
@@ -993,6 +1100,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let focus = take_focus(ui.ctx(), &mut d);
         draw_path_plane(app, ui, painter, proj, &mut d, None, focus);
     }
+    chamfer_profile_handles(app, ui, painter, proj, &mut d);
     app.dialog = Some(d);
     // The placement handles (a Single hole's among them), over the depth arrow's stem: a press
     // on a marker moves the feature.

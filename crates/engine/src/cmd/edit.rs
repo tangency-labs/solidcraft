@@ -3024,6 +3024,22 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             .collect();
         nf.edge_names = if names.iter().all(String::is_empty) { Vec::new() } else { names };
     }
+    if let (
+        FeatureKind::Chamfer { edges, body, profile: Some(profile), .. },
+        FeatureKind::Chamfer { edges: old_edges, body: old_body, profile: old_profile, .. },
+    ) = (&mut nf.kind, &f.kind)
+        && let [edge] = edges.as_slice()
+        && (edges.as_slice() != old_edges.as_slice()
+            || body.as_ref() != old_body.as_ref()
+            || sets_path(set, "edges")
+            || sets_path(set, "profile.start")
+            || old_profile.as_ref().is_none_or(|old| old.start != profile.start))
+    {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "the chamfer's start endpoint"));
+        }
+        profile.start_vertex = Some(solidcraft_doc::chamfer_start_vertex(&s.model.state_before(id), body, edge.0, profile.start.0)?);
+    }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
     // each edge's own angle and height stay with the edge they were given for.
     if let (FeatureKind::SheetFlange { edges: a, body, .. }, FeatureKind::SheetFlange { edges: b, .. }) = (&nf.kind, &f.kind) {
@@ -3474,6 +3490,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     distance2,
                     angle: None,
                     flip,
+                    profile: None,
                     body: body.clone(),
                     tangent_chain: *tangent_chain,
                     // Made now, so measured as a new chamfer is.
@@ -3485,10 +3502,13 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _ } => {
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, profile, body, tangent_chain, measure: _, corner, overflow: _ } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
+            }
+            if profile.is_some() {
+                return Err("cannot convert a variable-distance chamfer to a fillet".into());
             }
             if angle.is_some() {
                 return Err("cannot convert a distance-and-angle chamfer to a fillet".into());
