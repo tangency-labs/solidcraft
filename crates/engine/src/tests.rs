@@ -6023,8 +6023,9 @@ fn a_cut_face_is_picked_beside_its_curved_border_by_the_exact_distance() {
     let (a, b) = (500.0 * 2f64.sqrt(), 500.0);
     let (along, across) = (Vec3::new(1.0, 0.0, -1.0) / 2f64.sqrt(), Vec3::Y);
     let picked = |t: f64, d: f64| {
-        let out = (along * (b * t.cos()) + across * (a * t.sin())).normalized().unwrap();
-        let point = Vec3::new(0.0, 0.0, 1500.0) + along * (a * t.cos()) + across * (b * t.sin()) + out * d;
+        let (sin, cos) = t.det_sin_cos();
+        let out = (along * (b * cos) + across * (a * sin)).normalized().unwrap();
+        let point = Vec3::new(0.0, 0.0, 1500.0) + along * (a * cos) + across * (b * sin) + out * d;
         s.cut_face(&Sel::CutFace { body: "Rod".into(), plane: 1, point }).is_ok()
     };
     for i in 0..40 {
