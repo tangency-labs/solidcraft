@@ -133,8 +133,8 @@ jobs:
           { echo "version=$VERSION"; echo "date=$(date -u +%Y-%m-%d)"; echo "prerelease=$pre"; } >>"$GITHUB_OUTPUT"
           echo "### SolidCraft v$VERSION (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
       # The programs embed THIRD-PARTY-LICENSES.txt and the packages hold a copy. The committed file is
-      # only rewritten once a night, so every package job takes this one, made from this commit's
-      # Cargo.lock, in its place. Not named release-*: the release job collects those as assets.
+      # only rewritten once a night, so every job that builds or packs a program takes this one, made
+      # from this commit's Cargo.lock, in its place. Not named release-*: the release job collects those as assets.
       - uses: dtolnay/rust-toolchain@1.99.1
         if: steps.changed.outputs.build == 'true'
       - name: Licence list of this commit's Cargo.lock
@@ -778,9 +778,6 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: third-party-licences
       - uses: dtolnay/rust-toolchain@1.99.1
       - if: env.USE_SHARED_CACHE_RELEASE == 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
