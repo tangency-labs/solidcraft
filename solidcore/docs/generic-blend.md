@@ -755,9 +755,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   `rounds_converging_onto_a_rounded_cap_build_past_the_cap_s_swallow`.
   The two long edges of a flat strip blended so wide that their bands into the strip together
   reach past its width swallow it, where the faces beyond the strip make a convex corner past it
-  (between parallel faces, a box end's sides, the full round and the refusal past it stay the
-  executives'). Chamfers are tried so only after every other construction has refused. Rounds are
-  tried so first: between uneven corners the executives can build one of the two rounds and leave
+  (between parallel faces, the executives handle the full round and the refusal past it
+  while both rounds fit their other faces). Chamfers come here last. Rounds come here first
+  because between uneven corners the executives can build one of the two rounds and leave
   the other edge as it was, without a refusal. A prism runs on along its edge's line, so a boss
   within it would be left floating and a part of the edge nobody picked would be cut (#36478).
   Either is therefore planned only where both edges end on the same two flat faces and the part
@@ -780,6 +780,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   (strips side by side, a strip a notch splits) is cut together too, each blend no further than
   the flat faces its own pick ends on (`plan_past_overlapping_strips`, `RunOut::pick_span`), as a
   plain notched edge's blend ends at the notch.
+  When a round runs off a face, building it first can put another round on its cylinder
+  or remove the other pick. For convex straight edges with square ends, compare each pair
+  of segments, including diagonally opposite picks. Cut the original sections together
+  when their reaches overlap and one overflows, or when a rail reaches the far end of a
+  meeting pick (`blend::run_out::plan_overlapping_rounds`). At a three-edge corner, equal
+  rounds still meet on the corner ball. If the cuts cannot be trimmed together, refuse
+  with `BandsOverlap`.
   A blend whose edge ends at the wall of a round hole runs on to that wall, where every corner it
   has past the edge's end is on the wall (`PickEnd`). Where its bar would get past the hole to a part
   of the edge that was not picked, it stops at the edge's end and that part stays sharp; where

@@ -791,21 +791,20 @@ fn a_round_wider_than_its_faces_overflows_onto_its_tangent_sides() {
     assert!(rel(measure(&out).unwrap().volume, want) < 1e-9, "{} vs {want}", measure(&out).unwrap().volume);
 }
 
-/// A corner's rounds with a radius per edge, one wider than its faces: R21 with R5 on the other
-/// two edges at the corner. The R21 overflows, so it goes first; it takes both faces beside its
-/// edge, and with them the R5 edges, which lie on them and are gone: the body is R21's alone
-/// ([`a_round_wider_than_its_faces_overflows_onto_its_tangent_sides`]). (The same corner at one
-/// radius as wide as the faces, and its fit, are the rig's
-/// fillets/477-fillet-cube-corner-rounds-as-wide-as-faces-* cases; no command takes a radius per
-/// edge.)
+/// The R21 cut takes the other two edges, but part of each R5 cut still
+/// lies in the cube inside the R21 cylinder. At height z the R5 on the y
+/// edge takes a width 5 - sqrt(z(10 - z)) along x over the surviving length
+/// max(0, sqrt(z(42 - z)) - 1) along y. Integrating from 0 to 5 gives
+/// 27.2033289083. The other R5 takes the same volume, disjoint since
+/// y and z both below 5 would put the point outside the R21 cylinder.
 #[test]
-fn a_corner_round_wider_than_its_faces_overflows_and_takes_the_corners_other_edges() {
+fn a_corner_round_wider_than_its_faces_keeps_both_smaller_cuts() {
     let b = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
     let corner = [Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0)];
     let sel: Vec<(Vec3, f64)> = corner.iter().copied().zip([21.0, 5.0, 5.0]).collect();
     let out = crate::blend_corner::fillet_radii(&b, &sel).unwrap();
     assert!(out.validity().is_empty(), "{:?}", out.validity());
-    let want = round_wider_than_its_faces();
+    let want = round_wider_than_its_faces() - 2.0 * 27.2033289083;
     assert!(rel(measure(&out).unwrap().volume, want) < 1e-9, "{} vs {want}", measure(&out).unwrap().volume);
 }
 
