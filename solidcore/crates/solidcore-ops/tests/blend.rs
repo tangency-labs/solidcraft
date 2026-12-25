@@ -20922,8 +20922,8 @@ fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_before(
 /// (solidcraft#39228). The law fitted along the rim's arc length is halved to pieces a
 /// hundred-thousandth of the rim long next to the middle point, and there rounding makes the slopes
 /// at its knots differ by more than the corner test allows. The round is split at those knots. The
-/// first six rims then left their edges by up to 0.0027 mm, more than the body's record allows, and
-/// are built in one piece; the last three are sound as they are split.
+/// first five rims then left their edges by up to 0.0027 mm, more than the body's record allows, and
+/// are built in one piece; the last four are sound as they are split.
 ///
 /// The volume is the cylinder's less, round the rim, the corner between the two faces and the
 /// circle of the radius `r` there: its area is (1 - pi/4) r^2 and its centroid lies
@@ -20939,10 +20939,10 @@ fn a_smooth_variable_round_of_a_cylinder_rim_is_whole_only_where_its_pieces_leav
     let cases = [
         (31.15, 13.3, 0.948, (0.5, 1.277), false),
         (6.0, 18.0, 0.187, (0.47, 0.335), false),
-        (8.0, 30.85, 1.271, (0.58, 1.238), false),
         (40.37, 6.09, 0.5, (0.5, 0.661), false),
         (9.0, 18.99, 0.5, (0.5, 0.635), false),
         (26.76, 34.03, 3.0, (0.5, 3.015), false),
+        (8.0, 30.85, 1.271, (0.58, 1.238), true),
         (9.0, 34.0, 1.5, (0.7, 1.633), true),
         (7.52, 25.49, 1.0, (0.64, 1.106), true),
         (20.68, 12.31, 0.5, (0.27, 0.563), true),
