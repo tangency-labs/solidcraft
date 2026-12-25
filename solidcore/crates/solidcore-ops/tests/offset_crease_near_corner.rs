@@ -83,13 +83,13 @@ fn by_hand(slope: f64, crease: f64, lower: [f64; 2], upper: [f64; 2], out: [f64;
         (BACK - front(x)) * (height(40.0, crease, upper, x) - height(0.0, crease, lower, x))
     };
     let corner = (S + (second - out[0]) / slope).clamp(0.0, END);
-    let at = [0.0, corner.min(crease), corner.max(crease), END];
-    at.windows(2)
-        .map(|w| {
-            (w[1] - w[0]) / 6.0
-                * (section(w[0]) + 4.0 * section((w[0] + w[1]) / 2.0) + section(w[1]))
-        })
-        .sum()
+    let (mut from, mut volume) = (0.0, 0.0);
+    for to in [corner.min(crease), corner.max(crease), END] {
+        volume +=
+            (to - from) / 6.0 * (section(from) + 4.0 * section((from + to) / 2.0) + section(to));
+        from = to;
+    }
+    volume
 }
 
 const FLAT: [f64; 2] = [0.0, 0.0];
@@ -159,11 +159,11 @@ fn a_wall_moved_to_a_crease_of_top_and_bottom_takes_nothing_past_the_other_wall(
 fn legged(side: &[[f64; 2]], round: Option<Seg2>) -> Body {
     let mut corners = vec![[0.0, 0.0]];
     corners.extend(side);
-    corners.extend([[40.0, side[side.len() - 1][1]], [40.0, 30.0], [0.0, 30.0]]);
+    corners.extend([[40.0, side.last().unwrap()[1]], [40.0, 30.0], [0.0, 30.0]]);
     let corners: Vec<Vec2> = corners.iter().map(|p| Vec2::new(p[0], p[1])).collect();
     let mut outer = Loop2::polygon(&corners);
     if let Some(round) = round {
-        outer.segs[side.len() - 1] = round;
+        *outer.segs.get_mut(side.len() - 1).unwrap() = round;
     }
     let region = Region2 {
         outer,
