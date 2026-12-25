@@ -492,12 +492,18 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
             |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
         return Verdict::Ask(format!("{id}: update and save the designs under {} that link {}", shown("root"), shown("path")));
     }
-    // An export into a slicer project reads one file and writes another: the question says which.
+    // An export into a slicer project reads one file and writes another: the question says which, each
+    // name whole. Two files in one deep folder differ only at the end of their names, so a name cut
+    // short would not say which of them is meant, and one that can't be shown whole is refused.
     if reads_preset(id, params) {
-        let shown = |key: &str| {
-            let text = params.get(key).and_then(Value::as_str).unwrap_or("?");
-            text.chars().filter(|c| !c.is_control()).take(200).collect::<String>()
-        };
+        let shown = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("?");
+        for key in ["path", "preset"] {
+            if shown(key).chars().any(char::is_control) || shown(key).chars().count() > LONGEST_SHOWN_PATH {
+                return Verdict::Refuse(format!(
+                    "{id}: `{key}` can't be shown whole to the user who is asked: it has a control character or is longer than {LONGEST_SHOWN_PATH} characters. Use another name or a shorter folder"
+                ));
+            }
+        }
         return Verdict::Ask(with_slicer(format!("{id}: write {}, with the print settings read from {}", shown("path"), shown("preset"))));
     }
     if let Some(p) = names_a_file(id, params) {
@@ -508,6 +514,10 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     }
     Verdict::Run { change: !reads_only(id) }
 }
+
+/// The longest path a question shows whole, in characters: several times what Windows takes without
+/// its long paths (260), and still a text a card can hold.
+const LONGEST_SHOWN_PATH: usize = 1024;
 
 /// How many of a batch's asking steps the question names ([`batch_question`]).
 const SHOWN_STEPS: usize = 6;
@@ -1517,6 +1527,33 @@ mod tests {
             }
             let spelled = json!({"id": format!(" {} ", id.to_uppercase()), "params": {"path": "out.3mf", "preset": "mine.3mf"}});
             assert_eq!(tool_key("engine.execute", &spelled), with_preset);
+        }
+    }
+
+    /// #36103 review: the question about a preset shows both names whole, so two files of one deep
+    /// folder are told apart. They were cut at 200 characters, before the files' own names. A name that
+    /// can't be shown whole is refused, alone and as a step of a batch, instead of shown without a part.
+    #[test]
+    fn the_question_about_a_preset_shows_both_names_whole_or_refuses() {
+        solidcraft_engine_app::install();
+        let folder = format!("/home/u/{}", "deep folder/".repeat(20));
+        for id in ["file.export_3mf", "file.save_mesh"] {
+            let export = |path: &str, preset: &str| exec(id, json!({"path": path, "preset": preset}));
+            for (out, preset) in [("a.3mf", "mine.3mf"), ("a.3mf", "theirs.3mf"), ("b.3mf", "mine.3mf")] {
+                let (out, preset) = (format!("{folder}{out}"), format!("{folder}{preset}"));
+                let Verdict::Ask(question) = export(&out, &preset) else { panic!("a write asks") };
+                assert!(question.contains(&format!("write {out}, with the print settings read from {preset}")), "{question}");
+            }
+            let edge = "x".repeat(LONGEST_SHOWN_PATH);
+            assert!(matches!(export("a.3mf", &edge), Verdict::Ask(question) if question.contains(&edge)));
+            for unshown in [format!("{edge}x"), "mi\u{8}ne.3mf".to_string()] {
+                for (path, preset, key) in [(unshown.as_str(), "mine.3mf", "path"), ("a.3mf", unshown.as_str(), "preset")] {
+                    assert!(matches!(export(path, preset), Verdict::Refuse(why) if why.contains(&format!("`{key}`"))), "{id} {key}");
+                    let step = json!({"command": id, "params": {"path": path, "preset": preset}});
+                    let batch = request("engine.batch", &json!({"commands": [step]}), 0);
+                    assert!(matches!(batch, Verdict::Refuse(_)), "{batch:?}");
+                }
+            }
         }
     }
 
