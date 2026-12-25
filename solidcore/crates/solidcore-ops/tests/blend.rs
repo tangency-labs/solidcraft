@@ -7220,6 +7220,167 @@ fn a_tangent_chain_is_one_chamfer_held_at_every_station() {
     }
 }
 
+/// #20162: a cylinder or a cone of half-angle `half`, its axis leaning `lean` from z towards x
+/// through the origin and its radius 5 there, cut off flat at z = 0: the part below. Its rim's
+/// ends on x, and the wedge at each, by hand. In the plane y = 0 the wall is two straight lines:
+/// with a = (sin lean, cos lean) along the axis and p = (cos lean, -sin lean) square to it (x and
+/// z), the points s a +- (5 + s tan half) p. They reach z = 0 at
+/// s = +-5 sin lean / (cos lean -+ tan half sin lean), and the wedge there is the angle between
+/// the way back to the other end and the way down the wall.
+fn slanted_rim(half: f64, lean: f64) -> (Body, [(f64, f64); 2]) {
+    use solidcore_ops::BooleanOp;
+    let (sin_half, cos_half) = det::sin_cos(half.to_radians());
+    let t = sin_half / cos_half;
+    let (sin, cos) = det::sin_cos(lean.to_radians());
+    let radius = |s: f64| 5.0 + s * t;
+    let ends = [1.0, -1.0].map(|side: f64| {
+        let s = side * 5.0 * sin / (cos - side * t * sin);
+        let x = s * sin + side * radius(s) * cos;
+        // down the wall: -a -+ tan half p
+        let (down_x, down_z) = (-sin - side * t * cos, -cos + side * t * sin);
+        (x, det::atan2(-down_z, -side * down_x))
+    });
+    let line = |start, end| Curve::Line { start, end };
+    // the meridian from s = -8 to 8, out along y: the seam stays clear of the rim's ends on x
+    let at = |s: f64, out: f64| [s * sin, out, s * cos];
+    let meridian = [
+        line(at(-8.0, 0.0), at(-8.0, radius(-8.0))),
+        line(at(-8.0, radius(-8.0)), at(8.0, radius(8.0))),
+        line(at(8.0, radius(8.0)), at(8.0, 0.0)),
+        line(at(8.0, 0.0), at(-8.0, 0.0)),
+    ];
+    let whole = solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [sin, 0.0, cos], 2.0 * PI, true)
+        .unwrap();
+    let above = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 40.0]).unwrap();
+    let cut = solidcore_ops::boolean::boolean(whole, above, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    (cut, ends)
+}
+
+/// Chamfers `rim` by `d` and `angle` degrees, the distance along the top (z = 0) or along the
+/// wall, and gives the least and most x of what is left of the top.
+fn top_after_an_angle_chamfer(
+    b: &Body,
+    rim: &[usize],
+    d: f64,
+    angle: f64,
+    on_top: bool,
+) -> [f64; 2] {
+    let along: Vec<_> = rim
+        .iter()
+        .map(|&e| {
+            let [p, q] = edge_faces_along(b, e, [0.0, 0.0, 1.0]).unwrap();
+            let (top, wall) = if p.1 > q.1 { (p, q) } else { (q, p) };
+            assert!(rel(top.1, 1.0) < 1e-12);
+            if on_top {
+                top.0
+            } else {
+                wall.0
+            }
+        })
+        .collect();
+    let second = ChamferSecond::Angle(angle.to_radians());
+    chamfer_sides(b, rim, &along, d, second).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let (k, made) = kernel_copy(b);
+    let top = made
+        .face_list()
+        .iter()
+        .find_map(|&f| {
+            let bx = face_bounding_box(&k, &made, f, true).ok()?;
+            (bx.min().z.abs() < 1e-9 && bx.max().z.abs() < 1e-9).then_some(bx)
+        })
+        .unwrap();
+    [top.max().x, top.min().x]
+}
+
+/// #20162: a distance and an angle hold all round a slanted rim, a cylinder's as well as a
+/// cone's, measured from either face, and along the half of the rim a cut across it leaves. They
+/// were measured once, at the rim's sharpest place, and came out wrong everywhere else.
+///
+/// At the rim's two ends on x ([`slanted_rim`]) the plane square to the rim is y = 0, where the
+/// wall's section is a straight line, so the size is exact there. At a wedge w the triangle of a
+/// distance d and an angle a has its third angle 180 - w - a, so along the other face it is
+/// d sin a / sin(w + a) (the law of sines): the top is cut back by d where the distance is along
+/// it, and by that where it is along the wall.
+#[test]
+fn a_distance_and_angle_chamfer_holds_all_round_a_slanted_rim() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let d = 0.5;
+    for (half, lean, angle) in [
+        (0.0, 10.0, 45.0),
+        (0.0, 25.0, 30.0),
+        (11.0, 10.0, 45.0),
+        (-11.0, 20.0, 30.0),
+        // the angle is under the wall's lean at the sharper end
+        (11.0, 25.0, 20.0),
+    ] {
+        for on_top in [true, false] {
+            let back = |wedge: f64| {
+                let a = f64::to_radians(angle);
+                if on_top {
+                    d
+                } else {
+                    d * det::sin(a) / det::sin(wedge + a)
+                }
+            };
+            let what = format!("half {half}, lean {lean}, angle {angle}, on top {on_top}");
+            let (b, [right, left]) = slanted_rim(half, lean);
+            let want = [right.0 - back(right.1), left.0 + back(left.1)];
+            let picked = nearest_edge(&b, [right.0, 0.0, 0.0]);
+            let rim = tangent_chain(&b, None, &[picked], &[], 0.17)
+                .unwrap()
+                .members;
+            let got = top_after_an_angle_chamfer(&b, &rim, d, angle, on_top);
+            for (got, want) in got.into_iter().zip(want) {
+                assert!((got - want).abs() < 1e-4, "{what}: {got}, not {want}");
+            }
+
+            // what is left of the rim past x = 1, an open edge
+            let (b, _) = slanted_rim(half, lean);
+            let aside = make_box([-39.0, -40.0, -40.0], [40.0, 80.0, 80.0]).unwrap();
+            let b = solidcore_ops::boolean::boolean(b, aside, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let picked = nearest_edge(&b, [right.0, 0.0, 0.0]);
+            let rim = tangent_chain(&b, None, &[picked], &[], 0.17)
+                .unwrap()
+                .members;
+            let [got, _] = top_after_an_angle_chamfer(&b, &rim, d, angle, on_top);
+            assert!(
+                (got - want[0]).abs() < 1e-4,
+                "{what}, half the rim: {got}, not {}",
+                want[0]
+            );
+        }
+    }
+}
+
+/// #20162: where the size asked does not fit all round a slanted rim, the chamfer measured at its
+/// sharpest place is built as before, and noted as narrower than asked. The wall of
+/// [`slanted_rim`] opens to 90 + 33 - 13 = 110 degrees at one end: with the angle 63 that leaves
+/// the triangle 7 degrees, and the setback d sin 63 / sin 7 = 7.3 d.
+#[test]
+fn a_slanted_rim_s_angle_chamfer_that_does_not_fit_is_noted_as_narrow() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+
+    all_fixes();
+    let (b, [right, _]) = slanted_rim(13.0, 33.0);
+    let _ = take_narrow_rim_chamfer();
+    let picked = nearest_edge(&b, [right.0, 0.0, 0.0]);
+    let rim = tangent_chain(&b, None, &[picked], &[], 0.17)
+        .unwrap()
+        .members;
+    top_after_an_angle_chamfer(&b, &rim, 1.0, 63.0, true);
+    let Some([width, asked]) = take_narrow_rim_chamfer() else {
+        panic!("nothing noted");
+    };
+    assert!(0.0 <= width && width < asked, "{width} of {asked}");
+}
+
 #[test]
 fn a_round_larger_than_its_faces_is_refused_with_the_size_that_fits() {
     all_fixes();

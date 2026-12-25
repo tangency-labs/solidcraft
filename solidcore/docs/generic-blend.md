@@ -92,6 +92,10 @@ or a law r(t).
   the distance's is 0; past it that offset is negative (the normals at the two feet meet behind the
   distance's face). The solver's radius is therefore the other offset, positive wherever the angle
   fits, and each rail's offset is a signed multiple of it (`StationSize::scale`).
+  They are held on an open edge and round a closed rim alike, wherever the faces' wedge changes
+  along it (a slanted cut through a cylinder or a cone, a cross hole; #20162), as equal distances
+  are. Where a closed rim can't be built so, it takes the offsets of its sharpest wedge and is noted
+  as narrower than asked.
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is

@@ -2012,13 +2012,13 @@ impl FilletSession<'_> {
                             )
                         })
                     }),
-                    // a distance and an angle, between planes whose wedges ask for different
-                    // offsets: both held at every station of the edges between them (#37076),
-                    // where the angle fits every edge. The offset on the distance's face may be
-                    // 0 or negative (`HeldAngle`: an angle at or below a wall's lean)
+                    // a distance and an angle: both held at every station, between planes whose
+                    // wedges ask for different offsets (#37076) and along a curved edge whose
+                    // wedge varies (a slanted or crossing rim, #20162), where the angle fits
+                    // every edge. The offset on the distance's face may be 0 or negative
+                    // (`HeldAngle`: an angle at or below a wall's lean)
                     ChamferSize::DistanceAngle { .. } => {
                         !conic
-                            && conflicting_planes
                             && !super::open_chains_one_offset()
                             && on_chain.iter().all(|&other| {
                                 wedges.get(other).copied().is_some_and(|w| {
@@ -2031,6 +2031,8 @@ impl FilletSession<'_> {
                     }
                     ChamferSize::Chord(_) => false,
                 };
+            // an angle's two offsets vary apart: either may be the same all along
+            let angled = matches!(size, ChamferSize::DistanceAngle { .. });
             let mut varying_chain = conflicting_planes;
             if !conic
                 && equal_chamfer
@@ -2075,13 +2077,28 @@ impl FilletSession<'_> {
             let closed = closed_unanchored.get(index).copied().unwrap_or(false);
             if !conic && equal_chamfer && !varying_chain && !super::open_chains_one_offset() {
                 let tol = 0.5 * target.tolerance();
-                let mut low = f64::INFINITY;
-                let mut high = f64::NEG_INFINITY;
+                let mut low = [f64::INFINITY; 2];
+                let mut high = [f64::NEG_INFINITY; 2];
+                // takes in the offsets the size asks for at the wedge `w`: false where it has none
+                let mut widen = |w: f64| -> bool {
+                    match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+                        // the offset on an angle's own face may be 0 or negative (`HeldAngle`)
+                        Ok(r) if r[1] > 0.0 && (angled || r[0] > 0.0) => {
+                            for ((low, high), r) in low.iter_mut().zip(&mut high).zip(r) {
+                                *low = low.min(r);
+                                *high = high.max(r);
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                };
                 // a wedge the size has no positive offsets at: the faces tangent (the chain runs
                 // out into a tangent end, where no setback can be held: its offsets grow
                 // without bound there), or, for two setbacks that differ, a wedge so sharp that
                 // the offsets' meeting point lies on a face (#31223: no ball touches both feet).
-                // The chain keeps its one offset there, as before.
+                // So too for an angle that closes no triangle there. The chain keeps its one
+                // offset there, as before.
                 let mut runs_out = false;
                 // COMPROMISE (T-7073): a chain that shares a face with another blend of the call
                 // keeps its one offset, as before. The check that bands sharing a face stay
@@ -2120,13 +2137,7 @@ impl FilletSession<'_> {
                     if planes(&other) {
                         // a planar edge's wedge is its middle's all along it
                         if let Some(w) = wedges.get(other).copied() {
-                            match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
-                                Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
-                                    low = low.min(r);
-                                    high = high.max(r);
-                                }
-                                _ => runs_out = true,
-                            }
+                            runs_out |= !widen(w);
                         }
                         continue;
                     }
@@ -2147,16 +2158,15 @@ impl FilletSession<'_> {
                         samples.extend(widest_wedge(k, target, id, size)?);
                     }
                     for w in samples {
-                        match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
-                            Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
-                                low = low.min(r);
-                                high = high.max(r);
-                            }
-                            _ => runs_out = true,
-                        }
+                        runs_out |= !widen(w);
                     }
                 }
-                if !runs_out && low.is_finite() && high.is_finite() && high - low > tol {
+                let varies = low
+                    .iter()
+                    .zip(&high)
+                    .take(if angled { 2 } else { 1 })
+                    .any(|(low, high)| high.is_finite() && high - low > tol);
+                if !runs_out && varies {
                     super::note_open_chain_stationwise();
                     // a closed chain has no ends and keeps main's room checks
                     for &other in on_chain.iter().filter(|_| !closed) {
@@ -2177,7 +2187,7 @@ impl FilletSession<'_> {
             // for the rim.
             if closed
                 && !conic
-                && equal_chamfer
+                && (equal_chamfer || (uniform && angled))
                 && !varying_chain
                 && super::open_chains_one_offset()
                 && on_chain.first() == Some(&index)
@@ -2185,7 +2195,7 @@ impl FilletSession<'_> {
                 note_narrow_rim(k, target, edges, &on_chain, size, wedge)?;
             }
             let stationwise = varying_chain && equal_chamfer && !planes(&index);
-            if stationwise && matches!(size, ChamferSize::DistanceAngle { .. }) {
+            if stationwise && angled {
                 // refused, it is built as before
                 super::note_open_chain_stationwise();
             }
