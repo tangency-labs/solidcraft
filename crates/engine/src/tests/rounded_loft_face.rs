@@ -229,21 +229,16 @@ fn four_upright_rounds_run_out_onto_a_lofts_side_faces() {
 /// (`file.save`, without a preview): the part above with one edge rounded 1 and the option to
 /// reduce a radius that does not fit. 0.72.0 refused 1 and reduced it to 0.502: 16443.0267 mm³.
 /// This build rounds it 1 (the blend family's pending result version,
-/// `blend-end-on-a-free-form-face-left-open.txt`). Opened, the design is shown as saved; the rebuild
-/// says it came out differently and keeps it, and Undo shows it rebuilt.
+/// `blend-end-on-a-free-form-face-left-open.txt`), but the saved round keeps its size until it is
+/// given another.
 #[test]
-fn a_reduced_round_onto_a_lofts_side_saved_by_0_72_0_says_it_came_out_differently() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-onto-loft-side-reduced-0.72.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut opened, "doc.open", json!({"path": path}));
-    let saved = volume(&mut opened);
-    assert!((saved - 16443.0267).abs() < 1e-4, "shown as 0.72.0 saved it at first: {saved}");
-    let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    let kept = volume(&mut opened);
-    assert!((kept - saved).abs() < 1e-9, "kept as saved: {kept}");
-    run(&mut opened, "edit.undo", json!({}));
-    let rebuilt = volume(&mut opened);
+fn a_reduced_round_onto_a_lofts_side_saved_by_0_72_0_keeps_its_size() {
+    let (x, y) = STEM_EDGE;
+    let mut fresh = stem_in_a_shell_over_a_loft();
+    let made = run(&mut fresh, "solid.fillet", json!({"edges": [[x, y, 1]], "radius": 1, "fit": "reduce"}));
+    let now = volume(&mut fresh);
     let [.., (_, fill)] = STEM_FILLS;
-    assert!((rebuilt - STEM_PLAIN - fill).abs() < 1e-4, "rebuilt at the full radius: {rebuilt}");
+    assert!((now - STEM_PLAIN - fill).abs() < 1e-4, "not reduced: {now}, {made}");
+    let file = "fillet-onto-loft-side-reduced-0.72.0.sc";
+    super::blend_fit::stays_as_saved_until_its_size_changes(file, "Fillet1", 0.502, 16443.0267027826, now);
 }

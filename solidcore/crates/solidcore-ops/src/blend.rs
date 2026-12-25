@@ -5091,9 +5091,12 @@ fn or_with_short_end_faces<T>(body: &Body, run: impl Fn() -> Result<T>) -> Resul
     if end_faces() != EndFaces::Outside {
         return run();
     }
-    // the body as the first try finds it, which a failed one leaves so ([`held_or_one_offset`])
-    let edits = body.edits_now();
-    let refused = match with_end_faces(EndFaces::Watching(false), &run) {
+    // the body as the first try leaves it: refused, it has changed nothing of it but its count, which
+    // the plans it read there raise. The last try keeps nothing where another call changed the body
+    // since the first began: the picks are indices into its lists
+    let (first, edits) =
+        crate::body::following(body, || with_end_faces(EndFaces::Watching(false), &run));
+    let refused = match first {
         (Err(e), EndFaces::Watching(true)) if left_open_or_not_valid(&e) => e,
         (made, _) => return made,
     };

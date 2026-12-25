@@ -374,7 +374,7 @@ impl std::ops::DerefMut for BodyGuard<'_> {
         self.0.outward = None;
         self.0.primitive = None;
         self.0.rays = None;
-        self.0.edits = self.0.edits.wrapping_add(1);
+        self.0.opened();
         &mut self.0.brep
     }
 }
@@ -384,6 +384,56 @@ impl std::ops::DerefMut for BodyGuard<'_> {
 thread_local! {
     static EXPECT_UNCHANGED: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
+}
+
+// Not upstream (tangency-labs/solidcraft#40184): a body this thread follows ([`following`]), by its
+// [`Held`]'s place, and how many times its B-rep has been open to change by this thread's count.
+thread_local! {
+    static FOLLOWED: std::cell::Cell<Option<(usize, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl Held {
+    /// The B-rep is opened to change once more.
+    fn opened(&mut self) {
+        self.count(self.edits.wrapping_add(1));
+    }
+
+    /// The B-rep has been open to change `edits` times now ([`Held::edits`]). A thread that follows
+    /// the body follows the count, as long as no other opened it since: the lock is held here, so a
+    /// count other than the one this thread left is another call's.
+    fn count(&mut self, edits: u64) {
+        let was = std::mem::replace(&mut self.edits, edits);
+        let place = std::ptr::from_ref(self) as usize;
+        FOLLOWED.with(|c| {
+            if c.get() == Some((place, was)) {
+                c.set(Some((place, edits)));
+            }
+        });
+    }
+}
+
+/// `f`, and the count `body` has after it unless another call opened it to change meanwhile: for a
+/// retry of `f` under [`expecting_unchanged`]. A whole operation opens its body many times over
+/// before it is refused, and what only reads it counts too ([`Held::edits`]), so the count it began
+/// with is no sign of another call's change. A thread follows one body at a time, so not within
+/// itself.
+pub(crate) fn following<T>(body: &Body, f: impl FnOnce() -> T) -> (T, u64) {
+    struct Restore(Option<(usize, u64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            FOLLOWED.with(|c| c.set(before));
+        }
+    }
+    let began = {
+        let held = body.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (std::ptr::from_ref(&*held) as usize, held.edits)
+    };
+    let _restore = Restore(FOLLOWED.with(|c| c.replace(Some(began))));
+    let made = f();
+    let count = FOLLOWED.with(std::cell::Cell::get);
+    (made, count.map_or(began.1, |(_, edits)| edits))
 }
 
 fn body_key(body: &Body) -> usize {
@@ -445,7 +495,7 @@ impl BodyGuard<'_> {
     /// expectation read before the edit still finds the body unchanged. The proof and the kept
     /// ray structure the edit dropped stay dropped.
     pub(crate) fn reset_edits(&mut self, edits: u64) {
-        self.0.edits = edits;
+        self.0.count(edits);
     }
 
     /// A copy of the proof and template the body holds beside its B-rep, for an operation that
@@ -466,7 +516,7 @@ impl BodyGuard<'_> {
         let held = &mut *self.0;
         held.outward = None;
         held.primitive = None;
-        held.edits = held.edits.wrapping_add(1);
+        held.opened();
         (&mut held.brep, &mut held.rays)
     }
 
@@ -515,7 +565,7 @@ impl BodyGuard<'_> {
             return Ok(());
         }
         let held = &mut *self.0;
-        held.edits = held.edits.wrapping_add(1);
+        held.opened();
         for (e, attr) in entries {
             let old = held
                 .brep
@@ -645,7 +695,7 @@ impl Body {
             primitive: held.primitive.take(),
         };
         held.rays = None;
-        held.edits = held.edits.wrapping_add(1);
+        held.opened();
         (std::mem::replace(&mut held.brep, Brep::new()), proof)
     }
 
@@ -658,7 +708,7 @@ impl Body {
         held.outward = proof.outward;
         held.primitive = proof.primitive;
         held.rays = None;
-        held.edits = held.edits.wrapping_add(1);
+        held.opened();
     }
 
     /// [`Body::take_from`] only while this body is as [`Body::copy_counted`] found it: nothing
@@ -676,7 +726,7 @@ impl Body {
         held.outward = proof.outward;
         held.primitive = proof.primitive;
         held.rays = None;
-        held.edits = held.edits.wrapping_add(1);
+        held.opened();
         true
     }
 
@@ -2134,6 +2184,58 @@ mod tests {
             with_body("second", &body, |_, _| Ok(()))
         });
         assert_eq!(r, Ok(()));
+    }
+
+    /// solidcraft#40184: an operation that opens the body many times, keeping what only read it, can
+    /// be tried again on the body as it left it; not on one another call changed meanwhile, before,
+    /// between or after its own calls.
+    #[test]
+    fn a_retry_follows_its_own_calls_and_no_other_calls_change() {
+        use crate::session::with_body;
+        let mut k = Kernel::default();
+        let body = Body::from_kernel(
+            primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+        );
+        let read = || {
+            let r: Result<()> = with_body("a plan read", &body, |_, _| Ok(()));
+            assert!(r.is_ok());
+        };
+        let refused = || {
+            let r = with_body("refused", &body, |_, _| Ok(Err::<(), _>(Error::NotSolid)));
+            assert_eq!(r, Ok(Err(Error::NotSolid)));
+        };
+        let other = || {
+            std::thread::scope(|s| {
+                s.spawn(read).join().unwrap();
+            });
+        };
+        let retry = |count| -> Result<()> {
+            expecting_unchanged(&body, count, || {
+                with_body("the retry", &body, |_, _| Ok(()))
+            })
+        };
+        let before = body.edits_now();
+        let ((), count) = following(&body, || {
+            read();
+            refused();
+            read();
+        });
+        assert_ne!(count, before, "what it read counts");
+        assert_eq!(retry(count), Ok(()));
+        for place in 0..3 {
+            let ((), count) = following(&body, || {
+                for i in 0..3 {
+                    if i == place {
+                        other();
+                    }
+                    if i < 2 {
+                        read();
+                        refused();
+                    }
+                }
+            });
+            assert_eq!(retry(count), Err(Error::ChangedMeanwhile), "{place}");
+        }
     }
 
     /// The faces of `b` without their UV trims.
