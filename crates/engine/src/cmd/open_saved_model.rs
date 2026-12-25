@@ -2414,7 +2414,7 @@ mod tests {
     /// A design saved before sketches were numbered (its sketch's tag names no sketch solve)
     /// opens showing its saved model at once, and the rebuild beside the window solves the sketch
     /// again, so a solve an older solver left does not outlive the fix. The extrusion comes out
-    /// the same, so nothing is said and the model becomes this build's.
+    /// the same, so only the sketch is said to have moved and the model becomes this build's.
     #[test]
     fn the_rebuild_beside_the_window_solves_again_a_sketch_saved_before_sketches_were_numbered() {
         use cad_values::Vec2;
@@ -2459,7 +2459,8 @@ mod tests {
         assert!((first_x(&shown) - (here + 1.0)).abs() < 1e-9, "shown as saved at once");
         shown.recheck = super::Recheck::start(shown.doc.clone(), Some(saved), shown.model.state(), validation);
         let said = shown.settle_recheck(true);
-        assert!(said.is_empty(), "the extrusion is the same: {said:?}");
+        // The extrusion is the same; the sketch moved, which is said (#39671).
+        assert!(matches!(said.as_slice(), [line] if line.starts_with("Sketch1 came out") && line.contains("moved by up to 1.000 mm")), "{said:?}");
         assert!((first_x(&shown) - here).abs() < 1e-9, "solved again by this build");
     }
 
