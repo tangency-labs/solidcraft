@@ -759,6 +759,7 @@ fn compare_surfaces(cmd: &str, bodies: [(&String, &Surface<'_>); 2], o: &Compare
     let Ok([(_, mut sa, unread_a), (_, mut sb, unread_b)]) = <[_; 2]>::try_from(got) else { return Err(bad(cmd, "no such body")) };
     let points = |samples: &[compare::Sample]| -> Vec<Vec3> { samples.iter().map(|x| x.point).collect() };
     let (pa, pb) = (points(&sa), points(&sb));
+    let read = [pa.len(), pb.len()];
     let mut bx = Aabb3::EMPTY;
     pa.iter().chain(&pb).for_each(|p| bx.add(*p));
     // A point of an empty mesh's lies as far off as the bodies reach.
@@ -770,9 +771,9 @@ fn compare_surfaces(cmd: &str, bodies: [(&String, &Surface<'_>); 2], o: &Compare
         let d = d.ok_or_else(|| bad(cmd, format!("`{name}`: measuring distances to it failed")))?;
         let Some(d) = d.map_err(|e| bad(cmd, format!("`{name}`: measuring distances to it failed: {e}")))? else { return Ok(None) };
         samples.iter_mut().zip(d).for_each(|(s, (d, side))| (s.distance, s.inside) = (d, side));
-        let read = samples.len();
+        let all = samples.len();
         samples.retain(|s| !s.distance.is_nan());
-        *lost = read - samples.len();
+        *lost = all - samples.len();
         if samples.is_empty() {
             return Err(bad(cmd, format!("`{name}`: the kernel could not measure how far the other body's surface lies from it")));
         }
@@ -796,7 +797,7 @@ fn compare_surfaces(cmd: &str, bodies: [(&String, &Surface<'_>); 2], o: &Compare
         return Err(bad(cmd, e));
     }
     let gaps = [Gaps { faces: unread_a, points: unmeasured[0] }, Gaps { faces: unread_b, points: unmeasured[1] }];
-    Ok(found.map(|c| (c, [sa.len(), sb.len()], gaps)))
+    Ok(found.map(|c| (c, read, gaps)))
 }
 
 /// Whether the comparison found no difference: no region, listed or not, no deviating point left
