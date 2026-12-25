@@ -42,14 +42,14 @@ fn a_split_by_a_touching_circle_0_69_0_refused_is_built() {
 }
 
 /// #38508: with the board kept as it was saved, none of the pieces of the split that builds now stays
-/// beside it, which had their material there twice.
+/// beside it, which had their material there twice, and none is said to be new.
 #[test]
 fn a_board_kept_whole_has_none_of_the_pieces_beside_it() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tangent-split-refused-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("B came out differently"), "{said}");
+    assert!(said.contains("B came out differently") && !said.contains("was not in the design"), "{said}");
     let kept = volumes(&mut s);
     assert!(kept.len() == 1 && kept[0].1 == "B" && rel(kept[0].0, 700.0 * 60.0 * 7.0) < 1e-9, "{kept:?}");
     run(&mut s, "edit.undo", json!({}));
@@ -73,4 +73,34 @@ fn a_kept_cutting_tool_leaves_the_body_it_cuts() {
     run(&mut s, "edit.undo", json!({}));
     let pieces = of_a(&mut s);
     assert!(pieces.len() == 3 && rel(pieces.iter().sum(), whole) < 1e-7, "{pieces:?}");
+}
+
+/// Boards 0.70.0 saved with the same refused split and later steps: a second split and a mirror of
+/// its pieces, which had nothing to work on then, the whole board joined into a block, the whole board
+/// mirrored, and a pattern of a piece before a pattern of the board. Each opens with the bodies it was
+/// saved with, and with nothing the later step makes now beside them. Undo shows the rebuild.
+#[test]
+fn a_design_with_a_refused_split_and_later_steps_opens_as_it_was_saved() {
+    for (fixture, saved) in [
+        ("split-refused-then-split-0.70.0.sc", 1),
+        ("split-refused-then-mirrored-0.70.0.sc", 1),
+        ("split-refused-then-joined-0.70.0.sc", 1),
+        ("split-refused-then-whole-mirrored-0.70.0.sc", 2),
+        ("split-refused-between-patterns-0.70.0.sc", 3),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let mut was = volumes(&mut s);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{fixture}: {said}");
+        let mut kept = volumes(&mut s);
+        was.sort_by(|a, b| a.1.cmp(&b.1));
+        kept.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(was.len(), saved, "{fixture}: {was:?}");
+        let same = was.len() == kept.len() && was.iter().zip(&kept).all(|(a, b)| a.1 == b.1 && rel(b.0, a.0) < 1e-9);
+        assert!(same, "{fixture}: saved with {was:?}, opens with {kept:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(volumes(&mut s).len() > saved, "{fixture}");
+    }
 }

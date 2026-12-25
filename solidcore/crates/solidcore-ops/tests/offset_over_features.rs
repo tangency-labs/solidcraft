@@ -2,7 +2,12 @@
 //! it: the fillet is put back round the pin or hole, which stays. Each result is compared with
 //! the same shape made the other way round: moved first, filleted, and the pin joined or the
 //! hole cut last. And a flat side moved along the round wall it ends on, as far as that wall goes.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::disallowed_methods, // closed-form volumes, not ops geometry
+)]
 
 use std::f64::consts::PI;
 
