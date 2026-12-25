@@ -195,6 +195,20 @@ pub(crate) struct Later {
     new: Vec<(usize, usize)>,
     /// The body's mitre seams at the new edges' corners, which the corner patches replace.
     seams: Vec<usize>,
+    /// Whether rounds a move or a mirror carried to the body ([`RoundsOf::Moved`]) are among those
+    /// blended again: the blend may then fail where the body's own rounds alone build
+    /// ([`own_rounds_differ`]).
+    pub(crate) carried: bool,
+}
+
+/// Which of the rounds on record [`later_corners`] blends again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnRecord {
+    /// Every one, also those a move or a mirror carried to the body.
+    All,
+    /// The rounds made on the body itself, down to the first record a move carried: what a copy
+    /// had on record before its rounds were carried (#34473).
+    Own,
 }
 
 impl Later {
@@ -384,24 +398,22 @@ fn between_rounds(h: &History, rounds: &[bool], edge: usize) -> bool {
 /// not for rounds a move or a mirror carried ([`RoundsOf::Moved`]): a copy had no rounds on
 /// record before #34473, so such a seam on it was rounded as an edge of its own, and saved
 /// designs that do that must keep building. Where only the carried rounds make a pick such a
-/// seam, the pick is taken as before: with the rounds made on the body alone.
-pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<Found> {
+/// seam, the pick is taken as before: with the rounds made on the body alone. `on_record` says
+/// whether the carried rounds are looked at at all.
+pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn, on_record: OnRecord) -> Result<Found> {
     // The rounds on record, latest first: each one's body before it and the body over that.
     let levels = round_levels(body);
-    match later_over(&levels, body, picked, sizes, turn)? {
+    let made = levels.get(..own_levels(body)).unwrap_or(&levels);
+    let looked_at = match on_record {
+        OnRecord::All => levels.as_slice(),
+        OnRecord::Own => made,
+    };
+    match later_over(looked_at, made.len(), body, picked, sizes, turn)? {
         Some(later) => Ok(later),
         None => {
-            // A seam picked alone. The rounds made on the body itself, down to the first record a
-            // move carried: the levels a copy had on record before its rounds were carried.
-            let mut own = 0;
-            let mut at = body.rounds.as_deref().and_then(RoundsOf::made);
-            while let Some(r) = at {
-                own += 1;
-                at = r.before.rounds.as_deref().and_then(RoundsOf::made);
-            }
-            let made = levels.get(..own).unwrap_or(&levels);
-            if made.len() < levels.len()
-                && let Some(later) = later_over(made, body, picked, sizes, turn)?
+            // A seam picked alone.
+            if made.len() < looked_at.len()
+                && let Some(later) = later_over(made, made.len(), body, picked, sizes, turn)?
             {
                 return Ok(later);
             }
@@ -414,12 +426,50 @@ pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: 
     }
 }
 
+/// How many of the rounds on record, latest first, were made on the body itself: down to the first
+/// record a move or a mirror carried.
+fn own_levels(body: &Body) -> usize {
+    let mut own = 0;
+    let mut at = body.rounds.as_deref().and_then(RoundsOf::made);
+    while let Some(r) = at {
+        own += 1;
+        at = r.before.rounds.as_deref().and_then(RoundsOf::made);
+    }
+    own
+}
+
+/// Whether [`later_corners`] finds another blend for these picks with the body's own rounds alone
+/// ([`OnRecord::Own`]) than with the carried ones too: what is left to try where the latter fails.
+/// `false` for a body no move carried rounds to, where the carried rounds change nothing, and
+/// where the body's own rounds refuse the picks.
+pub(crate) fn own_rounds_differ(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<bool> {
+    let levels = round_levels(body);
+    let made = levels.get(..own_levels(body)).unwrap_or(&levels);
+    if made.len() == levels.len() {
+        return Ok(false);
+    }
+    let Some(all) = later_over(&levels, made.len(), body, picked, sizes, turn)? else { return Ok(false) };
+    let Some(own) = later_over(made, made.len(), body, picked, sizes, turn)? else { return Ok(false) };
+    Ok(match all {
+        Some((later, _)) => later.carried,
+        None => own.is_some(),
+    })
+}
+
 /// What [`later_corners`] finds: the blend to make and the new edges, if a later round is one.
 pub(crate) type Found = Option<(Later, Vec<(usize, f64)>)>;
 
-/// [`later_corners`] over the rounds `levels` (latest first, from [`round_levels`]): `None` when a
-/// picked seam between those rounds meets no new edge of its radius.
-fn later_over(levels: &[(Rounds, History)], body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<Option<Found>> {
+/// [`later_corners`] over the rounds `levels` (latest first, from [`round_levels`]), the first
+/// `own` of them made on the body itself ([`own_levels`]): `None` when a picked seam between those
+/// rounds meets no new edge of its radius.
+fn later_over(
+    levels: &[(Rounds, History)],
+    own: usize,
+    body: &Body,
+    picked: &[usize],
+    sizes: &[f64],
+    turn: crate::FilletTurn,
+) -> Result<Option<Found>> {
     let Some((_, deepest)) = levels.last() else { return Ok(Some(None)) };
     let rounds = rounds_of(deepest);
     let topology = body.topology();
@@ -469,7 +519,7 @@ fn later_over(levels: &[(Rounds, History)], body: &Body, picked: &[usize], sizes
         mapped.push((*e, at));
         edges.push((at, *radius, turn, new_group));
     }
-    Ok(Some(Some((Later { base, edges, chain, new: mapped, seams }, new))))
+    Ok(Some(Some((Later { base, edges, chain, new: mapped, seams, carried: level >= own }, new))))
 }
 
 /// Undirected face-adjacency lists built from `edges` (excluding self-pairs), sorted and

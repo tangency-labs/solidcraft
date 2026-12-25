@@ -2392,6 +2392,57 @@ fn a_pocket_mitre_seam_picked_alone_on_a_moved_or_mirrored_copy_is_rounded_as_in
     }
 }
 
+/// #34474 review: a prism on `points` ("A"), its top edges rounded `top` and its bottom edges
+/// `bottom` (none where `None`), mirrored in x = -60, then the copy's upright edge at
+/// (-120, 0, `at`) rounded `radius` with its tangent chain: what that round takes off the copy.
+fn taken_by_the_upright_round_of_a_mirrored_prism(points: [[f64; 2]; 4], height: f64, top: f64, bottom: Option<f64>, at: f64, radius: f64) -> f64 {
+    let rim = |z: f64| -> Vec<[f64; 3]> {
+        let next = points.iter().cycle().skip(1);
+        points.iter().zip(next).map(|(a, b)| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), z]).collect()
+    };
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": height, "body_name": "A", "sketch": "S"}));
+    run(&mut s, "solid.fillet", json!({"edges": rim(height), "radius": top, "body": "A", "tangent_chain": true}));
+    if let Some(bottom) = bottom {
+        run(&mut s, "solid.fillet", json!({"edges": rim(0.0), "radius": bottom, "body": "A", "tangent_chain": true}));
+    }
+    run(&mut s, "solid.mirror", json!({"bodies": ["A"], "plane": {"origin": [-60, 0, 0], "normal": [1, 0, 0]}}));
+    let before = valid_volume(&mut s, "A (2)");
+    run(&mut s, "solid.fillet", json!({"edges": [[-120.0, 0.0, at]], "radius": radius, "body": "A (2)", "tangent_chain": true}));
+    before - valid_volume(&mut s, "A (2)")
+}
+
+/// #34474 review, first kind (11 of 12): top edges 4 mm, bottom edges 2 mm, then a 60° upright edge
+/// of the mirrored copy 2 mm. Blending it again with the rounds the mirror carried fails, as it does
+/// on the original ("Corner Edge Computation Failure"); the copy takes the round with the rounds made
+/// on it (none), as 0.72.0 and main do. By hand, with `K = √3 − π/3` what a unit round takes of a 60°
+/// corner's section: 24 mm of sharp corner `K · 4 · 24`, the 2 mm bottom rim `K · 2 · 2³/3`, and
+/// under the 4 mm top rim 6.912736687609 (the ball's centre runs up a quarter ellipse; the area it
+/// leaves, integrated over the rim's height): 76.311227467 mm³.
+#[test]
+fn a_mirrored_prism_takes_an_upright_round_its_carried_rounds_do_not_blend_with() {
+    let points = [[0.0, 0.0], [50.0, 0.0], [50.0, 34.64101615137754], [20.000000000000004, 34.64101615137754]];
+    let k = 3f64.sqrt() - std::f64::consts::PI / 3.0;
+    let want = k * (4.0 * 24.0 + 16.0 / 3.0) + 6.912736687609;
+    let taken = taken_by_the_upright_round_of_a_mirrored_prism(points, 30.0, 4.0, Some(2.0), 13.5, 2.0);
+    assert!((taken - want).abs() < 1e-6, "{taken} vs {want}");
+}
+
+/// #34474 review, second kind (1 of 12): top edges 3 mm, then a 60° upright edge 3 mm, which the
+/// original takes; on the mirrored copy the blend with the carried rounds comes out open ("not a
+/// closed solid") and the round is made with the copy's own. By hand 17 mm of sharp corner and the
+/// 3 mm rim, whose corner is a sphere's: `K (9 · 17 + 2 · 3³/3) = K · 171` = 117.109906840 mm³.
+#[test]
+fn a_mirrored_prism_takes_the_upright_round_its_original_takes_where_the_blend_comes_out_open() {
+    let points = [[0.0, 0.0], [50.0, 0.0], [70.0, 34.64101615137754], [20.000000000000004, 34.64101615137754]];
+    let want = (3f64.sqrt() - std::f64::consts::PI / 3.0) * 171.0;
+    let taken = taken_by_the_upright_round_of_a_mirrored_prism(points, 20.0, 3.0, None, 9.0, 3.0);
+    assert!((taken - want).abs() < 1e-6, "{taken} vs {want}");
+}
+
 /// #35335: one fillet rounds the 1,024 upright edges of 256 studs; it took at most 1,000 edges.
 /// A 132 × 132 × 3 plate with 16 × 16 studs 4 × 4 × 3 on it, 8 apart, is 52272 + 256 × 48 =
 /// 64560 mm³. Each upright edge rounded with r = 0.5 takes off r²(1 − π/4) × 3, so the 1,024 take
