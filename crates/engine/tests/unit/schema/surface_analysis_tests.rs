@@ -2,11 +2,10 @@ use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 use super::{AnalysisParams, OverhangParams, OverhangReportParams, ZebraLight, ZebraParams, ZebraPattern};
-use crate::Session;
-use crate::schema::input_schema_for;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors};
+use crate::schema::{ParamCheck, input_schema_for};
 use crate::status_items::StatusSetting;
-use crate::{ParamCheck, SurfaceAnalysis};
+use crate::{Session, SurfaceAnalysis};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
@@ -45,8 +44,8 @@ fn zebra_shows_isophotes_only_when_asked() {
         let params = json!({"pattern": "isophote", "light": light, "stripes": 20});
         let reply = s.execute("inspect.zebra", &params).unwrap();
         let Some(AnalysisMode::Isophotes { stripes, light }) = s.analysis_mode() else { panic!("{params}: {:?}", s.analysis_mode()) };
-        assert!(stripes == 20.0 && (light - direction).length() < 1e-12, "{params}: {stripes} {light:?}");
-        let at: [f64; 3] = light.into();
+        let (at, want): ([f64; 3], [f64; 3]) = (light.into(), direction.into());
+        assert!(stripes == 20.0 && at.iter().zip(want).all(|(a, w)| (a - w).abs() < 1e-12), "{params}: {stripes} {light:?}");
         assert_eq!(reply["analysis"], json!({"type":"zebra","stripes":20.0,"pattern":"isophote","light":{"direction":at}}), "{params}");
         let setting = StatusSetting::Zebra { stripes: 20.0, pattern: ZebraPattern::Isophote, light: Some(ZebraLight { direction: at }) };
         assert_eq!(s.status_items()[0].setting, setting, "{params}");

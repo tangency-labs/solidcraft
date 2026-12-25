@@ -14,6 +14,7 @@
 use solidcraft_color::AnalysisColors;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_kernel_api::Vec3;
+use solidcraft_viewport::vec::Vec3Ops;
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneMesh, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
