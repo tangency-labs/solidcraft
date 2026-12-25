@@ -166,8 +166,9 @@ fn a_new_pick_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
         assert!((volume - want).abs() < 2e-3 && warnings.is_empty(), "picked at {x}: {volume} against {want}, {warnings:?}");
     }
     // A round of 1 mm takes 1 - pi/4 mm2 of the edge's 40 mm once, though its two picks are saved as l1 and l3; once the
-    // side parts, of the left piece's 80/3 mm, or with both picks of the right piece's 13.336 mm as well.
-    for (picks, want) in [(json!([[-12, 5, 0]]), 405466.277), (json!([[12, 5, 0], [-12, 5, 0]]), 405463.415)] {
+    // side parts, of the left piece's 80/3 mm, or with both picks of the right piece's 13.336 mm as well. With the left
+    // one alone the right piece's edge, a hair off straight to it, stays sharp, and the round says so.
+    for (picks, want, sharp) in [(json!([[-12, 5, 0]]), 405466.277, 1), (json!([[12, 5, 0], [-12, 5, 0]]), 405463.415, 0)] {
         let mut s = Session::default();
         pocket_with_a_merged_side(&mut s, 12.0);
         run(&mut s, "edit.undo", json!({}));
@@ -176,7 +177,8 @@ fn a_new_pick_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
         assert!((volume - 405443.416).abs() < 2e-3 && warnings.is_empty(), "{picks}: {volume}, {warnings:?}");
         run(&mut s, "parameters.change", json!({"name": "H", "expression": "43.45 mm"}));
         let (volume, warnings) = volume_and_warnings(&mut s);
-        assert!((volume - want).abs() < 5e-3 && warnings.is_empty(), "{picks}: {volume} against {want}, {warnings:?}");
+        assert!((volume - want).abs() < 5e-3 && warnings.len() == sharp, "{picks}: {volume} against {want}, {warnings:?}");
+        assert!(warnings.iter().all(|told| told.contains("is still sharp because tangent_chain: false")), "{picks}: {warnings:?}");
     }
 }
 
