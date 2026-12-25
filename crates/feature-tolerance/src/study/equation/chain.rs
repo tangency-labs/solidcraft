@@ -84,6 +84,13 @@ pub enum Amount {
     Variable(Term),
 }
 
+impl Amount {
+    /// Whether a step by it stays where it is, and so in every plane.
+    fn is_nothing(self) -> bool {
+        matches!(self, Self::Fixed(size) if size == 0.0)
+    }
+}
+
 /// One step of a chain, in the frame the steps before it lead to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Step {
@@ -186,14 +193,14 @@ impl Chain {
                     }
                     for (axis, amount) in Axis::ALL.into_iter().zip(amounts) {
                         let Some(amount) = amount else { continue };
-                        if let Some((plane, _)) = normal.filter(|(_, normal)| *normal == axis) {
+                        if let Some((plane, _)) = normal.filter(|(_, normal)| *normal == axis && !amount.is_nothing()) {
                             return Err(ClosingRefusal::MoveLeavesPlane { step, axis, plane });
                         }
                         placed.add(step, axis, amount, Unit::Millimetre)?;
                     }
                 }
                 Step::Turn { about, by } => {
-                    if let Some((plane, _)) = normal.filter(|(_, normal)| *normal != about) {
+                    if let Some((plane, _)) = normal.filter(|(_, normal)| *normal != about && !by.is_nothing()) {
                         return Err(ClosingRefusal::TurnLeavesPlane { step, axis: about, plane });
                     }
                     placed.add(step, about, by, Unit::Degree)?;

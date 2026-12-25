@@ -198,14 +198,19 @@ fn two_arms_at_a_right_angle_answer_as_the_concept_does() {
 }
 
 /// The housing and the insert as moves there and back give what the sum gives, limits included,
-/// and so with a turn of 0° between them.
+/// and so with a turn of 0° between them. Steps of 0 leave the plane along no axis.
 #[test]
 fn a_straight_chain_agrees_with_the_sum() {
     for (housing, insert, min, max) in [(0.3, 0.4, 0.0, 1.0), (0.2, 0.2, 0.0, 0.8), (0.2, 0.2, 0.01, 0.79)] {
         let requirement = Some(Requirement { min: Some(min), max: Some(max) });
         let sum = only(&study(housing_and_insert(housing, insert), &[1.0, -1.0], requirement));
         let back = Amount::Variable(Term { variable: 1, coefficient: -1.0 });
-        for steps in [vec![along_x(of(0)), along_x(back)], vec![along_x(of(0)), about_z(Amount::Fixed(0.0)), along_x(back)]] {
+        let nothing = Amount::Fixed(0.0);
+        for steps in [
+            vec![along_x(of(0)), along_x(back)],
+            vec![along_x(of(0)), about_z(nothing), along_x(back)],
+            vec![Step::Move([Some(of(0)), None, Some(nothing)]), Step::Turn { about: Axis::X, by: nothing }, along_x(back)],
+        ] {
             let path = only(&chain(housing_and_insert(housing, insert), steps, READ_X, requirement));
             let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} is not {b}");
             near(path.closing.nominal, sum.closing.nominal);

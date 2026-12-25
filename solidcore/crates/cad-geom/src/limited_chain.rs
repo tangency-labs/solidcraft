@@ -237,6 +237,14 @@ fn chain_of(steps: &[Step], inputs: &[Input]) -> Result<(Chain, Vec<f64>, Vec<In
         },
         unit,
     };
+    // Said before those two join the inputs, or a step could name them.
+    let unknown = |step: &Step| {
+        let (Step::Move(_, by) | Step::Turn(_, by)) = step;
+        matches!(by, Amount::Input { input, .. } if *input >= inputs.len())
+    };
+    if let Some(step) = steps.iter().position(unknown) {
+        return Err(ChainError::UnknownInput(step));
+    }
     let mut all = inputs.to_vec();
     all.extend([one(Unit::Millimetre), one(Unit::Degree)]);
     let mut factors = Vec::with_capacity(steps.len());
@@ -882,6 +890,20 @@ mod tests {
         assert_near(e.highest.proved, 16.5);
         assert_near(e.effects.unwrap()[0], 1.5);
         assert_eq!(e.estimate.unwrap().constant, 0.0);
+    }
+
+    /// The 1 mm and 1° that fixed steps take a multiple of are not the caller's to name.
+    #[test]
+    fn a_step_names_only_the_inputs_given() {
+        let ask = |steps: &[Step], inputs: &[Input]| {
+            evaluate(steps, Measure::Distance, inputs, 0).map(|e| e.nominal)
+        };
+        let (to, about) = (shift(UnitVec3::X, 0), turn(UnitVec3::Z, 1));
+        assert_eq!(ask(&[to], &[]), Err(ChainError::UnknownInput(0)));
+        let one = [mm(1.0, 0.0)];
+        assert_eq!(ask(&[to, about], &one), Err(ChainError::UnknownInput(1)));
+        let fixed = Step::Move(UnitVec3::X, Amount::Fixed(2.0));
+        assert_near(ask(&[fixed], &[]).unwrap(), 2.0);
     }
 
     /// Out and back by 0.3 ± 0.1 mm each ends 0 to 0.2 mm away. At 0 a distance has no direction, so
