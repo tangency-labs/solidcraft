@@ -3555,7 +3555,7 @@ fn a_coil_a_hair_through_a_rods_wall_joins_to_it_and_one_outside_is_never_lost()
     }
 }
 
-/// Issue #21194: a cylinder cut 0.000014 to 0.000019 mm deep into the top of a block, which is
+/// Issue #21194: a cylinder cut 0.000013 to 0.000019 mm deep into the top of a block, which is
 /// then hollowed, open below or open at the top. The cut and the shell build, and hold what they
 /// hold by hand: the block, and the block less its inset by the wall of 0.8 on every closed side.
 /// The groove's own volume, two thirds of its depth times its width of 0.03 times the 65 it is
