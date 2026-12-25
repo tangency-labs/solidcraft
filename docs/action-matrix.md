@@ -57,7 +57,9 @@ by design, in its log and in the summary of its CI job (on the run's page, also 
 A baseline that is missing, empty or can't be read (a leftover conflict marker) fails the test.
 
 A new design needs its entries: `ACTION_MATRIX_FILTER=regressions/my_case cargo xtask action-matrix --bless`
-records the designs whose name contains that and leaves every other design's lines as they are.
+records the designs whose name contains that and leaves the lines of the corpus's other designs as they
+are. Any `--bless` also takes out the entries of designs that are no longer in the corpus, so they are no
+longer reported as not run: look at the diff before you commit it.
 
 On 2026-12-25 the actions without an entry were added from the outcomes of the three nightly runs of
 22 to 24 December, and no existing entry was changed. Left out, and so still reported: actions that

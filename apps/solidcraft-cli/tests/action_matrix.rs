@@ -86,8 +86,9 @@ fn designs() -> Vec<(String, PathBuf)> {
     let root = root();
     let mut out = Vec::new();
     let mut add = |prefix: &str, dir: PathBuf, ext: &str| {
-        let Ok(rd) = std::fs::read_dir(&dir) else { return };
-        let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect();
+        // A design missed here would count as removed from the corpus ([`write_baseline`]).
+        let rd = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        let mut v: Vec<PathBuf> = rd.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect();
         v.sort();
         for p in v {
             let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
@@ -102,7 +103,7 @@ fn designs() -> Vec<(String, PathBuf)> {
     add("typical", root.join("tests/action_matrix/designs"), "json");
     add("demo", root.join("tests/action_matrix/designs"), solidcraft_engine::io::DESIGN_EXT);
     let mut cases: Vec<PathBuf> =
-        std::fs::read_dir(root.join("tests/oracle")).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("recipe.json").is_file()).collect();
+        std::fs::read_dir(root.join("tests/oracle")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("recipe.json").is_file()).collect();
     cases.sort();
     for c in cases {
         out.push((format!("oracle/{}", c.file_name().unwrap_or_default().to_string_lossy()), c.join("recipe.json")));
@@ -1083,15 +1084,27 @@ fn read_baseline() -> BTreeMap<String, bool> {
     parse_baseline(&path).unwrap_or_else(|e| panic!("{} can't be read, so no action can be judged: {e}", path.display()))
 }
 
-fn write_baseline(base: &BTreeMap<String, bool>, results: &[Value]) {
-    // Designs this run didn't try (ACTION_MATRIX_FILTER) keep their lines, unless they left the corpus.
-    let old: Value = serde_json::from_slice(&std::fs::read(baseline_path()).unwrap()).unwrap();
-    let left: BTreeSet<String> = left_corpus(base).into_iter().map(|u| u.design).collect();
+/// Rewrite the baseline with `results`: the file as it is now, which may have changed since the run
+/// began, read once for the lines that stay and for the timeouts.
+fn write_baseline(results: &[Value]) {
+    // Not `design_names`, which leaves out what ACTION_MATRIX_FILTER does.
+    let corpus: BTreeSet<String> = designs().into_iter().map(|(name, _)| name).collect();
+    let text = baseline_text(&read_baseline(), &corpus, results);
+    std::fs::write(baseline_path(), text).unwrap();
+}
+
+/// The baseline's text after `results`. Designs this run didn't try (ACTION_MATRIX_FILTER) keep their
+/// lines from `base`; one that is not in `corpus` any more goes, also where `results` has it (a folder
+/// of older results).
+fn baseline_text(base: &BTreeMap<String, bool>, corpus: &BTreeSet<String>, results: &[Value]) -> String {
+    let results: Vec<&Value> = results.iter().filter(|o| o["design"].as_str().is_some_and(|d| corpus.contains(d))).collect();
     let ran: BTreeSet<&str> = results.iter().filter_map(|o| o["design"].as_str()).collect();
     let mut m: BTreeMap<&str, BTreeMap<&str, Vec<String>>> = BTreeMap::new();
-    for (design, entities) in old["designs"].as_object().into_iter().flatten().filter(|(d, _)| !ran.contains(d.as_str()) && !left.contains(*d)) {
-        for (entity, actions) in entities.as_object().into_iter().flatten() {
-            m.entry(design).or_default().entry(entity).or_default().extend(actions.as_str().unwrap_or("").split_whitespace().map(str::to_string));
+    for (k, ok) in base {
+        let mut names = k.splitn(3, " :: ");
+        let (Some(design), Some(entity), Some(action)) = (names.next(), names.next(), names.next()) else { continue };
+        if corpus.contains(design) && !ran.contains(design) {
+            m.entry(design).or_default().entry(entity).or_default().push(format!("{}{action}", if *ok { "" } else { "!" }));
         }
     }
     // A timeout of an action that passed keeps it passing (see [`ratchet`]).
@@ -1116,8 +1129,7 @@ fn write_baseline(base: &BTreeMap<String, bool>, results: &[Value]) {
         s += &format!("  }}{}\n", if i + 1 < designs { "," } else { "" });
     }
     s += " }\n}\n";
-    std::fs::create_dir_all(baseline_path().parent().unwrap()).unwrap();
-    std::fs::write(baseline_path(), s).unwrap();
+    s
 }
 
 /// The designs that have entries in the baseline but are no longer in the corpus (removed or
@@ -1274,7 +1286,7 @@ fn ratchet(base: &BTreeMap<String, bool>, results: &[Value], what: &str, tried: 
         eprintln!("results written to {}", p.display());
     }
     if full && std::env::var_os("ACTION_MATRIX_BLESS").is_some() {
-        write_baseline(base, results);
+        write_baseline(results);
         eprintln!("baseline written: {}", baseline_path().display());
         return;
     }
@@ -1457,6 +1469,28 @@ fn a_missing_or_broken_baseline_is_an_error() {
     let base = parse_baseline(&file).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(base, BTreeMap::from([(key("d", "Body/top", "face.hole"), true), (key("d", "Body/top", "face.shell"), false)]));
+}
+
+#[test]
+fn blessing_keeps_untried_designs_and_drops_those_that_left_the_corpus() {
+    let base = BTreeMap::from([
+        (key("gone", "Body/a", "face.hole"), true),
+        (key("gone in the results too", "Body/a", "face.hole"), true),
+        (key("tried", "Body/a", "face.hole"), true),
+        (key("tried", "Body/old name", "face.hole"), true),
+        (key("untried", "Body/a", "face.shell"), false),
+        (key("untried", "Body/a", "face.hole"), true),
+    ]);
+    let corpus = BTreeSet::from(["tried".to_string(), "untried".to_string()]);
+    let results = [
+        json!({"design": "tried", "entity": "Body/a", "action": "face.hole", "ok": false, "kind": "timeout"}),
+        json!({"design": "tried", "entity": "Body/a", "action": "face.draft", "ok": false, "kind": "error"}),
+        json!({"design": "gone in the results too", "entity": "Body/a", "action": "face.hole", "ok": true}),
+    ];
+    let text = baseline_text(&base, &corpus, &results);
+    let written: Value = serde_json::from_str(&text).unwrap();
+    let want = json!({"tried": {"Body/a": "!face.draft face.hole"}, "untried": {"Body/a": "face.hole !face.shell"}});
+    assert_eq!(written["designs"], want, "{text}");
 }
 
 #[test]
