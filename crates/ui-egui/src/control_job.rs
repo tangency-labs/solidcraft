@@ -671,6 +671,19 @@ enum Work {
         tries: u8,
         progress: Arc<Progress>,
     },
+    /// A background-tab `engine.batch` containing a reopened sketch (`sketch.edit ... sketch.finish`)
+    /// evaluated whole on a worker and adopted on the window thread via `accept_commands`.
+    BackgroundSketchBatch {
+        prepared: Receiver<solidcraft_engine::ComputedBatch>,
+        batch: crate::control_params::Batch,
+        level: Option<solidcraft_engine::schema::ParamCheck>,
+        doc: Arc<solidcraft_engine::doc::Document>,
+        revision: u64,
+        undo_len: usize,
+        path: Option<String>,
+        tries: u8,
+        progress: Arc<Progress>,
+    },
     /// External code executes once on its worker. Stale/cancelled results are discarded.
     Plugin {
         prepared: Receiver<Result<solidcraft_engine::ComputedCommands, PluginRunError>>,
@@ -782,7 +795,7 @@ impl ControlJob {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
-        if let Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } = &self.work {
+        if let Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } | Work::BackgroundSketchBatch { progress, .. } = &self.work {
             progress.cancel();
         }
         if self.req.ticket.wait_again() {
@@ -805,7 +818,7 @@ impl ControlJob {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
-        if let Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } = &self.work {
+        if let Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } | Work::BackgroundSketchBatch { progress, .. } = &self.work {
             progress.cancel();
         }
         let reply = if self.req.chat_turn.is_some() {
@@ -817,7 +830,8 @@ impl ControlJob {
     }
 
     /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
-    /// tab switch: keep an in-flight `Ahead` or `BreakLink` job aligned with the new view revision.
+    /// tab switch: keep an in-flight `Ahead`, `BreakLink` or `BackgroundSketchBatch` job aligned
+    /// with the new view revision.
     pub(crate) fn view_changed(&mut self, before: u64, after: u64) {
         match &mut self.work {
             Work::Ahead { revision, answers, .. } if *revision == before => {
@@ -826,7 +840,7 @@ impl ControlJob {
                     let _ = answers.revision.compare_exchange(before, after, Ordering::Relaxed, Ordering::Relaxed);
                 }
             }
-            Work::BreakLink { revision, .. } if *revision == before => {
+            Work::BreakLink { revision, .. } | Work::BackgroundSketchBatch { revision, .. } if *revision == before => {
                 *revision = after;
             }
             _ => {}
@@ -2312,14 +2326,17 @@ impl SolveApp {
         // The design it computes for has left the window (closed, another tab, a file opened):
         // refused now, however long its computation has left, so the requests behind it, which
         // are for the design shown, don't wait for it.
-        let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } if !shows_design(&self.session, doc));
+        let left = matches!(
+            &job.work,
+            Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } | Work::BackgroundSketchBatch { doc, .. } if !shows_design(&self.session, doc)
+        );
         if left {
             let taken = match target {
                 JobTarget::App => self.control_job.take(),
                 JobTarget::Chat => self.chat_jobs.job.take(),
             };
             if let Some(job) = taken {
-                if let Work::BreakLink { progress, .. } = &job.work {
+                if let Work::BreakLink { progress, .. } | Work::BackgroundSketchBatch { progress, .. } = &job.work {
                     progress.cancel();
                 }
                 let _ = job.req.reply.send(design_replaced(&job.label));
@@ -2338,6 +2355,10 @@ impl SolveApp {
         ctx.request_repaint();
         if matches!(job.work, Work::BreakLink { .. }) {
             self.finish_break_link_job(ctx, job, target, true);
+            return;
+        }
+        if matches!(job.work, Work::BackgroundSketchBatch { .. }) {
+            self.finish_background_sketch_batch_foreground(ctx, job, target);
             return;
         }
         if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
@@ -2739,10 +2760,13 @@ impl SolveApp {
                     check_idle_release = true;
                     continue;
                 }
-                let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } if !shows_design(&slot.session, doc));
+                let left = matches!(
+                    &job.work,
+                    Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } | Work::BackgroundSketchBatch { doc, .. } if !shows_design(&slot.session, doc)
+                );
                 if left {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
-                        if let Work::BreakLink { progress, .. } = &job.work {
+                        if let Work::BreakLink { progress, .. } | Work::BackgroundSketchBatch { progress, .. } = &job.work {
                             progress.cancel();
                         }
                         let _ = job.req.reply.send(design_replaced(&job.label));
@@ -2760,6 +2784,20 @@ impl SolveApp {
                 if matches!(job.work, Work::BreakLink { .. }) {
                     let has_chat_turn = job.req.chat_turn.is_some();
                     need_poll_repaint |= finish_background_break_link_job(
+                        slot,
+                        &mut bg,
+                        shared_chat.as_deref_mut().filter(|_| has_chat_turn),
+                        Some(frame_watch),
+                        job,
+                        quality,
+                        #[cfg(test)]
+                        &apply_gate,
+                    );
+                    continue;
+                }
+                if matches!(job.work, Work::BackgroundSketchBatch { .. }) {
+                    let has_chat_turn = job.req.chat_turn.is_some();
+                    need_poll_repaint |= finish_background_sketch_batch_slot(
                         slot,
                         &mut bg,
                         shared_chat.as_deref_mut().filter(|_| has_chat_turn),
@@ -3622,6 +3660,35 @@ fn offload_background_chat_control(
         slot.jobs.chat_jobs.job = Some(job);
         return None;
     }
+    if let Some((batch, level)) = background_sketch_batch_request(&slot.session, bg.persist_design_present, &req) {
+        if slot.jobs.chat_jobs.job.is_some() {
+            requeue_held(&mut slot.jobs.chat_jobs.held, req);
+            return None;
+        }
+        if crate::control::request_scope_for_control(&slot.session, &req).is_err() {
+            return Some(req);
+        }
+        sync_background_batch_session(&mut slot.session, bg.preferences, slot.cam.up);
+        let first_cmd = batch.commands.first().and_then(crate::control::command).unwrap_or("sketch.edit").to_string();
+        let Some((work, done, steps)) = start_background_sketch_batch_worker(
+            &slot.session,
+            &bg.preferences.language,
+            &req,
+            batch,
+            level,
+            quality,
+            0,
+            #[cfg(test)]
+            apply_gate.clone(),
+        ) else {
+            return Some(req);
+        };
+        let job =
+            ControlJob { label: label_for(&bg.preferences.language, &first_cmd), req, work, done, started: crate::now_ms(), steps: Some(steps) };
+        job.req.ticket.computing(false);
+        slot.jobs.chat_jobs.job = Some(job);
+        return None;
+    }
     // As on the window's own design (`ahead_here`): the readings a batch starts with are answered
     // on a copy too, and the design changes after them computed ahead.
     let (reads, commands) = ahead_here(&req.method, &req.params);
@@ -3765,6 +3832,494 @@ fn finish_background_break_link_job(
     }
     let _ = req.reply.send(reply);
     false
+}
+
+/// Whether `req` is a background-tab `engine.batch` that reopens and finishes a sketch
+/// (`sketch.edit ... sketch.finish`) with no interactive/file/plugin steps, eligible to compute
+/// whole off the window thread and adopt on completion.
+fn background_sketch_batch_request(
+    session: &solidcraft_engine::Session,
+    persist_design_present: bool,
+    req: &ControlRequest,
+) -> Option<(crate::control_params::Batch, Option<solidcraft_engine::schema::ParamCheck>)> {
+    if cfg!(target_arch = "wasm32") || req.method != "engine.batch" || !session.takes_computed_context() {
+        return None;
+    }
+    let level = crate::control::request_param_check(&req.method, &req.params).ok()?;
+    let mut raw = req.params.clone();
+    if let Some(o) = raw.as_object_mut() {
+        o.remove("allow_paths");
+        o.remove("design_folders");
+        o.remove("allow_open_design");
+        o.remove("param_check");
+        o.remove("document");
+    }
+    if raw.get("discard").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let batch = crate::control_params::parse::<crate::control_params::Batch>(&raw).ok()?;
+    if batch.commands.is_empty()
+        || batch.commands.len() > crate::control::MAX_BATCH
+        || (persist_design_present && batch.commands.iter().any(|step| crate::control::save_command(step).is_some()))
+        || crate::control::batch_refusal(&batch.commands).is_some()
+    {
+        return None;
+    }
+    let effective_level = level.unwrap_or(session.param_check);
+    if solidcraft_engine::batch_preflight::check(&batch.commands, effective_level, &["view.pick"]).is_some() {
+        return None;
+    }
+    batch_has_reopened_sketch_for_worker(session, &batch.commands).then_some((batch, level))
+}
+
+fn batch_has_reopened_sketch_for_worker(session: &solidcraft_engine::Session, steps: &[Value]) -> bool {
+    let given = |params: &Value, keys: &[&str]| keys.iter().any(|k| params.get(k).is_some_and(|v| !v.is_null()));
+    let mut open_sketch: Option<bool> = None;
+    let mut saw_reopened_finish = false;
+    for step in steps {
+        let Some(raw) = crate::control::command(step) else { return false };
+        let id = solidcraft_engine::find_command(raw).map_or(raw, |spec| spec.id);
+        let Ok(params) = crate::control::step_params(step) else { return false };
+        if crate::control::background_only_refusal(id).is_some()
+            || id.eq_ignore_ascii_case("plugin.run")
+            || solidcraft_engine::plugin::resolve_call(session, id, &params).ok().flatten().is_some()
+            || names_a_file(&params)
+            || solidcraft_engine::control_pending::command_effect(id, &params) == solidcraft_control::Effect::WritesFile
+            || matches!(
+                id,
+                "document.list"
+                    | "engine.commands"
+                    | "drawing.create"
+                    | "component.break_link"
+                    | "component.update_links"
+                    | "component.relink"
+                    | "component.insert_design"
+                    | "timeline.play"
+                    | "sketch.cancel"
+            )
+            || id.starts_with("file.")
+            || id.starts_with("view.")
+            || id.starts_with("edit.")
+            || id.starts_with("drawing.")
+            || id.starts_with("plugin.")
+        {
+            return false;
+        }
+        if let Some(reopened) = open_sketch {
+            if id == "sketch.finish" {
+                if given(&params, &["live", "restore_marker"]) {
+                    return false;
+                }
+                if reopened {
+                    saw_reopened_finish = true;
+                }
+                open_sketch = None;
+            } else if id.starts_with("sketch.") && !matches!(id, "sketch.edit" | "sketch.create") && !given(&params, &["view", "live"]) {
+                // Keep drawing, constraint, fillet, delete and solve inside the open sketch.
+            } else {
+                return false;
+            }
+        } else if id == "sketch.edit" {
+            if given(&params, &["view", "live", "restore_marker"]) {
+                return false;
+            }
+            open_sketch = Some(true);
+        } else if id == "sketch.create" {
+            if given(&params, &["view", "live", "activate_part"]) {
+                return false;
+            }
+            open_sketch = Some(false);
+        }
+    }
+    saw_reopened_finish && open_sketch.is_none()
+}
+
+fn sync_background_batch_session(session: &mut solidcraft_engine::Session, preferences: &crate::prefs::Prefs, cam_up: solidcraft_viewport::UpAxis) {
+    crate::plugins::apply_policy(session, preferences);
+    session.set_validation(preferences.validation);
+    session.view_up_axis = cam_up;
+    crate::print_face_ui::sync(session, preferences);
+    crate::dialogs_library::sync(session, preferences);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_background_sketch_batch_worker(
+    session: &solidcraft_engine::Session,
+    language: &str,
+    req: &ControlRequest,
+    batch: crate::control_params::Batch,
+    level: Option<solidcraft_engine::schema::ParamCheck>,
+    quality: solidcraft_engine::doc::display_quality::DisplayQuality,
+    tries: u8,
+    #[cfg(test)] gate: Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
+    let scope = crate::control::request_scope_for_control(session, req).ok()?;
+    let mut copy = session.scratch();
+    copy.path.clone_from(&session.path);
+    copy.set_background_checks(false);
+    copy.settle_feature_checks(true);
+    if let Some(level) = level {
+        copy.param_check = level;
+    }
+    let step_cmds: Vec<(String, Value)> = batch
+        .commands
+        .iter()
+        .filter_map(|step| {
+            let cmd = crate::control::command(step)?;
+            let params = crate::control::step_params(step).unwrap_or_else(|_| json!({}));
+            Some((cmd.to_string(), params))
+        })
+        .collect();
+    let steps = Steps::new_for(language, &req.params, &step_cmds, 0);
+    let counting = steps.clone();
+    let (tx, prepared) = std::sync::mpsc::channel();
+    let progress = progress_of(&req.ticket);
+    let warm_progress = progress.clone();
+    let reported = progress.clone();
+    let work_batch = batch.clone();
+    let timed = work_batch.profile || work_batch.timings;
+    let done = spawn(scope, progress, move || {
+        #[cfg(test)]
+        if let Some(gate) = gate
+            && let Ok(guard) = gate.lock()
+        {
+            let _ = guard.recv();
+        }
+        let computed = copy.compute_batch(&work_batch.commands, work_batch.coalesce_parameters, timed, work_batch.profile, &counting.now);
+        if computed.failed.is_none() || !work_batch.rollback {
+            let _ = warm_plugin_display(&computed.prepared, quality, &warm_progress);
+        }
+        let _ = tx.send(computed);
+        None
+    })?;
+    Some((
+        Work::BackgroundSketchBatch {
+            prepared,
+            batch,
+            level,
+            doc: session.doc.clone(),
+            revision: session.revision,
+            undo_len: session.undo.len(),
+            path: session.path.clone(),
+            tries,
+            progress: reported,
+        },
+        done,
+        steps,
+    ))
+}
+
+fn is_computed_batch_stale(
+    session: &solidcraft_engine::Session,
+    doc: &Arc<solidcraft_engine::doc::Document>,
+    revision: u64,
+    undo_len: usize,
+    path: &Option<String>,
+    rollback: bool,
+    worker: &Result<solidcraft_engine::ComputedBatch, TryRecvError>,
+) -> bool {
+    let path_same = session.path == *path;
+    let undo_same = session.undo.len() == undo_len;
+    let same = Arc::ptr_eq(&session.doc, doc) && session.revision == revision && path_same && undo_same;
+    match worker {
+        Ok(computed) => {
+            if computed.failed.is_none() || !rollback {
+                !(path_same && undo_same && session.takes_computed_context() && computed.prepared.is_current(session))
+            } else {
+                !(same && session.takes_computed_context())
+            }
+        }
+        Err(_) => !same,
+    }
+}
+
+fn format_batch_reply(result: &Result<Value, String>, level: Option<solidcraft_engine::schema::ParamCheck>) -> Value {
+    let mut reply = match result {
+        Ok(res) => json!({"ok": true, "result": res}),
+        Err(error) => json!({"ok": false, "error": error}),
+    };
+    if let Some(level) = level {
+        reply["param_check"] = json!(level.name());
+    }
+    reply
+}
+
+fn failed_batch_body(idx: usize, cmd: Option<String>, error: String, results: Vec<Value>, rolled_back: bool) -> Value {
+    json!({
+        "completed": idx,
+        "results": results,
+        "failed": {"index": idx, "command": cmd, "error": error},
+        "undone": if rolled_back { idx } else { 0 },
+        "rolled_back": rolled_back,
+    })
+}
+
+fn finalize_computed_batch(
+    computed: solidcraft_engine::ComputedBatch,
+    rollback: bool,
+    timed: bool,
+    accept: impl FnOnce(solidcraft_engine::ComputedCommands) -> solidcraft_engine::Result<Vec<(String, Value)>>,
+    step_notes: &mut Vec<(String, Result<Value, String>)>,
+) -> Result<(Value, bool), String> {
+    match (computed.failed, rollback) {
+        (Some((idx, cmd, error)), true) => {
+            for (step_id, step_reply) in computed.prepared.replies() {
+                step_notes.push((step_id.to_owned(), Ok(step_reply.clone())));
+            }
+            if let Some(ref c) = cmd {
+                step_notes.push((c.clone(), Err(error.clone())));
+            }
+            Ok((
+                crate::control::with_timings(failed_batch_body(idx, cmd, error, computed.results, true), timed, computed.timings, computed.total_ms),
+                false,
+            ))
+        }
+        (failed, _) => match accept(computed.prepared) {
+            Ok(replies) => {
+                for (step_id, step_reply) in replies {
+                    step_notes.push((step_id, Ok(step_reply)));
+                }
+                let (body, check_failing) = match failed {
+                    Some((idx, cmd, error)) => {
+                        if let Some(ref c) = cmd {
+                            step_notes.push((c.clone(), Err(error.clone())));
+                        }
+                        (failed_batch_body(idx, cmd, error, computed.results, false), false)
+                    }
+                    None => (json!({"completed": computed.completed, "results": computed.results, "undone": 0}), true),
+                };
+                Ok((crate::control::with_timings(body, timed, computed.timings, computed.total_ms), check_failing))
+            }
+            Err(e) => Err(e.to_string()),
+        },
+    }
+}
+
+fn finish_batch_timings_and_failing(
+    session: &solidcraft_engine::Session,
+    failing_before: &solidcraft_engine::batch_failing::Before,
+    computed_res: Result<(Value, bool), String>,
+) -> Result<Value, String> {
+    computed_res.map(|(body, check_failing)| if check_failing { failing_before.add_to(session, body) } else { body })
+}
+
+/// Apply a completed background-tab `Work::BackgroundSketchBatch` job via `accept_commands`, or
+/// retry / fall back cleanly when the background design changed meanwhile. Returns `true` if a
+/// retry worker was queued onto `slot.jobs.chat_jobs.job`.
+#[allow(clippy::too_many_arguments)]
+fn finish_background_sketch_batch_slot(
+    slot: &mut crate::documents::DocSlot,
+    bg: &mut crate::control::BackgroundContext<'_>,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    frame_watch: Option<&crate::frame_watch::Watch>,
+    job: ControlJob,
+    quality: solidcraft_engine::doc::display_quality::DisplayQuality,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> bool {
+    if !job.req.ticket.back() {
+        let _ = job.req.reply.send(stopped_reply(&job.label, false));
+        return false;
+    }
+    let ControlJob { req, work, started, label, .. } = job;
+    let Work::BackgroundSketchBatch { prepared, batch, level, doc, revision, undo_len, path, tries, .. } = work else {
+        return false;
+    };
+    if !shows_design(&slot.session, &doc) {
+        let _ = req.reply.send(design_replaced(&label));
+        return false;
+    }
+    let worker = prepared.try_recv();
+    let stale = is_computed_batch_stale(&slot.session, &doc, revision, undo_len, &path, batch.rollback, &worker);
+    if stale {
+        if tries < MAX_TRIES && slot.session.takes_computed_context() && !slot.session.provisional {
+            sync_background_batch_session(&mut slot.session, bg.preferences, slot.cam.up);
+            if let Some((work, done, steps)) = start_background_sketch_batch_worker(
+                &slot.session,
+                &bg.preferences.language,
+                &req,
+                batch,
+                level,
+                quality,
+                tries + 1,
+                #[cfg(test)]
+                apply_gate.clone(),
+            ) {
+                req.ticket.computing(false);
+                slot.jobs.chat_jobs.job = Some(ControlJob { req, work, done, started, label, steps: Some(steps) });
+                return true;
+            }
+        }
+        slot.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
+        let _named = frame_watch.map(|fw| crate::frame_watch::background_request(fw, &req));
+        let reply = crate::control::handle_background_slot(slot, bg, shared_chat, &req);
+        let _ = req.reply.send(reply);
+        return false;
+    }
+    let Ok(mut computed) = worker else {
+        let _ = req.reply.send(json!({"ok": false, "error": format!("`{label}` ended without a result")}));
+        return false;
+    };
+    #[cfg(feature = "usage-stats")]
+    let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
+    let timed = batch.profile || batch.timings;
+    let failing_before = std::mem::replace(&mut computed.failing_before, solidcraft_engine::batch_failing::Before::read(&slot.session));
+    let brought_in = req
+        .app_only
+        .then(|| crate::control::request_scope_for_control(&slot.session, &req).ok().flatten().map(|scope| (slot.session.doc.links.clone(), scope)))
+        .flatten();
+    let was_empty = slot.session.undo.len() <= 2 && slot.session.world_state().is_ok_and(|world| world.bodies.is_empty());
+    computed.prepared.keep_live_selection(&slot.session);
+    let mut step_notes: Vec<(String, Result<Value, String>)> = Vec::new();
+    let batch_res = finalize_computed_batch(
+        computed,
+        batch.rollback,
+        timed,
+        |prepared| {
+            if req.chat_turn.is_some() {
+                let chat = shared_chat.unwrap_or(&mut slot.agent_chat);
+                let res = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, req.chat_turn.as_ref(), |session| {
+                    session.accept_commands(prepared)
+                });
+                chat.clear_model_changes();
+                res
+            } else {
+                slot.session.accept_commands(prepared)
+            }
+        },
+        &mut step_notes,
+    );
+    let result = finish_batch_timings_and_failing(&slot.session, &failing_before, batch_res);
+    for (step_id, step_res) in &step_notes {
+        crate::control::note_background_command(&mut slot.session, &mut slot.sketch_last_views, &bg.preferences.language, step_id, step_res);
+    }
+    if let Some((before, scope)) = brought_in {
+        crate::linked_source::remember_links_brought_in(&before, &slot.session.doc.links, &scope);
+    }
+    slot.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
+    if result.is_ok() {
+        if was_empty
+            && slot.session.active_sketch.is_none()
+            && slot.session.undo.len() <= 2
+            && crate::open_meshing::session_world(&slot.session).bodies.len() == 1
+        {
+            crate::control::fit_background_camera(&slot.session, &mut slot.cam, bg.view_fov);
+        }
+        if let Some(mut to) = slot.session.camera.take()
+            && to.is_valid()
+        {
+            to.up = slot.cam.up;
+            slot.cam = to;
+        }
+    }
+    let _ = req.reply.send(format_batch_reply(&result, level));
+    false
+}
+
+impl SolveApp {
+    /// Apply a `Work::BackgroundSketchBatch` job whose owning tab was switched to the foreground
+    /// while the worker ran, without re-evaluating its steps on the window thread.
+    fn finish_background_sketch_batch_foreground(&mut self, ctx: &egui::Context, job: ControlJob, target: JobTarget) {
+        if (self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self))
+            && job.req.ticket.wait_again()
+        {
+            match target {
+                JobTarget::App => self.control_held.push_front(job.req),
+                JobTarget::Chat => self.chat_jobs.held.push_front(job.req),
+            }
+            return;
+        }
+        if !job.req.ticket.back() {
+            let _ = job.req.reply.send(stopped_reply(&job.label, false));
+            return;
+        }
+        let ControlJob { req, work, started, label, .. } = job;
+        let Work::BackgroundSketchBatch { prepared, batch, level, doc, revision, undo_len, path, tries, .. } = work else {
+            return;
+        };
+        if !shows_design(&self.session, &doc) {
+            let _ = req.reply.send(design_replaced(&label));
+            return;
+        }
+        let worker = prepared.try_recv();
+        let stale = is_computed_batch_stale(&self.session, &doc, revision, undo_len, &path, batch.rollback, &worker);
+        if stale {
+            if tries < MAX_TRIES && self.session.takes_computed_context() && !self.session.provisional {
+                let cam_up = self.cam.up;
+                sync_background_batch_session(&mut self.session, &self.preferences, cam_up);
+                let quality = crate::prefs::drawn_quality(self);
+                #[cfg(test)]
+                let gate = self.apply_gate.clone();
+                if let Some((work, done, steps)) = start_background_sketch_batch_worker(
+                    &self.session,
+                    &self.preferences.language,
+                    &req,
+                    batch,
+                    level,
+                    quality,
+                    tries + 1,
+                    #[cfg(test)]
+                    gate,
+                ) {
+                    req.ticket.computing(false);
+                    let next = ControlJob { req, work, done, started, label, steps: Some(steps) };
+                    match target {
+                        JobTarget::App => self.control_job = Some(next),
+                        JobTarget::Chat => self.chat_jobs.job = Some(next),
+                    }
+                    return;
+                }
+            }
+            self.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
+            let mut req = req;
+            let (tap, tapped) = std::sync::mpsc::channel();
+            let reply_to = std::mem::replace(&mut req.reply, tap);
+            self.run_control(ctx, req);
+            self.agent_replies.push((tapped, reply_to));
+            self.forward_agent_replies();
+            return;
+        }
+        let Ok(mut computed) = worker else {
+            let _ = req.reply.send(json!({"ok": false, "error": format!("`{label}` ended without a result")}));
+            return;
+        };
+        #[cfg(feature = "usage-stats")]
+        let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
+        let timed = batch.profile || batch.timings;
+        let failing_before = std::mem::replace(&mut computed.failing_before, solidcraft_engine::batch_failing::Before::read(&self.session));
+        let revision_before = self.session.revision;
+        let selected_before = self.session.selection.clone();
+        let was_empty = self.session.undo.len() <= 2 && self.session.world_state().is_ok_and(|world| world.bodies.is_empty());
+        self.docs.camera_recalled = false;
+        computed.prepared.keep_live_selection(&self.session);
+        let chat_turn = req.chat_turn.clone();
+        let mut step_notes: Vec<(String, Result<Value, String>)> = Vec::new();
+        let batch_res = finalize_computed_batch(
+            computed,
+            batch.rollback,
+            timed,
+            |prepared| crate::agent_chat::with_tool_request(self, chat_turn.as_ref(), |app| app.session.accept_commands(prepared)),
+            &mut step_notes,
+        );
+        let result = finish_batch_timings_and_failing(&self.session, &failing_before, batch_res);
+        let language = self.preferences.language.clone();
+        for (step_id, step_res) in &step_notes {
+            crate::control::note_background_command(&mut self.session, &mut self.sketch_last_views, &language, step_id, step_res);
+        }
+        self.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
+        let _ = self.after_command("engine.batch", &req.params, revision_before, selected_before, result.clone());
+        if result.is_ok()
+            && was_empty
+            && self.session.forms_prototype.is_none()
+            && !self.docs.camera_recalled
+            && self.session.active_sketch.is_none()
+            && self.session.undo.len() <= 2
+            && crate::open_meshing::session_world(&self.session).bodies.len() == 1
+        {
+            self.fit_view();
+        }
+        let _ = req.reply.send(format_batch_reply(&result, level));
+        ctx.request_repaint();
+    }
 }
 
 #[cfg(test)]
@@ -5430,5 +5985,221 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.links.len(), 1);
         assert!(h.app.session.world_state().unwrap().bodies.iter().any(|b| b.name == "ConcurrentBox"));
+    }
+
+    fn sketch_edit_design_on_background_tab(beside: bool) -> (crate::scenario::Harness, u64) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (command, params) in [
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 60, "height": 10, "body_name": "Base"})),
+            ("sketch.create", json!({"plane": "XY", "name": "Profile"})),
+            (
+                "sketch.line",
+                json!({"points": [[10, 10], [40, 10], [40, 40], [10, 40]], "closed": true, "ids": ["s1", "s2", "s3", "s4"], "infer": false}),
+            ),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Profile", "distance": 15, "operation": "new_body", "body_name": "Boss"})),
+            ("solid.box", json!({"corner": [100, 0, 0], "length": 12, "width": 12, "height": 12, "operation": "new_body", "body_name": "Keep"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        h.app.session.settle_feature_checks(true);
+        h.app.apply_off_thread = beside.then_some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = beside;
+        let bg_tab = h.app.docs.current_tab();
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("solid.sphere", json!({"diameter": 10})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        (h, bg_tab)
+    }
+
+    fn sketch_edit_batch_payload() -> Value {
+        json!({
+            "commands": [
+                {"command": "sketch.edit", "params": {"sketch": "Profile"}},
+                {"command": "sketch.delete", "params": {"entities": ["s1", "s2", "s3", "s4"]}},
+                {"command": "sketch.line", "params": {"points": [[10, 10], [55, 10], [55, 45], [10, 45]], "closed": true, "ids": ["n1", "n2", "n3", "n4"], "infer": false}},
+                {"command": "sketch.fillet", "params": {"point": "n1.end", "radius": 4}},
+                {"command": "sketch.finish", "params": {}}
+            ]
+        })
+    }
+
+    fn finish_slot_worker_for_test(app: &mut SolveApp, tab_id: u64) {
+        let job = app.docs.slot_for_tab_mut(tab_id).and_then(|s| s.jobs.chat_jobs.job.as_mut()).expect("background batch job queued");
+        let res = job.done.recv().expect("worker finished");
+        let (tx, done) = std::sync::mpsc::channel();
+        tx.send(res).unwrap();
+        job.done = done;
+    }
+
+    /// Red-check guard + synchronous parity: a background-tab `engine.batch` containing
+    /// `sketch.edit -> sketch.delete -> sketch.line -> sketch.fillet -> sketch.finish` runs via
+    /// `Work::BackgroundSketchBatch` off-window, leaves window evaluations at zero on adoption,
+    /// produces the identical reply/document/selection, and records a single "Edit Sketch" undo step.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_sketch_edit_batch_computes_off_window_with_single_undo() {
+        let request = sketch_edit_batch_payload();
+        let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+        let original_doc = h.app.docs.slot_for_tab(bg_tab).unwrap().session.doc.clone();
+        let evals_before = h.app.docs.slot_for_tab(bg_tab).unwrap().session.evaluation_count();
+        let undo_before = h.app.docs.slot_for_tab(bg_tab).unwrap().session.undo.len();
+
+        let (req, reply) = ControlRequest::new("engine.batch", request.clone());
+        h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+        h.app.drain_background_chat_jobs(&h.ctx);
+
+        let queued = h
+            .app
+            .docs
+            .slot_for_tab(bg_tab)
+            .and_then(|s| s.jobs.chat_jobs.job.as_ref())
+            .is_some_and(|j| matches!(j.work, Work::BackgroundSketchBatch { .. }));
+        assert!(queued, "sketch.edit .. sketch.finish batch offloads as Work::BackgroundSketchBatch");
+        assert!(Arc::ptr_eq(&h.app.docs.slot_for_tab(bg_tab).unwrap().session.doc, &original_doc));
+        assert!(reply.try_recv().is_err());
+
+        finish_slot_worker_for_test(&mut h.app, bg_tab);
+        h.app.poll_control_jobs(&h.ctx);
+
+        let beside = reply.try_recv().expect("answered after adoption");
+        assert_eq!(beside["ok"], true, "{beside}");
+        assert_eq!(beside["result"]["completed"], 5, "{beside}");
+        let slot_after = h.app.docs.slot_for_tab_mut(bg_tab).unwrap();
+        assert_eq!(slot_after.session.evaluation_count(), evals_before, "adoption must not evaluate on window thread");
+        assert_eq!(slot_after.session.active_sketch, None);
+        assert_eq!(slot_after.session.doc.marker, None);
+        assert_eq!(slot_after.session.undo.len(), undo_before + 1, "single folded undo step");
+        assert_eq!(slot_after.session.undo.last().unwrap().label, "Edit Sketch");
+
+        let off_doc = slot_after.session.doc.clone();
+        let off_undo_len = slot_after.session.undo.len();
+
+        // Single undo restores the pre-edit document completely.
+        slot_after.session.execute("edit.undo", &json!({})).unwrap();
+        assert!(*slot_after.session.doc == *original_doc, "single undo restores pre-edit design");
+
+        // Synchronous twin produces the identical reply, document, and undo depth.
+        let (mut twin, twin_tab) = sketch_edit_design_on_background_tab(false);
+        let (req, sync_reply) = ControlRequest::new("engine.batch", request);
+        twin.app.docs.slot_for_tab_mut(twin_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+        twin.app.drain_background_chat_jobs(&twin.ctx);
+        let here = sync_reply.try_recv().expect("synchronous reply");
+        assert_eq!(untimed(&beside), untimed(&here));
+        let twin_slot = twin.app.docs.slot_for_tab(twin_tab).unwrap();
+        assert!(*off_doc == *twin_slot.session.doc, "off-window doc matches synchronous");
+        assert_eq!(off_undo_len, twin_slot.session.undo.len(), "off-window undo matches synchronous");
+    }
+
+    /// The user's open sketch is never lost or clobbered:
+    /// 1) Foreground tab has an active user sketch while background tab executes `sketch.edit .. sketch.finish`.
+    /// 2) Target tab already has an open user sketch -> never offloaded as `Work::BackgroundSketchBatch`.
+    /// 3) User switches to target tab and opens a sketch while the worker computes -> stale result marked stale.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_sketch_edit_batch_never_loses_users_open_sketch() {
+        let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+        // Case 1: User opens a sketch in the active foreground tab.
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "UserFg"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [15, 0]], "infer": false})).unwrap();
+        let fg_sketch = h.app.session.active_sketch.expect("foreground user sketch open");
+        let fg_doc_before = h.app.session.doc.clone();
+
+        let (req, reply) = ControlRequest::new("engine.batch", sketch_edit_batch_payload());
+        h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+        h.app.drain_background_chat_jobs(&h.ctx);
+        finish_slot_worker_for_test(&mut h.app, bg_tab);
+        h.app.poll_control_jobs(&h.ctx);
+
+        let got = reply.try_recv().expect("background batch finished");
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(h.app.session.active_sketch, Some(fg_sketch), "foreground open sketch preserved");
+        assert!(Arc::ptr_eq(&h.app.session.doc, &fg_doc_before), "foreground doc preserved");
+
+        // Case 2: Target background tab itself already has an open sketch -> never offloaded to BackgroundSketchBatch.
+        assert!(crate::documents::select_tab(&mut h.app, bg_tab));
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "UserBg"})).unwrap();
+        let opened_bg = h.app.session.active_sketch.unwrap();
+        assert!(
+            background_sketch_batch_request(&h.app.session, false, &ControlRequest::new("engine.batch", sketch_edit_batch_payload()).0).is_none()
+        );
+        assert_eq!(h.app.session.active_sketch, Some(opened_bg));
+        h.app.run("sketch.cancel", json!({})).unwrap();
+
+        // Case 3: Tab switched to foreground and user opens a sketch while worker computes under gate -> stale worker detected.
+        let tab1 = h.app.docs.slot(1).unwrap().tab;
+        assert!(crate::documents::select_tab(&mut h.app, tab1));
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let (req2, _reply2) = ControlRequest::new("engine.batch", sketch_edit_batch_payload());
+        h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req2);
+        h.app.drain_background_chat_jobs(&h.ctx);
+        assert!(crate::documents::select_tab(&mut h.app, bg_tab));
+        assert!(matches!(h.app.chat_jobs.job.as_ref().map(|j| &j.work), Some(Work::BackgroundSketchBatch { .. })));
+
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "UserConcurrent"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [5, 5]], "infer": false})).unwrap();
+        let evals_after_user = h.app.session.evaluation_count();
+        h.app.apply_gate = None;
+        let _ = gate_tx.send(());
+        if let Some(job) = h.app.chat_jobs.job.as_mut() {
+            let r = job.done.recv().unwrap();
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(r).unwrap();
+            job.done = done;
+        }
+        let worker_res = match &h.app.chat_jobs.job.as_ref().unwrap().work {
+            Work::BackgroundSketchBatch { prepared, doc, revision, undo_len, path, batch, .. } => {
+                let res = prepared.try_recv();
+                let stale = is_computed_batch_stale(&h.app.session, doc, *revision, *undo_len, path, batch.rollback, &res);
+                assert!(stale, "concurrent user sketch marks worker result stale so it can never be accepted");
+                res.ok()
+            }
+            _ => None,
+        };
+        assert!(worker_res.is_some());
+        assert_eq!(h.app.session.evaluation_count(), evals_after_user);
+    }
+
+    /// Tab switched to foreground without editing adopts cleanly off-window; closing the tab
+    /// while the worker runs stops it and replies cleanly without panicking.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_sketch_edit_batch_handles_tab_switch_and_close() {
+        // Part A: Switched to foreground while worker computes -> adopts without re-evaluating.
+        let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+        let evals_before = h.app.docs.slot_for_tab(bg_tab).unwrap().session.evaluation_count();
+        let (req, reply) = ControlRequest::new("engine.batch", sketch_edit_batch_payload());
+        h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+        h.app.drain_background_chat_jobs(&h.ctx);
+        assert!(crate::documents::select_tab(&mut h.app, bg_tab));
+        assert!(matches!(h.app.chat_jobs.job.as_ref().map(|j| &j.work), Some(Work::BackgroundSketchBatch { .. })));
+
+        let job = h.app.chat_jobs.job.as_mut().unwrap();
+        let r = job.done.recv().unwrap();
+        let (tx, done) = std::sync::mpsc::channel();
+        tx.send(r).unwrap();
+        job.done = done;
+        h.app.poll_control_jobs(&h.ctx);
+
+        let got = reply.try_recv().expect("foreground adoption answered");
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["result"]["completed"], 5, "{got}");
+        assert_eq!(h.app.session.evaluation_count(), evals_before, "adopted on switched foreground tab without re-evaluating");
+
+        // Part B: Tab closed while worker is gated in background -> cancelled reply, zero leak.
+        let (mut h2, bg_tab2) = sketch_edit_design_on_background_tab(true);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h2.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let (req2, reply2) = ControlRequest::new("engine.batch", sketch_edit_batch_payload());
+        h2.app.docs.slot_for_tab_mut(bg_tab2).unwrap().jobs.chat_jobs.held.push_back(req2);
+        h2.app.drain_background_chat_jobs(&h2.ctx);
+        let close_idx = (0..h2.app.docs.count()).find(|&i| h2.app.docs.slot(i).is_some_and(|s| s.tab == bg_tab2)).expect("tab index");
+        crate::documents::close(&mut h2.app, close_idx, true);
+        let _ = gate_tx.send(());
+        let closed = reply2.try_recv().expect("tab close sent cancellation reply");
+        assert_eq!(closed["ok"], false, "{closed}");
+        assert!(closed["error"].as_str().is_some_and(|e| e.contains("closed")), "{closed}");
     }
 }
