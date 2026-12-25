@@ -1547,7 +1547,7 @@ impl<'b, 'a> Builder<'b, 'a> {
     fn finish_alone(mut self, item: u64, face: (u32, bool)) -> R<Solid> {
         self.join_vertices()?;
         self.asm.source_bytes = self.ex.source_bytes as u64;
-        self.asm.finish_with_slivers(item, String::new(), vec![vec![face]], Kind::Model)
+        self.asm.finish_as_closed(item, String::new(), vec![vec![face]], Kind::Model)
     }
 
     /// A use's start and end vertices, each its joined set's root ([`Builder::meet`]).
