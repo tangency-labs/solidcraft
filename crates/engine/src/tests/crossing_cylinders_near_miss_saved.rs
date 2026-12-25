@@ -83,3 +83,27 @@ fn a_bore_that_leaves_a_film_of_6e_8_mm_can_be_cut_through_the_film() {
     let volume: f64 = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum();
     assert!((volume - 987.793379611).abs() < 1e-4, "{volume}");
 }
+
+/// #38848: a ball and a cylinder that ends 9.5e-7 mm inside its wall. A trace of the curves they meet
+/// in was turned back from the place where the walls nearly touch, and the cut was refused; every
+/// version up to 0.72.0 had built it.
+///
+/// By hand: the cylinder's disc, summed over circles about the ball's axis, each point holding
+/// `2 sqrt(R^2 - s^2)`, shares 5421.509895 of the ball's 30359.200446 mm3.
+#[test]
+fn a_cylinder_that_ends_1e_6_mm_inside_a_ball_is_cut_out_of_it() {
+    for (operation, want) in [("subtract", 24937.690551), ("intersect", 5421.509895)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 19.352358771106257, "operation": "new_body", "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [11.521828535977301, 0, -29.028538156659387], "axis": [0, 0, 1], "radius": 7.830529289934579,
+                   "height": 58.057076313318774, "operation": "new_body", "body_name": "B"}),
+        );
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": operation}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let volume: f64 = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum();
+        assert!((volume - want).abs() < 1e-4, "{operation}: {volume}");
+    }
+}

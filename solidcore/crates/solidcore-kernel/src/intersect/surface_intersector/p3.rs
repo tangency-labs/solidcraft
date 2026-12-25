@@ -2686,12 +2686,15 @@ impl SurfaceIntersector<'_> {
         // curves are split at a branch point (`TangentTracer::solve`), the branches pass each
         // other, and a step onto the point leads straight through onto the other one. The step
         // is refused even where the span to it keeps within the tolerance, and the trace goes
-        // round on its own branch in shorter ones.
+        // round on its own branch in shorter ones. Not where an operation that was refused so is
+        // done again with such places read as touches (#38848).
         if next_tsp.point_type == IntersectionPointType::Singularity {
             let gap = next_tsp
                 .srf_pos(s0)
                 .distance(next_tsp.srf_pos(SrfIndex::Second));
-            if gap > CONTACT_GAP * self.this_approx_tol_3d {
+            if gap > CONTACT_GAP * self.this_approx_tol_3d
+                && k.contact_readings().passes_beside(false)
+            {
                 next_tsp.point_type = IntersectionPointType::Crossing;
                 *self.point_mut(next)? = next_tsp;
                 return Ok(res);
