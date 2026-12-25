@@ -18,6 +18,78 @@ fn dropped_fields_are_named_and_put_back() {
     assert_eq!(said.notice(), "Saved by a newer App (format 9, this version reads up to 8). If something's missing, update.");
 }
 
+/// #38887: a section this build leaves out while it is empty, holding only fields it doesn't know,
+/// was kept whole. Written here since, it takes those fields in, at any depth.
+#[test]
+fn unknown_fields_go_into_a_section_written_since() {
+    let saved_after = |file: Value, mut written: Value| {
+        let mut said = NewerFile::new("App", &newer());
+        said.compare(&file, &json!({"name": "A"}), "placeholder", &[]);
+        let lost = said.restore_into(&mut written);
+        (written, lost)
+    };
+    let hidden = json!({"name": "A", "visibility": {"hidden_bodies": ["B"]}});
+    let routes = json!({"name": "A", "visibility": {"hidden_routes": [7]}});
+    assert_eq!(
+        saved_after(routes.clone(), hidden.clone()),
+        (json!({"name": "A", "visibility": {"hidden_bodies": ["B"], "hidden_routes": [7]}}), vec![])
+    );
+    // Nothing written since: the file's section goes back whole.
+    assert_eq!(saved_after(routes.clone(), json!({"name": "A"})), (routes, vec![]));
+    // A default the file writes out doesn't stand against what was edited here.
+    let spelled = json!({"name": "A", "visibility": {"hidden_bodies": [], "more": {"x": 1}}});
+    assert_eq!(
+        saved_after(spelled, json!({"name": "A", "visibility": {"hidden_bodies": ["B"], "more": {"y": 2}}})),
+        (json!({"name": "A", "visibility": {"hidden_bodies": ["B"], "more": {"x": 1, "y": 2}}}), vec![])
+    );
+}
+
+/// A record of another kind made here since is not mixed with the file's: what is written here
+/// stays as it is, and the file's is named as not kept.
+#[test]
+fn a_section_that_clashes_with_the_one_written_since_is_named() {
+    for (theirs, ours) in [(json!({"type": "new", "x": 1}), json!({"type": "old", "y": 2})), (json!({"x": 1}), json!(3))] {
+        let mut said = NewerFile::new("App", &newer());
+        said.compare(&json!({"name": "A", "part": theirs}), &json!({"name": "A"}), "placeholder", &[]);
+        let mut written = json!({"name": "A", "part": ours});
+        assert_eq!(said.restore_into(&mut written), ["field `part`"]);
+        assert_eq!(written, json!({"name": "A", "part": ours}));
+    }
+}
+
+/// Elements that repeat an id or a name share the first one as their partner. A design nobody edited
+/// gets the first element's fields back there and no later one's mixed in, and none is named as lost,
+/// whether the fields of the later ones go together with the first's or clash, one level down too.
+#[test]
+fn elements_that_repeat_an_id_are_not_mixed_into_the_first() {
+    let fields = [[json!({"a": 1}), json!({"b": 2}), json!({"c": 3})], [json!({"a": 1}), json!({"a": 2}), json!({"a": 2})]];
+    for (key, same) in [("id", json!(1)), ("name", json!("Bolt"))] {
+        for x in &fields {
+            for deep in [false, true] {
+                let element = |x: Option<&Value>| {
+                    let own = x.map_or_else(|| json!({}), |x| json!({ "x": x }));
+                    let mut element = if deep { json!({ "part": own }) } else { own };
+                    if deep && x.is_none() {
+                        element["part"]["y"] = json!(1);
+                    }
+                    element[key] = same.clone();
+                    element
+                };
+                let mut file: Vec<Value> = x.iter().map(|x| element(Some(x))).collect();
+                if deep {
+                    file.iter_mut().for_each(|element| element["part"]["y"] = json!(1));
+                }
+                let known = json!({"items": [element(None), element(None), element(None)]});
+                let mut said = NewerFile::new("App", &newer());
+                said.compare(&json!({ "items": file }), &known, "placeholder", &[]);
+                let mut saved = known.clone();
+                assert!(said.restore_into(&mut saved).is_empty(), "{key} {x:?} {deep}");
+                assert_eq!(saved, json!({"items": [file[0], element(None), element(None)]}), "{key} {x:?} {deep}");
+            }
+        }
+    }
+}
+
 /// A section that can't be read is left out, kept, and goes back while it is unchanged here.
 #[test]
 fn unreadable_sections_are_left_out_and_kept() {
@@ -338,7 +410,7 @@ fn a_list_many_elements_share_is_indexed_once() {
     let Some(kept) = kept else { panic!("nothing kept") };
     let (mut written, mut expected, mut not_back) = (known.clone(), known.clone(), Vec::new());
     let mut put = Restore::default();
-    apply(&kept, &mut written, &TOP, &mut put);
+    apply(&kept, &mut written, &TOP, false, &mut put);
     assert_eq!(put.lists.indexed, 2);
     apply_before(&kept, &mut expected, "", &mut not_back, &mut 0);
     assert_eq!(written, expected);
@@ -386,7 +458,7 @@ fn only_long_lists_looked_in_by_id_or_name_are_indexed() {
     let Some(kept) = kept else { panic!("nothing kept") };
     let mut written = known.clone();
     let mut put = Restore::default();
-    apply(&kept, &mut written, &TOP, &mut put);
+    apply(&kept, &mut written, &TOP, false, &mut put);
     assert_eq!((put.lists.indexed, put.lists.partners.len()), (1, 1));
     assert_eq!(written, file);
 }
