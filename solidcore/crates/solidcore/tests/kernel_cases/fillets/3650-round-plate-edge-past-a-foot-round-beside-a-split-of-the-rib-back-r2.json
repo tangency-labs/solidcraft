@@ -1,0 +1,240 @@
+{
+ "case": "3650-round-plate-edge-past-a-foot-round-beside-a-split-of-the-rib-back-r2",
+ "area": "fillets",
+ "sources": [
+  "tangency-labs/solidcore#3650"
+ ],
+ "what": "The part of 3650-round-plate-edge-past-a-foot-round-onto-a-curved-rib-r2 with the rib's hollow back in pieces: the planes x = 6 and x = -6 split the back over each foot round off the cylinder of radius 55, as a file or an earlier cut leaves it. Each split runs from the plate's edge, (6, 32, 20), up to (6, 28.516345, 22), where the foot round's end runs on into the back's edge, and cuts a 2 mm piece off the plate's edge. The plate's edge, the foot rounds' ends and the back's edges are rounded together, radius 2: nine edges. The splits do not change the shape, so the result is that of the part without them.",
+ "calls": [
+  {
+   "inputs": [
+    "b1"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         -5.999999999999998,
+         32.0,
+         20.0
+        ],
+        [
+         6.0,
+         32.0,
+         20.0
+        ]
+       ],
+       "index": 19
+      },
+      {
+       "at": [
+        [
+         6.0,
+         32.0,
+         20.0
+        ],
+        [
+         8.0,
+         31.999999999999993,
+         19.999999999999993
+        ]
+       ],
+       "index": 20
+      },
+      {
+       "at": [
+        [
+         -8.0,
+         31.999999999999993,
+         20.0
+        ],
+        [
+         -5.999999999999998,
+         32.0,
+         20.0
+        ]
+       ],
+       "index": 18
+      },
+      {
+       "at": [
+        [
+         8.0,
+         31.999999999999993,
+         19.999999999999993
+        ],
+        [
+         20.0,
+         32.0,
+         20.0
+        ]
+       ],
+       "index": 21
+      },
+      {
+       "at": [
+        [
+         8.0,
+         31.999999999999993,
+         19.999999999999993
+        ],
+        [
+         6.000000000000002,
+         28.51634481512958,
+         22.0
+        ]
+       ],
+       "index": 1
+      },
+      {
+       "at": [
+        [
+         6.0,
+         12.0,
+         37.950578758077306
+        ],
+        [
+         6.000000000000002,
+         28.51634481512958,
+         22.0
+        ]
+       ],
+       "index": 28
+      },
+      {
+       "at": [
+        [
+         -20.0,
+         32.0,
+         20.0
+        ],
+        [
+         -8.0,
+         31.999999999999993,
+         20.0
+        ]
+       ],
+       "index": 17
+      },
+      {
+       "at": [
+        [
+         -6.0,
+         28.516344815129585,
+         22.0
+        ],
+        [
+         -8.0,
+         31.999999999999993,
+         20.0
+        ]
+       ],
+       "index": 5
+      },
+      {
+       "at": [
+        [
+         -6.0,
+         12.0,
+         37.950578758077306
+        ],
+        [
+         -6.0,
+         28.516344815129585,
+         22.0
+        ]
+       ],
+       "index": 30
+      }
+     ],
+     "points": [
+      [
+       0.0,
+       32.0,
+       20.0
+      ],
+      [
+       7.0,
+       32.0,
+       20.0
+      ],
+      [
+       -7.0,
+       32.0,
+       20.0
+      ],
+      [
+       14.0,
+       32.0,
+       20.0
+      ],
+      [
+       6.267949192431123,
+       30.184566726106887,
+       21.0
+      ],
+      [
+       6.0,
+       14.0,
+       35.170767329519826
+      ],
+      [
+       -14.0,
+       32.0,
+       20.0
+      ],
+      [
+       -6.267949192431123,
+       30.184566726106887,
+       21.0
+      ],
+      [
+       -6.0,
+       14.0,
+       35.170767329519826
+      ]
+     ],
+     "tolerance": 1e-09
+    },
+    "kind": "round",
+    "sizes": [
+     2.0
+    ],
+    "turn": "mitre"
+   }
+  }
+ ],
+ "bodies": {
+  "b1": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "records": "3650-round-plate-edge-past-a-foot-round-beside-a-split-of-the-rib-back-r2.bodies.json.gz",
+ "result": [
+  {
+   "made": "b2"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "faces": 23,
+  "edges": 53,
+  "vertices": 32,
+  "method": "Before: 40*20*20 plus the rib, 12 times the integral over y of the back's height over the plate, plus the two foot rounds, each the integral over y of its section 2u - (u sqrt(4 - u^2)/2 + 2 asin(u/2)) between u = 22 - z = 2 and the back: 17827.574687. The round removes what no ball of radius 2 inside the body reaches: 65.51427, integrated over columns of the body at steps 0.04, 0.02, 0.01 and 0.005 and extrapolated, good to 2e-5. The faces, edges and vertices are those of the part without the splits.",
+  "source": "analytic",
+  "tolerance": {
+   "abs_mm": 0.0001
+  },
+  "volume_mm3": 17762.060417
+ },
+ "expressible": true,
+ "operation_expressible": true
+}
