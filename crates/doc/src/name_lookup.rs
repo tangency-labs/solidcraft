@@ -3404,7 +3404,8 @@ pub(crate) fn whole_split_face_points(st: &ModelState, body: Option<&str>, name:
         return None;
     }
     let own = body.and_then(|n| st.bodies.iter().enumerate().find(|(_, b)| b.name == n)).and_then(|(i, b)| {
-        let one = ModelState { bodies: std::iter::once(b.clone()).collect(), ..ModelState::default() };
+        let mut one = ModelState::default();
+        one.bodies.push(b.clone());
         Some((i, split_face_pieces(&one, name)?.1))
     });
     let own = own.filter(|(i, _)| !face_resolved_on_body(st, *i, name, p));
