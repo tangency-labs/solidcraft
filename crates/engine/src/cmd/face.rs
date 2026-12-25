@@ -201,6 +201,21 @@ pub(super) fn bodies_on_boundary(st: &solidcraft_doc::ModelState, p: Vec3) -> Ve
     if let Some(names) = crate::frames::picked(p).filter(|n| !n.is_empty()) {
         return model_names(st, &names);
     }
+    bodies_holding(st, p)
+}
+
+/// [`bodies_on_boundary`] for the running command's `nth` pick seen at `p` (counting from 0): two
+/// picks on parts placed apart can be one point in their own frames, and the first pick's bodies
+/// are not the second's.
+pub(super) fn bodies_on_boundary_nth(st: &solidcraft_doc::ModelState, p: Vec3, nth: usize) -> Vec<String> {
+    match crate::frames::picked_nth(p, nth).filter(|n| !n.is_empty()) {
+        Some(names) => model_names(st, &names),
+        None => bodies_holding(st, p),
+    }
+}
+
+/// The bodies whose exact boundary holds `p`, in model order.
+fn bodies_holding(st: &solidcraft_doc::ModelState, p: Vec3) -> Vec<String> {
     st.bodies
         .iter()
         .filter(|b| near_bounds(b, p))
@@ -581,7 +596,12 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
     if !planar {
         // Offset Face is the way to move a curved face, so an extrude says so.
         let hint = if cmd == "solid.extrude" { "; to move a curved face, use Offset Face" } else { "" };
-        let what = if cmd == "solid.loft" { "be loft sections" } else { "be extruded" };
+        let what = match cmd {
+            "solid.loft" => "be loft sections",
+            "solid.revolve" => "be revolved",
+            "solid.sweep" => "be swept",
+            _ => "be extruded",
+        };
         return Err(bad(cmd, format!("only planar faces can {what}{hint}")));
     }
     // A point well inside the face, or the pick where none can be found.

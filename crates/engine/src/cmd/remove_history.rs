@@ -15,12 +15,15 @@
 //! feature takes their body away just before the base feature brings the frozen one in.
 //!
 //! References to the body's faces and edges (later features, joints, face appearances) are moved
-//! to the base feature's faces through the face correspondence kept for each face. A reference
-//! that still fails is reported, never dropped silently.
+//! to the base feature's faces through the face correspondence kept for each face. The appearance
+//! of a face that a later feature cut into pieces goes to every piece. A reference that still fails
+//! is reported, never dropped silently.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use cad_values::Vec3;
 use serde_json::Value;
+use solidcraft_doc::appearance::FaceLook;
 use solidcraft_doc::{BodyName, Document, FeatureKind, Model, ModelBody};
 
 use super::CommandSpec;
@@ -97,6 +100,58 @@ pub(super) fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
         .collect();
     Ok(Frozen { payload: FrozenPayload::Step(step), faces, names, component })
 }
+
+/// The largest gap (mm) between an edge and its face that [`freeze_as_saved`] states in a record: a
+/// few times the 0.0027 mm of the worst round known (#39228), and too small to see. A body with a
+/// larger one goes the way it always has.
+const SAVED_GAP: f64 = 0.01;
+
+/// [`freeze`], for a body kept as an earlier version saved it. One with a gap that version let
+/// through (#39228) is refused as a record, and its STEP text can come back without the face at the
+/// gap: it is frozen as its own record with the gap stated as the edge's tolerance, where that
+/// comes back as it was saved and passes the check. Only a closed body is, and only opening a saved design asks for it.
+pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
+    let frozen = freeze(s, body);
+    let back = match &frozen {
+        Ok(Frozen { payload: FrozenPayload::Records(_), .. }) => true,
+        Ok(Frozen { payload: FrozenPayload::Step(step), .. }) => {
+            solidcraft_kernel::step_import_shared(step).is_ok_and(|read| matches!(read.bodies.as_slice(), [read] if comes_back(body, &read.body)))
+        }
+        Err(_) => false,
+    };
+    if back || body.body.is_surface() {
+        return frozen;
+    }
+    let stated = || {
+        let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues: Vec::new() };
+        let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
+        let records = solidcraft_kernel::records_stating_their_gaps(&records.0, SAVED_GAP)?;
+        let read = solidcraft_kernel::records_import(&records).ok()?;
+        // As [`try_freeze_native`] wants it: nothing to warn of, and a check that ran and passed.
+        let sound = |read: &solidcraft_kernel::Body| {
+            read.smlib_refusal().is_none() && matches!(solidcraft_kernel::failing_check(read).and_then(solidcraft_kernel::Checked::gate), Ok(None))
+        };
+        let kept = read.warnings.is_empty() && matches!(read.bodies.as_slice(), [read] if sound(&read.body) && comes_back(body, &read.body));
+        kept.then_some(records)
+    };
+    let Some(records) = stated() else { return frozen };
+    Ok(Frozen {
+        payload: FrozenPayload::Records(records),
+        faces: (0..body.body.face_count()).map(Some).collect(),
+        names: solidcraft_doc::naming::face_names(body),
+        component: s.doc.model_body_component(body),
+    })
+}
+
+/// Whether `read` is `body`'s shape.
+fn comes_back(body: &ModelBody, read: &solidcraft_kernel::Body) -> bool {
+    let mut again = body.clone();
+    again.body = read.clone();
+    super::open_saved_model::difference(body, Some(&again)).is_none()
+}
+
+/// The faces of the body that show a face appearance of the design (by index), each with a point on it.
+type LookPieces = Vec<(usize, Vec3)>;
 
 /// One way of removing the history: the document, its model and what changed.
 struct Trial {
@@ -198,6 +253,28 @@ fn renamed_text(text: &str, map: &BTreeMap<String, Option<String>>) -> Option<St
     let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
     let mapped = solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, map).ok()?;
     (mapped != baseline).then_some(mapped)
+}
+
+/// Move the names `map` holds of `body`'s faces wherever the features of `doc` after `base`, its
+/// joints and its face appearances name them.
+pub(super) fn move_faces(doc: &mut Document, base: u64, body: &str, map: &BTreeMap<String, Option<String>>) -> Result<()> {
+    let rename = |text: &str| renamed_text(text, map);
+    let at = doc.feature_index(base).unwrap_or(usize::MAX);
+    for f in doc.features.iter_mut().skip(at.saturating_add(1)) {
+        moved(f, &rename)?;
+    }
+    for joint in &mut doc.assembly.joints {
+        moved(joint, &rename)?;
+    }
+    for origin in &mut doc.assembly.origins {
+        moved(origin, &rename)?;
+    }
+    for face in doc.appearances.faces.iter_mut().filter(|face| face.body == body) {
+        if let Some(new) = face.name.as_deref().and_then(rename) {
+            face.name = Some(new);
+        }
+    }
+    Ok(())
 }
 
 /// Whether a string in `v` may name a face `map` moves: one the renaming rewrites (in any spelling
@@ -320,6 +397,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     // geometry.
     let at_last = s.model.result(last).and_then(|r| r.state.body(&name).cloned()).ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
     let frozen = freeze(s, &at_last)?;
+    let looks: Vec<LookPieces> = s.doc.face_look_pieces(&at_last);
     // The other bodies as they are, each measured only if a trial gives back a different body
     // for it ([`trial`]): measuring every body of a large design was most of the command's time.
     let others: BTreeMap<String, (&ModelBody, u64)> =
@@ -334,7 +412,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
         // With the sketches only the removed features used, then (when that breaks something)
         // without removing them.
         for take_sketches in [true, false] {
-            match trial(s, &name, &removable[start..], take_sketches, in_place_import, &frozen, &others, want) {
+            match trial(s, &name, &removable[start..], take_sketches, in_place_import, &frozen, &looks, &others, want) {
                 Ok(t) => {
                     let fewer = best.as_ref().is_none_or(|b| t.broken.len() < b.broken.len());
                     let clean = t.broken.is_empty();
@@ -401,6 +479,7 @@ fn trial(
     take_sketches: bool,
     in_place_import: Option<u64>,
     frozen: &Frozen,
+    looks: &[LookPieces],
     others: &BTreeMap<String, (&ModelBody, u64)>,
     want: (Shape, u64),
 ) -> Result<Trial> {
@@ -437,6 +516,7 @@ fn trial(
             FeatureKind::Import { file, .. } => file.clone(),
             _ => name.to_string(),
         };
+        f.closed_surface_models = records.is_none();
         f.kind = FeatureKind::Import { file, step, components: Vec::new(), skip: Vec::new(), records, body_index: None };
         f.body_names = vec![name.to_string()];
         f.requested_body_names.clear();
@@ -529,7 +609,7 @@ fn trial(
         m
     };
     let probe_state = || probe.get_or_init(evaluate_probe).state();
-    let notes = doc.rebind_frozen_faces_with(&s.doc, name, base, &renamed, &s.model.state(), solidcraft_doc::After::Later(&probe_state));
+    let mut notes = doc.rebind_frozen_faces_with(&s.doc, name, base, &renamed, &s.model.state(), solidcraft_doc::After::Later(&probe_state));
     let rename = |text: &str| renamed_text(text, &map);
     // Features before the base still find the faces the features kept before them made.
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
@@ -540,11 +620,15 @@ fn trial(
     for joint in &mut doc.assembly.joints {
         moved(joint, &rename)?;
     }
+    for origin in &mut doc.assembly.origins {
+        moved(origin, &rename)?;
+    }
     for face in doc.appearances.faces.iter_mut().filter(|face| face.body == name) {
         if let Some(new) = face.name.as_deref().and_then(rename) {
             face.name = Some(new);
         }
     }
+    looks_on_base(&mut doc, base, frozen, looks)?;
     let mut removed = Vec::new();
     for id in gone.iter().copied().collect::<Vec<_>>() {
         if doc.feature(id).is_some() {
@@ -594,8 +678,50 @@ fn trial(
     if doc.model_body_component(body) != want.1 {
         return Err(bad(CMD, format!("{name} would move to another component")));
     }
+    if let Some(was) = s.model.state().body(name) {
+        notes.extend(lost_looks((&s.doc, was), (&doc, body)));
+    }
     let broken = super::edit::newly_broken_in_history(&s.doc, &s.model, &doc, &model);
     Ok(Trial { doc, model, base, remove, removed, broken, notes })
+}
+
+/// Put each face appearance of the body on every face of the base feature that shows it (`looks`, in
+/// the order of the design's face appearances): one appearance for each piece of a face that was
+/// cut after it was painted. The pieces take the place of the appearance they come from, so a later
+/// one still wins over an earlier one. One that no face shows, or whose faces the base feature does
+/// not tell apart, stays as the renaming left it.
+fn looks_on_base(doc: &mut Document, base: u64, frozen: &Frozen, looks: &[LookPieces]) -> Result<()> {
+    let held = doc.appearances.faces.len();
+    let mut faces = Vec::with_capacity(held);
+    for (k, face) in std::mem::take(&mut doc.appearances.faces).into_iter().enumerate() {
+        let pieces = looks.get(k).map_or(&[][..], Vec::as_slice);
+        let on_base = |&(index, point): &(usize, Vec3)| {
+            let index = frozen.faces.get(index).copied().flatten()?;
+            Some(FaceLook { point, name: Some(format!("F{base}:face:{index}")), ..face.clone() })
+        };
+        let moved: Vec<FaceLook> = pieces.iter().filter_map(on_base).collect();
+        if moved.is_empty() {
+            faces.push(face);
+        } else {
+            faces.extend(moved);
+        }
+    }
+    let more = faces.len() > held;
+    doc.appearances.faces = faces;
+    // Only a design this adds to is held to the limit of the other appearance commands.
+    if more {
+        doc.appearances.check_budget().map_err(|e| bad(CMD, e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// What to say when faces painted on a body `before` are no longer found on it `after`.
+pub(super) fn lost_looks(before: (&Document, &solidcraft_doc::ModelBody), after: (&Document, &solidcraft_doc::ModelBody)) -> Option<String> {
+    match before.0.painted_faces_found(before.1).saturating_sub(after.0.painted_faces_found(after.1)) {
+        0 => None,
+        1 => Some("the appearance of one face could not be kept".into()),
+        lost => Some(format!("the appearance of {lost} faces could not be kept")),
+    }
 }
 
 /// Fold into the removal each Remove feature of the design before (`s`) that worked there and
