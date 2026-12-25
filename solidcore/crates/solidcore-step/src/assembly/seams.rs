@@ -186,7 +186,7 @@ fn widest_free(samples: &[[f64; 2]], k: usize, radius: f64, tol: f64) -> Option<
 }
 
 /// An edge's interval in [`SAMPLES`] equal parts, whose pieces' hulls lie close to its curve.
-fn parts([lo, hi]: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
+pub(crate) fn parts([lo, hi]: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
     let at = move |k: usize| lo + (hi - lo) * k as f64 / SAMPLES as f64;
     (0..SAMPLES).map(move |k| [at(k), at(k + 1)])
 }
@@ -700,6 +700,9 @@ impl Assembly<'_> {
                 continue;
             };
             let surface = face.surface.clone();
+            // A sphere's face with a vertex among its bounds states what it is, as a whole sphere
+            // bounded by one does: its seam is no repair to tell of.
+            let stated = matches!(surface, BSurface::Sphere { .. }) && face.loops.iter().any(|l| matches!(l, Bound::Vertex(_)));
             let natural = super::natural_periods(&surface);
             let eval = SurfaceEval::new(&surface).map_err(|e| e.to_string())?;
             // Periodic as the surface is, or as a spline closed on itself is (its knot width).
@@ -813,6 +816,7 @@ impl Assembly<'_> {
                 }
             }
             added += 1;
+            self.stated_seams += usize::from(stated);
             fi += 1;
         }
         Ok((added, split_faces))
@@ -2758,7 +2762,9 @@ impl Assembly<'_> {
             kept.push(l.clone());
         }
         if kept.len() == face.loops.len() {
-            return self.complete_sphere_round_holes(fi, frame, radius);
+            let done = self.complete_sphere_round_holes(fi, frame, radius)?;
+            self.stated_outsides += usize::from(done);
+            return Ok(done);
         }
         let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
         let read = (std::mem::replace(&mut face.loops, kept), std::mem::replace(&mut face.outer, outer));
@@ -5047,6 +5053,11 @@ pub(crate) struct Piece {
 }
 
 impl Piece {
+    /// Its control points were found to lie clear of the axis: it comes near no pole there.
+    pub(crate) fn clear_of_axis(&self) -> bool {
+        !self.points.is_empty()
+    }
+
     /// The arc the piece blocks: its own, widened by its pad.
     pub(crate) fn blocked(&self) -> [f64; 2] {
         padded(self.arc, self.pad)
@@ -5191,7 +5202,7 @@ impl Blocked {
 
     /// The middle of the widest range of angles no arc reaches, if any is left (with no arcs,
     /// the frame's angle 0).
-    fn widest_clear(&self) -> Option<f64> {
+    pub(crate) fn widest_clear(&self) -> Option<f64> {
         if self.arcs.is_empty() {
             return Some(0.0);
         }

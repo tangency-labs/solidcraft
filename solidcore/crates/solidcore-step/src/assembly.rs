@@ -492,6 +492,10 @@ pub struct Assembly<'t> {
     pub(crate) edges_turned: usize,
     /// Spline surfaces whose first and last control lines met within the tolerance, closed.
     pub(crate) splines_closed: usize,
+    /// Sphere faces bounded by a vertex on them and the rims of their holes: completed as the
+    /// outside of those ([`Assembly::complete_outsides`]), and given a seam ([`Assembly::add_seams`]).
+    stated_outsides: usize,
+    stated_seams: usize,
     /// Control points of spline curves and surfaces whose polygon turned back on itself within
     /// the tolerance, moved to take the turn out ([`crate::topology::unfolded_curve`],
     /// [`crate::topology::unfolded_surface`]).
@@ -544,6 +548,8 @@ impl<'t> Assembly<'t> {
             completed_either_way: Vec::new(),
             edges_turned: 0,
             splines_closed: 0,
+            stated_outsides: 0,
+            stated_seams: 0,
             points_unfolded: 0,
             poles_made_exact: 0,
             raised_edges: BTreeMap::new(),
@@ -1444,7 +1450,8 @@ impl<'t> Assembly<'t> {
         self.complete_slits()?;
         // A face on a sphere or torus that is the rest of it round a patch its loop bounds gets
         // the surface's seams, its loop a hole in it.
-        let outsides = self.complete_outsides(&shells)?;
+        // Those the file bounds by a point on them too are told from it, and need no word.
+        let outsides = self.complete_outsides(&shells)?.saturating_sub(self.stated_outsides);
         reading.completed.clone_from(&self.completed_either_way);
         reading.inside_out.clear();
         if outsides > 0 {
@@ -1466,6 +1473,7 @@ impl<'t> Assembly<'t> {
         self.reduce_pole_closed_seams()?;
         self.start_splines_clear_of_faces()?;
         let (seams, split_bands) = self.add_seams(&mut shells)?;
+        let seams = seams.saturating_sub(self.stated_seams);
         if split_bands > 0 {
             notes.push(format!("{split_bands} faces on a periodic surface with several bands split into one face per band"));
         }
