@@ -4,7 +4,7 @@ use super::{
     ExportScope, ExportSpec, FormatReader, FormatSpec, FormatWriter, ImportSpec, ImportTarget, Imported, ReadOptions, Role, SourceFile, WriteKind,
     WriteRequest,
 };
-use crate::{MeshFailures, Result};
+use crate::{MeshFailures, PartsAs, Result};
 
 pub static FORMAT: FormatSpec = FormatSpec {
     id: "3mf",
@@ -57,14 +57,17 @@ impl FormatWriter for Writer {
         // The Save As Mesh dialog passes every body the user selected, including Select All.
         // Reject an incomplete selection before a caller writes the file.
         let failures = if what.bodies.is_empty() { MeshFailures::KeepSuccessfulBodies } else { MeshFailures::RequireAllSelected };
-        let (items, notes) = crate::per_placed_body(&sel, failures, |b, body| crate::mesh_object(b, body, self.tagged, what.quality))?;
-        let (kept, objects): (Vec<_>, Vec<_>) = items.into_iter().unzip();
-        let index = |n: &String| kept.iter().position(|b| &b.name == n);
+        // Face tags promise a mesh per body with no transform (docs/formats/3mf-face-tags.md),
+        // and a file sent to a slicer keeps each body an object of its own mesh (#28199). So does one
+        // written into a slicer's project (#34951): its place on the bed is measured on the meshes.
+        let share = !self.tagged && what.parts_as == PartsAs::Components && what.project.is_none();
+        let (objects, copies, notes) = crate::threemf_objects(&sel, failures, self.tagged, share, what.quality)?;
+        let index = |n: &String| objects.iter().position(|o| &o.name == n);
         let parts: Vec<(String, Vec<usize>)> = what.parts.iter().map(|(p, names)| (p.clone(), names.iter().filter_map(index).collect())).collect();
         let meta = crate::threemf_metadata(what.meta);
         let bytes = match what.project {
             Some(project) => crate::write_3mf_into_project(&objects, &parts, &meta, what.thumbnail, what.parts_as, project)?,
-            None => crate::write_3mf_parts_as(&objects, &parts, &meta, what.thumbnail, what.parts_as)?,
+            None => crate::threemf::write_3mf_placed(&objects, &copies, &parts, &meta, what.thumbnail, what.parts_as)?,
         };
         Ok((bytes, notes))
     }
