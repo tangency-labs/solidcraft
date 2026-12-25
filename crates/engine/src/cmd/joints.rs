@@ -4766,19 +4766,22 @@ fn add_shift(j: &mut Joint, local: Vec3) {
 /// part carries) are left as they are and follow the part. A joint end inside the occurrence (its
 /// `inside` path) is the occurrence's. Returns the joints as they were, for [`restore_joints`].
 /// Nothing changes when a joint toward the fixed set is not a plain rigid joint. The fixed set is
-/// the solver's: the root and grounded parts, or with none involved the first joint's side a.
+/// the solver's: the root and grounded parts, or with none involved the first joint's side a (the
+/// outermost part joined to it that it sits in, if there is one).
 pub(super) fn shift_joints_of(s: &mut Session, occurrence: u64, world: Vec3, cmd: &str) -> Result<Vec<Joint>> {
     let node = |o: &JointOrigin| if o.occurrence == occurrence || o.inside.contains(&occurrence) { occurrence } else { o.occurrence };
     let live: Vec<&Joint> = s.doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
     let mut fixed: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded && o.id != occurrence).map(|o| o.id).collect();
     fixed.insert(0);
     // As the solver fixes them: the root and the grounded parts; with no joint on any of them, the
-    // first joint's side a (when that is `occurrence`, everything is carried and nothing is shifted).
+    // first joint's side a or the joined part it sits in (when that is `occurrence`, everything is
+    // carried and nothing is shifted).
     let anchored: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]).collect();
     if !live.iter().any(|j| anchored.contains(&j.a.occurrence) || anchored.contains(&j.b.occurrence))
         && let Some(first) = live.first()
     {
-        let seed = node(&first.a);
+        let hold = solidcraft_doc::joints::outermost_joined(&s.doc, first.a.occurrence);
+        let seed = if hold == first.a.occurrence { node(&first.a) } else { hold };
         if seed == occurrence {
             return Ok(Vec::new());
         }

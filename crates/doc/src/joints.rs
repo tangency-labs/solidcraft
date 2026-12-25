@@ -4313,6 +4313,25 @@ fn held_why(j: &Joint, grounded: impl Fn(u64) -> bool, named: impl Fn(u64) -> Op
     Some(format!("both its parts are {held} ({}, {}), so it can move neither", name(a), name(b)))
 }
 
+/// The outermost occurrence `occurrence` is inside among those the active joints join it to,
+/// directly or through others (itself when it is inside none of them): the one the solver holds
+/// for it in a group nothing fixed reaches.
+pub fn outermost_joined(doc: &Document, occurrence: u64) -> u64 {
+    let mut joined: HashMap<u64, Vec<u64>> = HashMap::new();
+    for j in doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+        joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+        joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+    }
+    let mut seen = BTreeSet::from([occurrence]);
+    let mut group = vec![occurrence];
+    let mut at = 0;
+    while let Some(occ) = group.get(at).copied() {
+        at += 1;
+        group.extend(joined.get(&occ).into_iter().flatten().copied().filter(|&next| seen.insert(next)));
+    }
+    placed::Worlds::of(doc).outermost(occurrence, &group)
+}
+
 /// Place occurrences from the joint graph.
 pub fn solve(doc: &Document, st: &ModelState) -> Solution {
     solve_holding(doc, st, &BTreeMap::new())
@@ -4795,7 +4814,9 @@ fn build<'a>(
     }
     // The joints group the occurrences they join. A group no fixed occurrence (the root, a
     // grounded or held part) reaches keeps one of its own where the design has it, as the whole
-    // design was kept when nothing joined was fixed: the first joint's A side, or, in a design
+    // design was kept when nothing joined was fixed: the first joint's A side (the outermost
+    // part of the group it sits in, if it sits in one: a part held inside its container would push
+    // the container away and go along with it, further at every solve), or, in a design
     // of linked flexible subassemblies, the anchor, the design's own occurrence there (`start`)
     // — never a copy, which would hold that copy still and swing its subassembly about it, and
     // never a component-pattern copy, which its pattern places from its seed. The group the
@@ -4843,7 +4864,7 @@ fn build<'a>(
         // Every joint end before `from` (end `nth`, two to a joint) is in a group walked before
         // this one, so the search starts at `from`: starting at the first joint made the groups of
         // a large design quadratic.
-        let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
+        let first = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
             joints
                 .iter()
                 .skip(nth / 2)
@@ -4851,6 +4872,7 @@ fn build<'a>(
                 .skip(nth % 2)
                 .find(|occ| group.contains(occ) && worlds.has(*occ))
         });
+        let hold = first.map(|first| worlds.outermost(first, &group));
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);

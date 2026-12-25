@@ -242,6 +242,12 @@ impl<'a> Worlds<'a> {
     pub(crate) fn has(&self, occurrence: u64) -> bool {
         self.index.at.contains_key(&occurrence)
     }
+
+    /// The outermost occurrence of `group` that `occurrence` is inside, or `occurrence` itself
+    /// when it is inside none of them.
+    pub(crate) fn outermost(&self, occurrence: u64, group: &[u64]) -> u64 {
+        self.index.chain(occurrence).iter().map(|o| o.id).find(|id| group.contains(id)).unwrap_or(occurrence)
+    }
 }
 
 /// A design's occurrences by id, and each component's first: what a walk of many placements
