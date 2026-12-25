@@ -1585,7 +1585,8 @@ fn a_rebind_keeps_to_the_placement_the_dimension_is_on() {
 #[test]
 fn a_rebind_names_what_a_drawing_has_on_the_same_rim() {
     let (mut s, view, _, hole) = fixture();
-    let size = run(&mut s, "drawing.dimension.add", json!({"view": view, "type": "diameter", "edges": [{"body": "Box", "index": hole}]}));
+    let size =
+        run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"radial": {"edge": {"body": "Box", "index": hole}, "diameter": true}}}));
     run(&mut s, "drawing.close", json!({}));
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
     let rim = json!([{"edge": [46, 0, 15], "body": "Box"}]);
