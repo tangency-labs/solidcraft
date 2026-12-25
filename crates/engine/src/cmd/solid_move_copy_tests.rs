@@ -864,3 +864,83 @@ fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world
     assert!(min(&s, &peg).dist(peg_was + ten) < 1e-6, "the part: {:?} from {peg_was:?}", min(&s, &peg));
     assert!(min(&s, "Block").dist(block_was + ten) < 1e-6, "the welded block: {:?} from {block_was:?}", min(&s, "Block"));
 }
+
+/// The x extent of a body's exact box.
+fn x_extent(s: &Session, body: &str) -> [f64; 2] {
+    let b = s.model.state().body(body).expect("the body is in the model").body.exact_bounds().unwrap();
+    [b.min.x, b.max.x]
+}
+
+fn assert_x(s: &Session, body: &str, want: [f64; 2]) {
+    let got = x_extent(s, body);
+    assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "{body}: {got:?}, not {want:?}");
+}
+
+/// A 40 x 20 x 10 box moved 250 along X, then copied with a half turn about the line along Z
+/// through `origin` and a move of -100. Returns the first move's id and the copy's name.
+fn turned_copy(s: &mut Session, origin: [&str; 3], follow: bool) -> (u64, String) {
+    run(s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "A"}));
+    let first = run(s, "solid.move", json!({"bodies": ["A"], "translate": [250, 0, 0]}))["feature"].as_u64().unwrap();
+    let p = json!({"bodies": ["A"], "copy": true, "origin": origin, "axis": [0, 0, 1], "angle": "180 deg",
+        "translate": ["-100 mm", "0 mm", "0 mm"], "follow_bodies": follow});
+    let copy = created(&run(s, "solid.move", p));
+    (first, copy)
+}
+
+fn move_to(s: &mut Session, feature: u64, x: &str) {
+    run(s, "timeline.edit", json!({"feature": feature, "set": {"translate": [x, "0 mm", "0 mm"]}}));
+}
+
+/// #36706: the box stands at x 250..290, centre (270, 10, 5). A half turn about that centre keeps
+/// the extent and -100 puts the copy at 150..190. With the box moved to 280..320 the centre is
+/// (300, 10, 5), so the copy is at 180..220. A turn left at (270, 10) would give
+/// 540 - [280, 320] - 100 = 120..160.
+#[test]
+fn a_turn_about_the_bodies_centre_follows_them() {
+    let mut s = Session::default();
+    let (first, copy) = turned_copy(&mut s, ["270 mm", "10 mm", "5 mm"], true);
+    assert_x(&s, &copy, [150.0, 190.0]);
+    move_to(&mut s, first, "280 mm");
+    assert_x(&s, "A", [280.0, 320.0]);
+    assert_x(&s, &copy, [180.0, 220.0]);
+
+    // A turn point given by an edit stays where it is given: about (300, 10) the copy stays at
+    // 180..220, and after the box goes back to 250..290 it is at 600 - [250, 290] - 100.
+    let turn = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": turn, "set": {"origin": ["300 mm", "10 mm", "5 mm"]}}));
+    move_to(&mut s, first, "250 mm");
+    assert_x(&s, &copy, [210.0, 250.0]);
+}
+
+/// A point off the centre keeps its place from it: (250, 0) is 20 and 10 short of (270, 10).
+/// 500 - [250, 290] - 100 = 110..150, then about (280, 0): 560 - [280, 320] - 100 = 140..180.
+/// Without `follow_bodies` the point stays: 500 - [280, 320] - 100 = 80..120.
+#[test]
+fn an_origin_follows_the_bodies_only_when_asked() {
+    for (follow, after) in [(true, [140.0, 180.0]), (false, [80.0, 120.0])] {
+        let mut s = Session::default();
+        let (first, copy) = turned_copy(&mut s, ["250 mm", "0 mm", "0 mm"], follow);
+        assert_x(&s, &copy, [110.0, 150.0]);
+        move_to(&mut s, first, "280 mm");
+        assert_x(&s, &copy, after);
+    }
+    let mut s = Session::default();
+    cube20(&mut s, "A");
+    assert!(s.execute("solid.move", &json!({"bodies": ["A"], "angle": "90 deg", "follow_bodies": true})).is_err());
+}
+
+/// 0.69.0 saved this turned copy with its point as plain numbers, (270, 10, 5). It opens with the
+/// copy at 150..190 and, the point staying there, the box moved to 280..320 gives 120..160, as
+/// 0.69.0 builds it.
+#[test]
+fn a_turned_copy_saved_by_0_69_0_keeps_its_turn_point() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/move-copy-turned-about-centre-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let first = s.doc.features.iter().find(|f| f.name == "Move 1").expect("the first move").id;
+    let copy = s.model.state().bodies.iter().find(|b| b.name != "A").expect("the copy").name.clone();
+    assert_x(&s, &copy, [150.0, 190.0]);
+    move_to(&mut s, first, "280 mm");
+    assert_x(&s, "A", [280.0, 320.0]);
+    assert_x(&s, &copy, [120.0, 160.0]);
+}
