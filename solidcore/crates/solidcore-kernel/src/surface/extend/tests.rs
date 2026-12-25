@@ -2014,6 +2014,29 @@ fn a_round_continues_along_its_spine_by_a_span_of_its_definition() {
     assert!(again <= out.bound(), "{again} vs {}", out.bound());
 }
 
+/// #38239: a blend proved with room and continued, past a foot or along its spine, has spans or a
+/// bound that were not, so its reader proves it again.
+#[test]
+fn a_continued_round_is_not_proved_with_room() {
+    let (kk, mut pb) = round_blend(1, true);
+    pb.def.proved_with_room = true;
+    let s = Surface::from(pb);
+    let d0 = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    for (side, how) in [
+        (BoxSide::VMax, Continuity::Ruled),
+        (BoxSide::UMax, Continuity::Tangent),
+    ] {
+        let e = s
+            .extended_by_distance(&kk, &d0, side, how, 1.0)
+            .unwrap()
+            .expect("extended");
+        let SurfaceKind::ProceduralBlend(out) = e.surface.kind() else {
+            panic!("not a blend: {:?}", e.surface.kind());
+        };
+        assert!(!out.def.proved_with_room, "{side:?}");
+    }
+}
+
 #[test]
 fn a_side_inside_the_spine_runs_the_definitions_spans_then_past_its_end() {
     use crate::nurbs::b_spline_surface::SurfParamType;

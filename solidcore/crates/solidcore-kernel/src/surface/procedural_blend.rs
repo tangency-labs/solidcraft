@@ -361,7 +361,7 @@ pub struct BlendDefinition {
     /// its own pieces, and none at the certificate's last level. A reader's proof of the same net
     /// makes the same pieces, so it need not run (#38239). A net without this mark is proved again
     /// where its record is read. Not part of the definition: its debug text and digest leave it out.
-    pub(crate) proved_with_room: bool,
+    pub proved_with_room: bool,
     /// Not the fork's: the height profile both supports share, read from them where the
     /// definition is made and carried with its motions: its stations close on it
     /// ([`crate::blend::fillet_section::shared_profile`]).
