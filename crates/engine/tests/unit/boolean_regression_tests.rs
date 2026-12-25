@@ -9376,3 +9376,45 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
 }
+
+#[test]
+fn feature_body_selection_sketch_project_and_intersect() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "A", "operation": "new"})).unwrap();
+    let pat = s.execute("solid.pattern.rectangular", &json!({"bodies": ["A"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    // 1. Sketch Project referencing upstream pattern feature tracks body count growth.
+    let sk_proj = s.execute("sketch.create", &json!({"plane": "XY", "name": "SkProj"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.project", &json!({"refs": [{"feature": pat}]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch(sk_proj).unwrap().links[0].source, solidcraft_sketch::LinkSource::FeatureBodies { feature: pat });
+    let curves_2 = s.model.state().sketch(sk_proj).unwrap().sketch.curves.len();
+    assert_eq!(curves_2, 4, "expected 1 projected rectangle (4 curves) for count1=2");
+
+    // Growing pattern count1 from 2 -> 3 adds the new copy's silhouette automatically.
+    s.execute("timeline.edit", &json!({"feature": pat, "set": {"pattern.count1": 3}})).unwrap();
+    let curves_3 = s.model.state().sketch(sk_proj).unwrap().sketch.curves.len();
+    assert_eq!(curves_3, 8, "expected 2 projected rectangles (8 curves) after count1=3");
+
+    // 2. Sketch Intersect referencing upstream pattern feature tracks body count shrink.
+    let plane_z5 = s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 5})).unwrap()["feature"].as_u64().unwrap();
+    let sk_int = s.execute("sketch.create", &json!({"plane": plane_z5, "name": "SkInt"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.intersect", &json!({"refs": [{"feature": pat}]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s.model.state().sketch(sk_int).unwrap().sketch.curves.len(), 8);
+
+    s.execute("timeline.edit", &json!({"feature": pat, "set": {"pattern.count1": 2}})).unwrap();
+    assert_eq!(s.model.state().sketch(sk_int).unwrap().sketch.curves.len(), 4);
+
+    // Save/reload round-trip preserves LinkSource::FeatureBodies.
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(loaded.sketch(sk_proj).unwrap().links[0].source, solidcraft_sketch::LinkSource::FeatureBodies { feature: pat });
+
+    // Refuses a feature that does not supply bodies (a sketch).
+    s.execute("sketch.edit", &json!({"sketch": sk_int})).unwrap();
+    assert!(s.execute("sketch.project", &json!({"refs": [{"feature": sk_proj}]})).is_err());
+    s.execute("sketch.finish", &json!({})).unwrap();
+}

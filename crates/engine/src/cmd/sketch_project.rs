@@ -106,6 +106,8 @@ pub(crate) enum RefForm<'a> {
     Sketch { key: String, curve: Option<&'a str>, point: Option<&'a str> },
     /// `{body: name}`.
     Body(&'a str),
+    /// `{feature: id or name}`: every live body of an upstream feature.
+    Feature(String),
     /// `{point: name}`: a construction point (#12075).
     Point(&'a str),
     /// `{axis: X|Y|Z|name}`.
@@ -146,6 +148,14 @@ pub(crate) fn ref_form(v: &Value) -> std::result::Result<RefForm<'_>, String> {
     }
     if let Some(b) = str_(v, "body") {
         return Ok(RefForm::Body(b));
+    }
+    if let Some(feat) = v.get("feature") {
+        let key = match feat {
+            Value::Number(n) => n.to_string(),
+            Value::String(x) => x.clone(),
+            _ => return Err("`feature` must be an id or a name".into()),
+        };
+        return Ok(RefForm::Feature(key));
     }
     if let Some(a) = str_(v, "axis") {
         return Ok(RefForm::Axis(a));
@@ -242,6 +252,40 @@ fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result
             Err(bad(cmd, "a sketch reference needs `curve` or `point`"))
         }
         RefForm::Body(b) => Ok(LinkSource::Body { body: b.to_string() }),
+        RefForm::Feature(key) => {
+            let f = if let Ok(id) = key.parse::<u64>() {
+                s.doc.feature(id)
+            } else {
+                let owner = target.and_then(|t| s.doc.feature(t)).map_or(s.active_component, |f| f.component);
+                let in_owner: Vec<_> = s.doc.features.iter().filter(|f| f.component == owner && f.name == key).collect();
+                match in_owner.as_slice() {
+                    [only] => Some(*only),
+                    _ if in_owner.len() > 1 => return Err(bad(cmd, format!("feature name `{key}` is ambiguous; pass its numeric id"))),
+                    _ => {
+                        let all: Vec<_> = s.doc.features.iter().filter(|f| f.name == key).collect();
+                        match all.as_slice() {
+                            [only] => Some(*only),
+                            [] => None,
+                            _ => return Err(bad(cmd, format!("feature name `{key}` is ambiguous across components; pass its numeric id"))),
+                        }
+                    }
+                }
+            }
+            .ok_or_else(|| bad(cmd, format!("no feature `{key}`")))?;
+            if !f.kind.can_supply_bodies() {
+                return Err(bad(cmd, format!("feature `{}` does not supply bodies", f.name)));
+            }
+            if Some(f.id) == target {
+                return Err(bad(cmd, "a sketch cannot project its own geometry"));
+            }
+            if let Some(target) = target
+                && let (Some(source_index), Some(target_index)) = (s.doc.feature_index(f.id), s.doc.feature_index(target))
+                && source_index > target_index
+            {
+                return Err(bad(cmd, format!("feature `{}` comes after this sketch in the timeline, so its bodies cannot be used here.", f.name)));
+            }
+            Ok(LinkSource::FeatureBodies { feature: f.id })
+        }
         RefForm::Point(p) => point_source(s, p, cmd),
         RefForm::Axis(a) => axis_source(s, a, cmd),
         RefForm::Plane(p) => plane_source(s, p, cmd),

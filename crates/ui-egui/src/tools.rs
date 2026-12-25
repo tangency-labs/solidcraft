@@ -1388,6 +1388,7 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
         .map(|item| {
             Some(match item {
                 Sel::Body { name } => json!({"body":name}),
+                Sel::Feature { id } => json!({"feature":id}),
                 Sel::ExternalSketchCurve { sketch, id } => json!({"sketch":sketch,"curve":id}),
                 // A straight line of another sketch, picked into the dialog, names its sketch
                 // (#3726): the same reference the external pick stands for (#10291).
