@@ -2881,7 +2881,7 @@ impl FilletCorner {
                     _ => None,
                 };
                 // Not upstream: a free-form end face continued no further than the blend needs,
-                // on the second try of a blend that was left open (`short_end`)
+                // on the last try of a blend that was left open (`short_end`)
                 let free_form = target
                     .face(face)?
                     .surface
