@@ -661,7 +661,7 @@ fn a_round_edge_beside_another_body_keeps_its_own_centre() {
 
     // 5. Editing an earlier feature moves the cylinder and the named centre follows it.
     let mut s = crate::session();
-    run(&mut s, "parameters.create", json!({"name": "H", "expression": "10"}));
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "10"}));
     run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
     run(&mut s, "solid.cylinder", json!({"radius": 5, "height": "H", "base": [105.5, 50, 0]}));
     run(&mut s, "construct.point.center", json!({"of": {"edge": [100.5, 50, 10]}, "name": "Follow"}));
