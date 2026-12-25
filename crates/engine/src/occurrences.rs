@@ -614,17 +614,22 @@ impl Session {
         self.remap_hidden_bodies_map(previous, state, renames);
     }
 
-    pub(crate) fn remap_control_nets(
+    pub(crate) fn remap_inspection_bodies(
         &mut self,
         previous: &solidcraft_doc::Document,
         state: &solidcraft_doc::ModelState,
         renames: &std::collections::BTreeMap<String, String>,
     ) {
-        if self.control_nets.is_empty() {
+        self.rename_comb_bodies(renames);
+        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
+        if wanted.is_empty() {
             return;
         }
-        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
         let (names, _) = Self::placed_body_renames(&self.doc, previous, state, renames, &wanted, false);
+        self.rename_control_nets(&names);
+    }
+
+    fn rename_control_nets(&mut self, names: &std::collections::BTreeMap<String, String>) {
         for k in &mut self.control_nets {
             if let Some(new) = names.get(k.body.as_str()) {
                 k.body.clone_from(new);
@@ -707,6 +712,29 @@ impl Session {
         Self::placed_body_renames(current, previous, state, renames, &wanted, true).0
     }
 
+    fn rename_comb_bodies(&mut self, renames: &std::collections::BTreeMap<String, String>) {
+        if renames.is_empty() {
+            return;
+        }
+        if let Some(view) = &self.comb
+            && view.picks.iter().filter_map(|p| p.body_target()).any(|target| renames.contains_key(&target.body))
+        {
+            let mut picks = view.picks.clone();
+            for target in picks.iter_mut().filter_map(|p| p.body_target_mut()) {
+                if let Some(new) = renames.get(&target.body) {
+                    target.body.clone_from(new);
+                }
+            }
+            self.comb = Some(std::sync::Arc::new(crate::CombView {
+                picks,
+                density: view.density,
+                length: view.length,
+                fixed_scale: view.fixed_scale,
+                sampled: Default::default(),
+            }));
+        }
+    }
+
     fn placed_body_renames(
         current: &solidcraft_doc::Document,
         previous: &solidcraft_doc::Document,
@@ -781,6 +809,7 @@ impl Session {
         state: &solidcraft_doc::ModelState,
         renames: &std::collections::BTreeMap<String, String>,
     ) {
+        self.rename_comb_bodies(renames);
         let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
         // The bodies Unisolate will hide again follow renames too (#8120).
         let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
@@ -840,11 +869,7 @@ impl Session {
                 name.clone_from(new);
             }
         }
-        for k in &mut self.control_nets {
-            if let Some(new) = names.get(k.body.as_str()) {
-                k.body.clone_from(new);
-            }
-        }
+        self.rename_control_nets(&names);
     }
 
     /// Every body's name in the placed design, by the body and the placement that shows it.

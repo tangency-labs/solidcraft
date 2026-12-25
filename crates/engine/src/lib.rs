@@ -1546,6 +1546,20 @@ impl ComputedCommands {
         Preview::visible_world(&self.source, &self.computed, self.steps.iter().map(|step| step.reply.clone()).collect())
     }
 
+    /// Carry what is selected in `session` now through commands that selected nothing themselves:
+    /// a pick made while they ran stays, unless they removed what it names, and is no reason to
+    /// compute them again.
+    pub fn keep_live_selection(&mut self, session: &Session) {
+        let (source, computed) = (&mut self.source, &mut self.computed);
+        if computed.selection_all_bodies != source.selection_all_bodies || computed.selection != computed.surviving_picks(&source.selection) {
+            return;
+        }
+        computed.selection = computed.surviving_picks(&session.selection);
+        computed.selection_all_bodies = session.selection_all_bodies;
+        source.selection.clone_from(&session.selection);
+        source.selection_all_bodies = session.selection_all_bodies;
+    }
+
     fn selection_is_current(&self, session: &Session) -> bool {
         if session.selection == self.source.selection && session.selection_all_bodies == self.source.selection_all_bodies {
             return true;
@@ -1660,6 +1674,9 @@ pub struct Session {
     /// builds the edited feature itself at its own place right after, so building the
     /// constructor's temporary copy too would build the same round twice.
     pub(crate) construct_only: bool,
+    /// A new feature, or a feature edit, whose build fails is kept in the timeline in its failed
+    /// state instead of being refused ([`Session::set_keep_failed_features`]).
+    pub(crate) keep_failed_features: bool,
     /// Sketch feature being edited (sketch mode).
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
@@ -1927,7 +1944,7 @@ pub struct Session {
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
-    /// An insert waits for SMLib's check of the parts it read and answers with what it found
+    /// An insert or an open waits for SMLib's check of the parts it read and answers with what it found
     /// ([`Session::set_answers_import_checks`]). A design's own session does; a copy does not.
     answers_import_checks: bool,
     /// `timeline.edit` leaves the design to be evaluated with the edits after it
@@ -2016,6 +2033,9 @@ pub struct Session {
     /// For each Surface Chamfer in [`Self::clipboard`], the feature that made the surface whose frame
     /// its `up` is in, and the way from that frame to the one the surface was made in (#38421).
     pub(crate) clipboard_ups: std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
+    /// The design [`Self::clipboard`] was copied from, as it was then: what its bodies have been
+    /// renamed to since is read from the two designs (#39383).
+    pub(crate) clipboard_doc: Option<Arc<Document>>,
     /// Sketch geometry copied with `sketch.copy` (pasted by `sketch.paste`).
     pub sketch_clipboard: Option<cmd::sketch_clipboard::SketchClip>,
     /// Resolved appearance copied by appearance.copy; transient, outside design/history.
@@ -2058,7 +2078,7 @@ pub struct Session {
     pub control_nets: Vec<NetPick>,
     /// The curvature combs `inspect.curvature_comb` shows, for the viewport to draw; `None` when
     /// the analysis is off. View state: not part of the design and not an undo step.
-    pub comb: Option<CombView>,
+    pub comb: Option<Arc<CombView>>,
     /// What a Thickness analysis measured, one map a body's display mesh, kept while that mesh
     /// lives ([`Session::thickness_map`]). View state: not part of the design and not an undo step.
     /// Shared with the worker that measures them in the desktop app ([`Session::start_thickness_job`]).
@@ -2545,9 +2565,9 @@ pub struct NetPick {
     pub polygon: bool,
 }
 
-/// What Curvature Comb Analysis shows: the picks, the options every comb is drawn with, and
-/// the teeth drawn, all at one scale so their lengths compare. View state only.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+/// The picks and options for Curvature Comb Analysis. The sampled teeth belong to the
+/// world state they were computed from, even when this view is saved and restored.
+#[derive(Debug, serde::Serialize)]
 pub struct CombView {
     pub picks: Vec<CombPick>,
     /// Teeth per curve.
@@ -2556,10 +2576,55 @@ pub struct CombView {
     pub length: f64,
     /// A fixed comb length per unit curvature, in place of the automatic one.
     pub fixed_scale: Option<f64>,
+    #[serde(skip)]
+    sampled: std::sync::Mutex<Option<CombCache>>,
+}
+
+impl PartialEq for CombView {
+    fn eq(&self, other: &Self) -> bool {
+        self.picks == other.picks && self.density == other.density && self.length == other.length && self.fixed_scale == other.fixed_scale
+    }
+}
+
+#[derive(Debug)]
+struct CombCache {
+    world: Option<Weak<solidcraft_doc::ModelState>>,
+    // Face visibility can change while the placed model stays the same.
+    face_visibility: Vec<(String, bool)>,
+    reading: Arc<CombReading>,
+}
+
+/// The current curvature combs and any picks that could not be drawn.
+#[derive(Debug)]
+pub struct CombReading {
     /// The comb length per unit curvature the teeth are drawn at, shared by every comb.
     pub scale: f64,
     /// Each comb's teeth as (foot, tip), in world coordinates.
     pub teeth: Vec<Vec<[Vec3; 2]>>,
+    curves: Vec<(String, f64)>,
+    pub issues: Vec<CombIssue>,
+    notice: std::sync::atomic::AtomicBool,
+}
+
+/// A pick that could not be drawn and the reason, ready to format in the reader's language.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CombIssue {
+    message: &'static str,
+    pick: String,
+    reason: String,
+}
+
+/// A body by its definition name and occurrence path, and an edge or face on it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct CombBodyPick {
+    body: String,
+    /// Empty for a root body.
+    path: Vec<u64>,
+    name: Option<String>,
+    /// Where it was picked, in the world, and the point of the edge or face there in the
+    /// body's own frame.
+    at: Vec3,
+    local_at: Option<Vec3>,
 }
 
 /// A curve Curvature Comb Analysis shows, as it was picked (found again whenever it is drawn).
@@ -2568,10 +2633,26 @@ pub struct CombView {
 pub enum CombPick {
     /// A sketch curve.
     Curve { sketch: u64, curve: String },
-    /// The body edge whose exact curve passes nearest `at`.
-    Edge { at: Vec3 },
-    /// The face at `at`, combed along `count` iso curves each way.
-    Face { at: Vec3, count: usize },
+    /// A body edge.
+    Edge { target: CombBodyPick },
+    /// A face, combed along `count` iso curves each way.
+    Face { target: CombBodyPick, count: usize },
+}
+
+impl CombPick {
+    fn body_target_mut(&mut self) -> Option<&mut CombBodyPick> {
+        match self {
+            Self::Edge { target } | Self::Face { target, .. } => Some(target),
+            Self::Curve { .. } => None,
+        }
+    }
+
+    fn body_target(&self) -> Option<&CombBodyPick> {
+        match self {
+            Self::Edge { target } | Self::Face { target, .. } => Some(target),
+            Self::Curve { .. } => None,
+        }
+    }
 }
 
 /// What a view shows of its design besides the camera: the section cut and the analyses. View
@@ -2588,7 +2669,7 @@ pub struct InspectState {
     pub continuity: Vec<ContinuitySeam>,
     pub isocurves: Vec<IsoPick>,
     pub control_nets: Vec<NetPick>,
-    pub comb: Option<CombView>,
+    pub comb: Option<Arc<CombView>>,
 }
 
 impl Session {
@@ -2622,12 +2703,7 @@ impl Session {
         self.continuity = if current { state.continuity } else { Vec::new() };
         self.isocurves = state.isocurves;
         self.control_nets = state.control_nets;
-        self.comb = state.comb.map(|mut comb| {
-            if !current {
-                comb.teeth.clear();
-            }
-            comb
-        });
+        self.comb = state.comb;
     }
 }
 
@@ -2978,6 +3054,7 @@ impl Session {
             redo_watch: None,
             redefining: None,
             construct_only: false,
+            keep_failed_features: false,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -3093,6 +3170,7 @@ impl Session {
             history_traversals: 0,
             clipboard: Vec::new(),
             clipboard_ups: Default::default(),
+            clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
             foreign_copy: None,
@@ -3878,6 +3956,22 @@ impl Session {
         self.selection_all_bodies = false;
     }
 
+    /// `picks` without those naming a feature, placement, joint origin or body this design no
+    /// longer has.
+    pub(crate) fn surviving_picks(&self, picks: &[Sel]) -> Vec<Sel> {
+        let world = picks.iter().any(|pick| pick.body_name().is_some()).then(|| self.world_state().ok()).flatten();
+        let survives = |pick: &&Sel| match pick {
+            Sel::Feature { id } => self.doc.feature(*id).is_some(),
+            Sel::Occurrence { path } => self.occurrence_placement(path).is_ok(),
+            Sel::JointOrigin { name } => self.doc.assembly.origins.iter().any(|origin| origin.name == *name),
+            other => match (other.body_name(), &world) {
+                (Some(name), Some(world)) => world.body(name).is_some(),
+                _ => true,
+            },
+        };
+        picks.iter().filter(survives).cloned().collect()
+    }
+
     /// Whether anything is selected: a list of items or the whole-body scope.
     pub fn has_selection(&self) -> bool {
         !self.selection.is_empty() || self.all_bodies_selected()
@@ -4133,6 +4227,51 @@ impl Session {
         self.body_frames().iter().find(|(world, ..)| world == name).map(|(_, own, _)| own.clone())
     }
 
+    /// The model's own body ([`Self::own_body_name`]) each of `names` that is only a placed copy's
+    /// name means. The others, a body's own name or no body's, are not in the map.
+    pub(crate) fn own_bodies_of_copies<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> std::collections::HashMap<String, String> {
+        let st = self.model.state();
+        let own: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+        let copies: std::collections::HashSet<&str> = names.into_iter().filter(|name| !own.contains(name)).collect();
+        let mut out: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+        if copies.is_empty() {
+            return Default::default();
+        }
+        for (world, own, _) in self.body_frames().iter().filter(|(world, ..)| copies.contains(world.as_str())) {
+            // Two placements can show different bodies under one name: it means neither of them.
+            out.entry(world.clone())
+                .and_modify(|had| {
+                    if had.as_ref() != Some(own) {
+                        *had = None;
+                    }
+                })
+                .or_insert_with(|| Some(own.clone()));
+        }
+        out.into_iter().filter_map(|(world, own)| Some((world, own?))).collect()
+    }
+
+    /// Those of `names` whose body is locked, on the placement that shows it so or on another one:
+    /// a delete takes a body from all of them.
+    pub fn locked_on_any_placement<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> std::collections::HashSet<String> {
+        let locked = &self.visibility.locked_bodies;
+        if locked.is_empty() {
+            return Default::default();
+        }
+        let names: Vec<&str> = names.into_iter().collect();
+        let copies = self.own_bodies_of_copies(names.iter().copied().chain(locked.iter().map(String::as_str)));
+        let own = |name: &str| copies.get(name).cloned().unwrap_or_else(|| name.to_string());
+        let locked: std::collections::HashSet<String> = locked.iter().map(|name| own(name)).collect();
+        names.into_iter().filter(|name| locked.contains(&own(name))).map(str::to_string).collect()
+    }
+
+    /// Each of `names` as the model's own body it means, each body once: two placements of a part
+    /// show one body. A name that means no body stays as it is given.
+    pub(crate) fn own_body_names(&self, names: Vec<String>) -> Vec<String> {
+        let copies = self.own_bodies_of_copies(names.iter().map(String::as_str));
+        let mut seen = std::collections::HashSet::new();
+        names.into_iter().map(|name| copies.get(&name).cloned().unwrap_or(name)).filter(|name| seen.insert(name.clone())).collect()
+    }
+
     /// Trims the spaces around each body name in `params` that names no body as it is given and
     /// does without them: a body is made without them (`body_name: " Lid "` makes `Lid`), so a
     /// script that names it as it wrote it keeps working, and the features it adds store the name
@@ -4274,6 +4413,16 @@ impl Session {
         self.background_checks = on;
     }
 
+    /// Keep a new feature, or a feature edit, whose build fails (#34504): the command adds or
+    /// changes the feature in its failed state, as a feature that fails on rebuild is kept, and
+    /// its reply gives the failure in `error`, instead of refusing it and leaving the design as
+    /// it was. Its scratch copies keep it. Off (the default) everywhere; a window sets it only
+    /// on the copy a feature dialog's OK computes on, with Preferences › General › Crash reports
+    /// › Allow acceptance of failed features on.
+    pub fn set_keep_failed_features(&mut self, on: bool) {
+        self.keep_failed_features = on;
+    }
+
     /// Let `timeline.edit` change the design without evaluating it, for a run of edits a batch
     /// evaluates once: the last edit of the run, sent with this off, evaluates the design and
     /// fails if any edit of the run left its feature failing. An edit whose picks read the model
@@ -4320,17 +4469,19 @@ impl Session {
         self.background_checks
     }
 
-    /// Let `file.insert_step` wait for SMLib's check of the parts it read, which runs on after
-    /// the read (#17697), and name in its warnings each part the check finds needs repair. On by
+    /// Let `file.insert_step` and `doc.open` wait for SMLib's check of the parts they read, which
+    /// runs on after the read (#17697), so the next command works on the parts the check healed,
+    /// and name in the warnings of a file's import each part the check finds needs repair. On by
     /// default for a design's own session (scripts, the CLI, agents' commands and tests), off for
-    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert.
+    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert or
+    /// open. An open replaces the session's design, and with it this choice by the default.
     pub fn set_answers_import_checks(&mut self, on: bool) {
         self.answers_import_checks = on;
     }
 
-    /// Whether an insert answers with what SMLib's check of its parts found
+    /// Whether an insert or an open answers with what SMLib's check of its parts found
     /// ([`Session::set_answers_import_checks`]). Never while refreshes leave checks running
-    /// ([`Session::set_background_checks`]): a window's own insert shows at the speed of the read.
+    /// ([`Session::set_background_checks`]): a window's own insert or open shows at the speed of the read.
     pub fn answers_import_checks(&self) -> bool {
         self.answers_import_checks && !self.background_checks
     }
@@ -5936,9 +6087,44 @@ impl Session {
                     return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
                 }
             }
-            let (Some(before), Some(k)) = (solved_before.get(&r.id), r.state.sketch(r.id)) else { continue };
-            if own_values(&k.sketch) == *before {
+            let Some(before) = solved_before.get(&r.id) else { continue };
+            // A sketch that failed keeps its last solved geometry, so its own values read as
+            // before. What the edit asked of it is the design's sketch with the new values, and
+            // the points placed by parameters are compared with where they were before the edit
+            // (#23248: a rectangle's corner placed by `E`, its rounds turning over, left `E`
+            // changed and the old solid standing). New values the sketch cannot even take (a
+            // point placed out of range, a dimension it refuses) are that error: a check that
+            // could not run lets nothing through.
+            let asked = || -> std::result::Result<_, String> {
+                let mut trial = self.doc.sketch(r.id).map_err(|e| e.to_string())?.clone();
+                let vals = self.doc.evaluation_values();
+                self.doc.apply_dimension_values(&vals, &mut trial).map_err(|e| e.to_string())?;
+                self.doc.apply_point_values(&vals, &mut trial).map_err(|e| e.to_string())?;
+                Ok((own_values(&trial), placed_points(&trial)))
+            };
+            // One whose new values could not be applied at all has no geometry in the model.
+            let Some(k) = r.state.sketch(r.id) else {
+                if !keep
+                    && r.error.is_some()
+                    && let Err(e) = asked()
+                {
+                    return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
+                }
                 continue;
+            };
+            let failed = r.error.is_some() || !k.report.keeps_orientation();
+            if own_values(&k.sketch) == *before {
+                // A configuration is switched to anyway (#28994), as below.
+                if keep || !failed {
+                    continue;
+                }
+                match asked() {
+                    Err(e) => return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name))),
+                    Ok((v, p)) if v == *before && solved_geometry.get(&r.id).is_none_or(|was| p == placed_points(was)) => continue,
+                    Ok(_) => {}
+                }
+                let why = r.error.clone().unwrap_or_else(|| k.report.failure(|f| format!("its constraints would conflict ({f})")));
+                return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             if !k.report.keeps_orientation() {
                 // A configuration is switched to anyway (#28994): the sketch keeps the shape it
@@ -6309,7 +6495,7 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
-        let before_control_nets = outermost.then(|| self.control_nets.clone());
+        let before_inspection_picks = outermost.then(|| (self.control_nets.clone(), self.comb.clone()));
         let track_copy_appearances = outermost
             && live.is_none()
             && spec.effect == craft_plugin::Effect::Edit
@@ -6725,10 +6911,11 @@ impl Session {
                         self.refresh();
                     }
                 }
-                if let Some(nets) = before_control_nets
+                if let Some((nets, comb)) = before_inspection_picks
                     && self.replacements == replacements
                 {
                     self.control_nets = nets;
+                    self.comb = comb;
                 }
                 Err(e)
             }
@@ -6989,10 +7176,10 @@ impl Session {
         self.prune_sheet_sketch_edit();
         // A sketch nobody edits now keeps no group open.
         cmd::close_unedited(self);
-        // `control_nets` is view state outside `Checkpoint`, so remap before `refresh()`.
+        // Inspection picks live outside `Checkpoint`, so remap them before refreshing the model.
         let before_state = self.model.state();
         let renames = before.doc.body_renames_to(&self.doc);
-        self.remap_control_nets(&before.doc, &before_state, &renames);
+        self.remap_inspection_bodies(&before.doc, &before_state, &renames);
         if self.render_only_change(&before) {
             self.refresh_render(&before.doc);
         } else if self.visibility_only_change(&before) {
@@ -7069,6 +7256,7 @@ impl Session {
             redo_watch: Some(redo_watch),
             redefining: None,
             construct_only: false,
+            keep_failed_features: self.keep_failed_features,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),
@@ -7193,6 +7381,7 @@ impl Session {
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
             clipboard_ups: self.clipboard_ups.clone(),
+            clipboard_doc: self.clipboard_doc.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
             foreign_copy: self.foreign_copy.clone(),
@@ -7365,6 +7554,7 @@ impl Session {
             redo_watch: None,
             redefining: None,
             construct_only: false,
+            keep_failed_features: false,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -7485,6 +7675,7 @@ impl Session {
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
             clipboard_ups: Default::default(),
+            clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
             foreign_copy: None,
@@ -8254,10 +8445,12 @@ impl Session {
         let ran = std::mem::replace(&mut computed.visibility.hidden_bodies, self.visibility.hidden_bodies.clone());
         let state = self.model.state();
         let selection = std::mem::take(&mut computed.selection);
-        // This session's nets follow the computation's renames.
+        // This session's inspection picks follow the computation's renames.
         computed.control_nets = std::mem::take(&mut self.control_nets);
+        computed.comb = self.comb.take();
         computed.remap_hidden_bodies_map(&self.doc, &state, &renames);
         self.control_nets = std::mem::take(&mut computed.control_nets);
+        self.comb = computed.comb.take();
         if !self.section_scopes.is_empty() && (!same_names || computed.undo.len() > 1) {
             self.accept_section_renames(&mut computed, &state, &renames);
         }
@@ -8972,6 +9165,11 @@ pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension
     std::borrow::Cow::Owned(copy)
 }
 
+/// Where the points placed by parameters are (`SPoint::exprs`), by id.
+fn placed_points(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<String, (f64, f64)> {
+    sk.points.iter().filter(|p| p.exprs.is_some()).map(|p| (p.id.clone(), (p.pos.x, p.pos.y))).collect()
+}
+
 /// The values of a sketch's driving dimensions that come from parameters: what a value edit
 /// changes in it (as opposed to geometry it projects or links from upstream).
 fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<String, f64> {
@@ -9256,6 +9454,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        pieces_never_asked: _,
         joins_saved_as_one: _,
         weld_touches: _,
         body_name_log: _,
@@ -9291,6 +9490,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         param_comments,
         materials,
         file_materials,
+        kept_faces,
         print_faces,
         plugin_screens,
         collision_shapes,
@@ -9369,6 +9569,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *param_comments == b.param_comments
         && *materials == b.materials
         && *file_materials == b.file_materials
+        && *kept_faces == b.kept_faces
         && *print_faces == b.print_faces
         && *plugin_screens == b.plugin_screens
         && *collision_shapes == b.collision_shapes
