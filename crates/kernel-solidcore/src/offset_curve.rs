@@ -568,9 +568,18 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
 
 /// [`offset_on_face`] on face `face` alone, whatever is joined to it: nothing runs on across a
 /// smooth edge, and an edge's offset is that edge's, not its tangent chain's. For a caller that
-/// lays something on the face picked (a row of spots along one edge of it).
-pub fn offset_on_face_alone(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
-    offset(body, face, from, distance, toward.into(), tolerance, false, false)
+/// lays something on the face picked (a row of spots along one edge of it), and for an offset curve
+/// that a release cut at the face's edge. `toward` and `flip` are as in [`offset_on_face_to`].
+pub fn offset_on_face_alone(
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: impl Into<OffsetToward>,
+    tolerance: f64,
+    flip: bool,
+) -> Result<FaceOffset> {
+    offset(body, face, from, distance, toward.into(), tolerance, flip, false)
 }
 
 /// [`offset_on_face`], to the side of curves lying on the face that `toward` gives (the side a

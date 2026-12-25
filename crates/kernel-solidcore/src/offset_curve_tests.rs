@@ -500,13 +500,13 @@ fn an_offset_on_the_face_alone_does_not_run_on_across_a_smooth_edge() {
     let bottom = || OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0));
     let on = offset_on_face(&body, plane, bottom(), 5.0, on_plane, TOL).unwrap();
     assert!((total(&on) - (20.0 + 5.0 * PI)).abs() < 2e-3, "{on:?}");
-    let r = offset_on_face_alone(&body, plane, bottom(), 5.0, on_plane, TOL).unwrap();
+    let r = offset_on_face_alone(&body, plane, bottom(), 5.0, on_plane, TOL, false).unwrap();
     assert_eq!(r.curves.len(), 1, "{r:?}");
     assert!((total(&r) - 20.0).abs() < 1e-9 && !r.clipped && !continued(&r) && r.warnings.is_empty(), "{r:?}");
     assert!(points(&r.curves[0], 16).iter().all(|p| (p.z - 5.0).abs() < 1e-9 && p.y.abs() < 1e-9 && p.x <= 20.0 + 1e-9), "{r:?}");
     let left = || OffsetFrom::Edge(Vec3::new(0.0, 0.0, 5.0));
     assert!(offset_on_face(&body, plane, left(), 25.0, on_plane, TOL).is_ok());
-    let off = offset_on_face_alone(&body, plane, left(), 25.0, on_plane, TOL);
+    let off = offset_on_face_alone(&body, plane, left(), 25.0, on_plane, TOL, false);
     assert!(off.as_ref().is_err_and(|e| e.to_string().contains("runs off the face everywhere")), "{off:?}");
 }
 

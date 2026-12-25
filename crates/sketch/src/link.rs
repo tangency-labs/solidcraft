@@ -219,6 +219,10 @@ pub enum LinkSource {
     /// `side`: from a `SketchCurve`, the side of it that `at` was on when it was picked. The
     /// offset stays on that side when the curve moves past `at` (#37146). None, or kept for
     /// another point than `at`: the side `at` is on now, as in a design saved before `side` was.
+    /// `across_smooth_edges`: the offset runs on over the edges where the face meets another of its
+    /// body smoothly, and from an `Edge` along the edges continuing it tangentially (#34046). A link
+    /// saved without it came from a release that cut the offset at the face's edge, and keeps the
+    /// cut, so what is built on its curves goes on following (#35317).
     FaceOffset {
         body: String,
         at: Vec3,
@@ -230,6 +234,8 @@ pub enum LinkSource {
         flip: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         side: Option<PickedSide>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        across_smooth_edges: bool,
     },
     /// The outline of a body spun about an axis (world line), laid into the sketch plane.
     Spun { body: String, origin: Vec3, dir: Vec3 },

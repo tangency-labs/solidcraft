@@ -1351,6 +1351,7 @@ mod clone_tests {
                 tolerance: None,
                 flip: false,
                 side: None,
+                across_smooth_edges: true,
             };
             let read = json!({"id": link, "source": source});
             sketch.links.push(serde_json::from_value::<Link>(read).unwrap());

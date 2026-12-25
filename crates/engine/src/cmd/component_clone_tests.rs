@@ -336,6 +336,36 @@ fn paste_new_keeps_the_ids_of_an_offset_curve_in_a_cut_pocket() {
     }
 }
 
+/// A copy of a component's offset curves is cut or runs on across smooth edges as each original does:
+/// the front bottom edge of a 40 x 40 plate with one upright rounded 5 is 35 long, and offset up both
+/// faces it runs on round the quarter turn (2.5 π) and the next side (35).
+#[test]
+fn a_copied_offset_curve_is_cut_or_runs_on_as_the_original_does() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[40,0,5]],"radius":5}));
+    let part = run(&mut s, "component.create", json!({"name":"Lid","activate":false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Plate"]}));
+    run(&mut s, "component.activate", json!({"component":part}));
+    let id = run(&mut s, "sketch.create3d", json!({"name":"C"}))["sketch"].as_u64().unwrap();
+    for across in [false, true] {
+        let from = json!({"edge":[10,0,0]});
+        run(&mut s, "surface.offset_curve", json!({"face":[10,0,5],"body":"Plate","from":from,"distance":2,"across_smooth_edges":across}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let copied = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    for sketch in [id, copied] {
+        let state = s.model.state();
+        let made = &state.sketch(sketch).unwrap().sketch;
+        for (link, want) in made.links.iter().zip([35.0, 70.0 + 2.5 * std::f64::consts::PI]) {
+            let wires = made.link_wires(&link.id).into_iter().map(|w| &made.wires[w]);
+            let long: f64 = wires.map(|w| w.pts.windows(2).map(|p| p[0].dist(p[1])).sum::<f64>()).sum();
+            assert!((long - want).abs() < 0.05, "{sketch} {}: {long}, not {want}", link.id);
+        }
+    }
+}
+
 #[test]
 fn copied_external_destructive_target_is_atomic() {
     let mut s = Session::default();

@@ -8352,8 +8352,9 @@ fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, bo
         face.index,
         solidcraft_kernel::OffsetFrom::Edge(middle),
         inset,
-        beside.into(),
+        Vec3::from(beside),
         OFFSET_TOLERANCE,
+        false,
     )
     .ok()
     .filter(|o| !o.clipped && !o.curves.is_empty())

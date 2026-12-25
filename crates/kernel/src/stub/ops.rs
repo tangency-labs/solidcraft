@@ -1925,8 +1925,9 @@ pub fn offset_on_face_alone(
     _face: usize,
     _from: solidcraft_kernel_api::op_values::OffsetFrom<'_>,
     _distance: f64,
-    _toward: Vec3,
+    _toward: impl Into<solidcraft_kernel_api::op_values::OffsetToward>,
     _tolerance: f64,
+    _flip: bool,
 ) -> Result<solidcraft_kernel_api::op_values::FaceOffset> {
     refused("offset on face")
 }

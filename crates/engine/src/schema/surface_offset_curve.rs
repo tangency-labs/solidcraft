@@ -62,7 +62,8 @@ impl JsonSchema for OffsetFrom {
 /// in the face unrolled flat, exactly. Across an edge where the face meets another face of its
 /// body smoothly the offset runs on along that face, and from an edge the source runs on along
 /// the edges continuing it tangentially round those faces (#34046); it stops at a crease, a
-/// corner or the faces' outline. One undo step.
+/// corner or the faces' outline. With `across_smooth_edges` false it stops at the edge of the face
+/// picked. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = required)]
 pub struct OffsetCurveParams {
@@ -93,6 +94,12 @@ pub struct OffsetCurveParams {
     /// Default: false. Refused from an edge, whose offset always goes into the face.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// Whether the offset runs on across smooth edges onto the faces joined to the one picked.
+    /// False cuts it at the edge of the face picked, and offsets the picked edge alone. Default:
+    /// true for a new offset; with `link`, what that offset has. An offset saved by a version
+    /// before this option has false: it stays cut until this is given as true.
+    #[serde(default)]
+    pub across_smooth_edges: Option<bool>,
     /// The id of an offset curve's link in the active sketch: change that offset curve to these
     /// values (one undo step; the link and its 3D curves keep their ids) instead of adding one.
     /// With the same `face` point and the same sketch curve it also stays on the side it is on.
