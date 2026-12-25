@@ -551,6 +551,35 @@ fn surface_bodies_are_listed_only_when_a_body_fell_back_to_surfaces() {
     assert!(solids.get("surface_bodies").is_none(), "{solids}");
 }
 
+/// #40824: a solid that a STEP file gives by how it is made is in `not_used` beside a body that came
+/// in, and a file with nothing else is refused with what it has.
+#[test]
+fn a_solid_given_by_how_it_is_made_is_named_or_refused_with_its_kind() {
+    let dir = folder("made-solids");
+    let block = std::fs::read_to_string(block_file(&dir)).unwrap();
+    let (head, tail) = block.rsplit_once("ENDSEC;").unwrap();
+    let tree = "#9001=BLOCK('',$,10.,20.,5.);\n#9002=RIGHT_CIRCULAR_CYLINDER('',$,5.,2.);\n\
+                #9003=BOOLEAN_RESULT('',.DIFFERENCE.,#9001,#9002);\n#9004=CSG_SOLID('Csg',#9003);\n";
+    let file = |name: &str, text: String| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().to_string()
+    };
+    let beside = file("beside.step", format!("{head}{tree}ENDSEC;{tail}"));
+    let (header, _) = block.split_once("DATA;").unwrap();
+    let only = file("only.step", format!("{header}DATA;\n{tree}ENDSEC;\nEND-ISO-10303-21;\n"));
+
+    let read = Session::default().execute("file.insert_step", &json!({"path": beside})).unwrap();
+    matches(&read);
+    assert_eq!(read["bodies"].as_array().map(Vec::len), Some(1), "{read}");
+    let expected = json!([{"kind": "constructed_solid", "name": "solids given by how they are made", "count": 1, "records": ["BOOLEAN_RESULT"]}]);
+    assert_eq!((&read["not_used"], &read["warnings"]), (&expected, &json!([])), "{read}");
+    for command in ["file.insert_step", "doc.open"] {
+        let error = Session::default().execute(command, &json!({"path": only})).unwrap_err().to_string();
+        assert!(error.contains("no bodies (the file has 1 solid given as a Boolean tree, which SolidCraft can't read yet)"), "{error}");
+    }
+}
+
 /// #39233: `not_used` says by kind what else a STEP file holds that the import did not use, the
 /// same from `file.insert_step`, split to files too, and `doc.open`, also when the import is
 /// reused; it is left out for a file of parts alone, and is no warning.

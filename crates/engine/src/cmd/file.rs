@@ -1023,6 +1023,8 @@ fn add_read_step(
 fn not_used(import: &solidcraft_kernel::StepImport, pmi: bool) -> Vec<NotUsed> {
     use solidcraft_kernel::NotUsedKind;
     let name = |kind| match kind {
+        NotUsedKind::ConstructedSolid => "solids given by how they are made",
+        NotUsedKind::UnsupportedSurface => "surfaces of unsupported kinds",
         NotUsedKind::Joint => "joints",
         NotUsedKind::HoleFeature => "hole features",
         NotUsedKind::FormFeature => "form features",
@@ -1033,6 +1035,7 @@ fn not_used(import: &solidcraft_kernel::StepImport, pmi: bool) -> Vec<NotUsed> {
         NotUsedKind::Requirement => "requirements",
         NotUsedKind::PointCloud => "point clouds",
         NotUsedKind::AnalysisModel => "analysis models",
+        NotUsedKind::AnalysisVolume => "volumes for analysis",
         NotUsedKind::SavedView => "saved views",
         NotUsedKind::Document => "documents",
         NotUsedKind::Pmi => "PMI items",

@@ -159,15 +159,126 @@ fn a_kept_import_keeps_what_was_not_used() {
     assert_eq!(store::decode(&store::encode(&import).unwrap()).unwrap().not_used, import.not_used);
 }
 
+/// A block minus a cylinder, as a Boolean tree.
+const TREE: &str = "\
+#9101=BLOCK('',#1,10.,20.,5.);
+#9102=RIGHT_CIRCULAR_CYLINDER('',#1,5.,2.);
+#9103=BOOLEAN_RESULT('',.DIFFERENCE.,#9101,#9102);
+#9104=CSG_SOLID('Csg',#9103);
+";
+
+/// A wire: a disk moved along a line of two points.
+const WIRE: &str = "#9111=POLYLINE('',(#1,#1));\n#9112=SWEPT_DISK_SOLID('Wire',#9111,1.5,$,0.,1.);\n";
+
+/// Why a file with the entities `data` and no body to read is refused.
+fn refused(data: &str) -> String {
+    let schema = "FILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 3 1 4 }'));";
+    let text = format!("ISO-10303-21;\nHEADER;\n{schema}\nENDSEC;\nDATA;\n{data}\nENDSEC;\nEND-ISO-10303-21;\n");
+    step_import(&text).expect_err("nothing to import").to_string()
+}
+
+/// #40824: a solid given as a Boolean tree is named beside a body that came in, as one solid and
+/// not as the three it is made of, and is no warning.
+#[test]
+fn a_boolean_tree_beside_a_body_is_one_solid_not_used() {
+    let import = step_import(&block_with(TREE)).unwrap();
+    let tree = NotUsed { kind: NotUsedKind::ConstructedSolid, count: 1, records: vec!["BOOLEAN_RESULT".into()], more_records: 0 };
+    assert_eq!((import.bodies.len(), &import.not_used), (1, &vec![tree]));
+    assert_eq!(import.warnings, step_import(&block_with("")).unwrap().warnings);
+    assert!(step_import_selection_shared(&block_with(TREE), Some(0)).unwrap().not_used.is_empty());
+}
+
+/// #40824: a file with nothing else says what it has, not that it has no solids.
+#[test]
+fn a_file_of_shapes_that_cannot_be_read_says_which() {
+    let says = |data: &str, has: &str| {
+        let error = refused(data);
+        assert!(error.ends_with(&format!("STEP import: no bodies (the file has {has}, which SolidCraft can't read yet)")), "{error}");
+    };
+    says(&format!("{TREE}#1=CSG_SHAPE_REPRESENTATION('',(#9104),$);"), "1 solid given as a Boolean tree");
+    says(&format!("{WIRE}#1=SHAPE_REPRESENTATION('',(#9112),$);"), "1 solid given as a swept profile");
+    // Outside any representation too.
+    says(&format!("{TREE}{WIRE}"), "1 solid given as a Boolean tree and 1 solid given as a swept profile");
+    says("#1=BLOCK('',$,1.,2.,3.);\n#2=CSG_SOLID('',#1);\n#3=SPHERE('',2.,$);", "2 solids given as basic shapes");
+    says("#1=SPHERICAL_VOLUME('',$,2.);\n#2=CURVE_BOUNDED_SURFACE('',$,(),.F.);", "1 volume for analysis and 1 surface bounded by curves");
+    let curve = "#1=POLYLINE('',(#4,#4));\n#2=GEOMETRIC_CURVE_SET('Axis',(#1));\n#3=SHAPE_REPRESENTATION('',(#2,#9104),$);\n";
+    says(&format!("{TREE}{curve}"), "1 solid given as a Boolean tree and 1 free curve(s) (\"Axis\")");
+    // What failed comes first.
+    let failed = refused(&format!("{TREE}#1=MANIFOLD_SOLID_BREP('Box',#2);\n#3=SHAPE_REPRESENTATION('',(#1,#9104),$);"));
+    assert!(failed.contains("'Box'") && failed.contains("; the file has 1 solid given as a Boolean tree, which"), "{failed}");
+    assert!(refused("#1=DIRECTION('',(1.,0.,0.));").contains("no bodies (the file has no solids)"));
+}
+
+/// What a solid is made of belongs to it, however deep it goes, and a tree that contains itself is
+/// still one solid.
+#[test]
+fn a_solid_is_counted_without_what_it_is_made_of() {
+    let solids = |data: &str| match counts(data)[..] {
+        [] => 0,
+        [(NotUsedKind::ConstructedSolid, count)] => count,
+        ref more => panic!("{more:?}"),
+    };
+    // A copy, and the solid it is a copy of when that one is in the shape itself.
+    let copy = format!("{TREE}#1=SOLID_REPLICA('',#9104,$);\n");
+    assert_eq!(solids(&copy), 1);
+    assert_eq!(solids(&format!("{copy}#2=SHAPE_REPRESENTATION('',(#9104,#1),$);")), 2);
+    assert_eq!(solids(&format!("{TREE}#1=SHAPE_REPRESENTATION('',(#9101,#9102,#9103,#9104),$);")), 1);
+    // A cut by a half space, and the profile of an extrusion, which is a bounded surface.
+    assert_eq!(solids("#1=BLOCK('',$,1.,1.,1.);\n#2=HALF_SPACE_SOLID('',$,.T.);\n#3=BOOLEAN_RESULT('',.DIFFERENCE.,#1,#2);"), 1);
+    assert_eq!(solids("#1=CURVE_BOUNDED_SURFACE('',$,(),.F.);\n#2=EXTRUDED_AREA_SOLID('',#1,$,$,5.);"), 1);
+    // The same as a complex instance.
+    let complex = "#9=(CSG_SOLID(#9103)GEOMETRIC_REPRESENTATION_ITEM()REPRESENTATION_ITEM('')SOLID_MODEL());\n";
+    assert_eq!(solids(&TREE.replace("#9104=CSG_SOLID('Csg',#9103);\n", complex)), 1);
+    // Trees that contain themselves, with nothing outside them and as a solid.
+    let ring = "#1=BLOCK('',$,1.,1.,1.);\n#2=BOOLEAN_RESULT('',.UNION.,#1,#3);\n#3=BOOLEAN_RESULT('',.UNION.,#2,#1);\n";
+    assert_eq!(solids(ring), 1);
+    assert_eq!(solids(&format!("{ring}#4=CSG_SOLID('',#3);")), 1);
+    assert_eq!(solids("#1=BOOLEAN_RESULT('',.UNION.,#1,#1);"), 1);
+    assert_eq!(solids("#1=CSG_SOLID('',#1);"), 1);
+    // A tree of 100,000 steps, each joined to the one before.
+    let mut deep = String::from("#1=BLOCK('',$,1.,1.,1.);\n");
+    deep.extend((2..=100_001).map(|i| format!("#{i}=BOOLEAN_RESULT('',.UNION.,#{},#1);\n", i - 1)));
+    assert_eq!(solids(&deep), 1);
+    assert!(refused(&deep).contains("(the file has 1 solid given as a Boolean tree, which"));
+    // The steps of a construction history made what the file has as a body.
+    let history = format!("{TREE}#1=PROCEDURAL_SHAPE_REPRESENTATION_SEQUENCE('',(#9104),(),'');");
+    assert_eq!(counts(&history), [(NotUsedKind::Other, 1)]);
+}
+
+/// A surface of a kind that can't be read is named where nothing else says so: a face on it has a
+/// warning of its own.
+#[test]
+fn a_surface_that_cannot_be_read_is_named_unless_a_face_lies_on_it() {
+    let surface = "#1=CURVE_BOUNDED_SURFACE('',$,(),.F.);\n";
+    assert_eq!(counts(&format!("{surface}#2=GEOMETRIC_SET('',(#1));")), [(NotUsedKind::UnsupportedSurface, 1)]);
+    assert_eq!(counts(&format!("{surface}#2=ADVANCED_FACE('',(),#1,.T.);")), []);
+    // A composite surface and its patches are one, also when it contains itself.
+    let patches = "#2=SURFACE_PATCH(#1,.CONTINUOUS.,.CONTINUOUS.,.T.,.T.);\n#3=RECTANGULAR_COMPOSITE_SURFACE('',((#2)));\n";
+    let found = find(&file(&format!("{surface}{patches}")));
+    assert_eq!(
+        found,
+        [NotUsed { kind: NotUsedKind::UnsupportedSurface, count: 1, records: vec!["RECTANGULAR_COMPOSITE_SURFACE".into()], more_records: 0 }]
+    );
+    assert_eq!(counts(&patches.replace("(#1,", "(#3,")), [(NotUsedKind::UnsupportedSurface, 1)]);
+    // Rational ones are complex instances, one for each.
+    let rational = "\
+#1=(BOUNDED_SURFACE()GEOMETRIC_REPRESENTATION_ITEM()LOCALLY_REFINED_SPLINE_SURFACE()RATIONAL_LOCALLY_REFINED_SPLINE_SURFACE()REPRESENTATION_ITEM('')SURFACE());
+#2=(B_SPLINE_VOLUME()B_SPLINE_VOLUME_WITH_KNOTS()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_VOLUME()REPRESENTATION_ITEM('')VOLUME());
+";
+    assert_eq!(counts(rational), [(NotUsedKind::UnsupportedSurface, 1), (NotUsedKind::AnalysisVolume, 1)]);
+}
+
 /// Each name is in one list, and names a record of ISO's list or of an earlier edition.
 #[test]
 fn every_listed_record_has_one_class() {
     let mut names: Vec<&str> = KINDS.iter().flat_map(|w| w.main.iter().copied().flatten().chain(w.parts)).copied().collect();
     names.extend(CAMERAS.iter().chain(MEANT).chain(EARLIER));
+    names.extend(unread_shapes::names());
     let distinct: BTreeSet<&str> = names.iter().copied().collect();
     assert_eq!(distinct.len(), names.len());
     assert!(EARLIER.iter().all(|name| !p21::is_listed_name(name)));
     assert!(MEANT.iter().chain(CAMERAS).all(|name| p21::is_listed_name(name)));
+    assert!(unread_shapes::names().all(p21::is_listed_name));
     // What the reader takes in is never listed.
     for used in ["PRODUCT", "SHAPE_ASPECT", "STYLED_ITEM", "PROPERTY_DEFINITION", "PRESENTATION_LAYER_ASSIGNMENT", "TESSELLATED_SOLID", "SEAM_EDGE"] {
         assert_eq!(class_of(used), Class::Quiet, "{used}");

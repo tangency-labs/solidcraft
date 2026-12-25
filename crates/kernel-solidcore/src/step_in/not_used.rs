@@ -8,6 +8,9 @@
 //! date) is not: every plain part has some. Neither is one with a warning of its own, such as a
 //! free curve or a property without a text.
 //!
+//! Geometry the reader has no way to read, such as a solid given as a Boolean tree, is counted by
+//! [`unread_shapes`].
+//!
 //! When the import learns to read a kind, that kind leaves [`KINDS`]. The PMI is counted by its
 //! own reader ([`pmi::is_item`], [`pmi::notes_and_drawn`]), so what that one learns is counted
 //! the same here.
@@ -16,7 +19,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::p21::{Entity, Exchange, Param};
-use super::{NotUsed, NotUsedKind, pmi};
+use super::{NotUsed, NotUsedKind, pmi, unread_shapes};
 
 /// How many record names an entry gives, and how many characters of each: ISO's longest has 85.
 const NAMES: usize = 3;
@@ -501,6 +504,8 @@ const EARLIER: &[&str] = &[
 enum Class {
     /// One of a kind, by which of [`Written::main`]'s lists names it.
     Main(NotUsedKind, usize),
+    /// A shape that can't be read, or part of one ([`unread_shapes`]).
+    Shape,
     /// A camera: a saved view when it has a name.
     Camera,
     /// It names the category of some products.
@@ -519,6 +524,9 @@ fn class_of(name: &str) -> Class {
         if let Some(at) = written.main.iter().position(|names| names.contains(&name)) {
             return Class::Main(written.kind, at);
         }
+    }
+    if unread_shapes::shape_of(name).is_some() {
+        return Class::Shape;
     }
     if CAMERAS.contains(&name) {
         return Class::Camera;
@@ -576,6 +584,7 @@ pub(super) fn find(ex: &Exchange) -> Vec<NotUsed> {
     let mut main: BTreeMap<(NotUsedKind, usize), Tally> = BTreeMap::new();
     let mut parts: BTreeMap<NotUsedKind, Tally> = BTreeMap::new();
     let mut other = Tally::default();
+    let mut has_shapes = false;
     // Products the file calls requirements, once each.
     let mut requirements: BTreeSet<u64> = BTreeSet::new();
     let mut classes: HashMap<&str, Class> = HashMap::new();
@@ -587,6 +596,7 @@ pub(super) fn find(ex: &Exchange) -> Vec<NotUsed> {
         Class::Camera => main.entry((NotUsedKind::SavedView, 0)).or_default().add(name, count),
         Class::Part(kind) => parts.entry(kind).or_default().add(name, count),
         Class::Other => other.add(name, count),
+        Class::Shape => has_shapes = true,
         Class::Category | Class::Quiet => {}
     };
     for e in ex.entities.values() {
@@ -620,6 +630,11 @@ pub(super) fn find(ex: &Exchange) -> Vec<NotUsed> {
         add(class, name, count);
     }
     add(Class::Main(NotUsedKind::Requirement, 0), CATEGORY, requirements.len());
+    if has_shapes {
+        for (shape, name) in unread_shapes::find(ex) {
+            main.entry((shape.kind(), 0)).or_default().add(name, 1);
+        }
+    }
     let drawn = pmi::notes_and_drawn(ex);
     if drawn > 0 {
         // Several records make up a note or a drawing, so it gives no name of one.

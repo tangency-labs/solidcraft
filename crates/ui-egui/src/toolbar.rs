@@ -1500,6 +1500,8 @@ fn say_with_status(app: &mut SolveApp, line: String, joins: bool) {
 
 /// The kinds of information `not_used` names, with the message that says each and its count.
 const NOT_USED_KINDS: &[(&str, &str)] = &[
+    ("constructed_solid", "import_not_used.constructed_solid"),
+    ("unsupported_surface", "import_not_used.unsupported_surface"),
     ("joint", "import_not_used.joint"),
     ("hole_feature", "import_not_used.hole_feature"),
     ("form_feature", "import_not_used.form_feature"),
@@ -1510,6 +1512,7 @@ const NOT_USED_KINDS: &[(&str, &str)] = &[
     ("requirement", "import_not_used.requirement"),
     ("point_cloud", "import_not_used.point_cloud"),
     ("analysis_model", "import_not_used.analysis_model"),
+    ("analysis_volume", "import_not_used.analysis_volume"),
     ("saved_view", "import_not_used.saved_view"),
     ("document", "import_not_used.document"),
     ("pmi", "import_not_used.pmi"),
@@ -4845,10 +4848,10 @@ mod header_report_tests {
         say_step_read(&mut app, &json!({"not_used": every}), false);
         assert_eq!(
             said(&app).unwrap().0,
-            "Not used from the file: joints (7), hole features (7), form features (7), wire harness segments (7), further kinds: 10."
+            "Not used from the file: solids given by how they are made (7), surfaces of unsupported kinds (7), joints (7), hole features (7), further kinds: 13."
         );
         let details = app.messages.iter().map(|m| m.text.clone()).rfind(|text| text.starts_with("STEP records")).unwrap();
-        assert_eq!(details.matches("(7): A_RECORD").count(), 14, "{details}");
+        assert_eq!(details.matches("(7): A_RECORD").count(), 17, "{details}");
         let mut other = entry("other", 9, &["A", "B", "C"]);
         other["more_records"] = json!(4);
         say_step_read(&mut app, &json!({"not_used": [other]}), false);

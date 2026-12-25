@@ -498,10 +498,11 @@ pub struct PmiRead {
 /// One kind of information a STEP file holds that the import did not use.
 #[derive(Debug, Serialize, serde::Deserialize, JsonSchema)]
 pub struct NotUsed {
-    /// Its id: `joint`, `hole_feature`, `form_feature`, `wire_harness`, `ply_table`,
+    /// Its id: `constructed_solid` (given as a block, a swept profile, a Boolean tree or the like),
+    /// `unsupported_surface`, `joint`, `hole_feature`, `form_feature`, `wire_harness`, `ply_table`,
     /// `additive_setup`, `process_plan`, `requirement`, `point_cloud`, `analysis_model`,
-    /// `saved_view`, `document`, `pmi` (not with `pmi: true`, which says itself what it did not
-    /// read) or `other`.
+    /// `analysis_volume`, `saved_view`, `document`, `pmi` (not with `pmi: true`, which says itself
+    /// what it did not read) or `other`.
     pub kind: String,
     /// The same in plain words, as `hole features`.
     pub name: String,

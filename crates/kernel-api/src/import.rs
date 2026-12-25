@@ -248,6 +248,11 @@ impl<C: ImportCheckRun> ImportReport<C> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotUsedKind {
+    /// A solid given by how it is made: a block or the like, a swept profile or a Boolean tree,
+    /// which counts once.
+    ConstructedSolid,
+    /// A surface of a kind no face can be read on, and that no face lies on.
+    UnsupportedSurface,
     /// A kinematic joint of a mechanism.
     Joint,
     HoleFeature,
@@ -264,6 +269,8 @@ pub enum NotUsedKind {
     PointCloud,
     /// A model for a finite element analysis.
     AnalysisModel,
+    /// A volume with parameters of its own, for an analysis.
+    AnalysisVolume,
     SavedView,
     /// A document the file refers to.
     Document,
@@ -277,6 +284,8 @@ impl NotUsedKind {
     /// The kind's id, as replies and message ids write it.
     pub fn id(self) -> &'static str {
         match self {
+            NotUsedKind::ConstructedSolid => "constructed_solid",
+            NotUsedKind::UnsupportedSurface => "unsupported_surface",
             NotUsedKind::Joint => "joint",
             NotUsedKind::HoleFeature => "hole_feature",
             NotUsedKind::FormFeature => "form_feature",
@@ -287,6 +296,7 @@ impl NotUsedKind {
             NotUsedKind::Requirement => "requirement",
             NotUsedKind::PointCloud => "point_cloud",
             NotUsedKind::AnalysisModel => "analysis_model",
+            NotUsedKind::AnalysisVolume => "analysis_volume",
             NotUsedKind::SavedView => "saved_view",
             NotUsedKind::Document => "document",
             NotUsedKind::Pmi => "pmi",

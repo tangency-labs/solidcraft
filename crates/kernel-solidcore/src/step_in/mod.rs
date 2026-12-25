@@ -15,6 +15,7 @@ mod parallel;
 mod pmi;
 pub mod records;
 mod store;
+mod unread_shapes;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -2885,8 +2886,17 @@ impl LiveReading {
                 .filter(|issue| matches!(issue.kind, IssueKind::NotImported | IssueKind::Refused))
                 .map(|issue| issue.detail.as_str())
                 .collect();
+            // Shapes the reader does not know say more than any warning does.
+            let mut unread = if self.body_index.is_some() { Vec::new() } else { unread_shapes::said(&ex) };
+            if !unread.is_empty() && failures.is_empty() {
+                unread.extend(free.as_ref().map(free_curves::FreeCurves::counted));
+            }
+            let unread = unread.join(" and ");
             let only_curves = free.filter(|free| free.only && rd.plan.is_empty());
-            let why = if let Some(free) = only_curves {
+            let why = if !unread.is_empty() {
+                let failed = if failures.is_empty() { String::new() } else { format!("{}; ", failures.join("; ")) };
+                format!("{failed}the file has {unread}, which SolidCraft can't read yet")
+            } else if let Some(free) = only_curves {
                 format!("the file holds only free curves, which can't be imported yet: {}", free.counted())
             } else if failures.is_empty() {
                 // The note on free curves is not why nothing was built.
