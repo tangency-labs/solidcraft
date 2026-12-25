@@ -1039,7 +1039,7 @@ fn another_features_geometry_of_the_same_size_shows_no_tolerance_of_the_sketch()
         let drawn = drawn_by(&reply);
         assert_eq!(drawn.len(), texts.len(), "at {z}: {reply}");
         for (dimension, text) in drawn.iter().zip(&texts) {
-            let [(shows, boxed)] = shown(&mut s, &[dimension.clone()]);
+            let [(shows, boxed)] = shown(&mut s, std::array::from_ref(dimension));
             assert_eq!((shows.as_str(), boxed), (*text, false), "at {z}: {reply}");
             assert_eq!(said(&mut s, dimension).1, "", "at {z}: {text}");
             let record = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension}))["record"].clone();
