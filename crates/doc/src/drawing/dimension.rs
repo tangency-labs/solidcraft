@@ -1295,7 +1295,7 @@ impl Document {
                     FaceSurfaceKind::Analytic(FaceSurface::Cylinder { axis, .. }) => ReferenceShape::CylinderFace(apply_vector(&frame, axis.vec())),
                     FaceSurfaceKind::Analytic(FaceSurface::Cone { axis, .. }) => ReferenceShape::ConeFace(apply_vector(&frame, axis.vec())),
                     FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }) => ReferenceShape::SphereFace,
-                    FaceSurfaceKind::Analytic(FaceSurface::Torus { .. }) => ReferenceShape::TorusFace,
+                    FaceSurfaceKind::Analytic(FaceSurface::Torus { axis, .. }) => ReferenceShape::TorusFace(apply_vector(&frame, axis.vec())),
                     // A spline surface may be flat: the kernel says, at the face's own tolerance.
                     FaceSurfaceKind::Spline => match b.body.planar_face(index) {
                         Some(plane) => ReferenceShape::FlatFace(apply_vector(&frame, plane.normal())),
@@ -2335,7 +2335,8 @@ pub enum ReferenceShape {
     /// A cone's face, with its axis.
     ConeFace(Vec3),
     SphereFace,
-    TorusFace,
+    /// A torus's face, with its axis.
+    TorusFace(Vec3),
     /// A face held as a spline surface that isn't flat. It can still be a cylinder's or a cone's
     /// exact spline form.
     FreeformFace,

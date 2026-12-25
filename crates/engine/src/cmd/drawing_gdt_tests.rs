@@ -2273,6 +2273,46 @@ fn the_rules_answer_the_same_for_a_turned_part_and_know_its_face_with_or_without
     }
 }
 
+/// #36558: a torus gives its axis as a datum, as a cylinder does. A ring about Z is datum A: the
+/// block's top, square to Z, is at 90° to it, and a side of the block lies along it. A quarter turn of
+/// the whole part about X takes (x, y, z) to (x, -z, y) and changes neither.
+#[test]
+fn a_torus_gives_its_axis_as_a_datum_on_a_turned_part_too() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.torus", json!({"major": 20, "minor": 5, "center": [40, 20, 60], "operation": "new", "body_name": "Ring"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": part["component"], "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [52, 36, 65]}, "at": [0, -10]}));
+    let to_a = json!({"plane": plane, "controls": {"face": [40, 20, 30]}, "at": [90, 10], "characteristic": "parallelism", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+    run(&mut s, "annotation.frame.add", to_a);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for turned in [false, true] {
+        if turned {
+            let turn = json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0], "space": "world", "move_grounded": true});
+            run(&mut s, "occurrence.move", turn);
+        }
+        let checked = run(&mut s, "annotation.check", json!({}));
+        assert_eq!(checked["counts"], json!([{"kind": "angle_mismatch", "count": 1}]), "turned: {turned}: {checked}");
+        assert!(checked.get("unchecked").is_none(), "turned: {turned}: {checked}");
+        for ([x, y, z], angle) in [([40, 20, 30], 90), ([0, 20, 15], 0)] {
+            let point = if turned { [x, -z, y] } else { [x, y, z] };
+            let controls = json!({"face": {"point": point, "path": [part["occurrence"]]}});
+            for (characteristic, needed) in [("parallelism", 0), ("perpendicularity", 90)] {
+                let row = format!("{characteristic} at {point:?}, turned: {turned}");
+                let params = json!({"plane": plane, "controls": controls, "characteristic": characteristic, "datums": [{"letters": "A"}]});
+                let choices = run(&mut s, "annotation.choices", params);
+                let own = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == characteristic).unwrap();
+                let rule = (angle != needed).then_some("angle_mismatch");
+                assert_eq!((own.get("rule").and_then(Value::as_str), own.get("unchecked")), (rule, None), "{row}: {own}");
+                if rule.is_some() {
+                    assert!(own["why_not"].as_str().unwrap().contains(&format!("A is at {angle}°")), "{row}: {own}");
+                }
+            }
+        }
+    }
+}
+
 /// #36558: the length of an edge is the distance between the faces at its ends on a part that was
 /// moved, and after the part got so short that the point the edge was picked at is a corner.
 #[test]
@@ -2805,6 +2845,64 @@ fn a_lost_diameter_stays_with_its_tolerance_when_its_plane_is_edited() {
         // Back on the projection, nothing is kept beside it.
         assert!(s.doc.annotations.planes[0].sketch.links.iter().all(|l| l.kept_from().is_none()), "{row}");
     }
+}
+
+/// #36558: a lost diameter is that of its own hole, and never of one that comes to lie in its place.
+/// Left, ⌀ 12 at x 20, is suppressed, and Right is bored ⌀ 12 at x 20 then: its own diameter reads
+/// ⌀ 12, and Left's stays lost with its frame, after the next edit of the plane too. With Right back at
+/// x 60 and Left there again, all read as at first.
+#[test]
+fn a_lost_diameter_never_goes_to_another_hole_that_comes_to_lie_in_its_place() {
+    let (mut s, plane, frames) = two_diameters_on_a_face_projected_whole();
+    let before = listed(&mut s);
+    // An edit of the plane saves what is on it as it is then.
+    let edit = |s: &mut Session, x: i32| {
+        run(s, "sketch.line", json!({"sketch": plane, "points": [[x, -20], [x, 50]], "construction": true}));
+    };
+    run(&mut s, "timeline.suppress", json!({"features": ["Left"], "suppressed": true}));
+    edit(&mut s, -20);
+    run(&mut s, "timeline.edit", json!({"feature": "Right", "set": {"radius": 6, "base": [20, -1, 15]}}));
+    for edited in [false, true] {
+        if edited {
+            edit(&mut s, -30);
+        }
+        let now = listed(&mut s);
+        let sizes: Vec<_> = now.iter().take(2).map(|(_, text, _)| text.as_str()).collect();
+        assert_eq!(sizes, ["⌀12", "⌀12"], "edited: {edited}");
+        let read: Vec<_> = now.iter().map(|(id, _, status)| (id.clone(), status == "ok")).collect();
+        let wanted = [(json!("k1"), false), (json!("k2"), true), (frames[0].clone(), false), (frames[1].clone(), true)];
+        assert_eq!(read, wanted, "edited: {edited}");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "Right", "set": {"radius": 5, "base": [60, -1, 15]}}));
+    edit(&mut s, -40);
+    run(&mut s, "timeline.suppress", json!({"features": ["Left"], "suppressed": false}));
+    assert_eq!(listed(&mut s), before);
+}
+
+/// #36558: a lost diameter's hole can come back with another name on its rim. Left is at x 25 now, and
+/// a pocket inside the box, from y 15 to 25, cuts its wall in two: the rim on the front face is that of
+/// a piece of the wall, and the diameter is on it with its frame, before the plane is edited and after.
+#[test]
+fn a_lost_diameter_is_found_again_on_its_hole_moved_and_cut_in_two() {
+    let (mut s, plane, _) = two_diameters_on_a_face_projected_whole();
+    let before = listed(&mut s);
+    let edit = |s: &mut Session, x: i32| {
+        run(s, "sketch.line", json!({"sketch": plane, "points": [[x, -20], [x, 50]], "construction": true}));
+    };
+    run(&mut s, "timeline.suppress", json!({"features": ["Left"], "suppressed": true}));
+    edit(&mut s, -20);
+    run(&mut s, "timeline.suppress", json!({"features": ["Left"], "suppressed": false}));
+    run(&mut s, "timeline.edit", json!({"feature": "Left", "set": {"base": [25, -1, 15]}}));
+    let pocket = json!({"corner": [5, 15, 5], "length": 40, "width": 10, "height": 20, "operation": "cut", "targets": ["Box"]});
+    run(&mut s, "solid.box", pocket);
+    let kept = |s: &Session| s.doc.annotations.planes[0].sketch.links.iter().any(|l| l.kept_from().is_some());
+    assert!(kept(&s));
+    assert_eq!(listed(&mut s), before);
+    edit(&mut s, -30);
+    assert!(!kept(&s));
+    let links = &s.doc.annotations.planes[0].sketch.links;
+    assert!(links.iter().flat_map(|l| &l.curve_edges).any(|name| name.contains("#[")), "{links:?}");
+    assert_eq!(listed(&mut s), before);
 }
 
 /// #36558: deleting one edge of the projected face breaks the rest of the projection off, and a

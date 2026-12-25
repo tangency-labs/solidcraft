@@ -2630,7 +2630,7 @@ fn a_kept_dimension_reads_its_last_geometry_until_its_edges_are_projected_again(
     for size in [10.0, 12.0] {
         let saved = sk.clone();
         sk.update_link_named(&link, &square(size), &names(4)).unwrap();
-        sk.find_kept_dimensions();
+        sk.find_kept_dimensions(|_, _| None);
         assert!(reading(&sk).is_none(), "{size}: there is no hole to find it on");
         sk.keep_dimensions(&saved);
         assert!(reads(&sk, 10.0, &format!("{link}.kept")), "{size}: {:?}", reading(&sk));
@@ -2640,7 +2640,7 @@ fn a_kept_dimension_reads_its_last_geometry_until_its_edges_are_projected_again(
 
     // From (12, 12) to (0, -4): 12 across and 16 up.
     sk.update_link_named(&link, &drilled(12.0, 0.0, -4.0), &names(5)).unwrap();
-    sk.find_kept_dimensions();
+    sk.find_kept_dimensions(|_, _| None);
     assert!(reads(&sk, 20.0, &link), "{:?}", reading(&sk));
     // The origin, four corners and the centre.
     assert_eq!((sk.links.len(), sk.curves.len(), sk.points.len()), (1, 5, 6));
@@ -2673,7 +2673,7 @@ fn a_kept_dimension_never_goes_to_the_other_end_of_its_edge() {
     };
     // The plane read again: what the dimension measures is looked for, and kept while it isn't there.
     let found = |sk: &mut Sketch, saved: &Sketch, wanted: Option<f64>, row: &str| {
-        sk.find_kept_dimensions();
+        sk.find_kept_dimensions(|_, _| None);
         assert!(reads(sk, wanted), "{row}: {:?}", length(sk));
         sk.keep_dimensions(saved);
         assert!(reads(sk, wanted.or(Some(15.0))), "{row}: {:?}", length(sk));
@@ -2725,6 +2725,99 @@ fn a_kept_dimension_never_goes_to_the_other_end_of_its_edge() {
         let saved = sk.clone();
         read(&mut sk, &body, &[hole.clone(), line(from, to)], &["hole", "post"]);
         found(&mut sk, &saved, wanted, &row);
+    }
+}
+
+/// #36558: a kept diameter goes back to the edge of its name, wherever that is, and never to another
+/// one that came to lie in its place. It is of a hole of radius 3 at x 0, which goes from its plate.
+/// Then holes of the same size are read, each named or not. The one with the diameter's own name is
+/// it, or the one the model says that name finds now: among pieces the one at x 0, since the name
+/// tells no more. Only where one of the two names is missing does the place alone say.
+#[test]
+fn a_kept_dimension_goes_back_to_the_edge_of_its_name_and_not_to_one_in_its_place() {
+    use crate::NameNow::{One, Pieces};
+    let read = |sk: &mut Sketch, link: &str, holes: &[(&str, f64)], named: bool| {
+        let plate: Vec<LinkGeom> = square(20.0).into_iter().chain(holes.iter().map(|(_, x)| LinkGeom::Circle(Vec2::new(*x, 15.0), 3.0))).collect();
+        let edges = ["south", "east", "north", "west"].into_iter().chain(holes.iter().map(|(name, _)| *name));
+        let names: Vec<String> = edges.filter(|_| named).map(str::to_owned).collect();
+        sk.update_link_named(link, &plate, &names).unwrap();
+    };
+    // The link of the hole the diameter is on, and where that is.
+    let on = |sk: &Sketch| {
+        let ConstraintKind::Diameter { c, .. } = sk.constraints.first()?.kind else { panic!("{:?}", sk.constraints) };
+        let CurveKind::Circle { c: center, .. } = sk.curves[c].kind else { panic!("{:?}", sk.curves[c]) };
+        Some((sk.curves[c].link.clone().unwrap(), sk.points[center].pos.x))
+    };
+    let own = [("hole", 0.0)];
+    let (a, b) = ("hole#[a]", "hole#[b]");
+    for (saved_named, holes, named, finds, wanted) in [
+        (true, &[("other", 0.0)][..], true, None, None),
+        (true, &[("other", 0.0), ("hole", 10.0)][..], true, None, Some(10.0)),
+        // Its edge has another name since.
+        (true, &[("other", 0.0), (a, 10.0)][..], true, Some(One(a.into())), Some(10.0)),
+        (true, &[(a, 0.0), (b, 10.0)][..], true, Some(Pieces(vec![a.into(), b.into()])), Some(0.0)),
+        (true, &[(b, 10.0)][..], true, Some(Pieces(vec![b.into()])), None),
+        // The hole has no exact name now, and the edges beside it have.
+        (true, &[("", 0.0)][..], true, None, None),
+        // A projection without names, and a dimension saved without one.
+        (true, &own[..], false, None, Some(0.0)),
+        (true, &[("hole", 10.0)][..], false, None, None),
+        (false, &[("other", 0.0)][..], true, None, Some(0.0)),
+        (false, &[("other", 10.0)][..], true, None, None),
+    ] {
+        let row = format!("saved with a name: {saved_named}; {holes:?}, named: {named}; {finds:?}");
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &square(20.0)).unwrap();
+        let kept = (format!("{link}.kept"), 0.0);
+        read(&mut sk, &link, &own, saved_named);
+        let c = sk.curves.iter().position(|c| matches!(c.kind, CurveKind::Circle { .. })).unwrap();
+        sk.add_constraint(ConstraintKind::Diameter { c, value: 6.0 }, None).unwrap();
+        sk.constraints[0].driven = true;
+        let saved = sk.clone();
+        read(&mut sk, &link, &[], saved_named);
+        sk.keep_dimensions(&saved);
+        assert_eq!(on(&sk), Some(kept.clone()), "{row}");
+
+        let saved = sk.clone();
+        read(&mut sk, &link, holes, named);
+        sk.find_kept_dimensions(|from, name| {
+            assert_eq!((from.id.as_str(), name), (link.as_str(), "hole"), "{row}");
+            finds.clone()
+        });
+        assert_eq!(on(&sk), wanted.map(|x| (link.clone(), x)), "{row}");
+        sk.keep_dimensions(&saved);
+        assert_eq!(on(&sk), Some(wanted.map_or(kept, |x| (link.clone(), x))), "{row}");
+    }
+}
+
+/// #36558: a kept point on no curve is a projected vertex wherever that is now. The one point a face
+/// has left may be another of its points: it is the kept one only in its place. From the centre of a
+/// hole at (0, 15) to a point at (30, 15) are 30, and 40 once that is at (40, 15).
+#[test]
+fn a_kept_lone_point_goes_to_another_place_only_with_its_vertex() {
+    let vertex = || LinkSource::Vertex { body: "Post".into(), at: Vec3::ZERO };
+    let plate: Vec<LinkGeom> = square(20.0).into_iter().chain([LinkGeom::Circle(Vec2::new(0.0, 15.0), 3.0)]).collect();
+    let names: Vec<String> = ["south", "east", "north", "west", "hole"].map(str::to_owned).into();
+    for (source, x, wanted) in [(vertex(), 30.0, Some(30.0)), (vertex(), 40.0, Some(40.0)), (face(), 30.0, Some(30.0)), (face(), 40.0, None)] {
+        let row = format!("{source:?} at {x}");
+        let mut sk = Sketch::new();
+        let point = sk.add_link(LinkKind::Project, source, &[LinkGeom::Point(Vec2::new(30.0, 15.0))]).unwrap();
+        let outline = sk.add_link(LinkKind::Project, face(), &plate).unwrap();
+        sk.update_link_named(&outline, &plate, &names).unwrap();
+        let at = |x: f64| sk.points.iter().position(|p| p.pos.dist(Vec2::new(x, 15.0)) < 1e-9).unwrap();
+        let (p, q) = (at(0.0), at(30.0));
+        sk.add_constraint(ConstraintKind::Distance { p, q, value: 30.0 }, None).unwrap();
+        sk.constraints[0].driven = true;
+        let saved = sk.clone();
+        sk.update_link_named(&outline, &plate[..4], &names[..4]).unwrap();
+        sk.keep_dimensions(&saved);
+        assert_eq!(sk.links.iter().filter(|l| l.kept_from().is_some()).count(), 2, "{row}");
+
+        sk.update_link(&point, &[LinkGeom::Point(Vec2::new(x, 15.0))]).unwrap();
+        sk.update_link_named(&outline, &plate, &names).unwrap();
+        sk.find_kept_dimensions(|_, _| None);
+        let length = sk.constraints.first().map(|c| crate::measure_dimension(&sk, &c.kind).unwrap());
+        assert_eq!(length.map(|length| (length * 1e9).round() / 1e9), wanted, "{row}");
     }
 }
 
