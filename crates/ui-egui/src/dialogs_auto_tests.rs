@@ -410,15 +410,22 @@ fn the_point_window_keeps_bodies_it_cannot_weigh_together_and_says_why() {
     // Chosen again with the picks, as it is when one is added.
     set_method(&h.app, &mut d, "construct.point.vertex");
     set_method(&h.app, &mut d, "construct.point.mass_center");
-    assert_eq!((d.command(), d.items()), (Some("construct.point.mass_center"), &both[..]));
+    assert_eq!(d.command(), Some("construct.point.mass_center"));
+    assert_eq!(d.items(), both);
     h.app.dialog = Some(d);
-    h.frames(2);
+    h.settle();
+    h.frames(30);
+    // The window shows what its preview says, and OK makes nothing.
+    let refused = |h: &crate::scenario::Harness| {
+        let shown = h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone());
+        assert!(shown.as_ref().is_some_and(|e| e.contains("`Block` is chosen at more than one placement")), "{shown:?}");
+    };
+    refused(&h);
     h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
     h.settle();
     h.frames(30);
-    let d = h.app.dialog.as_ref().expect("nothing is made, so the window stays");
-    assert_eq!(d.items(), both);
-    assert!(d.error.as_ref().is_some_and(|e| e.contains("`Block` is chosen at more than one placement")), "{:?}", d.error);
+    refused(&h);
+    assert_eq!(h.app.dialog.as_ref().expect("the window stays").items(), both);
     assert!(solidcraft_engine::view::construction_points(&h.app.session).is_empty());
 }
 
