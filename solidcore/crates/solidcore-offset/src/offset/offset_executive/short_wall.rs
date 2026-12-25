@@ -2232,9 +2232,9 @@ mod tests {
         let r = 0.5_f64.sqrt();
         let line = |n: P2, x: P2| Section::Line { n, c: dot(n, x) };
         let q = [[0.0, 0.0], [1.0, 0.0]];
-        // the void above y = 0, right of x = 0, and above the line back up from (1, 0)
+        // the void above y = 0, right of x = 0, and below the line back down from (1, 0)
         let side = line([0.0, 1.0], q[0]);
-        let beside = [line([1.0, 0.0], q[0]), line([-r, -r], q[1])];
+        let beside = [line([1.0, 0.0], q[0]), line([r, -r], q[1])];
         let cavity = Wall::new(side, beside, q, 1e-3).unwrap();
         let body = Wall::new(side.flipped(), beside.map(Section::flipped), q, 1e-3).unwrap();
         let grown = body.flipped();
