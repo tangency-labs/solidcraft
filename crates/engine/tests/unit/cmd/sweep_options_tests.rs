@@ -1231,16 +1231,12 @@ fn a_wavy_spline_sweeps_parallel_along_a_line_close_to_its_plane() {
         run(&mut s, "sketch.line", json!({"points": [from, to], "ids": ["way"]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
-        run(
-            &mut s,
-            "sketch.spline.fit_point",
-            json!({"points": [[-3.0, 0.763], [-1.5, -0.044], [0.0, -2.476], [1.5, 2.031], [3.0, -0.849]], "ids": ["wave"]}),
-        );
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-3.0, 0.763], [-1.5, -0.044], [0.0, -2.476], [1.5, 2.031], [3.0, -0.849]]}));
         run(&mut s, "sketch.finish", json!({}));
         run(
             &mut s,
             "surface.sweep",
-            json!({"sketch": "S", "curves": ["wave"], "path_sketch": "P", "path": ["way"], "orientation": "parallel", "body_name": "W"}),
+            json!({"sketch": "S", "curves": ["s1"], "path_sketch": "P", "path": ["way"], "orientation": "parallel", "body_name": "W"}),
         );
         let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         for s in [&mut s, &mut reopened] {
