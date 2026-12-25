@@ -2265,6 +2265,14 @@ pub struct OnFace<'s> {
 /// the balls' terms (a linear programme over each triple of edges). `None` where the face
 /// is not such a polygon or no vertex of the programme is feasible.
 ///
+/// Not the fork's (solidcraft#32838): some of the edges may be curved (a slab whose end is an
+/// arc), where the straight ones alone decide the size. The programme over the straight edges
+/// bounds the depth of every point of a face that lies on the inner side of each of them, so
+/// where a point it finds deepest is clear of the curved edges' balls too, its depth is the
+/// face's. `None` where a curved edge is nearer at each such point, or where the face passes a
+/// straight edge's line by more than the fit margin (a disc on a narrow neck: the neck's sides
+/// say nothing of the disc).
+///
 /// # Errors
 ///
 /// Those of the evaluations, [`ball_through`] and the topology lookups; `SM_ERR_NULL_POINTER` without an offset
@@ -2308,16 +2316,32 @@ pub fn polygon_fit(
     }
     // t (ax x + ay y + b) is edge i's ball radius at (x, y)
     let mut lines: Vec<[f64; 4]> = Vec::new();
+    // the curved edges' blends, by index in `on`
+    let mut curved: Vec<usize> = Vec::new();
     for (&e, &(pa, pb)) in edges.iter().zip(&ends) {
         let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
         let half = curve.evaluate_point(k, edge::interval(target, e)?.evaluate(0.5))?;
         // straight: its middle on the chord
         let chord = pb - pa;
         let length = chord.length();
-        if !(length > EFF_ZERO)
-            || (half - pa).cross(chord).length() / length > edge::tolerance(target, e)?
-        {
+        if !(length > EFF_ZERO) {
             return Ok(None);
+        }
+        let mut blend: Option<usize> = None;
+        for (i, o) in on.iter().enumerate() {
+            let Some(edgeuse) = o.solver.base().edgeuse(0)? else {
+                continue;
+            };
+            if eu::edge(target, edgeuse)? == Some(e) {
+                blend = Some(i);
+            }
+        }
+        if (half - pa).cross(chord).length() / length > edge::tolerance(target, e)? {
+            let Some(blend) = blend else {
+                return Ok(None);
+            };
+            curved.push(blend);
+            continue;
         }
         // the in-plane unit normal of the line, toward the face's middle
         let dx = chord.dot(x) / length;
@@ -2334,15 +2358,6 @@ pub fn polygon_fit(
             b = -b;
         }
         // t: the blend's ball touching the face a little way in from the edge's middle
-        let mut blend: Option<usize> = None;
-        for (i, o) in on.iter().enumerate() {
-            let Some(edgeuse) = o.solver.base().edgeuse(0)? else {
-                continue;
-            };
-            if eu::edge(target, edgeuse)? == Some(e) {
-                blend = Some(i);
-            }
-        }
         let Some(o) = blend.and_then(|i| on.get_mut(i)) else {
             return Ok(None);
         };
@@ -2361,6 +2376,26 @@ pub fn polygon_fit(
         };
         lines.push([ax, ay, b, rho / d_in]);
     }
+    if !curved.is_empty() {
+        // the face on the inner side of every straight edge's line, to within the fit margin
+        const SAMPLES: u32 = 32;
+        for &e in &edges {
+            let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
+            let ivl = edge::interval(target, e)?;
+            let margin = 1000.0 * edge::tolerance(target, e)?;
+            for i in 0..=SAMPLES {
+                let t = f64::from(i) / f64::from(SAMPLES);
+                let p = curve.evaluate_point(k, ivl.evaluate(t))? - at;
+                let (px, py) = (p.dot(x), p.dot(y));
+                if lines
+                    .iter()
+                    .any(|&[ax, ay, b, _]| ax * px + ay * py + b < -margin)
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    }
     // max rho with rho <= t_i (a_i . q + b_i): the best vertex of the programme
     let det3 = |m: &[[f64; 3]; 3]| -> f64 {
         m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
@@ -2368,6 +2403,8 @@ pub fn polygon_fit(
             + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
     };
     let mut best = -1.0;
+    // with curved edges, every feasible vertex of the programme: its depth and its place
+    let mut vertices: Vec<[f64; 3]> = Vec::new();
     let n = lines.len();
     for i in 0..n {
         for j in i + 1..n {
@@ -2408,13 +2445,41 @@ pub fn polygon_fit(
                         feasible = false;
                     }
                 }
+                if feasible && !curved.is_empty() {
+                    vertices.push([rho, qx, qy]);
+                }
                 if feasible && rho > best {
                     best = rho;
                 }
             }
         }
     }
-    Ok((best > 0.0).then_some(best))
+    if !(best > 0.0) {
+        return Ok(None);
+    }
+    if curved.is_empty() {
+        return Ok(Some(best));
+    }
+    // the bound is the face's where a deepest point of it is as deep from the curved edges: none
+    // of their balls through that point is smaller
+    let least = best * (1.0 - 1.0e-9);
+    for &[_, qx, qy] in vertices.iter().filter(|&&[rho, ..]| rho >= least) {
+        let q = at + x * qx + y * qy;
+        let mut clear = true;
+        for &i in &curved {
+            let Some(o) = on.get_mut(i) else {
+                return Ok(None);
+            };
+            if ball_through(k, target, o.solver, o.rail, q, least, None)?.is_some() {
+                clear = false;
+                break;
+            }
+        }
+        if clear {
+            return Ok(Some(best));
+        }
+    }
+    Ok(None)
 }
 
 /// The circle-top fit of `CreateFilletBrep` after `FacesOutlastTheirBlends` for one
