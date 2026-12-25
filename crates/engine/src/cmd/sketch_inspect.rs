@@ -1231,9 +1231,12 @@ mod tests {
     }
 
     /// A helix of radius r = 10 and pitch 20 bends r/(r² + c²) with c = 20/2π everywhere: 0.09080
-    /// 1/mm, a radius of 11.013 mm. The kernel's spline is within 1e-6 of its size of the helix.
+    /// 1/mm, a radius of 11.013 mm. A linked one is a cubic spline through points of it, within
+    /// t = 40e-6 mm (a millionth of its height). Points h radians apart leave such a spline
+    /// r h⁴/384 off the helix, so h² <= √(384 t/r) = 0.0392, and its second derivative off by at
+    /// most h²/12 = 0.33 % of itself. That ripple is the curve's own: it averages out.
     #[test]
-    fn a_helix_reads_its_curvature_everywhere() {
+    fn a_helix_reads_its_curvature_within_the_ripple_of_its_spline() {
         let mut s = Session::default();
         s.execute("solid.cylinder", &json!({"radius": 10, "height": 40})).unwrap();
         s.execute("sketch.create3d", &json!({})).unwrap();
@@ -1245,11 +1248,15 @@ mod tests {
         let r = s.execute("inspect.curvature_comb", &json!({"curves": curves, "density": 200})).unwrap();
         let teeth = tooth_curvatures(&r, 0);
         assert_eq!(teeth.len(), 200);
+        let ripple = (384.0 * 40e-6 / 10.0_f64).sqrt() / 12.0;
         for (foot, k) in &teeth {
-            assert!((k - 1.0 / radius).abs() < 5e-6, "{k} vs {} at {foot:?}", 1.0 / radius);
+            assert!((k * radius - 1.0).abs() < ripple, "{k} vs {} at {foot:?}", 1.0 / radius);
         }
+        let mean = teeth.iter().map(|t| t.1).sum::<f64>() / 200.0;
+        assert!((mean - 1.0 / radius).abs() < 5e-6, "{mean} vs {}", 1.0 / radius);
         let r = s.execute("inspect.minimum_radius", &json!({"curves": curves})).unwrap();
-        assert!((r["min_radius"].as_f64().unwrap() - radius).abs() < 5e-4, "{r} vs {radius}");
+        let least = r["min_radius"].as_f64().unwrap();
+        assert!(least <= radius && least > radius * (1.0 - ripple), "{least} vs {radius}");
     }
 
     /// Where two picked curves meet, the reply gives the angle and the curvature jump: a line
@@ -1326,7 +1333,7 @@ mod tests {
         let circle = drawn(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
         let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
         let arc = drawn(&mut s, "sketch.arc3d", json!({"start": [10, 0, 20], "through": [h, h, 20], "end": [0, 10, 20]}));
-        let linked = s.execute("sketch.include_3d", &json!({"refs": [{"edge": [10, 0, 20]}]})).unwrap()["wires"][0].clone();
+        let linked = s.execute("sketch.include_3d", &json!({"refs": [{"edge": [10, 0, 20]}]})).unwrap()["created"]["wires"][0].clone();
         let r = s.execute("inspect.curvature_comb", &json!({"curves": [circle, arc, linked], "edges": [[10, 0, 20]], "density": 16})).unwrap();
         assert_eq!(r["combs"].as_array().unwrap().len(), 4, "{r}");
         for (comb, radius) in [(0, 5.0), (1, 10.0), (2, 10.0), (3, 10.0)] {
@@ -1391,6 +1398,8 @@ mod tests {
             w.fit.clear();
         });
         s.set_doc(doc);
+        // The next command evaluates it.
+        drawn(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 5]]}));
         for command in ["inspect.curvature_comb", "inspect.minimum_radius"] {
             let e = s.execute(command, &json!({"curves": [arc]})).unwrap_err().to_string();
             assert!(e.contains(&arc) && e.contains("only as points"), "{command}: {e}");
