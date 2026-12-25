@@ -3824,7 +3824,8 @@ fn a_single_hole_at_a_sketch_point_off_its_face_is_drilled_where_the_point_lands
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Below"}));
     run(&mut s, "sketch.circle.center", json!({"center": [12, 9], "radius": 4, "id": "c1"}));
     run(&mut s, "sketch.finish", json!({}));
-    let hole = json!({"sketch": "Below", "points": ["c1.center"], "single": true, "position": [12, 9, 20], "diameter": 5, "depth": 10, "name": "Hole1"});
+    let hole =
+        json!({"sketch": "Below", "points": ["c1.center"], "single": true, "position": [12, 9, 20], "diameter": 5, "depth": 10, "name": "Hole1"});
     run(&mut s, "solid.hole", hole.clone());
     let f = s.doc.find_feature("Hole1").unwrap();
     assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { points: Some(sp), .. } if sp.single && sp.onto_face), "{:?}", f.kind);
