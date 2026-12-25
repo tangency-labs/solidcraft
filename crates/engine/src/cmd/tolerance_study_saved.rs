@@ -110,8 +110,10 @@ fn variables(given: &[StudyVariableInput], cmd: &str) -> Result<Vec<StudyVariabl
         .iter()
         .enumerate()
         .map(|(i, input)| {
+            // Every field is named: one that is added has to be saved too, or be refused here.
+            let StudyVariableInput { name, nominal: _, parameter: _, drawing_dimension: _, tolerance: _, plus: _, minus: _ } = input;
             let limits = limits(i, input, cmd)?;
-            Ok(StudyVariable { name: input.name.trim().to_string(), nominal: source(i, input, cmd)?, lower: limits.lower, upper: limits.upper })
+            Ok(StudyVariable { name: name.trim().to_string(), nominal: source(i, input, cmd)?, lower: limits.lower, upper: limits.upper })
         })
         .collect()
 }
