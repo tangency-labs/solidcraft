@@ -557,7 +557,8 @@ fn metal(s: &Session) -> f64 {
 /// and 15 long, and a bend is a quarter of a ring from 3 to 5: (55 + 20 + 15) 200 + 2 π/4 (5² - 3²) 100 =
 /// 20,513.27 mm³.
 ///
-/// And one part of each way to make or change a panel that the rig has no volume for:
+/// And a part from each of four more ways to make or change a panel. Corner Join and Bead aren't here: no part of
+/// theirs has a volume worked out by hand yet.
 /// - A tab 20 x 10 on the plate's edge: (6000 + 200) 2 = 12,400 mm³.
 /// - A contour of 40 and 30 along the middle of the sheet, 50 wide. The bend takes 4 mm of each along the middle:
 ///   (36 + 26) 2 x 50 + π/4 (5² - 3²) 50 = 6,828.32 mm³.
