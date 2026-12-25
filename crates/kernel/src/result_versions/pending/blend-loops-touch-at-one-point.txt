@@ -1,1 +1,0 @@
-blend: a fillet run-out filled by a local operation whose face's loops touch at one point, where the walls behind them meet only beyond the face, joins the two loops there instead of being refused (#32232)

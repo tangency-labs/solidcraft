@@ -29,6 +29,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
+use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
@@ -43,6 +44,7 @@ use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
+use solidcore::topology::face::p4::at_faces_between_voids;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
@@ -762,10 +764,15 @@ fn finish_or_refute_empty(
     };
     after_boolean(k, &mut r, coarser)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
-        Ok((b, outward)) => Ok(match witnesses.tool_missed(k, &b, primary_orig_slots) {
-            Some(at) => Done::Refused(Error::ToolMissed { at }),
-            None => Done::Body(Box::new(b), outward),
-        }),
+        Ok((b, outward)) => {
+            if let Some(at) = witnesses.tool_missed(k, &b, primary_orig_slots) {
+                return Ok(Done::Refused(Error::ToolMissed { at }));
+            }
+            Ok(match witnesses.piece_lost(k, &b)? {
+                Some(at) => Done::Refused(Error::PieceLost { at }),
+                None => Done::Body(Box::new(b), outward),
+            })
+        }
         Err((Error::Empty, _)) => {
             let done = witnesses.refute(k);
             if let (Done::Refused(Error::EmptyRefuted { .. }), Some(crossing)) =
@@ -851,8 +858,9 @@ struct WitnessCheck {
     material: bool,
 }
 
-/// The witness checks held across a boolean so an empty answer can be verified, and the second
-/// operand's vertices, which verify an answer that is the first operand whole.
+/// The witness checks held across a boolean, which verify an empty answer and that no piece is
+/// lost ([`Witnesses::piece_lost`]), and the second operand's vertices, which verify an
+/// answer that is the first operand whole.
 struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
 impl Witnesses {
@@ -910,6 +918,41 @@ impl Witnesses {
                 )
             })
             .map(|(&(at, _), _)| at)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#39048): a vertex of an operand that shows that
+    /// `result`, a difference or an intersection, lost a piece. A face of a solid has material on
+    /// one side; a face between two void regions bounds a piece whose region the merge marked as
+    /// void, which leaves the body where it is read. A bar whose end stopped 1e-5 short of a
+    /// block's far side cut the block in two, and one half was marked so. Such a face alone proves
+    /// nothing: it may bound a gap thinner than a tolerance. A vertex on it that lies clear of the
+    /// other body, on the side the operation keeps, does. A result with no such face costs one pass
+    /// over its faces for each operand asked.
+    ///
+    /// # Errors
+    /// Those of [`at_faces_between_voids`].
+    fn piece_lost(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
+        for check in &self.0 {
+            let points: Vec<(Point3, f64)> = check
+                .points
+                .iter()
+                .map(|&([x, y, z], tol)| (Point3::new(x, y, z), tol))
+                .collect();
+            let on_lost: Vec<([f64; 3], f64)> = at_faces_between_voids(result, &points)?
+                .into_iter()
+                .map(|(p, tol)| ([p.x, p.y, p.z], skin_reach_3d(tol)))
+                .collect();
+            if on_lost.is_empty() {
+                continue;
+            }
+            let located = locate_points_with_tolerances(k, &check.against, &on_lost);
+            if let Some((&(at, _), _)) = on_lost.iter().zip(located).find(|(_, l)| {
+                matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m == check.material)
+            }) {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
     }
 
     fn refute(self, k: &Kernel) -> Done {
