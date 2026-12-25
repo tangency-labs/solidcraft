@@ -155,6 +155,13 @@ fn stop_picking(app: &mut SolveApp) {
     }
 }
 
+/// Escape in the view: whether it ended the picking.
+pub(crate) fn escape(app: &mut SolveApp) -> bool {
+    let was = picking(app);
+    stop_picking(app);
+    was
+}
+
 /// The window closed or opened on something else: it starts with the centre of mass each time.
 pub(crate) fn reset(app: &mut SolveApp) {
     app.menu.props_about = About::default();
