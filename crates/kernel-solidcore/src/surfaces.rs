@@ -4906,6 +4906,13 @@ mod imp {
         // edge's ends then fall outside the face's domain by more than the check allows), so the
         // check takes the stitch's result as the stitch made it, a copy taken before the export.
         let made = sewn.try_clone().map_err(sm("stitch"))?;
+        // The export builds the trims the sewn edges lack, and those widen the edges after the
+        // stitch raised the body's tolerance over them. Which edges lack one follows the order of
+        // the faces, so the same body kept a tolerance its edges passed, or not, by the order its
+        // edges were picked in (#39292).
+        if cover {
+            sewn.cover_trims().map_err(sm("stitch"))?;
+        }
         let (record, kept) = sewn.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")))?;
         let unchecked = unproved(&sewn, &kept, unchecked, "stitch")?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
