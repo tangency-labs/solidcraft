@@ -437,6 +437,66 @@ mod tests {
         assert!((fit.rms - 0.1_f64.sqrt()).abs() < 1e-10);
     }
 
+    #[test]
+    fn a_fit_is_a_minimum_of_the_radial_error_not_a_saddle() {
+        // By hand, for (±1, 0) and (0, ±b): the centre of symmetry has no first derivative,
+        // the radius (1 + b) / 2 and the errors ±(b - 1) / 2. Along y, half the second
+        // derivative of the squared error is 2 - (b - 1) = 3 - b: a minimum below b = 3 and
+        // a saddle above it.
+        let pairs = |b: f64| {
+            [
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 1.0],
+                [0.0, b, 0.0],
+                [0.0, -b, 1.0],
+            ]
+        };
+        for b in [1.0, 2.5, 2.9] {
+            let fit = fit_along(&pairs(b), Z).unwrap();
+            assert!(length(fit.origin) < 1e-12, "{b}: {:?}", fit.origin);
+            assert!((fit.radius - 0.5 * (1.0 + b)).abs() < 1e-12, "{b}");
+            assert!((fit.rms - 0.5 * (b - 1.0)).abs() < 1e-12, "{b}");
+        }
+        for b in [3.1, 5.0] {
+            assert!(fit_along(&pairs(b), Z).is_none(), "{b}");
+        }
+        // Two short arcs across from each other: the errors are small, 0.0156 at a radius of 1.
+        let (x, y) = (0.984375, 0.0009765625);
+        let arcs = [
+            [1.015625, 0.0, 0.0],
+            [-1.015625, 0.0, 0.0],
+            [x, y, 0.0],
+            [-x, -y, 0.0],
+        ];
+        assert!(fit_along(&arcs, Z).is_none());
+    }
+
+    #[test]
+    fn a_fit_far_from_the_origin_is_told_for_the_axis_it_returns_or_refused() {
+        let square = |at: f64, side: f64| {
+            [
+                [at, at, 0.0],
+                [at + side, at, 0.0],
+                [at, at + side, 0.0],
+                [at + side, at + side, 0.0],
+            ]
+        };
+        for at in [0.0, 1e6] {
+            let fit = fit_along(&square(at, 2.0), Z).unwrap();
+            assert!(length(sub(fit.origin, [at + 1.0, at + 1.0, 0.0])) < 1e-9);
+            assert!((fit.radius - 2.0_f64.sqrt()).abs() < 1e-9 && fit.rms < 1e-9);
+        }
+        // Coordinates at 2^53 are 2 apart: the centre would be rounded onto the first corner.
+        assert!(fit_along(&square(9007199254740992.0, 2.0), Z).is_none());
+        // At 2^20 they are 2^-32 apart, and a side of 1 + 2^-32 has its middle halfway between
+        // two of them. Each coordinate of the centre is 2^-33 off, along one diagonal: two
+        // corners are 2^-33 √2 nearer or farther, the others as far, and the RMS is 2^-33.
+        let grid = 1.0 / 4294967296.0;
+        let fit = fit_along(&square(1048576.0, 1.0 + grid), Z).unwrap();
+        assert!((fit.rms - 0.5 * grid).abs() < 1e-14, "{}", fit.rms);
+        assert!((fit.radius - 0.5_f64.sqrt()).abs() < 1e-9);
+    }
+
     fn band(axis: [f64; 3], lo: f64, hi: f64) -> RadiusBand {
         RadiusBand {
             origin: [0.0; 3],

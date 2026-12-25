@@ -8,6 +8,9 @@ use crate::vector::unit_ortho_vectors;
 use cad_values::Vec2;
 use std::f64::consts::TAU;
 
+/// Largest move of the axis, in radii, when its point is rounded to world coordinates.
+const MAX_ROUNDING: f64 = 1e-6;
+
 /// Evidence for a fixed-direction fit. All lengths use the input units.
 #[derive(Clone, Copy, Debug)]
 pub struct CylinderFit {
@@ -35,6 +38,8 @@ pub struct CylinderFit {
 /// and refine the centre by Gauss–Newton on true distances. The radius is solved
 /// exactly at each centre. Returns None for invalid input, deficient support,
 /// a sample on the trial axis, non-finite arithmetic or failure to converge.
+/// Also None where the error has no strict minimum, only a saddle, and for
+/// coordinates so large that rounding moves the axis by over 1e-6 of the radius.
 /// A single ring suffices because the direction is supplied.
 #[must_use]
 pub fn fit_along(points: &[[f64; 3]], direction: [f64; 3]) -> Option<CylinderFit> {
@@ -60,19 +65,27 @@ pub fn fit_along(points: &[[f64; 3]], direction: [f64; 3]) -> Option<CylinderFit
     for _ in 0..32 {
         let step = linearise(&section, centre)?;
         if step.delta.length() <= step.radius * 1e-12 {
-            let origin = add(anchor, add(scaled(x, centre.x), scaled(y, centre.y)));
-            if !origin.into_iter().all(f64::is_finite) {
+            if !step.is_minimum {
                 return None;
             }
+            let origin = add(anchor, add(scaled(x, centre.x), scaled(y, centre.y)));
+            // The axis as returned: far from the world origin its point is rounded.
+            let local = sub(origin, anchor);
+            let kept = Vec2::new(dot(local, x), dot(local, y));
+            let moved = (kept - centre).length();
+            if !moved.is_finite() || moved > step.radius * MAX_ROUNDING {
+                return None;
+            }
+            let fitted = linearise(&section, kept)?;
             return Some(CylinderFit {
                 origin,
                 axis,
-                radius: step.radius,
+                radius: fitted.radius,
                 count: points.len(),
-                rms: step.rms,
-                residual_range: step.range,
-                span: sampled_span(&section, centre)?,
-                radius_noise_factor: step.factor,
+                rms: fitted.rms,
+                residual_range: fitted.range,
+                span: sampled_span(&section, kept)?,
+                radius_noise_factor: fitted.factor,
             });
         }
         centre += step.delta;
@@ -86,6 +99,8 @@ struct Step {
     range: [f64; 2],
     rms: f64,
     factor: f64,
+    /// The squared error curves up in every direction here, so that no step means a minimum.
+    is_minimum: bool,
 }
 
 fn linearise(points: &[Vec2], centre: Vec2) -> Option<Step> {
@@ -105,13 +120,20 @@ fn linearise(points: &[Vec2], centre: Vec2) -> Option<Step> {
     mean = mean * (1.0 / n);
     // Subtracting the mean direction eliminates the free radius column.
     let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    // What the bend of each distance adds to half the second derivative of the squared error.
+    let (mut bend_xx, mut bend_xy, mut bend_yy) = (0.0, 0.0, 0.0);
     let mut rhs = Vec2::ZERO;
     let (mut lo, mut hi, mut sum) = (f64::INFINITY, f64::NEG_INFINITY, 0.0);
     for &point in points {
         let offset = point - centre;
         let d = offset.length();
         let error = d - radius;
-        let u = offset * (1.0 / d) - mean;
+        let direction = offset * (1.0 / d);
+        let bend = error / d;
+        bend_xx += bend * direction.y * direction.y;
+        bend_xy -= bend * direction.x * direction.y;
+        bend_yy += bend * direction.x * direction.x;
+        let u = direction - mean;
         xx += u.x * u.x;
         xy += u.x * u.y;
         yy += u.y * u.y;
@@ -125,6 +147,8 @@ fn linearise(points: &[Vec2], centre: Vec2) -> Option<Step> {
     if !det.is_finite() || det <= 1e-12 * (xx + yy) * (xx + yy) {
         return None;
     }
+    let (cxx, cxy, cyy) = (xx + bend_xx, xy + bend_xy, yy + bend_yy);
+    let is_minimum = cxx > 0.0 && cxx * cyy - cxy * cxy > 1e-12 * (cxx + cyy) * (cxx + cyy);
     let inverse = |v: Vec2| Vec2::new((yy * v.x - xy * v.y) / det, (xx * v.y - xy * v.x) / det);
     // The radius row of the inverse normal matrix after eliminating the centre.
     let factor = (1.0 / n + mean.dot(inverse(mean))).sqrt();
@@ -141,6 +165,7 @@ fn linearise(points: &[Vec2], centre: Vec2) -> Option<Step> {
         range: [lo, hi],
         rms: (sum / n).sqrt(),
         factor,
+        is_minimum,
     })
 }
 
