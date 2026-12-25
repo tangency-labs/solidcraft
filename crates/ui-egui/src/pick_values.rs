@@ -7,6 +7,9 @@
 //! where the command finds it), so it stays with the pick whatever is added, taken away or put in
 //! another order. First used by Surface Extend's Distance per Edge.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Expr;
 use solidcraft_engine::{Sel, Session};
@@ -20,7 +23,7 @@ use crate::dialogs_surface::{Surf, Vec3};
 use crate::selection::point_value;
 use crate::tool_form::{Accessory, Field};
 
-/// How many cards show before the section scrolls.
+/// The section's height before it scrolls, in rows: a folded card takes a little more than one.
 const SHOWN: usize = 10;
 
 /// What a pick's card holds.
@@ -50,6 +53,11 @@ impl PickValue {
     /// Whether the pick has the main row's size.
     pub(crate) fn follows(&self) -> bool {
         self.ends.is_none() && self.value.trim().is_empty()
+    }
+
+    /// Whether the main row's size is the pick's, or that of one of its ends.
+    fn uses_main(&self) -> bool {
+        self.value.trim().is_empty() || (self.ends.is_some() && self.end.trim().is_empty())
     }
 
     /// The size as a command takes it, `main` being the main row's.
@@ -168,23 +176,44 @@ pub(crate) fn lengths<'a>(own: &'a mut [PickValue], saved: &'a mut Option<Box<Sa
     all
 }
 
-/// The two ends of the edge `x` where its distance can vary along it: an edge of a flat sheet of
-/// one face whose edges are all straight, read from the exact curves.
-pub(crate) fn varying_ends(s: &Session, x: &Sel) -> Option<[Vec3; 2]> {
-    let Sel::Edge { body, index, .. } = x else { return None };
+/// The ends of each edge of a flat sheet of one face whose edges are all straight, by the record's
+/// edge index; `None` for any other body.
+type Ends = Option<Arc<Vec<[Vec3; 2]>>>;
+
+/// [`Ends`] by body, read from the exact curves once for each revision of the design: the cards ask
+/// for them on every frame, for every pick.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SheetLines(Arc<Mutex<Option<ReadLines>>>);
+
+#[derive(Debug)]
+struct ReadLines {
+    uid: u64,
+    revision: u64,
+    bodies: BTreeMap<String, Ends>,
+}
+
+impl SheetLines {
+    /// The two ends of the edge `x`, where its distance can vary along it.
+    fn ends(&self, s: &Session, x: &Sel) -> Option<[Vec3; 2]> {
+        let Sel::Edge { body, index, .. } = x else { return None };
+        let Ok(mut held) = self.0.lock() else { return straight_edges(s, body)?.get(*index).copied() };
+        if held.as_ref().is_none_or(|read| (read.uid, read.revision) != (s.uid, s.revision)) {
+            *held = None;
+        }
+        let read = held.get_or_insert_with(|| ReadLines { uid: s.uid, revision: s.revision, bodies: BTreeMap::new() });
+        let lines = read.bodies.entry(body.clone()).or_insert_with(|| straight_edges(s, body));
+        lines.as_ref()?.get(*index).copied()
+    }
+}
+
+fn straight_edges(s: &Session, body: &str) -> Ends {
     let st = crate::open_meshing::session_world(s);
     let b = st.body(body).filter(|b| b.is_surface())?;
     if b.body.face_count() != 1 || b.body.planar_face(0).is_none() {
         return None;
     }
-    let mut ends = None;
-    for i in 0..b.body.edge_count() {
-        let line = b.body.edge_line(i)?;
-        if i == *index {
-            ends = Some([line.start, line.end]);
-        }
-    }
-    ends
+    let lines: Option<Vec<[Vec3; 2]>> = (0..b.body.edge_count()).map(|i| b.body.edge_line(i).map(|line| [line.start, line.end])).collect();
+    lines.map(Arc::new)
 }
 
 /// The words of a section of cards.
@@ -196,6 +225,21 @@ pub(crate) struct Words<'a> {
     /// What a card stands for, as the list of picks names it (`edge`), and as its handles do (`Edge`).
     pub noun: [&'a str; 2],
     pub icon: &'a str,
+}
+
+/// What the cards are drawn from, beside the window's own values, and what the pointer did on them.
+pub(crate) struct Cards<'a> {
+    s: &'a Session,
+    lines: &'a SheetLines,
+    /// Whether the edges beside the picked ones are lengthened too (Extend).
+    neighbours: bool,
+    pub pointed: Pointed,
+}
+
+impl<'a> Cards<'a> {
+    pub(crate) fn new(s: &'a Session, lines: &'a SheetLines, neighbours: bool) -> Self {
+        Self { s, lines, neighbours, pointed: Pointed::default() }
+    }
 }
 
 /// What the pointer did on the cards drawn, for [`apply`].
@@ -246,16 +290,19 @@ impl Draft<'_> {
     }
 }
 
-/// The section, for `picks`: shown with two picks or more, with one whose size can vary (`could`
-/// gives its ends), or with one that has a size of its own. True when Enter was pressed in a size.
+/// The section, for `picks`: shown with two picks or more, with one whose size can vary (`varies`:
+/// the window's other values allow it), or with one that has a size of its own. True when Enter was
+/// pressed in a size.
 pub(crate) fn rows(
     host: &mut impl ToolBody,
+    on: &mut Cards<'_>,
     words: &Words<'_>,
     main: &str,
     own: &mut Vec<PickValue>,
     picks: &[Sel],
-    could: impl Fn(&Sel) -> Option<[Vec3; 2]>,
-) -> (bool, Pointed) {
+    varies: bool,
+) -> bool {
+    let could = |x: &Sel| if varies && on.neighbours { on.lines.ends(on.s, x) } else { None };
     // What is on no pick any more goes, so that a card never stands for a pick that is not there.
     own.retain(|o| picks.iter().any(|x| o.holds(x)));
     let [noun, handle] = words.noun;
@@ -286,7 +333,7 @@ pub(crate) fn rows(
         })
         .collect();
     if drafts.len() < 2 && drafts.iter().all(|d| d.could.is_none() && d.card.follows()) {
-        return (false, Pointed::default());
+        return false;
     }
     let cards = drafts.iter_mut().map(|d| d.field(words, main)).collect();
     let list = format!("{}_list", words.id);
@@ -306,7 +353,8 @@ pub(crate) fn rows(
             own.push(d.card);
         }
     }
-    (enter, pointed)
+    on.pointed = pointed;
+    enter
 }
 
 /// Do what the pointer did on the cards of the first input's picks: the one under it lights its
@@ -336,14 +384,25 @@ fn shown(kind: &Kind) -> &[PickValue] {
     }
 }
 
-/// The first of `picks` that follows the main row, for the arrow that drags it; `None` where none
-/// has a size of its own, or all have.
+/// Whether the main row's size is that of any of `picks`, or of one end of one; it is while nothing
+/// is picked.
+pub(crate) fn uses_main(own: &[PickValue], picks: &[Sel]) -> bool {
+    picks.is_empty() || picks.iter().any(|x| own.iter().find(|o| o.holds(x)).is_none_or(PickValue::uses_main))
+}
+
+/// [`uses_main`] of a window that may have cards; without them its main row always is.
+pub(crate) fn main_moves(kind: &Kind, picks: &[Sel]) -> bool {
+    uses_main(shown(kind), picks)
+}
+
+/// The first of `picks` that the main row moves, for the arrow that drags it; `None` where none has
+/// a size of its own.
 pub(crate) fn main_pick<'a>(kind: &Kind, picks: &'a [Sel]) -> Option<&'a Sel> {
     let own = shown(kind);
     if own.is_empty() {
         return None;
     }
-    picks.iter().find(|x| !own.iter().any(|o| o.holds(x) && !o.follows()))
+    picks.iter().find(|x| own.iter().find(|o| o.holds(x)).is_none_or(PickValue::uses_main))
 }
 
 /// Start and End beside the ends of each edge whose size varies, in the look of a Boundary

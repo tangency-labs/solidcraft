@@ -888,16 +888,13 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 
 /// The rows after the inputs; true when Enter was pressed in a field. A choice that adds or
 /// removes a pick input (To Object of Extend and Surface Extrude) changes `inputs` and `active`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn rows(
-    s: &solidcraft_engine::Session,
     host: &mut impl ToolBody,
     k: &mut Surf,
     inputs: &mut Vec<SelInput>,
     active: &mut usize,
     drafts: &mut crate::dialogs::ModeDrafts,
-    neighbours: bool,
-    pointed: &mut crate::pick_values::Pointed,
+    cards: &mut crate::pick_values::Cards<'_>,
 ) -> bool {
     let mut enter = false;
     match k {
@@ -987,7 +984,9 @@ pub(crate) fn rows(
             // Each Other has no distance: the two faces go as far as they need to meet. Nor has
             // Back to Bounds: the face goes as far as its surface does.
             if extent == 0 {
-                enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+                // Greyed while every edge has a distance of its own: there is none it would move.
+                let moves = crate::pick_values::uses_main(own, items(inputs, 0));
+                enter |= render(host, [Field::expr("distance", "Distance", distance, "").enabled(moves)]);
                 let words = crate::pick_values::Words {
                     id: "extend_edges",
                     title: "ui.distance_per_edge",
@@ -998,11 +997,8 @@ pub(crate) fn rows(
                 };
                 // Only a sheet that goes on as it is, its neighbouring edges with it, takes a
                 // distance that varies along an edge.
-                let varies = *mode == 0 && neighbours;
-                let could = |x: &Sel| if varies { crate::pick_values::varying_ends(s, x) } else { None };
-                let (entered, on) = crate::pick_values::rows(host, &words, distance, own, items(inputs, 0), could);
-                enter |= entered;
-                *pointed = on;
+                let varies = *mode == 0;
+                enter |= crate::pick_values::rows(host, cards, &words, distance, own, items(inputs, 0), varies);
             }
             // Back to Bounds is the surface itself: no Type or Continuity to choose.
             if *bounds {

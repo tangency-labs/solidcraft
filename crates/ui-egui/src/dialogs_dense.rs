@@ -2758,8 +2758,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Surface(k) => {
             // Lengthen neighbouring edges, kept from the feature where it is off.
             let neighbours = d.extra.get("neighbours").and_then(Value::as_bool).unwrap_or(true);
-            let mut pointed = crate::pick_values::Pointed::default();
-            enter |= crate::dialogs_surface::rows(&app.session, host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts, neighbours, &mut pointed);
+            let mut cards = crate::pick_values::Cards::new(&app.session, &d.sheet_lines, neighbours);
+            enter |= crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts, &mut cards);
+            let pointed = cards.pointed;
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
             // going back to To Object needs a new pick, and a stored Each Other or Back to Bounds;
             // the null clears it from the feature.

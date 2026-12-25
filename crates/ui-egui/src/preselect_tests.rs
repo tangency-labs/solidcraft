@@ -5785,7 +5785,7 @@ fn extend_dialog_varies_a_distance_along_an_edge() {
 
     edit_last(&mut h);
     type_extend(&mut h, "6 mm", "0 deg");
-    assert_eq!(sizes(&h), ["0 mm", "10 mm"], "a saved end does not follow the Distance");
+    assert_eq!(extend_sent(&h)["distance"], "0 mm", "no end follows the Distance: unchanged, the saved distances are kept");
     {
         let card = &mut extend_cards(&mut h)[0];
         card.value.clear();
@@ -5854,6 +5854,87 @@ fn extend_dialog_does_not_remember_distances_of_single_edges() {
     open_extend_on(&mut h, Vec3::new(0.0, 10.0, 0.0));
     assert_eq!(extend_values(&h).0, "5 mm");
     assert!(extend_cards(&mut h).is_empty());
+}
+
+/// In a part moved and turned, the sheet's edges are picked, and their ends sent, where they are shown.
+/// One edge by 5 and the other by 10: 25 × 30 = 750 mm², and 27 × 30 = 810 with the Distance made 7. One
+/// edge by 0 at one end and 10 at the other: 500. OK without a change keeps each as saved.
+#[test]
+fn extend_dialog_has_distances_per_edge_in_a_moved_and_turned_part() {
+    // The part's (x, y, z) is shown at (z + 20, y + 30, 40 - x).
+    let (x20, y20) = ([20.0, 40.0, 20.0], [20.0, 50.0, 30.0]);
+    let part = || {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (command, params) in [
+            ("component.create", json!({"name":"Part","grounded":false})),
+            ("sketch.create", json!({"plane":"XY","name":"F"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,20]})),
+            ("sketch.finish", json!({})),
+            ("surface.patch", json!({"sketch":"F","body_name":"Sheet"})),
+            ("occurrence.move", json!({"occurrence":"Part:1","translate":[20,30,40],"axis":[0,1,0],"angle":"90 deg"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        h.frames(4);
+        h
+    };
+    let mut h = part();
+    open_extend_at(&mut h, &[x20, y20], "5 mm");
+    type_card(&mut h, 1, "10 mm");
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 750.0).abs() < 1e-6);
+    ok_changes_nothing(&mut h);
+    edit_last(&mut h);
+    assert_eq!(extend_cards(&mut h).len(), 1);
+    type_extend(&mut h, "7 mm", "0 deg");
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 810.0).abs() < 1e-6);
+
+    let mut h = part();
+    open_extend_at(&mut h, &[x20], "6 mm");
+    for handle in ["dialog:section:ui.distance_per_edge", "dialog:Edge 1 varies"] {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(2);
+    }
+    let card = &mut extend_cards(&mut h)[0];
+    card.value = "0 mm".into();
+    card.end = "10 mm".into();
+    let ends = card.ends.expect("the switch is on");
+    for corner in [Vec3::new(20.0, 30.0, 20.0), Vec3::new(20.0, 50.0, 20.0)] {
+        assert!(ends.iter().any(|end| end.dist(corner) < 1e-6), "{corner:?}: {ends:?}");
+    }
+    h.frames(2);
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 500.0).abs() < 1e-6);
+    ok_changes_nothing(&mut h);
+}
+
+/// The Distance and its arrow go while every picked edge has a distance of its own, and come back
+/// when one follows again: another picked, a card emptied, or an end that varies left empty.
+#[test]
+fn extend_dialog_greys_a_distance_that_moves_no_edge() {
+    let mut h = sheet_and_wall();
+    open_extend_at(&mut h, &[X20], "5 mm");
+    let moves = |h: &mut crate::scenario::Harness| h.app.dialog.as_mut().unwrap().primary().is_some();
+    assert!(moves(&mut h));
+    type_card(&mut h, 0, "10 mm");
+    assert!(!moves(&mut h), "its one edge has its own");
+    assert!(row_shown("Distance"), "greyed, not gone: nothing below it moves");
+    let picks = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    let other = crate::dialogs::edge_sel(&h.app.session, Vec3::new(10.0, 20.0, 0.0)).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(other);
+    h.frames(2);
+    assert!(moves(&mut h), "the edge added follows it");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = picks;
+    h.frames(2);
+    assert!(!moves(&mut h));
+    let card = &mut extend_cards(&mut h)[0];
+    card.ends = Some([Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 0.0)]);
+    h.frames(2);
+    assert!(moves(&mut h), "its end is empty, so it has the Distance");
+    type_card(&mut h, 0, "");
+    assert!(moves(&mut h));
 }
 
 /// A trim whose curves are projected along the surface's normal, made by a script. Edit
