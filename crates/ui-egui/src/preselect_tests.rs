@@ -4005,17 +4005,28 @@ fn rebuild_surface_lists_a_saved_face_that_is_gone_and_asks_for_a_new_pick() {
     let d = h.app.dialog.as_ref().expect("the window opens");
     assert_eq!((d.inputs[0].items.len(), d.missing_edges.as_slice()), (0, [crest].as_slice()), "not the face at that point now");
     assert_eq!(d.listed, Some(0), "the list opens to show it");
+    // With no face left OK waits for a pick: a click on it changes nothing.
     h.step(&json!({"widget": "OK"})).unwrap();
     h.frames(3);
     let d = h.app.dialog.as_ref().expect("the window stays open");
-    assert_eq!(d.error.as_deref(), Some(crate::dialogs::MISSING_EDGES));
+    assert_eq!((d.error.as_deref(), d.missing_edges.len()), (None, 1));
     assert_eq!(h.app.session.doc.feature(id).unwrap().kind, saved, "nothing changed");
 
-    let d = h.app.dialog.as_mut().unwrap();
+    // With a new pick beside the missing one OK asks first.
     let again = Vec3::new(crest.x, crest.y, 10.0);
-    d.inputs[0].items.push(Sel::Face { body: "Sheet".into(), index: 0, point: again });
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Face { body: "Sheet".into(), index: 0, point: again });
+    for _ in 0..200 {
+        h.frames(1);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        if h.app.dialog.as_ref().is_none_or(|d| d.error.is_some()) {
+            break;
+        }
+    }
+    let d = h.app.dialog.as_mut().expect("the window stays open");
+    assert_eq!(d.error.as_deref(), Some(crate::dialogs::MISSING_EDGES));
     d.remove_missing(0);
     assert_eq!(d.error, None);
+    assert_eq!(h.app.session.doc.feature(id).unwrap().kind, saved, "still nothing changed");
     let d = h.app.dialog.take().unwrap();
     crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
     let after = h.app.session.doc.feature(id).unwrap();
