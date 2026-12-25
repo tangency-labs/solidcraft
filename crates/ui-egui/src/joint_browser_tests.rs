@@ -1646,7 +1646,7 @@ fn a_frame_on_a_face_seen_edge_on_ends_with_an_arrowhead() {
 /// (0, -10, 15) has the normal (0, -1, 0), along the look, so a dot, and its outline at (-10, 0, 15) has
 /// (-1, 0, 0), square to the look, so an arrowhead. From above the whole wall is seen as a line, and the first
 /// point has an arrowhead too. Each is picked 0.03 mm inside the wall, as on the flat facets drawn for it, and
-/// its end is looked up once, however the view turns.
+/// its end is looked up once, however the view turns: not again where it was picked before, nor once placed.
 #[test]
 fn a_frame_on_a_curved_face_ends_in_the_preview_as_it_does_once_placed() {
     let mut h = no_timeline();
@@ -1662,7 +1662,8 @@ fn a_frame_on_a_curved_face_ends_in_the_preview_as_it_does_once_placed() {
     let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
     let looked_up = solidcraft_engine::doc::annotations::leader_end_calls;
     let (outline, middle): ([f64; 3], [f64; 3]) = ([-10.0, 0.0, 15.0], [0.0, -10.0, 15.0]);
-    for (view, frame, end, expected) in [("front", front, middle, "dot"), ("front", front, outline, "arrowhead"), ("top", top, middle, "arrowhead")] {
+    let picks = [("front", front, middle, "dot", 1), ("front", front, outline, "arrowhead", 1), ("top", top, middle, "arrowhead", 0)];
+    for (view, frame, end, expected, asked) in picks {
         look(&mut h, view);
         crate::model_gdt::edit(&mut h.app, frame);
         let wall = crate::open_meshing::shown_world(&h.app).body("Rod").unwrap().body.faces_within(end.into(), 1e-6).unwrap()[0].0;
@@ -1673,13 +1674,13 @@ fn a_frame_on_a_curved_face_ends_in_the_preview_as_it_does_once_placed() {
         look(&mut h, "iso");
         look(&mut h, view);
         assert_eq!(leader_sign(&h, accent, end.into()), Some(expected), "the preview at {end:?} from the {view}");
-        assert_eq!(looked_up() - before, 1, "one look-up for the pick at {end:?} from the {view}");
+        assert_eq!(looked_up() - before, asked, "look-ups for the pick at {end:?} from the {view}");
         let d = h.app.dialog.take().unwrap();
         let crate::dialogs::Kind::ModelGdt(k) = &d.kind else { panic!("the GD&T tool") };
         crate::model_gdt::run(&mut h.app, k, &d.inputs).unwrap();
         look(&mut h, view);
         assert_eq!(leader_sign(&h, ink, end.into()), Some(expected), "placed at {end:?} from the {view}");
-        assert_eq!(looked_up() - before, 1, "the placed one's end is the one the preview looked up");
+        assert_eq!(looked_up() - before, asked, "the placed one's end is the one the preview looked up");
     }
 }
 
