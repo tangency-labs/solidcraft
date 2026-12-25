@@ -2775,9 +2775,54 @@ fn a_paste_with_its_body_and_plane_is_held_to_the_copies() {
     let (copy, shelf) = (pasted_id(&reply, "Path"), pasted_id(&reply, "Shelf"));
     near(solved_fit(&s, copy, &q, 0), Vec3::new(103.0, 4.0, 40.0));
     near(solved_fit(&s, copy, &r, 0), Vec3::new(106.0, 4.0, 35.0));
-    let planes: Vec<_> = s.doc.sketch(copy).unwrap().wire_constraints.iter().filter_map(|c| c.kind.model_plane()).map(|p| p.source.clone()).collect();
-    assert!(planes.contains(&solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf }), "{planes:?}");
-    assert!(planes.iter().all(|p| p.bodies() != ["Body1"]), "{planes:?}");
+    let state = s.model.state();
+    let planes: Vec<_> = state.sketch(copy).unwrap().sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()).collect();
+    assert_eq!(planes.len(), 2, "{planes:?}");
+    assert!(planes.iter().any(|p| p.source == solidcraft_sketch::LinkSource::ConstructionPlane { feature: shelf }), "{planes:?}");
+    let face = planes.iter().find(|p| matches!(p.source, solidcraft_sketch::LinkSource::Face { .. })).unwrap();
+    let bodies = face.source.bodies();
+    assert!(bodies.len() == 1 && bodies[0] != "Body1" && state.body(bodies[0]).is_some(), "{face:?}");
+    assert!(face.resolved_face.is_some(), "the copied body has the face: {face:?}");
+}
+
+/// The original is deleted and its plane turned before the paste: a move along the plane as it is
+/// now is no distance from it.
+#[test]
+fn a_moved_paste_goes_by_the_plane_as_it_is_now() {
+    let mut s = Session::default();
+    let (_, _, r) = path_on_a_face_and_a_shelf(&mut s);
+    run(&mut s, "timeline.copy", json!({"features": ["Path"]}));
+    run(&mut s, "timeline.delete", json!({"feature": "Path"}));
+    let turned = json!({"feature": "Shelf", "command": "construct.plane.offset", "params": {"base": "XZ", "offset": 0}});
+    run(&mut s, "timeline.redefine", turned);
+    let reply = run(&mut s, "timeline.paste", json!({"translate": [2, 0, 7]}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let copy = pasted_id(&reply, "Path");
+    let on = s.doc.sketch(copy).unwrap().wire_constraints[1].kind.clone();
+    assert!(matches!(on, solidcraft_sketch::WireConstraintKind::OnPlane { .. }), "{on:?}");
+    near(solved_fit(&s, copy, &r, 0), Vec3::new(8.0, 0.0, 12.0));
+}
+
+/// Every constraint left out is named, however many there are.
+#[test]
+fn a_paste_names_all_the_constraints_it_leaves_out() {
+    let mut s = Session::default();
+    path_on_a_face_and_a_shelf(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "More"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let sketch = s.active_sketch.unwrap();
+    for x in 0..7 {
+        let p = run(&mut s, "sketch.point3d", json!({"point": [x, 4, 9]}))["point"].clone();
+        run(&mut s, "sketch.constraint.on_plane", json!({"point": p, "plane": "Shelf"}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let ids: Vec<String> = s.doc.sketch(sketch).unwrap().wire_constraints.iter().map(|c| c.id.clone()).collect();
+    run(&mut s, "timeline.copy", json!({"features": [sketch]}));
+    let mut t = Session { foreign_copy: s.foreign_copy.clone(), ..Default::default() };
+    let reply = run(&mut t, "timeline.paste", json!({"from_design": true}));
+    assert_eq!(ids.len(), 7);
+    assert!(reply["notices"][0].as_str().unwrap().ends_with(&format!(": {}", ids.join(", "))), "{reply}");
 }
 
 /// A face or plane that is gone when the copy is pasted: the paste names the constraint it leaves out.
