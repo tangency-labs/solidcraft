@@ -6366,7 +6366,9 @@ fn plate_hole_among_bodies(others: usize, under: bool) -> (f64, Option<f64>, Cou
 /// comes out there (#17873), in the bodies whose boxes hold those points only (#19946). It
 /// classified both points in every body of the design: 2 x 21 classifications with 20 boxes far
 /// away, which in a design of hundreds of imported parts cost minutes for each evaluation of its
-/// holes. A body touching the plate where the hole ends is still asked.
+/// holes. A body touching the plate where the hole ends is still asked. A hole that comes out
+/// there asks one point more, half a tolerance above its bottom, to know that it leaves no floor
+/// (#38450), in the same bodies.
 #[test]
 fn a_hole_classifies_its_bottom_in_the_bodies_there_only() {
     let through = 20_000.0 - std::f64::consts::PI * 1.5 * 1.5 * 2.0;
@@ -6374,7 +6376,7 @@ fn a_hole_classifies_its_bottom_in_the_bodies_there_only() {
         let (plate, under, work) = plate_hole_among_bodies(others, false);
         assert!((plate - through).abs() < 1e-6 * through, "{others} boxes: {plate}");
         assert_eq!(under, None);
-        assert_eq!(work.hole_points, 2, "{others} boxes: {work:?}");
+        assert_eq!(work.hole_points, 3, "{others} boxes: {work:?}");
     }
     let (plate, under, work) = plate_hole_among_bodies(20, true);
     assert!((plate - through).abs() < 1e-6 * through, "{plate}");
@@ -15236,6 +15238,52 @@ fn shared_evaluation_reuses_local_pipes_coils_and_construction_planes() {
         let before = ModelState::default();
         let components: std::collections::HashMap<u64, u64> = doc.features.iter().map(|g| (g.id, g.component)).collect();
         assert!(!super::placement_reuse::placement_local_feature(&doc, &feature, &before, &before, &components), "{axis:?}");
+    }
+}
+
+/// #35212: a pipe along the edges of a body of its own part keeps the name of each edge
+/// (`edge_names`). The names are looked up on that body alone, which turns with the part, so they
+/// tie the pipe to nothing in another part: turning another part still evaluates nothing.
+#[test]
+fn shared_evaluation_reuses_a_pipe_along_the_named_edges_of_its_own_part() {
+    let (mut doc, fixed, _) = grounded_and_turned_parts("pipe along named edges");
+    let block = add_named(
+        &mut doc,
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(0.0, 0.0, 0.0)),
+            length: "40".into(),
+            width: "20".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+    );
+    doc.feature_mut(block).unwrap().component = fixed;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let body = model.state().bodies.iter().find(|b| b.component == fixed).map(|b| b.name.clone()).unwrap();
+    let kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "pipe", "path_sketch": 0, "path": [], "path_body": body, "path_edges": [[20.0, 0.0, 0.0]], "diameter": "4"
+    }))
+    .unwrap();
+    let names = crate::edge_path_names(&doc, &model.state(), fixed, &kind);
+    assert_eq!(names.len(), 1, "{names:?}");
+    let pipe = doc.add_feature(kind, None).unwrap();
+    let feature = doc.feature_mut(pipe).unwrap();
+    feature.component = fixed;
+    feature.edge_names = names;
+
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc), "initial evaluation must run");
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let proven = model.state();
+    for deg in [30.0_f64, 90.0, -45.0] {
+        assert!(!turn_joint(&mut doc, &mut model, deg), "turning to {deg} deg must hit placement-only reuse");
+        assert_eq!(model.last_recomputed, 0);
+        assert!(Arc::ptr_eq(&proven, &model.state()));
+        assert_world_bit_exact(&doc, &model, &format!("pipe along named edges at {deg} deg"));
     }
 }
 

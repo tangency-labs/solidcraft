@@ -29,10 +29,10 @@ use super::drawing_dimension::status_words;
 use crate::params::bad;
 use crate::schema::annotation::{
     ChangeResult, CheckKind, ChoicesParams, ChoicesResult, DatumAddParams, DatumEditParams, DatumParams, FrameAddParams, FrameEditParams,
-    FrameParams, ItemResult, KindParam, ListParams, ListResult, ModelChoiceResult, ModelControlsParam, PlaneAddParams, PlaneEditParams,
-    PlaneListParams, PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult,
+    FrameParams, ItemResult, KindParam, ListParams, ListResult, ModelChoiceResult, ModelControlsParam, ModelPickKind, PlaneAddParams,
+    PlaneEditParams, PlaneListParams, PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult,
 };
-use crate::schema::drawing_gdt::{DatumRefParam, PickKind, standard_word};
+use crate::schema::drawing_gdt::{DatumRefParam, standard_word};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -686,8 +686,8 @@ fn choices_of(s: &mut Session, p: &Value) -> Result<Value> {
     let standard = standard_of(s, component);
     let pick = picked.as_ref().map(|p| p.pick).or(request.pick);
     let feature = match pick.ok_or_else(|| bad(CHOICES, "give `pick` (surface or size), or `plane` and `controls`"))? {
-        PickKind::Surface => Feature::Surface,
-        PickKind::Size => Feature::DerivedFeatureOfSize,
+        ModelPickKind::Surface => Feature::Surface,
+        ModelPickKind::Size => Feature::DerivedFeatureOfSize,
     };
     let found = choices(standard, feature, request.characteristic.0);
     let name = |c: Characteristic| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
@@ -731,7 +731,7 @@ fn choice(name: String, refused: Option<String>, verdict: Verdict) -> ModelChoic
 /// names (`named`), or could name.
 struct Picked {
     component: u64,
-    pick: PickKind,
+    pick: ModelPickKind,
     on: Element,
     datums: Vec<Datum>,
     named: bool,
@@ -750,7 +750,7 @@ fn picked(s: &Session, request: &ChoicesParams) -> Result<Option<Picked>> {
     }
     // A point is picked where the part is shown, also after a move that isn't captured.
     let controls = read_controls(s, &s.placed_document(), &plane, controls, CHOICES)?;
-    let pick = if matches!(controls, ModelControls::Dimension { .. }) { PickKind::Size } else { PickKind::Surface };
+    let pick = if matches!(controls, ModelControls::Dimension { .. }) { ModelPickKind::Size } else { ModelPickKind::Surface };
     if request.pick.is_some_and(|p| p != pick) {
         return Err(bad(CHOICES, "`pick` isn't what `controls` names: leave it out"));
     }

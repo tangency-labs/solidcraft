@@ -36,6 +36,14 @@ The family and edition travel with each record; conversion is never automatic.
   convention, like the rest of this subset. A frame whose hole or boss is no
   longer whole keeps its box without a leader and needs attention; a rim that a
   later change splits into pieces is ambiguous until it is picked again.
+- A feature of size given by its diameter is recorded as such. Runout on it controls
+  the surface of revolution the diameter measures, with the rules it has on any
+  surface; every other characteristic controls its derived feature. On a drawing it is
+  a cylinder's or a circular edge's diameter dimension: the frame then only sits by
+  the dimension. Runout has no derived feature to control here, which leaves one
+  reading; whether each family places the frame there is not verified. A radius, a
+  length, a sphere's or a cone's size and a flat pattern's cut-out take no runout, and
+  neither does a model annotation's size dimension yet.
 - Width is supported for surfaces; diameter for derived straightness, orientation,
   position and ISO concentricity/coaxiality; spherical diameter only for position.
   Flatness and symmetry use width. The supported ISO concentricity/coaxiality

@@ -47,14 +47,14 @@ pub(crate) enum Kind {
     Datum,
 }
 
-/// What the tool picked: the view it is in, the `controls` the commands take, and whether it is a
-/// size dimension (a feature of size) or a surface, and a surface a rim or the wall of a whole round
-/// hole or boss (its axis for position or concentricity, #35507).
+/// What the tool picked: the view it is in, the `controls` the commands take, what it is to the
+/// grammar (a surface, a diameter dimension or another size dimension), and whether a surface is a rim
+/// or the wall of a whole round hole or boss (its axis for position or concentricity, #35507).
 #[derive(Clone, Debug, PartialEq)]
 struct Picked {
     view: u64,
     controls: Value,
-    size: bool,
+    feature: Feature,
     round: bool,
     /// Where the leader ends, on paper from the sheet's corner: where it was picked. None for a size
     /// dimension, which takes no leader.
@@ -70,8 +70,8 @@ pub struct Draft {
     /// Its view and what it controls: the record's when editing, until picked again.
     view: Option<u64>,
     picked: Option<Picked>,
-    /// Whether the pick is a size dimension, for the grammar: the record's when editing.
-    pub(crate) size: bool,
+    /// What the pick is to the grammar, a rim or wall as the surface it shows: the record's when editing.
+    feature: Feature,
     /// Whether the pick is a rim or the wall of a whole round hole or boss, whose axis a frame of
     /// position or concentricity controls ([`Draft::feature_for`]): the record's when editing.
     pub(crate) round: bool,
@@ -106,7 +106,7 @@ impl Draft {
             editing: None,
             view: None,
             picked: None,
-            size: false,
+            feature: Feature::Surface,
             round: false,
             surface_for: None,
             axis_lost: false,
@@ -135,12 +135,20 @@ impl Draft {
         !self.picking() && (self.moving || (self.editing.is_none() && self.at.is_none()))
     }
 
-    /// What a frame of `characteristic` controls with the pick: a size dimension's feature of size;
-    /// a whole round hole's or boss's axis for position or concentricity, unless saved as the surface
-    /// with that characteristic; else the surface it shows.
+    /// What a frame of `characteristic` controls with the pick: a size dimension's feature of size
+    /// ([`Feature::under`] says when that is a diameter's surface); a whole round hole's or boss's axis
+    /// for position or concentricity, unless saved as the surface with that characteristic; else the
+    /// surface it shows.
     fn feature_for(&self, characteristic: Characteristic) -> Feature {
         let axis = self.round && axis_takes(characteristic) && self.surface_for != Some(characteristic);
-        if self.size || axis { Feature::DerivedFeatureOfSize } else { Feature::Surface }
+        if axis { Feature::DerivedFeatureOfSize } else { self.feature }
+    }
+
+    /// Whether it controls (or, a datum, is) a surface rather than a feature of size: a runout frame
+    /// on a diameter dimension does.
+    fn controls_surface(&self) -> bool {
+        let feature = if self.kind == Kind::Frame { self.feature_for(self.characteristic).under(self.characteristic) } else { self.feature };
+        feature == Feature::Surface
     }
 
     /// The fields of a placed frame: its type, zone and datums.
@@ -203,6 +211,7 @@ fn reason(why: &str) -> String {
     let key = match why {
         "this characteristic requires a derived feature of size in the supported subset" => "ui.drawing_gdt.why_needs_size",
         "this characteristic controls a surface in the supported subset" => "ui.drawing_gdt.why_needs_surface",
+        gdt::RUNOUT_NEEDS_SURFACE => "ui.drawing_gdt.why_runout_needs_surface",
         "concentricity and symmetry are not supported by ASME Y14.5-2018" => "ui.drawing_gdt.why_iso_only",
         "form tolerances have no datum references" => "ui.drawing_gdt.why_form_no_datums",
         "this characteristic requires a datum reference" => "ui.drawing_gdt.why_needs_datum",
@@ -367,7 +376,7 @@ pub(super) fn start(app: &mut SolveApp, kind: Kind, editing: Option<u64>) {
                 x.controls.clone()
             }),
         };
-        draft.size = matches!(controls, Some(Controls::Dimension(_)));
+        draft.feature = controls.as_ref().map_or(Feature::Surface, |controls| d.controlled_feature(&controls.surface()));
         // A saved axis keeps it, whole or not (the frame's attention says when it isn't). A rim or
         // wall saved as a surface is one for a new characteristic that takes it (the edit reads the
         // pick again then), but not for the one it has: an older position frame on it is picked again.
@@ -402,13 +411,8 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, objects: &[Sheet
         if !solidcraft_engine::doc::drawing::gdt::is_size(&dimension.kind) {
             return Err(tr!("ui.drawing_gdt.not_size").to_owned());
         }
-        return Ok(Some(Picked {
-            view: dimension.view,
-            controls: json!({"dimension": ids::encode(hit.object)}),
-            size: true,
-            round: false,
-            end: None,
-        }));
+        let feature = d.controlled_feature(&Controls::Dimension(hit.object));
+        return Ok(Some(Picked { view: dimension.view, controls: json!({"dimension": ids::encode(hit.object)}), feature, round: false, end: None }));
     }
     let Some(hit) = drawing_scene::line_at(&mut app.session, sheet, point, band).map_err(|e| e.to_string())? else { return Ok(None) };
     let centre = app.session.drawing("drawing.inspect").ok().and_then(|d| d.view_centre(hit.view).ok()).unwrap_or(Vec2::ZERO);
@@ -420,7 +424,7 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, objects: &[Sheet
         }
     };
     let round = whole_round(app, &hit.source, &hit.body.body, &hit.body.path);
-    Ok(Some(Picked { view: hit.view, controls, size: false, round, end: Some(point) }))
+    Ok(Some(Picked { view: hit.view, controls, feature: Feature::Surface, round, end: Some(point) }))
 }
 
 /// Whether the line picked is a rim or the wall of a whole round hole or boss, as the frame commands
@@ -456,13 +460,14 @@ pub(crate) fn on_sheet(
                 match picked {
                     Ok(Some(picked)) => {
                         let fresh = draft.editing.is_none() && draft.picked.is_none();
-                        draft.size = picked.size;
+                        draft.feature = picked.feature;
                         draft.round = picked.round;
                         draft.surface_for = None;
                         draft.axis_lost = false;
                         draft.view = Some(picked.view);
                         if fresh && draft.kind == Kind::Frame {
-                            draft.characteristic = if picked.size { Characteristic::Position } else { Characteristic::Flatness };
+                            draft.characteristic =
+                                if picked.feature == Feature::Surface { Characteristic::Flatness } else { Characteristic::Position };
                         }
                         draft.picked = Some(picked);
                         draft.repick = false;
@@ -577,12 +582,13 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         } else if draft.placing() {
             tr!("ui.drawing_gdt.place")
-        } else if draft.size {
-            tr!("ui.drawing_gdt.controls_size")
-        } else if draft.kind == Kind::Frame && draft.round && draft.feature_for(draft.characteristic) == Feature::DerivedFeatureOfSize {
+        } else if draft.controls_surface() {
+            tr!("ui.drawing_gdt.controls_surface")
+        } else if draft.feature == Feature::Surface {
+            // A rim or wall that isn't controlled as a surface is its hole's or boss's axis.
             if draft.axis_lost { tr!("ui.drawing_gdt.controls_axis_lost") } else { tr!("ui.drawing_gdt.controls_axis") }
         } else {
-            tr!("ui.drawing_gdt.controls_surface")
+            tr!("ui.drawing_gdt.controls_size")
         };
         ui_kit::text(ui, step, ui_kit::Text::Note("drawing_gdt_step"));
         if !draft.picking() {
@@ -1057,7 +1063,7 @@ mod tests {
     fn a_new_frame_picks_then_places_then_fills_in() {
         let mut draft = Draft::new(Kind::Frame);
         assert!(draft.picking() && !draft.placing());
-        draft.picked = Some(Picked { view: 1, controls: json!({}), size: false, round: false, end: None });
+        draft.picked = Some(Picked { view: 1, controls: json!({}), feature: Feature::Surface, round: false, end: None });
         draft.view = Some(1);
         assert!(!draft.picking() && draft.placing());
         draft.at = Some([0.0, 0.0]);
@@ -1068,6 +1074,7 @@ mod tests {
 
     #[test]
     fn the_fields_make_the_frame_the_rules_take_or_say_why_not() {
+        crate::i18n::install();
         let mut draft = Draft::new(Kind::Frame);
         let standard = Standard::AsmeY14_5_2018;
         assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⏥ | 0.1");
@@ -1076,11 +1083,18 @@ mod tests {
         draft.tolerance = "0.05".into();
         draft.characteristic = Characteristic::Position;
         assert!(draft.frame(standard).is_err(), "position on a surface");
-        draft.size = true;
+        draft.feature = Feature::DerivedFeatureOfSize;
         draft.diameter = true;
         draft.material = Some(MaterialModifier::Maximum);
         draft.datums[0] = "A".into();
         assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⌖ | ⌀0.05Ⓜ | A");
+        assert!(!draft.controls_surface());
+        // Runout on a size that isn't a diameter says what to pick; on a diameter it controls the surface.
+        (draft.diameter, draft.material, draft.characteristic) = (false, None, Characteristic::TotalRunout);
+        assert!(draft.frame(standard).unwrap_err().contains("diameter dimension"));
+        draft.feature = Feature::DiameterOfSize;
+        assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⌰ | 0.05 | A");
+        assert!(draft.controls_surface());
     }
 
     /// #35507: a hole's rim or wall is its axis for position and concentricity, and the surface it
