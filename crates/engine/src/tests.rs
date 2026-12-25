@@ -1323,6 +1323,8 @@ fn a_construction_plane_on_the_cut_face_of_a_split_body_finds_its_half() {
     }
 }
 
+mod setback_corner_saved;
+
 /// A box touching a cylinder along the cylinder's seam: the seam is not an edge to blend, so the
 /// box's edge there is cut.
 #[test]
@@ -2567,6 +2569,7 @@ mod loft_ring;
 mod loft_round_rims_import_saved;
 mod loft_spacing;
 mod loose_hole_rim_join_refused_saved;
+mod lost_piece_beside_rounded_bore_saved;
 mod match_surface_gap_saved;
 mod midsurface_blend_pairs_saved;
 mod midsurface_stepped_wall_saved;
@@ -2581,6 +2584,7 @@ mod nudge_slivers;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
+mod offset_crease_at_a_corner_saved;
 mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
@@ -2593,6 +2597,7 @@ mod offset_part_turn_twice;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
+mod patch_crown_saved;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
 mod patch_round_holes;
@@ -2643,6 +2648,7 @@ mod steps_fixed_since_saved;
 mod stitch_mirrored_nose_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
+mod surface_pick_near_edge_end_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
@@ -4522,6 +4528,24 @@ fn step_insert_matrix_translation_follows_its_parameters() {
         assert!(e.contains(expected), "{e}");
         assert_eq!(d.doc, before);
     }
+    // The placement options of an importer plugin's files are refused, not ignored (T-5949).
+    for (key, value) in [("axis", json!([0, 0, 1])), ("angle", json!(30)), ("origin", json!([1, 2, 3]))] {
+        let e = d.execute("file.insert_step", &json!({"path": p.to_string_lossy(), key: value})).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}` places a file an importer plugin reads")), "{e}");
+        assert_eq!(d.doc, before);
+    }
+}
+
+/// A refused placement option leaves an open sketch as it was: the refusal comes before the session
+/// finishes the open edit for the command (T-5949).
+#[test]
+fn step_insert_refused_for_axis_leaves_the_open_sketch_open() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Open"}));
+    assert!(s.active_sketch.is_some());
+    let e = s.execute("file.insert_step", &json!({"path": "part.step", "axis": [0, 0, 1]})).unwrap_err().to_string();
+    assert!(e.contains("`axis` places a file an importer plugin reads"), "{e}");
+    assert!(s.active_sketch.is_some(), "the refusal finished the open sketch");
 }
 
 /// Shell an imported body; insert STEP into an existing design; extension case; bad files.
@@ -5572,6 +5596,49 @@ fn section_planes_flip_on_their_own() {
     assert!(hidden(&s, [10.0, 5.0, 10.0]) && !hidden(&s, [30.0, 5.0, 10.0]));
 }
 
+/// An open Section Analysis dialog's cut is the one its command makes, worked out on the model as
+/// it is shown: while results are out of date (a sketch being dragged), the command brings the
+/// model up to date first, and each step of the plane's drag evaluated the whole design again.
+#[test]
+fn a_section_preview_cuts_the_model_as_shown_and_evaluates_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 10}));
+    let on_show = s.section_state();
+    let changes = [
+        json!({"plane": "XZ", "offset": -15}),
+        json!({"plane": "XY", "at": 5, "add": true, "flip": true}),
+        json!({"plane": "XZ", "offset": -8, "replace": 1, "slice": 2}),
+        json!({"plane": "XZ", "replace": 9}),
+    ];
+    let expected: Vec<_> = changes
+        .iter()
+        .map(|p| {
+            let mut copy = s.scratch();
+            copy.set_section_state(on_show.clone());
+            let _ = copy.execute("inspect.section", p);
+            copy.section_state()
+        })
+        .collect();
+    assert_eq!(expected[3], on_show, "a plane the section does not have changes nothing");
+
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.drag", json!({"entity": format!("{line}.end"), "from": [40, 0], "to": [45, 3], "live": true}));
+    assert!(s.model.is_stale(), "a drag leaves the features after its sketch for later");
+    let mut command = s.scratch();
+    command.execute("inspect.section", &changes[0]).unwrap();
+    assert!(command.evaluations > 0, "the command evaluates the design first");
+    for (p, expected) in changes.iter().zip(&expected) {
+        assert_eq!(&s.section_preview(on_show.clone(), p), expected, "{p}");
+        assert_eq!(s.section_tried(&on_show, p).0.evaluations, 0, "{p}: nothing is evaluated");
+    }
+    assert!(s.model.is_stale() && s.section_state() == on_show, "the design and its section are left as they were");
+}
+
 /// Every change to a section is one undo step, undone and redone like any other, and none
 /// touches the design or marks it changed.
 #[test]
@@ -5772,6 +5839,84 @@ fn section_planes_hide_and_show() {
     run(&mut s, "inspect.section", json!({"hide": 1}));
     run(&mut s, "inspect.section", json!({"clear": true}));
     assert!(s.section.is_empty() && s.section_hidden.is_empty());
+}
+
+/// `inspect.section.measure` (#34014): a 60 x 40 x 25 block with a radius 8 hole along Z at
+/// (30, 20), cut at Z = 10, is 2400 - 64π in area and 200 + 16π round, centred on the hole. Cut at
+/// Y = 20, through the hole's axis, it is two 22 x 25 rectangles, centred at X = 11 and X = 49.
+#[test]
+fn a_section_is_measured_from_the_exact_faces_and_shows_nothing() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 20, 0], "radius": 8, "height": 25, "operation": "cut", "targets": ["Block"]}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Cube", "operation": "new_body"}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ"}));
+    let (shown, undo) = (s.section.clone(), s.undo.len());
+    let near = |v: &Value, want: f64| assert!((v.as_f64().unwrap() - want).abs() < 1e-6, "{v} is not {want}");
+    let at = |v: &Value, want: [f64; 3]| (0..3).for_each(|i| near(&v[i], want[i]));
+
+    let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": 10, "bodies": ["Block"]}));
+    let block = &r["bodies"][0];
+    near(&block["area_mm2"], 2400.0 - 64.0 * PI);
+    near(&block["perimeter_mm"], 200.0 + 16.0 * PI);
+    assert_eq!((block["region_count"].as_u64(), block["regions"][0]["holes"].as_u64()), (Some(1), Some(1)));
+    at(&block["regions"][0]["centroid"], [30.0, 20.0, 10.0]);
+
+    // the same plane given by a point and a normal that is not a unit one
+    let r = run(&mut s, "inspect.section.measure", json!({"plane": {"origin": [7, 3, 10], "normal": [0, 0, -4]}, "bodies": ["Block"]}));
+    near(&r["area_mm2"], 2400.0 - 64.0 * PI);
+
+    let r = run(&mut s, "inspect.section.measure", json!({"plane": "XZ", "at": 20}));
+    assert_eq!(r["bodies"].as_array().unwrap().len(), 1, "the plane misses the cube, which was not named");
+    let block = &r["bodies"][0];
+    assert_eq!(block["region_count"], 2);
+    let mut xs: Vec<f64> = Vec::new();
+    for region in block["regions"].as_array().unwrap() {
+        near(&region["area_mm2"], 550.0);
+        near(&region["perimeter_mm"], 94.0);
+        xs.push(region["centroid"][0].as_f64().unwrap());
+    }
+    xs.sort_by(f64::total_cmp);
+    assert!((xs[0] - 11.0).abs() < 1e-6 && (xs[1] - 49.0).abs() < 1e-6, "{xs:?}");
+    let r = run(&mut s, "inspect.section.measure", json!({"plane": "XZ", "at": 20, "bodies": ["Cube"]}));
+    assert_eq!((r["bodies"][0]["region_count"].as_u64(), r["area_mm2"].as_f64()), (Some(0), Some(0.0)), "a named body is listed though missed");
+
+    // every visible body the plane cuts, summed; a hidden one only by name
+    near(&run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": 5}))["area_mm2"], 2500.0 - 64.0 * PI);
+    run(&mut s, "browser.visibility", json!({"items": ["Cube"], "visible": false}));
+    near(&run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": 5}))["area_mm2"], 2400.0 - 64.0 * PI);
+    near(&run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": 5, "bodies": ["Cube"]}))["area_mm2"], 100.0);
+
+    for wrong in [
+        json!({}),
+        json!({"plane": "XY", "bodies": ["Nobody"]}),
+        json!({"plane": "XY", "at": 1, "offset": 1}),
+        json!({"plane": "XY", "at": [5]}),
+        json!({"plane": "XY", "offset": f64::MAX}),
+        json!({"plane": {"normal": [0, 0, 0]}}),
+        json!({"plane": {"origin": [0, 0, 0], "normal": [0, 0, 1]}, "at": 1}),
+    ] {
+        assert!(s.execute("inspect.section.measure", &wrong).is_err(), "{wrong}");
+    }
+    assert_eq!(s.section, shown, "the section on show stays");
+    assert_eq!(s.undo.len(), undo + 1, "only hiding the cube is an undo step");
+}
+
+/// A mesh body has no exact faces: `inspect.section.measure` names it as unmeasured rather than
+/// leaving it out unsaid.
+#[test]
+fn a_mesh_body_is_named_as_not_measured_in_a_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let stl = dir.path().join("tetra.stl");
+    let facet = |a: &str, b: &str, c: &str| format!("facet normal 0 0 0\nouter loop\nvertex {a}\nvertex {b}\nvertex {c}\nendloop\nendfacet\n");
+    let (o, x, y, z) = ("0 0 0", "10 0 0", "0 10 0", "0 0 10");
+    std::fs::write(&stl, format!("solid t\n{}{}{}{}endsolid t\n", facet(o, y, x), facet(o, x, z), facet(o, z, y), facet(x, y, z))).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": 2}));
+    assert_eq!((r["bodies"].as_array().unwrap().len(), r["unmeasured"].as_array().unwrap().len()), (0, 1));
+    assert!(r["unmeasured"][0]["reason"].as_str().unwrap().contains("mesh body"), "{r}");
 }
 
 /// A design keeps several named sections and switches between them; they are saved with the

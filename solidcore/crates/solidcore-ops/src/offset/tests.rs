@@ -18102,6 +18102,77 @@ fn a_tapered_extrusion_with_one_spline_wall_shells_open() {
     }
 }
 
+/// An L (40 by 40, arms 17, 12 high) with its six sides leaning in 1 degree from the bottom up
+/// and a round r 3 on the bottom edge that ends at the inner corner, shelled open at the top
+/// (#31615). On the inner corner's other side the offset round ends in an ellipse tangent to the
+/// cavity's floor. That ellipse and the side's bottom line stay within tolerance over 5 um: the
+/// merge took them for one edge there at some walls (0.9, 1.3, 2.499, 2.5, 2.85, 2.9, 2.95) and
+/// refused the shell, while 2.45, 2.501 and 3 built.
+///
+/// With s = tan 1 and h = 1 / cos 1, the section at height z of the body inset by t is a square
+/// of side 40 - 2 (s z + t h) less the notch, a square of side 23 at every z and t. The round
+/// takes a prism 23 long whose section is the corner outside a circle of radius r between lines
+/// 89 degrees apart, r^2 (tan(91 / 2) - 91 / 2). The cavity runs from z = t with radius 3 - t.
+#[test]
+fn a_drafted_l_with_a_round_ending_at_its_inner_corner_shells_at_every_wall() {
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+    const TAN: f64 = 0.017_455_064_928_217_585;
+    const SEC: f64 = 1.000_152_328_043_907_7;
+    const CORNER: f64 = 0.223_482_583_314_705_27;
+    let inset = |t: f64| {
+        let side = |z: f64| 40.0 - 2.0 * (TAN * z + SEC * t);
+        let (a, b) = (side(t), side(12.0));
+        (a * a * a - b * b * b) / (6.0 * TAN)
+            - 529.0 * (12.0 - t)
+            - 23.0 * (3.0 - t) * (3.0 - t) * CORNER
+    };
+    all_fixes();
+    for wall in [
+        0.9, 1.3, 2.45, 2.499, 2.5, 2.501, 2.75, 2.85, 2.9, 2.95, 3.0,
+    ] {
+        let b = less(
+            make_box([0.0; 3], [40.0, 40.0, 12.0]).unwrap(),
+            make_box([17.0, 17.0, -1.0], [30.0, 30.0, 14.0]).unwrap(),
+        );
+        let o = order(&b);
+        let sides: Vec<usize> = [
+            (0, 0.0),
+            (0, 17.0),
+            (0, 40.0),
+            (1, 0.0),
+            (1, 17.0),
+            (1, 40.0),
+        ]
+        .into_iter()
+        .map(|(axis, at)| {
+            face(&b, &o, |bx| {
+                let (lo, hi) = (bx.min().to_array(), bx.max().to_array());
+                (lo[axis] - at).abs() < 1e-6 && (hi[axis] - at).abs() < 1e-6
+            })
+        })
+        .collect();
+        super::draft(&b, &o, &sides, [0.0; 3], Z, Z, PI / 180.0).unwrap();
+        let bottom = edge_at(&b, [28.0, 17.0, 0.0]);
+        blend(&b, Blend::Round, &[bottom], &[3.0], &[], Corners::Filled).unwrap();
+        assert!(rel(volume(&b), inset(0.0)) < 1e-9, "{}", volume(&b));
+
+        let o = order(&b);
+        let open = face(&b, &o, |bx| (bx.min().z - 12.0).abs() < 1e-6);
+        if let Err(e) = shell(&b, &o, &[open], -wall) {
+            panic!("wall {wall}: {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "wall {wall}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "wall {wall}: {}", report.text);
+        let want = inset(0.0) - inset(wall);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "wall {wall}: {} {want}",
+            volume(&b)
+        );
+    }
+}
+
 /// #25015: a 0.48 cube on a 1000 x 200 plate turned 45 degrees about its vertical axis, its +X
 /// corner 0.00001 past the plate's +X edge, shelled closed at 0.24, half the cube's width. The
 /// issue's part is a 1000 x 200 x 1 plate split at z = 0.5, the upper part shelled; the same

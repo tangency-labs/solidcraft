@@ -288,6 +288,7 @@ const ANSWERING: &[&str] = &[
     "sweep",
     "sweep_placed",
     "project_curves",
+    "project_curves_with_turns",
     "project_curves_past_face",
     "face_section",
     "loft",
@@ -504,6 +505,7 @@ fn every_entry_point_answers() {
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
     says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+    says("project_curves_with_turns", a.project_curves_with_turns(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("project_curves_past_face", a.project_curves_past_face(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));
     let lifted: Vec<Curve> = (0..4)
