@@ -148,8 +148,8 @@ fn is_bare(surface: &Surface) -> bool {
 }
 
 /// `surface` offset by `signed` along its natural normal, where it is a torus held as a net, or a
-/// labelled ring torus whose tube reaches the axis by the move: the net of the torus of the new
-/// tube radius, on the same parameters. `None` for any other surface, for a tube left with no
+/// labelled torus or a revolution whose tube reaches the axis before the move or after it: the net
+/// of the torus of the new tube radius, on the same parameters. `None` for any other surface, for a tube left with no
 /// radius above `tolerance`, where a net reaches the axis, and where the result is not proved: the
 /// surface is then offset as before.
 ///
@@ -174,11 +174,16 @@ fn offset_net(
     signed: f64,
     tolerance: f64,
 ) -> Result<Option<Surface>> {
-    let labelled = matches!(surface.kind(), SurfaceKind::Torus(_)) && is_bare(surface);
-    let torus = if labelled {
-        AnalyticSupport::of(surface).map(|support| support.implicit())
-    } else {
-        torus_of_net(k, surface)?
+    if !is_bare(surface) {
+        return Ok(None);
+    }
+    let (torus, turned) = match surface.kind() {
+        SurfaceKind::Torus(_) => (
+            AnalyticSupport::of(surface).map(|support| support.implicit()),
+            true,
+        ),
+        SurfaceKind::SurfOfRevolution(_) => (recognised(k, surface)?.map(|(torus, _)| torus), true),
+        _ => (torus_of_net(k, surface)?, false),
     };
     let Some(tube) = torus.as_ref().and_then(Tube::of) else {
         return Ok(None);
@@ -201,8 +206,8 @@ fn offset_net(
         return Ok(None);
     }
     let moved = Tube { minor, ..tube };
-    // (a ring that stays one is offset exactly by its label)
-    if labelled && moved.is_ring() {
+    // (a ring that stays one is offset exactly by its label, or its circle by the revolution)
+    if turned && tube.is_ring() && moved.is_ring() {
         return Ok(None);
     }
     let Some(form) = as_b_spline(k, surface)? else {
