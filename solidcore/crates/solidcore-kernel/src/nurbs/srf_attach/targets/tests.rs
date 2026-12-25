@@ -759,6 +759,87 @@ fn a_free_end_leaves_square_with_a_joint_or_without() {
     }
 }
 
+/// Where the edge turns towards the sheet its rows are kept short of the turn's centre (module notes, A
+/// turn towards the sheet): a line running on into an arc of radius 1/4 on the plane z = 0, the free row
+/// 3 long. On the inside of the arc the row stands `order / 3` of its length out, on a first span of 1,
+/// and keeps a third of the edge's spacing where that is 1/6: at the arc's end exactly, along it to
+/// [`OFF`] (a tenth more between the places read), and a sixteenth of the row's length or less further
+/// out beside the line. On the outside of the arc, and beside an arc of a hundredth of a radian, it is 3
+/// long everywhere. A scaled copy has the same rows, scaled.
+#[test]
+fn a_row_stops_short_of_the_centre_the_edge_turns_about() {
+    let radius = 0.25;
+    let rows = |k: f64, turn: f64, sense: Sense, order: usize| {
+        let (sin, cos) = det::sin_cos(turn);
+        let half = det::cos(0.5 * turn);
+        let way = radius * det::sin_cos(0.5 * turn).0 / half;
+        let at = |x: f64, y: f64, w: f64| CPoint::new(k * x * w, k * y * w, 0.0, w);
+        let arc = Curve::new(
+            vec![
+                at(0.0, 0.0, 1.0),
+                at(way, 0.0, half),
+                at(radius * sin, radius * (1.0 - cos), 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let straight = line(Vec3::new(-k, 0.0, 0.0), Vec3::ZERO);
+        let fields = [&straight, &arc].map(|e| plane(e, Vec3::Z, sense, 2).unwrap());
+        let row = Vec3::Z * (3.0 * k);
+        let lines = [0.5, 1.0, 1.5];
+        let side = SideInput {
+            pieces: &[piece(&fields[0], [0.0, 1.0]), piece(&fields[1], [1.0, 2.0])],
+            order,
+            vertices: &[vertex(row); 3],
+            corners: [false, false],
+            lines: &lines,
+        };
+        let mut plan = side_plan(&side, None).unwrap();
+        plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+        side_rows(&plan, [None, None], None).unwrap().pieces
+    };
+    let near = |x: f64, want: f64| (x - want).abs() <= 1e-9 * want;
+    for order in [1, 2] {
+        let out = order as f64 / 3.0;
+        let mut inside = 0;
+        for sense in [Sense::Natural, Sense::Reversed] {
+            let made = rows(1.0, 1.0, sense, order);
+            let towards = cross(&made[0], 0.5).y > 0.0;
+            inside += usize::from(towards);
+            let end = cross(&made[1], 2.0).length();
+            let want = if towards { radius / 1.5 / out } else { 3.0 };
+            assert!(near(end, want), "G{order}: {end} at the end, not {want}");
+            for i in 0..=100 {
+                let t = f64::from(i) / 100.0;
+                let [before, after] = [0, 1].map(|j| cross(&made[j], j as f64 + t).length());
+                if towards {
+                    let room = radius / 1.5 + 3.0 * out / 16.0;
+                    assert!(out * after <= 1.06 * room, "G{order}: {after} at {t}");
+                    assert!(
+                        out * before <= 1.06 * (room + 1.0 - t),
+                        "G{order}: {before} at {t}"
+                    );
+                } else {
+                    assert!(near(before, 3.0) && near(after, 3.0), "G{order} at {t}");
+                }
+                let slight = cross(&rows(1.0, 0.01, sense, order)[1], 1.0 + t).length();
+                assert!(near(slight, 3.0), "G{order}: {slight} beside a slight turn");
+            }
+            for k in [0.1, 1000.0] {
+                for (p, q) in made.iter().zip(&rows(k, 1.0, sense, order)) {
+                    for i in 0..=20 {
+                        let u = p.range[0] + f64::from(i) / 20.0;
+                        let (a, b) = (cross(p, u) * k, cross(q, u));
+                        assert!((a - b).length() <= 1e-9 * k, "G{order}, size {k} at {u}");
+                    }
+                }
+            }
+        }
+        assert_eq!(inside, 1, "G{order}: one side of the arc is its inside");
+    }
+}
+
 /// What a vertex brings does not see the joints of the curve beside it (module notes, Cuts): two
 /// lines along x meeting at the origin, their neighbours' planes a tenth of a radian apart, so the
 /// vertex has a residual in `T_1`, and at G2 a `δ` and a residual in `T_2`, all to be brought to 0.

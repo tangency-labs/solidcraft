@@ -3957,6 +3957,47 @@ fn a_sheet_beside_a_flat_face_does_not_fold_where_the_edges_speed_changes() {
     }
 }
 
+/// A plate's straight side that runs on into a small arc of 45 degrees towards the sheet, its radius 1 or
+/// 2% of the side: a sheet in the plate's plane attached to both lies one way up everywhere, at 3 to 8
+/// spans, and its scaled copies too, and it is one body that passes the check. Its first rows are longer
+/// than the arc's radius where nothing keeps them short of it: they crossed there, and the
+/// sheet was turned over.
+#[test]
+fn a_sheet_beside_a_small_arc_that_turns_towards_it_does_not_fold() {
+    crate::test_corpus::rig_fixes();
+    for r in [0.01, 0.02] {
+        // the arc as one cubic: its handles are 4/3 tan(turn / 4) of the radius
+        let (s, c) = det::sin_cos(PI / 4.0);
+        let (q, p) = det::sin_cos(PI / 16.0);
+        let h = 4.0 / 3.0 * q / p * r;
+        let joint = 1.0 - r * s;
+        let end = [1.0, r * (c - 1.0)];
+        let points = [
+            [0.0, 0.0],
+            [joint / 3.0, 0.0],
+            [joint / 1.5, 0.0],
+            [joint, 0.0],
+            [joint + h, 0.0],
+            [end[0] - h * c, end[1] + h * s],
+            end,
+        ];
+        for order in [1, 2] {
+            for (k, spans) in [(1.0, 3), (1.0, 5), (1.0, 8), (0.1, 4), (1000.0, 4)] {
+                let name = format!("radius {r}, G{order}, {spans} spans, size {k}");
+                let (sheet, over) = turned_over_beside_a_plate(&points, k, spans, order);
+                assert_eq!(over, 0, "{name}: points turned over");
+                let seam = &sheet.seams[0];
+                assert!(seam.gap < 1e-9 * k.max(1.0), "{name}: gap {}", seam.gap);
+                assert!(seam.angle < 1e-6, "{name}: angle {}", seam.angle);
+                let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
+                let body = Body::from_record(&rec, false).unwrap().0;
+                let check = body.check(crate::check::CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "{name}: {check}");
+            }
+        }
+    }
+}
+
 /// Two places that are one point, or lie closer than any span of the grid is meant to be, reach the
 /// sheet as one place, at every size of the part and wherever it stands. A chain's vertex between
 /// two lines or a line and an arc, and the smooth knot of a spline edge, lie on the middle line of
