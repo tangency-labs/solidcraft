@@ -105,6 +105,70 @@ const OP_FILL: &str = "nurbs::srf_adv::p6::fill_n_sided_hole";
 /// Upstream `MAXPTS` of `N_CreateSweepScale`: the most polyline segments per
 /// trajectory piece.
 const MAXPTS: usize = 1000;
+/// Largest chord-length ratio allowed between adjacent intervals on a curved sweep piece
+/// before the longer interval is subdivided. Normal binary Bezier subdivision transitions
+/// stay around 2:1; larger jumps (such as a nearly straight stretch left between tight bends)
+/// cause C2 cubic skinning to bow far off the trajectory (tangency-labs/solidcraft#36175).
+const MAX_CHORD_RATIO: f64 = 3.0;
+/// Maximum grading passes for [`grade_curved_params`].
+const MAX_GRADE_PASSES: usize = 20;
+/// Station cap for [`grade_curved_params`].
+const MAX_GRADED_PTS: usize = MAXPTS * 2;
+
+/// Subdivides overly long intervals in a curved trajectory piece's sample parameters so
+/// neighbouring chord lengths stay graded before C2 cubic skinning.
+fn grade_curved_params(seg: &Curve, mut pars: Vec<f64>, tol: f64) -> Result<Vec<f64>> {
+    if pars.len() < 3 {
+        return Ok(pars);
+    }
+    let min_ref = tol.max(MODEL_TOL) * 10.0;
+    for _ in 0..MAX_GRADE_PASSES {
+        let mut pts = Vec::new();
+        for &t in &pars {
+            pts.push(seg.eval(t, Side::Left)?);
+        }
+        let mut chords = Vec::new();
+        for pair in pts.windows(2) {
+            if let [a, b] = *pair {
+                chords.push((b - a).length());
+            }
+        }
+        let mut next = Vec::new();
+        if let Some(&first) = pars.first() {
+            next.push(first);
+        }
+        let mut split_any = false;
+        for (idx, (&chord, pair)) in chords.iter().zip(pars.windows(2)).enumerate() {
+            let [t0, t1] = *pair else {
+                continue;
+            };
+            let left = idx.checked_sub(1).and_then(|j| chords.get(j).copied());
+            let right = chords.get(idx + 1).copied();
+            let adj = match (left, right) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            if let Some(adj) = adj {
+                let limit = MAX_CHORD_RATIO * adj.max(min_ref);
+                let remaining = pars.len().saturating_sub(idx + 1);
+                if chord > limit && next.len() + 1 + remaining <= MAX_GRADED_PTS {
+                    let mid = 0.5 * (t0 + t1);
+                    if mid > t0 && mid < t1 {
+                        next.push(mid);
+                        split_any = true;
+                    }
+                }
+            }
+            next.push(t1);
+        }
+        pars = next;
+        if !split_any {
+            break;
+        }
+    }
+    Ok(pars)
+}
 /// Not upstream: the least sine of the angle between an upright sweep's trajectory and its up
 /// direction (the controlled sweep's convention, `sweep::stations`' `min_across`).
 pub const MIN_UP_ACROSS: f64 = 1e-3;
@@ -549,7 +613,7 @@ fn sweep_scale(
     // Trajectory parameters where the sections are placed.
     let tol = 0.5 * e;
     let mut seg_pars: Vec<Vec<f64>> = Vec::with_capacity(segs.len());
-    for seg in &segs {
+    for (ii, seg) in segs.iter().enumerate() {
         let mut d1 = tol;
         let temp = loop {
             let pl = seg.approx_with_polyline(d1, ToleranceKind::Absolute)?;
@@ -557,6 +621,11 @@ fn sweep_scale(
                 break pl.params;
             }
             d1 *= 10.0;
+        };
+        let temp = if rf(&seg_pbnds, ii, OP)?.linear {
+            temp
+        } else {
+            grade_curved_params(seg, temp, tol)?
         };
         let kk = temp.len().checked_sub(1).ok_or_else(|| oob(OP))?;
 
@@ -2013,6 +2082,102 @@ mod tests {
             r,
             Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::BentLinearTrajectory))
         ));
+    }
+
+    #[test]
+    fn sweep_scale_grades_long_span_between_tight_bends() {
+        // Two r = 3.8 quarter-circle cubic bends flanking a 30 mm span bowed by 2e-6 mm
+        // (curved beyond MODEL_TOL so linear_segs keeps all three in one curved piece).
+        let r = 3.8_f64;
+        let k = r * 4.0 * (2.0_f64.sqrt() - 1.0) / 3.0;
+        let pts = [
+            [0.0, -3.8, 0.0],
+            [k, -3.8, 0.0],
+            [3.8, -k, 0.0],
+            [3.8, 0.0, 0.0],
+            [3.8 - 2e-6, 10.0, 0.0],
+            [3.8 - 2e-6, 20.0, 0.0],
+            [3.8, 30.0, 0.0],
+            [3.8, 30.0 + k, 0.0],
+            [k, 33.8, 0.0],
+            [0.0, 33.8, 0.0],
+        ];
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+        ];
+        let traj = crv(&pts, 3, knots);
+        // A vertical line segment at the trajectory origin (x = 0, y = 0, z in [0, 4]).
+        let prof = crv(
+            &[[0.0, 0.0, 0.0], [0.0, 0.0, 4.0]],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        let s = create_sweep_scale(
+            &traj,
+            &prof,
+            Vec3::Z,
+            &SweepScaleOptions {
+                deg: 3,
+                dir: Direction::U,
+                e: 1e-6,
+                ..SweepScaleOptions::default()
+            },
+        )
+        .unwrap();
+        let (u0, u1) = (s.u_knots()[0], *s.u_knots().last().unwrap());
+        // Sample along the v = 0 boundary (which traces the trajectory itself) and verify
+        // the middle of the 30 mm side stays near x = 3.8 instead of bowing > 10 mm inward.
+        let mut max_mid_err = 0.0_f64;
+        for i in 0..=64 {
+            let u = u0 + (u1 - u0) * (f64::from(i) / 64.0);
+            let p = s.eval(u, 0.0, Side::Left, Side::Left).unwrap();
+            if p.y > 5.0 && p.y < 25.0 {
+                max_mid_err = max_mid_err.max((p.x - 3.8).abs());
+            }
+        }
+        assert!(
+            max_mid_err < 1e-3,
+            "swept surface bowed off the 30 mm straight span by {max_mid_err} mm"
+        );
+    }
+
+    #[test]
+    fn grade_curved_params_respects_max_graded_pts_cap() {
+        // Gentle curved span with many alternating short and long parameter intervals
+        // near `MAX_GRADED_PTS`: splits must stop before the remaining unprocessed
+        // endpoints would push the total station count past `MAX_GRADED_PTS`.
+        let seg = crv(
+            &[
+                [0.0, 0.0, 0.0],
+                [30.0, 2.0, 0.0],
+                [70.0, 2.0, 0.0],
+                [100.0, 0.0, 0.0],
+            ],
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        let initial_len = MAX_GRADED_PTS - 8;
+        let mut raw = Vec::new();
+        let mut acc = 0.0_f64;
+        raw.push(0.0);
+        for i in 0..(initial_len - 1) {
+            acc += if i % 2 == 0 { 1.0 } else { 10.0 };
+            raw.push(acc);
+        }
+        let pars: Vec<f64> = raw.into_iter().map(|v| v / acc).collect();
+        let graded = grade_curved_params(&seg, pars.clone(), 1e-3).unwrap();
+        assert!(
+            graded.len() <= MAX_GRADED_PTS,
+            "graded stations {} exceeded MAX_GRADED_PTS ({MAX_GRADED_PTS})",
+            graded.len()
+        );
+        assert!(graded.windows(2).all(|w| w[0] < w[1]));
+        for &orig in &pars {
+            assert!(
+                graded.iter().any(|&t| (t - orig).abs() < 1e-14),
+                "lost original parameter {orig}"
+            );
+        }
     }
 
     fn triangle() -> Vec<Curve> {

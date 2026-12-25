@@ -21,7 +21,10 @@
 //!   (`f64::sqrt`, `det::sin`), or the kernel's `DetMath` method of that name (`t.det_sin()`), when its receiver or an argument reads a coordinate or a vector op;
 //! - solves: `.solve(..)`;
 //! - mesh queries: `.raycast(..)`, `.tangent_chain(..)`, the `.triangles` field and
-//!   `closest_on_triangle(..)`.
+//!   `closest_on_triangle(..)`. Handing the whole triangle array on is no query and does not count:
+//!   `Arc::ptr_eq(&a.triangles, &b.triangles)`, `a.triangles = ..`, and `a.triangles.clone()` stored
+//!   as it is in a field (`b.triangles = a.triangles.clone()`, `Mesh { triangles: a.triangles.clone() }`).
+//!   A clone put anywhere else can be walked, and counts.
 //!
 //! It is by name, not by type: a method with one of those names counts whoever defines it, and a
 //! coordinate is any field named `x`, `y` or `z`. Index and tuple components (`p[0]`, `p.0`) are
@@ -217,6 +220,30 @@ fn reads_coordinates(e: &syn::Expr) -> bool {
 const USAGE: &str = "usage: cargo xtask app-geometry [--print] [--base REF]";
 
 /// `--print`, and the `--base` given.
+/// The `x` of `x.triangles`, when `e` is that field itself, borrowed or not.
+fn triangles_of(e: &syn::Expr) -> Option<&syn::Expr> {
+    match e {
+        syn::Expr::Reference(r) => triangles_of(&r.expr),
+        syn::Expr::Paren(p) => triangles_of(&p.expr),
+        syn::Expr::Field(f) if matches!(&f.member, syn::Member::Named(name) if name == "triangles") => Some(&f.base),
+        _ => None,
+    }
+}
+
+/// The `x` of `x.triangles.clone()`, when `e` is that call itself.
+fn triangles_clone_of(e: &syn::Expr) -> Option<&syn::Expr> {
+    match e {
+        syn::Expr::MethodCall(m) if m.method == "clone" && m.args.is_empty() => triangles_of(&m.receiver),
+        _ => None,
+    }
+}
+
+/// Whether `path` is `Arc::ptr_eq` or `Rc::ptr_eq`, however it is reached.
+fn is_ptr_eq(path: &syn::Path) -> bool {
+    let mut last = path.segments.iter().rev();
+    last.next().is_some_and(|s| s.ident == "ptr_eq") && last.next().is_some_and(|s| s.ident == "Arc" || s.ident == "Rc")
+}
+
 fn parse(args: &[&str]) -> Result<(bool, Option<String>), String> {
     let (mut print, mut base) = (false, None);
     let mut it = args.iter();
@@ -632,7 +659,22 @@ impl<'ast> Visit<'ast> for Finder {
         visit::visit_expr_method_call(self, e);
     }
 
+    fn visit_expr_assign(&mut self, e: &'ast syn::ExprAssign) {
+        self.visit_expr(triangles_of(&e.left).unwrap_or(&e.left));
+        self.visit_expr(triangles_clone_of(&e.right).unwrap_or(&e.right));
+    }
+
+    fn visit_field_value(&mut self, v: &'ast syn::FieldValue) {
+        self.visit_expr(triangles_clone_of(&v.expr).unwrap_or(&v.expr));
+    }
+
     fn visit_expr_call(&mut self, e: &'ast syn::ExprCall) {
+        if matches!(e.func.as_ref(), syn::Expr::Path(p) if is_ptr_eq(&p.path)) {
+            for arg in &e.args {
+                self.visit_expr(triangles_of(arg).unwrap_or(arg));
+            }
+            return;
+        }
         if let syn::Expr::Path(p) = e.func.as_ref()
             && let Some(last) = p.path.segments.last()
         {
@@ -935,6 +977,38 @@ mod tests {
         assert_eq!(s["Rig::nested"], ops(&[("magnitude", 1)]), "a nested fn counts toward its parent");
         assert_eq!(s["tilt"], ops(&[("acos", 1), ("dot", 1)]), "acos of a dot is on coordinates");
         assert!(sites("invalid Rust {{").is_err(), "unparseable source fails closed");
+    }
+
+    /// Comparing, sharing and setting the whole triangle array is no mesh query; reading it is.
+    #[test]
+    fn a_triangle_array_handed_on_whole_does_not_count() {
+        let s = sites(
+            r#"
+            fn same(a: &Mesh, b: &Mesh) -> bool { Arc::ptr_eq(&a.triangles, &b.triangles) && std::sync::Arc::ptr_eq(&(a.triangles), &b.triangles) }
+            fn share(a: &mut Mesh, b: &Mesh) { a.triangles = b.triangles.clone(); }
+            fn built(m: &Mesh) -> Mesh { Mesh { triangles: m.triangles.clone(), ..Mesh::default() } }
+            fn set(m: &mut Mesh, t: Arc<[u32]>) { m.triangles = t; }
+            fn counted(m: &Mesh) -> usize { m.triangles.len() }
+            fn walked(m: &Mesh) -> u32 { m.triangles.clone().iter().sum() }
+            fn cut(all: &[T], r: &Region) -> usize { all[r.triangles.clone()].len() }
+            fn local(m: &Mesh) -> u32 { let t = m.triangles.clone(); t[0] }
+            fn one(m: &mut Mesh) { m.triangles[0] = 1; }
+            fn grown(m: &mut Mesh, n: usize) { m.triangles = m.triangles.repeat(n); }
+            fn equal(a: &Mesh, b: &Mesh) -> bool { a.triangles == b.triangles }
+            fn near(a: &Mesh, b: &Mesh) -> bool { Arc::ptr_eq(&pick(a.triangles.len()), &b.triangles) }
+            fn other(a: &Mesh, b: &Mesh) -> bool { mine::ptr_eq(&a.triangles, &b.triangles) }
+            fn based(a: &mut Mesh, p: V, q: V) { at(p.dot(q)).triangles = a.held(p.distance(q)).triangles.clone(); }
+            "#,
+        )
+        .unwrap();
+        for free in ["same", "share", "built", "set"] {
+            assert!(!s.contains_key(free), "{free}: {:?}", s[free]);
+        }
+        for (reads, n) in [("counted", 1), ("walked", 1), ("cut", 1), ("local", 1), ("one", 1), ("grown", 1), ("equal", 2), ("near", 1), ("other", 2)]
+        {
+            assert_eq!(s.get(reads), Some(&ops(&[("triangles", n)])), "{reads}");
+        }
+        assert_eq!(s["based"], ops(&[("distance", 1), ("dot", 1)]), "what the array is taken from still counts");
     }
 
     #[test]

@@ -74,6 +74,7 @@ fn act(app: &mut SolveApp, sketch: u64, occurrence: Option<(u64, &[u64])>, patte
         }
     } else if clicked {
         let items = if app.session.active_sketch == Some(sketch) { pattern.copies } else { vec![Sel::Feature { id: sketch }] };
+        crate::browser::let_go_of_picks(app);
         let _ = app.run("select.set", json!({"items":items}));
     }
 }

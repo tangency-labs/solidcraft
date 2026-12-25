@@ -572,6 +572,26 @@ fn apply_commits_once_keeps_values_and_waits_for_new_selection_ok_closes() {
     }
 }
 
+/// OK in the Offset dialog follows the drawing line type, as the command does (#37055): construction
+/// curves in Construction mode, normal ones in Normal mode and in Centerline mode.
+#[test]
+fn ok_in_the_offset_dialog_follows_construction_mode() {
+    for (mode, construction) in [(1, true), (0, false), (2, false)] {
+        let mut h = fixture();
+        crate::sketch_palette::set_mode(&mut h.app, mode);
+        let sketch = |h: &Harness| h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().clone();
+        let before = sketch(&h).curves.len();
+        h.app.dialog = Some(picked(&h, "sketch.offset"));
+        h.settle();
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "mode {mode}: {:?}", h.app.status);
+        let made = sketch(&h).curves.split_off(before);
+        assert!(!made.is_empty() && made.iter().all(|c| c.construction == construction), "mode {mode}: {made:?}");
+        crate::sketch_palette::set_mode(&mut h.app, 0);
+    }
+}
+
 /// Interface › Dialog buttons › Top (#6708): Apply sits between Cancel and OK in the header row
 /// and still commits once, keeping the dialog open.
 #[test]

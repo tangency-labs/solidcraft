@@ -27,13 +27,13 @@ use range_track::{Part, Track, range_track};
 /// Filters the GPU applies; the others are kept but not drawn.
 pub const DRAWN_FILTERS: usize = solidcraft_viewport_gpu::view::FILTERS;
 
-/// The Edit Point Cloud card: the cloud, the undo depth when it opened, what it worked out once
+/// The Edit Point Cloud card: the cloud, where the undo history was when it opened, what it worked out once
 /// for the cloud's data (the automatic height range, the number of dots), its tracks' bars, and
 /// a filter playing.
 #[derive(Clone, Debug)]
 pub struct CloudPanel {
     pub cloud: ObjectId,
-    pub(crate) depth: usize,
+    pub(crate) start: crate::undo_merge::GestureStart,
     auto: Option<(usize, [u64; 16], Option<[f64; 2]>)>,
     dots: Option<([usize; 3], usize)>,
     tracks: Tracks,
@@ -101,7 +101,14 @@ impl Play {
 
 impl CloudPanel {
     pub fn new(app: &SolveApp, cloud: ObjectId) -> Self {
-        CloudPanel { cloud, depth: app.session.undo.len(), auto: None, dots: None, tracks: Tracks::default(), play: None }
+        CloudPanel {
+            cloud,
+            start: crate::undo_merge::GestureStart::of(&app.session.undo),
+            auto: None,
+            dots: None,
+            tracks: Tracks::default(),
+            play: None,
+        }
     }
     /// The cloud's automatic height range, worked out again only when its points or placement
     /// change.
@@ -575,14 +582,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     if reload {
         crate::network_prompt::reload_cloud(app, c.id, &c.source);
     }
-    if let Some(p) = edit
-        && app.run("pointcloud.edit", p).is_ok()
-    {
-        // One undo step for the whole edit.
-        if app.session.undo.len() > m.depth + 1 {
-            let keep = app.session.undo.get(m.depth).cloned();
-            app.session.undo.truncate(m.depth);
-            app.session.undo.extend(keep);
+    if let Some(p) = edit {
+        m.start.follow_undo(&app.session.undo);
+        if app.run("pointcloud.edit", p).is_ok() {
+            // One undo step for the whole edit.
+            m.start.fold(&mut app.session.undo);
         }
     }
     app.tree.cloud_panel = if closed || action == ui_kit::Action::Cancel { None } else { Some(m) };
@@ -669,6 +673,49 @@ mod tests {
         assert!(card.play.is_none() && card.playing(id, 0).is_none(), "the layer filter took its place");
         assert_eq!(h.app.session.doc.point_clouds[0].filters[0].range(), Some([0.0, 2.0]));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #37132: a drag on a filter's track is one undo step, also once the undo history is full and
+    /// no longer grows.
+    #[test]
+    fn a_drag_on_a_filter_track_is_one_undo_step_with_any_history() {
+        for full in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            let dir = std::env::temp_dir().join(format!("solidcraft-browser-track-undo-{full}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = layered_segments(&dir);
+            let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
+            h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "t", "range": [2.0, 5.0]}]})).unwrap();
+            if full {
+                h.fill_undo_history();
+            }
+            h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
+            let key = super::filter_key(id, 0);
+            let mut bars = None;
+            for _ in 0..200 {
+                h.frames(1);
+                bars = crate::scenario::rect_of(&format!("range_track:{key}:bars"));
+                if bars.is_some() && h.app.tree.cloud_panel.as_ref().is_some_and(|m| m.tracks.answered(&key)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            h.frames(2);
+            let r = bars.expect("the track is drawn");
+            let range = |h: &crate::scenario::Harness| h.app.session.doc.point_clouds[0].filters[0].range().unwrap();
+            let x = |t: f64| f64::from(r.left()) + t / 10.0 * f64::from(r.width());
+            let y = f64::from(r.center().y);
+            let last = h.app.session.undo.last().unwrap().doc.clone();
+            h.call("ui.drag", json!({"x0": x(5.0), "y0": y, "x1": x(8.5), "y1": y, "steps": 8}));
+            h.frames(2);
+            assert!((range(&h)[1] - 8.5).abs() < 0.1, "full {full}: the end was dragged: {:?}", range(&h));
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(range(&h), [2.0, 5.0], "full {full}: one undo takes back the whole drag");
+            let under = &h.app.session.undo.last().unwrap().doc;
+            assert!(std::sync::Arc::ptr_eq(under, &last), "full {full}: the step under the drag is the one made before it");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

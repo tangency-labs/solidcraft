@@ -448,7 +448,7 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   because not every such endpoint lists models (Qwen's has no model list). For these agents
   SolidCraft runs the conversation itself, with the same tools, limits and questions as for a
   coding agent, and no cap on model requests per message (Stop ends it). **Request timeout** is how long one model request may
-  take: 300 s by default, from 30 s to an hour. A slow local model (a large model on modest
+  take: 300 s by default, from 30 s to a day. A slow local model (a large model on modest
   hardware, or a long message with many tool results) may need more; raise it here or in the
   endpoint's entry under **Agents**, where a change applies from the next request. A request that
   runs out of time ends the message with the limit it hit and where to raise it. **Reasoning
@@ -598,6 +598,15 @@ load servers you configured for them:
   reading order, and under it each numbered group with the faces, edges, features and bodies in
   it; what **Attach selection** adds is listed apart, as not placed in the message.
   **Cancel**, or **OK** with nothing picked, adds nothing.
+- **Save notes:** off by default, and a choice of each design. Ticked, each message that changes
+  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and the
+  features and parameters the agent changed. The notes are saved in the design file, so whoever
+  gets the file gets them too. Unticking stops new notes and keeps the old ones. To take them out,
+  open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while the design
+  has some, with their number), and save the design. It undoes as one step. The version before a
+  save stays beside the design as its `.bak` file, which holds the notes until you save again. A
+  component saved to its own part file, and a package without history, take no notes along; a
+  package with history takes the design's own.
 
 ## Custom instructions
 
