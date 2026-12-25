@@ -3738,7 +3738,7 @@ impl FilletSession<'_> {
                     let blends: Option<Vec<FilletObject>> =
                         rounds.iter().map(|&i| solvers.get(i).copied()).collect();
                     let sized = match blends {
-                        Some(blends) => self.note_fits_of_blends_past(k, &blends, false)?,
+                        Some(blends) => self.note_fits_of_blends_past(k, &blends)?,
                         None => false,
                     };
                     if sized {

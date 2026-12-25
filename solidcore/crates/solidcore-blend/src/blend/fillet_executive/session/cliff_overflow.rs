@@ -189,23 +189,17 @@ impl FilletSession<'_> {
     /// which that size does not cure, #36093 review), or where a face beside the blend closes to
     /// a point, which no size cures ([`Self::narrowing_vertex`]).
     ///
-    /// Nor where those past their faces are of different sizes and `of_one_size` asks for one: the
-    /// size of one of them, taken, leaves the others past their faces, while blends of one size are
-    /// all within them at the least of theirs.
-    ///
     /// # Errors
     /// Those of the sizing.
     pub(super) fn note_fits_of_blends_past(
         &mut self,
         k: &mut Kernel,
         blends: &[FilletObject],
-        of_one_size: bool,
     ) -> Result<bool> {
         if self.narrowing_vertex().is_some() {
             return Ok(false);
         }
         let mut past = Vec::new();
-        let (mut least, mut most, mut within) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
         for &solver in blends {
             let Some(fit) = self
                 .objects
@@ -214,24 +208,33 @@ impl FilletSession<'_> {
                 return Ok(false);
             };
             let own = self.objects.creation_solver_fit(solver)?;
-            let Some(own) = own.filter(|own| own.is_past(fit.size, fit.kind)) else {
-                continue;
-            };
-            past.push((solver, fit));
-            if let Some([a, b]) = own.offsets {
-                let size = a.abs().max(b.abs());
-                (least, most) = (least.min(size), most.max(size));
-                within = within.max(own.tolerance);
+            if own.is_some_and(|own| own.is_past(fit.size, fit.kind)) {
+                past.push((solver, fit));
             }
-        }
-        if of_one_size && most - least > within {
-            return Ok(false);
         }
         for &(solver, fit) in &past {
             self.executive
                 .note_open_fit(&self.objects, true, fit.size, fit.kind, solver)?;
         }
         Ok(!past.is_empty())
+    }
+
+    /// Whether `blends` are of more than one size: their larger offsets apart by more than their
+    /// edges' tolerances.
+    ///
+    /// # Errors
+    /// Those of [`BrepCreationAccess::creation_solver_fit`].
+    fn sizes_differ(&self, blends: &[FilletObject]) -> Result<bool> {
+        let (mut least, mut most, mut within) = (f64::INFINITY, f64::NEG_INFINITY, 0.0);
+        for &solver in blends {
+            let Some(own) = self.objects.creation_solver_fit(solver)? else {
+                continue;
+            };
+            let Some([a, b]) = own.offsets else { continue };
+            let size = a.abs().max(b.abs());
+            (least, most, within) = (least.min(size), most.max(size), own.tolerance.max(within));
+        }
+        Ok(most - least > within)
     }
 
     /// Not the fork's (#10843): a cliff overflow whose trim at its creases failed (`trimmed`, any
@@ -243,8 +246,9 @@ impl FilletSession<'_> {
     /// of its own, and a corner the trim does not build, keep it. Pinned by `blend_room`'s
     /// `an_overflow_that_does_not_trim_names_where_it_stays_on_its_faces`.
     ///
-    /// The trim is one for all the blends and says of none that it failed there, so where those past
-    /// their faces are of different sizes it keeps its words. Pinned by `tangent_rollover`'s
+    /// The trim is one for all the blends and says of none that it failed there, so where they are of
+    /// different sizes it keeps its words: no size named for one of them is known to build beside the
+    /// others, and each may build alone. Pinned by `tangent_rollover`'s
     /// `a_trim_failure_on_no_edge_names_no_window_chamfer`.
     ///
     /// # Errors
@@ -266,7 +270,10 @@ impl FilletSession<'_> {
             return Err(failed);
         }
         let blends = self.executive.solvers.clone();
-        match self.note_fits_of_blends_past(k, &blends, true) {
+        match self
+            .sizes_differ(&blends)
+            .and_then(|differ| Ok(!differ && self.note_fits_of_blends_past(k, &blends)?))
+        {
             Ok(true) => {}
             Err(stopped) if stopped.is_unported_or_cancelled() => return Err(stopped),
             Ok(false) | Err(_) => return Err(failed),
