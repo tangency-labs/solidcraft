@@ -34,6 +34,8 @@ pub mod path;
 pub mod process;
 /// The stub build's exact record queries, each refused or answered with nothing.
 pub mod query;
+/// The stub build's distances with a side.
+mod side_distance;
 /// The stub build's checks of a feature's results: none left for later, a body's own refused.
 pub mod validation;
 

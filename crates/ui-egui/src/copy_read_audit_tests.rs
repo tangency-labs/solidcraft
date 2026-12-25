@@ -223,6 +223,25 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "{id} left the design as it was");
         assert_eq!(history, h.app.session.undo.len(), "{id}");
     }
+    // Compare Bodies' map is the window's to show, though a copy measures it (#40207).
+    let send = |h: &mut Harness, params: serde_json::Value| {
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "inspect.compare", "params": params}));
+        assert!(req.ticket.take() && h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "it left the window thread");
+        for _ in 0..3000 {
+            h.app.poll_control_jobs(&h.ctx);
+            if let Ok(reply) = reply.try_recv() {
+                assert_eq!(reply["ok"], true, "{reply}");
+                return reply["result"]["map"].clone();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("inspect.compare answered")
+    };
+    let map = send(&mut h, json!({"a": "A", "b": "A (2)", "map": {"only": true}}));
+    assert!(map["measured"].is_object() && map.get("measuring").is_none(), "measured on the copy: {map}");
+    let shown = h.app.session.distances_kept().expect("the window shows what the copy measured");
+    assert_eq!(serde_json::to_value(&shown.measured).unwrap(), map["measured"]);
+    assert!(send(&mut h, json!({"clear": true})).is_null() && h.app.session.distances_asked().is_none(), "turned off in the window");
     let (coloured, _reply) =
         ControlRequest::new("engine.execute", json!({"command": "inspect.compare", "params": {"a": "A", "b": "A (2)", "color": true}}));
     assert!(copy_read_for(&h.app.session, &coloured).is_none(), "colouring the faces is a change of the design: it runs here");

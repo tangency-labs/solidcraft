@@ -128,6 +128,7 @@ pub mod dialogs_weld;
 pub mod dim_view;
 #[cfg(test)]
 mod dimension_create_ui_tests;
+mod distance_map;
 #[cfg(test)]
 mod dock_dialog_ui_tests;
 pub mod documents;
@@ -1128,6 +1129,8 @@ pub struct SolveApp {
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
+    /// A Compare Bodies map measuring beside the window ([`distance_map`]).
+    pub(crate) distances_measuring: Option<distance_map::Measuring>,
     /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
     drawing_job: Option<drawing_jobs::Drawing>,
     /// Check Drawing checking beside the window ([`drawing_check_job`]).
@@ -1730,6 +1733,7 @@ impl SolveApp {
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
+            distances_measuring: None,
             drawing_job: None,
             drawing_check: None,
             drawing_check_dropped: None,
@@ -2615,7 +2619,10 @@ impl SolveApp {
         } else {
             // A reading of an agent's batch already answered on a copy takes that answer.
             let answered = match self.read_ahead_answer(id, &params) {
-                Some(reply) => Ok(reply),
+                Some(reply) => {
+                    control_job::shows_in_the_view(&mut self.session, id, &params);
+                    Ok(reply)
+                }
                 None => self.session.execute(id, &params).map_err(|e| e.to_string()),
             };
             answered.and_then(|reply| {
@@ -4712,6 +4719,13 @@ impl SolveApp {
             self.restore_command_tab();
             return;
         }
+        // Compare Bodies shows its colours; the rest of its reply is for a command.
+        if id == distance_map::COMMAND {
+            if distance_map::start(self).is_err() {
+                self.restore_command_tab();
+            }
+            return;
+        }
         // The command either runs or starts nothing: a refusal (a missing parameter, nothing to
         // work on) leaves the ribbon on the tab it was started from, as a disabled command does
         // (#10540).
@@ -5304,9 +5318,10 @@ impl SolveApp {
     }
 
     /// Is a body drawn in the view, and picked there? A shown body at 0% ([`Self::display_opacity`])
-    /// is neither, though the Browser shows it as shown.
+    /// is neither, though the Browser shows it as shown, nor is one that would cover the colours
+    /// of a body compared with it.
     pub(crate) fn body_drawn(&self, name: &str) -> bool {
-        self.body_visible(name) && self.display_opacity(name) > 0.0
+        self.body_visible(name) && self.display_opacity(name) > 0.0 && !self.session.under_distances(name)
     }
 
     /// Everything shown as selected, including the Assistant's temporary highlights.
@@ -6494,6 +6509,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        distance_map::tick(self, ctx);
         drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);

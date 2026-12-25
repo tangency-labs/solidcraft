@@ -55,7 +55,10 @@ pub(crate) struct OverhangPlate {
 impl Session {
     /// The requested surface shading with the current geometry it needs.
     pub fn analysis_mode(&self) -> Option<AnalysisMode> {
-        let mode = self.analysis?.mode();
+        let mode = match self.analysis? {
+            crate::SurfaceAnalysis::Distance { .. } => crate::SurfaceAnalysis::Distance { range: self.distance_range() }.mode(),
+            analysis => analysis.mode(),
+        };
         let AnalysisMode::Overhang { direction, angle, .. } = mode else { return Some(mode) };
         Some(AnalysisMode::Overhang { direction, angle, plate_level: self.overhang_plate_level(direction) })
     }
@@ -1444,12 +1447,14 @@ pub fn scene_with_motion_slots(
     Ok((scene, tracked))
 }
 
-/// The design's shown bodies in the order they become meshes in a model render.
+/// The design's shown bodies in the order they become meshes in a model render: without the one
+/// Compare Bodies' map measures to, which lies on the colours of the other
+/// ([`Session::under_distances`]).
 pub(crate) fn visible_body_meshes<'a>(
     s: &'a Session,
     state: &'a solidcraft_doc::ModelState,
 ) -> impl Iterator<Item = (usize, &'a solidcraft_doc::ModelBody)> {
-    state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
+    state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0 && !s.under_distances(&b.name))
 }
 
 fn build_scene(
@@ -1570,6 +1575,7 @@ fn build_scene(
     let visible: Vec<&solidcraft_doc::ModelBody> = visible_with_idx.iter().map(|(_, b)| *b).collect();
     warm_visible_meshes(&visible);
     for (body_idx, body) in visible_with_idx {
+        let distances = s.distances_on(&body.name);
         let motion_slot = if tracked_ok
             && let Some(path) = body_paths.as_ref().and_then(|bp| bp.get(body_idx))
             && !path.is_empty()
@@ -1604,8 +1610,9 @@ fn build_scene(
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         let color = if selected {
             p.body_selected
-        } else if s.surface_types {
-            // Surface Types: a plane keeps the stock grey, whatever look the body has.
+        } else if s.surface_types || distances.is_some() {
+            // Surface Types: a plane keeps the stock grey, whatever look the body has, and so
+            // does a part of a compared body with nothing opposite it.
             p.body
         } else if let Some([r, g, b]) = component_color(s, body.component) {
             Rgb(r, g, b)
@@ -1613,7 +1620,7 @@ fn build_scene(
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
         let mut all_faces_opaque: Option<bool> = None;
-        let face_colors = if selected || s.colored_components.is_some() {
+        let face_colors = if selected || s.colored_components.is_some() || distances.is_some() {
             Vec::new()
         } else if s.surface_types {
             // Surface Types: each face in its kind's colour, whatever look the design gives it.
@@ -1639,20 +1646,22 @@ fn build_scene(
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.
-        let finish = if selected || s.surface_types || s.colored_components.is_some() || component_color(s, body.component).is_some() {
-            None
-        } else {
-            let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
-            if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
-        };
+        let finish =
+            if selected || s.surface_types || distances.is_some() || s.colored_components.is_some() || component_color(s, body.component).is_some() {
+                None
+            } else {
+                let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
+                if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
+            };
         let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
         let thickness = matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
             .then(|| s.thickness_map(body))
             .flatten()
             .filter(|m| m.skipped.is_none() && std::ptr::eq(m.source_mesh.as_ptr(), Arc::as_ptr(&mesh)));
+        let compared = distances.as_ref().and_then(|m| Some((m.mesh.clone()?, Some(m.values.clone()))));
         let (drawn_mesh, values) = match thickness {
             Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
-            None => (Arc::clone(&mesh), None),
+            None => compared.unwrap_or_else(|| (Arc::clone(&mesh), None)),
         };
         sc.meshes.push(SceneMesh {
             mesh: drawn_mesh,

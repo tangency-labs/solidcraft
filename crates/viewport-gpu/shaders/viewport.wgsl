@@ -609,7 +609,10 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
             if (thickness_shaded(i)) {
                 return analysis(i, k);
             }
-        } else if (u.ana.x < 6.5 || overhanging(i)) {
+        } else if (u.ana.x < 6.5) {
+            // By distances alone (`ana.w`): a triangle without any keeps its body's own colour.
+            if (u.ana.x < 5.5 || u.ana.w < 0.5 || i.hv == 1u) { return analysis(i, k); }
+        } else if (overhanging(i)) {
             return analysis(i, k);
         }
     }

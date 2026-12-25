@@ -712,6 +712,7 @@ impl Session {
         renames: &std::collections::BTreeMap<String, String>,
     ) {
         self.rename_comb_bodies(renames);
+        self.distances.rename(renames);
         let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
         // The bodies Unisolate will hide again follow renames too (#8120).
         let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());

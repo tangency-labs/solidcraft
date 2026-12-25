@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use super::check::whole;
+use super::compare_map::{CompareMap, DistanceMap};
 
 /// Compare two bodies laid over each other, in world placement: measure both, sample each
 /// surface's distance to the other, and find, measure and (with `color`) colour the places where
@@ -48,6 +49,23 @@ pub struct CompareParams {
     /// budget, for bodies whose surfaces lie almost on each other.
     #[serde(default, deserialize_with = "measure_regions")]
     pub measure_regions: Option<bool>,
+    #[serde(default)]
+    pub map: Option<CompareMap>,
+    /// true turns the colours of `map` off and compares nothing (default false).
+    #[serde(default, deserialize_with = "clear")]
+    pub clear: Option<bool>,
+}
+
+/// The handler's message for a `clear` that is not a boolean.
+pub(crate) const CLEAR_MESSAGE: &str = "`clear` must be true or false";
+
+/// `clear`, as [`measure_regions`] reads its own.
+fn clear<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(CLEAR_MESSAGE))),
+    }
 }
 
 /// The handler's message for a `measure_regions` that is not a boolean.
@@ -184,6 +202,9 @@ pub struct Comparison {
     /// With `color`: how many faces were coloured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub colored_faces: Option<usize>,
+    /// With `map`: the distance from `a`'s surface to `b`, as the view colours it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map: Option<DistanceMap>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

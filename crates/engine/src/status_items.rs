@@ -74,6 +74,24 @@ pub enum StatusSetting {
         #[serde(default)]
         edge_margin_mm: f64,
     },
+    /// Compare Bodies' map: one body coloured by its distance to another.
+    Distance {
+        /// The body coloured.
+        body: String,
+        /// The body measured to.
+        to: String,
+        /// The distances the colours run between; `None` while they are fitted to a measurement
+        /// still under way.
+        range_mm: Option<[f64; 2]>,
+        /// Whether that range follows the largest distance measured.
+        fitted: bool,
+        /// The farthest that counts as opposite, if it has a limit.
+        within_mm: Option<f64>,
+        /// How far past a free edge of the other body a point still counts as opposite it.
+        tolerance_mm: f64,
+        /// How far apart the points measured are.
+        spacing_mm: f64,
+    },
     Continuity {
         /// Number of persistent seam records currently shaded.
         edge_count: usize,
@@ -244,6 +262,7 @@ impl Session {
                 SurfaceAnalysis::Thickness { min, max, method, focus, edge_margin } => {
                     ("inspect.thickness", StatusSetting::Thickness { min_mm: min, max_mm: max, method, focus, edge_margin_mm: edge_margin }, true)
                 }
+                SurfaceAnalysis::Distance { range } => ("inspect.compare", self.distance_setting(range), true),
             })
             .or_else(|| {
                 (self.single_surface_analysis && !self.continuity.is_empty()).then_some((
@@ -291,6 +310,20 @@ impl Session {
             }
         }
         items
+    }
+
+    /// The setting of a Compare Bodies map in `range`.
+    fn distance_setting(&self, range: Option<[f64; 2]>) -> StatusSetting {
+        let asked = self.distances_asked().cloned().unwrap_or_default();
+        StatusSetting::Distance {
+            body: asked.a,
+            to: asked.b,
+            range_mm: self.distance_range(),
+            fitted: range.is_none(),
+            within_mm: asked.within,
+            tolerance_mm: asked.tolerance,
+            spacing_mm: asked.spacing,
+        }
     }
 
     /// Most recently activated effect among the caller's currently presented slots.

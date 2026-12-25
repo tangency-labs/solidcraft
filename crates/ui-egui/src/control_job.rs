@@ -426,6 +426,15 @@ fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest
     copy_read_for(session, req).is_some() || (exports && exporting(req).is_some())
 }
 
+/// What a reading answered on a copy turns on in the view, turned on here: the view is the
+/// window's, and the copy goes once it has answered. That is Compare Bodies' map; everything the
+/// command replies is read on the copy, and the view is coloured by what it measures there.
+pub(crate) fn shows_in_the_view(session: &mut solidcraft_engine::Session, id: &str, params: &Value) {
+    if id == "inspect.compare" {
+        session.show_compare_map(params);
+    }
+}
+
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
@@ -2125,6 +2134,7 @@ impl SolveApp {
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        shows_in_the_view(&mut self.session, id, &params);
         let mut copy = copy_session_for_read(&self.session, id);
         if let Some(level) = level {
             copy.param_check = level;
@@ -3314,6 +3324,7 @@ fn answer_on_a_copy_for(
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+    shows_in_the_view(&mut slot.session, id, &params);
     let mut copy = copy_session_for_read(&slot.session, id);
     if let Some(level) = level {
         copy.param_check = level;

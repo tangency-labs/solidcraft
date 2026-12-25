@@ -534,6 +534,9 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
     let analysis = computed.analysis;
     let limits = computed.thickness_limits.clone();
+    if matches!(analysis, Some(crate::SurfaceAnalysis::Distance { .. })) {
+        live.adopt_distances(&computed);
+    }
     if changed_by(live, &computed) {
         live.accept_computed(computed)?;
         adopt_analysis(live, analysis, limits);

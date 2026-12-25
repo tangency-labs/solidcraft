@@ -134,6 +134,7 @@ pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
+pub use cmd::{DistanceJob, MapAsked, ShownDistances};
 pub use cmd::{use_step_import_store, wait_for_kept_designs};
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
@@ -2187,6 +2188,9 @@ pub struct Session {
     /// expressions (text), so they follow the parameters they name
     /// ([`Session::follow_thickness_limits`]); `None` for a number or no limit.
     pub(crate) thickness_limits: [Option<String>; 3],
+    /// The distances Compare Bodies colours a body by, as measured ([`Session::distances_on`]).
+    /// View state: not part of the design and not an undo step.
+    pub(crate) distances: cmd::compare_map::DistanceView,
     /// Oldest active slot first; replacing an effect retains its row position.
     status_order: Vec<status_items::StatusId>,
     /// Successful source activations, independently of row order and sharing policy.
@@ -2376,6 +2380,10 @@ pub enum SurfaceAnalysis {
         #[serde(default)]
         edge_margin: f64,
     },
+    /// Compare Bodies' map: one body coloured by its distance to another
+    /// ([`Session::distances_on`]), on the curvature colours' ramp from the `range`'s low end to
+    /// its high one (mm); no range: as far as the largest distance ([`Session::distance_range`]).
+    Distance { range: Option<[f64; 2]> },
 }
 
 /// One plane of a Section Analysis: what lies on its normal's side is hidden, whatever the other
@@ -2802,6 +2810,11 @@ impl SurfaceAnalysis {
             // reads as the ramp's tight end (yellow) and the thickest as its flat end (navy).
             SurfaceAnalysis::Thickness { min, max, focus, .. } => {
                 M::Thickness { low: -thickness_far(min, max), high: -min, clip_low: max.is_some(), focus }
+            }
+            // Until a range is fitted nothing is coloured, so its ends mean nothing.
+            SurfaceAnalysis::Distance { range } => {
+                let [low, high] = range.unwrap_or([-1.0, 1.0]);
+                M::Distance { low, high }
             }
         }
     }
@@ -3265,6 +3278,7 @@ impl Session {
             thickness_kept_count: Default::default(),
             thickness_request: 0,
             thickness_limits: [None, None, None],
+            distances: Default::default(),
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,
@@ -7481,6 +7495,7 @@ impl Session {
             thickness_kept_count: Default::default(),
             thickness_request: 0,
             thickness_limits: [None, None, None],
+            distances: self.distances.clone(),
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: self.single_surface_analysis,
@@ -7773,6 +7788,7 @@ impl Session {
             thickness_kept_count: Default::default(),
             thickness_request: 0,
             thickness_limits: [None, None, None],
+            distances: Default::default(),
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,
@@ -8523,6 +8539,7 @@ impl Session {
         computed.remap_hidden_bodies_map(&self.doc, &state, &renames);
         self.control_nets = std::mem::take(&mut computed.control_nets);
         self.comb = computed.comb.take();
+        self.distances.rename(&renames);
         computed.selection = selection;
         let started =
             if same_names { start.hidden_bodies.clone() } else { computed.remapped_hidden(start.hidden_bodies.clone(), &self.doc, &state, &renames) };

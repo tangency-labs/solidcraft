@@ -1584,6 +1584,12 @@ fn base_scene_key_with_names(
     if thickness.is_some() {
         app.session.thickness_generation().hash(&mut h);
     }
+    // Compare Bodies' map colours one body by its distances and leaves the other out, once they
+    // are measured ([`crate::distance_map`]); its range only changes the colours.
+    if let Some(asked) = app.session.distances_asked() {
+        (&asked.a, &asked.b, app.session.distances_generation()).hash(&mut h);
+        app.session.distances_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
+    }
     // So are the faces Isocurve Analysis shows (their curves follow the bodies, hashed above).
     for pick in &app.session.isocurves {
         pick.body.hash(&mut h);
@@ -2599,10 +2605,10 @@ fn shown_mesh(
     b: &solidcraft_engine::doc::ModelBody,
     active_bodies: &Option<ActiveBodyNames>,
 ) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
-    // A body a Thickness analysis colours is drawn from the mesh it measured ([`thickness_of`]):
+    // A body an analysis colours by what it measured is drawn from its mesh ([`measured_of`]):
     // its face fills and outlines follow the same triangles.
-    if let Some(map) = thickness_of(app, b) {
-        return map.mesh.clone();
+    if let Some((mesh, _)) = measured_of(app, b) {
+        return mesh;
     }
     // A bead, with its process's texture or drawn as one skin, is drawn from its triangles too,
     // not from a plan.
@@ -2631,9 +2637,9 @@ fn drawn_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> std::syn
     if crate::render_workspace::active(app) {
         return b.mesh();
     }
-    // A body a Thickness analysis colours: the mesh it measured, which the model draws.
-    if let Some(map) = thickness_of(app, b) {
-        return map.mesh.clone();
+    // A body an analysis colours by what it measured: that mesh, which the model draws.
+    if let Some((mesh, _)) = measured_of(app, b) {
+        return mesh;
     }
     let mesh = match (refined(app, b), crate::prefs::drawn_quality(app)) {
         (Some((_, mesh)), _) => mesh,
@@ -2692,6 +2698,20 @@ fn thickness_of(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> Option
     // Measured beside the window ([`crate::thickness_job`]): only what is done is shown.
     // A body stopped before any point of it was measured draws as it is (from its plan).
     app.session.thickness_map(b).filter(|m| m.skipped.is_none() && m.values.iter().any(|v| v.is_finite()))
+}
+
+/// What an analysis colours body `b` by, a value at each position of a mesh of it: a Thickness
+/// analysis's ([`thickness_of`]), or Compare Bodies' distances, whose body is drawn in the plain
+/// body colour where it has none.
+fn measured_of(
+    app: &SolveApp,
+    b: &solidcraft_engine::doc::ModelBody,
+) -> Option<(std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<Vec<f32>>)> {
+    if let Some(map) = thickness_of(app, b) {
+        return Some((map.mesh.clone(), map.values.clone()));
+    }
+    let shown = app.session.distances_on(&b.name)?;
+    Some((shown.mesh.clone()?, shown.values.clone()))
 }
 
 /// The move a Move dialog's earlier types made to body `name`, if it is one they moved
@@ -2926,16 +2946,31 @@ fn hash_look(look: Option<&solidcraft_engine::doc::appearance::Look>, h: &mut im
 /// What a body's resolved look depends on: its geometry (imported paint), the body/component
 /// looks, its material and that material's look, its face appearances, and component colouring.
 /// What colours the view gives bodies over their own looks: the temporary component colours
-/// (`inspect.colored_components`) or the Surface Types view's (`inspect.surface_types`).
+/// (`inspect.colored_components`), the Surface Types view's (`inspect.surface_types`), or Compare
+/// Bodies' on the body with this key ([`Colouring::key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Colouring {
     components: bool,
     kernel: bool,
+    compared: Option<u64>,
 }
 
 impl Colouring {
     fn of(s: &solidcraft_engine::Session) -> Colouring {
-        Colouring { components: s.colored_components.is_some(), kernel: s.surface_types }
+        let compared = s.distances_asked().filter(|asked| s.distances_on(&asked.a).is_some()).map(|asked| Colouring::key(&asked.a));
+        Colouring { components: s.colored_components.is_some(), kernel: s.surface_types, compared }
+    }
+
+    fn key(name: &str) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        h.finish()
+    }
+
+    /// The colouring of body `name` alone: another one compared does not change its look.
+    fn of_body(self, name: &str) -> Colouring {
+        Colouring { compared: self.compared.filter(|key| *key == Colouring::key(name)), ..self }
     }
 }
 
@@ -2972,7 +3007,7 @@ fn look_key(
     material.hash(&mut h);
     hash_look(material.and_then(|m| doc.material_look(m)).as_ref(), &mut h);
     faces.get(name).copied().unwrap_or(0).hash(&mut h);
-    colored.hash(&mut h);
+    colored.of_body(&b.name).hash(&mut h);
     if colored.components {
         doc.component_identification_color(b.component).hash(&mut h);
     }
@@ -3040,6 +3075,11 @@ fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b:
             face_looks: surface_types_looks(&b.body),
             pbr: None,
         };
+    }
+    if s.distances_on(&b.name).is_some() {
+        // Compare Bodies: its colours, and the theme's body grey where nothing is opposite.
+        let display = app.display_opacity(&b.name);
+        return ResolvedAppearance { component: None, body: None, opacity: 1.0, display, face_looks: Default::default(), pbr: None };
     }
     ResolvedAppearance {
         component: solidcraft_engine::view::component_color(s, b.component).map(|[r, g, b]| Color32::from_rgb(r, g, b)),
@@ -3481,8 +3521,8 @@ struct BodyDraw {
     /// The edge ends that are no vertex ([`solidcraft_engine::doc::ModelBody::running_on`]),
     /// which its vertex markers leave out; none unless markers are drawn.
     running_on: std::sync::Arc<solidcraft_engine::kernel::RunningOn>,
-    /// A value at each of `mesh`'s positions that a surface analysis colours the faces by (a
-    /// Thickness analysis's, [`thickness_of`]); NaN where it has none.
+    /// A value at each of `mesh`'s positions that a surface analysis colours the faces by
+    /// ([`measured_of`]); NaN where it has none.
     values: Option<std::sync::Arc<Vec<f32>>>,
     /// The slot for a mesh body's triangle edges (`body.triangle_edges`): its triangles' sides
     /// drawn as faint, thin lines in every visual style, its edge lines shown or not
@@ -4930,13 +4970,13 @@ fn body_scene(
         let copy_key = copy.map(|(definition, look)| (definition, look, faded, fallback, slots.faces));
         // A weld bead with its process's texture (W73): its look, its mesh and how that lies along
         // the run. Only with a slot per face (each face's width scales its texture), and not while
-        // a Thickness analysis colours it.
+        // an analysis colours it by what it measured.
         let bead = bead_looks
             .get(&b.name)
             .copied()
             .or_else(|| crate::dialogs_weld::preview_look(app, &b.name).filter(|_| app.preferences.process_textures && shaded))
             .filter(|_| !faded && !wire && !ghosted)
-            .filter(|_| slots.faces != u32::MAX && slots.face_capacity as usize >= faces && thickness_of(app, b).is_none())
+            .filter(|_| slots.faces != u32::MAX && slots.face_capacity as usize >= faces && measured_of(app, b).is_none())
             .map(|look| {
                 let mesh = drawn_mesh(app, b);
                 (look, app.viewport.bead_strips.of(app, &b.name, &mesh, look.0.puddles.is_some()), mesh)
@@ -5021,12 +5061,12 @@ fn body_scene(
         };
         let closed = b.is_closed();
         let class = plan_class(app, &face_classes);
-        // A Thickness analysis colours the faces by a value at each position of the mesh it
-        // measured: the body is drawn from that mesh's triangles, not from a plan or an instance,
-        // which carry no values.
-        let thickness = if wire { None } else { thickness_of(app, b) };
+        // A Thickness analysis or Compare Bodies colours the faces by a value at each position of
+        // the mesh it measured: the body is drawn from that mesh's triangles, not from a plan or an
+        // instance, which carry no values.
+        let measured = if wire { None } else { measured_of(app, b) };
         // The plan is built only for a body with a class.
-        let planned = class.filter(|_| !wire && thickness.is_none() && bead.is_none()).and_then(|class| Some((drawn_plan(app, b, true)?, class)));
+        let planned = class.filter(|_| !wire && measured.is_none() && bead.is_none()).and_then(|class| Some((drawn_plan(app, b, true)?, class)));
         let on_gpu = planned.is_some();
         if let Some((plan, class)) = planned {
             sc.planned.push(crate::gpu::PlannedBody { plan, face_colors: face_colors.to_vec(), class, closed });
@@ -5064,7 +5104,7 @@ fn body_scene(
         // between the patches of its face when shaded edges are enabled.
         let shaded_bead = shaded && (crate::dialogs_weld::is_preview(app, &b.name) || app.session.weld_of_body(&b.name).is_some());
         let no_edges = !wire && s.doc.edgeless_bodies.contains(b.definition_name());
-        let instanced = if on_gpu || wire || no_edges || shaded_bead || thickness.is_some() || bead.is_some() {
+        let instanced = if on_gpu || wire || no_edges || shaded_bead || measured.is_some() || bead.is_some() {
             None
         } else if face_looks.is_empty() {
             instances.place(b, slots.instance, edge_colours, look, oit, slots.motion)
@@ -5138,7 +5178,7 @@ fn body_scene(
                 thin,
                 shaded_bead,
                 running_on,
-                values: thickness.map(|m| m.values.clone()),
+                values: measured.map(|(_, values)| values),
                 triangle_edge,
             },
         };
@@ -9601,6 +9641,9 @@ pub(crate) fn analysis_legend_data(app: &SolveApp) -> Option<AnalysisLegend> {
         }
         return Some((solidcraft_ui_text::tr_command("inspect.thickness", "Thickness Analysis"), None, rows));
     }
+    if let Some(legend) = crate::distance_map::legend(app) {
+        return Some(legend);
+    }
     // (title, the direction it measures along, rows of colour, text, hatched).
     let (title, along, rows) = match app.session.analysis.map(solidcraft_engine::SurfaceAnalysis::mode) {
         Some(A::Draft { pull, angle }) => (
@@ -13773,6 +13816,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let notice = app.viewport.window.unwrap_or(rect);
     let overlay_rect = crate::shell::bottom_readout_rect(app, notice);
     let mut legends = Vec::new();
+    crate::distance_map::paint(app, &painter, &proj);
     if !card {
         paint_thickness_balls(app, &painter, &proj, &t);
         legends.extend(crate::viewport_details::legacy_legends(app, ui, overlay_rect));

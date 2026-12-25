@@ -51,6 +51,180 @@ fn a_box_and_its_copy_are_identical() {
     assert!(std::sync::Arc::ptr_eq(&before, &s.doc));
 }
 
+/// A sheet over the line `from` to `to` ([x, z], mm), `y` ([start, length]) wide.
+fn sheet(s: &mut Session, name: &str, from: [f64; 2], to: [f64; 2], y: [f64; 2]) {
+    run(s, "sketch.create", json!({"plane": "XZ", "offset": y[0], "name": format!("{name} line")}));
+    let line = run(s, "sketch.line", json!({"points": [from, to]}))["created"]["curves"][0].clone();
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": format!("{name} line"), "curves": [line], "distance": y[1], "body_name": name}));
+}
+
+/// An open cylinder surface round the Z axis, 20 mm long.
+fn tube(s: &mut Session, name: &str, diameter: f64) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": format!("{name} circle")}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "diameter": diameter}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": format!("{name} circle"), "distance": 20, "body_name": name}));
+}
+
+/// The map alone of `a` against `b`, with the settings `map`.
+fn map(s: &mut Session, a: &str, b: &str, mut map: Value) -> Value {
+    map["only"] = json!(true);
+    let r = run(s, "inspect.compare", json!({"a": a, "b": b, "map": map}));
+    assert_eq!(r.as_object().map(serde_json::Map::len), Some(1), "the map alone: {r}");
+    r["map"].clone()
+}
+
+/// The largest distance of a map with its side, the mean, and the point the largest is at.
+fn largest_and_mean(m: &Value) -> (f64, f64, [f64; 3]) {
+    let m = &m["measured"];
+    let sides = [&m["largest_positive"], &m["largest_negative"]];
+    let far = sides.into_iter().filter(|d| !d.is_null()).max_by(|a, b| f(&a["distance_mm"]).abs().total_cmp(&f(&b["distance_mm"]).abs()));
+    let far = far.unwrap_or(&Value::Null);
+    (f(&far["distance_mm"]), f(&m["mean_mm"]), std::array::from_fn(|k| f(&far["at"][k])))
+}
+
+/// Turn body `name`'s normals round where a map against it reads `sign` the other way.
+fn facing(s: &mut Session, name: &str, got: f64) {
+    if got < 0.0 {
+        run(s, "surface.reverse_normal", json!({"body": name}));
+    }
+}
+
+/// #40207's table: a sheet moved up by 0.3 mm, the same sheet tilted by 0.4 mm over its length
+/// against a larger flat one, and an open cylinder 0.2 mm larger in diameter. Plus is the side
+/// the other surface's normals point to, so turning that surface round changes the sign, and in
+/// the first and the last case so does swapping the two; the size stays.
+#[test]
+fn a_map_measures_the_distances_worked_out_by_hand() {
+    let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-3, "{got} is not {want}");
+
+    let mut s = Session::default();
+    sheet(&mut s, "Flat", [0.0, 0.0], [40.0, 0.0], [0.0, 30.0]);
+    sheet(&mut s, "Up", [0.0, 0.3], [40.0, 0.3], [0.0, 30.0]);
+    let first = largest_and_mean(&map(&mut s, "Up", "Flat", json!({}))).0;
+    facing(&mut s, "Flat", first);
+    facing(&mut s, "Up", first);
+    let m = map(&mut s, "Up", "Flat", json!({}));
+    let (largest, mean, _) = largest_and_mean(&m);
+    near(largest, 0.3);
+    near(mean, 0.3);
+    assert!(m["measured"]["largest_negative"].is_null(), "{m}");
+    assert!((f(&m["measured"]["compared_area_mm2"]) - 1200.0).abs() < 1e-6, "{m}");
+    assert_eq!(m["measured"]["not_compared"], json!({"area_mm2": 0.0, "faces": []}), "{m}");
+    // Fitted: as far as the largest, the same both ways.
+    near(f(&m["range_mm"][0]), -0.3);
+    near(f(&m["range_mm"][1]), 0.3);
+    let (largest, mean, _) = largest_and_mean(&map(&mut s, "Flat", "Up", json!({})));
+    near(largest, -0.3);
+    near(mean, -0.3);
+
+    let mut s = Session::default();
+    sheet(&mut s, "Plane", [-10.0, 0.0], [50.0, 0.0], [-10.0, 50.0]);
+    sheet(&mut s, "Tilted", [0.0, 0.0], [40.0, 0.4], [0.0, 30.0]);
+    let first = largest_and_mean(&map(&mut s, "Tilted", "Plane", json!({}))).0;
+    facing(&mut s, "Plane", first);
+    let m = map(&mut s, "Tilted", "Plane", json!({}));
+    let (largest, mean, at) = largest_and_mean(&m);
+    near(largest, 0.4);
+    near(mean, 0.2);
+    near(at[0], 40.0);
+
+    let mut s = Session::default();
+    tube(&mut s, "Inner", 20.0);
+    tube(&mut s, "Outer", 20.2);
+    let first = largest_and_mean(&map(&mut s, "Outer", "Inner", json!({}))).0;
+    facing(&mut s, "Inner", first);
+    facing(&mut s, "Outer", first);
+    let (largest, mean, _) = largest_and_mean(&map(&mut s, "Outer", "Inner", json!({})));
+    near(largest, 0.1);
+    near(mean, 0.1);
+    let (largest, mean, _) = largest_and_mean(&map(&mut s, "Inner", "Outer", json!({})));
+    near(largest, -0.1);
+    near(mean, -0.1);
+}
+
+/// What the view colours by is the distance at each point of the mesh, with no jump from one
+/// triangle to the next: on a tilted sheet it is a hundredth of x everywhere, so 0.2 mm at x = 20,
+/// though the sheet's shape needs two triangles only. The largest value marked is the reply's.
+#[test]
+fn a_map_colours_a_tilted_sheet_evenly() {
+    let mut s = Session::default();
+    sheet(&mut s, "Plane", [-10.0, 0.0], [50.0, 0.0], [-10.0, 50.0]);
+    sheet(&mut s, "Tilted", [0.0, 0.0], [40.0, 0.4], [0.0, 30.0]);
+    let m = map(&mut s, "Tilted", "Plane", json!({"range_mm": [-0.4, 0.4]}));
+    let side = largest_and_mean(&m).0.signum();
+    let shown = s.distances_on("Tilted").expect("the first body is coloured");
+    assert!(s.distances_on("Plane").is_none() && s.under_distances("Plane") && !s.under_distances("Tilted"));
+    assert_eq!(serde_json::to_value(&shown.measured).unwrap(), m["measured"]);
+    let mesh = shown.mesh.as_ref().expect("a mesh to colour");
+    assert_eq!(mesh.positions.len(), shown.values.len());
+    for (p, v) in mesh.positions.iter().zip(shown.values.iter()) {
+        assert!((f64::from(*v) - side * 0.01 * p.x).abs() < 1e-5, "{v} at {p:?}");
+    }
+    let widest = |t: &[u32; 3]| {
+        let x = t.map(|k| mesh.positions[k as usize].x);
+        x.into_iter().fold(f64::MIN, f64::max) - x.into_iter().fold(f64::MAX, f64::min)
+    };
+    let widest = mesh.triangles.iter().map(widest).fold(0.0, f64::max);
+    assert!(widest < 2.0, "no triangle spans more than a twentieth of the colours: {widest}");
+    let mode = s.analysis_mode(&Default::default());
+    assert_eq!(mode, Some(solidcraft_viewport::AnalysisMode::Distance { low: -0.4, high: 0.4 }));
+}
+
+/// A part of `a` with nothing of `b` opposite it has no colour, and counts in neither the largest
+/// distance nor the mean: past `b`'s free edge, or further than `within_mm`.
+#[test]
+fn a_part_with_nothing_opposite_is_not_compared() {
+    let mut s = Session::default();
+    sheet(&mut s, "Half", [0.0, 0.0], [20.0, 0.0], [0.0, 30.0]);
+    sheet(&mut s, "Up", [0.0, 0.3], [40.0, 0.3], [0.0, 30.0]);
+    let m = map(&mut s, "Up", "Half", json!({}));
+    let (largest, mean, _) = largest_and_mean(&m);
+    assert!((largest.abs() - 0.3).abs() < 1e-3 && (mean - largest).abs() < 1e-3, "{m}");
+    let not = &m["measured"]["not_compared"];
+    // The samples stand for cells half a millimetre wide.
+    assert!((f(&not["area_mm2"]) - 600.0).abs() <= 15.0 && not["faces"] == json!([0]), "{m}");
+    let shown = s.distances_on("Up").expect("coloured");
+    let mesh = shown.mesh.as_ref().expect("a mesh to colour");
+    for (p, v) in mesh.positions.iter().zip(shown.values.iter()) {
+        assert_eq!(v.is_nan(), p.x > 20.011, "{v} at {p:?}");
+    }
+
+    sheet(&mut s, "Plane", [-10.0, 0.0], [50.0, 0.0], [-10.0, 50.0]);
+    sheet(&mut s, "Tilted", [0.0, 0.0], [40.0, 0.4], [0.0, 30.0]);
+    let m = map(&mut s, "Tilted", "Plane", json!({"within_mm": 0.2}));
+    let (largest, mean, at) = largest_and_mean(&m);
+    assert!((largest.abs() - 0.2).abs() < 0.006 && (mean.abs() - 0.1).abs() < 0.003 && (at[0] - 20.0).abs() < 0.6, "{m}");
+    assert!((f(&m["measured"]["not_compared"]["area_mm2"]) - 600.0).abs() <= 15.0, "{m}");
+}
+
+/// The map is view state: turning it on and off again leaves the design as it was, with no undo
+/// step, and the rest of the reply says what it says without it.
+#[test]
+fn a_map_leaves_the_design_and_the_reply_as_they_are() {
+    let mut s = two_boxes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 5, "height": 2, "corner": [5, 5, 10], "operation": "join", "targets": ["A (2)"]}));
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let plain = run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)"}));
+    let mut with = run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)", "map": true}));
+    let m = with.as_object_mut().and_then(|o| o.remove("map")).expect("a map");
+    assert_eq!(plain, with);
+    assert_eq!((&m["body"], &m["to"]), (&json!("A"), &json!("A (2)")), "{m}");
+    // The boss stands on a's top, over 6 x 5 mm of it: those points are inside `A (2)`.
+    let deep = &m["measured"]["largest_negative"];
+    assert!((f(&deep["distance_mm"]) + 2.0).abs() < 1e-3 && (f(&deep["at"][2]) - 10.0).abs() < 1e-9, "{m}");
+    assert!(m["measured"]["largest_positive"].is_null(), "{m}");
+    assert!(s.analysis.is_some());
+    assert_eq!(run(&mut s, "inspect.compare", json!({"clear": true})), json!({"map": null}));
+    assert!(s.analysis.is_none() && s.distances_on("A").is_none() && !s.under_distances("A (2)"));
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo);
+    // Clearing it leaves another analysis on.
+    run(&mut s, "inspect.zebra", json!({}));
+    run(&mut s, "inspect.compare", json!({"clear": true}));
+    assert!(s.analysis.is_some());
+}
+
 #[test]
 fn a_pocket_is_material_only_the_plain_box_has() {
     // b has a 10 x 8 x 0.5 pocket in its top: 40 mm³ that only a has.
