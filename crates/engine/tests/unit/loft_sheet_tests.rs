@@ -165,6 +165,49 @@ fn a_loft_of_a_comb_to_a_round_section_saved_by_0_72_0_is_kept_as_saved() {
     }
 }
 
+/// A comb outline lofted through a circle to the comb again, 40 mm apart, folds its side faces
+/// through each other on the +x side (sections of a mesh of the body 0.72.0 made cross themselves
+/// 14.5 to 18.5 mm from either end): refused, saying what to do. Through a square its walls stay
+/// apart, and it builds as before, 33,786.11 mm³ in 0.72.0.
+#[test]
+fn a_loft_through_three_sections_whose_walls_cross_is_refused() {
+    let comb = json!({"points": [[-18, 0], [18, 0], [18, 16], [14, 16], [14, 6], [10, 6], [10, 16], [6, 16], [6, 6], [2, 6], [2, 16], [-2, 16], [-2, 6], [-6, 6], [-6, 16], [-10, 16], [-10, 6], [-14, 6], [-14, 16], [-18, 16]], "infer": false, "closed": true});
+    let loft = |command: &str, middle: Value| {
+        let mut s = crate::session();
+        for (z, command, curve) in [(0, "sketch.line", &comb), (40, command, &middle), (80, "sketch.line", &comb)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z}));
+            run(&mut s, command, curve.clone());
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let made =
+            s.execute("solid.loft", &json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "operation": "new"}));
+        (s, made)
+    };
+    let (_, made) = loft("sketch.circle.center", json!({"center": [0, 8], "radius": 10}));
+    let said = made.map(|v| v.to_string()).unwrap_err().to_string();
+    assert!(said.contains("loft walls cross") && said.contains("add an intermediate section"), "{said}");
+    let (mut s, made) = loft("sketch.line", json!({"points": [[-10, -2], [10, -2], [10, 18], [-10, 18]], "infer": false, "closed": true}));
+    assert!(made.is_ok(), "{made:?}");
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 33_786.11).abs() < 0.01, "{volume}");
+}
+
+/// `loft-comb-circle-comb-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: the comb,
+/// circle and comb above, whose walls cross, 25,929.89 mm³. Opened now, the saved body is shown and
+/// kept and the user is told why it is no longer built.
+#[test]
+fn a_loft_through_three_sections_whose_walls_cross_saved_by_0_72_0_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-comb-circle-comb-0.72.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(opened.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross")));
+    let volume = run(&mut opened, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 25_929.89).abs() < 0.01, "the saved body is shown: {volume}");
+}
+
 /// `loft-groove-floor-turns-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: #36702's
 /// plate 60 x 30 with a V-groove 15 deep, its flat floor 10, 0.5 and 0.5 mm wide at x = 0, 30 and
 /// 60. The smooth curve through those widths goes below zero between the last two sections, so

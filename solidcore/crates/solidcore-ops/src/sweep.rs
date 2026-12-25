@@ -5483,6 +5483,77 @@ mod tests {
         }
     }
 
+    /// A comb outline of 20 edges through a circle, each edge with the arc at its share of the
+    /// comb's length round from the comb's first corner's direction, the comb's corner `i` at the
+    /// circle's break `i + 1`: on the +x side the walls turn against the teeth and pass through
+    /// each other, about a third of the way from the comb to the circle. No wall between them turns
+    /// round. Refused through two sections and three; from the comb to itself, smaller in between,
+    /// the walls stay apart and it builds.
+    #[test]
+    fn a_loft_of_a_comb_through_a_circle_is_refused_where_its_walls_cross() {
+        use std::f64::consts::TAU;
+        let mut comb = vec![[-18.0, 0.0], [18.0, 0.0], [18.0, 16.0]];
+        for tooth in [14.0, 6.0, -2.0, -10.0] {
+            comb.extend([
+                [tooth, 16.0],
+                [tooth, 6.0],
+                [tooth - 4.0, 6.0],
+                [tooth - 4.0, 16.0],
+            ]);
+        }
+        comb.push([-18.0, 16.0]);
+        // The round of the comb: its bottom 36, a side 16, then 4 and 10 by turns, and a side 16.
+        let mut round = vec![0.0, 36.0, 52.0];
+        for _ in 0..4 {
+            for step in [4.0, 10.0, 4.0, 10.0] {
+                round.push(round[round.len() - 1] + step);
+            }
+        }
+        round.push(round[round.len() - 1] + 4.0);
+        assert_eq!((comb.len(), round.len()), (20, 20));
+        let whole = round[19] + 16.0;
+        assert_eq!(whole, 184.0);
+        // The first corner's direction from the comb's centroid, 89/13 up.
+        let first = solidcore::math::det::atan2(-89.0 / 13.0, -18.0);
+        let start = |i: usize| {
+            let turns = if i >= 20 { TAU } else { 0.0 };
+            first + TAU * round[i % 20] / whole + turns
+        };
+        // Sections stand at x, their corners in y and z, as `outline` draws them.
+        let circle = |x: f64| -> Vec<Curve> {
+            (1..=20)
+                .map(|i| Curve::Arc {
+                    center: [x, 0.0, 8.0],
+                    axis: [1.0, 0.0, 0.0],
+                    reference: [0.0, 1.0, 0.0],
+                    radius: 10.0,
+                    start: start(i),
+                    end: start(i + 1),
+                })
+                .collect()
+        };
+        let refused = [
+            (vec![outline(0.0, &comb), circle(40.0)], 1),
+            (
+                vec![outline(0.0, &comb), circle(40.0), outline(80.0, &comb)],
+                2,
+            ),
+        ];
+        for (sections, degree) in refused {
+            let said = loft(&sections, degree, true)
+                .expect_err("the walls cross")
+                .to_string();
+            assert!(said.contains("walls cross"), "{said}");
+        }
+        let small: Vec<[f64; 2]> = comb.iter().map(|[y, z]| [0.6 * y, 4.0 + 0.6 * z]).collect();
+        let apart = [
+            outline(0.0, &comb),
+            outline(40.0, &small),
+            outline(80.0, &comb),
+        ];
+        assert!(loft(&apart, 2, true).is_ok());
+    }
+
     /// A square of side 20 turned 40 degrees from each section to the next, three sections 30
     /// apart: its edges turn round through 80 degrees, rightly. Equal turns space the middle
     /// section at parameter 1/2, so x = 60t, and with tau = 2t - 1 the corners at t are those of

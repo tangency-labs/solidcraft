@@ -266,7 +266,7 @@ fn ahead(way: Vec2, (a, a_off): (&[Vec2; 4], f64), (b, b_off): (&[Vec2; 4], f64)
 }
 
 /// Whether the chords `p` and `q` cross with every end more than `off` from the other's line.
-fn chords_cross(p: [Vec2; 2], q: [Vec2; 2], off: f64) -> bool {
+pub(in crate::sweep) fn chords_cross(p: [Vec2; 2], q: [Vec2; 2], off: f64) -> bool {
     let apart = |[a, b]: [Vec2; 2], [c, d]: [Vec2; 2]| {
         let way = b - a;
         let (from, to) = (cross2(way, c - a), cross2(way, d - a));
