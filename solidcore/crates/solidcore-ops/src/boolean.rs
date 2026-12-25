@@ -1003,7 +1003,7 @@ impl Witnesses {
                 .iter()
                 .map(|&(p, tol)| (p, well_off_tol3d(tol)))
                 .collect();
-            let outside: Vec<(solidcore::math::Point3, f64)> = check
+            let outside: Vec<(Point3, f64)> = check
                 .points
                 .iter()
                 .zip(locate_points_with_tolerances(k, &check.against, &wide))
