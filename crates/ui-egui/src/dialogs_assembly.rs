@@ -4443,6 +4443,8 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         // A plugin run's new bodies as Run leaves them: in their colours (#19707), and
         // see-through where they are, so a part shows through the stock around it (#33150).
         WorldScene::PluginRun
+    } else if let Some(body) = contact.as_ref().and_then(|outcome| outcome.limiting_body()) {
+        WorldScene::Lit(body)
     } else {
         WorldScene::Feature
     };
@@ -4499,21 +4501,24 @@ pub(crate) fn build_world_preview(mut preview: solidcraft_engine::Preview, color
 
 /// What [`build_world_scene`] draws the placed model's change as.
 #[derive(Clone, Copy)]
-enum WorldScene {
+enum WorldScene<'a> {
     /// A feature: its new and changed bodies, in the preview's colours.
     Feature,
     /// Joints posed: the parts where they go, with nothing tinted as new or cut.
     JointMotion,
     /// A plugin's run: as [`WorldScene::Feature`], with its new bodies as Run leaves them.
     PluginRun,
+    /// As [`WorldScene::Feature`], with this body in the selected colour.
+    Lit(&'a str),
 }
 
-fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, scene: WorldScene) -> Result<Built, String> {
+fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, scene: WorldScene<'_>) -> Result<Built, String> {
     let (before, after) = (&preview.before, &preview.after);
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match scene {
         WorldScene::Feature => crate::preview::build(before, after, colors),
         WorldScene::JointMotion => crate::preview::build_motion(before, after, colors),
         WorldScene::PluginRun => crate::preview::build_plugin_run(preview, colors),
+        WorldScene::Lit(body) => crate::preview::build_lit(before, after, colors, body),
     }));
     match built {
         Ok(mut b) => {

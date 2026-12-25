@@ -5084,8 +5084,18 @@ fn translate_stops_a_component_at_first_contact_or_at_the_clearance() {
 
         let shown = made(&h.app, h.app.dialog.as_ref().unwrap()).expect("a previewed stop");
         assert!(reached(shown[3][0]), "{x}, {clearance}: previewed at {}", shown[3][0]);
-        let lit: Vec<Sel> = if stopped { vec![body("Slider body"), body("Stop body")] } else { Vec::new() };
+        // Both bodies that limit the move are lit: the stop by the view, the slider, a box of 12
+        // triangles, by the preview that draws it where it ends.
+        let lit: Vec<Sel> = if stopped { vec![body("Stop body")] } else { Vec::new() };
         assert_eq!(contact::highlighted(&h.app), lit, "{x}, {clearance}");
+        let cmds = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let colors = crate::preview::colors(&h.app);
+        let scene = crate::preview::compute(&h.app.session, &cmds, colors).unwrap().scene;
+        let selected = scene.tris.chunks(crate::gpu::TRI_SIZE).filter(|vertex| {
+            let colour = u32::from_le_bytes(vertex[24..28].try_into().unwrap());
+            scene.palette.get(crate::gpu::PaletteIndex(colour)) == Some(colors.selected)
+        });
+        assert_eq!(selected.count(), if stopped { 3 * 12 } else { 0 }, "{x}, {clearance}");
         assert!(h.widget(&says).is_some(), "the form says: {says}");
         assert!(placement_x(&h, slider).abs() < 1e-9, "nothing moves until OK");
 

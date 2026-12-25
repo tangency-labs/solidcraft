@@ -85,6 +85,11 @@ impl Outcome {
         })
     }
 
+    /// The body of the moved component that limits the move, when something stops it.
+    pub(crate) fn limiting_body(&self) -> Option<&str> {
+        self.stopped_by.as_ref().map(|[mover, _]| mover.as_str())
+    }
+
     /// Where the move ends: how far it went and what stopped it.
     fn summary(&self, app: &SolveApp) -> String {
         let length = |mm: f64| crate::prefs::show_mm(app, mm, 1);
@@ -203,10 +208,11 @@ pub(super) fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
     Some(rigid(Vec3::from(o.translate) * (o.travel / o.requested), Vec3::ZERO, Vec3::Z, 0.0))
 }
 
-/// The two bodies that limit the previewed move, lit in the view.
+/// The body that stops the previewed move, lit in the view. The preview draws the moving body
+/// that meets it lit as well ([`Outcome::limiting_body`]).
 pub(crate) fn highlighted(app: &SolveApp) -> Vec<Sel> {
     let outcome = app.dialog.as_ref().and_then(|d| previewed(app, d));
-    outcome.and_then(|o| o.stopped_by).into_iter().flatten().map(|name| Sel::Body { name }).collect()
+    outcome.and_then(|o| o.stopped_by).map(|[_, name]| Sel::Body { name }).into_iter().collect()
 }
 
 /// The status line after OK: how far the component went and what stopped it, with what to check.
@@ -250,12 +256,12 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     }
     let still = matches!(step(app, d), Ok(Step::Made(p)) if transform(app, &p).is_ok_and(|m| is_identity(&m)));
     if still {
-        host.show([Field::content("stop_result", Content::Note(tr_by_id("move.stop_needs_distance")))]);
+        host.note([Field::content("stop_result", Content::Note(tr_by_id("move.stop_needs_distance")))]);
     } else if app.preview.busy {
-        host.show([Field::content("stop_result", Content::Note(tr_by_id("move.stop_searching")))]);
+        host.note([Field::content("stop_result", Content::Note(tr_by_id("move.stop_searching")))]);
     } else if let Some(o) = previewed(app, d) {
         let summary = o.summary(app);
-        host.show([Field::content("stop_result", Content::Note(&summary))]);
+        host.note([Field::content("stop_result", Content::Note(&summary))]);
         for (id, text) in o.warnings() {
             render(host, [Field::warning(id, &text)]);
         }
