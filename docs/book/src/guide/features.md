@@ -835,8 +835,8 @@ lies on `a`, and `alignment` says how it was moved: `translation` (how far its f
 `angle_deg` (the turn about that point) and `point_error_mm` (how far the second or the third point
 still is from its own). Points that do not match within `tolerance` make a warning. Three points on
 one line, or two that are the same, are refused. The copy is only turned and moved, so a mirrored
-part shows its differences and is never made to fit. Without `align` the bodies are compared as
-placed; `map` needs them so and does not take `align`.
+part shows its differences and is never made to fit. Mesh bodies are lined up the same way. Without
+`align` the bodies are compared as placed; `map` needs them so and does not take `align`.
 
 To see how far one surface lies from the other, select the two bodies and start **Inspect → Check →
 Compare Bodies**. The first body is coloured by its distance to the second: plus on the side the
