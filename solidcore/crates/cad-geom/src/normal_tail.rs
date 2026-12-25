@@ -69,22 +69,29 @@ impl Normal {
     /// sits on. NaN for a NaN limit.
     #[must_use]
     pub fn below(&self, limit: f64) -> f64 {
-        self.beyond(self.mean - limit)
+        self.beyond(self.mean, limit)
     }
 
     /// The probability of a value above `limit`. A value that never varies is not above a limit it
     /// sits on. NaN for a NaN limit.
     #[must_use]
     pub fn above(&self, limit: f64) -> f64 {
-        self.beyond(limit - self.mean)
+        self.beyond(limit, self.mean)
     }
 
-    /// The probability of being further than `margin` out on one side of the mean.
-    fn beyond(&self, margin: f64) -> f64 {
+    /// The probability of being further than `far - near` out on one side of the mean.
+    fn beyond(&self, far: f64, near: f64) -> f64 {
+        let margin = far - near;
         if margin.is_nan() {
             f64::NAN
         } else if self.sigma > 0.0 {
-            standard_normal_above(margin / self.sigma)
+            // Two numbers can lie further apart than the largest number, their halves cannot.
+            let z = if margin.is_finite() {
+                margin / self.sigma
+            } else {
+                2.0 * ((0.5 * far - 0.5 * near) / self.sigma)
+            };
+            standard_normal_above(z)
         } else if margin < 0.0 {
             1.0
         } else {
@@ -130,6 +137,25 @@ mod tests {
         assert_eq!((gap.below(0.0) * 1e6).round(), 8198.0);
         assert_eq!((gap.above(1.0) * 1e6).round(), 159.0);
         close(gap.below(0.4), 0.5, 1e-15);
+    }
+
+    /// The limit is two standard deviations of 1e308 from the mean, further than the largest number.
+    #[test]
+    fn a_margin_past_the_largest_number_is_still_a_number_of_sigmas() {
+        let two_sigma = 2.27501319481792072003e-2;
+        close(
+            Normal::new(-1e308, 1e308).unwrap().above(1e308),
+            two_sigma,
+            1e-12,
+        );
+        close(
+            Normal::new(1e308, 1e308).unwrap().below(-1e308),
+            two_sigma,
+            1e-12,
+        );
+        let narrow = Normal::new(1e308, 1e-5).unwrap();
+        assert_eq!(narrow.below(f64::INFINITY), 1.0);
+        assert_eq!(narrow.above(f64::INFINITY), 0.0);
     }
 
     #[test]
