@@ -2,3 +2,5 @@
 
 pub mod definition;
 mod tip;
+
+pub use tip::ClosedEnd;

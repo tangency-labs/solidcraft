@@ -15,6 +15,40 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::surface::cone::Cone;
 use crate::Result;
 
+/// An end a draft closes to a point: the cone from the circle on the neutral plane to it.
+#[derive(Debug, Clone, Copy)]
+pub struct ClosedEnd {
+    /// The point the end closes to.
+    pub at: Point3,
+    /// The centre of the circle on the neutral plane, on the cone's axis.
+    pub hinge: Point3,
+    /// That circle's radius.
+    pub radius: f64,
+    /// Whether the material is inside the cone (a pin) or round it (a hole).
+    pub pin: bool,
+}
+
+impl ClosedEnd {
+    /// Whether the draft leaves the material by `p` where it is: `p` lies past the end, or clear of
+    /// the cone by `reach` on the side its material is on. Between the neutral plane and the end
+    /// everything on the other side is taken off, or filled.
+    #[must_use]
+    pub fn leaves(&self, p: Point3, reach: f64) -> bool {
+        let axis = self.at - self.hinge;
+        let long = axis.length();
+        if !above(long, 0.0) {
+            return true;
+        }
+        let along = (p - self.hinge).dot(axis) / (long * long);
+        if above((along - 1.0) * long, reach) {
+            return true;
+        }
+        let from_axis = p.distance(self.hinge + axis * along);
+        let clear = self.radius * (1.0 - along) - from_axis;
+        above(if self.pin { clear } else { -clear }, reach)
+    }
+}
+
 /// A control point of a net: its indices, its place and its weight.
 struct Row {
     at: (usize, usize),
@@ -44,7 +78,7 @@ fn rows(net: &BSplineSurface, from: Point3, up: Vec3) -> Result<Vec<Row>> {
 impl Cone {
     /// The face on this cone or cylinder drafted by `draft` as [`Cone::drafted_about_plane`]
     /// drafts it, but closed to a point exactly at an end where that leaves a radius within
-    /// `reach` of 0, with the draft that does so and that point, if there is one. That draft's angle differs from `draft`'s by
+    /// `reach` of 0, with the draft that does so and that end, if there is one. That draft's angle differs from `draft`'s by
     /// what takes the end's radius to 0, so with R0 the radius on the neutral plane and h the
     /// end's height above it, the slope is `-R0 / h`. The radius law is affine in the height and
     /// both pass through the hinge circle, so between the hinge and that end no point moves by
@@ -68,7 +102,7 @@ impl Cone {
         outward: bool,
         draft: &Draft,
         reach: f64,
-    ) -> Result<Option<(Self, Draft, Option<Point3>)>> {
+    ) -> Result<Option<(Self, Draft, Option<ClosedEnd>)>> {
         let Ok(mut d) = cone_draft(self, outward, draft)? else {
             return Ok(None);
         };
@@ -122,7 +156,15 @@ impl Cone {
             }
         }
         match self.drafted_on_source_axis(k, form, d) {
-            Ok(cone) => Ok(Some((cone, closed, tip.map(|h| d.centre + d.along * h)))),
+            Ok(cone) => {
+                let end = tip.map(|h| ClosedEnd {
+                    at: d.centre + d.along * h,
+                    hinge: d.centre,
+                    radius: d.r0,
+                    pin: above(d.lean, 0.0),
+                });
+                Ok(Some((cone, closed, end)))
+            }
             Err(e) if e.is_unported_or_cancelled() => Err(e),
             Err(_) => Ok(None),
         }

@@ -933,6 +933,9 @@ pin under a boss, or a block's face round a through hole, keeps other edges, and
 a rim of no size. Such a draft is built as typed. The merge can take its rim for a point and drop
 the boss, so points of each face that stood there are looked for on the drafted body
 (`still_there`), and where all of one face's are gone the draft is refused as a cone that closes.
+Only points the draft leaves are looked for (`ClosedEnd::leaves`): those past the end, and those
+clear of the cone on the side its material is on. The wall of a pocket in a pin's end lies outside
+the cone where it is wider, and goes rightly. An end in several coplanar pieces counts as one end.
 
 **A complete radial wall drafted inward.** Where the one drafted face is a whole cylinder or cone
 about the pull (its UV box's four sides its whole boundary, bare planes across both rims, one

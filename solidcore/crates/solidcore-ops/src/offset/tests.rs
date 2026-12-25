@@ -12742,6 +12742,51 @@ mod drafts {
         }
     }
 
+    /// A pocket in the end that closes is no loss where the cone takes it off: a pin of radius 5,
+    /// 10 high, with a pocket down to z = 5, drafted to its tip. Where the pocket is wider than
+    /// the cone's radius there, 2.5, its wall lies in what goes, and a frustum is left, volume
+    /// `pi 5 (5^2 + 5 2.5 + 2.5^2) / 3`.
+    #[test]
+    fn a_pocket_the_draft_to_a_point_takes_off_is_not_missed() {
+        all_fixes();
+        for wide in [3.0, 3.5, 4.5] {
+            let pin = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+            let pocket = make_cylinder([0.0, 0.0, 5.0], wide, 6.0).unwrap();
+            let pin = crate::boolean::boolean(pin, pocket, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let o = order(&pin);
+            let side = face(&pin, &o, |bx| {
+                let size = bx.max() - bx.min();
+                (size.x - 10.0).abs() < 0.1 && (size.z - 10.0).abs() < 0.1
+            });
+            // a radius of 1e-11 left
+            let angle = atan((5.0 - 1e-11) / 10.0);
+            draft(&pin, &o, &[side], [0.0; 3], Z, Z, angle).unwrap();
+            let want = PI * 5.0 * (25.0 + 12.5 + 6.25) / 3.0;
+            let got = volume(&pin);
+            assert!(rel(got, want) < 1e-9, "{wide}: {got} against {want}");
+            assert_eq!(pin.counts().unwrap()[0], 3, "{wide}");
+        }
+    }
+
+    /// An end in two pieces is one end: the top of a pin split along a diameter closes to the tip
+    /// as a whole one does.
+    #[test]
+    fn a_pin_whose_end_is_in_two_pieces_closes_to_a_point() {
+        all_fixes();
+        for past in [0.0, 1e-10, -1e-10] {
+            let pin = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+            let plane = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            let pin = super::split_by_plane(&pin, [1.0, 1.0, 10.0], plane);
+            assert_eq!(pin.counts().unwrap()[0], 4);
+            let o = order(&pin);
+            let angle = atan((5.0 + past) / 10.0);
+            draft(&pin, &o, &[curved(&pin, &o)], [0.0; 3], Z, Z, angle).unwrap();
+            assert!(rel(volume(&pin), PI * 250.0 / 3.0) < 1e-9, "{past}");
+        }
+    }
+
     /// The L of two legs, each `x`, `y` from 0 to 30 and 12 wide, 24 high, its inside upright
     /// edge rounded by `r`: the body, and the record indices of its two inside walls and the round.
     fn rounded_l(r: f64) -> (crate::Body, Order, [usize; 3]) {

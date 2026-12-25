@@ -91,7 +91,7 @@ pub(crate) use definition::net_sense;
 use definition::proved_sign;
 use definition::{cone_draft, plane_draft, wall_distance, wall_of, wall_target, Wall, OP};
 pub use definition::{Draft, DraftDefinition, DraftRefusal};
-pub use solidcore_kernel::offset::draft::definition;
+pub use solidcore_kernel::offset::draft::{definition, ClosedEnd};
 
 /// The knots of `from` past those of `to`, interior values only, each as many times as
 /// `from` has it more than `to` (to make `to`'s knot vector hold `from`'s).
@@ -477,7 +477,7 @@ fn on_its_net(
         return Ok(None);
     };
     if let Some(tip) = tip {
-        if !standing_on_end(k, b, f, faces, tip, draft.pull(), reach)?.is_empty() {
+        if !standing_on_end(k, b, f, faces, tip.at, draft.pull(), reach)?.is_empty() {
             return Ok(None);
         }
     }
@@ -489,10 +489,11 @@ fn on_its_net(
 }
 
 /// What stands on the end of face `f` of `b` at the height of `tip` along the unit `pull`, or runs
-/// through it: a face across an edge there (all of the edge within `reach` of that height) that has
-/// edges with others than the drafted `faces` gives those others, as the top of a pin gives the side
-/// of a boss on it, and a block's top the block's sides round a hole. Such an end cannot close to
-/// that point: its face would be left with a rim of no size.
+/// through it: the end is the face across an edge there (all of the edge within `reach` of that
+/// height), with those beside it at that height where it is in pieces. Their edges with others than
+/// the drafted `faces` give those others, as the top of a pin gives the side of a boss on it, and a
+/// block's top the block's sides round a hole. Such an end cannot close to that point: its face
+/// would be left with a rim of no size.
 ///
 /// # Errors
 ///
@@ -506,28 +507,47 @@ fn standing_on_end(
     pull: Vec3,
     reach: f64,
 ) -> Result<Vec<FaceId>> {
-    let mut others = Vec::new();
-    for e in face_edges(b, f)? {
+    // whether all of edge `e` is at the end's height
+    let there = |e| -> Result<bool> {
         let span = edge::interval(b, e)?;
         let Some(curve) = edge::curve(b, e)? else {
-            continue;
+            return Ok(false);
         };
         let mut there = true;
         for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let at = curve.evaluate_point(k, span.evaluate(part))?;
             there &= (at - tip).dot(pull).abs() <= reach;
         }
-        if !there {
-            continue;
-        }
-        for cap in edge::faces(b, e, None)? {
-            if faces.contains(&cap) {
-                continue;
+        Ok(there)
+    };
+    let mut caps = Vec::new();
+    for e in face_edges(b, f)? {
+        if there(e)? {
+            for cap in edge::faces(b, e, None)? {
+                if !faces.contains(&cap) && !caps.contains(&cap) {
+                    caps.push(cap);
+                }
             }
-            for rim in face_edges(b, cap)? {
-                let across = edge::faces(b, rim, None)?;
-                if !across.iter().any(|g| faces.contains(g)) {
-                    others.extend(across.into_iter().filter(|&g| g != cap));
+        }
+    }
+    let mut others = Vec::new();
+    let mut next = 0;
+    while let Some(&cap) = caps.get(next) {
+        next += 1;
+        for rim in face_edges(b, cap)? {
+            for g in edge::faces(b, rim, None)? {
+                if faces.contains(&g) || caps.contains(&g) || others.contains(&g) {
+                    continue;
+                }
+                // a piece of the end: a plane with all its edges at that height
+                let mut piece = super::offset_executive::consumed::plane(b, g)?.is_some();
+                for e in face_edges(b, g)? {
+                    piece = piece && there(e)?;
+                }
+                if piece {
+                    caps.push(g);
+                } else {
+                    others.push(g);
                 }
             }
         }
@@ -539,7 +559,9 @@ fn standing_on_end(
 /// runs through it, where the drafted `surfaces` leave that end a radius within twice the body's
 /// tolerance of 0 ([`standing_on_end`]). The cone itself is valid, and some of these drafts build,
 /// but where the merge took the rim for a point a boss on it was gone without a word. Asked of the
-/// drafted body again, [`still_there`] tells the two apart.
+/// drafted body again, [`still_there`] tells the two apart. Only points the draft leaves are given
+/// ([`ClosedEnd::leaves`]): the cone takes a pocket in a pin's end off, whole or in part, and that
+/// is no loss.
 ///
 /// # Errors
 ///
@@ -552,40 +574,44 @@ pub fn standing_on_closed_ends(
 ) -> Result<Vec<Vec<Point3>>> {
     use crate::surface::procedural_blend::BlendRef;
     let reach = 2.0 * b.tolerance();
-    let mut others = Vec::new();
+    let mut ends: Vec<(ClosedEnd, Vec<FaceId>)> = Vec::new();
     for (&f, surface) in faces.iter().zip(surfaces) {
         let Some(BlendRef::Draft { draft, .. }) = surface.procedural_blend() else {
             continue;
         };
         let (outward, draft) = (draft.outward(), draft.draft());
-        let found = || -> Result<Vec<FaceId>> {
+        let found = || -> Result<Option<(ClosedEnd, Vec<FaceId>)>> {
             let Some(source) = b.face(f)?.surface.as_ref() else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             let SurfaceKind::Cone(cone) = source.kind_with_nurb(k)? else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
-            match cone.drafted_on_its_net(k, outward, draft, reach)? {
-                Some((_, _, Some(tip))) => {
-                    standing_on_end(k, b, f, faces, tip, draft.pull(), reach)
-                }
-                _ => Ok(Vec::new()),
-            }
+            let Some((_, _, Some(end))) = cone.drafted_on_its_net(k, outward, draft, reach)? else {
+                return Ok(None);
+            };
+            let on = standing_on_end(k, b, f, faces, end.at, draft.pull(), reach)?;
+            Ok((!on.is_empty()).then_some((end, on)))
         };
         match found() {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            r => others.extend(r.unwrap_or_default()),
+            r => ends.extend(r.ok().flatten()),
         }
     }
-    others.sort_unstable();
-    others.dedup();
-    if others.is_empty() {
+    if ends.is_empty() {
         return Ok(Vec::new());
     }
     // a copy, so the trims the sampling makes stay off the body
     let mut copy = b.clone_standing_for_self()?;
-    let sample = |f| super::offset_executive::points_on(k, &mut copy, f);
-    others.into_iter().map(sample).collect()
+    let mut standing = Vec::new();
+    for (end, on) in ends {
+        for f in on {
+            let mut points = super::offset_executive::points_on(k, &mut copy, f)?;
+            points.retain(|&p| end.leaves(p, reach));
+            standing.push(points);
+        }
+    }
+    Ok(standing)
 }
 
 /// Whether each of the faces [`standing_on_closed_ends`] gave points of has one of them on a face of
