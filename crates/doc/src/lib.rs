@@ -314,6 +314,7 @@ pub use eval::emboss_placement;
 pub use eval::face_point_names;
 pub use eval::face_point_state;
 pub use eval::feature_pattern_matrices;
+pub use eval::followed_setbacks;
 pub use eval::followed_turn_point;
 pub use eval::from_slope_height;
 pub use eval::hole_direction_at;
@@ -387,6 +388,7 @@ pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, 
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
+pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use lineage::SplitBody;

@@ -6047,7 +6047,16 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
     )
     .unwrap();
     let conversion = doc
-        .add_feature(FeatureKind::MeshConvert { body: "Mesh".into(), tolerance: "0.01 mm".into(), method: Default::default(), repair: false }, None)
+        .add_feature(
+            FeatureKind::MeshConvert {
+                body: "Mesh".into(),
+                tolerance: "0.01 mm".into(),
+                method: Default::default(),
+                repair: false,
+                parts_apart: false,
+            },
+            None,
+        )
         .unwrap();
     let mut expected = None;
     for obsolete in [
@@ -10640,4 +10649,13 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
             assert!(m.results[2].error.is_some(), "d {d}: along the faces built past the wall's end");
         }
     }
+}
+
+/// A spreadsheet's "CSV (Macintosh)" ends each line in a carriage return alone: the whole file
+/// read as one header line, so the import reported success and added nothing.
+#[test]
+fn parameters_import_from_a_csv_saved_on_a_mac() {
+    let mut doc = Document::default();
+    let names = doc.import_params("name,unit,expression,comment\rwidth,mm,12 mm,\rheight,mm,width * 2,\r").unwrap();
+    assert_eq!(names, ["width", "height"]);
 }

@@ -1371,6 +1371,16 @@ fn add_split_pieces(removed: &mut BTreeSet<String>, saved: &ModelState, rebuilt:
     }
 }
 
+/// How the notice of a kept body calls it: by its name, with the Midsurface that made it in the
+/// saved model where one did (#39192).
+fn said_of(doc: &Document, saved: &ModelState, name: &str) -> String {
+    let maker = saved.body(name).and_then(|body| doc.feature(body.feature));
+    match maker.filter(|f| matches!(f.kind, FeatureKind::SurfaceMidsurface { .. })) {
+        Some(f) => format!("{name}, the midsurface of {},", f.name),
+        None => name.to_string(),
+    }
+}
+
 /// `name`, or a copy of it when a feature of `doc` has it.
 fn free_name(doc: &Document, name: String) -> String {
     let taken = |n: &str| doc.features.iter().any(|f| f.name == n);
@@ -1851,8 +1861,10 @@ fn keep_bodies(
     let bases = kept.iter().map(|k| (k.body.clone(), k.base_id)).collect();
     for k in kept {
         warnings.push(format!(
-            "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}, so edits of earlier features will not change it; Undo shows the rebuilt one instead",
-            k.body, k.why, k.base
+            "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}, so edits of earlier features will not change it; Undo shows the rebuilt one instead, and so does Use Rebuilt Body",
+            said_of(opened, saved_state, &k.body),
+            k.why,
+            k.base
         ));
     }
     // A step whose work a kept body still has says that instead, unless what it used up says more.
@@ -2907,17 +2919,19 @@ mod tests {
 
     /// The patch's edges picked from another one on: the same corners, edges, area and volume, with the
     /// crown turned by a third of a turn. That is another shape, alone and stitched to its prism, and
-    /// where the crown is steep only the centre of mass tells.
+    /// where the crown is steep only the centre of mass tells: from a crown of 0.25 between straight
+    /// sides, and of 0.3 between these bowed ones. Below that a point looked at on the face does.
     #[test]
     fn a_crowned_patch_turned_by_a_third_of_a_turn_is_another_shape() {
-        for (bow, crown) in [(0.0, 0.25), (1.0, 0.2)] {
+        for (bow, crown, steep) in [(0.0, 0.25, true), (1.0, 0.2, false), (1.0, 0.4, true)] {
             for (stitch, name) in [(false, "P"), (true, "J")] {
                 let [as_picked, again, second, third] = [0, 0, 1, 2].map(|first| capped(first, bow, crown, stitch));
                 let differs = |to: &Session| difference(as_picked.model.state().body(name).unwrap(), to.model.state().body(name));
-                assert_eq!(differs(&again), None, "sides bowed by {bow}, {name}");
+                assert_eq!(differs(&again), None, "sides bowed by {bow}, crown {crown}, {name}");
                 for turned in [&second, &third] {
                     let said = differs(turned).unwrap_or_default();
-                    assert!(said.starts_with(super::CHANGED_CENTRE), "sides bowed by {bow}, {name}: {said}");
+                    let told = said.starts_with(super::CHANGED_CENTRE) || !steep && said.starts_with("its face through ");
+                    assert!(told, "sides bowed by {bow}, crown {crown}, {name}: {said}");
                 }
             }
         }
