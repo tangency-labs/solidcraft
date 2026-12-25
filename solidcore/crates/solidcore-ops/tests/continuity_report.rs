@@ -361,6 +361,7 @@ fn between(a: &(Body, Order), b: &(Body, Order)) -> SheetSeams {
 /// arc of radius 10; straight on but 5 high. Each seam reads the offset, the turn, 1 / 10 and
 /// nothing else, over 8 (over 5 with 3 left open), and the same with the two walls exchanged.
 #[test]
+#[allow(clippy::disallowed_methods)] // where the turned wall is placed, not ops computing geometry
 fn walls_that_meet_at_an_edge_read_their_offset_turn_and_curvature() {
     let first = wall(8.0, [0.0, 0.0], [20.0, 0.0]);
     let turn = 1.5_f64.to_radians();
