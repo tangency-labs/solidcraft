@@ -37,3 +37,23 @@ fn a_rod_cut_by_one_that_crosses_it_by_a_hair_at_a_small_angle_is_built() {
         assert!(measured["bodies"][0]["closed"].as_bool().unwrap(), "{measured:?}");
     }
 }
+
+/// `rod-cut-by-a-hair-0.71.0.sc`, saved by the 0.71.0 release CLI: the two rods at 0.7 degrees, `B`
+/// cut by `A`, then a 0.1 chamfer round one end of `B`. It takes pi (0.1^2 r - 0.1^3 / 3) off the
+/// whole rod. The design opens and rebuilds as it was saved.
+#[test]
+fn a_rod_cut_by_a_hair_in_0_71_0_rebuilds_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rod-cut-by-a-hair-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let want = std::f64::consts::PI * (24.913876293997404 - 0.01 + 0.001 / 3.0);
+    let holds = |s: &mut Session, when: &str| {
+        let got = run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(got, want) < 1e-9, "{when}: {got} not {want}");
+    };
+    holds(&mut s, "shown as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    holds(&mut s, "after the recheck");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
