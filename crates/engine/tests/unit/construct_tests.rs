@@ -3808,6 +3808,23 @@ fn a_corner_of_a_body_that_is_gone_is_not_the_nearest_one_of_another() {
             assert!(near(low(&s, "K"), made), "{command}, back");
         }
     }
+    // A boss joined to the body: its top corner is made by the boss alone, so with the boss gone the
+    // corner of the body below is not it.
+    let mut s = crate::session();
+    cube(&mut s, "A", [0, 0, 0]);
+    let boss = json!({"length": 2, "width": 2, "height": 2, "corner": [1, 1, 4], "operation": "join", "name": "Boss"});
+    run(&mut s, "solid.box", boss);
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [3, 3, 6]}, "name": "X"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Boss", "suppressed": true}));
+    assert!(error_of(&s, "X").contains("reselect it"), "{}", error_of(&s, "X"));
+    // Beside a large body: a corner 0.5 mm from the one that is gone does not stand where it was.
+    let mut s = crate::session();
+    cube(&mut s, "A", [0, 0, 0]);
+    let large = json!({"length": 900, "width": 900, "height": 4, "corner": [4.5, 4, 0], "operation": "new_body"});
+    run(&mut s, "solid.box", large);
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [4, 4, 4]}, "name": "X"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "MakeA", "suppressed": true}));
+    assert!(error_of(&s, "X").contains("reselect it"), "{}", error_of(&s, "X"));
     // The third copy of a pattern of two: neither the body copied nor the other copy is it.
     let mut s = crate::session();
     cube(&mut s, "A", [0, 0, 0]);

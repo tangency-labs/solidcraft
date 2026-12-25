@@ -887,7 +887,7 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
                 let named = makers.as_ref().is_none_or(|m| has_face_of(b, m));
                 for v in ends.into_iter().flatten() {
                     let d = v.dist(*at);
-                    if (named || d <= tol) && best.is_none_or(|(bd, _)| d < bd) {
+                    if (named || d <= point_tolerance(*at)) && best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, v));
                     }
                 }
