@@ -1301,6 +1301,9 @@ fn two_arcs(maps: [&dyn Fn(f64, f64, f64) -> CPoint; 2], t: [f64; 2]) -> Curve {
 /// - on a plane, a cubic of continuous curvature whose curvature changes its slope at two knots, the
 ///   row leaning along it: at G2 `T_2` holds `β² E''`.
 ///
+/// Beside a wall whose own bend jumps, a leaning row may leave a crease of 1e-4 rad ([`super::super::lean`]),
+/// also where two edges of different orders meet.
+///
 /// A smooth face over the side, turning up out of the neighbour's tangent plane, is made to hold the
 /// side's targets at G1 and G2, on the part and on its copy a thousand times as large, the edge whole
 /// and as two edges that meet at the joint. Its normals on the two sides of each joint are compared
@@ -1394,12 +1397,48 @@ fn a_jump_in_the_edges_curvature_leaves_no_crease_in_the_strip() {
                 CPoint::new(size * p.x, size * p.y, size * p.z, p.w)
             })
             .unwrap();
-            let e = crease(&edge, beside, order, lean, cut);
+            let orders = vec![order; if cut { 2 } else { 1 }];
+            let e = crease(&edge, beside, &orders, lean);
             assert!(
                 e < 1e-9,
                 "{name}, G{order}, {size} times, cut {cut}: a crease of {}°",
                 e.to_degrees()
             );
+        }
+    }
+    // a wall swept along a spline whose bend jumps where two edges of different orders meet, and changes
+    // its rate at a knot of each: the leaning rows leave no more than a lean may, whichever comes first
+    let wall = [
+        [0.0, 0.0],
+        [0.5, 0.0],
+        [1.4, 0.2],
+        [2.4, 0.7],
+        [3.4, 1.2],
+        [4.6, 1.3],
+        [5.4, 1.0],
+        [6.0, 0.4],
+    ]
+    .map(|[x, z]| CPoint::from_point(Vec3::new(x, 0.0, z)));
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0];
+    let on_wall: Beside = &|c, order| {
+        Ok(CrossField {
+            analytic: false,
+            ..ruled(c, Ruling::Axis(Vec3::Y), up, order)?
+        })
+    };
+    for size in [1.0, 1000.0] {
+        let points = wall.map(|p| CPoint::new(size * p.x, size * p.y, size * p.z, p.w));
+        let edge = Curve::new(points.to_vec(), 3, knots.to_vec()).unwrap();
+        for lean in [0.3, 1.0] {
+            for orders in [[1, 2], [2, 1]] {
+                let e = crease(&edge, on_wall, &orders, lean);
+                assert!(
+                    e < 1e-4,
+                    "a wall, G{} then G{}, {size} times, a lean of {lean}: a crease of {e}",
+                    orders[0],
+                    orders[1]
+                );
+            }
         }
     }
     // two lines joined by a quarter turn of a thirtieth of a cage span, the sheet outside it: the
@@ -1472,16 +1511,18 @@ fn a_jump_in_the_edges_curvature_leaves_no_crease_in_the_strip() {
 }
 
 /// The largest angle between the normals on the two sides of a joint of `edge` (on `[0, 2]`, a
-/// joint at 1), over the whole depth of a bicubic face made to hold the side's targets to `order`.
-/// `edge` is one edge, or two that meet at 1 (`cut`). The face leaves the neighbour at 0.35 of the
-/// edge's length, turning up by 0.6 and leaning along the edge by `lean` of that.
-fn crease(edge: &Curve, beside: Beside, order: usize, lean: f64, cut: bool) -> f64 {
-    use crate::nurbs::srf_attach::strip::exact_side;
+/// joint at 1), over the whole depth of a bicubic face made to hold the side's targets to `orders`.
+/// `edge` is one edge, or two that meet at 1, with an order each. The face leaves the neighbour at 0.35
+/// of the edge's length, turning up by 0.6 and leaning along the edge by `lean` of that.
+fn crease(edge: &Curve, beside: Beside, orders: &[usize], lean: f64) -> f64 {
+    use crate::nurbs::srf_attach::strip::{exact_side_orders, OrderDrop};
     use crate::nurbs::srf_basic::Surface;
+    let cut = orders.len() > 1;
     let ends: &[f64] = if cut { &[0.0, 1.0, 2.0] } else { &[0.0, 2.0] };
     let fields: Vec<CrossField> = ends
         .windows(2)
-        .map(|w| beside(&edge.extract_seg(w[0], w[1]).unwrap(), order).unwrap())
+        .zip(orders)
+        .map(|(w, &order)| beside(&edge.extract_seg(w[0], w[1]).unwrap(), order).unwrap())
         .collect();
     let at = |s: f64| {
         let side = if s < 2.0 { Side::Right } else { Side::Left };
@@ -1510,12 +1551,12 @@ fn crease(edge: &Curve, beside: Beside, order: usize, lean: f64, cut: bool) -> f
     let vertices = vec![vertex(row); ends.len()];
     let side = SideInput {
         pieces: &pieces,
-        order,
+        order: *orders.iter().max().unwrap(),
         vertices: &vertices,
         corners: [false, false],
         lines: &lines,
     };
-    let mut plan = side_plan(&side, None).unwrap();
+    let mut plan = side_plan_orders(&side, orders, None).unwrap();
     plan.follow(&lines, &mut |_| Ok(row)).unwrap();
     let made = side_rows(&plan, [None, None], None).unwrap();
     assert!(!made.faded, "one face lies beside the edge");
@@ -1547,7 +1588,20 @@ fn crease(edge: &Curve, beside: Beside, order: usize, lean: f64, cut: bool) -> f
             Surface::new(net, 3, 3, clamped(a, b), clamped(0.0, 1.0)).unwrap()
         })
         .collect();
-    let faces = exact_side(&cages, &made.pieces, order, None).unwrap().faces;
+    // where the orders differ the higher eases to the lower over its own face
+    let drops: Vec<OrderDrop> = orders
+        .windows(2)
+        .filter(|o| o[0] != o[1])
+        .map(|o| OrderDrop {
+            before: 0,
+            after: 1,
+            scale: 1.0,
+            ease_end: if o[0] > o[1] { (0, 0.0) } else { (1, 1.0) },
+        })
+        .collect();
+    let faces = exact_side_orders(&cages, &made.pieces, orders, &drops, None)
+        .unwrap()
+        .faces;
     let mut worst = 0.0_f64;
     for joint in curve_knots(edge) {
         for i in 0..=100 {

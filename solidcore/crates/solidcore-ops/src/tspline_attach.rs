@@ -3000,6 +3000,20 @@ fn analytic_case(
     })
 }
 
+/// Whether the face lies on one analytic surface, whose bend jumps nowhere (`CrossField::analytic`). A
+/// general revolution does not count: its profile may be a spline whose bend jumps at a knot.
+fn one_analytic_surface(face: &Face) -> bool {
+    matches!(
+        face.surface,
+        Surface::Plane { .. }
+            | Surface::PlaneThrough { .. }
+            | Surface::Cylinder { .. }
+            | Surface::Cone { .. }
+            | Surface::Sphere { .. }
+            | Surface::Torus { .. }
+    )
+}
+
 /// The field of an analytic case along `e` with `+u` running `sense`.
 fn analytic_field(a: Analytic, e: &NurbsCurve, sense: Sense, order: usize) -> Result<CrossField> {
     match a {
@@ -3063,11 +3077,11 @@ fn exact_field(
         } else {
             Sense::Reversed
         };
-        return Ok(Some((
-            analytic_field(a, &ew.curve, sense, order)?,
-            range_of_curve(&ew.curve),
-            ew.with_side,
-        )));
+        let made = CrossField {
+            analytic: one_analytic_surface(face),
+            ..analytic_field(a, &ew.curve, sense, order)?
+        };
+        return Ok(Some((made, range_of_curve(&ew.curve), ew.with_side)));
     }
     Ok(None)
 }
@@ -3141,15 +3155,7 @@ fn sampled_field(
             .collect::<Result<Vec<_>>>()?;
         let mut made =
             field::sampled(&ew.curve, &stations, &knots, SAMPLED_DEGREE, order).map_err(status)?;
-        made.analytic = matches!(
-            face.surface,
-            Surface::Plane { .. }
-                | Surface::PlaneThrough { .. }
-                | Surface::Cylinder { .. }
-                | Surface::Cone { .. }
-                | Surface::Sphere { .. }
-                | Surface::Torus { .. }
-        );
+        made.analytic = one_analytic_surface(face);
         if halving == SAMPLED_HALVINGS || within_floor(&made, &sites, &station_at)? {
             return Ok(made);
         }

@@ -897,7 +897,8 @@ fn check_order(order: usize) -> Result<()> {
 }
 
 /// The field from its `N^h_u` and `N^h_uu` (unsigned), signed by `sense`; `N^h_us` the
-/// hodograph of the signed `N^h_u`.
+/// hodograph of the signed `N^h_u`. A plane, a cylinder, a cone and a sphere are each one analytic
+/// surface ([`CrossField::analytic`]); a tensor surface and a general revolution need not be.
 fn field(
     kind: FieldKind,
     e: Curve,
@@ -906,6 +907,10 @@ fn field(
     sense: Sense,
     order: usize,
 ) -> Result<CrossField> {
+    let analytic = matches!(
+        kind,
+        FieldKind::Plane | FieldKind::Ruled | FieldKind::Sphere
+    );
     if order == 0 {
         return Ok(CrossField {
             kind,
@@ -913,7 +918,7 @@ fn field(
             n_u: None,
             n_uu: None,
             n_us: None,
-            analytic: kind != FieldKind::Iso,
+            analytic,
         });
     }
     let nu = scaled(nu, sense.factor())?;
@@ -928,7 +933,7 @@ fn field(
         n_u: Some(nu),
         n_uu,
         n_us,
-        analytic: kind != FieldKind::Iso,
+        analytic,
     })
 }
 
@@ -1169,7 +1174,9 @@ pub fn sphere(e: &Curve, center: Vec3, sense: Sense, order: usize) -> Result<Cro
 /// The field of a surface of revolution about the axis through `point` along `axis` along the
 /// curve `e` lying on it: rotation about the axis, `N^h_u = ±(a × r̃, 0)`,
 /// `N^h_uu = (a × (a × r̃), 0)`. The caller checks the on-surface predicate and
-/// [`crosses_parallels`] first.
+/// [`crosses_parallels`] first. The profile may be a spline whose bend jumps, so the field does not count
+/// as one analytic surface: the caller says so where it is ([`CrossField::analytic`]), as on a cylinder,
+/// a cone or a torus.
 pub fn revolution(
     e: &Curve,
     point: Vec3,

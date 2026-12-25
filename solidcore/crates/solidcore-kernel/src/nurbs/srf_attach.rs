@@ -96,7 +96,9 @@ pub struct CrossField {
     /// `N^h_us(s, 0)`, for G2.
     pub n_us: Option<Curve>,
     /// Whether the neighbour is one analytic surface, whose bend jumps nowhere along the curve. A curve
-    /// traced on it lies on it to a tolerance only, so its own second derivative may still jump.
+    /// traced on it lies on it to a tolerance only, so its own second derivative may still jump. False where
+    /// the field cannot tell (an iso line, a revolution, a sampled field): the caller, who knows the
+    /// surface, may say so.
     pub analytic: bool,
 }
 

@@ -27,11 +27,15 @@
 //!   `T_1' · n = -T_1 · n'` jumps by `b Δκ`, a crease no function takes away. At G2 the second row takes the
 //!   neighbour's bend along the leaning row with it, so a jump `Δκ'` of how fast that bend changes along
 //!   the edge leaves one of `b² Δκ' / 2` further in. The share there is limited to what keeps the two
-//!   within [`CREASE`] together, and to no more beyond it. On a flat neighbour nothing jumps,
+//!   within [`CREASE`] together, and to no more beyond it. Where a stretch at G1 meets one at G2, the
+//!   sheet's second row at G2 is eased to what the G1 strip's own is ([`super::strip::exact_side_orders`]):
+//!   `Δκ'` leaves nothing there, but the eased row carries the crease of `T_1` as far out as at G2. So such
+//!   a joint counts the first part at the reach of G2 and not the second. On a flat neighbour nothing jumps,
 //!   nor inside an edge on one analytic face, whatever an edge traced to a tolerance says: read from
 //!   such an edge the limit came and went with the part's size.
 //! - It falls from the end by no more than the way there has room for: the rows keep [`KEPT`] of the
-//!   edge's spacing where the cubic step is steepest, 3/2 of its mean.
+//!   edge's spacing where the cubic step is steepest, 3/2 of its mean. Where the orders differ the rows
+//!   that stand out farthest decide, wherever the step is steepest.
 //!
 //! The pull of a leaning row is its length times `cos ψ`. The length changes slowly and is read at the
 //! grid's lines, but `ψ` turns with the edge, so `cos ψ` is read wherever the pull is: held to the lines,
@@ -438,16 +442,19 @@ impl SidePlan {
         }
         let rows = self.rows.get(first..end).ok_or_else(missing)?;
         let Joined { lo, hi, .. } = Joined::of(rows)?;
-        // how far the longer free end's row stands out
         let longest = self.free.iter().map(|d| d.length()).fold(0.0, f64::max);
-        let row = longest * self.stands_out(first)?;
-        let order = self.stretch_order(first)?;
+        // how far the longer free end's row stands out, at most over the stretches
+        let mut widest = 0.0_f64;
         // the joints where the neighbour's bend jumps: the place, how far along the edge, the most
         let mut joints: Vec<[f64; 3]> = Vec::new();
         let mut far = 0.0;
         let mut last: Option<Vec3> = None;
-        let mut before: Option<[Vec3; 2]> = None;
+        // the bend at the end of the cell before, the order there and how far the row stands out
+        let mut before: Option<([Vec3; 2], usize, f64)> = None;
         for (k, r) in rows.iter().enumerate() {
+            let order = self.stretch_order(first + k)?;
+            let row = longest * self.stands_out(first + k)?;
+            widest = widest.max(row);
             // whether the stretch goes on along the edge of the one before, on one analytic face
             let owner = |k: usize| self.owner.get(k).copied();
             let analytic = owner(first + k).and_then(|o| self.analytic.get(o)) == Some(&true);
@@ -470,9 +477,12 @@ impl SidePlan {
                         last = Some(f.p);
                     }
                     if j == 0 && !inside {
-                        if let (Some([k0, c0]), Some([k1, c1])) = (before, bend_at(r, [a, b])?) {
+                        if let (Some(([k0, c0], order0, row0)), Some([k1, c1])) =
+                            (before, bend_at(r, [a, b])?)
+                        {
+                            let row = row.max(row0);
                             let mut crease = (k1 - k0).length() * row;
-                            if order > 1 {
+                            if order.min(order0) > 1 {
                                 crease += 0.5 * (c1 - c0).length() * row * row;
                             }
                             if crease > CREASE {
@@ -481,11 +491,11 @@ impl SidePlan {
                         }
                     }
                 }
-                before = bend_at(r, [b, a])?;
+                before = bend_at(r, [b, a])?.map(|bend| (bend, order, row));
                 inside = analytic;
             }
         }
-        let fall = (1.0 - KEPT) / 1.5 / row;
+        let fall = (1.0 - KEPT) / 1.5 / widest;
         let mut shares = vec![0.0_f64; joints.len() + 2];
         if free[0] {
             let on: Vec<[f64; 2]> = joints.iter().map(|[_, at, most]| [*at, *most]).collect();
