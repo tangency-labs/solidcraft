@@ -252,6 +252,18 @@ pub(crate) fn sketch_curves(value: Option<&Value>, format: Format, writer: Optio
     Ok(Some(asked))
 }
 
+/// `sketch_curves_only` as `file.export` reads it: true leaves every body out, which takes curves
+/// to write (`curves`) and no choice of bodies (`bodies_chosen`).
+pub(crate) fn curves_alone(value: Option<&Value>, curves: bool, bodies_chosen: bool) -> Result<bool, String> {
+    match value {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if !curves => Err("`sketch_curves_only` needs `sketch_curves`: true, or the sketches to write".into()),
+        Some(Value::Bool(true)) if bodies_chosen => Err("`sketch_curves_only` writes no body: leave out `bodies` and `visible_only`".into()),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err("`sketch_curves_only` must be true or false".into()),
+    }
+}
+
 /// The AP242 edition a STEP export declares, by its number.
 #[derive(Clone, Copy, Debug)]
 pub struct StepEditionParam(pub Ap242Edition);
@@ -1171,6 +1183,9 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
         out.stamp = step_stamp(m.get("stamp"), format, out.writer).map_err(refuse::<D::Error>)?;
         let curves = sketch_curves(m.get("sketch_curves"), format, out.writer).map_err(refuse::<D::Error>)?;
+        let bodies_chosen = out.visible_only == Some(true) || out.bodies.as_ref().is_some_and(|b| !b.0.is_empty());
+        let alone = curves_alone(m.get("sketch_curves_only"), curves.is_some(), bodies_chosen).map_err(refuse::<D::Error>)?;
+        out.sketch_curves_only = alone.then_some(true);
         out.sketch_curves = curves.map(|asked| SketchCurvesParam(Some(asked)));
         // Read before MJCF, URDF and SDF return, so none of them takes `chord` silently, as the
         // handler refuses it for them.

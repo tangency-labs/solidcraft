@@ -5939,7 +5939,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let quality = mesh_quality(p, cmd)?;
     let parts = mesh_parts(s, p, cmd, format)?;
-    let shown = if curves_alone(p, cmd, sketch_curves.is_some())? { None } else { shown_bodies(s, cmd, p)? };
+    let bodies_chosen = !string_list(cmd, p, "bodies")?.is_empty() || visible_only(p, cmd)?;
+    let alone = crate::schema::file::curves_alone(p.get("sketch_curves_only"), sketch_curves.is_some(), bodies_chosen).map_err(|e| bad(cmd, e))?;
+    let shown = if alone { None } else { shown_bodies(s, cmd, p)? };
     let only_curves = shown.is_none();
     if only_curves && sketch_curves.is_none() {
         return Err(no_visible_body(cmd));
@@ -5969,20 +5971,6 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let curves = curves_asked(p, cmd, sketch_curves, &bodies)?;
     let written = Written { bodies: &bodies, only_curves, curves };
     export_to_stamped(s, cmd, path, format, &written, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix)
-}
-
-/// `sketch_curves_only` as `file.export` reads it: true leaves every body out, which takes curves
-/// to write (`curves`) and no choice of bodies.
-fn curves_alone(p: &Value, cmd: &str, curves: bool) -> Result<bool> {
-    match p.get("sketch_curves_only") {
-        None | Some(Value::Null | Value::Bool(false)) => Ok(false),
-        Some(Value::Bool(true)) if !curves => Err(bad(cmd, "`sketch_curves_only` needs `sketch_curves`: true, or the sketches to write")),
-        Some(Value::Bool(true)) if !string_list(cmd, p, "bodies")?.is_empty() || visible_only(p, cmd)? => {
-            Err(bad(cmd, "`sketch_curves_only` writes no body: leave out `bodies` and `visible_only`"))
-        }
-        Some(Value::Bool(true)) => Ok(true),
-        Some(_) => Err(bad(cmd, "`sketch_curves_only` must be true or false")),
-    }
 }
 
 /// The sketches whose curves an export writes: `asked`, and beside the bodies given by name
