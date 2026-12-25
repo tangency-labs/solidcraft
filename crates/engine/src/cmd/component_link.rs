@@ -4731,7 +4731,11 @@ pub(super) fn with_before_settle_reread<T>(hook: impl FnOnce() + 'static, run: i
 /// changed, cannot be read, or has no recorded digest stays as it was, so Update Links handles it
 /// with its warnings and undo step. Neither an unsaved change nor a step to undo: the design looks
 /// as the linked designs say.
-pub(super) fn settle_old_links(s: &mut Session) {
+///
+/// Returns a warning for the open's reply when a link could not be read. As in Update Links, the
+/// others are still settled then; but when the update as a whole fails, or is cancelled, the design
+/// is put back as it was opened. The next open tries again.
+pub(super) fn settle_old_links(s: &mut Session) -> Option<String> {
     let own = s.path.as_deref();
     let comps: Vec<u64> = s
         .doc
@@ -4751,10 +4755,50 @@ pub(super) fn settle_old_links(s: &mut Session) {
         .map(|(c, _)| *c)
         .collect();
     if comps.is_empty() || comps.len() > 10_000 {
-        return;
+        return None;
     }
-    if update_links_inner(s, &json!({"components": comps}), true).is_ok() {
-        s.mark_saved();
+    let before = s.before_change();
+    let done = update_links_inner(s, &json!({"components": comps}), true);
+    if solidcraft_doc::progress::cancelled() {
+        s.put_back(before);
+        return None;
+    }
+    let unread: Vec<String> = match done {
+        Ok(reply) => {
+            s.mark_saved();
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            reply["failed"].as_array().into_iter().flatten().map(|f| format!("{}: {}", text(&f["name"]), text(&f["error"]))).collect()
+        }
+        Err(e) => {
+            let unread = unsettled_links(s, &comps, e);
+            s.put_back(before);
+            unread
+        }
+    };
+    if unread.is_empty() {
+        return None;
+    }
+    // The status line shows the message whole: a design with hundreds of such links names a few.
+    const NAMED: usize = 5;
+    let mut links = unread.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join("; ");
+    if unread.len() > NAMED {
+        links.push_str(&format!("; … (+{})", unread.len() - NAMED));
+    }
+    Some(solidcraft_ui_text::format_with_shared_english("document.old_links_not_read", &[("links", &links)]))
+}
+
+/// Which links the failed update `e` of the links `comps` is about, each with the reason. Read
+/// from `s` as the update left it.
+fn unsettled_links(s: &Session, comps: &[u64], e: EngineError) -> Vec<String> {
+    let name = |id: u64| s.doc.components.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| c.name.clone());
+    // The update fails for any link of the design whose bodies can't be built, read again or not.
+    let broken: Vec<String> =
+        s.doc.links.iter().filter_map(|(c, link)| Some(format!("{}: {}", name(*c), s.model.result(link.feature)?.error.as_ref()?))).collect();
+    match e {
+        // It names each link itself.
+        EngineError::BadParams { msg, .. } => vec![msg],
+        EngineError::Other(_) if !broken.is_empty() => broken,
+        e => vec![format!("{}: {e}", comps.iter().map(|c| name(*c)).collect::<Vec<_>>().join(", "))],
     }
 }
 

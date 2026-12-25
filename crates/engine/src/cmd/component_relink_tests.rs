@@ -1590,6 +1590,141 @@ fn linked_split_face_strips_keep_distinct_colours_through_link_reopen_update_and
     let _ = std::fs::remove_dir_all(dir);
 }
 
+const PART_NUMBER_EXPRESSION: &str = "part_number_expression";
+
+/// An assembly that links a design per name in `parts`, each with the part number `<name>-1`. The
+/// links of `old` are as an earlier version saved them: they hold the expression of a part number,
+/// which this assembly's `span` works out (UNIT-3000).
+fn assembly_with_old_links(dir: &Path, parts: &[&str], old: &[&str]) -> Session {
+    let mut s = Session::default();
+    for name in parts {
+        let file = dir.join(format!("{name}.solidcraft"));
+        let mut part = properties_part(&file, "Steel", None, [12, 34, 56]);
+        run(&mut part, "document.metadata.set", json!({"values": {"part_number": format!("{name}-1")}}));
+        run(&mut part, "file.save", json!({}));
+        run(&mut s, "component.insert_design", json!({"path": file, "name": name}));
+    }
+    for name in old {
+        let c = component_named(&s, name);
+        let doc = s.doc_mut();
+        let expression = json!("'UNIT-' + number(span, 0)");
+        doc.links.get_mut(&c).unwrap().inherited_metadata.0.insert(PART_NUMBER_EXPRESSION.into(), expression.clone());
+        doc.components.iter_mut().find(|x| x.id == c).unwrap().metadata.0.insert(PART_NUMBER_EXPRESSION.into(), expression);
+    }
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "3000 mm"}));
+    s
+}
+
+fn component_named(s: &Session, name: &str) -> u64 {
+    s.doc.components.iter().find(|c| c.name == name).unwrap().id
+}
+
+fn part_number(s: &Session, name: &str) -> Option<String> {
+    part_property(s, component_named(s, name), "part_number")
+}
+
+/// An import no reader takes.
+fn unreadable_import() -> solidcraft_doc::FeatureKind {
+    solidcraft_doc::FeatureKind::Import {
+        file: "broken.step".into(),
+        step: "not a step file".into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    }
+}
+
+fn open_warnings(reply: &Value) -> Vec<&str> {
+    reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+/// Opening reads an old link again, and the update then fails for the bodies of another link: the
+/// design is as it was saved, a warning names that link, and every open tries again. Update Links,
+/// which reads the broken link again too, brings both up to date and can be undone.
+#[test]
+fn an_open_whose_old_links_cannot_be_settled_leaves_the_design_as_saved_and_names_the_link() {
+    let dir = folder("old-links-restore");
+    let mut s = assembly_with_old_links(&dir, &["Good", "Broken"], &["Good"]);
+    let broken = s.doc.links[&component_named(&s, "Broken")].feature;
+    s.doc_mut().feature_mut(broken).unwrap().kind = unreadable_import();
+    s.refresh();
+    let why = s.model.result(broken).unwrap().error.clone().expect("the import fails");
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    for _ in 0..2 {
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": assembly}));
+        let warnings = open_warnings(&reply);
+        let said: Vec<_> = warnings.iter().filter(|w| w.contains("Update Links")).collect();
+        assert_eq!(said.len(), 1, "{warnings:?}");
+        assert!(said[0].contains(&format!("Broken: {why}")) && !said[0].contains("Good: "), "{warnings:?}");
+        assert_eq!(part_number(&opened, "Good").as_deref(), Some("UNIT-3000"), "as it was saved");
+        let good = &opened.doc.links[&component_named(&opened, "Good")];
+        assert!(good.inherited_metadata.get(PART_NUMBER_EXPRESSION).is_some(), "the link is still an old one");
+        assert!(!opened.is_dirty() && opened.undo.is_empty());
+        assert_eq!(opened.model.state().bodies.iter().filter(|b| b.feature == good.feature).count(), 1);
+
+        run(&mut opened, "component.update_links", json!({}));
+        assert_eq!(part_number(&opened, "Good").as_deref(), Some("Good-1"));
+        assert_eq!(opened.model.result(broken).unwrap().error, None, "its bodies are read again");
+        run(&mut opened, "edit.undo", json!({}));
+        assert_eq!(part_number(&opened, "Good").as_deref(), Some("UNIT-3000"));
+        assert!(!opened.is_dirty(), "undo is back at the design as opened");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Old links whose own designs can't be read are each named in one warning; the one that can be
+/// read is settled, as Update Links settles it, and nothing is left to save or undo.
+#[test]
+fn an_open_names_every_old_link_it_cannot_read_and_settles_the_others() {
+    let dir = folder("old-links-unread");
+    let all = ["Good", "BadOne", "BadTwo"];
+    let mut s = assembly_with_old_links(&dir, &all, &all);
+    for name in ["BadOne", "BadTwo"] {
+        // The part fails to build now. The link last read this file, so opening reads it again.
+        let file = dir.join(format!("{name}.solidcraft"));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        part.doc_mut().add_feature(unreadable_import(), Some("Lost")).unwrap();
+        part.refresh();
+        run(&mut part, "file.save", json!({}));
+        let c = component_named(&s, name);
+        s.doc_mut().links.get_mut(&c).unwrap().file_sha256 = super::file_sha256(&file, None, false);
+    }
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": assembly}));
+    let warnings = open_warnings(&reply);
+    let said: Vec<_> = warnings.iter().filter(|w| w.contains("Update Links")).collect();
+    assert_eq!(said.len(), 1, "{warnings:?}");
+    assert!(said[0].contains("BadOne: ") && said[0].contains("BadTwo: ") && !said[0].contains("Good: "), "{warnings:?}");
+    let numbers = all.map(|name| part_number(&opened, name).unwrap());
+    assert_eq!(numbers, ["Good-1", "UNIT-3000", "UNIT-3000"]);
+    assert!(!opened.is_dirty() && opened.undo.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With every old link read, opening settles them and has nothing to say.
+#[test]
+fn an_open_that_settles_its_old_links_gives_no_warning() {
+    let dir = folder("old-links-settled");
+    let mut s = assembly_with_old_links(&dir, &["Good"], &["Good"]);
+    assert_eq!(part_number(&s, "Good").as_deref(), Some("UNIT-3000"), "the old state");
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": assembly}));
+    assert_eq!(open_warnings(&reply), Vec::<&str>::new());
+    assert_eq!(part_number(&opened, "Good").as_deref(), Some("Good-1"));
+    assert!(!opened.is_dirty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn unchanged_linked_face_overrides_do_not_reorder_assignments_or_report_updates() {
     use solidcraft_doc::appearance::{FaceLook, Look};
