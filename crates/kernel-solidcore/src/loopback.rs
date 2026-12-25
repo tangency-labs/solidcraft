@@ -135,6 +135,14 @@ impl LoopbackKernel {
         Some(made.map(Self::hold_made).map_err(BackendError::from))
     }
 
+    /// [`LoopbackKernel::held`] for a blend and the picks whose edges it removed.
+    #[allow(clippy::type_complexity)]
+    fn held_removing(
+        made: crate::Result<(Body, Vec<solidcore_record::Vec3>)>,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
+        Some(made.map(|(body, gone)| (Self::hold_made(body), gone)).map_err(BackendError::from))
+    }
+
     /// [`LoopbackKernel::held`] for several bodies.
     fn held_each(made: crate::Result<Vec<Body>>) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
         Some(made.map(|bodies| bodies.into_iter().map(Self::hold_made).collect()).map_err(BackendError::from))
@@ -157,7 +165,9 @@ impl LoopbackKernel {
         Some(match *tool {
             HeldSplitTool::Plane(p) => crate::SplitTool::Plane(p),
             HeldSplitTool::Face { body, face } => crate::SplitTool::Face { body: Self::own(body)?, face: usize::try_from(face).ok()? },
-            HeldSplitTool::Curves { plane, curves, along } => crate::SplitTool::Curves { plane, curves: curves.to_vec(), along },
+            HeldSplitTool::Curves { plane, curves, along, one_curve } => {
+                crate::SplitTool::Curves { plane, curves: curves.to_vec(), along, one_curve: one_curve.to_vec() }
+            }
             HeldSplitTool::Curves3d { wires } => crate::SplitTool::Curves3d { wires: wires.to_vec() },
         })
     }
@@ -245,11 +255,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         radius: f64,
         turn: solidcraft_kernel_api::FilletTurn,
     ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
-        let (made, gone) = match crate::fillet_removing(Self::own(body)?, edges, radius, turn) {
-            Ok((made, gone)) => (Ok(made), gone),
-            Err(e) => (Err(e), Vec::new()),
-        };
-        Some(Self::held(made)?.map(|b| (b, gone)))
+        Self::held_removing(crate::fillet_removing(Self::own(body)?, edges, radius, turn))
     }
 
     fn fillet_each(
@@ -302,9 +308,9 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         edges: &[solidcore_record::Vec3],
         d1: f64,
         side: solidcraft_kernel_api::ChamferSide,
-        flip: bool,
+        first: solidcraft_kernel_api::FirstFace,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::chamfer_sides_carrying_face(Self::own(body)?, edges, d1, side, flip))
+        Self::held(crate::chamfer_sides_carrying_face(Self::own(body)?, edges, d1, side, first))
     }
 
     fn fillet_variable(
@@ -337,8 +343,13 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map_err(BackendError::from))
     }
 
-    fn fillet_chord(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], chord: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_chord(Self::own(body)?, edges, chord))
+    fn fillet_chord(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        chord: f64,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
+        Self::held_removing(crate::fillet_chord_removing(Self::own(body)?, edges, chord))
     }
 
     fn fillet_g2(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], radius: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -352,12 +363,12 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         radius: f64,
         setbacks: &[(solidcore_record::Vec3, f64)],
         curvature: bool,
-    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
         let own = Self::own(body)?;
-        Self::held(if curvature {
-            crate::fillet_g2_with_g2_corners(own, edges, radius, setbacks)
+        Self::held_removing(if curvature {
+            crate::fillet_g2_with_g2_corners_removing(own, edges, radius, setbacks)
         } else {
-            crate::fillet_g2_corners(own, edges, radius, setbacks)
+            crate::fillet_g2_corners_removing(own, edges, radius, setbacks)
         })
     }
 
