@@ -330,7 +330,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "source": string("The TypeScript program"),
                     "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back; no files written (default false)"},
                     "rollback": {"type": "boolean", "description": "Go back to the start when the script fails (default true)"},
-                    "steps": {"type": "boolean", "description": "List every step (default true); false lists only steps with a problem or warning, and still checks them all"},
+                    "steps": {"type": "boolean", "description": "List every step (default true); false lists only steps with a problem or warning; all are still checked, unless `deltas` is false"},
                     "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
                     "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
                     "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},

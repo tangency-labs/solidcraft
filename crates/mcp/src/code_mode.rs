@@ -439,7 +439,7 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let rollback_steps = steps.ran.iter().filter(|id| !is_pure_read(id)).count();
     let needs_rollback = rollback_steps > 0 || steps.attempted_write;
     if !list_steps {
-        // Every step was measured and checked all the same; `commands` counts them.
+        // The steps were checked all the same; `commands` counts them.
         steps.rows.retain(needs_a_look);
     }
     let mut reply = json!({"ok": result.is_ok(), "steps": steps.rows, "commands": commands, "reads": steps.reads});
