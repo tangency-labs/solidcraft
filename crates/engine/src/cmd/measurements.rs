@@ -105,17 +105,38 @@ impl Scene {
         Ok(Scene { own, world, placed, of_body })
     }
 
-    /// The placement of `body` that `item` was picked in.
-    fn placement(&self, item: &MeasuredItem, body: &str) -> Option<&Placed> {
+    /// The placement of `body` that `item` was picked in, or where that stands now.
+    fn placement(&self, s: &Session, item: &MeasuredItem, body: &str) -> std::result::Result<&Placed, (State, String)> {
         let all = || self.of_body.get(body).into_iter().flatten().filter_map(|i| self.placed.get(*i));
-        // The component was put into another one, or taken out of it: the same occurrence, by
-        // another path.
-        let same_occurrence = || {
-            let mut found = all().filter(|p| p.path.last() == item.path.last());
+        let only = |fits: &dyn Fn(&&Placed) -> bool| {
+            let mut found = all().filter(fits);
             found.next().filter(|_| found.next().is_none())
         };
-        // The body was given to another component: it stayed where it was, in the first placement.
-        all().find(|p| p.path == item.path).or_else(same_occurrence).or_else(|| all().find(|p| p.component != item.component))
+        // The component was put into another one, or taken out of it: the same occurrence, by
+        // another path.
+        let same_occurrence = || only(&|p| !p.path.is_empty() && p.path.last() == item.path.last());
+        // The body was given to a component inside the one it was in, or around it: it stayed where
+        // it was, in the first placement there.
+        let moved = |p: &&Placed| p.component != item.component;
+        let around = || all().filter(moved).find(|p| p.path.starts_with(&item.path) || item.path.starts_with(&p.path));
+        let found = all().find(|p| p.path == item.path).or_else(same_occurrence).or_else(around).or_else(|| only(&moved));
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        // Never another placement than the one picked: that would be another number.
+        let occurrence = Anchor::Occurrence { path: item.path.clone(), name: item.placed.clone(), at: None };
+        if let Found::Gone { why, .. } = markups::stand(s, &self.own, &occurrence, &MEASURED).0 {
+            return Err((State::Lost, why));
+        }
+        let component = item.path.last().map_or(Some(0), |id| s.doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.component));
+        if component != Some(item.component) {
+            return Err((State::Lost, format!("the component `{}` was replaced by another one", item.placed)));
+        }
+        if all().any(|p| moved(&p)) {
+            return Err((State::Lost, format!("the body `{body}` was moved to a component that is placed more than once")));
+        }
+        let what = if item.placed.is_empty() { format!("the component with `{body}`") } else { format!("the component `{}`", item.placed) };
+        Err((State::NotNow, format!("{what} is not placed now: the feature that places it, or the active configuration, leaves it out")))
     }
 }
 
@@ -150,15 +171,9 @@ fn stand(s: &Session, scene: &Scene, item: &MeasuredItem) -> Stand {
         (Found::Anchored { .. } | Found::Moved { .. }, Some(on)) => on,
         (Found::Anchored { .. } | Found::Moved { .. }, None) => return not(State::Unchecked, format!("`{}` could not be found", item.body)),
     };
-    let Some(placed) = scene.placement(item, body.definition_name()) else {
-        let occurrence = Anchor::Occurrence { path: item.path.clone(), name: item.placed.clone(), at: None };
-        return match markups::stand(s, &scene.own, &occurrence, &MEASURED).0 {
-            Found::Gone { why, .. } => not(State::Lost, why),
-            _ => not(
-                State::NotNow,
-                format!("the component `{}` is not placed now: the feature that places it, or the active configuration, leaves it out", item.placed),
-            ),
-        };
+    let placed = match scene.placement(s, item, body.definition_name()) {
+        Ok(placed) => placed,
+        Err((state, why)) => return not(state, why),
     };
     Stand {
         row: MeasurementItem {
