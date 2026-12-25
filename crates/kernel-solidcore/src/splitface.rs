@@ -999,9 +999,9 @@ impl ToolSide {
         self.0.iter().filter_map(|m| m.near(p)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
     }
 
-    /// How far `p` is from the tool's nearest patch (infinite where it can't be told).
-    fn distance(&self, p: Vec3) -> f64 {
-        self.0.iter().filter_map(|m| m.near(p)).map(|(d, _)| d).fold(f64::INFINITY, f64::min)
+    /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).
+    fn holds(&self, p: Vec3, tol: f64) -> bool {
+        self.0.iter().filter_map(|m| m.near(p)).any(|(d, _)| d <= tol)
     }
 }
 
@@ -1134,7 +1134,7 @@ fn edges_along(split: &Body, faces: &[usize], fields: &[ToolSide], tol: f64) -> 
             }
             let Some(c) = split.edge_curve(e) else { return false };
             let [t0, t1] = c.interval();
-            let on = |field: &ToolSide| (0..=4).all(|k| c.point(t0 + (t1 - t0) * f64::from(k) / 4.0).is_some_and(|p| field.distance(p) <= tol));
+            let on = |field: &ToolSide| (0..=4).all(|k| c.point(t0 + (t1 - t0) * f64::from(k) / 4.0).is_some_and(|p| field.holds(p, tol)));
             fields.iter().any(on)
         })
         .collect()
