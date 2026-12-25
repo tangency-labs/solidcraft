@@ -5,7 +5,7 @@
 //! in a difference and adds up in a sum, and takes its own row among the variance shares.
 //!
 //! The worst case never reads it: every part may still be at its worst limit. Only normal processes
-//! take part; what is left of another shape without a normal part has no shape of its own.
+//! take part: taking a normal part out of another shape leaves none that could be drawn.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -111,7 +111,7 @@ impl<'a> Shared<'a> {
         Ok(Self { effects, own })
     }
 
-    /// What `variable`, whose whole spread is `std_dev`, has of it on its own.
+    /// What `variable`, whose whole standard deviation is `sigma`, has of it on its own.
     pub fn own(&self, variable: usize, sigma: f64) -> f64 {
         self.own.get(&variable).copied().unwrap_or(sigma)
     }
