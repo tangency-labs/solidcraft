@@ -4947,6 +4947,11 @@ pub enum FeatureKind {
         /// the mesh as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         repair: bool,
+        /// Parts of the mesh that run through each other keep their own faces instead of being
+        /// united: the conversion of designs from before format 101, whose features name those
+        /// faces (`format/pending/mesh-convert-parts-apart.rs`). Never set on a new conversion.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parts_apart: bool,
     },
     /// Derive a reduced mesh without changing its upstream source.
     MeshReduce {
@@ -5859,12 +5864,15 @@ impl PhysicalOverride {
     pub const MAX_MASS: f64 = 1e9;
 
     /// Whether these are numbers a command accepts, unlike what a hand-edited file could hold.
+    /// Every number is at most [`crate::format::MAX_REAL`] either way: a design file refuses
+    /// a larger one, so it would save but not open again.
     pub fn is_sane(&self) -> bool {
+        let held = |x: &f64| x.is_finite() && x.abs() <= crate::format::MAX_REAL;
         self.mass.is_finite()
             && self.mass > 0.0
             && self.mass <= Self::MAX_MASS
-            && self.com.is_none_or(|c| c.iter().all(|x| x.is_finite()))
-            && self.inertia.is_none_or(|i| i.iter().all(|x| x.is_finite()) && i[..3].iter().all(|x| *x > 0.0))
+            && self.com.is_none_or(|c| c.iter().all(held))
+            && self.inertia.is_none_or(|i| i.iter().all(held) && i[..3].iter().all(|x| *x > 0.0))
     }
 }
 
@@ -6407,6 +6415,9 @@ pub enum PatternKind {
         /// `spacing` is the distance from the first to the last instance.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extent: bool,
+        /// Space the instances over the remaining path, or a full lap for a closed chain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        even_spacing: bool,
         /// Run from the path's other end.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
@@ -7427,6 +7438,20 @@ pub fn part_scope_participants(component: u64) -> Vec<String> {
     vec![format!("{PART_SCOPE}{component}")]
 }
 
+/// A picked sheet of a Midsurface by its walls ([`Feature::sheet_walls`]): the pick, as the name in
+/// `face_names` and its point, and the names of the two walls the sheet lies halfway between. A
+/// pick with another name or point is another pick, and this says nothing of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SheetWalls {
+    pub face: String,
+    pub at: Vec3,
+    pub walls: [String; 2],
+    /// The walls are of the sheet in use, and another could be the one picked: found as an older
+    /// design opened. The feature says so until its sheet is picked again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
     pub id: u64,
@@ -7528,6 +7553,12 @@ pub struct Feature {
     /// feature with face names stored by an older build) keeps the names older builds gave.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_face_order: bool,
+    /// The two walls that each picked sheet of a Midsurface lies halfway between (#39192): its number
+    /// can be another sheet's after an edit. Set when the sheet is picked, and for a design saved
+    /// before then, whose picks are found by number, point and the Midsurface's own picks, as it
+    /// opens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheet_walls: Vec<SheetWalls>,
     /// A Tab and Slot's plates keep the face history of the cuts that made them (#26957), so a
     /// face it only notches keeps its name. Set on a Tab and Slot when it is made; one without it
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
@@ -8618,6 +8649,9 @@ pub struct Visibility {
     /// Named joint origins whose triads are hidden. Their names are independent of joint and construction names.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_joint_origins: Vec<String>,
+    /// Saved cable routes by id: their centrelines are not drawn (their Cable bodies still are).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_routes: Vec<u64>,
     /// The browser's Origin folder is hidden (`None`: the app's preference decides).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -8695,6 +8729,7 @@ impl Visibility {
             && self.hidden_joints.is_empty()
             && self.hidden_weld_symbols.is_empty()
             && self.hidden_joint_origins.is_empty()
+            && self.hidden_routes.is_empty()
             && self.origin_hidden.is_none()
             && self.shown_component_origins.is_empty()
             && self.hidden_profiles.is_empty()
@@ -10796,6 +10831,7 @@ impl Document {
             least_face_piece_order: false,
             name_kept_by: None,
             section_face_order: false,
+            sheet_walls: Vec::new(),
             plate_face_history: false,
             closed_surface_models,
             pattern_names_in_order: false,
