@@ -1833,6 +1833,10 @@ fn lost_text(name: &str, error: &str) -> String {
     if error.starts_with(&format!("{name}: ")) { error.to_string() } else { format!("{name}: {error}") }
 }
 
+fn failed_features(s: &Session) -> impl Iterator<Item = (&solidcraft_engine::doc::FeatureResult, &str)> {
+    s.model.results.iter().filter_map(|r| r.error.as_deref().map(|error| (r, error)))
+}
+
 /// Every failing timeline feature, one per line, as an error that says `what_now` (what the
 /// command did about it); Ok when none fails. `run` and `eval` fail on this one rule (#11225).
 /// With `skip_newer_features`, a feature from a newer SolidCraft that this build can't rebuild
@@ -1843,9 +1847,10 @@ fn timeline_ok(s: &Session, skip_newer_features: bool, lost: &[String], what_now
     };
     // A feature `component.update_links` left failing, with the very error it warned about, is not
     // skipped when the error has changed since: that failure is a different one.
-    let skipped = |r: &solidcraft_engine::doc::FeatureResult| newer(r.id) || r.error.as_ref().is_some_and(|e| lost.contains(&lost_text(&r.name, e)));
-    let failed: Vec<String> =
-        s.model.results.iter().filter(|r| !skipped(r)).filter_map(|r| r.error.as_ref().map(|e| format!("  {}: {e}", r.name))).collect();
+    let failed: Vec<String> = failed_features(s)
+        .filter(|(r, error)| !newer(r.id) && (lost.is_empty() || !lost.contains(&lost_text(&r.name, error))))
+        .map(|(r, error)| format!("  {}: {error}", r.name))
+        .collect();
     if failed.is_empty() {
         return Ok(());
     }
@@ -2356,6 +2361,25 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     if let Some(w) = capture::warning(png.renderer) {
         solidcraft_engine::note!("warning: {w}");
         reply["warning"] = json!(w);
+    }
+    print_picture_reply(&s, reply)
+}
+
+/// Keep untrusted model text within one terminal/log diagnostic. The JSON reply keeps it verbatim.
+fn picture_diagnostic(name: &str, error: &str) -> String {
+    lost_text(name, error).escape_debug().to_string()
+}
+
+/// Like a body export, a picture can omit even a feature from a newer version. Report every
+/// failure, but keep a successful image write successful for scripts that inspect broken parts.
+fn print_picture_reply(s: &Session, mut reply: Value) -> Result<(), String> {
+    let mut failed = Vec::new();
+    for (feature, error) in failed_features(s) {
+        solidcraft_engine::note!("warning: timeline feature failed: {}", picture_diagnostic(&feature.name, error));
+        failed.push(json!({"id": feature.id, "name": feature.name, "error": error}));
+    }
+    if !failed.is_empty() {
+        reply["failed_features"] = Value::Array(failed);
     }
     print_line(&pretty(&reply))
 }
@@ -3022,6 +3046,12 @@ mod tests {
         MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, known_args, measure_ok, one_positional, parse_exec_args,
         parse_mcp_http_args, read_session, says_design, skipped_body_lines,
     };
+
+    #[test]
+    fn picture_diagnostic_escapes_control_characters() {
+        assert_eq!(super::picture_diagnostic("Fillet1\n\u{1b}[31m", "bad\r\nerror"), r"Fillet1\n\u{1b}[31m: bad\r\nerror");
+        assert_eq!(super::picture_diagnostic("Échanfrein", "failed"), "Échanfrein: failed");
+    }
 
     /// A file is a design by its own `format` alone, wherever that stands in it, and is read to its
     /// end: a cut-off file or one with text after it is neither a design nor a script.
