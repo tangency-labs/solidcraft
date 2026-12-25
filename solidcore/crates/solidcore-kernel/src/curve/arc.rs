@@ -351,6 +351,26 @@ pub fn curves_meet(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<Verdict
     Ok(distance(ea.end, eb.start).at_most(tol))
 }
 
+/// Whether another of `curves` than `i` and `j` starts or ends where `i` ends and `j` starts, to
+/// `tol`: loops of one region that touch there. A distance too near `tol` to tell counts as one.
+///
+/// # Errors
+///
+/// Those of [`Curve::ends`].
+pub fn others_at_joint(k: &Kernel, curves: &[Curve], i: usize, j: usize, tol: f64) -> Result<bool> {
+    let Some(joint) = curves.get(i).map(|c| c.ends(k)).transpose()? else {
+        return Ok(false);
+    };
+    let there = |p: Point3| distance(p, joint.end).at_most(tol) != Verdict::No;
+    for (x, c) in curves.iter().enumerate() {
+        let e = c.ends(k)?;
+        if (x != i && there(e.end)) || (x != j && there(e.start)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `p` lies within `tol` of the point of `circle` at angle `t` (given within
 /// `t_bound`), certified: the distance's rounding plus
 /// [`ArcDefinition::point_at_bounded`]'s.
@@ -403,6 +423,8 @@ pub enum Join {
     /// longest piece (the first of those longer than the others by no more than the
     /// tolerance at the rim).
     ClosedAtMiddleOfLongest,
+    /// The full circle, its seam where the run starts.
+    ClosedAtRunStart,
 }
 
 /// The one arc of a run of arcs on one circle, end to end, on the first piece's circle
@@ -479,6 +501,7 @@ pub fn join_arcs(
     let (start, end) = match join {
         Join::Open => (first.start, total),
         Join::ClosedAtFrameStart => (0.0, TAU),
+        Join::ClosedAtRunStart => (first.start, first.start + TAU),
         Join::ClosedAtMiddleOfLongest => {
             // The first piece unless another is proved longer at the rim than the
             // tolerance: pieces equal to within it keep the earliest.

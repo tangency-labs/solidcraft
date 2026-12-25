@@ -8599,3 +8599,90 @@ fn a_narrow_bump_in_a_straight_spline_side_is_extruded() {
         assert!((got - want).abs() < 1e-7, "{h}: {got}, not {want}");
     }
 }
+
+/// The circle of radius 5 about (`x`, `y`, 0) in as many arcs as `pieces` says, the first from
+/// `turn` round from +x.
+fn round_hole(x: f64, y: f64, turn: f64, pieces: usize) -> Vec<Curve> {
+    let step = TAU / pieces as f64;
+    (0..pieces)
+        .map(|i| Curve::Arc {
+            center: [x, y, 0.0],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: turn + step * i as f64,
+            end: turn + step * (i + 1) as f64,
+        })
+        .collect()
+}
+
+/// Arcs of one circle stay apart where another loop of the region touches their joint, and join
+/// everywhere else: a circle touched at one point is whole with its seam there, one touched at
+/// two is two arcs.
+#[test]
+fn the_arcs_of_a_region_stay_apart_where_its_loops_touch() {
+    use solidcore_ops::sweep::{join_circle_runs, join_circle_runs_of_region};
+    rig_fixes();
+    // holes in a row, touching at x = 25 and 35, each circle in halves from its left or right
+    let row: Vec<Curve> = [(20.0, PI), (30.0, 0.0), (40.0, 0.0)]
+        .into_iter()
+        .flat_map(|(x, turn)| round_hole(x, 15.0, turn, 2))
+        .collect();
+    assert_eq!(join_circle_runs(&row, JOIN).unwrap().len(), 3);
+    let joined = join_circle_runs_of_region(&row, JOIN).unwrap();
+    let ends: Vec<[f64; 2]> = joined
+        .iter()
+        .map(|c| match c {
+            Curve::Arc {
+                center, start, end, ..
+            } => [center[0] + 5.0 * start.cos(), end - start],
+            _ => panic!("not an arc: {c:?}"),
+        })
+        .collect();
+    let want = [[25.0, TAU], [35.0, PI], [25.0, PI], [35.0, TAU]];
+    assert_eq!(ends.len(), want.len(), "{ends:?}");
+    for (got, want) in ends.iter().zip(want) {
+        let off = (got[0] - want[0]).abs().max((got[1] - want[1]).abs());
+        assert!(off < 1e-12, "{ends:?}");
+    }
+    // a single circle in pieces is joined as without the region
+    let alone = halves();
+    assert_eq!(
+        join_circle_runs_of_region(&alone, JOIN).unwrap(),
+        join_circle_runs(&alone, JOIN).unwrap()
+    );
+}
+
+/// A 60 x 30 x 5 plate with round holes of radius 5 that touch, each circle drawn in arcs that
+/// start at a touching point or away from it, is a valid solid of 5 (1800 - 25 pi n).
+#[test]
+fn an_extruded_plate_with_touching_round_holes_is_valid() {
+    use solidcore_ops::sweep::join_circle_runs_of_region;
+    rig_fixes();
+    let rim = polygon(&[
+        [0.0, 0.0, 0.0],
+        [60.0, 0.0, 0.0],
+        [60.0, 30.0, 0.0],
+        [0.0, 30.0, 0.0],
+    ]);
+    let rows: [&[(f64, f64)]; 3] = [
+        &[(20.0, 15.0), (30.0, 15.0)],
+        &[(20.0, 15.0), (30.0, 15.0), (40.0, 15.0)],
+        &[(20.0, 10.0), (30.0, 10.0), (20.0, 20.0)],
+    ];
+    for holes in rows {
+        for turn in [0.0, FRAC_PI_2, PI] {
+            let mut curves = rim.clone();
+            for &(x, y) in holes {
+                curves.extend(round_hole(x, y, turn, 4));
+            }
+            let curves = join_circle_runs_of_region(&curves, JOIN).unwrap();
+            let body = extrude(&curves, Z, 5.0, 0.0, DraftCorner::default(), true).unwrap();
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{holes:?} {turn}: {}", report.text);
+            let want = 5.0 * (1800.0 - 25.0 * PI * holes.len() as f64);
+            let got = body.volume(1e-9).unwrap();
+            assert!(rel(got, want) < 1e-9, "{holes:?} {turn}: {got}, not {want}");
+        }
+    }
+}

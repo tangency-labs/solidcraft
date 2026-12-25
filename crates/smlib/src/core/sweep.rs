@@ -280,7 +280,8 @@ pub(crate) fn planar_faces(loops: &[Profile]) -> Result<Body> {
 /// drafted ([`solidcore_ops::sweep::extrude`]). A straight extrusion's runs of arcs on one
 /// circle are one arc first, as the fork's capi joins them (7dee48f), so that a circle drawn in
 /// pieces sweeps one wall ([`solidcore_ops::sweep::join_circle_runs`], at the model's zone
-/// tolerance).
+/// tolerance). A capped one's arcs stay apart where its loops touch
+/// ([`solidcore_ops::sweep::join_circle_runs_of_region`]).
 pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, corner: DraftCorner, cap: bool) -> Result<Body> {
     if !distance.is_finite() || !(distance > 1e-9 && distance < MAX_COORD) || !draft.is_finite() || draft.abs() >= PI / 2.0 - 1e-6 {
         return Err(Error::Argument);
@@ -294,7 +295,9 @@ pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, d
     const CALL: &str = "smlib_extrude";
     let curves = ops_curves(profile);
     let tol = super::call::ops_as(CALL, &[], sweep_error, solidcore_ops::sweep::zone_tolerance)?;
-    let curves = super::call::ops_as(CALL, &[], sweep_error, || solidcore_ops::sweep::join_circle_runs(&curves, tol))?;
+    let curves = super::call::ops_as(CALL, &[], sweep_error, || {
+        if cap { solidcore_ops::sweep::join_circle_runs_of_region(&curves, tol) } else { solidcore_ops::sweep::join_circle_runs(&curves, tol) }
+    })?;
     super::call::ops_as(CALL, &[], sweep_error, || {
         solidcore_ops::sweep::extrude(&curves, direction, distance, 0.0, solidcore_ops::sweep::DraftCorner::default(), cap)
     })

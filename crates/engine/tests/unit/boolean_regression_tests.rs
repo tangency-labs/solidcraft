@@ -9037,3 +9037,55 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
 }
+
+/// #40877: the top of a 60 x 30 x 5 plate with holes of radius 5 that touch, cut one by one, is
+/// extruded and press-pulled. The hole cut second is two arcs in that face; joined to one circle
+/// with its seam away from the other hole, the face's two loops touched and were refused.
+/// Sketched at once, three holes in a row were refused too, and of three round a corner the pull
+/// left one hole uncut.
+#[test]
+fn a_face_with_touching_holes_is_extruded_and_press_pulled() {
+    let run = |s: &mut Session, name: &str, params: Value| {
+        s.execute(name, &params).unwrap_or_else(|e| panic!("{name} {params}: {e}"));
+    };
+    let circle = |s: &mut Session, at: &[f64; 2]| run(s, "sketch.circle.center", json!({"center": at, "radius": 5}));
+    for holes in [
+        &[[20.0, 15.0], [30.0, 15.0]][..],
+        &[[30.0, 10.0], [30.0, 20.0]],
+        &[[20.0, 15.0], [30.0, 15.0], [40.0, 15.0]],
+        &[[20.0, 10.0], [30.0, 10.0], [20.0, 20.0]],
+    ] {
+        let mut drilled = crate::session();
+        run(&mut drilled, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 30, "height": 5, "body_name": "P"}));
+        for (i, at) in holes.iter().enumerate() {
+            let name = format!("S{i}");
+            run(&mut drilled, "sketch.create", json!({"plane": "XY", "name": name}));
+            circle(&mut drilled, at);
+            run(&mut drilled, "sketch.finish", json!({}));
+            run(&mut drilled, "solid.extrude", json!({"sketch": name, "operation": "cut", "targets": ["P"], "through_all": true}));
+        }
+        let mut sketched = crate::session();
+        run(&mut sketched, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut sketched, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]}));
+        for at in holes {
+            circle(&mut sketched, at);
+        }
+        run(&mut sketched, "sketch.finish", json!({}));
+        run(&mut sketched, "solid.extrude", json!({"sketch": "S", "distance": 5, "operation": "new", "body_name": "P"}));
+        let area = 1800.0 - 25.0 * std::f64::consts::PI * holes.len() as f64;
+        for (how, plate) in [("drilled", &drilled), ("sketched", &sketched)] {
+            for (command, params, height) in [
+                ("solid.extrude", json!({"face": [5, 5, 5], "distance": 5, "operation": "join"}), 10.0),
+                ("solid.press_pull", json!({"face": [5, 5, 5], "distance": 3}), 8.0),
+            ] {
+                let mut s = plate.scratch();
+                run(&mut s, command, params);
+                let got = volume(&s, "P");
+                assert!((got - area * height).abs() < 1e-6 * got, "{how} {holes:?} {command}: {got}, not {}", area * height);
+                // as Measure counts them, the pieces of one wall as one face
+                let measured = s.execute("inspect.measure", &json!({})).unwrap();
+                assert_eq!(measured["total"]["faces"], json!(6 + holes.len()), "{how} {holes:?} {command}");
+            }
+        }
+    }
+}

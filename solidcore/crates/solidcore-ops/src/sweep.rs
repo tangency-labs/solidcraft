@@ -728,6 +728,23 @@ pub fn join_arcs(run_of: &[Curve], join: Join, tol: f64) -> Result<Curve> {
 /// # Errors
 /// [`Error::Argument`] for a curve list refused; the kernel's error.
 pub fn join_circle_runs(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
+    circle_runs_joined(profile, tol, false)
+}
+
+/// [`join_circle_runs`] for the loops round one planar region: arcs stay apart where another
+/// curve of the profile starts or ends at their joint too. Loops that touch there (two holes in
+/// a line) bound the region as one loop, which needs a vertex at that point; an arc drawn through
+/// it, or a circle with its seam elsewhere, leaves two loops of a face touching, and that face
+/// is not valid. A circle touched at one point only is the full circle with its seam there.
+///
+/// # Errors
+/// [`join_circle_runs`]'s.
+pub fn join_circle_runs_of_region(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
+    circle_runs_joined(profile, tol, true)
+}
+
+/// [`join_circle_runs`], or with `region` [`join_circle_runs_of_region`].
+fn circle_runs_joined(profile: &[Curve], tol: f64, region: bool) -> Result<Vec<Curve>> {
     run("join_circle_runs", |k| {
         let made = parsed!(parse(k, profile));
         let n = made.curves.len();
@@ -747,7 +764,9 @@ pub fn join_circle_runs(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
             }
         };
         let joins = |i: usize, j: usize| -> solidcore::Result<bool> {
-            Ok(meets(i, j)? && circle(i, j)?.is_some_and(|c| c.circle == Verdict::Yes))
+            Ok(meets(i, j)?
+                && circle(i, j)?.is_some_and(|c| c.circle == Verdict::Yes)
+                && !(region && arc::others_at_joint(k, &made.curves, i, j, tol)?))
         };
         // The one arc of the pieces `run` (indices of `profile`), as `join` says; `None` where
         // the kernel's join refuses it.
@@ -834,7 +853,13 @@ pub fn join_circle_runs(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
                     if m == 1 {
                         out.extend(given(&run));
                     } else {
-                        match joined(&run, Join::Open)? {
+                        let (from, to) = (at(begin + kk), at(begin + kk + m - 1));
+                        let join = if region && meets(to, from)? {
+                            Join::ClosedAtRunStart
+                        } else {
+                            Join::Open
+                        };
+                        match joined(&run, join)? {
                             Some(c) => out.push(c),
                             None => out.extend(given(&run)),
                         }
