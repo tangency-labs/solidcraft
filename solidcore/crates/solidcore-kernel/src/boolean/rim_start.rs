@@ -13,10 +13,14 @@
 //! and X, which is no longer than the tolerance that vertex needs, so the result cannot be made:
 //! two of the three points became one place.
 //!
-//! No reading of the three distances helps: the pairs do lie on different sides of the
-//! coincidence reach. But only the rim, the flat and its edge belong to the bodies. With the
-//! seam on another ruling S and X are gone, and the rim passes the flat there as it does
-//! anywhere else along it, by the one decision `intersect/curve_class/near_miss.rs` makes.
+//! Where the foot is farther than two tolerances from S and from X alike, the three are three
+//! places, each vertex clear of the next, and the seam stays where it is ([`ONE_PLACE`]): a
+//! shell made later can depend on where the seam ends, so it is not moved without need.
+//!
+//! Nearer than that, no reading of the three distances helps: the pairs do lie on different
+//! sides of the coincidence reach. But only the rim, the flat and its edge belong to the bodies.
+//! With the seam on another ruling S and X are gone, and the rim passes the flat there as it
+//! does anywhere else along it, by the one decision `intersect/curve_class/near_miss.rs` makes.
 //!
 //! | Rust                          | What                                                     |
 //! |-------------------------------|----------------------------------------------------------|
@@ -48,6 +52,10 @@ const OP: &str = "boolean::rim_start::turned_operands";
 /// tolerances apart need a few tolerances themselves; a piece ten long is clear of them, and
 /// is left as it is.
 const SHORT_PIECE: f64 = 10.0;
+
+/// How far apart, in contact tolerances, two points may be for the vertices made of them to be
+/// one: each vertex reaches one tolerance.
+const ONE_PLACE: f64 = 2.0;
 
 /// How far along the rim, as a share of it, the rim must have left the wall again either side
 /// of its start: a rim that runs along a wall is no near miss at one place.
@@ -208,8 +216,9 @@ impl<'a> Walls<'a> {
     /// two not one place: the crossing is at the wall's face and closer to the vertex than
     /// [`SHORT_PIECE`] contact tolerances, the vertex or the crossing is past the coincidence
     /// reach of the vertex's foot on the wall (within it, all three are one place, as
-    /// `near_miss` groups them), and the rim either side of the vertex is on the vertex's side
-    /// of the wall and farther off.
+    /// `near_miss` groups them), one of them is within [`ONE_PLACE`] contact tolerances of the
+    /// foot (past it, all three are places of their own), and the rim either side of the vertex
+    /// is on the vertex's side of the wall and farther off.
     fn nearly_touched_at(&self, k: &Kernel, body: &Brep, marker: &Marker) -> Result<bool> {
         let short = SHORT_PIECE * contact_tol_3d(k);
         let at = vertex::point(body, marker.vertex)?;
@@ -261,8 +270,10 @@ impl<'a> Walls<'a> {
                 continue;
             };
             let foot = at - normal * gap;
-            let two_places = gap.abs() > reach || crossing.distance(foot) > reach;
-            if !two_places || crossing.distance(at) > short {
+            let across = crossing.distance(foot);
+            let one_place = gap.abs() <= reach && across <= reach;
+            let three_places = gap.abs().min(across) > ONE_PLACE * contact_tol_3d(k);
+            if one_place || three_places || crossing.distance(at) > short {
                 continue;
             }
             if calculate_bounding_box(k, self.body, *f, false)?.contains_point(crossing, short) {
@@ -405,9 +416,10 @@ mod tests {
 
     /// The seam is turned where the rim's start is a near miss of the flat: at 1.25e-5 and
     /// 2.5e-5 its foot on the flat is past 1e-5 of it. At 0.5e-5 the foot is within that of the
-    /// start and of the seam's crossing (0.5e-5 / tan 60 degrees = 2.9e-6), one place, and at
-    /// 1e-3 the piece of the seam is 1.15e-3 long. The turned cone keeps its faces and has one
-    /// start vertex to each rim.
+    /// start and of the seam's crossing (0.5e-5 / tan 60 degrees = 2.9e-6), one place. The
+    /// crossing is within 2e-5 of the foot at 3.4e-5 (1.96e-5) and past it at 3.6e-5 (2.08e-5),
+    /// three places, and at 1e-3 the piece of the seam is 1.15e-3 long. The turned cone keeps its
+    /// faces and has one start vertex to each rim.
     #[test]
     fn a_seam_is_turned_only_from_a_near_miss_at_its_end() {
         let mut k = Kernel::default();
@@ -415,6 +427,8 @@ mod tests {
             (0.5e-5, false),
             (1.25e-5, true),
             (2.5e-5, true),
+            (3.4e-5, true),
+            (3.6e-5, false),
             (1e-3, false),
         ] {
             let (cone, block) = cone_beside_a_flat(&mut k, gap);

@@ -133,3 +133,33 @@ fn a_coned_box_is_hollowed_the_same_wherever_the_cone_s_surface_starts() {
         assert!((hollow - 117.174_017).abs() < 1e-3, "{cos} {sin}: {hollow}");
     }
 }
+
+/// #37653: a cone's seam is moved off a side beside its small circle only where the cut needs it.
+/// A shell made afterwards depends on where the seam ends, and here, with every side's hollow
+/// inside the cone's, it was refused once the seam had been moved.
+///
+/// The box is 7 high, its sides 4.00004, 4.2, 4.3, and 4.1 from the axis. The cone has radius 4 at
+/// z = 0 and widens by 1.5 per mm. Cut across at z, the part is the box's rectangle within the
+/// circle of the cone's radius there, 475.293534 in all. The hollow, from z = 0.7 up, is the
+/// rectangle with sides 0.7 further in, within the circle 0.7 sqrt(1 + 1.5^2) smaller. That leaves
+/// 176.651803.
+#[test]
+fn a_box_cut_by_a_cone_0_00004_inside_its_side_is_hollowed() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sides = json!([[4.00004, 4.2], [-4.3, 4.2], [-4.3, -4.1], [4.00004, -4.1], [4.00004, 4.2]]);
+    run(&mut s, "sketch.line", json!({"points": sides}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 7, "operation": "new", "body_name": "N"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [4, 0], [10, -4], [10, -20], [0, -20], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch2", "axis": "Z", "angle": "360 deg", "operation": "intersect", "targets": ["N"]}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let whole = volume(&mut s);
+    assert!((whole - 475.293_534).abs() < 1e-3, "{whole}");
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 7]], "thickness": 0.7}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let hollow = volume(&mut s);
+    assert!((hollow - 176.651_803).abs() < 1e-3, "{hollow}");
+}
