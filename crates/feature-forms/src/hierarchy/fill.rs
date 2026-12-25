@@ -531,13 +531,12 @@ impl Hierarchy {
                         let previous = (*slot).ok_or_else(|| bad("a child leaf has no original parent"))?;
                         let old = self.leaves.get(previous).ok_or_else(|| bad("missing retained parent leaf"))?;
                         let [a, b, c, d] = old.domain;
-                        if old.active
-                            || old.domain == leaf.domain
-                            || a > u
-                            || b > v
-                            || c < x
-                            || d < y
-                            || parent.replace(previous).is_some_and(|other| other != previous)
+                        // A child lies in one retired parent. Refined Delete Edges appends a leaf in place of
+                        // the retired leaves it merged, each wholly inside it.
+                        let child = a <= u && b <= v && c >= x && d >= y;
+                        let enclosed = u <= a && v <= b && x >= c && y >= d;
+                        let from = child.then_some(previous);
+                        if old.active || old.domain == leaf.domain || !(child || enclosed) || parent.replace(from).is_some_and(|other| other != from)
                         {
                             return Err(bad("retained leaves do not describe a complete subdivision history"));
                         }
