@@ -1099,10 +1099,14 @@ fn corner_body<'a>(st: &'a ModelState, at: Vec3, edges: Option<&[String]>) -> Op
 
 /// The point `p` of the frame `from`, as the frame `to` has it.
 fn point_between(from: &crate::Mat, to: &crate::Mat, p: Vec3) -> Result<Vec3> {
+    Ok(crate::apply_point(&frame_between(from, to)?, p))
+}
+
+/// The map that takes what the frame `from` has to where the frame `to` has it.
+pub(crate) fn frame_between(from: &crate::Mat, to: &crate::Mat) -> Result<crate::Mat> {
     use solidcraft_kernel::affine;
     let inverse = affine::inverse(to).map_err(|_| bad("the feature's component frame is invalid"))?;
-    let relative = affine::then(from, &inverse).map_err(|_| bad("the feature's component frame is invalid"))?;
-    Ok(affine::apply_point(&relative, p.into()).into())
+    affine::then(from, &inverse).map_err(|_| bad("the feature's component frame is invalid"))
 }
 
 /// An edge of the model as a line: along a straight edge, or through the centre of a circular

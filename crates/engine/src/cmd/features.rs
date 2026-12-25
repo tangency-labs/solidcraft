@@ -10656,6 +10656,13 @@ pub(crate) fn envelope_in(s: &mut Session, p: &Value, component: u64, margin: Ex
     out
 }
 
+/// Whether a Scale given the point `at` takes it from where its part is placed, which can be
+/// another one than the bodies' (`ScaleAbout::Pick::placed`). A point given by its place alone and
+/// the origin are on no part.
+pub(super) fn scale_point_is_placed(at: &GeoRef) -> bool {
+    !matches!(at, GeoRef::Point { .. } | GeoRef::Origin)
+}
+
 fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.scale";
     let bodies = string_list(cmd, p, "bodies")?;
@@ -10715,9 +10722,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(body) => super::construct::geo_on_body(s, Some(v), cmd, "about", &body)?,
                 None => super::construct::geo(s, Some(v), cmd, "about")?,
             };
-            // Taken from where its part is placed, which can be another one than the bodies'. A point
-            // given by its place alone and the origin are on no part.
-            let placed = !matches!(at, GeoRef::Point { .. } | GeoRef::Origin);
+            let placed = scale_point_is_placed(&at);
             Some(solidcraft_doc::ScaleAbout::Pick { at, placed })
         }
     };
