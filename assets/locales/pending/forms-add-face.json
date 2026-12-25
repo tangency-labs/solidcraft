@@ -1,0 +1,50 @@
+{
+  "en": {
+    "forms.add_face.help": "Click 3 or 4 points of the Form in order around the new face. Click a picked point again to drop it; Backspace takes back the last one. The face runs the way the faces beside it do, and with symmetry on its copies are added too.",
+    "forms.add_face.picked": "Points picked: {count}",
+    "forms.add_face.take_back": "Take back last point",
+    "forms.prototype.add_face": "Add face"
+  },
+  "ar": {
+    "forms.add_face.help": "انقر 3 أو 4 نقاط من الشكل بالترتيب حول الوجه الجديد. انقر نقطة مختارة مرة أخرى لإزالتها، ويتراجع مفتاح Backspace عن آخر نقطة. يتبع الوجه اتجاه الأوجه المجاورة له، ومع تشغيل التماثل تُضاف نسخه أيضًا.",
+    "forms.add_face.picked": "النقاط المختارة: {count}",
+    "forms.add_face.take_back": "التراجع عن آخر نقطة",
+    "forms.prototype.add_face": "إضافة وجه"
+  },
+  "de": {
+    "forms.add_face.help": "Klicken Sie 3 oder 4 Punkte der Form der Reihe nach um die neue Fläche. Ein erneuter Klick auf einen gewählten Punkt nimmt ihn heraus; die Rücktaste nimmt den letzten zurück. Die Fläche läuft wie die Flächen daneben, und bei aktiver Symmetrie kommen ihre Kopien hinzu.",
+    "forms.add_face.picked": "Gewählte Punkte: {count}",
+    "forms.add_face.take_back": "Letzten Punkt zurücknehmen",
+    "forms.prototype.add_face": "Fläche hinzufügen"
+  },
+  "he": {
+    "forms.add_face.help": "יש ללחוץ על 3 או 4 נקודות של הצורה לפי הסדר סביב הפאה החדשה. לחיצה נוספת על נקודה שנבחרה מסירה אותה, ו־Backspace מבטל את האחרונה. הפאה פונה כמו הפאות שלצידה, וכשהסימטריה פעילה נוספים גם העותקים שלה.",
+    "forms.add_face.picked": "נקודות שנבחרו: {count}",
+    "forms.add_face.take_back": "ביטול הנקודה האחרונה",
+    "forms.prototype.add_face": "הוספת פאה"
+  },
+  "ja": {
+    "forms.add_face.help": "新しい面の周りの順に、フォームの点を 3 つまたは 4 つクリックします。選択済みの点をもう一度クリックすると外れ、Backspace で最後の点を取り消せます。面の向きは隣の面に合わせられ、対称がオンのときはそのコピーも追加されます。",
+    "forms.add_face.picked": "選択した点: {count}",
+    "forms.add_face.take_back": "最後の点を取り消す",
+    "forms.prototype.add_face": "面を追加"
+  },
+  "ko": {
+    "forms.add_face.help": "새 면을 따라 순서대로 폼의 점 3개 또는 4개를 클릭하세요. 선택한 점을 다시 클릭하면 빠지고, Backspace는 마지막 점을 취소합니다. 면은 옆 면과 같은 방향을 따르며, 대칭이 켜져 있으면 그 복사본도 추가됩니다.",
+    "forms.add_face.picked": "선택한 점: {count}",
+    "forms.add_face.take_back": "마지막 점 취소",
+    "forms.prototype.add_face": "면 추가"
+  },
+  "vi": {
+    "forms.add_face.help": "Nhấp 3 hoặc 4 điểm của hình theo thứ tự quanh mặt mới. Nhấp lại một điểm đã chọn để bỏ nó; Backspace bỏ điểm cuối cùng. Mặt mới theo hướng của các mặt bên cạnh, và khi bật đối xứng, các bản sao của nó cũng được thêm.",
+    "forms.add_face.picked": "Đã chọn điểm: {count}",
+    "forms.add_face.take_back": "Bỏ điểm cuối",
+    "forms.prototype.add_face": "Thêm mặt"
+  },
+  "zh": {
+    "forms.add_face.help": "按新面周边的顺序点击形状的 3 个或 4 个点。再次点击已选的点可将其取消，按 Backspace 撤回最后一个点。新面的朝向与相邻的面一致；开启对称时，其副本也会一并添加。",
+    "forms.add_face.picked": "已选点：{count}",
+    "forms.add_face.take_back": "撤回最后一个点",
+    "forms.prototype.add_face": "添加面"
+  }
+}

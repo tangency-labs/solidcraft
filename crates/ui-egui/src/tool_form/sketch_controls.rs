@@ -45,7 +45,13 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
     match control {
         Control::Actions { buttons } => {
             ui.horizontal_wrapped(|ui| {
-                for (target, label, enabled, clicked) in buttons {
+                for (index, (target, label, enabled, clicked)) in buttons.into_iter().enumerate() {
+                    // The button is drawn in a scope of its own, which takes what is left of the
+                    // row and cuts the label to it: start the next row here when it doesn't fit
+                    // (#37664).
+                    if index > 0 && ui_kit::ContentWidth::button(ui, label) > ui.available_size_before_wrap().x {
+                        ui.end_row();
+                    }
                     let response = ui_kit::button(ui, label, ui_kit::Button::Enabled(enabled));
                     crate::scenario::publish_target(target, response.rect);
                     *clicked = response.clicked();
