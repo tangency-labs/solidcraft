@@ -11,7 +11,8 @@
 //!
 //! A name can end up on a copy that was not in the piece when the steps on it were made: the piece
 //! got another first copy. Which copies it was made on is kept (`Feature::pattern_name_origins`), and
-//! when the copies come apart the name goes back to one of them (#36866).
+//! when the copies come apart the name goes back to one of them (#36866). A name no later step asks
+//! for yet has none: a step made on it from then on is made on the piece as it is.
 
 use solidcraft_kernel as kernel;
 
@@ -149,6 +150,24 @@ fn highest_number_asked(doc: &Document, id: u64, source: &str) -> u32 {
     later.filter_map(|step| serde_json::to_value(&step.kind).ok()).map(|kind| within(&kind, source)).max().unwrap_or_default()
 }
 
+/// Whether a feature after `id` asks for the body `name`.
+fn asked_for_later(doc: &Document, id: u64, name: &str) -> bool {
+    fn within(value: &serde_json::Value, name: &str) -> bool {
+        match value {
+            serde_json::Value::String(asked) => asked.trim() == name,
+            serde_json::Value::Array(all) => all.iter().any(|v| within(v, name)),
+            serde_json::Value::Object(all) => all.values().any(|v| within(v, name)),
+            _ => false,
+        }
+    }
+    let name = name.trim();
+    let mut later = doc.features.iter().skip_while(|f| f.id != id).skip(1);
+    !name.is_empty()
+        && later.any(|step| {
+            step.participants.iter().any(|asked| asked.trim() == name) || serde_json::to_value(&step.kind).is_ok_and(|kind| within(&kind, name))
+        })
+}
+
 /// Pattern `id` of `doc` with the names its pieces have after an edit: `old` is the pattern before
 /// it, with the pieces `was`, and it makes the pieces `now`. `None` when the names stay as they are.
 pub fn pattern_with_names_followed(doc: &Document, id: u64, old: &Feature, was: &PatternPieces, now: &PatternPieces) -> Option<Feature> {
@@ -250,14 +269,16 @@ pub fn pattern_with_names_followed(doc: &Document, id: u64, old: &Feature, was: 
             // On none of them any more, it stays where it is.
             (!made_on.is_empty()).then_some(PatternNameOrigin { at: place(at)?, own: place(own)?, made_on })
         };
+        // Without a later step on it, a name was made on no copies it could go back to.
+        let has_steps = |copy: usize| own.get(copy).is_some_and(|name| asked_for_later(doc, id, name));
         let of_pieces = named.iter().filter_map(|&(copy, _, made_on)| {
             let at = follow.iter().find(|(x, _)| *x == copy).map_or(copy, |(_, to)| *to);
-            origin(at, origins.iter().find(|kept| kept.at == copy).map_or(copy, |kept| kept.own), made_on)
+            origin(at, origins.iter().find(|kept| kept.at == copy).map_or(copy, |kept| kept.own), made_on).filter(|_| has_steps(copy))
         });
         let waiting = origins
             .iter()
             .filter(|kept| !first(was_pieces, kept.at) && !follow.iter().any(|(_, to)| *to == kept.at))
-            .filter_map(|kept| origin(kept.at, kept.own, &kept.made_on));
+            .filter_map(|kept| origin(kept.at, kept.own, &kept.made_on).filter(|_| has_steps(kept.at)));
         new.pattern_name_origins = of_pieces.chain(waiting).collect();
     } else {
         // Which piece is which isn't certain, so none keeps a name a later step could ask for.

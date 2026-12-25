@@ -7525,8 +7525,8 @@ pub struct Feature {
     pub pattern_names_by_place: bool,
     /// The names of this Pattern with Join that are on another copy than their own, because the
     /// piece they name got another first copy, with the copies the steps on them were made on
-    /// (#36866). By place, as `body_names` is while `pattern_names_by_place` is set, and unused
-    /// without it.
+    /// (#36866). Only names a later step asks for. By place, as `body_names` is while
+    /// `pattern_names_by_place` is set, and unused without it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pattern_name_origins: Vec<PatternNameOrigin>,
     /// The component this feature made by inserting a file (STEP, IGES or a mesh file) into the
