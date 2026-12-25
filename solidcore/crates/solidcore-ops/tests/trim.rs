@@ -350,6 +350,45 @@ fn a_complete_sheet_splits_a_closed_sheet_into_open_regions() {
     assert_eq!(closed.counts().unwrap()[0], 6, "the target stays as it was");
 }
 
+/// A cylinder's wall of radius 5 that crosses a flat sheet 40 long and 10 high by a hair `d`
+/// parts it at the two lines `d` cuts, a chord of 2 sqrt(d (10 - d)) between them. The finer
+/// tolerance that keeps the lines apart serves that cut alone: the pieces have the sheet's own,
+/// as a solid's have (solidcraft#21194).
+#[test]
+fn a_wall_a_hair_through_a_sheet_leaves_the_pieces_its_tolerance() {
+    let flat = planar_faces(&polygon(&[
+        [0.0, 0.0, 0.0],
+        [40.0, 0.0, 0.0],
+        [40.0, 0.0, 10.0],
+        [0.0, 0.0, 10.0],
+    ]))
+    .unwrap();
+    let own = flat.to_record().unwrap().0.tolerance;
+    for d in [1.1e-5, 1.5e-5, 1.9e-5] {
+        let round = make_cylinder([20.0, 5.0 - d, -1.0], 5.0, 12.0).unwrap();
+        let (_, order) = round.to_record().unwrap();
+        let caps: Vec<usize> = (0..order.faces.len())
+            .filter(|&f| round.face_plane_normal(&order, f).unwrap().is_some())
+            .collect();
+        let wall = remove_faces(&round, &order, &caps).unwrap();
+        let strip = 20.0 * (d * (10.0 - d)).sqrt();
+        let side = 0.5 * (400.0 - strip);
+        let pieces = split_sheet(&flat, &wall).unwrap();
+        let mut areas: Vec<f64> = pieces.iter().map(area).collect();
+        areas.sort_by(f64::total_cmp);
+        assert_eq!(areas.len(), 3, "{d}: {areas:?}");
+        for (got, want) in areas.iter().zip([strip, side, side]) {
+            assert!((got - want).abs() < 1e-3, "{d}: {areas:?} vs {want}");
+        }
+        let kept = trim_sheet(&flat, &wall, &[[5.0, 0.0, 5.0], [35.0, 0.0, 5.0]]).unwrap();
+        assert!((area(&kept) - 2.0 * side).abs() < 1e-3, "{d}");
+        for piece in pieces.iter().chain([&kept]) {
+            assert!(piece.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+            assert_eq!(piece.to_record().unwrap().0.tolerance, own, "{d}");
+        }
+    }
+}
+
 /// A closed sheet that holds nothing (the box [0, 10]^3 with its inside void) is trimmed as an
 /// open one: by the plane z = 4 it keeps its bottom and the four walls' lower 40 each, 260, or
 /// its top and the walls' upper 60 each, 340, five faces with an open rim. It cuts as a sheet
