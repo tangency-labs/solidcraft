@@ -4734,7 +4734,7 @@ fn join_flat(
         let runs_along = |i: usize| sheets_of.get(i).map_or(none, Vec::as_slice).iter().any(|n| !sides_of(*n).is_empty());
         // The pairs holding a face. A face in several (a skin split by the walls behind it): the
         // ones whose sheets run along the edge meet there, whatever the pairs' order; the others
-        // cover another part of the face. When none does, each is tried, and says so.
+        // cover another part of the face. When none does, keep all candidates for now.
         let owners = |f: &usize| -> Vec<usize> {
             let all = pairs_of.get(*f).cloned().unwrap_or_default();
             if all.len() < 2 {
@@ -4744,8 +4744,19 @@ fn join_flat(
             if along.is_empty() { all } else { along }
         };
         let (side_a, side_b) = (owners(fa), owners(fb));
+        // At an outside corner no sheet may reach the edge. If a face is shared (a divided
+        // tray's bottom), use the edges between the inside faces to tell which pairs meet.
+        // Without such an edge to go by, still try every candidate.
+        let inside = |i: usize, face: &usize| pairs.get(i).filter(|p| p.is_flat())?.faces.into_iter().find(|f| f != face);
+        let meet_inside = |(a, b)| {
+            let (Some(x), Some(y)) = (inside(a, fa), inside(b, fb)) else { return false };
+            borders.get(x).is_some_and(|neighbours| neighbours.contains(&y))
+        };
+        let candidates = side_a.iter().flat_map(|ia| side_b.iter().map(move |ib| (*ia, *ib)));
+        let by_inside = on_edge.is_empty() && (side_a.len() > 1 || side_b.len() > 1) && candidates.clone().any(meet_inside);
         // The two pairs meeting, and whether only the pieces of a cut sheet do.
-        let mut meeting: Vec<(usize, usize, bool)> = side_a.iter().flat_map(|ia| side_b.iter().map(move |ib| (*ia, *ib, false))).collect();
+        let mut meeting: Vec<(usize, usize, bool)> =
+            candidates.filter(|&pair| !by_inside || meet_inside(pair)).map(|(ia, ib)| (ia, ib, false)).collect();
         // A wall whose foot is another edge end for end (its other face starts and stops with it)
         // is no owner of this one, though it runs beside a piece of the floor cut here for it: a
         // wall thicker on one side, then on the other. Each such wall meets its pieces.
@@ -7944,22 +7955,45 @@ mod tests {
     }
 
     #[test]
+    fn a_divided_tray_has_no_joints_across_the_divider() {
+        // The floor and both long walls each have one outside face and two inside faces.
+        let mut part = cuboid([-1.0, -1.0, -2.5], [101.0, 81.0, 0.0]);
+        for (lo, hi) in [
+            ([-1.0, -1.0, 0.0], [101.0, 1.0, 20.0]),
+            ([-1.0, 79.0, 0.0], [101.0, 81.0, 20.0]),
+            ([-1.0, -1.0, 0.0], [1.0, 81.0, 20.0]),
+            ([99.0, -1.0, 0.0], [101.0, 81.0, 20.0]),
+            ([49.0, 0.0, 0.0], [51.0, 80.0, 20.0]),
+        ] {
+            part = union(&part, &cuboid(lo, hi));
+        }
+        let a = analyze(&part, &opts(3.0)).unwrap();
+        let chosen = confident(&a);
+        let built = sheets(&part, &chosen).unwrap();
+        let m = solidcraft_kernel::measure(&surface_body(&built).unwrap()).unwrap();
+        // Floor 100 x 80, perimeter 360 and divider 80 from z = -1.25 to 20.
+        assert!((m.area - 17350.0).abs() < 1e-6, "{m:?}");
+        assert_eq!(m.shells, 1);
+        let notes = report_chosen(&a, &chosen, &built);
+        assert!(notes.is_empty(), "{notes:?}");
+        // Eight corners and three tees where the divider meets the floor and long walls.
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!((listed.len(), made_count(&listed)), (11, 11), "{listed:?}");
+    }
+
+    #[test]
     fn a_rib_stopping_short_of_the_opposite_wall_is_a_tee_to_the_floor_and_to_its_wall() {
         // The tray with a rib 3 thick on y = 20 from its x = 0 wall to x = 40, short of the far
         // wall (x = 58 inside), as tall as the walls. The rib cuts the x = 0 wall's inside in two,
         // so that wall is two pairs. The rib stands on the floor in a T on y = 20, z = 1 from the
         // wall's halfway plane x = 1 to its free end x = 40, and on the wall in a T on x = 1,
         // y = 20 from z = 1 to 20; its end at x = 40 meets nothing. The eight corners stay.
-        // The build also says two joints were not made: each half of the x = 0 wall with the y
-        // wall at its far end (the halves share the wall's outside, whose corner edge meets each y
-        // wall, and only the half next to it runs along it). Each y wall's sheet ends on the line
-        // its halfway plane meets the x = 0 wall's in, which both halves share, so it is joined
-        // to both halves. Listed as the build says them.
+        // Each half of the west wall meets just the end wall on its side of the rib.
         let part = union(&tray(), &cuboid([2.0, 18.5, 0.0], [40.0, 21.5, 20.0]));
         let a = analyze(&part, &opts(5.0)).unwrap();
         assert_eq!(a.pairs.len(), 7, "{:?}", a.pairs);
         let listed = flat_joints_as_built(&part, &a);
-        assert_eq!((listed.len(), made_count(&listed)), (12, 10), "{listed:?}");
+        assert_eq!((listed.len(), made_count(&listed)), (10, 10), "{listed:?}");
         let floor = pairs_where(&a, |p| p.mid.outward[2].abs() > 0.5);
         let rib = pairs_where(&a, |p| (p.thickness - 3.0).abs() < 1e-9);
         let west = pairs_where(&a, |p| p.mid.outward[0].abs() > 0.5 && (p.mid.point[0] - 1.0).abs() < 1e-9);
@@ -7968,9 +8002,12 @@ mod tests {
         assert_eq!(made_between(&listed, [1.0, 20.0, 1.0], [1.0, 20.0, 20.0]), (WallsMeet::Tee, sorted([west.clone(), rib].concat())));
         // The floor's corner with the split wall: both halves on it.
         assert_eq!(made_between(&listed, [1.0, 1.0, 1.0], [1.0, 39.0, 1.0]), (WallsMeet::Corner, sorted([floor, west.clone()].concat())));
-        let open: Vec<&FlatJoint> = listed.iter().filter(|j| matches!(j.kind, FlatJointKind::Open(_))).collect();
-        assert!(open.iter().all(|j| j.pairs.iter().any(|p| west.contains(p))), "{open:?}");
-        assert!(open.iter().all(|j| matches!(&j.kind, FlatJointKind::Open(why) if why.starts_with("no edge of the first pair's sheet"))), "{open:?}");
+        for y in [1.0, 39.0] {
+            let (meet, corner) = made_between(&listed, [1.0, y, 1.0], [1.0, y, 20.0]);
+            assert_eq!(meet, WallsMeet::Corner);
+            assert_eq!(corner.iter().filter(|i| west.contains(i)).count(), 1, "{corner:?}");
+        }
+        assert!(not_made(&sheets(&part, &a.pairs).unwrap()).is_empty());
     }
 
     #[test]
