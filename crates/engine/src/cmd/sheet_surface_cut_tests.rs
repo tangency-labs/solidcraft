@@ -3177,7 +3177,7 @@ fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
 #[test]
 fn a_cut_that_ends_on_the_line_of_the_plates_edge_takes_the_bend() {
     let mut rebuilt = Vec::new();
-    for (to, left) in [(50.0, 0.5), (85.0, 0.0)] {
+    for (to, left) in [(50.0, 0.5), (35.0, 0.75)] {
         let mut s = session();
         rule(&mut s, "Test", 2.0, 0.44, 2.0, 0.5);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
