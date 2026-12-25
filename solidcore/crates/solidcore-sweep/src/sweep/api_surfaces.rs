@@ -460,19 +460,14 @@ fn turned_piece([first, last]: [Vec3; 2], crossing: Vec3) -> f64 {
 }
 
 /// How far apart the walls beside a straight wall are, `a` leaving it at its first end and `b` at
-/// its last: the lesser distance of each one's corner from the other's line, less than zero where
-/// the two have changed places. `None` unless both leave the wall's line, along `d`, to `side`, and
-/// each corner lies to the same side of the other's line.
+/// its last, in the plane with this `normal`: the lesser distance of each one's corner from the
+/// other's line. It has the other sign where the two have changed places. `None` where they leave
+/// the wall to opposite sides, as at a step.
 ///
-/// The wall's own width along `d` does not say this: a short wall can swing round without its
-/// neighbours changing places.
-fn gap_beside([first, last]: [Vec3; 2], [a, b]: [Vec3; 2], (d, side): (Vec3, Vec3)) -> Option<f64> {
-    let to_side = |way: Vec3| square_to(way, d).dot(side) > 0.0;
-    if !(to_side(a) && to_side(b)) {
-        return None;
-    }
+/// The sign does not depend on how far the section has turned. The wall's own width does not tell
+/// it: a short wall can swing round without its neighbours changing places.
+fn gap_beside([first, last]: [Vec3; 2], [a, b]: [Vec3; 2], normal: Vec3) -> Option<f64> {
     let ((_, way_a), (_, way_b)) = a.length_and_unit().zip(b.length_and_unit())?;
-    let (_, normal) = d.cross(side).length_and_unit()?;
     let own = last - first;
     let (from_a, from_b) = (own.cross(way_a).dot(normal), own.cross(way_b).dot(normal));
     let least = if from_a.abs() < from_b.abs() {
@@ -559,7 +554,10 @@ fn crosses_where_it_turns_round(
             p - q
         }
     };
-    let Some(side) = segment(a, a_span, at).map(|wall| square_to(leaving(wall, *first), d)) else {
+    // The normal of the sections' plane, seen so that the gap at the station `at` is positive.
+    let Some((_, normal)) =
+        segment(a, a_span, at).and_then(|wall| d.cross(leaving(wall, *first)).length_and_unit())
+    else {
         return Ok(false);
     };
     // Whether a crossing was seen, and the widest gap with the walls beside in their order at the
@@ -581,7 +579,7 @@ fn crosses_where_it_turns_round(
         }
         let [first, last] = own;
         let ways = [leaving(wall_a, first), leaving(wall_b, last)];
-        let gap = gap_beside(own, ways, (d, side)).unwrap_or(0.0);
+        let gap = gap_beside(own, ways, normal).unwrap_or(0.0);
         in_order = in_order.max(gap);
         changed = changed.max(-gap);
     }
@@ -1143,17 +1141,15 @@ mod tests {
     /// the right, each corner is 4 * 4 / 5 = 3.2 from the other's line. One side up and one down is
     /// a step, not a slot. With the floor's ends 0.5 past each other the sides have changed places,
     /// 0.5 apart. A floor that swung round, its ends 0.001 past each other and 0.06 apart along the
-    /// sides, has its sides 0.001 apart, not 0.06.
+    /// sides, has its sides 0.001 apart, not 0.06. The first slot turned half round with its section
+    /// is still 4 wide.
     #[test]
     fn a_gap_is_measured_square_to_the_walls_beside_and_has_a_sign() {
-        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let y = Vec3::new(0.0, 1.0, 0.0);
         let lean = Vec3::new(3.0, 4.0, 0.0);
         let gap = |last: [f64; 2], a: Vec3, b: Vec3| {
-            gap_beside(
-                [Vec3::ZERO, Vec3::new(last[0], last[1], 0.0)],
-                [a, b],
-                (x, y),
-            )
+            let floor = [Vec3::ZERO, Vec3::new(last[0], last[1], 0.0)];
+            gap_beside(floor, [a, b], Vec3::new(0.0, 0.0, 1.0))
         };
         let is = |got: Option<f64>, want: f64| got.is_some_and(|g| (g - want).abs() < 1e-12);
         assert!(is(gap([4.0, 0.0], y, y), 4.0));
@@ -1161,6 +1157,7 @@ mod tests {
         assert!(gap([4.0, 0.0], y, -y).is_none());
         assert!(is(gap([-0.5, 0.0], y, y), -0.5));
         assert!(is(gap([-0.001, 0.06], y, y), -0.001));
+        assert!(is(gap([-4.0, 0.0], -y, -y), 4.0));
     }
 
     #[test]

@@ -148,6 +148,29 @@ fn a_slot_that_turns_inside_out_is_refused_though_its_sides_cross_by_a_hair() {
     assert!(refused.contains("loft walls cross"), "{refused}");
 }
 
+/// The same in a plate that turns by 44 degrees from each section to the next, so by the last one
+/// the slot opens the other way than at the first: near x = 81 it is inside out by 0.135 mm along
+/// its whole depth, and it is refused.
+#[test]
+fn a_slot_that_turns_inside_out_in_a_strongly_turning_loft_is_refused() {
+    let mut s = Session::default();
+    let sections = [
+        [[-29.09, 16.69], [4.1, -33.29], [29.09, -16.69], [15.83, 3.28], [0.56, -6.85], [-6.09, 3.18], [9.17, 13.31], [-4.1, 33.29]],
+        [[-32.53, -8.17], [26.05, -21.13], [32.53, 8.17], [3.49, 14.59], [-0.46, -3.3], [-0.97, -3.18], [2.99, 14.7], [-26.05, 21.13]],
+        [[-17.76, -28.45], [33.42, 2.87], [17.76, 28.45], [-7.72, 12.86], [1.84, -2.77], [1.63, -2.89], [-7.94, 12.73], [-33.42, -2.87]],
+        [[6.96, -32.81], [22.07, 25.25], [-6.96, 32.81], [-14.49, 3.87], [3.23, -0.75], [3.19, -0.93], [-14.54, 3.69], [-22.07, -25.25]],
+    ];
+    for (i, corners) in sections.into_iter().enumerate() {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [30 * i, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": format!("S{i}")}));
+        let closed: Vec<[f64; 2]> = corners.iter().chain(corners.first()).copied().collect();
+        run(&mut s, "sketch.line", json!({"points": closed}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let loft = json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}, {"sketch": "S3"}], "body_name": "Turned"});
+    let refused = s.execute("solid.loft", &loft).unwrap_err().to_string();
+    assert!(refused.contains("loft walls cross"), "{refused}");
+}
+
 /// `loft-walls-cross-0.67.1.sc` was saved by the SolidCraft 0.67.1 release CLI: #30969's loft
 /// through three rounded rectangles at x = 70, 120 and 200 (top 97.6, 182.6 and 357.6 mm, corner
 /// radii 43, 67 and 67), whose top wall passes through itself between the first two sections. That
