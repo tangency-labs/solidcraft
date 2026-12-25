@@ -111,6 +111,17 @@ fn a_refusal_names_the_row() {
     assert_eq!(said(&Study::default()), "`variables` must contain at least 1 variable");
 }
 
+/// Finite numbers can be further apart than a double holds.
+#[test]
+fn a_distance_past_the_largest_double_is_refused() {
+    let said = |v: Variable, r: Requirement| evaluate(&study(vec![v], &[0.5], Some(r))).unwrap_err().to_string();
+    let below = Requirement { min: None, max: Some(-1.5e308) };
+    let far = Variable::new("Far", 1.5e308, Limits::default());
+    assert_eq!(said(far, below), "measure `Gap`: the values overflowed finite double precision");
+    let wide = Variable::new("Wide", 1.5e308, Limits::symmetric(1e308));
+    assert_eq!(said(wide, below), "row 1 `Wide`: the sizes at the limits overflowed finite double precision");
+}
+
 /// Margins of the tracker's example against 0 to 1: -0.3 and -0.1. A limit reached has none left,
 /// a limit left open is not checked.
 #[test]

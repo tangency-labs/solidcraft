@@ -70,6 +70,9 @@ impl ClosingDimension {
         planning_factor: Option<f64>,
     ) -> Result<ClosingResult, ClosingRefusal> {
         let closing = self.equation.closing(variables)?;
+        if self.requirement.is_some_and(|r| r.overflows(&closing)) {
+            return Err(ClosingRefusal::Overflow);
+        }
         let violations = self.requirement.map_or_else(Vec::new, |r| r.violations(&closing));
         let spread = ClosingSpread::of(&closing, self.requirement, variables, shared)?;
         let planning = spread.as_ref().zip(planning_factor).map(|(spread, factor)| Planning::of(&closing, spread, factor)).transpose()?;
