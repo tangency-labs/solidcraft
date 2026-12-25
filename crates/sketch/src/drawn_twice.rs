@@ -7,7 +7,7 @@
 use crate::Sketch;
 use crate::profiles::{APART, ENDPOINT_JOIN_TOL, NODE_TOL};
 use crate::union_find::{find, union};
-use cad_geom::runs_along::{boxes_that_meet, runs_along, share_a_stretch, sides_beside};
+use cad_geom::runs_along::{boxes_that_meet, runs_along, share_a_stretch, sides_beside, stays_near};
 use cad_values::{Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
@@ -89,7 +89,9 @@ impl Drawings {
         // the first.
         for outline in outlines(&drawn, |_| true).iter().rev() {
             keep(&mut drawn, outline, false);
-            if !outline.iter().all(|&i| along_the_others(&drawn, i)) {
+            // A letter can have a side too short to run along anything by itself.
+            let again = outline.iter().any(|&i| along_the_others(&drawn, i)) && outline.iter().all(|&i| beside_the_others(&drawn, i, stays_near));
+            if !again {
                 keep(&mut drawn, outline, true);
             }
         }
@@ -230,11 +232,16 @@ fn neighbours<'a>(drawn: &'a [Drawn], d: &'a Drawn) -> impl Iterator<Item = &'a 
 }
 
 fn along_the_others(drawn: &[Drawn], i: usize) -> bool {
+    beside_the_others(drawn, i, runs_along)
+}
+
+/// Whether each piece of the curve at `i` lies along the curves that stay, as `lies` says.
+fn beside_the_others(drawn: &[Drawn], i: usize, lies: impl Fn(&Seg2, &[Seg2], f64) -> bool) -> bool {
     let Some(d) = drawn.get(i) else { return false };
     !d.pieces.is_empty()
         && d.pieces.iter().all(|s| {
             let others: Vec<Seg2> = pieces_beside(drawn, s).map(|(_, o)| *o).collect();
-            runs_along(&s.seg, &others, APART)
+            lies(&s.seg, &others, APART)
         })
 }
 

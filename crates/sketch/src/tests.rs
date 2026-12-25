@@ -6863,6 +6863,32 @@ fn an_outline_drawn_twice_a_hair_apart_is_one_area() {
     assert_eq!(pick_drawn_twice(&ps, &[1].map(name)), None, "the first drawing's own curves");
 }
 
+/// Letters drawn twice a tenth of a micron apart: the `d` and the `h` have a side too short to run
+/// along anything by itself, and each is one area with no crumbs, as drawn once.
+#[test]
+fn letters_with_a_short_side_drawn_twice_are_one_area_each() {
+    for (text, at) in [("Owsd", v(0.0001, -4.7152524090479035e-05)), ("KDh", v(0.0001, -9.9171266631736e-05))] {
+        let once = text_sketch(text, v(0.0, 0.0), 20.0);
+        let mut twice = once.clone();
+        let source = LinkSource::Text {
+            text: text.into(),
+            at,
+            height: 20.0,
+            angle: 0.0,
+            font: None,
+            color: None,
+            style: Default::default(),
+            exprs: Default::default(),
+        };
+        twice.add_link(LinkKind::Text, source, &text_geometry(text, at, 20.0, 0.0).unwrap()).unwrap();
+        let (once, twice) = (sorted_areas(&find_profiles(&once)), sorted_areas(&find_profiles(&twice)));
+        assert_eq!(twice.len(), once.len(), "{text}: {twice:?} for {once:?}");
+        for (a, b) in twice.iter().zip(&once) {
+            assert!((a - b).abs() < 1e-6, "{text}: {twice:?} for {once:?}");
+        }
+    }
+}
+
 /// #38512: outlines of three to five splines drawn twice, up to 0.005 mm apart: rounded to three,
 /// four or six decimals, or each point moved a little, with one side split at another place, the
 /// other way round in every second one. Each is its own area, whole.

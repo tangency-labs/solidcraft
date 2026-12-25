@@ -4680,6 +4680,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     let mut used = vec![false; rest.len()];
     let mut nearby: Vec<(usize, f64)> = Vec::new();
     let mut loops: Vec<Loop2> = Vec::new();
+    let mut open = false;
     for start in 0..rest.len() {
         if used.get(start).copied().unwrap_or(true) {
             continue;
@@ -4738,6 +4739,8 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
             if area_about_start(&lp.segs).abs() > 1e-9 {
                 loops.push(lp);
             }
+        } else {
+            open = true;
         }
     }
     let mut out: Vec<Region2> = Vec::new();
@@ -4780,7 +4783,14 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
             }
         }
     }
-    if out.is_empty() { regions.to_vec() } else { out }
+    // A boundary that did not close leaves its region out. The regions as they were say so where a
+    // body is made of them; one piece fewer would not. A crumb may go.
+    let width = |r: &Region2| 2.0 * r.area() / r.loops().flat_map(|l| &l.segs).map(Seg2::length).sum::<f64>().max(1e-12);
+    let lost = |r: &Region2| {
+        let inside = r.interior_point();
+        width(r) > APART && !out.iter().any(|o| o.contains(inside))
+    };
+    if out.is_empty() || (open && regions.iter().any(lost)) { regions.to_vec() } else { out }
 }
 
 /// How thin a region is a hairline sliver to [`with_slivers_between`]: 5 µm (sketch units are

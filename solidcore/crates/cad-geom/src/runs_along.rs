@@ -107,9 +107,15 @@ pub fn boxes_that_meet(
 /// ten times `tol` runs along nothing: it is that near a curve it crosses as well.
 #[must_use]
 pub fn runs_along(curve: &Seg2, others: &[Seg2], tol: f64) -> bool {
+    curve.length() > 10.0 * tol && stays_near(curve, others, tol)
+}
+
+/// [`runs_along`] of a curve of any length: a short one may only cross the others, so ask this of
+/// a piece of an outline whose longer pieces run along them.
+#[must_use]
+pub fn stays_near(curve: &Seg2, others: &[Seg2], tol: f64) -> bool {
     let others = boxed(others);
     near(curve.mid(), &others, tol)
-        && curve.length() > 10.0 * tol
         && samples(curve, tol, POINTS).all(|t| near(curve.point_at(t), &others, tol))
 }
 
