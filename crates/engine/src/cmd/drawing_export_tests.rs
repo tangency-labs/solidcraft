@@ -1281,7 +1281,7 @@ fn a_sheet_with_cut_only_sections_exports_their_faces() {
         let corner = |p: solidcraft_kernel::api::Vec2| on(p.x, low[0], high[0]) && on(p.y, low[1], high[1]);
         // Every stroke is written as a polyline, a side of the face as one of two vertices.
         let found = dxf.entities().iter().filter(|entry| match entry.geometry() {
-            DxfShape::SourcePolyline { vertices, closed: false } => vertices.len() == 2 && vertices.iter().all(|v| corner(v.at)),
+            DxfShape::Polyline { points } => points.len() == 2 && points.iter().all(|p| corner(*p)),
             _ => false,
         });
         found.map(|entry| dxf.layer(entry.layer()).unwrap().name().to_string()).collect::<Vec<_>>()
