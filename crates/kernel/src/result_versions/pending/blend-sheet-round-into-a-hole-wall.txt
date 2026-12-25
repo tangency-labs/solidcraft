@@ -1,0 +1,1 @@
+blend: a round on a surface body that runs into the wall of a hole or notch beside its edge no longer patches over that wall and takes it off with the faces behind it (#38009)

@@ -463,6 +463,7 @@ pub struct Smooth {
     pub strength: f64,
     /// 1 to 100.
     #[serde(default = "one")]
+    #[schemars(range(min = 1, max = 100))]
     pub iterations: usize,
     /// Control points unless `surface` is given.
     #[serde(default = "control_points")]

@@ -1771,6 +1771,7 @@ surface.tspline.replace .face Point3
 surface.tspline.replace .orders[]<FillEdgeOrder>.edge Point3
 surface.tspline.weight .points[] Point3
 surface.tspline.weight_range .points[] Point3
+surface.unstitch .edges[] Point3
 surface.unstitch .faces[] Point3
 surface.untrim .face.point Point3
 surface.untrim .holes[] Point3
