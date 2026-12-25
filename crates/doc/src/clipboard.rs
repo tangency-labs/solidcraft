@@ -804,6 +804,11 @@ impl crate::Feature {
         // Typed feature references are remapped once here. The geometry pass handles
         // occurrence paths, topology and sketch IDs embedded in geometry references.
         self.kind.remap_refs(ids, names);
+        for fid in &mut self.participant_features {
+            if let Some(&mapped) = ids.get(&fid.0) {
+                fid.0 = mapped;
+            }
+        }
         if matches!(placements, PlacementRemap::InPlace) {
             // A source that takes the id of one kept only in the places leaves its own to that one, so
             // the two stay apart. An id given up in the same design is below its counter: no later
@@ -827,6 +832,9 @@ impl crate::Feature {
             mapped_name(n, parameters);
         }
         for n in &mut self.face_names {
+            *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
+        }
+        for n in self.sheet_walls.iter_mut().flat_map(|w| w.walls.iter_mut().chain([&mut w.face])) {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
         for (i, n) in self.edge_names.iter_mut().enumerate() {
