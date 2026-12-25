@@ -2490,10 +2490,9 @@ fn corner_rounds_near_the_top_rounds_radius_build_on_a_drafted_box() {
 /// tangency-labs/solidcraft#37708: the box leaning 15 degrees with R 8 round its top, and a slot 0.3
 /// wide and 0.1 high run in through the far wall that ends 0.25 past where the ball of the corner
 /// edge's round of 4 reaches deepest with its centre 5.305 up. That round opens the slot, between two
-/// of the stations it is judged at. 0.72.0 built it without a word and left the slot out: it took off
-/// the 36.178312 mm³ of the box without a slot, with a face more. The opened slot leaves
-/// 0.3 x 0.1 mm of it, 0.2529 mm deep on average, to be taken by nobody: 36.170726 mm³ is right.
-/// The round is refused for the hollow, as wherever a station meets one.
+/// of the stations it is judged at. 0.72.0 found that out only from the finished body ("the rounds
+/// are too large for the body: they would turn it inside out"). The round is refused for the hollow,
+/// as wherever a station meets one.
 ///
 /// Up to r 3.233 the ball stays short of the slot, and r 3 takes off what it does without it
 /// (20.284043 mm³, integrated as `corner_rounds_near_the_top_rounds_radius_build_on_a_drafted_box`).
@@ -2514,7 +2513,7 @@ fn a_corner_round_into_a_thin_slot_is_refused_and_a_smaller_one_builds() {
     run(
         &mut s,
         "solid.box",
-        json!({"origin": [-60, open[1] - 0.15, open[2] - 0.05], "length": open[0] + 0.25 + 60.0, "width": 0.3, "height": 0.1, "body_name": "T"}),
+        json!({"corner": [-60, open[1] - 0.15, open[2] - 0.05], "length": open[0] + 0.25 + 60.0, "width": 0.3, "height": 0.1, "body_name": "T"}),
     );
     run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
     let before = valid_volume(&mut s, "P");
