@@ -3422,6 +3422,11 @@ impl Undo {
 
 /// Restore `checkpoint_id`, falling back to a fresh side channel when the primary connection fails
 /// or is still settling an un-cancellable request in the app.
+///
+/// The app runs the side-channel `edit.restore_checkpoint` strictly after any still-running step:
+/// `SolveApp::drain_control` holds design-changing `engine.execute` requests in `control_held` while
+/// `control_waits()` sees an active `control_job`, `chat_jobs.job`, or `agent` job, including
+/// across synchronous `Ahead` `tries + 1` retries in `poll_foreground_job`.
 pub(crate) fn restore_checkpoint_with_fallback(b: &mut dyn Backend, checkpoint_id: u64) -> Result<Value, String> {
     b.set_cancel_flag(None);
     let params = json!({"checkpoint": checkpoint_id});
