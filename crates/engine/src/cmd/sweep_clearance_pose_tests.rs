@@ -213,6 +213,20 @@ fn a_part_near_the_triangles_is_not_told_by_one_corner_outside() {
 /// A floor that looks up, from the origin 10 mm along x and y.
 const FLOOR: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
 
+/// A component with a mesh body, the scan of [`FLOOR`].
+fn insert_floor(s: &mut Session, tag: &str) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-sweep-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("floor.stl");
+    let corners: String = FLOOR.iter().map(|[x, y, z]| format!("vertex {x} {y} {z}\n")).collect();
+    std::fs::write(&path, format!("solid floor\nfacet normal 0 0 1\nouter loop\n{corners}endloop\nendfacet\nendsolid floor\n")).unwrap();
+    run(s, "component.activate", json!({"component": 0}));
+    run(s, "component.create", json!({"name": "Scan"}));
+    run(s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+}
+
 /// The triangle of `corners` `n` times, each `apart` from the one before.
 fn sheets(corners: [[f64; 3]; 3], n: u32, apart: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let of = |i: u32| corners.map(|[x, y, z]| Vec3::new(x, y, z) + apart * f64::from(i));
@@ -305,16 +319,7 @@ fn a_search_for_the_nearest_triangles_broken_off_is_no_distance() {
 fn a_sweep_counts_its_meshes_and_stops_at_its_most_pairs() {
     let mut s = three_blocks();
     let b = occurrence(&s, "B");
-    let dir = std::env::temp_dir().join(format!("solidcraft-sweep-count-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("floor.stl");
-    let corners: String = FLOOR.iter().map(|[x, y, z]| format!("vertex {x} {y} {z}\n")).collect();
-    std::fs::write(&path, format!("solid floor\nfacet normal 0 0 1\nouter loop\n{corners}endloop\nendfacet\nendsolid floor\n")).unwrap();
-    run(&mut s, "component.activate", json!({"component": 0}));
-    run(&mut s, "component.create", json!({"name": "Scan"}));
-    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+    insert_floor(&mut s, "count");
     // Three solids, and the mesh.
     let sampled = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 60, "step": 30, "against": ["BA", "BC"]});
     let mut followed = sampled.clone();
@@ -337,6 +342,43 @@ fn a_sweep_counts_its_meshes_and_stops_at_its_most_pairs() {
     drop(limit);
     let r = run(&mut s, SWEEP, followed);
     assert_eq!((r["pairs"].as_array().unwrap().len(), r["intended"].as_array().unwrap().len()), (0, 2), "{r}");
+}
+
+/// Three cubes (z 5 to 15) slide over the scan of a floor (z 0) and pass 5 mm above it. With no room for
+/// more than the triangles of the pair at hand, the others are let go and made again, and the answer is
+/// the same. A pair whose own triangles there is no room for, by one byte, is not measured, and neither
+/// is one for which there is no time at the positions named: it is told, and the sweep is not certain.
+#[test]
+fn a_sweep_over_a_mesh_stays_within_its_memory_and_time() {
+    let mut s = Session::default();
+    insert_floor(&mut s, "room");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Head"}));
+    for x in [20, 35, 50] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 5], "body_name": format!("H{x}")}));
+    }
+    let p = json!({"occurrence": occurrence(&s, "Head"), "direction": [-1, 0, 0], "from": 0, "to": 60, "step": 30, "gap_tolerance": 0.1});
+    let mut sweep = |room, time| {
+        let _limits = pose_counts::MeshLimitGuard::set(room, time);
+        pose_counts::take_mesh_bytes();
+        let mut r = run(&mut s, SWEEP, p.clone());
+        r.as_object_mut().unwrap().remove("elapsed_ms");
+        (r, pose_counts::take_mesh_bytes())
+    };
+    let (whole, (kept, pair)) = sweep(None, None);
+    assert_eq!((whole["pairs"].as_array().unwrap().len(), &whole["certain"]), (3, &json!(true)), "{whole}");
+    assert!(
+        whole["pairs"].as_array().unwrap().iter().all(|p| (p["min_clearance"].as_f64().unwrap() - 5.0).abs() < 1e-9 && p["exact"] == false),
+        "{whole}"
+    );
+    let (same, (least, _)) = sweep(Some((0, usize::MAX)), None);
+    assert_eq!(same, whole);
+    assert!(least == pair && pair < kept, "{least} {pair} {kept}");
+    for (room, time) in [(Some((usize::MAX, pair - 1)), None), (None, Some(std::time::Duration::ZERO))] {
+        let (r, _) = sweep(room, time);
+        assert_eq!((&r["certain"], &r["pairs_tested"], r["unchecked"].as_array().unwrap().len()), (&json!(false), &json!(3), 3), "{r}");
+        assert!(r["pairs"].as_array().unwrap().iter().all(|p| p["min_clearance"].is_null() && p["unchecked_steps"] == 3), "{r}");
+    }
 }
 
 /// `Block` (x 20 to 30, y 0 to 10) slides 19.5 mm along -x, 2 mm beside a rail. The design mirrors it

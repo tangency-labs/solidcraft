@@ -326,7 +326,8 @@ pub struct SweepPair {
 }
 
 /// A pair that could not be measured everywhere. Two solids are measured on their exact faces:
-/// a position where only their display triangles gave a distance counts as not measured.
+/// a position where only their display triangles gave a distance counts as not measured. So does one
+/// where a pair with a mesh body has more triangles than there is memory or time for.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UncheckedPair {
     /// The body of the moving occurrence.

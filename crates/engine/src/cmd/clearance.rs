@@ -118,11 +118,19 @@ fn chunk_size_for_memory(avail_bytes: Option<u64>) -> usize {
 }
 
 /// Live `DistanceShape` byte budget, scaled down to at most one eighth of available headroom.
-fn shape_cache_budget(avail_bytes: Option<u64>) -> usize {
+pub(super) fn shape_cache_budget(avail_bytes: Option<u64>) -> usize {
     match avail_bytes {
         Some(avail) => usize::try_from(avail / 8).unwrap_or(MAX_SHAPE_CACHE_BYTES).clamp(MIN_SHAPE_CACHE_BYTES, MAX_SHAPE_CACHE_BYTES),
         None => MAX_SHAPE_CACHE_BYTES,
     }
+}
+
+/// What the triangles of one pair may take (bytes) while it is measured: an eighth of the available
+/// headroom as well, however much that is, and never less than what may be kept
+/// ([`shape_cache_budget`]).
+pub(super) fn pair_shape_budget(avail_bytes: Option<u64>) -> usize {
+    let share = avail_bytes.map_or(0, |avail| usize::try_from(avail / 8).unwrap_or(usize::MAX));
+    share.max(shape_cache_budget(avail_bytes))
 }
 
 /// Refuses to start or continue a clearance batch when host memory or commit headroom has fallen

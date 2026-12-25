@@ -1508,6 +1508,8 @@ mod pose_counts {
         static DISPLAY_PAST: Cell<Option<f64>> = const { Cell::new(None) };
         static REPLIES_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
         static SIZE_LIMITS: Cell<(Option<usize>, Option<usize>)> = const { Cell::new((None, None)) };
+        static MESH_LIMITS: Cell<MeshLimits> = const { Cell::new((None, None)) };
+        static MESH_BYTES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     }
 
     pub(super) fn record() {
@@ -1547,6 +1549,43 @@ mod pose_counts {
         fn drop(&mut self) {
             SIZE_LIMITS.with(|c| c.set(self.0));
         }
+    }
+
+    /// The bytes that triangles may take, those kept and those of one pair, and the time that
+    /// measuring on them may at the positions a sweep names.
+    type MeshLimits = (Option<(usize, usize)>, Option<std::time::Duration>);
+
+    pub(super) fn mesh_room() -> Option<(usize, usize)> {
+        MESH_LIMITS.with(Cell::get).0
+    }
+
+    pub(super) fn mesh_time() -> Option<std::time::Duration> {
+        MESH_LIMITS.with(Cell::get).1
+    }
+
+    /// Sets the [`MeshLimits`], until it is dropped.
+    pub(super) struct MeshLimitGuard(MeshLimits);
+
+    impl MeshLimitGuard {
+        pub(super) fn set(room: Option<(usize, usize)>, time: Option<std::time::Duration>) -> Self {
+            Self(MESH_LIMITS.with(|c| c.replace((room, time))))
+        }
+    }
+
+    impl Drop for MeshLimitGuard {
+        fn drop(&mut self) {
+            MESH_LIMITS.with(|c| c.set(self.0));
+        }
+    }
+
+    /// What the triangles kept after a pair was measured take, and those of the pair (bytes).
+    pub(super) fn record_mesh_bytes(kept: usize, pair: usize) {
+        MESH_BYTES.with(|c| c.set((c.get().0.max(kept), c.get().1.max(pair))));
+    }
+
+    /// The most of each since it was last asked.
+    pub(super) fn take_mesh_bytes() -> (usize, usize) {
+        MESH_BYTES.with(|c| c.replace((0, 0)))
     }
 
     /// Lowers the measurements a call may make between the positions of its sweep.

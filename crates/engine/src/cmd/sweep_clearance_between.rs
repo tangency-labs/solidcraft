@@ -22,9 +22,11 @@
 //! Only a slide is followed so far, by a direction or a joint that slides. A joint that turns is
 //! measured at the positions tried alone, and its reply is not certain.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use cad_geom::shared_part::{SharedPart, SharedPiece, shared_part};
 use cad_geom::travel_bound::{
@@ -38,8 +40,11 @@ use solidcraft_doc::{Mat, ModelBody, mat_inverse};
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet, box_gap};
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel::api::record::Vec3;
-use solidcraft_kernel::{Body, CurvedFaces, DisplayShare, FaceModes, MeshSpec, MeshTolerance, PlanStats, PlanarFaces, PointClass, placed_mesh};
+use solidcraft_kernel::{
+    Body, CurvedFaces, DisplayShare, FaceModes, MeshSpec, MeshTolerance, PlanStats, PlanarFaces, PointClass, WeakBodyIdentity, placed_mesh,
+};
 
+use super::super::clearance::{pair_shape_budget, shape_cache_budget};
 use super::super::interference::Declared;
 use super::{
     BoxKind, CMD, Gap, MAX_CLEARANCE, MAX_MEASUREMENTS, MAX_PAIRS, Motion, PairState, Seen, Sweep, Tried, clearances, key, point, pose, rows,
@@ -57,7 +62,8 @@ const SLACK: f64 = 1e-6;
 /// most. A body made here has a tolerance of 0.00002; one that is known less well may reach
 /// farther into the other than a touch.
 const MOST_GROWN: f64 = 1e-4;
-/// How long the search between the positions may take (s). The browser's one thread has less.
+/// How long the search between the positions may take (s), and before it all the measurements on
+/// triangles together at the positions the sweep names. The browser's one thread has less.
 const SEARCH_S: f64 = if cfg!(target_arch = "wasm32") { 10.0 } else { 60.0 };
 /// The nearest pairs, by their boxes, tried for a first gap that tells how far apart a pair may be
 /// and still hold the least one.
@@ -215,8 +221,13 @@ fn same_mesh_body(a: &Body, b: &Body) -> bool {
     if !(a.is_mesh() && b.is_mesh()) {
         return false;
     }
-    // A mesh body gives its own triangles, whatever the tolerance. A set there is no room for is empty.
-    let own = |body: &Body| body.mesh(&MeshTolerance::chord(1.0)).ok().map(|mesh| TriangleSet::new(&mesh)).filter(|set| !set.is_empty());
+    // A mesh body gives its own triangles, whatever the tolerance. More than a pair may have are not
+    // looked through, and a set there is no memory for is empty.
+    let most = Room::now().pair;
+    let own = |body: &Body| {
+        let mesh = body.mesh(&MeshTolerance::chord(1.0)).ok().filter(|mesh| mesh.heap_bytes() <= most)?;
+        Some(TriangleSet::new(&mesh)).filter(|set| !set.is_empty())
+    };
     own(a).zip(own(b)).is_some_and(|(a, b)| triangles(&a).eq(triangles(&b)))
 }
 
@@ -743,11 +754,14 @@ impl Search<'_> {
         let is_mesh = |name: &str| world.body(name).is_some_and(|b| b.body.is_mesh());
         let (on_meshes, solid): (Vec<_>, Vec<_>) = pairs.iter().cloned().partition(|(a, b)| is_mesh(a) || is_mesh(b));
         let mut seen = if solid.is_empty() { HashMap::new() } else { measure_solids(t, &solid)? };
+        if !on_meshes.is_empty() {
+            self.meshes.room = Room::now();
+        }
         for (a, b) in on_meshes {
             stop_if_cancelled()?;
             let at = match (world.body(&a), world.body(&b)) {
-                (Some(x), Some(y)) if a <= b => self.meshes.measure(x, y),
-                (Some(x), Some(y)) => self.meshes.measure(y, x),
+                (Some(x), Some(y)) if a <= b => self.meshes.measure_in_time(x, y),
+                (Some(x), Some(y)) => self.meshes.measure_in_time(y, x),
                 _ => Seen::Unchecked,
             };
             seen.insert(key(&a, &b), at);
@@ -943,7 +957,7 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
 
     // Halve what is open, the most pressing first, all the pairs with the same middle on one pose.
     let deadline = web_time::Instant::now() + std::time::Duration::from_secs_f64(SEARCH_S);
-    search.meshes.deadline = Some(deadline);
+    (search.meshes.deadline, search.meshes.named) = (Some(deadline), None);
     'search: loop {
         stop_if_cancelled()?;
         let mut wanted: Vec<(Halve, f64, usize)> = Vec::new();
@@ -1083,21 +1097,73 @@ fn nearest<'a>(declared: &Declared<'_>, sweep: &'a Sweep, course: &Course, [from
     Ok(out)
 }
 
+/// How much memory (bytes) the triangles that pairs are measured on may take: as much as
+/// `inspect.clearance` gives its own.
+#[derive(Clone, Copy)]
+struct Room {
+    /// Those kept for the pairs to come, beside the pair being measured.
+    kept: usize,
+    /// Those of that pair.
+    pair: usize,
+}
+
+impl Room {
+    /// What there is now.
+    fn now() -> Self {
+        #[cfg(test)]
+        if let Some((kept, pair)) = super::pose_counts::mesh_room() {
+            return Room { kept, pair };
+        }
+        let free = solidcraft_kernel::available_memory_bytes();
+        Room { kept: shape_cache_budget(free), pair: pair_shape_budget(free) }
+    }
+}
+
+/// How long all the measurements on triangles at the positions the sweep names may take.
+fn time_for_named() -> Duration {
+    #[cfg(test)]
+    if let Some(time) = super::pose_counts::mesh_time() {
+        return time;
+    }
+    Duration::from_secs_f64(SEARCH_S)
+}
+
 /// The triangles of the bodies measured with a mesh body, kept for as long as a body stays where
-/// it is.
+/// it is and there is [`Room`]. What is let go is made again when a pair needs it.
 struct MeshSides {
     aim: Aim,
-    /// When the search is to end, once it is known.
+    /// When the measurement at hand is to end, once it is known.
     deadline: Option<web_time::Instant>,
-    /// By name, with the body they are of. `None`: it cannot be measured on triangles.
-    kept: HashMap<String, (Body, Option<Arc<Side>>)>,
+    /// The time left for the positions the sweep names. `None` once they are done: the search
+    /// between them has its own `deadline`.
+    named: Option<Duration>,
+    /// By name.
+    kept: HashMap<String, Kept>,
     /// The meshes of the parts that placed copies show, by the part and the chord asked for: a
     /// copy that moves shows the same one, moved.
     parts: HashMap<(usize, u64), (DisplayShare, Option<Reported>)>,
+    room: Room,
+    /// What `kept` and `parts` take together (bytes).
+    bytes: usize,
 }
 
 /// A solid's triangles and how far they stand off its faces at most.
 type Reported = (Mesh, f64);
+
+/// What the triangles of a part take (bytes).
+fn weight(made: Option<&Reported>) -> usize {
+    made.map_or(0, |(mesh, _)| mesh.heap_bytes())
+}
+
+/// A body's triangles, kept.
+struct Kept {
+    /// The body they are of, which is not kept with them.
+    of: WeakBodyIdentity,
+    /// `None`: it cannot be measured on triangles, or they are too many for any pair.
+    side: Option<Arc<Side>>,
+    /// What they take in [`MeshSides::bytes`].
+    bytes: usize,
+}
 
 /// One body's triangles in the world.
 struct Side {
@@ -1112,31 +1178,69 @@ impl Side {
     fn parts(&self) -> &[TrianglePart] {
         self.parts.get_or_init(|| triangle_parts(triangles(&self.set)))
     }
+
+    /// What it takes (bytes).
+    fn bytes(&self) -> usize {
+        self.set.estimated_bytes().saturating_add(self.parts.get().map_or(0, |parts| std::mem::size_of_val(parts.as_slice())))
+    }
 }
 
 impl MeshSides {
     fn new(aim: Aim) -> Self {
-        MeshSides { aim, deadline: None, kept: HashMap::new(), parts: HashMap::new() }
+        let named = Some(time_for_named());
+        MeshSides { aim, deadline: None, named, kept: HashMap::new(), parts: HashMap::new(), room: Room::now(), bytes: 0 }
     }
 
-    /// The gap of a pair with a mesh body, on the triangles of both: a mesh body's own, and a
-    /// solid's within a quarter of the tolerance of its faces, though never more than twenty times
-    /// finer than the ones it is shown with. A pair that passes through the clearance is undecided
-    /// while its gap is that near it, so the pass is short enough where the gap changes by at
-    /// least half the travel. Triangles that touch and ones that cross both count as an overlap,
-    /// which is a sure one where a point inside both bodies is found.
+    /// [`Self::measure`], while there is time. At the positions the sweep names the pairs share
+    /// [`SEARCH_S`]: one of them may take many seconds, and there can be thousands. Past it they are
+    /// not measured. The solids measured on their faces in between take none of it.
+    fn measure_in_time(&mut self, a: &ModelBody, b: &ModelBody) -> Seen {
+        let Some(left) = self.named else { return self.measure(a, b) };
+        if left.is_zero() {
+            return Seen::Unchecked;
+        }
+        let began = web_time::Instant::now();
+        self.deadline = Some(began + left);
+        let seen = self.measure(a, b);
+        self.named = Some(left.saturating_sub(began.elapsed()));
+        seen
+    }
+
+    /// The gap of a pair with a mesh body, as [`Self::seen`] tells it. A pair whose triangles take
+    /// more than there is room for is not measured.
     fn measure(&mut self, a: &ModelBody, b: &ModelBody) -> Seen {
-        let (Some(of_a), Some(of_b)) = (self.side(a), self.side(b)) else { return Seen::Unchecked };
+        let pair = [a.name.as_str(), b.name.as_str()];
+        let (Some(of_a), Some(of_b)) = (self.side(a, &pair), self.side(b, &pair)) else { return Seen::Unchecked };
+        if of_a.bytes().saturating_add(of_b.bytes()) > self.room.pair {
+            self.make_room(&[]);
+            return Seen::Unchecked;
+        }
+        let seen = self.seen([a, b], [&of_a, &of_b]);
+        // Their connected parts may have been worked out for it.
+        pair.iter().for_each(|name| self.weigh(name));
+        self.make_room(&pair);
+        #[cfg(test)]
+        super::pose_counts::record_mesh_bytes(self.bytes, of_a.bytes().saturating_add(of_b.bytes()));
+        seen
+    }
+
+    /// The gap of two bodies on the triangles of both: a mesh body's own, and a solid's within a
+    /// quarter of the tolerance of its faces, though never more than twenty times finer than the ones
+    /// it is shown with. A pair that passes through the clearance is undecided while its gap is that
+    /// near it, so the pass is short enough where the gap changes by at least half the travel.
+    /// Triangles that touch and ones that cross both count as an overlap, which is a sure one where a
+    /// point inside both bodies is found.
+    fn seen(&self, [a, b]: [&ModelBody; 2], [of_a, of_b]: [&Side; 2]) -> Seen {
         let deadline = self.deadline;
         let ended = move || solidcraft_kernel::watch::cancelled() || deadline.is_some_and(|end| web_time::Instant::now() >= end);
         let Some(d) = closest_triangles(&of_a.set, &of_b.set, Effort::new(NEAREST_PAIRS_TRIED, ended)) else { return Seen::Unchecked };
         let off = gap_error(of_a.off, of_b.off);
         if d.distance <= SLACK {
             // Bodies `off` apart are too close all the same with a larger clearance.
-            let sure = self.aim.threshold <= gap_error(off, SLACK) && share_room([a, b], [&of_a, &of_b], ended);
+            let sure = self.aim.threshold <= gap_error(off, SLACK) && share_room([a, b], [of_a, of_b], ended);
             return Seen::MeshOverlap { off, sure };
         }
-        for (outer, bounds, inner) in [(a, &of_a, &of_b), (b, &of_b, &of_a)] {
+        for (outer, bounds, inner) in [(a, of_a, of_b), (b, of_b, of_a)] {
             match holds(outer, bounds, inner, d.distance > off, ended) {
                 Some(true) => return Seen::MeshOverlap { off, sure: d.distance > off },
                 Some(false) => {}
@@ -1146,13 +1250,14 @@ impl MeshSides {
         Seen::Gap(Gap { distance: d.distance, near: Some([d.a, d.b]), off, exact: false })
     }
 
-    /// The body's triangles.
-    fn side(&mut self, b: &ModelBody) -> Option<Arc<Side>> {
-        if let Some((body, side)) = self.kept.get(&b.name)
-            && body.same(&b.body)
+    /// The triangles of body `b`, one of the `pair` being measured.
+    fn side(&mut self, b: &ModelBody, pair: &[&str]) -> Option<Arc<Side>> {
+        if let Some(kept) = self.kept.get(&b.name)
+            && kept.of.matches(&b.body)
         {
-            return side.clone();
+            return kept.side.clone();
         }
+        self.let_go(&b.name);
         let shown = b.display_tol();
         let chord = (self.aim.tolerance / 4.0).clamp(shown / 20.0, shown);
         let made = if b.body.is_mesh() {
@@ -1162,19 +1267,70 @@ impl MeshSides {
             self.meshed(&b.body, chord)
         };
         let side = made.map(|(mesh, off)| Arc::new(Side { set: TriangleSet::new(&mesh), off, parts: OnceLock::new() }));
-        self.kept.insert(b.name.clone(), (b.body.clone(), side.clone()));
+        let side = side.filter(|side| side.bytes() <= self.room.pair);
+        self.kept.insert(b.name.clone(), Kept { of: b.body.weak_identity(), side: side.clone(), bytes: 0 });
+        self.weigh(&b.name);
+        self.make_room(pair);
         side
+    }
+
+    /// Takes into account what the triangles kept of body `name` take now.
+    fn weigh(&mut self, name: &str) {
+        if let Some(kept) = self.kept.get_mut(name) {
+            let bytes = kept.side.as_ref().map_or(0, |side| side.bytes());
+            self.bytes = self.bytes.saturating_sub(kept.bytes).saturating_add(bytes);
+            kept.bytes = bytes;
+        }
+    }
+
+    fn let_go(&mut self, name: &str) {
+        if let Some(old) = self.kept.remove(name) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+    }
+
+    /// Where more is kept beside the `pair` than there is room for, lets go of it down to half the
+    /// room, so that not every body that comes has all the others looked through: the bodies first, the
+    /// largest before the others, then the meshes of parts, which their copies are made from.
+    fn make_room(&mut self, pair: &[&str]) {
+        let own = pair.iter().filter_map(|name| self.kept.get(*name)).fold(0usize, |sum, kept| sum.saturating_add(kept.bytes));
+        if self.bytes.saturating_sub(own) <= self.room.kept {
+            return;
+        }
+        let most = own.saturating_add(self.room.kept / 2);
+        let others = self.kept.iter().filter(|(name, kept)| kept.bytes > 0 && !pair.contains(&name.as_str()));
+        let mut others: Vec<(usize, String)> = others.map(|(name, kept)| (kept.bytes, name.clone())).collect();
+        others.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, name) in others {
+            if self.bytes <= most {
+                return;
+            }
+            self.let_go(&name);
+        }
+        let parts = self.parts.iter().map(|(at, (_, made))| (weight(made.as_ref()), *at));
+        let mut parts: Vec<(usize, (usize, u64))> = parts.filter(|(bytes, _)| *bytes > 0).collect();
+        parts.sort_unstable_by(|a, b| b.cmp(a));
+        for (bytes, at) in parts {
+            if self.bytes <= most {
+                return;
+            }
+            self.parts.remove(&at);
+            self.bytes = self.bytes.saturating_sub(bytes);
+        }
     }
 
     /// A solid's triangles, asked to stand no more than `chord` off its faces: those of its part,
     /// moved, where it is a placed copy of one.
     fn meshed(&mut self, body: &Body, chord: f64) -> Option<Reported> {
         let Some((part, placed)) = body.display_share() else { return reported(body, chord) };
-        let at = (part.id(), chord.to_bits());
-        let (_, made) = self.parts.entry(at).or_insert_with(|| {
-            let made = reported(part.original(), chord);
-            (part, made)
-        });
+        let (_, made) = match self.parts.entry((part.id(), chord.to_bits())) {
+            Entry::Occupied(kept) => kept.into_mut(),
+            Entry::Vacant(free) => {
+                let made = reported(part.original(), chord);
+                self.bytes = self.bytes.saturating_add(weight(made.as_ref()));
+                free.insert((part, made))
+            }
+        };
         let (mesh, off) = made.as_ref()?;
         match placed_mesh(mesh, &placed) {
             Some(mesh) => Some((mesh, *off)),
