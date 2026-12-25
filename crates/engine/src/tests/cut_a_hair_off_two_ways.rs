@@ -100,3 +100,45 @@ fn a_cut_run_again_never_leaves_the_body_whole() {
         assert!((got - 43_201.514_472).abs() < 7e-3, "{got}");
     }
 }
+
+/// The same with a post beside the leg, which the box meets too: the boolean run again took the post's
+/// piece and missed most of the leg's thin wedge, 30.9 of 165.690 mm3, and said nothing. The post's piece
+/// hid that from a check of the volume alone. The right volume (the leg's level sections clipped to the box
+/// and integrated, and the post's piece) or a refusal, for what the box meets and for what it leaves.
+#[test]
+fn a_boolean_run_again_misses_no_piece_beside_another() {
+    const SHARED: f64 = 165.689_527;
+    let plate =
+        [[0.0, 0.0], [50.3689, 0.0], [50.3689, 20.21343301318237], [42.3689, 21.21343301318237], [8.0, 21.21343301318237], [0.0, 20.21343301318237]];
+    let foot = [
+        [5.737534583601125, 2.5285308287352684],
+        [30.640409755270994, 2.5285308287352684],
+        [30.640409755270994, 21.21343301318237],
+        [5.737534583601125, 21.21343301318237],
+    ];
+    let top = [
+        [6.731261735331424, 1.31014279831545],
+        [31.510172207976733, 3.7918332714406127],
+        [29.64813244659329, 22.383723373562646],
+        [4.869221973947978, 19.902032900437483],
+    ];
+    for operation in ["intersect", "cut"] {
+        let mut s = Session::default();
+        leg_on_a_plate(&mut s, (&plate, 0.0), (&foot, 21.386556209869887), (&top, 36.50238126259015));
+        let post = json!({
+            "corner": [38.0, 15.213433013182371, 21.386556209869887], "length": 6.0, "width": 7.48178831606975, "height": 12.784957598948044,
+            "operation": "join", "targets": ["P"]
+        });
+        run(&mut s, "solid.box", post);
+        let whole = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        let tool = json!({
+            "corner": [8.0, 21.21343201318237, 21.386541209869886], "length": 34.3689, "width": 14, "height": 15.178128622515816,
+            "operation": operation, "targets": ["P"]
+        });
+        if s.execute("solid.box", &tool).is_ok() {
+            let got = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+            let right = if operation == "cut" { whole - SHARED } else { SHARED };
+            assert!((got - right).abs() < 2e-3, "{operation}: {got}, not {right}");
+        }
+    }
+}

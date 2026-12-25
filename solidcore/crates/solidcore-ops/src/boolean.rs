@@ -30,7 +30,6 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
-use solidcore::mass::integrator::properties::{brep_volume_default, encloses_the_same_volume};
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::boundary_points::boundary_points;
@@ -311,7 +310,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         let without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
         let mut done = matched_pair(k, ca, cb, op, expect, contract);
         // (#37439) The planes' gap tightened both bodies and that boolean is refused, or its body
-        // is not sound: once more without it. Only a body proved sound is taken.
+        // is not sound: once more without it. Only a sound body with every piece is taken.
         if let Some(without) = without_planes {
             if expect.solid() && refused_or_unsound(k, &mut done)? {
                 match without_the_gap(k, without, op, expect) {
@@ -361,33 +360,86 @@ fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelRe
 }
 
 /// The boolean of [`boolean_with`] on its operands as they were before a gap between two planes
-/// tightened them, where that gives a body proved sound. `None` for a cut that takes nothing
-/// away: the refusal before it says the bodies meet, and at the wider tolerance the cut can miss
-/// a wedge that starts a hair inside the tool.
+/// tightened them, where that gives a body that is proved and passes the check
+/// [`refused_or_unsound`] makes of the first one, and that has every piece of the operands
+/// ([`has_every_piece`]); else `None`. The refusal before it says the bodies meet, and at the wider
+/// tolerance the boolean can miss a wedge that starts a hair inside the tool.
 ///
 /// # Errors
-/// The kernel's, from the matching, the boolean and the volumes.
+/// The kernel's, from the matching, the boolean and the checks.
 fn without_the_gap(
     k: &mut Kernel,
     operands: WithoutPlanes,
     op: BooleanOp,
     expect: Expect,
 ) -> KernelResult<Option<Done>> {
-    let (mut a, b) = operands.matched(k)?;
-    let whole = if op == BooleanOp::Subtract {
-        Some(brep_volume_default(k, &mut a, 1e-8)?)
-    } else {
-        None
-    };
-    let Done::Body(mut body, outward) = matched_pair(k, a, b, op, expect, Contract::Proved)? else {
+    let (a, b) = operands.matched(k)?;
+    let (first, second) = (brep_copy(k, &a)?, brep_copy(k, &b)?);
+    let mut done = matched_pair(k, a, b, op, expect, Contract::Proved);
+    if refused_or_unsound(k, &mut done)? {
         return Ok(None);
-    };
-    if let Some(whole) = whole {
-        if encloses_the_same_volume(k, &mut body, whole)? {
-            return Ok(None);
+    }
+    Ok(match done? {
+        Done::Body(body, outward) if has_every_piece(k, &body, &first, &second, op)? => {
+            Some(Done::Body(body, outward))
+        }
+        Done::Body(..) | Done::Empty | Done::Refused(_) => None,
+    })
+}
+
+/// Whether `result` is `a` op `b` wherever the operands' boundaries are asked
+/// ([`boundary_points`]). A point of one operand's boundary clear of the other's, by more than a
+/// skin, lies on the result's boundary or on one side of it, and which one is settled by the side
+/// of the other operand it lies on: a piece the boolean missed, whatever else it took, leaves some
+/// on the wrong side. A point that cannot be made or located proves nothing, and the answer is no.
+///
+/// # Errors
+/// A cancellation or a spent work budget.
+fn has_every_piece(
+    k: &Kernel,
+    result: &Brep,
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+) -> KernelResult<bool> {
+    let zone = |b: &Brep| brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let skin = skin_reach_3d(zone(a).max(zone(b)));
+    for (of, other, tool) in [(a, b, false), (b, a, true)] {
+        let points = match boundary_points(k, of, other, skin_reach_3d(skin)) {
+            Ok(points) => points,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let points: Vec<([f64; 3], f64)> = points.iter().map(|p| ([p.x, p.y, p.z], skin)).collect();
+        let sides = locate_points_with_tolerances(k, other, &points);
+        let found = locate_points_with_tolerances(k, result, &points);
+        for (side, found) in sides.into_iter().zip(found) {
+            let within = match side {
+                // the two boundaries meet here: no side to go by
+                Ok(Located::OnBoundary) => continue,
+                Ok(Located::InRegion {
+                    material: Some(within),
+                    ..
+                }) => within,
+                Ok(Located::InRegion { material: None, .. }) | Err(_) => return Ok(false),
+            };
+            // whether the result keeps this part of the boundary, and else the side it lies on
+            let (kept, buried) = match op {
+                BooleanOp::Union => (!within, true),
+                BooleanOp::Intersect => (within, false),
+                BooleanOp::Subtract => (within == tool, false),
+            };
+            let right = match found {
+                Ok(Located::OnBoundary) => kept,
+                Ok(Located::InRegion { material, .. }) => !kept && material == Some(buried),
+                Err(_) => false,
+            };
+            if !right {
+                return Ok(false);
+            }
         }
     }
-    Ok(Some(Done::Body(body, outward)))
+    Ok(true)
 }
 
 /// `a` op `b` of operands whose tolerances are matched, with [`boolean_with`]'s checks of the
