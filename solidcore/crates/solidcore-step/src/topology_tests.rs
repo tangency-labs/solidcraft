@@ -12884,6 +12884,40 @@ fn a_short_chord_beside_a_long_one_is_its_arc_too() {
     reads_closed_with_arcs("stairs", &ring.file, 12, ring.volume);
 }
 
+/// Some writers put a trimmed surface round a face's, and a trimmed curve round an edge's line. The
+/// chords below them are arcs as well. A quarter turn is read with every surface and every line of
+/// its file wrapped, and the wrapped surfaces' normals kept, or turned round by their senses and
+/// each face's own sense with them: the same part. Taken for the wall's other side, the arcs would
+/// go the long way round.
+#[test]
+fn chords_under_trimmed_surfaces_and_curves_are_arcs_too() {
+    let ring = ring_cells(&[0.0, 90.0], &[0.0, 12.0], &ring_rows(&["#."]), TOL_Q, None);
+    let named = |names: &[&str]| -> Vec<u64> { ring.file.entities.iter().filter(|(_, e)| names.contains(&e.name())).map(|(&id, _)| id).collect() };
+    // `id` becomes the wrapper, round a copy of what it was, so every reference to it finds the wrapper.
+    let wrap = |ex: &mut p21::Exchange, id: u64, name: &str, rest: &str| {
+        let copy = ex.entities.keys().next_back().unwrap() + 1;
+        let was = ex.get(id).unwrap().clone();
+        ex.entities.insert(copy, was);
+        let text = format!("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1={name}('',#{copy},{rest});\nENDSEC;\nEND-ISO-10303-21;\n");
+        let wrapper = p21::parse(&text).unwrap().get(1).unwrap().clone();
+        ex.entities.insert(id, wrapper);
+    };
+    for (senses, turned) in [(".T.,.T.", false), (".F.,.F.", false), (".F.,.T.", true), (".T.,.F.", true)] {
+        let mut file = ring.file.clone();
+        for surface in named(&["CYLINDRICAL_SURFACE", "PLANE"]) {
+            wrap(&mut file, surface, "RECTANGULAR_TRIMMED_SURFACE", &format!("0.,1.,0.,1.,{senses}"));
+        }
+        for line in named(&["LINE"]) {
+            wrap(&mut file, line, "TRIMMED_CURVE", "(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.");
+        }
+        for &face in ring.faces.iter().filter(|_| turned) {
+            let sense = &mut file.entities.get_mut(&face).unwrap().records[0].params[3];
+            *sense = Param::Enum(if sense.as_bool().unwrap() { "F" } else { "T" }.into());
+        }
+        reads_closed_with_arcs(senses, &file, 4, ring.volume);
+    }
+}
+
 /// The solid of `ring`'s file, and its shell.
 fn ring_item(ring: &RingCells) -> (u64, u64) {
     let (&item, e) = ring.file.entities.iter().find(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").unwrap();

@@ -32,7 +32,7 @@ use solidcore_ops::pcurve::SURFACE_GAP_MARGIN;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Frame};
 
-use super::{Builder, Mapped, angle_of, face_edge_uses, face_loops, face_use_count, shell_faces, v3};
+use super::{Builder, MAX_NESTING, Mapped, angle_of, face_edge_uses, face_loops, face_use_count, shell_faces, v3};
 use crate::assembly::MAX_TOLERANCE;
 use crate::geom::{Curve, P3, Placement, Surface};
 use crate::p21::{Entity, Param};
@@ -354,8 +354,9 @@ impl Builder<'_, '_> {
             let Some(e) = self.ex.get(face) else { continue };
             for (edge, _) in face_edge_uses(self.ex, e).into_iter().flatten() {
                 let Some(circle) = circles.get(&edge) else { continue };
-                let flat = match self.face_surface(e).as_deref() {
-                    Some(Surface::Plane { position }) => circle.lies_on(v3(position.origin), v3(position.axis)),
+                let surface = self.face_surface(e);
+                let flat = match surface.as_deref().and_then(untrimmed) {
+                    Some((Surface::Plane { position }, _)) => circle.lies_on(v3(position.origin), v3(position.axis)),
                     _ => false,
                 };
                 let [all, planes] = uses.entry(edge).or_default();
@@ -397,11 +398,11 @@ impl Builder<'_, '_> {
             self.chord_faces += 1;
         }
         let e = self.ex.get(face)?;
-        if self.ex.get(e.params().get(2)?.as_ref_id()?)?.name() != "CYLINDRICAL_SURFACE" {
+        if self.under(e.params().get(2), &["RECTANGULAR_TRIMMED_SURFACE"]) != Some("CYLINDRICAL_SURFACE") {
             return None;
         }
         let surface = self.face_surface(e)?;
-        let Surface::Cylinder { position, radius } = surface.as_ref() else { return None };
+        let (Surface::Cylinder { position, radius }, turned) = untrimmed(&surface)? else { return None };
         let (origin, axis) = (v3(position.origin), v3(position.axis));
         // A bound of another kind would leave a part of the outline out.
         if face_loops(self.ex, e).count() != e.params().get(1)?.as_list()?.len() {
@@ -409,7 +410,7 @@ impl Builder<'_, '_> {
         }
         let uses = face_edge_uses(self.ex, e)?;
         let sides: Option<Vec<Side>> = uses.into_iter().map(|(edge, along)| self.side(edge, along, origin, axis)).collect();
-        let outward = e.params().get(3)?.as_bool()?;
+        let outward = e.params().get(3)?.as_bool()? != turned;
         let most = self.asm.stated.max(self.asm.tol).min(MOST_SLACK);
         let wall = Wall { origin, axis, x: v3(position.ref_direction), radius: *radius, outward, sides: sides?, most };
         let bounded = wall.circles().next().is_some();
@@ -508,17 +509,35 @@ impl Builder<'_, '_> {
         }
     }
 
-    /// Whether an EDGE_CURVE's geometry is a LINE, written bare or as a surface curve's 3D curve.
+    /// Whether an EDGE_CURVE's geometry is a LINE, written bare, as a surface curve's 3D curve or
+    /// trimmed, as [`Builder::edge_geometry`] reads it.
     fn is_line(&self, geometry: Option<&Param>) -> bool {
-        let Some(e) = geometry.and_then(Param::as_ref_id).and_then(|id| self.ex.get(id)) else { return false };
-        match e.name() {
-            "LINE" => true,
-            "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" => {
-                e.params().get(1).and_then(Param::as_ref_id).and_then(|id| self.ex.get(id)).is_some_and(|c| c.name() == "LINE")
-            }
-            _ => false,
-        }
+        self.under(geometry, &["SURFACE_CURVE", "SEAM_CURVE", "INTERSECTION_CURVE", "BOUNDED_SURFACE_CURVE", "TRIMMED_CURVE"]) == Some("LINE")
     }
+
+    /// The name of the entity `reference` names, below `wrappers` that each name theirs first.
+    fn under(&self, reference: Option<&Param>, wrappers: &[&str]) -> Option<&str> {
+        let mut e = self.ex.get(reference?.as_ref_id()?)?;
+        for _ in 0..=MAX_NESTING {
+            if !wrappers.contains(&e.name()) {
+                return Some(e.name());
+            }
+            e = self.ex.get(e.params().get(1)?.as_ref_id()?)?;
+        }
+        None
+    }
+}
+
+/// The surface under RECTANGULAR_TRIMMED_SURFACEs, and whether their senses turn its normal round:
+/// each does where its two differ. `None` for one nested deeper than a reader goes.
+fn untrimmed(surface: &Surface) -> Option<(&Surface, bool)> {
+    let (mut surface, mut turned) = (surface, false);
+    for _ in 0..=MAX_NESTING {
+        let Surface::RectangularTrimmed { basis, u_sense, v_sense, .. } = surface else { return Some((surface, turned)) };
+        surface = basis;
+        turned ^= u_sense != v_sense;
+    }
+    None
 }
 
 #[cfg(test)]
