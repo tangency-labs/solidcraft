@@ -35,8 +35,8 @@ pub const fn no_room_class(reason: NoRoomReason) -> ErrorKind {
         R::CliffClosingFaceUnbounded => ErrorKind::CliffOverflowShape,
         R::CliffEndFaceNotPlanar => ErrorKind::CliffEndFaceNotPlanar,
         R::CliffEndNotCut => ErrorKind::CliffOverflowShape,
-        R::CliffSectionEndNotCut => ErrorKind::CliffOverflowShape,
         R::CliffLawNotHeld => ErrorKind::CliffOverflowShape,
+        R::CliffSectionEndNotCut => ErrorKind::CliffOverflowShape,
         R::CliffSubtractionLeavesNoSolid => ErrorKind::CliffSubtractionLeavesNoSolid,
         R::ConcaveOverflow => ErrorKind::RailLeavesFace,
         R::CornersTakeWholeEdge => ErrorKind::CornersTakeWholeEdge,
@@ -121,12 +121,12 @@ pub enum NoRoomReason {
     /// The end face's plane does not cut a fillet that overflows its end in two, or does
     /// not part it from its middle (WR-631).
     CliffEndNotCut,
-    /// The plane of a section end does not cut a blend that overflows there in a single edge: the
-    /// size noted is the one at which the blend stays on its faces (not the fork's, #10843).
-    CliffSectionEndNotCut,
     /// A variable round of a cliff overflow, traced on its faces' continuations, does not
     /// hold its radius law (the fork's `sm_HoldsItsLaw`, WR-631).
     CliffLawNotHeld,
+    /// The plane of a section end does not cut a blend that overflows there in a single edge: the
+    /// size noted is the one at which the blend stays on its faces (not the fork's, #10843).
+    CliffSectionEndNotCut,
     /// Subtracting a cliff overflow's removal region from a manifold solid left no manifold
     /// solid (an empty or open body; not the fork's, WR-631 addendum).
     CliffSubtractionLeavesNoSolid,

@@ -1523,8 +1523,8 @@ fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
 /// How wide the faces beside the picked edges are, as sizes of `kind`
 /// ([`solidcore_ops::face_widths_ordered`]), for a search that looks past a size that failed.
 /// None where an edge is not straight between two planes, or where they cannot be measured: the
-/// search then settles where it is, which is no error. A cancel met here is met again by the
-/// caller's next call.
+/// search then settles where it is, which is no error. A cancel met here is met again once the
+/// search ends ([`searched`]).
 fn widths_beside(body: &Body, edges: &[Vec3], kind: solidcore_ops::Blend) -> Vec<[f64; 2]> {
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, edges) else { return Vec::new() };
     let Some(form) = body.ops_body_unkept() else { return Vec::new() };
@@ -1657,6 +1657,12 @@ fn searched(
         _ => solidcore_ops::FitRefusal::Stop,
     };
     let s = search(&candidate, &refusal)?;
+    // Cancelled between candidates, as while the widths of the faces were measured, which then came
+    // back as none: the search ended early, so its size is not the answer (#36093 review). Pinned by
+    // `a_search_cancelled_while_the_widths_are_measured_is_an_error`.
+    if crate::watch::cancelled() {
+        return Err(cancelled());
+    }
     Ok(FitSearch { found: s.found, smallest_refused: s.smallest_refused, tried: s.tried })
 }
 
@@ -5122,6 +5128,41 @@ mod tests {
         assert_eq!(calls.get(), 2);
         let e = found.err().expect("cancelled during a candidate is an error, not the first size");
         assert!(e.to_string().contains("the search for the largest size that fits cancelled"), "{e}");
+    }
+
+    /// #36093 review: a cancel while the widths of the faces are measured ends the search with an
+    /// error too. Sizes up to 0.1 build and larger ones fail, so the search asks for the widths to
+    /// look past the failure; they end at 0.1, and it built nothing more. It returned 0.1 as the
+    /// largest size that fits.
+    #[test]
+    fn a_search_cancelled_while_the_widths_are_measured_is_an_error() {
+        struct Flag(std::sync::atomic::AtomicBool);
+        impl crate::watch::Watch for Flag {
+            fn cancelled(&self) -> bool {
+                self.0.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        for cancel in [false, true] {
+            let flag = std::sync::Arc::new(Flag(std::sync::atomic::AtomicBool::new(false)));
+            let asked = std::cell::Cell::new(false);
+            let found = crate::watch::watching(flag.clone(), || {
+                let widths = || {
+                    asked.set(true);
+                    flag.0.store(cancel, std::sync::atomic::Ordering::Relaxed);
+                    vec![[0.1, 0.1]]
+                };
+                largest_that_fits_beside(0.3, None, widths, |at| {
+                    if at <= 0.1 + 1e-9 { Ok(body.clone()) } else { Err(KernelError::Failed("blend".into())) }
+                })
+            });
+            assert!(asked.get(), "the search looked past the failure");
+            match found {
+                Ok(s) => assert!(!cancel && s.found.is_some_and(|(at, _)| (at - 0.1).abs() < 1e-3), "not cancelled: 0.1 fits"),
+                Err(e) => assert!(cancel && e.to_string().contains("the search for the largest size that fits cancelled"), "{e}"),
+            }
+        }
     }
 
     /// Replay seed 242's selected edges, including tangent propagation as the command does.
