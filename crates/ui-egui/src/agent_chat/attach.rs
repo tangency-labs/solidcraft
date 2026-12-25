@@ -50,13 +50,13 @@ const THUMB: u32 = 64;
 const PICTURE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
 /// Text sent in full; SVG goes as its source, which the agents read well.
 const TEXT_EXTS: &[&str] = &["svg", "txt", "md", "markdown", "json", "csv", "tsv", "yaml", "yml", "toml", "xml", "log", "ini", "cfg"];
-/// CAD files and meshes, imported into the design (the file picker's list; [`kind`] asks the
-/// importers themselves).
-const CAD_EXTS: &[&str] = &["step", "stp", "igs", "iges", "FCStd", "3dm", "stl", "3mf", "obj", "glb", "gltf", "usd", "usda", "usdc", "usdz"];
 
 /// Every extension the file picker lists first, pictures first (any other file can be chosen too).
+/// The CAD files and meshes, imported into the design, are the importers' own list.
 pub fn extensions() -> Vec<&'static str> {
-    PICTURE_EXTS.iter().chain(TEXT_EXTS).chain(CAD_EXTS).chain(&["pdf"]).copied().collect()
+    // FreeCAD's own spelling: the dialog matches case on Linux, and adds only all lower and all upper.
+    let cad = solidcraft_engine::io::formats::part_extensions(true).into_iter().map(|e| if e == "fcstd" { "FCStd" } else { e });
+    PICTURE_EXTS.iter().chain(TEXT_EXTS).copied().chain(cad).chain(["pdf"]).collect()
 }
 
 /// What a file is, by its extension.

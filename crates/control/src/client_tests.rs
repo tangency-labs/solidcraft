@@ -460,6 +460,336 @@ fn read_only_request_skips_settle_earlier_when_outstanding() {
     assert!(!c.has_outstanding());
 }
 
+/// A `Request::once` call (such as `engine.batch`) emits periodic `WaitProgress` updates while
+/// waiting for the app's reply, preserves a reply split across read-timeout wakes, and emits no
+/// sink updates when no sink is attached (#32750).
+#[test]
+fn once_request_emits_progress_updates_before_reply_and_preserves_split_reply() {
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (progress_tx, progress_rx) = channel::<()>();
+    let server = std::thread::spawn(move || {
+        // First connection: slow reply split across read-timeout progress wakes.
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "engine.batch");
+        for _ in 0..2 {
+            progress_rx.recv_timeout(Duration::from_secs(5)).expect("timed out waiting for initial progress");
+        }
+        write!(stream, "{{\"id\":{},\"ok\":true,", req["id"]).unwrap();
+        stream.flush().unwrap();
+        progress_rx.recv_timeout(Duration::from_secs(5)).expect("timed out waiting for split-reply progress");
+        writeln!(stream, "\"result\":{{\"steps\":3}}}}").unwrap();
+        stream.flush().unwrap();
+
+        // Second connection: no progress sink attached.
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "engine.batch");
+        writeln!(stream, "{}", json!({"id": req["id"], "ok": true, "result": {"steps": 1}})).unwrap();
+    });
+
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.set_progress_interval(Duration::from_millis(25));
+    let updates: Arc<Mutex<Vec<WaitProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&updates);
+    c.set_progress_sink(Some(Arc::new(move |u| {
+        log.lock().unwrap().push(u.clone());
+        let _ = progress_tx.send(());
+    })));
+
+    let mut batch = Request::new("engine.batch", json!({"commands": []}));
+    batch.once = true;
+    batch.what = "`engine.batch` (3 steps)".into();
+    let reply = c.call(batch).unwrap();
+    assert_eq!(reply, json!({"steps": 3}));
+
+    let first_count = {
+        let recorded = updates.lock().unwrap();
+        let running: Vec<&WaitProgress> = recorded.iter().filter(|u| u.message.contains("running in the app")).collect();
+        assert!(running.len() >= 3, "expected at least 3 progress updates before reply: {recorded:?}");
+        for u in &running {
+            assert!(u.message.contains("`engine.batch` (3 steps)"), "{u:?}");
+        }
+        for pair in recorded.windows(2) {
+            assert!(pair[1].progress > pair[0].progress, "progress must increase: {recorded:?}");
+        }
+        assert!(recorded.last().unwrap().message.contains("finished"), "{recorded:?}");
+        recorded.len()
+    };
+
+    c.set_progress_sink(None);
+    let mut batch2 = Request::new("engine.batch", json!({"commands": []}));
+    batch2.once = true;
+    let reply2 = c.call(batch2).unwrap();
+    assert_eq!(reply2, json!({"steps": 1}));
+    assert_eq!(updates.lock().unwrap().len(), first_count, "cleared sink must receive no updates");
+    server.join().unwrap();
+}
+
+/// When a `Request::once` call emits progress during its initial wait and the app later hands it
+/// off as `"running": true`, progress counters stay strictly monotonic through `control.pending`
+/// until completion (#32750).
+#[test]
+fn once_request_progress_continues_monotonically_into_pending_wait() {
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (progress_tx, progress_rx) = channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut read_req = || -> Value {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            serde_json::from_str(&line).unwrap()
+        };
+
+        let first = read_req();
+        assert_eq!(first["method"], "engine.batch");
+        for _ in 0..2 {
+            progress_rx.recv_timeout(Duration::from_secs(5)).expect("timed out waiting for pre-handoff progress");
+        }
+        writeln!(stream, "{}", json!({"id": first["id"], "ok": false, "running": true})).unwrap();
+
+        let p1 = read_req();
+        assert_eq!(p1["method"], "control.pending");
+        writeln!(stream, "{}", json!({"id": p1["id"], "ok": true, "result": {"pending": 1, "done": false}})).unwrap();
+
+        let p2 = read_req();
+        assert_eq!(p2["method"], "control.pending");
+        writeln!(
+            stream,
+            "{}",
+            json!({"id": p2["id"], "ok": true, "result": {"pending": 1, "done": true, "reply": {"ok": true, "result": {"done_steps": 3}}}})
+        )
+        .unwrap();
+    });
+
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.set_waits(Waits { pending: Duration::from_secs(5), settle: Duration::from_secs(5), poll: Duration::from_millis(15) });
+    c.set_progress_interval(Duration::from_millis(25));
+    let updates: Arc<Mutex<Vec<WaitProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&updates);
+    c.set_progress_sink(Some(Arc::new(move |u| {
+        log.lock().unwrap().push(u.clone());
+        let _ = progress_tx.send(());
+    })));
+
+    let mut batch = Request::new("engine.batch", json!({"commands": []}));
+    batch.once = true;
+    let reply = c.call(batch).unwrap();
+    assert_eq!(reply, json!({"done_steps": 3}));
+
+    let recorded = updates.lock().unwrap();
+    let still_idx = recorded.iter().position(|u| u.message.contains("still running")).expect("expected still-running handoff update");
+    assert!(still_idx >= 2, "expected progress updates before the still-running reply: {recorded:?}");
+    for pair in recorded.windows(2) {
+        assert!(pair[1].progress > pair[0].progress, "progress must not reset on pending handoff: {recorded:?}");
+    }
+    assert!(recorded.last().unwrap().message.contains("finished"), "{recorded:?}");
+    server.join().unwrap();
+}
+
+/// Settling an earlier in-flight request via `settle_earlier` carries the same progress counter
+/// into the subsequent request (and across a `"busy"` retry) so progress numbers remain strictly
+/// increasing on one token, while a silent fast request emits no `"finished in the app"` update
+/// (#32750).
+#[test]
+fn progress_counter_stays_strictly_increasing_from_settle_earlier_into_new_request() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (progress_tx, progress_rx) = channel::<WaitProgress>();
+    let progress_rx = Arc::new(Mutex::new(progress_rx));
+    let pending_calls = Arc::new(AtomicUsize::new(0));
+    let busy_calls = Arc::new(AtomicUsize::new(0));
+
+    let server = std::thread::spawn(move || {
+        let mut handlers = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let progress_rx = Arc::clone(&progress_rx);
+            let pending_calls = Arc::clone(&pending_calls);
+            let busy_calls = Arc::clone(&busy_calls);
+            handlers.push(std::thread::spawn(move || {
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let wait_for_progress = |needle: &str, count: usize| {
+                    let rx = progress_rx.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut seen = 0usize;
+                    while seen < count {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        assert!(!left.is_zero(), "timed out waiting for {count} `{needle}` progress events");
+                        let ev = rx.recv_timeout(left).unwrap_or_else(|_| panic!("timed out waiting for `{needle}` progress event"));
+                        if ev.message.contains(needle) {
+                            seen += 1;
+                        }
+                    }
+                };
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let reply = match req["method"].as_str() {
+                        Some("slow_old" | "slow_old_2") => {
+                            json!({"id": req["id"], "ok": false, "running": true})
+                        }
+                        Some("control.pending") => match pending_calls.fetch_add(1, Ordering::SeqCst) {
+                            0 | 1 | 3 | 4 | 6 => json!({"id": req["id"], "ok": true, "result": {"pending": 1, "done": false}}),
+                            2 => {
+                                wait_for_progress("slow_old", 1);
+                                json!({"id": req["id"], "ok": true, "result": {"pending": 1, "done": true, "reply": {"ok": true, "result": {"settled": 1}}}})
+                            }
+                            5 => {
+                                wait_for_progress("slow_old_2", 1);
+                                json!({"id": req["id"], "ok": true, "result": {"pending": 1, "done": true, "reply": {"ok": true, "result": {"settled": 2}}}})
+                            }
+                            7 => {
+                                wait_for_progress("an earlier request", 1);
+                                json!({"id": req["id"], "ok": true, "result": {"pending": 1, "done": true, "reply": {"ok": true, "result": {"settled": 3}}}})
+                            }
+                            other => panic!("unexpected control.pending call #{other}"),
+                        },
+                        Some("engine.batch") => {
+                            wait_for_progress("engine.batch", 2);
+                            json!({"id": req["id"], "ok": true, "result": {"batch": "ok"}})
+                        }
+                        Some("fast.noop") => {
+                            json!({"id": req["id"], "ok": true, "result": {"noop": true}})
+                        }
+                        Some("slow_after_busy") => {
+                            if busy_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                json!({"id": req["id"], "ok": false, "busy": true})
+                            } else {
+                                wait_for_progress("slow_after_busy", 2);
+                                json!({"id": req["id"], "ok": true, "result": {"retried": true}})
+                            }
+                        }
+                        Some("control.capabilities") => {
+                            json!({"id": req["id"], "ok": true, "result": {"patient_wait_ms": 5000}})
+                        }
+                        other => panic!("unexpected method {other:?}"),
+                    };
+                    writeln!(stream, "{reply}").unwrap();
+                    stream.flush().unwrap();
+                }
+            }));
+        }
+        for h in handlers {
+            h.join().unwrap();
+        }
+    });
+
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.set_progress_interval(Duration::from_millis(15));
+    let updates: Arc<Mutex<Vec<WaitProgress>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Part 1: settle an earlier running request (`slow_old`), then wait on a slow `Request::once`.
+    c.set_waits(Waits { pending: Duration::ZERO, settle: Duration::from_secs(5), poll: Duration::from_millis(10) });
+    let err = c.call(Request::new("slow_old", json!({}))).unwrap_err();
+    assert!(matches!(err, CallError::StillRunning(_)), "{err:?}");
+    assert!(c.has_outstanding());
+
+    c.set_waits(Waits { pending: Duration::from_secs(5), settle: Duration::from_secs(5), poll: Duration::from_millis(10) });
+    let log = Arc::clone(&updates);
+    let tx = progress_tx.clone();
+    c.set_progress_sink(Some(Arc::new(move |u| {
+        log.lock().unwrap().push(u.clone());
+        let _ = tx.send(u.clone());
+    })));
+
+    let mut batch = Request::new("engine.batch", json!({"commands": []}));
+    batch.once = true;
+    let reply = c.call(batch).unwrap();
+    assert_eq!(reply, json!({"batch": "ok"}));
+
+    {
+        let mut recorded = updates.lock().unwrap();
+        let old_count = recorded.iter().filter(|u| u.message.contains("slow_old")).count();
+        let batch_count = recorded.iter().filter(|u| u.message.contains("engine.batch")).count();
+        assert!(old_count >= 2, "expected settle_earlier progress for slow_old: {recorded:?}");
+        assert!(batch_count >= 3, "expected progress + completion for engine.batch: {recorded:?}");
+        for pair in recorded.windows(2) {
+            assert!(
+                pair[1].progress > pair[0].progress,
+                "BUG-33957: progress counter regressed from {} to {} across settle_earlier into new request: {recorded:?}",
+                pair[0].progress,
+                pair[1].progress
+            );
+        }
+        assert!(recorded.last().unwrap().message.contains("finished"), "{recorded:?}");
+        recorded.clear();
+    }
+
+    // Part 2: settle an earlier running request (`slow_old_2`), then run a fast silent request (`fast.noop`).
+    c.set_progress_sink(None);
+    c.set_waits(Waits { pending: Duration::ZERO, settle: Duration::from_secs(5), poll: Duration::from_millis(10) });
+    let err2 = c.call(Request::new("slow_old_2", json!({}))).unwrap_err();
+    assert!(matches!(err2, CallError::StillRunning(_)), "{err2:?}");
+
+    c.set_waits(Waits { pending: Duration::from_secs(5), settle: Duration::from_secs(5), poll: Duration::from_millis(10) });
+    let log = Arc::clone(&updates);
+    let tx = progress_tx.clone();
+    c.set_progress_sink(Some(Arc::new(move |u| {
+        log.lock().unwrap().push(u.clone());
+        let _ = tx.send(u.clone());
+    })));
+    let fast_reply = c.call(Request::new("fast.noop", json!({}))).unwrap();
+    assert_eq!(fast_reply, json!({"noop": true}));
+
+    {
+        let mut recorded = updates.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "expected only settle_earlier updates for slow_old_2: {recorded:?}");
+        assert!(
+            recorded.iter().all(|u| !u.message.contains("fast.noop")),
+            "BUG-33957-SILENT: silent request after settle_earlier must not emit finished progress: {recorded:?}"
+        );
+        for pair in recorded.windows(2) {
+            assert!(pair[1].progress > pair[0].progress, "progress must increase: {recorded:?}");
+        }
+        recorded.clear();
+    }
+
+    // Part 3: `"busy"` refusal settles the unknown earlier request and keeps the counter across the retry.
+    let retry_reply = c.exchange_with_timeout(Request::new("slow_after_busy", json!({})), true, Some(Duration::from_millis(20))).unwrap();
+    assert_eq!((&retry_reply["ok"], &retry_reply["result"]), (&json!(true), &json!({"retried": true})));
+
+    {
+        let recorded = updates.lock().unwrap();
+        let earlier_count = recorded.iter().filter(|u| u.message.contains("an earlier request")).count();
+        let retry_count = recorded.iter().filter(|u| u.message.contains("slow_after_busy")).count();
+        assert!(earlier_count >= 2, "expected settle_earlier progress after busy refusal: {recorded:?}");
+        assert!(retry_count >= 3, "expected retry progress + completion: {recorded:?}");
+        for pair in recorded.windows(2) {
+            assert!(
+                pair[1].progress > pair[0].progress,
+                "BUG-33957-BUSY: progress counter regressed from {} to {} across busy retry: {recorded:?}",
+                pair[0].progress,
+                pair[1].progress
+            );
+        }
+        assert!(recorded.last().unwrap().message.contains("finished"), "{recorded:?}");
+    }
+
+    drop(c);
+    server.join().unwrap();
+}
+
 #[test]
 fn only_an_address_on_this_machine_is_a_control_address() {
     for addr in ["127.0.0.1:7878", "127.0.0.2:7878", "[::1]:7878", "localhost:7878", "LocalHost:7878"] {

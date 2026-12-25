@@ -1,0 +1,29 @@
+{
+  "eu": {
+    "FINISH FORM": "AMAITU FORMA",
+    "SYMMETRY": "SIMETRIA",
+    "graphics.device_replaced_fallback": "SolidCraft software bidezko errenderizazioa erabiltzen ari da orain.",
+    "help.form.prototype.close": "Forma modutik ateratzen da forma gorde gabe. Diseinua forma ireki aurretik zegoen bezala geratzen da.",
+    "help.form.prototype.commit": "Forma modutik ateratzen da eta kaiola CAD gisa doitzen du: kaiola itxia solido bihurtzen da eta irekia gainazal. Editatu forma eragiketa geroago haren itxura aldatzeko.",
+    "help.form.prototype.insert_edge": "Kaiolan zeharreko ertz-begizta bat gehitzen du klik egiten duzun lekuan. Erabili xehetasunak gehitzeko formak kontrol gehiago behar duen tokian.",
+    "help.form.prototype.insert_points": "Kaiolaren ertzetan puntuak gehitzen ditu klik egiten duzun lekuan. Erabili kontrol-puntu berriak zehatz-mehatz kokatzeko.",
+    "help.form.prototype.make_symmetric": "Kaiolaren alde bat beste aldera islatzen du plano baten inguruan. Erabili forma simetriko bihurtzeko erdi bat editatu ondoren.",
+    "help.form.prototype.unweld": "Kaiola aukeratzen dituzun ertzetik banatzen du, muga irekiak utziz. Erabili pieza bat askatzeko edo zulo bat irekitzeko.",
+    "help.form.prototype.weld": "Aukeratzen dituzun muga-ertzak elkartzen ditu, kaiolaren bi zati ireki bat egin daitezen. Erabili forma zatien arteko hutsunea ixteko.",
+    "parameters.drag_name": "Arrastatu berrantolatzeko · Egin klik bikoitza izena aldatzeko",
+    "ui.construct_reverse_direction": "Alderantzikatu norabidea",
+    "ui.construct_reverse_normal": "Alderantzikatu normala",
+    "ui.drawing_panel.annotation": "Oharpena",
+    "ui.drawing_panel.as_sheet": "Orriaren arabera",
+    "ui.drawing_panel.end_closed_arrow": "Gezi itxia",
+    "ui.drawing_panel.end_dot": "Puntua",
+    "ui.drawing_panel.end_filled_arrow": "Gezi betea",
+    "ui.drawing_panel.end_oblique": "Trazu zeiharra",
+    "ui.drawing_panel.end_open_arrow": "Gezi irekia",
+    "ui.drawing_panel.end_open_circle": "Zirkulu irekia",
+    "ui.drawing_panel.first_end": "Lehen muturra",
+    "ui.drawing_panel.line_ends": "Lerro-muturrak",
+    "ui.drawing_panel.second_end": "Bigarren muturra",
+    "ui.split_face_missing_target": "Gordetako aurpegi bat ezin izan da berrezarri. Garbitu aurpegi-hautapena eta aukeratu berriro zatitu beharreko aurpegiak."
+  }
+}

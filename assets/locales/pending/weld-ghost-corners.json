@@ -14,11 +14,11 @@
     "ui.weld.corner.only_wrapped": "Hier nur umrundet: Eine Gehrung braucht zwei gleich große Nähte an Wänden rechtwinklig zum Boden, entlang gerader Stöße zwischen ebenen Flächen"
   },
   "ar": {
-    "ui.weld.wrap_all_corners": "لفّ كل الزوايا",
-    "ui.weld.corner.to_mitred": "انقر لجعل هذه الزاوية مشطوفة بزاوية",
+    "ui.weld.wrap_all_corners": "الالتفاف حول كل الزوايا",
+    "ui.weld.corner.to_mitred": "انقر لجعل هذه الزاوية وصلة مائلة",
     "ui.weld.corner.to_rounded": "انقر لتدوير هذه الزاوية",
-    "ui.weld.corner.to_wrapped": "انقر للّف حول هذه الزاوية",
-    "ui.weld.corner.only_wrapped": "اللف فقط هنا: تحتاج الزاوية المشطوفة إلى درزتين بالمقاس نفسه، على جدران عمودية على الأرضية، على امتداد وصلات مستقيمة بين أوجه مستوية"
+    "ui.weld.corner.to_wrapped": "انقر للالتفاف حول هذه الزاوية",
+    "ui.weld.corner.only_wrapped": "الالتفاف فقط هنا: تحتاج الوصلة المائلة إلى درزتين بالمقاس نفسه، على جدران عمودية على الأرضية، على امتداد وصلات مستقيمة بين أوجه مستوية"
   },
   "he": {
     "ui.weld.wrap_all_corners": "עטיפת כל הפינות",

@@ -386,6 +386,8 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// How many rows show before the list scrolls; None: ten.
+    pub rows: Option<u8>,
 }
 #[derive(Default)]
 pub struct PickOutcome {
@@ -450,6 +452,9 @@ pub enum Accessory<'a> {
     Readouts {
         namespace: &'a str,
         secondary_label: Option<&'a str>,
+        /// Rows stacked one under another, each wrapping to the width, instead of a table: for
+        /// names too long to cut short (a refusal's faces).
+        wrapped: bool,
         rows: Vec<Readout>,
         chosen: &'a mut Option<usize>,
         hovered: &'a mut Option<usize>,
@@ -546,6 +551,13 @@ pub enum Accessory<'a> {
     ColorWheel {
         label: &'a str,
         rgb: &'a mut [u8; 3],
+        activated: &'a mut bool,
+    },
+    ColorWheelToggle {
+        label: &'a str,
+        caption: &'a str,
+        rgb: &'a mut [u8; 3],
+        automatic: &'a mut bool,
         activated: &'a mut bool,
     },
     Paint {
@@ -679,6 +691,9 @@ pub struct Readout {
     pub copy_text: String,
     pub selected: Option<bool>,
     pub copy: bool,
+    /// Drawn in the error colour: a row standing for something refused (a face the view rings
+    /// in that colour while the row is under the pointer).
+    pub flagged: bool,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.

@@ -63,13 +63,19 @@ fn path_of(centerline: &[Piece]) -> Result<Path> {
 /// The loft through `sections` that follows `centerline` (lines and arcs meeting tangent),
 /// each station between two sections carried by the centerline's rotation-minimizing frame
 /// and skinned cubic ([`solidcore::sweep::loft_rails::centerline`]); a solid when `cap`.
+/// `homogeneous_spacing` as [`super::LoftOptions::homogeneous_spacing`].
 ///
 /// # Errors
 /// [`Error::Argument`] for a curve list refused, a count out of range or a number not finite;
 /// the kernel's refusals in its words ([`Error::Refused`] for input it refuses,
 /// [`Error::Unsupported`] for a centerline with a corner or a helix piece and for sections
 /// whose curves do not pair), else by their status; [`Error::Empty`], [`Error::NotSolid`].
-pub fn loft_centerline(sections: &[RailSection], centerline: &[Piece], cap: bool) -> Result<Body> {
+pub fn loft_centerline(
+    sections: &[RailSection],
+    centerline: &[Piece],
+    cap: bool,
+    homogeneous_spacing: bool,
+) -> Result<Body> {
     if !(2..=MAX_SECTIONS).contains(&sections.len()) {
         return Err(Error::Argument);
     }
@@ -97,7 +103,7 @@ pub fn loft_centerline(sections: &[RailSection], centerline: &[Piece], cap: bool
                 curves: curves.iter().collect(),
             });
         }
-        match kernel_loft_centerline(k, &kernel_sections, &path, cap) {
+        match kernel_loft_centerline(k, &kernel_sections, &path, cap, homogeneous_spacing) {
             Ok(made) => finish_closed(
                 k,
                 made.skin.brep,

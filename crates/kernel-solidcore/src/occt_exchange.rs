@@ -277,7 +277,14 @@ pub fn extrude(
             };
             match sides {
                 ExtrudeSides::AsDrawn => crate::build::extrusion_plans(plane, regions, start, end, None, plan),
-                ExtrudeSides::Whole(f) => crate::build::extrusion_plans(plane, regions, start, end, Some(&|s, t| f(s, t).then_some(1)), plan),
+                ExtrudeSides::Whole(f) => crate::build::extrusion_plans(
+                    plane,
+                    regions,
+                    start,
+                    end,
+                    Some(&|s, t| f(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)),
+                    plan,
+                ),
                 ExtrudeSides::WholeWithKnots(f) => crate::build::extrusion_plans(plane, regions, start, end, Some(f), plan),
             }
         },
@@ -303,9 +310,14 @@ pub fn revolve(
         |k| k.revolve(plane, regions, axis, angle, whole, sides),
         |bodies| {
             let plans = match sides {
-                RevolveSides::JoinFreeForm(f) | RevolveSides::JoinArcsAndFreeForm(f) => {
-                    crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, Some(&|s, t| f(s, t).then_some(1)))?
-                }
+                RevolveSides::JoinFreeForm(f) | RevolveSides::JoinArcsAndFreeForm(f) => crate::build::revolution_plans_of(
+                    plane,
+                    regions,
+                    axis.origin,
+                    axis.dir,
+                    angle,
+                    Some(&|s, t| f(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)),
+                )?,
                 RevolveSides::JoinFreeFormWithKnots(f) | RevolveSides::JoinArcsAndFreeFormWithKnots(f) => {
                     crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, Some(f))?
                 }

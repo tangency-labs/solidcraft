@@ -65,6 +65,8 @@ pub struct EdgeHit {
 /// A body's edge names and face names, worked out once for every edge name looked up on it.
 pub(crate) struct BodyEdges {
     pub(crate) mesh: Arc<Mesh>,
+    // Exact incidence for B-reps; mesh bodies retain their saved mesh-edge convention.
+    edge_faces: Vec<Vec<usize>>,
     edges: Arc<naming::EdgeNameIndex>,
     faces: Arc<Names>,
 }
@@ -80,7 +82,14 @@ pub(crate) enum EdgeMatch {
 
 impl BodyEdges {
     pub(crate) fn new(b: &ModelBody) -> BodyEdges {
-        BodyEdges { mesh: b.mesh(), edges: naming::edge_name_index(b), faces: naming::names(b) }
+        let mesh = b.mesh();
+        let edge_faces = if b.body.is_mesh() {
+            mesh.edge_faces.iter().map(|fs| fs.iter().map(|f| *f as usize).collect()).collect()
+        } else {
+            let topology = b.body.topology();
+            (0..topology.edge_count()).map(|e| topology.edge_faces(e)).collect()
+        };
+        BodyEdges { mesh, edge_faces, edges: naming::edge_name_index(b), faces: naming::names(b) }
     }
 
     /// Edge `i`'s persistent name.
@@ -91,7 +100,7 @@ impl BodyEdges {
     /// Whether edge `i`'s name follows exact history: the faces it separates do, and it isn't one
     /// of several edges between them, numbered by where they lie.
     pub(crate) fn verified(&self, i: usize) -> bool {
-        self.mesh.edge_faces.get(i).is_some_and(|fs| fs.iter().all(|f| self.faces.verified(*f as usize)))
+        self.edge_faces.get(i).is_some_and(|fs| fs.iter().all(|f| self.faces.verified(*f)))
             && self.edges.names.get(i).is_some_and(|n| strip_edge_number(n).len() == n.len())
     }
 
@@ -106,9 +115,9 @@ impl BodyEdges {
         let wanted = strip_edge_number(name);
         let read = WantedEdge::read(wanted);
         let mut best: Option<(Match, Vec<usize>)> = None;
-        for (i, fs) in self.mesh.edge_faces.iter().enumerate() {
+        for (i, fs) in self.edge_faces.iter().enumerate() {
             let [fa, fb] = fs.as_slice() else { continue };
-            let Some(level) = read.matches(&self.faces, *fa as usize, *fb as usize) else { continue };
+            let Some(level) = read.matches(&self.faces, *fa, *fb) else { continue };
             keep_best(&mut best, level, i);
         }
         let (level, cands) = best?;
@@ -132,7 +141,10 @@ impl BodyEdges {
 /// [`resuffixed_edge`]).
 /// `Err` explains when there is none: no such edge, the named edge split into several, one of
 /// several edges whose faces now bound one edge elsewhere, or a name saved before format 14.
+/// It also reports an exact distance query that was stopped.
 pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    let today = with_own_cap_names(b, name, near);
+    let name = today.as_deref().unwrap_or(name);
     if legacy_name(name).is_some() {
         return Err(format!("edge `{name}` was named by a build before format 14"));
     }
@@ -144,15 +156,13 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         lookup.faces_of(i).is_some_and(|fs| fs.iter().all(|f| faces.verified(*f as usize)))
             && edges.names.get(i).is_some_and(|n| strip_edge_number(n).len() == n.len())
     };
-    let exact = |i: usize| -> Result<EdgeHit, String> {
-        let on = lookup.near(i, near);
-        lookup
-            .middle(i)
-            .map(|p| EdgeHit { edge: i, point: if on { near } else { p }, verified: verified(i), on_point: on })
-            .ok_or_else(|| "edge".into())
+    let on_edge = |i| lookup.near(i, near).map_err(|e| e.to_string());
+    let exact = |i: usize, on| -> Result<EdgeHit, String> {
+        let point = if on { Some(near) } else { lookup.middle(i) };
+        point.map(|point| EdgeHit { edge: i, point, verified: verified(i), on_point: on }).ok_or_else(|| "edge".into())
     };
     if let Some(i) = edges.find_exact(name) {
-        return exact(i);
+        return exact(i, on_edge(i)?);
     }
     // By the faces it separates: the best way any edge matches.
     let wanted = strip_edge_number(name);
@@ -185,15 +195,22 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
                 .map(resuffixed)
                 .unwrap_or_else(|| Err(format!("edge `{name}` no longer exists")));
         }
-        return renamed_edge(b, &faces, wanted, near).map(at_pick).ok_or_else(|| format!("edge `{name}` no longer exists"));
+        return renamed_edge(b, &faces, wanted, near)
+            .map(at_pick)
+            .map(Ok)
+            .or_else(|| resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false).map(resuffixed))
+            .unwrap_or_else(|| Err(format!("edge `{name}` no longer exists")));
     };
     // When the faces of several numbered edges bound one edge now, every one of their names
     // finds the faces of that edge: taking it for each would put them all on one edge (#13332).
     match cands.as_slice() {
-        [i] if numbered && !lookup.near(*i, near) => {
-            Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"))
+        [i] => {
+            let on = on_edge(*i)?;
+            if numbered && !on {
+                return Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"));
+            }
+            exact(*i, on)
         }
-        [i] => exact(*i),
         _ => resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false)
             .map(resuffixed)
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
@@ -391,6 +408,63 @@ fn runs_along(b: &ModelBody, i: usize, dir: Vec3) -> bool {
             .is_some_and(|(_, along)| cad_geom::affine::directions_parallel(along.into(), dir.into(), cad_geom::affine::PARALLEL_ANGLE))
 }
 
+/// The edge a blend's stored edge name `name` meant when it gives a face by its number among the
+/// faces a feature made (`F11:face:40|F2:top`), no face has that number now, and the name finds no
+/// edge at all. Builds up to 0.63.0 numbered the faces of some pattern copies
+/// that history names now (`F11:blend(…)`, #38673). The number was the face's place in the order of
+/// the build that saved it and says nothing about today's order, so only the pick `near` tells which
+/// edge it was, and the rest of the reference has to agree: the pick lies on one edge alone, clear of
+/// its ends (see [`edge_through`]); that edge's face on the numbered side is one the same feature
+/// made or copied, and the other answers exactly to the other saved name; and the edge runs along
+/// `dir`, or is curved when `dir` is zero, as a curved edge's is saved. As for
+/// [`renumbered_positional_edge`], the caller checks that the body has not moved.
+///
+/// This can still be another copy's edge: a pattern respaced in the same box can put one exactly at
+/// the pick, and the reference holds nothing that tells the copies apart when its other face is
+/// shared by them all (`F2:top`). So the caller says the edge was found so
+/// ([`edge_found_by_geometry`]).
+pub(crate) fn renumbered_feature_edge(b: &ModelBody, m: &Mesh, name: &str, near: Vec3, dir: Vec3) -> Option<usize> {
+    use crate::persistent_name::{FaceName, FeatureId};
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let parts = split_top_level_bars(strip_edge_number(name));
+    let [x, y] = parts.as_slice() else { return None };
+    let numbered: Vec<&str> = [*x, *y].into_iter().filter(|part| numbered_face_feature(part).is_some()).collect();
+    if numbered.is_empty() || x == y {
+        return None;
+    }
+    let faces = naming::names(b);
+    let answers = |f: usize, saved: &str| crate::history_names::matches(&faces, f, saved).is_some_and(exactly);
+    // A number a face still has names that face.
+    if (0..faces.faces.len()).any(|f| numbered.iter().any(|part| answers(f, part))) {
+        return None;
+    }
+    let j = edge_through(b, m, near)?;
+    let topology = b.body.topology();
+    let [p, q] = topology.edge_face_pair(j)?;
+    let is = |f: u32, saved: &str| match numbered_face_feature(saved) {
+        Some(fid) => faces.faces.get(f as usize).and_then(|own| FaceName::parse(own).ok()?.feature()) == Some(FeatureId(fid)),
+        None => answers(f as usize, saved),
+    };
+    if !((is(p, x) && is(q, y)) || (is(p, y) && is(q, x))) {
+        return None;
+    }
+    let straight = solidcraft_kernel::datum::edge_line(&b.body, j).is_ok();
+    if straight == (dir.len() < 0.5) || !runs_along(b, j, dir) {
+        return None;
+    }
+    // One edge alone: another within reach, or one that could not be measured, leaves a doubt. An
+    // edge with no distance (a seam, a pole, a curve that can't be read) is asked by its polyline.
+    let reach = pick_reach(b);
+    let near_too = |i: usize| match solidcraft_kernel::edge_distance(&b.body, i, near) {
+        Ok(Some(d)) => d <= reach,
+        Ok(None) => edge_near(b, m, i, near),
+        Err(_) => true,
+    };
+    (0..topology.edge_count()).all(|i| i == j || !near_too(i)).then_some(j)
+}
+
 /// Find a saved edge in its body when it may be named with numbered pieces: a Sketch Project edge, or
 /// the edge of a fillet or chamfer (#16535). Older designs can name the edge between
 /// numbered pieces of faces that now evaluate whole (`F4:side:l6#2|F4:side:l7#2`, now
@@ -418,8 +492,45 @@ pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: 
             .or_else(|| recover_numbered_edge_of_split_face(b, name, near))
             .or_else(|| recover_positional_edge(b, name, near))
             .or_else(|| recover_numbered_rib_edge(b, name, near))
+            .or_else(|| recover_edge_past_coplanar_strip(b, name, near))
             .ok_or(miss)
     })
+}
+
+/// As [`locate_projected_edge`], for the edge of a fillet or chamfer: also by the name its wall had
+/// before it became part of another face (see [`recover_edge_of_merged_face`]).
+pub(crate) fn locate_rounded_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    locate_projected_edge(b, name, near).or_else(|miss| recover_edge_of_merged_face(b, name, near).ok_or(miss))
+}
+
+/// A saved edge whose wall has since become part of another face (#37119). A round wall built up
+/// by several joined extrudes is one face: 0.18.2 could name it after a later extrude
+/// (`F4:side:a1`), where builds now name it after the first and keep the later names as aliases.
+/// [`locate_edge`] doesn't read aliases, as the face is more than the one named. The edge is found
+/// only when all of these hold: no face answers exactly to the lost name; exactly one edge lies
+/// between a face holding that name as an alias and a face answering exactly to the other name;
+/// and the saved point lies on that edge, clear of its ends. Where the lost name lists the faces
+/// around it, they must still bound the merged face. Two such edges, and the name stays lost.
+fn recover_edge_of_merged_face(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let parts = split_top_level_bars(strip_edge_number(name));
+    let [x, y] = parts.as_slice() else { return None };
+    let faces = naming::names(b);
+    let answers = |f: usize, n: &str| crate::history_names::matches(&faces, f, n).is_some_and(exactly);
+    let gone = |n: &str| (0..faces.faces.len()).all(|f| !answers(f, n));
+    // Which of the two names is the lost one, and which face still answers to the other.
+    let (lost, kept) = match (gone(x), gone(y)) {
+        (true, false) => (*x, *y),
+        (false, true) => (*y, *x),
+        _ => return None,
+    };
+    let fits = |merged: u32, other: u32| crate::history_names::merged_from(&faces, merged as usize, lost) && answers(other as usize, kept);
+    let topology = b.body.topology();
+    let mut between = (0..topology.edge_count()).filter(|&e| topology.edge_face_pair(e).is_some_and(|[p, q]| fits(p, q) || fits(q, p)));
+    let edge = between.next().filter(|_| between.next().is_none())?;
+    (exact_edge_through(b, near) == Some(edge)).then_some(EdgeHit { edge, point: near, verified: false, on_point: true })
 }
 
 /// The number of face `name` names on body `b` by position (`<body>:face:<k>`): a body past the
@@ -607,6 +718,62 @@ fn recover_misnumbered_side_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
         verified: false,
         on_point: true,
     })
+}
+
+/// A saved edge between faces `X` and `Y` where a flat strip of `Y`'s feature now lies between
+/// them (#25835). A sweep saved before `whole_curves` sweeps a wall per profile segment, so two
+/// collinear profile lines make two walls on one plane. A join used to take the one beside `X`'s
+/// face into it with the strip beyond it, and a design saved then named the edge past the strip
+/// `X|Y`. Since the sweep's walls along straight path edges are planes (#24563), the join takes
+/// the first wall only and leaves the strip a face of its own: the edge at the saved point is
+/// between the strip and `Y`, and the edge between `X` and the strip lies inside what `X` was.
+/// So the edge is found at its saved point when all of these hold: the point lies on an exact
+/// edge, the nearest, clear of its ends; one of its faces answers exactly to `Y` and the
+/// other, the strip, is made by `Y`'s feature; exactly one face answers exactly to `X`; and the
+/// strip and that face are flat, on one plane, and share an edge. The strip's other edge, the
+/// one beside `X`, has `X` itself as a face, not `Y`, so it is never taken. No mesh or
+/// nearest-edge substitution decides this.
+fn recover_edge_past_coplanar_strip(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    use crate::persistent_name::FaceName;
+    if b.body.is_mesh() || !near.is_finite() || strip_edge_number(name).len() != name.len() {
+        return None;
+    }
+    let parts = split_top_level_bars(name);
+    let [x, y] = parts.as_slice() else { return None };
+    // The exact edge nearest the point, within a pick's reach and clear of its ends, as
+    // [`edge_through`] finds it, read from the B-rep alone; the kernel measures every distance.
+    let reach = pick_reach(b);
+    let (d, edge) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
+    let topology = b.body.topology();
+    let away = |p: Vec3| solidcraft_kernel::points::point_distance(p.into(), near.into()).is_ok_and(|d| d.value > reach);
+    let clear_of_ends = topology.edge_vertices(edge)?.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(away));
+    if d > reach || !clear_of_ends {
+        return None;
+    }
+    let [p, q] = topology.edge_face_pair(edge)?;
+    let faces = naming::names(b);
+    let answers = |f: usize, n: &str| crate::history_names::matches(&faces, f, n).is_some_and(exactly);
+    let maker = |n: &str| FaceName::parse(n).ok().and_then(|f| f.made_by());
+    let found = |saved_x: &str, saved_y: &str, strip: usize, beyond: usize| -> bool {
+        if !answers(beyond, saved_y) || answers(strip, saved_x) {
+            return false;
+        }
+        let strip_maker = faces.faces.get(strip).and_then(|n| maker(n));
+        if strip_maker.is_none() || strip_maker != maker(saved_y) {
+            return false;
+        }
+        let mut named = (0..faces.faces.len()).filter(|&f| answers(f, saved_x));
+        let Some(face) = named.next().filter(|_| named.next().is_none()) else { return false };
+        let (Some(strip_plane), Some(face_plane)) = (b.body.planar_face(strip), b.body.planar_face(face)) else { return false };
+        let pair = |e: usize| topology.edge_face_pair(e).map(|[u, v]| (u as usize, v as usize));
+        solidcraft_kernel::planar::same_plane(&strip_plane, &face_plane)
+            && (0..topology.edge_count()).any(|e| pair(e).is_some_and(|(u, v)| (u, v) == (strip, face) || (v, u) == (strip, face)))
+    };
+    let (p, q) = (p as usize, q as usize);
+    let mut hits =
+        [(x, y, p, q), (x, y, q, p), (y, x, p, q), (y, x, q, p)].into_iter().filter(|&(sx, sy, strip, beyond)| found(sx, sy, strip, beyond));
+    hits.next().filter(|_| hits.next().is_none())?;
+    Some(EdgeHit { edge, point: near, verified: false, on_point: true })
 }
 
 /// A saved edge that was one of several between two faces, numbered by where they lay
@@ -1057,6 +1224,8 @@ impl VertexHit {
 /// was one of several vertices with the same incident faces, told apart only by where they lay,
 /// so the one vertex left is it only where the reference's point still lies on it.
 pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit, String> {
+    let today = with_own_cap_names(b, name, near);
+    let name = today.as_deref().unwrap_or(name);
     if legacy_name(name).is_some() {
         return Err(format!("vertex `{name}` was named by a build before format 14"));
     }
@@ -1141,6 +1310,54 @@ pub(crate) fn locate_projected_vertex(b: &ModelBody, name: &str, near: Vec3) -> 
     locate_vertex(b, name, near).or_else(|miss| recover_numbered_projected_vertex(b, name, near).ok_or(miss))
 }
 
+/// A saved vertex where two pieces of one face met a second face
+/// (`F4:end|F4:side:l1#[F4:side:l2]|F4:side:l1#[F4:side:l4]`), when the feature that made the
+/// faces now builds each whole ([`built_whole_by_its_maker`]; #16806: a loft split its wall at a
+/// circle's quarter point, and makes one smooth wall now). That vertex is gone: its point lies
+/// inside the edge between the two whole faces. The name of that edge, when exactly one edge
+/// between them has the saved point `at` on its exact curve, clear of the edge's ends. No vertex
+/// is taken for the one that is gone, so the caller keeps the saved point itself.
+pub(crate) fn vertex_inside_whole_edge(b: &ModelBody, name: &str, at: Vec3) -> Option<String> {
+    if b.body.is_mesh() || !at.is_finite() || b.body.face_count() > MAX_PROJECTION_RECOVERY_FACES || legacy_name(name).is_some() {
+        return None;
+    }
+    let (wanted, numbered) = parse_vertex_wanted(name);
+    let [p, q, r] = wanted.as_slice() else { return None };
+    if numbered {
+        return None;
+    }
+    // Two different pieces of one face, and one other face.
+    let (piece, other_piece, other) = match [p, q, r].map(|part| strip_piece(part)) {
+        [a, b, c] if a == b && a != c => (p, q, r),
+        [a, b, c] if a == c && a != b => (p, r, q),
+        [a, b, c] if b == c && a != b => (q, r, p),
+        _ => return None,
+    };
+    let (split, second) = (strip_piece(piece), strip_piece(other));
+    if piece == other_piece || piece == split || other_piece == split {
+        return None;
+    }
+    let names = naming::names(b);
+    let whole = |stem: &str| -> Option<u32> {
+        let &[face] = faces_with_stem(b, stem).as_slice() else { return None };
+        (names.faces.get(face)?.as_str() == stem && built_whole_by_its_maker(b, stem)).then(|| u32::try_from(face).ok()).flatten()
+    };
+    let (split_face, second_face) = (whole(split)?, whole(second)?);
+    let tolerance = saved_point_tolerance(b);
+    let topology = b.body.topology();
+    let mut found = None;
+    for edge in 0..topology.edge_count() {
+        let between = topology.edge_face_pair(edge).is_some_and(|pair| pair == [split_face, second_face] || pair == [second_face, split_face]);
+        // An edge that cannot be measured may hold the point too: then no edge is the only one.
+        if between && solidcraft_kernel::edge_distance(&b.body, edge, at).ok().flatten()? <= tolerance && found.replace(edge).is_some() {
+            return None;
+        }
+    }
+    let edge = found?;
+    let inside = topology.edge_vertices(edge)?.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|end| end.dist(at) > tolerance));
+    inside.then(|| format!("{split}|{second}"))
+}
+
 fn recover_numbered_projected_vertex(b: &ModelBody, name: &str, near: Vec3) -> Option<VertexHit> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
@@ -1180,7 +1397,101 @@ fn parse_vertex_wanted(name: &str) -> (Vec<String>, bool) {
     (split_top_level_bars(base).into_iter().map(str::to_string).collect(), base.len() != name.len())
 }
 
-fn split_top_level_bars(s: &str) -> Vec<&str> {
+/// A cap that shared its name with the other cap of its extrude in a design from before format 52
+/// ([`crate::old_cap_names`]): its face on `body`, and its name and role (`bottom` or `top`) of today.
+struct OldCap<'a> {
+    body: &'a ModelBody,
+    face: usize,
+    name: String,
+    role: &'static str,
+}
+
+/// The caps on `b` that shared `name`.
+fn caps_sharing<'a>(b: &'a ModelBody, name: &str) -> Vec<OldCap<'a>> {
+    let (core, copy) = crate::history_names::instance_suffix(name);
+    let root = core.split('#').next().unwrap_or(core);
+    let Some((feature, role)) = root.split_once(':').filter(|(_, role)| matches!(*role, "top" | "bottom") && !b.body.is_mesh()) else {
+        return Vec::new();
+    };
+    let shared = format!("{feature}:{}{role}{copy}", crate::eval::SHARED_CAP_ROLE);
+    let names = naming::names(b);
+    let named = names.faces.iter().enumerate().filter(|(f, _)| names.info.get(*f).is_some_and(|i| i.synonyms.contains(&shared)));
+    let cap = |(face, name): (usize, &String)| {
+        let role = cap_role(strip_piece(name).strip_prefix(feature)?.strip_prefix(':')?);
+        let role = ["bottom", "top"].into_iter().find(|known| *known == role)?;
+        Some(OldCap { body: b, face, name: name.clone(), role })
+    };
+    named.filter_map(cap).collect()
+}
+
+/// Whether `b` has a cap that shared `name` with the other cap of its extrude ([`caps_sharing`]).
+pub(crate) fn shares_cap_name(b: &ModelBody, name: &str) -> bool {
+    !caps_sharing(b, &crate::persistent_name::written_now(name)).is_empty()
+}
+
+/// Today's name of the cap on one of `bodies` that `name` meant in a design from before format 52,
+/// where the two caps of a two-sided extrude lying on one side of its sketch had one name (#37119).
+/// `None` for a name the feature being evaluated does not have from then ([`crate::old_cap_names`]).
+///
+/// The number after the name says it: `F2:bottom#1` was the lower one, `F2:bottom#2` the upper. It holds
+/// after an edit that moves the caps, while both are there. A name without one (where the faces around
+/// the caps told them apart) is the cap that the saved point lies on, whichever body has it.
+pub(crate) fn face_named_as_both_caps<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, name: &str, pick: Option<Vec3>) -> Option<String> {
+    let name = &*crate::persistent_name::written_now(name);
+    if !crate::old_cap_names::is_old(name) {
+        return None;
+    }
+    let caps: Vec<OldCap<'a>> = bodies.flat_map(|b| caps_sharing(b, name)).collect();
+    let (core, copy) = crate::history_names::instance_suffix(name);
+    let (root, told) = core.split_at(core.find('#').unwrap_or(core.len()));
+    let (number, around) = told.strip_prefix('#').map_or(("", told), |told| told.split_at(told.find('#').unwrap_or(told.len())));
+    let numbered = match number {
+        "1" => Some("bottom"),
+        "2" => Some("top"),
+        _ => None,
+    }
+    .filter(|_| ["bottom", "top"].iter().all(|role| caps.iter().any(|cap| cap.role == *role)));
+    let meant: Vec<&OldCap> = caps.iter().filter(|cap| numbered.is_none_or(|role| cap.role == role)).collect();
+    let one = |found: Vec<&&OldCap>| {
+        let names: std::collections::BTreeSet<&str> = found.into_iter().map(|cap| cap.name.as_str()).collect();
+        names.first().filter(|_| names.len() == 1).map(|name| name.to_string())
+    };
+    if numbered.is_some()
+        && let Some(only) = one(meant.iter().collect())
+    {
+        return Some(only);
+    }
+    let picked = |cap: &&&OldCap| {
+        let on = |p| cap.body.body.point_lies_on_face(cap.face, p, saved_point_tolerance(cap.body));
+        pick.filter(|p| p.is_finite()).is_some_and(|p| on(p).is_ok_and(|on| on.is_some()))
+    };
+    one(meant.iter().filter(picked).collect()).or_else(|| {
+        // A piece of the cap the number says, told apart from the others by the faces around it.
+        let feature = root.split(':').next()?;
+        numbered.filter(|_| !around.is_empty()).map(|role| format!("{feature}:{role}{around}{copy}"))
+    })
+}
+
+/// A cap's role without the pattern instance after it (`top` of `top@F9.1`).
+fn cap_role(role: &str) -> &str {
+    role.split('@').next().unwrap_or(role)
+}
+
+/// An edge's or vertex's name with each cap in it named as today ([`face_named_as_both_caps`]);
+/// `None` when that changes nothing.
+fn with_own_cap_names(b: &ModelBody, name: &str, near: Vec3) -> Option<String> {
+    let faces = strip_edge_number(name);
+    let parts = split_top_level_bars(faces);
+    let now: Vec<Option<String>> = parts.iter().map(|part| face_named_as_both_caps(std::iter::once(b), part, Some(near))).collect();
+    if now.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut parts: Vec<&str> = parts.iter().zip(&now).map(|(part, now)| now.as_deref().unwrap_or(part)).collect();
+    parts.sort_unstable();
+    Some(format!("{}{}", parts.join("|"), name.get(faces.len()..).unwrap_or_default()))
+}
+
+pub(crate) fn split_top_level_bars(s: &str) -> Vec<&str> {
     let (mut parts, mut start, mut depth) = (Vec::new(), 0usize, 0usize);
     for (i, b) in s.bytes().enumerate() {
         match b {
@@ -1403,14 +1714,25 @@ impl<'a> LookupEdges<'a> {
     }
 
     /// Whether the picked point `near` lies on edge `i`, within a pick's reach ([`pick_reach`]):
-    /// on a B-rep, of its exact curve as [`solidcraft_kernel::edge_distance`] measures it (a
-    /// periodic face's seam or a pole, which it does not measure, is never near); on a mesh body,
-    /// of its polyline. Then a reference keeps it.
-    fn near(&self, i: usize, near: Vec3) -> bool {
-        let reach = pick_reach(self.b);
+    /// on a B-rep, of its exact curve as [`solidcraft_kernel::edge_distance`] measures it, and of
+    /// its display polyline if the kernel gives no distance or refuses the query
+    /// ([`unmeasured_edge_near`]); on a mesh body, of its polyline. A stopped query ends the lookup.
+    fn near(&self, i: usize, near: Vec3) -> solidcraft_kernel::Result<bool> {
         match &self.mesh_body {
-            Some(m) => m.edges.get(i).is_some_and(|e| e.windows(2).any(|w| near.dist_to_segment(w[0], w[1]) < reach)),
-            None => solidcraft_kernel::edge_distance(&self.b.body, i, near).ok().flatten().is_some_and(|d| d < reach),
+            Some(m) => Ok(edge_near(self.b, m, i, near)),
+            None => match solidcraft_kernel::edge_distance(&self.b.body, i, near) {
+                Ok(Some(d)) => Ok(d < pick_reach(self.b)),
+                Err(e @ solidcraft_kernel::KernelError::Stopped(_)) => Err(e),
+                Ok(None) | Err(_) => {
+                    if solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled())
+                        || solidcraft_kernel::watch::cancelled()
+                        || crate::progress::cancelled()
+                    {
+                        return Err(solidcraft_kernel::KernelError::Stopped("edge lookup cancelled".into()));
+                    }
+                    Ok(unmeasured_edge_near(self.b, i, near))
+                }
+            },
         }
     }
 
@@ -1429,6 +1751,14 @@ impl<'a> LookupEdges<'a> {
 /// An imported mesh body's mesh, whose edges are the body's edges; `None` for a B-rep.
 fn mesh_body_edges(b: &ModelBody) -> Option<Arc<Mesh>> {
     b.body.is_mesh().then(|| b.mesh())
+}
+
+/// Whether the picked point `near` lies within a pick's reach of the display polyline of edge `i`
+/// of B-rep `b`, when [`solidcraft_kernel::edge_distance`] gives no distance or refuses the query.
+/// This preserves the lookup's earlier answer for seams, poles and failed measurements. A stopped
+/// or cancelled query skips this fallback.
+fn unmeasured_edge_near(b: &ModelBody, i: usize, near: Vec3) -> bool {
+    edge_near(b, &b.mesh(), i, near)
 }
 
 /// Whether the picked point `near` lies on edge `i` of body `b` (whose mesh is `m`): then a
@@ -1644,7 +1974,10 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
 ///   role or index-only qualifier, and either the edge's other face itself was listed in the
 ///   qualifier (with at least one surviving neighbour) or the edge's other face was created after
 ///   this face and after every missing qualifier face (so the missing neighbour came from an
-///   earlier unrelated split of this face before the other face existed).
+///   earlier unrelated split of this face before the other face existed), or
+/// - the face became a unique verified whole cylinder or cone with the same stem and pattern
+///   instance. Missing blend neighbours then need not survive, but the saved point must still
+///   lie on the exact edge; this case alone never supports a moved pick (#9267).
 ///
 /// At least one side must answer by a qualifier that is not that face's own (a piece of the named
 /// face split since is not a renamed face: the edge split with it and the name asks again). Of
@@ -1689,12 +2022,37 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
         }
         None
     };
+    // Older kernels split a round wall at neighbouring blend faces. When those
+    // pieces now form one verified wall, their old qualifiers no longer have
+    // neighbours to match (#9267). Keep the pattern instance, discard only
+    // piece suffixes, and require the saved pick on one exact edge below.
+    // This is deliberately unsupported for a moved pick.
+    let whole_round = |f: usize, x: &str| -> Option<(bool, bool)> {
+        use crate::persistent_name::{FaceName, Suffix};
+        let today = crate::persistent_name::written_now(faces.faces.get(f)?);
+        let mut saved = FaceName::parse(x).ok()?;
+        saved.suffixes.retain(|s| matches!(s, Suffix::Copy { .. }));
+        let stem = saved.to_string();
+        if stem != today || !faces.verified(f) || faces_with_stem(b, &stem).as_slice() != [f] {
+            return None;
+        }
+        let exact = b.body.face_exact(f)?;
+        matches!(
+            exact.surface,
+            solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
+        )
+        .then_some((true, false))
+    };
     // How face `f` answers to face name `x` on an edge shared with `other_face`:
     // `Some((resuffixed, context_supported))`, where `resuffixed` is true when `f` answered by a
     // qualifier that is not its own, and `context_supported` is true when surviving qualifier
     // neighbours (or an exact/descending match) back it even if the edge moved.
     let side = |f: usize, x: &str, other_face: &str| -> Option<(bool, bool)> {
-        let level = crate::history_names::matches(faces, f, x)?;
+        let Some(level) = crate::history_names::matches(faces, f, x) else {
+            // A copy's wall split after it was copied (`F2:side@F3.1#[…]`) has its copy before the
+            // piece, so the whole wall (`F2:side@F3.1`) doesn't answer to it at all.
+            return qualified(x).then(|| whole_round(f, x)).flatten();
+        };
         if exactly(level) {
             let resuffixed = level == Match::Piece && qualified(x) && faces.faces.get(f).is_some_and(|n| !crate::history_names::descends(n, x));
             return Some((resuffixed, true));
@@ -1718,7 +2076,7 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
         if unqualified_piece() {
             return Some((true, false));
         }
-        whole_edge_context(status.as_ref()?, x, other_face).map(|supported| (true, supported))
+        status.as_ref().and_then(|s| whole_edge_context(s, x, other_face)).map(|supported| (true, supported)).or_else(|| whole_round(f, x))
     };
     let mut cands: Vec<(usize, bool)> = Vec::new();
     for (i, fs) in edge_faces.iter().enumerate() {
@@ -1968,20 +2326,23 @@ impl FaceHit {
     /// an exact interior point of the trimmed face. `None` for a mesh
     /// body or when the exact query refuses.
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
-        use solidcraft_kernel::{Members, point_closest};
-        let b = st.bodies.get(self.body)?;
-        let topology = b.body.topology();
-        let tolerance = on_tolerance(b);
-        let nearest = point_closest(p, &b.body, Members::Faces(&[self.face])).ok()??;
-        if nearest.distance <= tolerance {
-            return Some(p);
-        }
-        let edges: Vec<usize> = (0..topology.edge_count())
-            .filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == self.face)))
-            .collect();
-        let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
-        if clear { Some(nearest.to) } else { b.body.point_inside_face(self.face).ok() }
+        exact_pick_on(st.bodies.get(self.body)?, self.face, p)
     }
+}
+
+/// [`FaceHit::exact_pick`] for face `face` of body `b`.
+pub(crate) fn exact_pick_on(b: &ModelBody, face: usize, p: Vec3) -> Option<Vec3> {
+    use solidcraft_kernel::{Members, point_closest};
+    let topology = b.body.topology();
+    let tolerance = on_tolerance(b);
+    let nearest = point_closest(p, &b.body, Members::Faces(&[face])).ok()??;
+    if nearest.distance <= tolerance {
+        return Some(p);
+    }
+    let edges: Vec<usize> =
+        (0..topology.edge_count()).filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == face))).collect();
+    let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
+    if clear { Some(nearest.to) } else { b.body.point_inside_face(face).ok() }
 }
 
 /// How near an exact face or edge of body `b` a pick lies for it to be on it: the body's own tolerance
@@ -2008,14 +2369,15 @@ pub(crate) fn quoted(name: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// What a feature says of the edge stored as `name` when only where it lies decided which it is.
+pub(crate) fn edge_found_by_geometry(name: &str) -> String {
+    format!("edge `{}` was found by geometry, not exact history; check it", quoted(name))
+}
+
 impl EdgeHit {
     /// What a feature says about how it found an edge by its stored name `name` (`None`: exactly).
     pub fn note(&self, name: &str) -> Option<String> {
-        if !self.verified && !self.on_point {
-            Some(format!("edge `{}` was found by geometry, not exact history; check it", quoted(name)))
-        } else {
-            None
-        }
+        if !self.verified && !self.on_point { Some(edge_found_by_geometry(name)) } else { None }
     }
 }
 
@@ -2046,6 +2408,12 @@ pub(crate) fn locate_axis_face(st: &ModelState, body: Option<&str>, name: &str, 
 /// [`recover_numbered_face_in`]). `None` when no face does, or several do.
 pub fn locate_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
     locate_face_with(st, name, p, false)
+}
+
+/// Resolve a mesh body's facet group for a saved sketch attachment.
+/// Other face consumers still require B-rep faces.
+pub(crate) fn locate_mesh_facet(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    locate_in(st.bodies.iter().enumerate().filter(|(_, b)| b.body.is_mesh()), name, Some(p)).ok()
 }
 
 fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option<FaceHit> {
@@ -2675,6 +3043,37 @@ pub fn coplanar_level_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceH
     (held.len() > 1 && held.iter().all(|(_, other)| solidcraft_kernel::planar::same_plane(plane, other))).then_some(*first)
 }
 
+/// For a plane read from a face whose name several bodies' faces carry, saved without its body
+/// (before #33219): the first of those faces, when every one is flat, all lie on one plane and
+/// all face the same way, so each of them gives the same plane. The halves of a split box share
+/// their side faces so; their cut faces face each other and are not told apart. The hit's point
+/// is the saved point `p`, which need not lie on the face. `None` for fewer than two such faces.
+pub(crate) fn same_plane_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let mut first: Option<(FaceHit, _)> = None;
+    let mut several = false;
+    for (body, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly)) {
+            let plane = b.body.planar_face(face)?;
+            match &first {
+                None => first = Some((FaceHit { body, face, point: p, verified: names.verified(face), on_point: false }, plane)),
+                Some((_, one)) => {
+                    let normal = |plane| solidcraft_kernel::planar::plane_normal(plane).into();
+                    if !solidcraft_kernel::planar::same_plane(one, &plane) || !solidcraft_kernel::points::same_direction(normal(one), normal(&plane))
+                    {
+                        return None;
+                    }
+                    several = true;
+                }
+            }
+        }
+    }
+    first.filter(|_| several).map(|(hit, _)| hit)
+}
+
 /// For a surface-level reference saved under a numbered piece (`stem#k`, `stem#[…]#k`: only its
 /// number told it from pieces nothing else told apart): the one face of that stem the saved point
 /// `p` lies on. An edit can leave the face whole again, or split it otherwise, so the number ranks
@@ -2958,6 +3357,61 @@ fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)>
     Some((bi, pieces.into_iter().map(|(_, f)| f).collect()))
 }
 
+/// `names`, the stored names of a face list (one per pick), with the names of the pieces of a split
+/// face replaced by that face's own name when the list picks every one of its pieces: the list
+/// then follows the face to whatever pieces an edit leaves (`whole_split_face_points`), where a
+/// pattern whose count changes leaves some pieces gone and renames others (#29170). A face whose
+/// pieces lie on several bodies, or that the list picks only some pieces of, keeps its piece names.
+pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
+    let picked: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let stems: std::collections::BTreeSet<String> =
+        picked.iter().map(|n| split_face_own_name(n)).filter(|stem| !stem.is_empty() && !picked.contains(stem.as_str())).collect();
+    let mut whole: Vec<(String, Vec<String>)> = Vec::new();
+    for stem in stems {
+        let Some((bi, pieces)) = split_face_pieces(st, &stem) else { continue };
+        let Some(b) = st.bodies.get(bi) else { continue };
+        let own = naming::face_names(b);
+        let pieces: Vec<String> = pieces.iter().filter_map(|&f| own.get(f).cloned()).collect();
+        if pieces.iter().all(|piece| picked.contains(piece.as_str())) {
+            whole.push((stem, pieces));
+        }
+    }
+    for name in names.iter_mut() {
+        if let Some((stem, _)) = whole.iter().find(|(_, pieces)| pieces.contains(name)) {
+            name.clone_from(stem);
+        }
+    }
+}
+
+/// The name of the face a piece name `n` is a piece of, with the pattern instances after it kept
+/// (`F1:side@F9.1` for `F1:side#[F2:side@F3.4]@F9.1`, a piece on a copied body): `n` itself for
+/// a face that is no piece.
+fn split_face_own_name(n: &str) -> String {
+    let (core, instances) = crate::history_names::instance_suffix(n);
+    format!("{}{instances}", naming::strip_piece(core))
+}
+
+/// For a face list's stored name that is the own name of a face now split into pieces
+/// ([`name_whole_split_faces`]): each piece, as `(body index, face index, point)`, with a point
+/// clear of the piece's edges nearest the saved pick `p`. `None` for a piece name, a face that is
+/// whole, or pieces on several bodies.
+pub(crate) fn whole_split_face_points(st: &ModelState, name: &str, p: Vec3) -> Option<Vec<(usize, usize, Vec3)>> {
+    if split_face_own_name(name) != name {
+        return None;
+    }
+    let (bi, pieces) = split_face_pieces(st, name)?;
+    let b = st.bodies.get(bi)?;
+    let names = naming::names(b);
+    pieces
+        .into_iter()
+        .map(|face| {
+            let point = b.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?.to.into();
+            let hit = FaceHit { body: bi, face, point, verified: names.verified(face), on_point: false };
+            Some((bi, face, hit.pick_point(st, p)))
+        })
+        .collect()
+}
+
 /// The piece of a split face nearest `p`, `(body index, face index)`, for a point that lies on none
 /// of them: an extrude's To face stands for its surface, which every piece lies on, and a pattern's
 /// copy keeps the pick where the seed's cut has since taken the face away (#23612).
@@ -3128,6 +3582,8 @@ impl Drop for PlainFaceNames {
 
 /// [`locate_face`] among `bodies` (with their indices): the one face the name finds there.
 fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, name: &str, pick: Option<Vec3>) -> Result<FaceHit, Miss> {
+    let today = face_named_as_both_caps(bodies.clone().map(|(_, b)| b), name, pick);
+    let name = today.as_deref().unwrap_or(name);
     if legacy_name(name).is_some() {
         return Err(Miss::Gone);
     }
@@ -3244,6 +3700,12 @@ pub fn face_has_name(b: &ModelBody, index: usize, name: &str) -> bool {
 fn body_has_exact_face_named(b: &ModelBody, name: &str) -> bool {
     let names = naming::names(b);
     (0..names.faces.len()).any(|i| crate::history_names::matches(&names, i, name).is_some_and(exactly))
+}
+
+/// Whether several solid bodies have a face the stored name matches directly, as the halves of a
+/// split do: only the saved point or the saved body tells those faces apart.
+pub(crate) fn several_bodies_have_face(st: &ModelState, name: &str) -> bool {
+    legacy_name(name).is_none() && st.bodies.iter().filter(|b| !b.body.is_mesh() && body_has_exact_face_named(b, name)).nth(1).is_some()
 }
 
 /// Whether some face of a body is exactly the face a stored name names (see [`face_has_name`]).
@@ -3372,6 +3834,9 @@ pub(crate) struct FaceNameLookup<'a> {
     /// Faces indexed by `(blend_stem(current_core), instance_suffix)` when the blend's first
     /// side is unqualified, in ascending face order.
     by_blend_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
+    /// Faces indexed by `(inner_stem(strip_piece(current_core)), instance_suffix)`: a shell's inner
+    /// walls over a piece of a face, and their pieces, by the wall over the whole face.
+    by_inner_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
     /// Faces indexed by raw `strip_piece` of face name, synonyms, and aliases, in ascending
     /// face order (answers [`faces_with_stem`] in `O(1)`).
     by_raw_stem: HashMap<&'a str, Vec<usize>>,
@@ -3383,6 +3848,7 @@ impl<'a> FaceNameLookup<'a> {
         let mut by_exact: HashMap<Cow<'a, str>, Vec<usize>> = HashMap::with_capacity(count);
         let mut by_core_stem: HashMap<OwnedStemKey<'a>, Vec<usize>> = HashMap::with_capacity(count);
         let mut by_blend_stem: HashMap<OwnedStemKey<'a>, Vec<usize>> = HashMap::new();
+        let mut by_inner_stem: HashMap<OwnedStemKey<'a>, Vec<usize>> = HashMap::new();
         let mut by_raw_stem: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(count);
 
         for (i, face) in names.faces.iter().enumerate() {
@@ -3416,6 +3882,9 @@ impl<'a> FaceNameLookup<'a> {
                     {
                         push_unique(by_blend_stem.entry(OwnedStemKey(Cow::Owned(bs), Cow::Borrowed(here))).or_default(), i);
                     }
+                    if let Some(is) = naming::inner_stem(current_root) {
+                        push_unique(by_inner_stem.entry(OwnedStemKey(Cow::Owned(is), Cow::Borrowed(here))).or_default(), i);
+                    }
                 }
                 Cow::Owned(current) => {
                     let (current_core, here) = crate::history_names::instance_suffix(&current);
@@ -3426,6 +3895,9 @@ impl<'a> FaceNameLookup<'a> {
                         && let Some(bs) = naming::blend_stem(current_core)
                     {
                         push_unique(by_blend_stem.entry(OwnedStemKey(Cow::Owned(bs), Cow::Owned(here.to_string()))).or_default(), i);
+                    }
+                    if let Some(is) = naming::inner_stem(current_root) {
+                        push_unique(by_inner_stem.entry(OwnedStemKey(Cow::Owned(is), Cow::Owned(here.to_string()))).or_default(), i);
                     }
                 }
             }
@@ -3444,7 +3916,7 @@ impl<'a> FaceNameLookup<'a> {
             }
         }
 
-        Self { names, by_exact, by_core_stem, by_blend_stem, by_raw_stem }
+        Self { names, by_exact, by_core_stem, by_blend_stem, by_inner_stem, by_raw_stem }
     }
 
     fn get_stem<'q>(&'q self, root: &'q str, at: &'q str) -> Option<&'q [usize]> {
@@ -3455,6 +3927,11 @@ impl<'a> FaceNameLookup<'a> {
     fn get_blend_stem<'q>(&'q self, name_core: &'q str, at: &'q str) -> Option<&'q [usize]> {
         let key = (name_core, at);
         self.by_blend_stem.get(&key as &(dyn StemKey + 'q)).map(Vec::as_slice)
+    }
+
+    fn get_inner_stem<'q>(&'q self, name_core: &'q str, at: &'q str) -> Option<&'q [usize]> {
+        let key = (name_core, at);
+        self.by_inner_stem.get(&key as &(dyn StemKey + 'q)).map(Vec::as_slice)
     }
 
     /// Every face index in `0..max_faces` for which [`face_has_name`] returns `true`, in
@@ -3490,6 +3967,14 @@ impl<'a> FaceNameLookup<'a> {
             if bs_root != root {
                 extend_opt(&mut candidates, self.get_stem(bs_root, at));
             }
+        }
+        // A shell's inner wall: over a piece of the face named whole, and over the whole face
+        // named by a piece.
+        if !self.by_inner_stem.is_empty() {
+            extend_opt(&mut candidates, self.get_inner_stem(name_core, at));
+        }
+        if let Some(is) = naming::inner_stem(name_core) {
+            extend_opt(&mut candidates, self.get_stem(&is, at));
         }
         if candidates.len() > 1 {
             candidates.sort_unstable();
@@ -3574,10 +4059,10 @@ pub(crate) fn locate_projected_face(body: &ModelBody, name: &str, p: Vec3) -> Op
     }
 }
 
-/// A thread's saved face the body no longer has, recovered as the one round face it is now: a
-/// numbered piece of a round side ([`recover_numbered_round_face`]) or a round wall under an old
-/// index ([`recover_renumbered_round_face`]).
-fn recover_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
+/// The saved face of a thread or a joint origin the body no longer has, recovered as the one round
+/// face it is now: a numbered piece of a round side ([`recover_numbered_round_face`]) or a round
+/// wall under an old index ([`recover_renumbered_round_face`]).
+pub(crate) fn recover_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     recover_numbered_round_face(body, name, pick).or_else(|| recover_renumbered_round_face(body, name, pick))
 }
 
@@ -3641,7 +4126,8 @@ pub(crate) fn edge_inside_whole_face(body: &ModelBody, name: &str, at: Vec3) -> 
 
 /// A thread's numbered piece of a round side (`F1:side#2`) found as the whole side: it is the one
 /// face of its stem, a cylinder or cone (#16602). The pick may predate a diameter edit. A thread wants
-/// the whole face whatever piece it was saved on; no other feature may use this.
+/// the whole face whatever piece it was saved on, and a joint origin only its axis and rims, which
+/// are the same from every piece; no other feature may use this.
 fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, _) = numbered_whole_face(body, name, pick)?;
     // Thread recovery may project a stale pick only onto a face certified by history.
@@ -3702,10 +4188,16 @@ fn numbered_whole_face<'n>(body: &ModelBody, name: &'n str, pick: Vec3) -> Optio
 /// (`F4:bore:side:0`). The wall is found again when it is the only face of that stem, a
 /// cylinder or cone, and the saved pick lies on it (#16602). `None` for any other name.
 fn recover_renumbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
+    let face = renumbered_round_face(body, name)?;
+    pick.is_finite().then(|| on_face(body, face, pick)).flatten()
+}
+
+/// [`recover_renumbered_round_face`] without a pick: the only face of the wall's stem, if it is round.
+/// The caller has to know by other means that it is the face saved.
+pub(crate) fn renumbered_round_face(body: &ModelBody, name: &str) -> Option<usize> {
     let (stem, index) = name.rsplit_once(':')?;
     if body.body.is_mesh()
         || body.body.face_count() > MAX_PROJECTION_RECOVERY_FACES
-        || !pick.is_finite()
         || !stem.ends_with(":side")
         || index.is_empty()
         || !index.bytes().all(|digit| digit.is_ascii_digit())
@@ -3732,7 +4224,7 @@ fn recover_renumbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Op
         exact.surface,
         solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
     );
-    (round && names.info.get(face)?.verified).then(|| on_face(body, face, pick)).flatten()
+    (round && names.info.get(face)?.verified).then_some(face)
 }
 
 /// The point of face `face` nearest `pick`, when `pick` lies on that face itself (the exact
@@ -4125,6 +4617,120 @@ mod tests {
         assert!(locate_edge(body, &format!("{name}~1"), inside).is_err());
     }
 
+    #[test]
+    fn a_saved_point_on_a_seam_the_kernel_does_not_measure_is_on_it_by_its_display_polyline() {
+        use crate::{Document, Model, dir_expr, point_expr};
+        // A flat disc: its round side is one periodic face, closed along a straight seam.
+        let mut doc = Document::default();
+        let disc = FeatureKind::Cylinder {
+            base: point_expr(Vec3::ZERO),
+            axis: dir_expr(Vec3::Z),
+            radius: "50".into(),
+            height: "2".into(),
+            operation: Operation::NewBody,
+            references: Vec::new(),
+        };
+        doc.add_feature(disc, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let body = &st.bodies[0];
+        let names = edge_name_index(body);
+        let topology = body.body.topology();
+        let m = body.mesh();
+        let [i] = (0..topology.edge_count()).filter(|&i| topology.edge_faces(i).len() == 1).collect::<Vec<_>>()[..] else {
+            panic!("the side should close along one seam: {:?}", names.names)
+        };
+        let name = names.names[i].clone();
+        assert!(!name.is_empty(), "the seam has a name: {:?}", names.names);
+        // A point on the seam's display polyline: the kernel's exact edge distance leaves a seam
+        // out, so the polyline, which runs along the straight seam, measures it.
+        let pick = edge_mid(&m, i).unwrap();
+        assert_eq!(solidcraft_kernel::edge_distance(&body.body, i, pick).unwrap(), None, "the kernel does not measure the seam `{name}`");
+        let hit = locate_edge(body, &name, pick).unwrap_or_else(|e| panic!("`{name}`: {e}"));
+        assert_eq!(hit.edge, i, "`{name}`");
+        assert!(hit.on_point, "`{name}`: the point lies on the seam's polyline");
+        assert_eq!(hit.point, pick, "`{name}`");
+        // Twice the reach out from the axis, the point is off the seam: the name finds its middle.
+        let out = Vec3::new(pick.x, pick.y, 0.).normalized().unwrap();
+        let far = pick + out * (2.0 * pick_reach(body));
+        let hit = locate_edge(body, &name, far).unwrap();
+        assert!(hit.edge == i && !hit.on_point, "`{name}`: the point is past reach of the seam");
+        assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap());
+    }
+
+    #[test]
+    fn a_numbered_edge_keeps_its_pick_when_the_exact_distance_query_fails() {
+        use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldMesh, HeldTopology, topology::of_record};
+
+        #[derive(Debug)]
+        struct HeldBox {
+            topology: HeldTopology,
+            mesh: HeldMesh,
+        }
+
+        impl HeldBody for HeldBox {
+            fn backend(&self) -> BackendId {
+                BackendId("held test box")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(BackendError::Failed("test box cannot export an exact record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn counts(&self) -> Option<(usize, usize)> {
+                Some((self.topology.faces.len(), self.topology.edges.len()))
+            }
+            fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+                Some(Ok(self.topology.clone()))
+            }
+            fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+                Some(Ok(self.mesh.clone()))
+            }
+        }
+
+        // The backend can draw the box and answer topology queries without exporting a record.
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let topology = of_record(solid.try_record().unwrap());
+        let mesh = solid.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+        let point = |p: Vec3| [p.x, p.y, p.z];
+        let mesh = HeldMesh {
+            positions: mesh.positions.into_iter().map(point).collect(),
+            normals: mesh.normals.into_iter().map(point).collect(),
+            triangles: mesh.triangles,
+            tri_face: mesh.tri_face.into_iter().map(u64::from).collect(),
+            edges: mesh.edges.into_iter().map(|edge| edge.into_iter().map(point).collect()).collect(),
+            edge_faces: mesh.edge_faces.iter().map(|faces| faces.iter().map(|&f| u64::from(f)).collect()).collect(),
+            edge_ids: topology.edges.iter().map(|edge| edge.id).collect(),
+            ..HeldMesh::default()
+        };
+        let body = ModelBody::new("HeldBox".into(), solidcraft_kernel::Body::held(Arc::new(HeldBox { topology, mesh })), 1);
+        let i = 0;
+        let pick = edge_mid(&body.mesh(), i).unwrap();
+        assert_eq!(body.body.topology().edge_faces(i).len(), 2);
+        assert!(matches!(solidcraft_kernel::edge_distance(&body.body, i, pick), Err(solidcraft_kernel::KernelError::Failed(_))));
+
+        let name = &edge_name_index(&body).names[i];
+        let numbered = format!("{name}~1");
+        assert!(name.contains('|'), "{name}");
+        assert!(edge_name_index(&body).find_exact(&numbered).is_none(), "{numbered}");
+        let hit = locate_edge(&body, &numbered, pick).unwrap_or_else(|e| panic!("`{numbered}`: {e}"));
+        assert_eq!(hit.edge, i);
+        assert!(hit.on_point);
+        assert_eq!(hit.point, pick);
+        assert!(locate_edge(&body, &numbered, Vec3::new(100., 100., 100.)).is_err());
+
+        let stop = solidcraft_kernel::Stop::new();
+        stop.stop();
+        stop.within(|| {
+            for name in [name.as_str(), &numbered] {
+                let error = locate_edge(&body, name, pick).unwrap_err();
+                assert_eq!(error, "the operation failed: edge lookup cancelled", "{name}");
+            }
+        });
+    }
+
     fn blend_named_box(old_form_on_body: bool) -> ModelBody {
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
         let mut body = ModelBody::new("BlendBox".into(), solid, 1);
@@ -4218,6 +4824,35 @@ mod tests {
         assert_eq!(naming::names(&body).faces[hit.face], "F1:side#[F5:side:l1]");
         for p in [Some(Vec3::new(10., 3., 4.)), Some(Vec3::new(-10., 0., 0.)), None] {
             assert!(locate("F1:side", p).is_none(), "no piece or two pieces still ask: {p:?}");
+        }
+    }
+
+    #[test]
+    fn body_edges_match_exact_incidence_independently_of_reference_mesh() {
+        use crate::history_names::FaceInfo;
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Block".into(), solid, 1);
+        let mut faces = Names::default();
+        faces.faces = Arc::new((0..6).map(|f| format!("F1:face:{f}")).collect());
+        faces.info = (0..6).map(|_| FaceInfo { verified: true, ..FaceInfo::default() }).collect();
+        body.names = NameCell::saved(Arc::new(faces), None);
+        let mut named = BodyEdges::new(&body);
+        // A box has 12 edges, each the intersection of exactly two of its six planes.
+        // A reference tessellation omitting edge samples (and thus mesh incidence) must
+        // still resolve all 12 exact edges, with the same names and verified status.
+        // The old implementation loses all fallback matches after this mesh change.
+        Arc::make_mut(&mut named.mesh).edge_faces.clear();
+        assert_eq!(named.edge_faces.len(), 12);
+        for edge in 0..12 {
+            let fs = body.body.topology().edge_faces(edge);
+            assert_eq!(fs.len(), 2);
+            let mut parts = fs.iter().map(|f| format!("F1:face:{f}")).collect::<Vec<_>>();
+            parts.sort();
+            assert_eq!(named.name(edge), Some(parts.join("|").as_str()));
+            assert!(named.verified(edge));
+            // Reverse the order to bypass the direct name index and exercise incidence.
+            parts.reverse();
+            assert!(matches!(named.matching(&parts.join("|")), Some(EdgeMatch::Edge(i)) if i == edge));
         }
     }
 

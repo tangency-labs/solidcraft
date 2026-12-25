@@ -460,8 +460,8 @@ fn document_portal_grant_parent(path: &Path, runtime_dir: Option<&Path>) -> bool
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
 /// that refuse creating temporary files beside the target (#23097).
 fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<fs::File> {
-    // Opening the portal file truncates it. This is the last safe point to cancel.
-    if cancelled() {
+    // Decide atomically with Cancel before opening the file, which truncates it.
+    if solidcraft_kernel::watch::current().is_some_and(|watch| !watch.begin_commit()) {
         return Err(cancelled_error());
     }
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
@@ -592,6 +592,12 @@ fn explain_denied(error: std::io::Error, path: &Path) -> std::io::Error {
 /// path it was given calls [`crate::vfs::check`] first, which judges where the link leads.
 pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<()> {
     write_atomic_with(path, bytes, backup, |_| {})
+}
+
+/// Whether `path` is a file marked read-only on disk: no write permission for anyone on Unix, the
+/// read-only attribute on Windows. Never in the browser, where the host stores files.
+pub fn is_read_only_on_disk(path: &Path) -> bool {
+    !cfg!(target_arch = "wasm32") && fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().readonly())
 }
 
 /// Save a design with its backup. Capture the stamp of the file just written, before another
@@ -836,6 +842,18 @@ pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
 /// `path`, just before it takes the name: an error from `still` leaves `path` as it is. For a
 /// change that must find the file as it was read, checked as late as the write allows.
 pub(crate) fn write_atomic_no_follow_if(path: &Path, bytes: &[u8], still: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    write_atomic_no_follow_mode(path, bytes, still, false)
+}
+
+/// [`write_atomic_no_follow`] for a file only its owner may read: on Unix the new file is created
+/// `0600` (the mode is given at creation, not set after the write, and the umask never widens it),
+/// whatever the file it replaces had. Elsewhere it is the same as [`write_atomic_no_follow`]. For
+/// the app's own caches of a user's designs.
+pub fn write_atomic_no_follow_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_no_follow_mode(path, bytes, || Ok(()), true)
+}
+
+fn write_atomic_no_follow_mode(path: &Path, bytes: &[u8], still: impl FnOnce() -> std::io::Result<()>, private: bool) -> std::io::Result<()> {
     if cfg!(target_arch = "wasm32") {
         still()?;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
@@ -847,6 +865,15 @@ pub(crate) fn write_atomic_no_follow_if(path: &Path, bytes: &[u8], still: impl F
     }
     let tmp = temp_beside(path, "new");
     let permissions = there.map(|m| m.permissions());
+    #[cfg(unix)]
+    let permissions = if private {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::Permissions::from_mode(0o600))
+    } else {
+        permissions
+    };
+    #[cfg(not(unix))]
+    let _ = private;
     if let Err(e) = write_synced(&tmp, bytes, false, permissions.as_ref()).map(drop).and_then(|_| keep_permissions(&permissions, &tmp)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -881,10 +908,15 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     crate::vfs::check_not_read_only(&path.to_string_lossy())?;
     if is_document_portal(path) {
-        if fs::symlink_metadata(path).is_ok() {
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination already exists"));
+        // A selected-sheet export creates each file exclusively. It must finish an open
+        // file, but cancellation still applies to the remaining sheets in the same job.
+        // Never put the whole batch into the irreversible replacement state.
+        if cancelled() {
+            return Err(cancelled_error());
         }
-        return write_in_place(path, bytes, false).map(drop);
+        let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+        write_chunks(&mut f, bytes, false, Destination::InPlace)?;
+        return flush(&f);
     }
     let tmp = temp_beside(path, "create");
     write_synced(&tmp, bytes, false, None)?;
@@ -2039,6 +2071,23 @@ mod tests {
             let _ = fs::remove_dir_all(&d);
         }
 
+        /// A private write creates the file `0600` even when the umask is open and when it replaces a
+        /// world-readable file, and leaves no readable temporary copy behind.
+        #[test]
+        fn a_private_write_is_owner_only_new_or_replacing() {
+            let d = dir("privatemode");
+            let p = d.join("entry.json");
+            write_atomic_no_follow_private(&p, b"one").unwrap();
+            assert_eq!(mode(&p), 0o600, "new file");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            write_atomic_no_follow_private(&p, b"two").unwrap();
+            assert_eq!(mode(&p), 0o600, "replaced a 0644 file");
+            assert_eq!(fs::read(&p).unwrap(), b"two");
+            let left: Vec<_> = fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
+            let _ = fs::remove_dir_all(&d);
+        }
+
         #[test]
         fn a_save_through_a_link_keeps_the_targets_permissions() {
             let d = dir("linkmode");
@@ -2177,6 +2226,29 @@ mod tests {
     }
 
     #[test]
+    fn portal_commit_rechecks_cancel_at_the_point_of_no_return() {
+        // Simulate cancellation winning after an earlier poll, at the commit itself.
+        struct CancelAtCommit;
+        impl solidcraft_kernel::watch::Watch for CancelAtCommit {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin_commit(&self) -> bool {
+                false
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+
+        let directory = fresh_dir("portal-commit-race");
+        let path = directory.join("plate.sc");
+        fs::write(&path, b"saved design").unwrap();
+        let result = solidcraft_kernel::watch::watching(std::sync::Arc::new(CancelAtCommit), || write_in_place(&path, b"replacement", true));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&path).unwrap(), b"saved design");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn cancelling_before_a_portal_write_keeps_the_previous_file() {
         let directory = fresh_dir("portal-cancel-before");
         let path = directory.join("plate.step");
@@ -2208,6 +2280,26 @@ mod tests {
         result.unwrap();
         assert_eq!(watch.reported.lock().unwrap().first(), Some(&("writing", CHUNK, bytes.len())));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_portal_sheet_batch_can_stop_after_publishing_the_first_new_file() {
+        let directory = fresh_dir("portal-sheet-batch");
+        let first = directory.join("1.svg");
+        let second = directory.join("2.svg");
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let result = solidcraft_doc::progress::watch(progress.clone(), || {
+            create_atomic(&first, b"first sheet")?;
+            progress.cancel();
+            create_atomic(&second, b"second sheet")
+        });
+        SIMULATE_PORTAL.with(|p| p.set(false));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(progress.is_cancelled());
+        assert_eq!(fs::read(&first).unwrap(), b"first sheet");
+        assert!(!second.exists());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2447,7 +2539,7 @@ mod rename_retry_tests {
     #[test]
     fn atomic_writers_refuse_a_read_only_folder() {
         let dir = |tag: &str| {
-            let d = std::env::temp_dir().join(format!("solidcraft-safe-write-{tag}-{}", std::process::id()));
+            let d = crate::vfs::temp_dir().join(format!("solidcraft-safe-write-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&d);
             fs::create_dir_all(&d).unwrap();
             d

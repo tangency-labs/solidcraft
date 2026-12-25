@@ -45,6 +45,8 @@ serde_bytes = { workspace = true }
 coset = { workspace = true }
 ed25519-dalek = { workspace = true }
 pgp = { workspace = true }
+# The clock a signing key's expiry is read against (src/design/provenance.rs); `std`'s panics in the browser.
+web-time = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcraft-sketch = { workspace = true }
 thiserror = { workspace = true }

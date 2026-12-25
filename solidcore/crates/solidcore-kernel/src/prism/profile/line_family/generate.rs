@@ -5,7 +5,7 @@ use crate::math::Vec2;
 use crate::prism::profile::Region2;
 
 use super::budget::{Budget, Limits};
-use super::clip::{ClippedLine, Frame, PreparedRegion};
+use super::clip::{output, ClippedLine, Frame, PreparedRegion};
 use super::phase::{Dyadic, Param};
 use super::{require, Invalid, LineFamily, MAX_FAMILIES};
 
@@ -50,9 +50,13 @@ pub enum Mark {
 /// within a checked i128 envelope; clipping receives their enclosing neighbours.
 /// No rounded normal offset is promoted to an exact line for contact classification.
 /// Excessive exponent alignment or arithmetic overflow is refused.
+/// Which contacts a line has with the boundary, and their order, is exact for the represented
+/// inputs: a line through a vertex, within rounding of one, along an edge or tangent to a circle
+/// is not refused. A stroke shorter than the rounding of its ends has no length left and is not
+/// drawn.
 /// Parameters round once to nearest-even after the complete exact phase expression;
-/// clipping uses their enclosures. Ambiguous contacts, collapsed rounded steps and
-/// uncertain normal contacts can still refuse valid families. Final frame coordinates are
+/// clipping uses their enclosures. A dash end or dot whose enclosure meets a contact's, and
+/// collapsed rounded steps, can still refuse valid families. Final frame coordinates are
 /// rounded f64 values, not an exact geometry or universal accuracy certificate.
 pub fn clip(families: &[LineFamily], region: &Region2) -> Result<Vec<Mark>> {
     clip_with_limits(families, region, Limits::default())
@@ -116,15 +120,13 @@ pub(super) fn clip_with_limits(
                 if !span.start.is_finite() || !span.end.is_finite() || span.start >= span.end {
                     return Err(Invalid("invalid clipped span"));
                 }
+                // A line can cut a corner of the region off so close to its tip that both ends
+                // round to one point. That chord has no length left to draw.
+                let Some(chord) = stroke(&frame, rounded_offset, span.start, span.end)? else {
+                    continue;
+                };
                 if cycle.entries.is_empty() {
-                    push_line(
-                        &frame,
-                        rounded_offset,
-                        span.start,
-                        span.end,
-                        &mut budget,
-                        &mut marks,
-                    )?;
+                    push_line(chord, &mut budget, &mut marks)?;
                 } else {
                     cycle.expand(&member, i, &mut budget, &mut marks)?;
                 }
@@ -301,14 +303,11 @@ impl Cycle {
                             .clipped
                             .dash_in_span(span_index, start, end, budget)?
                         {
-                            push_line(
-                                member.frame,
-                                member.offset,
-                                span.start,
-                                span.end,
-                                budget,
-                                marks,
-                            )?;
+                            let dash = stroke(member.frame, member.offset, span.start, span.end)?
+                                .ok_or(Invalid(
+                                "positive hatch span loses finite directional progress",
+                            ))?;
+                            push_line(dash, budget, marks)?;
                         }
                     }
                 }
@@ -334,22 +333,22 @@ impl Cycle {
     }
 }
 
-fn push_line(
-    frame: &Frame,
-    offset: f64,
-    start: f64,
-    end: f64,
-    budget: &mut Budget,
-    marks: &mut Vec<Mark>,
-) -> Result<()> {
-    let a = frame.point(offset, start)?;
-    let b = frame.point(offset, end)?;
+/// The rounded ends of the stroke between two parameters of a line, or `None` when they make no
+/// progress along it: the stroke is then shorter than the rounding of its ends. They are checked
+/// against the output range only where they are drawn ([`push_line`]): a dashed line's chord
+/// ends need not be.
+fn stroke(frame: &Frame, offset: f64, start: f64, end: f64) -> Result<Option<(Vec2, Vec2)>> {
+    let a = frame.rounded(offset, start)?;
+    let b = frame.rounded(offset, end)?;
     let progress = (b - a).dot(frame.tangent());
-    if !a.is_finite() || !b.is_finite() || a == b || !progress.is_finite() || progress <= 0.0 {
-        return Err(Invalid(
-            "positive hatch span loses finite directional progress",
-        ));
+    if !progress.is_finite() {
+        return Err(Invalid("nonfinite hatch arithmetic"));
     }
+    Ok((a != b && progress > 0.0).then_some((a, b)))
+}
+
+fn push_line((a, b): (Vec2, Vec2), budget: &mut Budget, marks: &mut Vec<Mark>) -> Result<()> {
+    let (a, b) = (output(a)?, output(b)?);
     budget.marks(1)?;
     marks
         .try_reserve(1)

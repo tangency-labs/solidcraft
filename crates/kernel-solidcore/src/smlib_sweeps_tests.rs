@@ -659,6 +659,79 @@ fn a_sweep_follows_a_free_form_path_as_a_curve() {
     close(volume(&b), 16.0 * 46.220575543, 1e-3, "twisted square along a Bézier");
 }
 
+#[test]
+fn a_sweep_wider_than_a_free_form_bend_is_refused_with_the_place_and_sizes() {
+    // #30862. The quadratic (-10, 10), (0, -10), (10, 10) is the parabola y = x² / 10, x from -10
+    // to 10: its tightest bend is at the origin, radius 1 / y'' = 5. The profile's x is the
+    // inside of the bend, square to the path's start direction (1, -2).
+    let seg = Seg2::Conic { a: Vec2::new(-10.0, 10.0), apex: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, 10.0), w: 1.0 };
+    let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
+    let across = Vec3::new(2.0, 1.0, 0.0).normalized().unwrap();
+    let plane = Plane { origin: Vec3::new(-10.0, 10.0, 0.0), x: across, y: Vec3::Z };
+    let rect = |lo: f64, hi: f64| region(Loop2::polygon(&[Vec2::new(lo, -2.0), Vec2::new(hi, -2.0), Vec2::new(hi, 2.0), Vec2::new(lo, 2.0)]));
+    let disc = |r: f64| region(Loop2::circle(Vec2::ZERO, r));
+    for profile in [disc(6.0), rect(-2.0, 6.0)] {
+        // As an evaluation runs it: the check is left to the feature's end.
+        let (swept, _) = crate::validating(crate::Validation::EachFeature, || smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false));
+        let e = swept.and_then(|b| crate::check_kept(&b)).unwrap_err().to_string();
+        assert!(e.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{e}");
+    }
+    // The length is 10 (sqrt 5 + asinh(2) / 2) = 29.578857151. A disc 0.01 inside the bend's
+    // radius, centred on the path: V = pi r² L (Pappus).
+    let length = 29.578857151;
+    let b = smlib_sweeps::sweep(&plane, &pieces_of(&disc(4.99)), &path, false).unwrap();
+    close(volume(&b), PI * 4.99 * 4.99 * length, 1e-3, "disc just inside the bend");
+    // 6 to the outside of the bend and 2 inside: nothing folds. The centroid lies 2 outside, so
+    // it travels L + 2 x the path's turn, 2 atan(2) = 2.214297435588; the area is 32.
+    let b = smlib_sweeps::sweep(&plane, &pieces_of(&rect(-6.0, 2.0)), &path, false).unwrap();
+    close(volume(&b), 32.0 * (length + 2.0 * 2.214297435588), 1e-3, "rectangle reaching outwards");
+}
+
+/// #38767. The disc of radius 6 along the parabola above, still unchecked when it is moved and
+/// joined: the notes of the tool give the reason its own check gives, and so does the check of
+/// what a boolean made of it. A disc that fits has none.
+#[test]
+fn a_sweep_wider_than_a_bend_says_so_moved_and_in_a_boolean() {
+    let seg = Seg2::Conic { a: Vec2::new(-10.0, 10.0), apex: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, 10.0), w: 1.0 };
+    let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
+    let plane = Plane { origin: Vec3::new(-10.0, 10.0, 0.0), x: Vec3::new(2.0, 1.0, 0.0).normalized().unwrap(), y: Vec3::Z };
+    crate::validating(crate::Validation::EachFeature, || {
+        let disc = |r: f64| smlib_sweeps::sweep(&plane, &pieces_of(&region(Loop2::circle(Vec2::ZERO, r))), &path, false).unwrap();
+        let wide = disc(6.0);
+        let far = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
+        let moved = crate::transform_matrix(&wide, far).unwrap();
+        // A block clear of the moved sweep: the two are one body of two pieces.
+        let block = crate::box_solid(Vec3::new(-300.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let joined = crate::boolean(&block, &moved, crate::BoolOp::Union).unwrap().unwrap();
+        let noted = |b: &Body| crate::noted_folds([b]).refusal().map(|e| e.to_string());
+        let (from_moved, from_joined) = (noted(&moved).unwrap(), noted(&joined).unwrap());
+        let (in_boolean, own) = (crate::check_kept(&joined).unwrap_err().to_string(), crate::check_kept(&wide).unwrap_err().to_string());
+        assert!(own.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{own}");
+        assert_eq!([&from_moved, &from_joined, &in_boolean], [&own; 3]);
+        // Once a check judged the body, later features are not told of the sweep.
+        assert_eq!(noted(&joined), None);
+        assert_eq!(noted(&disc(4.99)), None);
+    });
+}
+
+/// #38767. A sweep that fails to build gives the reason where its work is certified. A fast run
+/// keeps the failure's own kind, so the certified run after it still tries.
+#[test]
+fn a_fast_sweep_that_fails_is_left_to_its_certified_run() {
+    let points = [[0.0, 0.0], [13.59, -20.33], [25.99, 13.92], [2.23, 6.13]].map(|[x, y]| Vec2::new(x, y));
+    let seg = Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] };
+    let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
+    let x = Vec3::new(0.336_566_328_899_417_23, 0.941_659_761_405_981_1, 0.0);
+    let profile = region(Loop2::circle(Vec2::ZERO, 7.837_326_267_686_239));
+    let failure = |rigor| {
+        crate::rigor::with_rigor(rigor, || smlib_sweeps::sweep(&Plane { origin: Vec3::ZERO, x, y: Vec3::Z }, &pieces_of(&profile), &path, false))
+            .unwrap_err()
+    };
+    let (fast, certified) = (failure(crate::rigor::Rigor::Fast), failure(crate::rigor::Rigor::Certified));
+    assert!(fast.failed_words().is_some(), "{fast}");
+    assert!(certified.to_string().contains("the profile, tilted to the path as it is, reaches 6.29"), "{certified}");
+}
+
 /// A ring about the origin: `outer` radius with a hole of radius `bore`.
 fn ring(outer: f64, bore: f64) -> Region2 {
     Region2 { outer: Loop2::circle(Vec2::ZERO, outer), holes: vec![Loop2::circle(Vec2::ZERO, bore)] }
@@ -1166,7 +1239,7 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
         for count in 2..=4 {
             let what = format!("{family}, {count} sections");
             let sections: Vec<(Plane, Vec<Piece>)> = (0..count).map(at).collect();
-            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false).unwrap();
+            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, false).unwrap();
             let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
             assert_eq!(joined.face_count(), alone.face_count(), "{what}");
             let (a, b) = (crate::measure(&joined).unwrap(), crate::measure(&alone).unwrap());
@@ -1243,7 +1316,7 @@ fn a_piece_in_halves_stays_in_halves_at_a_matched_tangent_joint() {
     };
     let sections = [section(0, 10.0), section(1, 20.0)];
     assert!(!smlib_sweeps::loft_joined_turns_back(&sections).unwrap(), "a curve for the skin turns back past 160°");
-    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false).unwrap();
+    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, false).unwrap();
     let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
     assert!(joined.validity().is_empty(), "{:?}", joined.validity());
     assert_eq!(joined.face_count(), alone.face_count());
@@ -1902,8 +1975,8 @@ fn interior_multiplicities(knots: &[f64], p: usize) -> Vec<usize> {
     mults
 }
 
-/// #32052: `extrude_whole_sides`, `revolve_joining_arcs_and_curves`, and `sweep_whole_sides`
-/// remove certified redundant Bézier joint knots from smooth spline profiles so their wall
+/// #32052: `extrude_whole_sides_with_knots`, `revolve_joining_arcs_and_curves_with_knots`, and
+/// `sweep_whole_sides_with_knots` remove certified redundant Bézier joint knots from smooth spline profiles so their wall
 /// surfaces carry simple interior profile knots and exact volumes.
 #[test]
 fn extruded_revolved_and_swept_spline_walls_drop_redundant_bezier_joint_knots() {
@@ -1912,8 +1985,10 @@ fn extruded_revolved_and_swept_spline_walls_drop_redundant_bezier_joint_knots() 
     // 1. Extrude of a closed 4-point periodic fit spline: 7 x 2 net, simple interior knots.
     let closed_pts = [Vec2::new(60.0, 0.0), Vec2::new(70.0, 8.0), Vec2::new(80.0, 0.0), Vec2::new(70.0, -8.0)];
     let closed_region = region(Loop2 { segs: crate::loft_rails_tests::fit_cubics(&closed_pts, true) });
-    let extruded =
-        crate::build::extrude_whole_sides(&Plane::XY, std::slice::from_ref(&closed_region), 0.0, 20.0, &|_, _| true).unwrap().pop().unwrap();
+    let extruded = crate::build::extrude_whole_sides_with_knots(&Plane::XY, std::slice::from_ref(&closed_region), 0.0, 20.0, &|_, _| Some(1))
+        .unwrap()
+        .pop()
+        .unwrap();
     assert_eq!(extruded.face_count(), 3);
     assert!(extruded.validity().is_empty(), "{:?}", extruded.validity());
     let (u_knots, v_knots, points) = extruded
@@ -1938,12 +2013,18 @@ fn extruded_revolved_and_swept_spline_walls_drop_redundant_bezier_joint_knots() 
     let mut rev_segs = crate::loft_rails_tests::fit_cubics(&open_pts, false);
     rev_segs.push(Seg2::Line { a: Vec2::new(20.0, 20.0), b: Vec2::new(20.0, 0.0) });
     let rev_region = region(Loop2 { segs: rev_segs });
-    let is_spline_pair = |a: &Seg2, b: &Seg2| matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. }));
-    let revolved =
-        crate::build::revolve_joining_arcs_and_curves(&Plane::XY, std::slice::from_ref(&rev_region), Vec2::ZERO, Vec2::Y, TAU, &is_spline_pair)
-            .unwrap()
-            .pop()
-            .unwrap();
+    let is_spline_pair = |a: &Seg2, b: &Seg2| matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. })).then_some(1);
+    let revolved = crate::build::revolve_joining_arcs_and_curves_with_knots(
+        &Plane::XY,
+        std::slice::from_ref(&rev_region),
+        Vec2::ZERO,
+        Vec2::Y,
+        TAU,
+        &is_spline_pair,
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
     assert!(revolved.validity().is_empty(), "{:?}", revolved.validity());
     let (u_knots, v_knots, homogeneous) = revolved
         .record()
@@ -1968,7 +2049,7 @@ fn extruded_revolved_and_swept_spline_walls_drop_redundant_bezier_joint_knots() 
     let sweep_region = region(Loop2 { segs: sweep_segs });
     let path = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 25.0) }];
     let ctl = crate::SweepOptions::default();
-    let swept = crate::build::sweep_whole_sides(&Plane::XY, &sweep_region, &path, &ctl, &is_spline_pair).unwrap();
+    let swept = crate::build::sweep_whole_sides_with_knots(&Plane::XY, &sweep_region, &path, &ctl, &is_spline_pair).unwrap();
     assert!(swept.validity().is_empty(), "{:?}", swept.validity());
     let (u_knots, v_knots, points) = swept
         .record()

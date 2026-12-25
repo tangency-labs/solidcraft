@@ -13,6 +13,8 @@ checked mechanically; the rest is for whoever writes or reviews a dependency cha
 - **Security fixes are the exception.** A RUSTSEC fix, or an upstream security release on a line
   we already use (a wasmtime LTS patch, rustls, ring, tokio), goes in at once, after someone has
   read the diff between the locked and the new version.
+- **cadmpeg is exempt from the 14 days** when its usual publisher made the release. Someone still
+  reads the diff between the locked and the new version.
 - If the newest compatible version is too new, take the newest one that is old enough.
 
 ## Lockfile updates

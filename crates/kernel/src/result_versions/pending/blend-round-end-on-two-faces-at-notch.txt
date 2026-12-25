@@ -1,1 +1,0 @@
-blend: a round whose edge ends on two faces meeting at its end along a notch edge runs onto each face up to the notch's line, where it was refused (#34108)

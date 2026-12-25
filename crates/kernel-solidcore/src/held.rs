@@ -685,6 +685,15 @@ mod tests {
         let (a, b) = (crate::measure_mass(&solid).unwrap(), crate::measure_mass(&held).unwrap());
         assert_eq!(a.volume.to_bits(), b.volume.to_bits());
         assert!(held.held_record_reads().is_some_and(|(made, _)| made));
+        let expected = solid.faces(0.01).unwrap();
+        let received = held.faces(0.01).unwrap();
+        assert_eq!((received.len(), held.edge_count(), held.vertex_count()), (6, 12, 8));
+        for (index, (got, want)) in received.iter().zip(&expected).enumerate() {
+            assert_eq!(got.index, index);
+            assert!((got.area - want.area).abs() < 1e-8, "{got:?} vs {want:?}");
+            assert!(got.centroid.dist(want.centroid) < 1e-8, "{got:?} vs {want:?}");
+            assert_eq!(got.plane_normal, want.plane_normal, "face {index}");
+        }
     }
 
     #[test]
@@ -713,6 +722,8 @@ mod tests {
             }
         }
         let held = Body::held(Arc::new(Refuses));
+        let faces = held.faces(0.01);
+        assert!(faces.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{faces:?}");
         // Deriving the contact reach needs a size. An unavailable record must
         // be reported on the first attempt as well as on later calls.
         for _ in 0..2 {

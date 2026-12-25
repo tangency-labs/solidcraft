@@ -231,7 +231,9 @@ impl Modelling for Occt {
         let plan = |x: crate::build::ExtrusionPlan<'_>| crate::smlib_sweeps::extrusion_curves(plane, &x.pieces, x.from).map(|c| (c, x.distance));
         let plans = match sides {
             ExtrudeSides::AsDrawn => crate::build::extrusion_plans(plane, regions, start, end, None, plan),
-            ExtrudeSides::Whole(f) => crate::build::extrusion_plans(plane, regions, start, end, Some(&|s, t| f(s, t).then_some(1)), plan),
+            ExtrudeSides::Whole(f) => {
+                crate::build::extrusion_plans(plane, regions, start, end, Some(&|s, t| f(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)), plan)
+            }
             ExtrudeSides::WholeWithKnots(f) => crate::build::extrusion_plans(plane, regions, start, end, Some(f), plan),
         }
         .map_err(refused)?;
@@ -259,9 +261,14 @@ impl Modelling for Occt {
             matches!(sides, RevolveSides::JoinArcs | RevolveSides::JoinArcsAndFreeForm(_) | RevolveSides::JoinArcsAndFreeFormWithKnots(_));
         let plans = match sides {
             RevolveSides::AsDrawn | RevolveSides::JoinArcs => crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, None),
-            RevolveSides::JoinFreeForm(f) | RevolveSides::JoinArcsAndFreeForm(f) => {
-                crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, Some(&|s, t| f(s, t).then_some(1)))
-            }
+            RevolveSides::JoinFreeForm(f) | RevolveSides::JoinArcsAndFreeForm(f) => crate::build::revolution_plans_of(
+                plane,
+                regions,
+                axis.origin,
+                axis.dir,
+                angle,
+                Some(&|s, t| f(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)),
+            ),
             RevolveSides::JoinFreeFormWithKnots(f) | RevolveSides::JoinArcsAndFreeFormWithKnots(f) => {
                 crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, Some(f))
             }
@@ -340,7 +347,14 @@ impl Modelling for Occt {
         self.chamfer(body, edges, distance)
     }
 
-    fn chamfer_sides_carrying_face(&self, _body: &Shape, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<Shape, BackendError> {
+    fn chamfer_sides_carrying_face(
+        &self,
+        _body: &Shape,
+        _edges: &[Vec3],
+        _d1: f64,
+        _side: ChamferSide,
+        _first: impl Into<solidcraft_kernel_api::FirstFace>,
+    ) -> Result<Shape, BackendError> {
         unsupported("a chamfer")
     }
 

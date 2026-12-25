@@ -26,7 +26,7 @@ use solidcore::kernel::{Kernel, Tolerances};
 use solidcore::primitive::api_trim_ops::{create_planar_faces, create_planar_faces_with_edges};
 use solidcore::primitive::primitive_creation::Boolean2d;
 use solidcore::prism::{
-    bridge, extrude, fill, measure, profile as kp, reach, read, section, sheet,
+    bridge, extrude, fill, measure, profile as kp, reach, read, section, section_measure, sheet,
 };
 use solidcore::topology::EdgeId;
 use solidcore::Brep;
@@ -911,6 +911,45 @@ pub fn extrude_planar_regions(
     )
 }
 
+/// The solid of the kernel's `region` in `frame`'s coordinates between the levels `[lo, hi]`
+/// ([`extrude::extrude_region`]).
+///
+/// # Errors
+/// The kernel's errors from the extrusion; [`Error::Empty`], [`Error::NotSolid`].
+pub(crate) fn extrude_in_frame(
+    frame: &Frame,
+    region: &kp::Region2,
+    [lo, hi]: [f64; 2],
+) -> Result<Body> {
+    let made = run("extrude_in_frame", |k| {
+        let b = extrude::extrude_region(k, frame, region, lo, hi)?;
+        Ok(Out(finish(k, b, Expect::SOLID)?))
+    })?;
+    made.0.map(Body::new)
+}
+
+/// [`extrude_in_frame`] of the record's `region` on `plane`, as it is: it is one simple region
+/// already, so it is not united or read back first.
+///
+/// # Errors
+/// As [`extrude_in_frame`].
+pub(crate) fn extrude_section(plane: &Plane, region: &Region2, levels: [f64; 2]) -> Result<Body> {
+    extrude_in_frame(&convert::plane(plane), &convert::region2(region), levels)
+}
+
+/// The region that `region`, without holes, passes through as it turns counter-clockwise by
+/// `angle` about its plane's origin ([`solidcore::sweep::swept_volume::turned::outline`]);
+/// `None` where the kernel does not show its outline.
+pub(crate) fn outline_turned(region: &Region2, angle: f64, tolerance: f64) -> Option<Region2> {
+    let mut turned = convert::region2(region);
+    turned.outer.segs = solidcore::sweep::swept_volume::turned::outline(
+        &turned.outer.segs,
+        angle,
+        tolerance.max(EXTRUDE_TOLERANCE),
+    )?;
+    Some(convert::record_region2(&turned))
+}
+
 /// A uniform prism along a plane's normal, as [`prism_section`] proves it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrismSection {
@@ -936,13 +975,30 @@ impl Answer for PrismSection {}
 pub fn prism_section(body: &Body, plane: &Plane) -> Result<Option<PrismSection>> {
     let f = convert::plane(plane);
     let s = read_body("prism_section", body, |k, b| Ok(measure::section(k, b, &f)))?;
-    Ok(s.map(|s| PrismSection {
+    Ok(s.as_ref().map(record_section))
+}
+
+/// [`prism_section`], a drawn profile's arcs extruded read as walls too
+/// ([`measure::section_extruded`]).
+///
+/// # Errors
+/// Those of the session.
+pub(crate) fn prism_section_extruded(body: &Body, plane: &Plane) -> Result<Option<PrismSection>> {
+    let f = convert::plane(plane);
+    let s = read_body("prism_section_extruded", body, |k, b| {
+        Ok(measure::section_extruded(k, b, &f))
+    })?;
+    Ok(s.as_ref().map(record_section))
+}
+
+fn record_section(s: &measure::PrismSection) -> PrismSection {
+    PrismSection {
         lo: s.lo,
         hi: s.hi,
         region: convert::record_region2(&s.region),
         tolerance: s.tolerance,
         volume: s.volume,
-    }))
+    }
 }
 
 /// Whether `a` and `b` are proved the same uniform prism ([`measure::equivalent`]): `None` when
@@ -1119,6 +1175,14 @@ pub fn region_reach_lower_projected(
 #[must_use]
 pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
     convert::region2(region).extent_along(convert::vec2(d), eps)
+}
+
+/// How far `region` reaches behind the point `p` against the unit `d`: `d · p` less its least
+/// coordinate along `d` ([`region_extent_along`], within `eps`; [`kp::Region2::reach_behind`]).
+/// `None` where [`region_extent_along`] is, or for a `p` that is not finite.
+#[must_use]
+pub fn region_reach_behind(region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64> {
+    convert::region2(region).reach_behind(convert::vec2(p), convert::vec2(d), eps)
 }
 
 /// Where a point lies against a planar region ([`region_place`]).
@@ -1605,6 +1669,7 @@ pub struct PlanarFaceOn {
 }
 
 impl Answer for Vec<PlanarFaceOn> {}
+impl Answer for Vec<SectionRegion> {}
 impl Answer for Vec<Region2> {}
 
 /// Every planar face of `body` lying in `plane` (every vertex within `tolerance` of it), with its
@@ -1756,6 +1821,56 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     })
 }
 
+/// One region of a body's section, measured ([`section_measure`]): each value with the bound the
+/// kernel proves on its measuring of the region as [`plane_section_regions`] reads it. A section
+/// curve within the tolerance of a line is read as that line, and what that moves is in no bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SectionRegion {
+    /// Its area, its holes taken away.
+    pub area: f64,
+    /// The bound on [`SectionRegion::area`].
+    pub area_bound: f64,
+    /// The length of its loops, the outer one and every hole's.
+    pub perimeter: f64,
+    /// The bound on [`SectionRegion::perimeter`].
+    pub perimeter_bound: f64,
+    /// Its centroid, in the world.
+    pub centroid: Vec3,
+    /// How far from [`SectionRegion::centroid`] the exact centroid may lie in the plane, before the
+    /// rounding of placing it in the world, which grows with the plane's distance from the origin.
+    pub centroid_bound: f64,
+    /// How many holes it has.
+    pub holes: usize,
+}
+
+/// `body`'s section by `plane`, each region's area, perimeter and centroid measured on its exact
+/// boundary ([`section_measure::section_measure`]), in [`plane_section_regions`]'s order; none
+/// where the plane does not cut the body. Nothing is changed.
+///
+/// # Errors
+/// Those of [`plane_section_regions`]; the kernel's refusal for a region it does not measure.
+pub fn section_measure(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<SectionRegion>> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let frame = convert::plane(plane);
+    read_body("section_measure", body, |k, b| {
+        let regions = section_measure::section_measure(k, b, &frame, tolerance)?;
+        Ok(regions
+            .iter()
+            .map(|r| SectionRegion {
+                area: r.measure.area.value,
+                area_bound: r.measure.area.bound,
+                perimeter: r.measure.perimeter.value,
+                perimeter_bound: r.measure.perimeter.bound,
+                centroid: convert::record_vec3(r.centroid),
+                centroid_bound: r.measure.centroid_bound,
+                holes: r.holes,
+            })
+            .collect::<Vec<_>>())
+    })
+}
+
 /// Whether `a` and `b` share area, by `eps` ([`kp::regions_overlap`]); `None` where that is not
 /// decided.
 #[must_use]
@@ -1814,7 +1929,7 @@ fn groups_of_meeting(boxes: &[cad_geom::Aabb3]) -> Vec<usize> {
 }
 
 /// The root of `i` in the union-find `parent`, halving the path on the way.
-fn root(parent: &mut [usize], mut i: usize) -> usize {
+pub(crate) fn root(parent: &mut [usize], mut i: usize) -> usize {
     while let Some(&p) = parent.get(i) {
         if p == i {
             break;

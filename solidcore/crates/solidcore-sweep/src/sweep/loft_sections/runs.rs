@@ -707,7 +707,11 @@ pub fn joined_profile_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<Weighted
 
 /// Like [`joined_profile_pieces`], keeping at least `min_joint_mults[j]` copies of the interior
 /// knot between `pieces[j]` and `pieces[j + 1]`. An empty `min_joint_mults` imposes no per-joint
-/// floor (identical to [`joined_profile_pieces`]).
+/// floor (identical to [`joined_profile_pieces`]). With floors given, a profile that is
+/// straight over some of its pieces and curved over others keeps every joint knot: the wall over
+/// a straight piece is a plane's part, a plane it is combined with meets it over that part and no
+/// farther, and the solves that find where it parts from the plane need the wall divided at its
+/// joints (a side that runs flush with a box, dips into it and runs flush again).
 ///
 /// # Errors
 /// Those of [`joined_pieces`], or [`SolidError::InvalidInput`] if `min_joint_mults` is non-empty
@@ -752,6 +756,20 @@ pub fn joined_profile_pieces_with_mults(
         }
         required_mults.push((t_j, min_m));
     }
+    let coord_scale = joined
+        .points
+        .iter()
+        .fold(0.0_f64, |m, q| {
+            m.max(q[0].abs()).max(q[1].abs()).max(q[2].abs())
+        })
+        .max(f64::MIN_POSITIVE);
+    let tol = ((REMOVAL + 256.0 * joined.degree as f64) * f64::EPSILON * coord_scale).min(1e-7);
+    if !min_joint_mults.is_empty() {
+        let straight = pieces.iter().filter(|(_, q)| is_straight(q, tol)).count();
+        if straight > 0 && straight < pieces.len() {
+            return Ok(joined);
+        }
+    }
     let polynomial = joined.points.iter().all(|q| q[3] == 1.0);
     let cpts: Vec<CPoint> = joined
         .points
@@ -767,14 +785,6 @@ pub fn joined_profile_pieces_with_mults(
     let Ok(curve) = NCurve::new(cpts, joined.degree, joined.knots.clone()) else {
         return Ok(joined);
     };
-    let coord_scale = joined
-        .points
-        .iter()
-        .fold(0.0_f64, |m, q| {
-            m.max(q[0].abs()).max(q[1].abs()).max(q[2].abs())
-        })
-        .max(f64::MIN_POSITIVE);
-    let tol = ((REMOVAL + 256.0 * joined.degree as f64) * f64::EPSILON * coord_scale).min(1e-7);
     // Endpoint closure scales with the polygon's translation-invariant span (`extent`), with an
     // IEEE-754 rounding floor (`REMOVAL * EPSILON * coord_scale`) for closed curves far from the
     // origin so translating an open profile never misclassifies it as closed.
@@ -821,6 +831,22 @@ pub fn joined_profile_pieces_with_mults(
         knots: reduced.knots().to_vec(),
         points,
     })
+}
+
+/// Whether a Bézier piece (its points with their weights) is a straight line: every control point
+/// within `tol` of the line through its ends. A piece whose ends are within `tol` of each other
+/// is none.
+fn is_straight(points: &[[f64; 4]], tol: f64) -> bool {
+    let at = |q: &[f64; 4]| Vec3::new(q[0], q[1], q[2]);
+    let (Some(a), Some(b)) = (points.first().map(at), points.last().map(at)) else {
+        return false;
+    };
+    let along = b - a;
+    let length = along.length();
+    length > tol
+        && points
+            .iter()
+            .all(|q| (at(q) - a).cross(along).length() <= tol * length)
 }
 
 /// Whether `curve`'s Euclidean control polygon has a > 170 degree fold-back as judged by
@@ -3062,6 +3088,57 @@ mod tests {
         let curve_shifted =
             NCurve::new(cpts_shifted, smooth_shifted.degree, smooth_shifted.knots).unwrap();
         assert!(!polygon_folds(&curve_shifted, false).unwrap());
+    }
+
+    /// #32052: a cubic spline whose middle span is straight keeps every knot at that span's two
+    /// ends, where a wall over it turns from a plane into a curved face; between two curved
+    /// spans, and between two straight ones, the joint is thinned.
+    #[test]
+    fn a_profile_with_a_straight_piece_keeps_every_joint() {
+        // C2 at both joints: y is a (|x| - 1)^3 past x = -1 and x = 1 and 0 between
+        let side = |s: f64| -> Vec<[f64; 4]> {
+            [(1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (4.0, 27.0)]
+                .iter()
+                .map(|&(x, y)| [s * x, y, 0.0, 1.0])
+                .collect()
+        };
+        let mut left = side(-1.0);
+        left.reverse();
+        let right = side(1.0);
+        let line =
+            |x: [f64; 4]| -> Vec<[f64; 4]> { x.iter().map(|&x| [x, 0.0, 0.0, 1.0]).collect() };
+        let third = 1.0 / 3.0;
+        let middle = line([-1.0, -third, third, 1.0]);
+        let count = |c: &WeightedCurve| {
+            let mut inner = c.knots[4..c.knots.len() - 4].to_vec();
+            let all = inner.len();
+            inner.dedup();
+            (inner.len(), all)
+        };
+        let whole = [&left, &middle, &right].map(|p| (3, p.as_slice()));
+        let c = joined_profile_pieces_with_mults(&whole, &[1, 1]).unwrap();
+        assert_eq!(count(&c), (2, 6), "{:?}", c.knots);
+        // and the joint between two halves of the curved piece on the right, which alone goes
+        let mid =
+            |a: [f64; 4], b: [f64; 4]| -> [f64; 4] { std::array::from_fn(|i| 0.5 * (a[i] + b[i])) };
+        let [a, b, c, d] = [right[0], right[1], right[2], right[3]];
+        let (ab, bc, cd) = (mid(a, b), mid(b, c), mid(c, d));
+        let (abc, bcd) = (mid(ab, bc), mid(bc, cd));
+        let at = mid(abc, bcd);
+        let (near, far) = (vec![a, ab, abc, at], vec![at, bcd, cd, d]);
+        let four = [&left, &middle, &near, &far].map(|p| (3, p.as_slice()));
+        let c = joined_profile_pieces_with_mults(&four, &[1, 1, 1]).unwrap();
+        assert_eq!(count(&c), (3, 9), "{:?}", c.knots);
+        let curved = [&near, &far].map(|p| (3, p.as_slice()));
+        let c = joined_profile_pieces_with_mults(&curved, &[1]).unwrap();
+        assert_eq!(count(&c), (1, 1), "{:?}", c.knots);
+        let halves = [
+            line([-1.0, -2.0 * third, -third, 0.0]),
+            line([0.0, third, 2.0 * third, 1.0]),
+        ];
+        let straight = [&halves[0], &halves[1]].map(|p| (3, p.as_slice()));
+        let c = joined_profile_pieces_with_mults(&straight, &[1]).unwrap();
+        assert_eq!(count(&c), (1, 1), "{:?}", c.knots);
     }
 
     #[test]

@@ -1,12 +1,13 @@
 //! Booleans with helical tools: faceted (modelled threads), and B-rep cuts by screw sweeps.
 
 use cad_geom::det::DetMath;
+use cad_geom::helix_mesh::sweep_helix_mesh;
 use std::f64::consts::PI;
 
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::MeshGeom;
 
-use crate::{BoolOp, cylinder, faceted_boolean, sweep_helix_mesh};
+use crate::{BoolOp, cylinder, faceted_boolean};
 
 /// A trapezoid groove screwed into a shaft: the result is closed, and the volume removed is
 /// the section's 2π∫r dA per turn over the turns inside the shaft.

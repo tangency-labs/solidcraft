@@ -523,6 +523,27 @@ fn a_trim_goes_back_onto_its_edges_record_interval() {
     );
 }
 
+/// A trim whose ends are inside its edge's by less than the scaled zero covers its edge in the
+/// record; one that stops farther in keeps its own ends, for the reader to refuse.
+#[test]
+fn a_trim_a_hair_short_of_its_edge_covers_it() {
+    let k = k();
+    let ends = |short: f64| {
+        let trim = Record2::Spline {
+            knots: vec![short, short, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [0.0, 1.0]],
+        };
+        let own = Extent1d::from_raw(short, 1.0);
+        let t = uv_trim(&trim, &own, [1.0, 1.0]).unwrap();
+        let edge = Extent1d::from_raw(0.0, 1.0 + short);
+        let made = record_trim(&k, &t, &edge, [0.0, 1.0 + short], [1.0, 1.0]).unwrap();
+        made.interval().unwrap()
+    };
+    let hair = 32.0 * f64::EPSILON;
+    assert_eq!(ends(hair), [0.0, 1.0 + hair]);
+    assert_eq!(ends(1e-9), [1e-9, 1.0]);
+}
+
 /// The unit circle about the origin of `frame([0, 0, 0])`, as the rational form of
 /// `((1 - s²), 2 s, 0) / (1 + s²)` with `s(t) = (t - a)²` over [0, 1]: degree 4 in t, its
 /// Bernstein coefficients from the power ones. `s` runs back from `a²` to 0 on [0, a]
@@ -812,7 +833,10 @@ fn a_flat_arc_about_a_far_centre_is_proved_on_its_circle_and_no_further() {
 /// A spline whose last span is shorter than the scaled zero of its end knots: the kernel's
 /// knot fix-up makes its knots one (knot 1 three times at degree 1, `u_2 = u_4`), and the
 /// record of it, as an edge curve and as a trim, leaves out the control point that bears on
-/// no parameter, so no knot repeats more than degree + 1 times (WR-23969).
+/// no parameter, so no knot repeats more than degree + 1 times (WR-23969). The trim left ends at
+/// knot 1, short of its edge's end `1 + d` by less than the scaled zero: its end knots are the
+/// edge's end, so that it covers its edge (a reader that evaluates it over the edge's interval
+/// refuses it otherwise). Its point there is still the one at 1, `d` from where it was.
 #[test]
 fn a_record_leaves_out_a_control_point_of_an_emptied_span() {
     let k = k();
@@ -857,13 +881,13 @@ fn a_record_leaves_out_a_control_point_of_an_emptied_span() {
     assert_eq!(
         record_trim(&k, &kernel_trim, &edge, [0.0, 1.0 + d], [1.0, 1.0]).unwrap(),
         Record2::Spline {
-            knots: vec![0.0, 0.0, 1.0, 1.0],
+            knots: vec![0.0, 0.0, 1.0 + d, 1.0 + d],
             points: vec![[0.0, 0.0], [1.0, 0.0]],
         }
     );
     // a rational trim, its knots mapped from the kernel's interval onto one twice as long and
-    // its points scaled as a plane's: the same point is left out, and the knot 1 it ends on,
-    // no longer the interval's end, maps to 2
+    // its points scaled as a plane's: the same point is left out, and the knot it ends on is the
+    // interval's end, 2 + 2 d
     let rational = Record2::RationalSpline {
         knots: vec![0.0, 0.0, 1.0, 1.0 + d, 1.0 + d],
         homogeneous: vec![[0.0, 0.0, 1.0], [2.0, 0.0, 2.0], [2.0 + 2.0 * d, 0.0, 2.0]],
@@ -879,7 +903,7 @@ fn a_record_leaves_out_a_control_point_of_an_emptied_span() {
     assert_eq!(
         record_trim(&k, &kernel_trim, &edge, [0.0, 2.0 + 2.0 * d], [2.0, 0.5]).unwrap(),
         Record2::RationalSpline {
-            knots: vec![0.0, 0.0, 2.0, 2.0],
+            knots: vec![0.0, 0.0, 2.0 + 2.0 * d, 2.0 + 2.0 * d],
             homogeneous: vec![[0.0, 0.0, 1.0], [4.0, 0.0, 2.0]],
         }
     );

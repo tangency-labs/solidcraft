@@ -77,6 +77,8 @@ pub(crate) struct Rules<'a> {
     /// How far the middle of the triangle with these corners on the surface lies off it, given the
     /// mean of their parameters.
     pub middle_off: &'a dyn Fn([f64; 2], [Vec3; 3]) -> f64,
+    /// Where the surface lies off a side though its middle does not ([`super::cdt::Sag::strays`]).
+    pub strays: super::cdt::Strays<'a>,
 }
 
 /// A point is not added nearer a node than this fraction of the longest side of the triangle it
@@ -417,6 +419,8 @@ pub(crate) fn shape(
         t.sort_unstable();
         t
     };
+    // Whether each side looked at strays between its middle and its ends: its nodes never move.
+    let mut strays: BitsMap<(u32, u32), bool> = BitsMap::default();
     let mut queue: VecDeque<u32> = (0..m.tris.len()).filter_map(|t| u32::try_from(t).ok()).collect();
     while let Some(ti) = queue.pop_front() {
         let Some(&t) = m.tris.get(ti as usize) else { continue };
@@ -439,6 +443,13 @@ pub(crate) fn shape(
                 let [i, j, _] = super::rot3(t, k);
                 let ([pi, pj, _], [ui, uj, _]) = (super::rot3([sa, sb, sc], k), super::rot3([qa, qb, qc], k));
                 !m.kept(key(i, j)) && off([(ui[0] + uj[0]) * 0.5, (ui[1] + uj[1]) * 0.5], (pi + pj) * 0.5) > rules.tol
+            });
+        // A side whose middle is on the surface may still cut across a narrow bump beside it.
+        let sags = sags
+            || (0..3).any(|k| {
+                let [i, j, _] = super::rot3(t, k);
+                let ([pi, pj, _], [ui, uj, _]) = (super::rot3([sa, sb, sc], k), super::rot3([qa, qb, qc], k));
+                !m.kept(key(i, j)) && *strays.entry(key(i, j)).or_insert_with(|| (rules.strays)([ui, uj], [pi, pj]).is_some())
             });
         let sharp = sharpest < rules.min_angle;
         if !(sharp || long || sags) {
