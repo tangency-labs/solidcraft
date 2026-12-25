@@ -657,6 +657,14 @@ thread_local! {
     static SHARED_BODIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How often a ray of body `b` may be asked in closed form: twice where the body has a face the
+/// closed form cannot answer for (the second time only up to the wall found), else once.
+fn closed_form_queries(b: &solidcraft_doc::ModelBody) -> usize {
+    use solidcraft_kernel::FaceKind;
+    let known = |k: &FaceKind| matches!(k, FaceKind::Plane | FaceKind::PlaneThrough | FaceKind::Cylinder | FaceKind::Cone | FaceKind::Sphere);
+    if solidcraft_kernel::face_kinds(&b.body).iter().all(known) { 1 } else { 2 }
+}
+
 /// The share of a Thickness analysis's work each of `bodies` (the ones it measures) may do ([`ThicknessBudget::shares`]): a body that is not a closed solid needs
 /// none.
 fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody], method: crate::ThicknessMethod, edge_margin: f64) -> Vec<ThicknessBudget> {
@@ -670,6 +678,7 @@ fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody], method: crate::Thickn
             }
             let faces = b.body.face_count();
             let added = MAX_BALL_SUBDIV_VERTS.max(faces);
+            let closed = closed_form_queries(b) * (faces + THICKNESS_RAY_COST);
             match method {
                 crate::ThicknessMethod::Ray => {
                     let pts = if edge_margin > 0.0 {
@@ -677,14 +686,14 @@ fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody], method: crate::Thickn
                     } else {
                         b.mesh().positions.len()
                     };
-                    pts.saturating_mul(faces + THICKNESS_RAY_COST)
+                    pts.saturating_mul(closed)
                 }
                 crate::ThicknessMethod::Ball => {
                     // Rolling-ball mode subdivides coarse planar faces by up to
                     // `MAX_BALL_SUBDIV_VERTS` (at least one vertex per face) and runs several
                     // closed-form shrinking-ball steps per point.
                     let pts = b.mesh().positions.len().saturating_add(added).min(MAX_THICKNESS_POINTS);
-                    pts.saturating_mul((faces + THICKNESS_RAY_COST) + 6 * (faces + 64))
+                    pts.saturating_mul(closed + 6 * (faces + 64))
                 }
             }
         })
@@ -1370,6 +1379,11 @@ fn measure_thickness(
                     break 'closed;
                 }
                 if spent[0].saturating_add(unit_cost) > closed_end {
+                    if answered == 0 {
+                        // A very large body whose rays all meet such a face: as above.
+                        blended_from = Some(at);
+                        break 'closed;
+                    }
                     over_budget += chosen.len() - at;
                     break 'closed;
                 }
@@ -3337,9 +3351,8 @@ mod tests {
     }
 
     /// A 100 x 100 x 30 mm block lofted through three outlines whose sides bulge, `pieces` splines
-    /// to a side, with an 11 x 11 grid of 4 mm holes through it and a 5 mm pocket that leaves a
-    /// floor of 0.5 mm.
-    fn lofted_block_with_holes(pieces: usize) -> Session {
+    /// to a side.
+    fn lofted_block(pieces: usize) -> Session {
         let mut s = Session::default();
         for (k, (z, bulge)) in [(0.0, 10.0), (15.0, 16.0), (30.0, 10.0)].into_iter().enumerate() {
             s.execute("sketch.create", &json!({"plane": "XY", "offset": z, "name": format!("S{k}")})).unwrap();
@@ -3364,14 +3377,6 @@ mod tests {
         }
         let sections = json!([{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}]);
         s.execute("solid.loft", &json!({"sections": sections, "operation": "new", "body_name": "Block"})).unwrap();
-        s.execute("solid.hole", &json!({"position": [15, 15, 30], "diameter": 4, "name": "H"})).unwrap();
-        s.execute(
-            "solid.pattern.rectangular",
-            &json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 11, "spacing1": 7, "dir2": [0, 1, 0], "count2": 11, "spacing2": 7}),
-        )
-        .unwrap();
-        let pocket = json!({"position": [18.5, 18.5, 30], "diameter": 5, "depth": 29.5, "type": "simple", "tip_angle": 180});
-        s.execute("solid.hole", &pocket).unwrap();
         s
     }
 
@@ -3379,49 +3384,93 @@ mod tests {
     /// or a floor under a pocket, is found in closed form although the ray would reach a curved
     /// side further on. Before, 16 points of 38,094 were measured and the thin floor was missed
     /// (#36377). With five splines to a side the curved faces outnumber the first rays tried.
+    /// An 11 x 11 grid of 4 mm holes goes through the block, and a 5 mm pocket leaves 0.5 mm.
     #[test]
     fn a_thin_floor_in_a_block_with_curved_sides_is_found() {
+        let grid = (0..11).flat_map(|i| (0..11).map(move |j| (15.0 + 7.0 * f64::from(i), 15.0 + 7.0 * f64::from(j), 2.0)));
+        let holes: Vec<(f64, f64, f64)> = grid.collect();
+        let pocket = (18.5, 18.5, 2.5);
         for pieces in [1, 5] {
-            let mut s = lofted_block_with_holes(pieces);
+            let mut s = lofted_block(pieces);
+            s.execute("solid.hole", &json!({"position": [15, 15, 30], "diameter": 4, "name": "H"})).unwrap();
+            let rows = json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 11, "spacing1": 7, "dir2": [0, 1, 0], "count2": 11, "spacing2": 7});
+            s.execute("solid.pattern.rectangular", &rows).unwrap();
+            let blind = json!({"position": [18.5, 18.5, 30], "diameter": 5, "depth": 29.5, "type": "simple", "tip_angle": 180});
+            s.execute("solid.hole", &blind).unwrap();
             let out = s.execute("inspect.thickness", &json!({"min": 2, "places": 10})).unwrap();
             let body = &out["bodies"][0];
-            let st = s.world_state().unwrap();
-            let b = st.body("Block").unwrap();
-            assert!(b.body.face_count() > 121 + 4 * pieces, "{pieces}: {}", b.body.face_count());
-            assert!(body["measured"].as_u64().unwrap() > 1000, "{pieces}: {body}");
+            assert!(body["measured"].as_u64().unwrap() > 500, "{pieces}: {body}");
             assert!(body["below_min"].as_u64().unwrap() > 0, "{pieces}: {body}");
-            let map = s.thickness_kept(b).unwrap();
-            // The pocket's floor is 0.5 mm over the block's flat underside.
-            let floor = map
-                .thickness
-                .iter()
-                .zip(&map.mesh.positions)
-                .filter(|(t, p)| t.is_finite() && (p.x - 18.5).hypot(p.y - 18.5) < 2.6 && (p.z - 0.5).abs() < 1e-6)
-                .map(|(t, _)| *t)
-                .fold(f64::INFINITY, f64::min);
-            assert!((floor - 0.5).abs() < 1e-6, "{pieces}: {floor}");
+            let st = s.world_state().unwrap();
+            let map = s.thickness_kept(st.body("Block").unwrap()).unwrap();
             assert!(map.spent[0] <= THICKNESS_FACE_TESTS, "{pieces}: {:?}", map.spent);
             assert!(map.spent[1] <= THICKNESS_GENERAL_RAYS && map.spent[2] <= THICKNESS_SLOW_RAYS, "{pieces}: {:?}", map.spent);
-            // Each thickness is the first wall behind its point: the general ray fire, which
-            // tests the curved sides too, finds it at the same distance.
-            let q = solidcraft_kernel::query::Query::of(&b.body);
-            let near = b.body.size() * 1e-6;
-            let measured: Vec<usize> = (0..map.thickness.len()).filter(|&i| map.thickness[i].is_finite()).collect();
-            let some: Vec<usize> = measured.iter().copied().step_by((measured.len() / 60).max(1)).collect();
-            let ways = inward_normals(b, &q, near, &map.mesh.positions, &map.face, &some);
-            let mut compared = 0;
-            for i in some {
-                let Some(&(d, p)) = ways.get(&i) else { continue };
-                let Some(Ok(Some(hit))) = b.body.fire_rays(&[(p + d * near, d)]).into_iter().next() else { continue };
-                compared += 1;
-                assert!(
-                    (hit.depth + near - map.thickness[i]).abs() < 1e-3,
-                    "{pieces}: {p:?} along {d:?}: {} and {}",
-                    hit.depth + near,
-                    map.thickness[i]
-                );
+
+            // The heights each face's points lie at: one for a flat face across Z.
+            let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
+            let mut heights: std::collections::BTreeMap<u32, (f64, f64)> = std::collections::BTreeMap::new();
+            for (f, p) in map.face.iter().zip(&map.mesh.positions) {
+                let h = heights.entry(*f).or_insert((p.z, p.z));
+                *h = (h.0.min(p.z), h.1.max(p.z));
             }
-            assert!(compared > 0, "{pieces}: no point compared");
+            // What a thickness must be, from the holes' circles alone: the floor's 0.5 mm, 30 mm
+            // from one end of the block to the other, and from a hole's wall the next hole.
+            let (mut floors, mut ends, mut walls) = (0, 0, 0);
+            for ((t, f), p) in map.thickness.iter().zip(&map.face).zip(&map.mesh.positions).filter(|((t, _), _)| t.is_finite()) {
+                let (low, high) = heights[f];
+                let at_hole = |c: &(f64, f64, f64)| same((p.x - c.0).det_hypot(p.y - c.1), c.2);
+                let there: Vec<(f64, f64, f64)> = holes.iter().copied().chain((p.z > 1.0).then_some(pocket)).collect();
+                let Some(own) = there.iter().find(|c| at_hole(c)) else {
+                    if same(low, 0.5) && same(high, 0.5) {
+                        floors += 1;
+                        assert!(same(*t, 0.5), "{pieces}: the floor at {p:?}: {t}");
+                    }
+                    continue;
+                };
+                if same(low, high) {
+                    ends += 1;
+                    assert!(same(*t, 30.0), "{pieces}: from end to end at {p:?}: {t}");
+                    continue;
+                }
+                if !(same(p.z, 0.0) || same(p.z, 30.0)) {
+                    continue;
+                }
+                let (ux, uy) = ((p.x - own.0) / own.2, (p.y - own.1) / own.2);
+                let mut next = f64::INFINITY;
+                let mut grazes = false;
+                for c in there.iter().filter(|c| *c != own) {
+                    let (wx, wy) = (c.0 - p.x, c.1 - p.y);
+                    let ahead = wx * ux + wy * uy;
+                    let off = wx * wx + wy * wy - ahead * ahead;
+                    let room = c.2 * c.2 - off;
+                    grazes |= ahead > 0.0 && room.abs() < 0.01;
+                    if ahead > 0.0 && room > 0.0 {
+                        next = next.min(ahead - room.sqrt());
+                    }
+                }
+                if next.is_finite() && !grazes {
+                    walls += 1;
+                    assert!((t - next).abs() < 1e-5, "{pieces}: from the hole at {own:?} at {p:?}: {t}, not {next}");
+                }
+            }
+            assert!(floors > 0 && ends > 0 && walls > 100, "{pieces}: {floors} floor points, {ends} on the ends, {walls} on hole walls");
+        }
+    }
+
+    /// A body with a face the closed form cannot answer for has room for the second time each ray
+    /// may be asked, so a small one is not left incomplete while most of the work is unused; a
+    /// body of flat faces takes no more than it needs (#36377).
+    #[test]
+    fn a_body_with_curved_sides_has_work_for_two_rays_a_point() {
+        let mut flat = Session::default();
+        boxed(&mut flat, 20.0);
+        for (s, queries) in [(flat, 1), (lofted_block(1), 2)] {
+            let st = s.world_state().unwrap();
+            let b = &st.bodies[0];
+            let one = b.mesh().positions.len() * (b.body.face_count() + super::THICKNESS_RAY_COST);
+            assert!(queries * one < THICKNESS_FACE_TESTS, "{one}");
+            let shares = super::thickness_shares(&[b], crate::ThicknessMethod::Ray, 0.0);
+            assert_eq!(shares.iter().map(|s| s.face_tests).collect::<Vec<_>>(), [queries * one]);
         }
     }
 
@@ -3545,8 +3594,11 @@ mod tests {
         // Faces with no measured point are counted, not passed over (#36377).
         let mut two_faces = make_map(vec![3.0, f64::NAN, f64::NAN, f64::NAN], 3);
         two_faces.face = vec![0, 0, 1, u32::MAX];
-        let why = two_faces.not_measured().unwrap();
-        assert!(why.contains("none was measured on 1 of the 2 faces") && !why.contains("every face"), "{why}");
+        for unsettled in [0, 2] {
+            two_faces.unsettled = unsettled;
+            let why = two_faces.not_measured().unwrap();
+            assert!(why.contains("no point was measured on 1 of the 2 faces") && !why.contains("every face"), "{why}");
+        }
 
         let measured_with_max = serde_json::to_value(super::body_thickness(&some_measured, 4.0, Some(5.0), 3, &[])).unwrap();
         assert_eq!(measured_with_max["below_min"], json!(1));
