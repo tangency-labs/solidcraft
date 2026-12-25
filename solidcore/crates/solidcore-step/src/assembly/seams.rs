@@ -4043,8 +4043,8 @@ impl Assembly<'_> {
         }
     }
 
-    /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]), those in `stay` where they are; `None`
-    /// when they are, or no angle tried is within reach of all of them.
+    /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]), those in
+    /// `stay` where they are; `None` when no angle tried is within reach of all of them.
     fn seats_at_one_angle(&self, run: &[(usize, [u32; 2])], stay: &HashSet<u32>) -> R<Option<BTreeMap<u32, Vec3>>> {
         let mut kept = BTreeMap::new();
         for v in run.iter().flat_map(|(_, ends)| ends).filter(|v| stay.contains(v)) {
