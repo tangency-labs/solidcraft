@@ -112,6 +112,8 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     };
     app.easyprint.busy.store(false, Ordering::SeqCst);
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    // This upload's, also when it failed: the next one may come from a command that sets none.
+    let (threads, unread) = std::mem::take(&mut app.easyprint.threads);
     match answer {
         Ok(url) => {
             #[cfg(test)]
@@ -119,7 +121,6 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
                 app.easyprint.opened = Some(url.clone());
             }
             ctx.open_url(egui::OpenUrl::new_tab(url));
-            let (threads, unread) = std::mem::take(&mut app.easyprint.threads);
             let line = format!("{}{threads}", tr!("ui.easyprint_opened"));
             if unread { app.set_localized_status_sticky(line) } else { app.set_localized_status(line, false) }
         }
@@ -250,7 +251,7 @@ mod tests {
         request(&mut h.app, json!({"bodies": ["Pipe"], "model_threads": "all", "thread_clearance": 0.2}));
         assert!(opened(&mut h).is_some());
         let (text, stays) = status(&h);
-        assert!(stays && text.contains("Threads modeled in the file: 1\nTaper is written at its own size"), "{text}");
+        assert!(stays && text.contains("Threads of the design modeled for the file: 1\nTaper is written at its own size"), "{text}");
         // The next model, without a choice of threads, says nothing of them.
         request(&mut h.app, json!({"bodies": ["Body1"]}));
         assert!(opened(&mut h).is_some());
@@ -269,6 +270,24 @@ mod tests {
         request(&mut h.app, json!({"bodies": ["Body1"]}));
         h.frames(2);
         assert!(status(&h).0.contains("HTTP 500"));
+    }
+
+    /// #24613: what an upload that failed said of its threads is not said of the next one, also when
+    /// that is started by the command and not by the menu.
+    #[test]
+    fn a_failed_upload_leaves_no_word_of_its_threads_for_the_next() {
+        let (mut h, _) = harness(Err("EasyPrint answered HTTP 500".into()));
+        h.app.preferences.easyprint_consent = true;
+        h.app.run("solid.cylinder", json!({"base": [30, 0, 0], "radius": 3, "height": 16, "body_name": "Stud", "operation": "new"})).unwrap();
+        h.app.run("solid.thread", json!({"face": [33, 0, 8], "designation": "M6", "length": 10, "from": [33, 0, 0], "name": "Thread"})).unwrap();
+        request(&mut h.app, json!({"bodies": ["Stud"], "model_threads": "all"}));
+        assert!(status(&h).0.contains("Threads"), "{:?}", status(&h));
+        assert_eq!(opened(&mut h), None);
+        h.app.services.easyprint_upload = Some(Arc::new(|_, _, done| done.send(Ok("https://www.printables.com/slice?f=2".into())).unwrap()));
+        install(&mut h.app);
+        h.app.run("file.open_in_easyprint", json!({"bodies": ["Body1"], "consent": true})).unwrap();
+        assert!(opened(&mut h).is_some());
+        assert!(!status(&h).0.contains("Threads"), "{:?}", status(&h));
     }
 
     #[test]

@@ -1082,8 +1082,8 @@ fn save(app: &mut SolveApp, params: Value, path: &str) {
     let _ = crate::file_load::begin_request(app, request);
 }
 
-/// What a reply says of the threads modeled in the file (#24613), for the end of the status line:
-/// how many, then a line for each that went in otherwise than asked for, which must not go unread.
+/// What a reply says of the threads modeled for the file (#24613), for the end of the status line:
+/// how many of the design's, whichever bodies went into the file, then a line for each that went in otherwise than asked for, which must not go unread.
 /// Empty when none were asked for. A body left out has its own words (`skipped`), and what the
 /// export says of its mesh, face by face, is not for the status line.
 pub(crate) fn thread_lines(result: &Value) -> (String, bool) {
@@ -1116,7 +1116,8 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
         None => line,
     };
     match result.get("slicer_error").and_then(Value::as_str) {
-        Some(e) => app.set_status(e.to_string(), true),
+        // The file is written all the same, and may be opened by hand: its threads are named too.
+        Some(e) => app.set_status(format!("{e}{threads}"), true),
         None => match result.get("slicer").and_then(Value::as_str) {
             // A file kept in the user's folder: say where, and skip the hint about the slicer's own folder.
             Some(s) if result.get("copy").and_then(Value::as_bool) == Some(true) => {
@@ -1352,7 +1353,8 @@ fn send_to_app(app: &mut SolveApp, params: Value) {
 fn report_app(app: &mut SolveApp, result: &Value) {
     let path = result.get("path").and_then(Value::as_str).unwrap_or_default();
     if let Some(e) = result.get("app_error").and_then(Value::as_str) {
-        return app.set_status(e.to_string(), true);
+        // As for a slicer that would not start: the file and its threads are there.
+        return app.set_status(format!("{e}{}", thread_lines(result).0), true);
     }
     let Some(name) = result.get("app").and_then(Value::as_str) else { return };
     // What was started, with its real values.
@@ -2162,7 +2164,7 @@ mod tests {
         h.frames(3);
         h.settle();
         let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert!(status.ends_with("Threads modeled in the file: 1"), "{status}");
+        assert!(status.ends_with("Threads of the design modeled for the file: 1"), "{status}");
         assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &before), "the design is not touched");
         std::fs::create_dir(h.dir.join("direct")).unwrap();
         let direct = h.dir.join("direct").join("stud.stl");
@@ -2207,11 +2209,19 @@ mod tests {
             let sent = json!({"path": "/kept/out.3mf", "slicer": "OrcaSlicer", "copy": kept, "skipped": ["Bad"], "modelled_threads": 4, "warnings": warnings});
             report(&mut h.app, &sent);
             let (status, _, sticky) = h.app.status.clone().unwrap();
-            assert!(status.contains("Threads modeled in the file: 4\nTaper is written at its own size"), "{status}");
+            assert!(status.contains("Threads of the design modeled for the file: 4\nTaper is written at its own size"), "{status}");
             assert!(sticky && !status.contains("skipped: it has no faces") && !status.contains("face 2"), "{status}");
         }
         report(&mut h.app, &json!({"path": "/tmp/out.3mf", "modelled_threads": 4}));
-        assert!(h.app.status.as_ref().is_some_and(|s| !s.2 && s.0.ends_with("Threads modeled in the file: 4")), "{:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_some_and(|s| !s.2 && s.0.ends_with("Threads of the design modeled for the file: 4")), "{:?}", h.app.status);
+        // The slicer or the app would not start, but the file is there to be opened by hand.
+        type Say = fn(&mut SolveApp, &Value);
+        for (key, say) in [("slicer_error", report as Say), ("app_error", report_app as Say)] {
+            say(&mut h.app, &json!({"path": "/tmp/out.3mf", key: "it did not start", "modelled_threads": 4, "warnings": warnings}));
+            let (status, _, error) = h.app.status.clone().unwrap();
+            assert!(error && status.starts_with("it did not start\nThreads of the design"), "{key}: {status}");
+            assert!(status.contains("Taper is written at its own size"), "{key}: {status}");
+        }
     }
 
     #[test]
