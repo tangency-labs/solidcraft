@@ -526,7 +526,9 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 }
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_overflow_round", || {
-                        concave_overflow_round(body, *pick, radius, Beside::Read, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
+                        concave_overflow_round(body, *pick, radius, Beside::Read, |carried| {
+                            crate::blend_smlib::fillet(carried, &[*pick], radius, turn)
+                        })
                     })
                 })
                 .map(|b| (b, Vec::new()))
