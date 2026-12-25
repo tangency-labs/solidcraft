@@ -456,6 +456,37 @@ fn mjcf_writes_collision_shapes() {
     assert_near(&shape.numbers("size"), &[0.005, 0.005, 0.005], "half sizes");
 }
 
+/// MuJoCo refuses a mesh without volume unless its `inertia` is `shell`, a value it knows since
+/// 3.3.0 (#39876). So it is written for a component that is only a flat sheet, tilted or not, and
+/// not for an open tube, a block that is only drawn or one that collides as drawn.
+#[test]
+fn mjcf_marks_only_a_mesh_without_volume_as_a_shell() {
+    let mut s = Session::default();
+    let sketch = |s: &mut Session, name: &str, to: [i32; 2]| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": to}));
+        run(s, "sketch.finish", json!({}));
+    };
+    sketch(&mut s, "Large", [100, 60]);
+    run(&mut s, "surface.patch", json!({"sketch": "Large", "profiles": [0], "body_name": "Flat"}));
+    sketch(&mut s, "Small", [10, 6]);
+    run(&mut s, "surface.patch", json!({"sketch": "Small", "profiles": [0], "body_name": "Tilted"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Tilted"], "axis": [1, 2, 3], "angle": 40}));
+    sketch(&mut s, "Square", [30, 30]);
+    run(&mut s, "surface.extrude", json!({"sketch": "Square", "distance": 20, "body_name": "Tube"}));
+    for (name, z) in [("Drawn", 50), ("Solid", 100)] {
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, z], "operation": "new", "body_name": name}));
+    }
+    for name in ["Flat", "Tilted", "Tube", "Drawn", "Solid"] {
+        run(&mut s, "component.from_bodies", json!({"bodies": [name]}));
+    }
+    run(&mut s, "body.collision", json!({"component": "Drawn", "shape": "box"}));
+    let m = Model::of(&s);
+    let meshes: Vec<(&str, Option<&str>)> = m.all("mesh").map(|e| (e.get("name"), e.attrs.get("inertia").map(String::as_str))).collect();
+    let shell = Some("shell");
+    assert_eq!(meshes, [("t-Flat", shell), ("t-Tilted", shell), ("t-Tube", None), ("t-Drawn", None), ("t-Solid", None)]);
+}
+
 /// A route asked for as a tendon is a spatial tendon through a site at each anchor, each site in
 /// the body of the part its anchor is on. At the pose written and at another, the tendon's length
 /// (its sites' distances, posed as MuJoCo poses the bodies) is the route's polyline through its
