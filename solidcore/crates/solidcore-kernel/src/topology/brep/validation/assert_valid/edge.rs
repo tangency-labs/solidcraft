@@ -273,7 +273,73 @@ pub(crate) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
             faces_tangent_at(k, b, e, interval.max()),
         ],
         bounds_plane: bounds_plane(b, e)?,
+        section_radius: section_radius(b, e)?,
     })
+}
+
+/// Not in the fork (tangency-labs/solidcraft#38974): where the faces of the edge's uses
+/// lie on exactly one plane (unit normal `n`) and one cylinder (radius `R`, unit axis
+/// `a`, semi-angle exactly 0) and the plane crosses the axis (`n . a` not 0), the
+/// smallest radius of curvature of the plane's section of the cylinder: `R |n . a|`.
+///
+/// The section is an ellipse with semi-axes `R` and `R / |n . a|` (a plane at the angle
+/// `θ` to the axis, `|n . a| = |cos θ|`, stretches the circle by `1 / |n . a|` across
+/// the axis), and an ellipse with semi-axes `b <= a_e` has its smallest radius of
+/// curvature `b^2 / a_e` at the ends of its major axis (Goldman, "Curvature formulas for
+/// implicit curves and surfaces", *Computer Aided Geometric Design* 22, 2005, the plane
+/// curve's curvature from its implicit equation), so every arc of the section turns no
+/// tighter than `R^2 / (R / |n . a|) = R |n . a|`. A plane nearly parallel to the axis
+/// gives a long, thin ellipse whose ends turn very tightly: their radius is that small,
+/// and so is the edge's curve there.
+///
+/// `None` for any other set of faces, a cone, a frame whose axes are not finite or of
+/// zero length, and a plane parallel to the axis (`n . a` of 0: two lines, no ends).
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn section_radius(b: &Brep, e: EdgeId) -> Result<Option<f64>> {
+    let mut normal = None;
+    let mut cylinder = None;
+    for &eu in &b.edge(e)?.edgeuses {
+        let Some(f) = eu1::face(b, eu)? else {
+            continue;
+        };
+        match b.face(f)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Plane(plane)) => {
+                let n = plane.is_planar().1;
+                let same = normal.is_some_and(|m: crate::math::Vec3| m.cross(n).length() == 0.0);
+                if normal.is_some() && !same {
+                    return Ok(None);
+                }
+                normal = Some(n);
+            }
+            Some(SurfaceKind::Cone(cone)) if cone.semi_angle_deg() == 0.0 => {
+                let axis = cone.rev().position.z_axis();
+                let radius = cone.base_radius().abs();
+                if cylinder.is_some_and(|(a, r): (crate::math::Vec3, f64)| {
+                    a.cross(axis).length() != 0.0 || r != radius
+                }) {
+                    return Ok(None);
+                }
+                cylinder = Some((axis, radius));
+            }
+            Some(_) => return Ok(None),
+            None => {}
+        }
+    }
+    let (Some(n), Some((a, radius))) = (normal, cylinder) else {
+        return Ok(None);
+    };
+    let (ln, la) = (n.length(), a.length());
+    // (written to accept: a NaN fails)
+    let usable = ln > 0.0 && la > 0.0 && ln.is_finite() && la.is_finite() && radius.is_finite();
+    if !usable {
+        return Ok(None);
+    }
+    let cos = (n.dot(a) / (ln * la)).abs();
+    let rho = radius * cos;
+    Ok((rho > 0.0 && rho.is_finite()).then_some(rho))
 }
 
 /// Whether the edge bounds a planar outline, excluding an edge supported entirely
@@ -385,6 +451,34 @@ fn curve_may_read_edge_ends(c: &Curve) -> bool {
     end_coincident(0, 1) || end_coincident(n, n - 1)
 }
 
+/// Not in the fork (tangency-labs/solidcraft#38974): whether checking `c` can read
+/// [`EdgeEnds::section_radius`] (the `SmBSplineCurve` radius test only).
+fn curve_may_read_section(c: &Curve) -> bool {
+    matches!(c.kind(), CurveKind::BSpline(_))
+}
+
+/// Not in the fork (tangency-labs/solidcraft#38974): the edge's [`EdgeEnds`] for a curve
+/// that cannot read its zero-speed ends ([`curve_may_read_edge_ends`] is `false`), where
+/// the edge has a plane-cylinder section's radius ([`section_radius`]); `None` otherwise.
+/// Without a zero-speed end `is_zero_speed_tangent_end` returns before it reads the faces'
+/// tangency, so that is not evaluated (each end reads `false`, never consulted); the rest
+/// is the edge's own, as [`edge_ends`] builds it.
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn section_ends(b: &Brep, e: EdgeId) -> Result<Option<EdgeEnds>> {
+    let Some(radius) = section_radius(b, e)? else {
+        return Ok(None);
+    };
+    Ok(Some(EdgeEnds {
+        interval: b.edge(e)?.interval,
+        faces_tangent: [Ok(false), Ok(false)],
+        bounds_plane: bounds_plane(b, e)?,
+        section_radius: Some(radius),
+    }))
+}
+
 /// Runs the edge's curve check through [`curve`] on the curve held by the edge.
 fn edge_curve_check(
     k: &Kernel,
@@ -399,13 +493,19 @@ fn edge_curve_check(
         .curve
         .as_ref()
         .is_some_and(curve_may_read_edge_ends);
+    // not in the fork (tangency-labs/solidcraft#38974): a B-spline curve that cannot read
+    // the zero-speed ends still reads a plane-cylinder section's radius
+    let section = match b.edge(e)?.curve.as_ref() {
+        Some(c) if !needs_ends && curve_may_read_section(c) => section_ends(b, e)?,
+        _ => None,
+    };
     let ends = if needs_ends {
         if shared_ends.is_none() {
             *shared_ends = Some(edge_ends(k, b, e)?);
         }
         shared_ends.as_ref()
     } else {
-        None
+        section.as_ref()
     };
     let needs_nurb = b
         .edge(e)?
@@ -1517,10 +1617,19 @@ fn edgeuse(
             Some(e) => Some(edge_ends(k, b, e)?),
             None => None,
         };
+        // not in the fork (tangency-labs/solidcraft#38974): a B-spline trim that cannot read
+        // the zero-speed ends still reads a plane-cylinder section's radius
+        let section = match b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+            Some(c) if !needs_ends && curve_may_read_section(c) => match eu1::edge(b, eu)? {
+                Some(e) => section_ends(b, e)?,
+                None => None,
+            },
+            _ => None,
+        };
         let ends = match eu_edge {
             Some(e) if parent_edge == Some(e) => parent_ends.as_ref(),
             Some(_) => computed_ends.as_ref(),
-            None => None,
+            None => section.as_ref(),
         };
         // not upstream (WR-560): the trim is measured on its face's surface
         // (`GetEdgeuse()->GetFace()->GetSurface()`)
