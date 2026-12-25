@@ -1,1 +1,0 @@
-boolean: the curve two walls cross in beside an edge both bodies share is dropped only where the walls cross there at an angle, so pushing in a face beside a round of varying radius, tangent to it, builds instead of being refused (#39489)
