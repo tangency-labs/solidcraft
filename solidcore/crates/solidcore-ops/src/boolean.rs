@@ -31,7 +31,7 @@ use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
-use solidcore::query::boundary_points::boundary_points;
+use solidcore::query::boundary_points::{beside, boundary_points};
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
@@ -209,7 +209,10 @@ fn operation(op: BooleanOp) -> BooleanOperation {
 /// The first of `points` that shows `result` is not `a` op `b` (`None`: the result is empty), where the
 /// boundary of one of the two goes through the other's material or its void, clear of its boundary.
 /// The result's boundary, its material or its void is known there from the two alone. A point that
-/// does not lie so, or that the kernel cannot place, shows nothing.
+/// does not lie so, or that the kernel cannot place, shows nothing. Nor does one within `clear` of
+/// the other body's boundary, or of the result's where it is to lie on that: where two walls run
+/// closer than the operation places their crossing, it is right there either way. `clear` counts
+/// where it is more than the bodies' own tolerances, so 0 asks for no more than those.
 ///
 /// # Errors
 /// Those of [`Body::locate_points`].
@@ -219,12 +222,15 @@ pub fn refuting_point(
     op: BooleanOp,
     result: Option<&Body>,
     points: &[[f64; 3]],
+    clear: f64,
 ) -> Result<Option<[f64; 3]>> {
     if points.is_empty() {
         return Ok(None);
     }
     let (in_a, in_b) = (a.locate_points(points)?, b.locate_points(points)?);
     let in_result = result.map(|r| r.locate_points(points)).transpose()?;
+    // the points that say it is wrong, by the body whose boundary each has to be clear of
+    let (mut by_a, mut by_b, mut on_result) = (Vec::new(), Vec::new(), Vec::new());
     for (i, point) in points.iter().enumerate() {
         let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
             continue;
@@ -256,10 +262,62 @@ pub fn refuting_point(
             },
         };
         if *found != known {
-            return Ok(Some(*point));
+            let by = if on_a { &mut by_b } else { &mut by_a };
+            by.push((i, *point));
+            if known == PointLocation::OnBoundary {
+                on_result.push((i, *point));
+            }
         }
     }
-    Ok(None)
+    let mut near = std::collections::BTreeSet::new();
+    for (body, at) in [(a, &by_a), (b, &by_b)] {
+        near.extend(not_clear(body, at, clear)?);
+    }
+    if let Some(result) = result {
+        on_result.retain(|(i, _)| !near.contains(i));
+        near.extend(not_clear(result, &on_result, clear)?);
+        on_result.retain(|(i, _)| !near.contains(i));
+        near.extend(between(result, &on_result, clear)?);
+    }
+    let clear_of_all = by_a.iter().chain(&by_b).filter(|(i, _)| !near.contains(i));
+    Ok(clear_of_all.min_by_key(|(i, _)| *i).map(|(_, p)| *p))
+}
+
+/// The numbers of those of `points` that lie within `clear` of `body`'s boundary, or that the
+/// kernel cannot place so.
+fn not_clear(body: &Body, points: &[(usize, [f64; 3])], clear: f64) -> Result<Vec<usize>> {
+    if points.is_empty() || clear <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let at: Vec<_> = points.iter().map(|(_, p)| (*p, clear)).collect();
+    crate::session::read_body("locate_points", body, |k, b| {
+        let placed = locate_points_with_tolerances(k, b, &at);
+        let near = points
+            .iter()
+            .zip(placed)
+            .filter(|(_, l)| !matches!(l, Ok(Located::InRegion { .. })));
+        Ok(near.map(|((i, _), _)| *i).collect::<Vec<usize>>())
+    })
+}
+
+/// The numbers of those of `points` with both material and void of `body` within `clear` of them,
+/// along the axes: its boundary runs there, though the kernel may place the point itself clear of
+/// it (the nearest point of a coil's wall is not always found).
+fn between(body: &Body, points: &[(usize, [f64; 3])], clear: f64) -> Result<Vec<usize>> {
+    if points.is_empty() || clear <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let sides: Vec<_> = points.iter().flat_map(|(_, p)| beside(*p, clear)).collect();
+    let placed = body.locate_points(&sides)?;
+    let both = |at: &[Result<PointLocation>]| {
+        let any = |l: PointLocation| at.iter().any(|p| p.as_ref().is_ok_and(|p| *p == l));
+        any(PointLocation::Inside) && any(PointLocation::Outside)
+    };
+    let placed = points.iter().zip(placed.chunks(6));
+    Ok(placed
+        .filter(|(_, at)| both(at))
+        .map(|((i, _), _)| *i)
+        .collect())
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
@@ -1781,7 +1839,7 @@ mod tests {
         let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
         let (inside, clear) = ([1.0, 0.5, 0.5], [0.0, 0.5, 0.5]);
         let refuted = |op, result: Option<&Body>, points: &[[f64; 3]]| {
-            refuting_point(&a, &b, op, result, points).unwrap()
+            refuting_point(&a, &b, op, result, points, 0.0).unwrap()
         };
         for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
             let right = boolean(a.copy().unwrap(), b.copy().unwrap(), op).unwrap();
@@ -1808,6 +1866,36 @@ mod tests {
             refuted(BooleanOp::Intersect, None, &[[0.7, 0.5, 0.5], [3.0; 3]]),
             None
         );
+    }
+
+    /// #38396: a unit cube less one whose side lies 2e-5 into it, against an answer that leaves that
+    /// sliver. A point on the first's end face is within 1e-3 of the second's side and shows nothing
+    /// there, though it does by the bodies' own tolerances; one deep in the second still does.
+    #[test]
+    fn a_point_beside_the_other_boundary_shows_nothing() {
+        all_fixes();
+        let a = cube([0.0; 3]);
+        let refuted = |b: &Body, clear| {
+            let on = [[1.0, 0.5, 0.5]];
+            refuting_point(&a, b, BooleanOp::Subtract, Some(&a), &on, clear).unwrap()
+        };
+        let (beside, deep) = (cube([1.0 - 2e-5, 0.0, 0.0]), cube([0.5, 0.0, 0.0]));
+        assert_eq!(refuted(&beside, 0.0), Some([1.0, 0.5, 0.5]));
+        assert_eq!(refuted(&beside, 1e-3), None);
+        assert_eq!(refuted(&deep, 1e-3), Some([1.0, 0.5, 0.5]));
+    }
+
+    /// #38396: a point of a cube's side has material and void beside it, one inside has not.
+    #[test]
+    fn a_boundary_runs_between_material_and_void() {
+        all_fixes();
+        let points = [
+            (3, [1.0, 0.5, 0.5]),
+            (5, [0.5, 0.5, 0.5]),
+            (8, [2.0, 0.5, 0.5]),
+        ];
+        assert_eq!(between(&cube([0.0; 3]), &points, 1e-3).unwrap(), [3]);
+        assert_eq!(between(&cube([0.0; 3]), &points, 0.0).unwrap(), [0usize; 0]);
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each

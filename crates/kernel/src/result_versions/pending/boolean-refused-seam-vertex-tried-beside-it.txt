@@ -1,0 +1,1 @@
+boolean: a cut or join refused with an edge's new vertex put on a seam of the other body is done once more with that vertex beside the seam, so walls two tolerances apart cut as in 0.70.0

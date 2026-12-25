@@ -27,6 +27,19 @@ const EDGE_PIECES: u32 = 8;
 /// The points along each parameter direction of a face.
 const FACE_POINTS: u32 = 9;
 
+/// The six points `distance` from a point along the axes, the ones behind it first.
+#[must_use]
+pub const fn beside([x, y, z]: [f64; 3], distance: f64) -> [[f64; 3]; 6] {
+    [
+        [x - distance, y, z],
+        [x, y - distance, z],
+        [x, y, z - distance],
+        [x + distance, y, z],
+        [x, y + distance, z],
+        [x, y, z + distance],
+    ]
+}
+
 /// Points of `b`'s boundary: the middle of each piece its edges are cut into by the faces and the
 /// edges of `against` and by [`EDGE_PIECES`] equal steps, and those of a [`FACE_POINTS`] square grid
 /// over each face's domain that lie inside the face. An edge meets a face or an edge within
