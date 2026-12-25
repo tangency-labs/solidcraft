@@ -31,6 +31,8 @@ fn plain_numbers_step_in_the_unit_they_are_written_in() {
         ("20\"", 10, "21\""),
         ("3 ′", -10, "2 ′"),
         ("12 inch", 100, "22 inch"),
+        ("−5 mm", 10, "-4 mm"),
+        ("–2,5", -10, "-3,5"),
     ] {
         assert_eq!(stepped(text, tenths).as_deref(), Some(want), "{text:?} by {tenths} tenths");
     }
@@ -56,6 +58,7 @@ fn anything_but_a_plain_number_is_left_as_typed() {
         ".",
         "1.2.3",
         "20 mm mm",
+        "10–20 mm",
         "inf",
         "NaN",
     ] {

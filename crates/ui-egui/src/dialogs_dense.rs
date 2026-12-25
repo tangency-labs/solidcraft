@@ -3163,6 +3163,13 @@ mod tests {
     use cad_geom::det::DetMath;
 
     #[test]
+    fn an_angle_with_a_real_minus_steps_like_a_typed_one() {
+        assert_eq!(angle_step("−350 deg", 1, 10.0, Some(360.0)).as_deref(), Some("-340 deg"));
+        assert_eq!(degrees("−350 deg"), degrees("-350 deg"));
+        assert!(degrees("−350 deg").is_some());
+    }
+
+    #[test]
     fn switching_pattern_method_restores_its_angles_and_options() {
         let session = solidcraft_engine::Session::default();
         let mut d = Dialog::new(

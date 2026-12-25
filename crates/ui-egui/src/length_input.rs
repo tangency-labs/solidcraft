@@ -519,6 +519,17 @@ mod tests {
         }
     }
 
+    /// A size stored with a real minus switches between radius and diameter as a number (#40331).
+    #[test]
+    fn a_real_minus_is_halved_and_doubled_like_a_typed_one() {
+        for (typed, pasted) in [("-20 mm", "−20 mm"), ("w - 2 mm", "w − 2 mm")] {
+            for twice in [true, false] {
+                assert_eq!(scaled(pasted, twice), scaled(typed, twice), "{pasted}");
+            }
+        }
+        assert_eq!(scaled("−20 mm", false), "-10 mm");
+    }
+
     #[test]
     fn empty_value_helpers_never_send_blank_text_to_parser() {
         let mm = Document::default();

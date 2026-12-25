@@ -2098,9 +2098,13 @@ fn frame_offsets(m: &[[f64; 2]; 2], texts: [&str; 2], values: [f64; 2]) -> [Valu
     std::array::from_fn(|r| {
         let terms: Vec<String> = (0..2)
             .filter(|&i| m[r][i].abs() > 1e-12 && !plain_zero(texts[i]))
-            .map(
-                |i| if (m[r][i].abs() - 1.0).abs() < 1e-12 { signed_text(texts[i], m[r][i]) } else { format!("{} * ({})", m[r][i], texts[i].trim()) },
-            )
+            .map(|i| {
+                if (m[r][i].abs() - 1.0).abs() < 1e-12 {
+                    signed_text(texts[i], m[r][i])
+                } else {
+                    format!("{} * ({})", m[r][i], typed(texts[i].trim()))
+                }
+            })
             .collect();
         if terms.is_empty() { json!(0.0) } else { json!(terms.join(" + ")) }
     })

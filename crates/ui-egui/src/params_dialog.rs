@@ -3363,6 +3363,35 @@ mod tests {
         escape_closed(&mut h, &before, "10 mm");
     }
 
+    /// #40331: a pasted minus is saved as a typed one in a value, in both layouts of the window; a
+    /// name's, a comment's and a text parameter's characters stay.
+    #[test]
+    fn a_pasted_minus_is_saved_as_typed_in_values_and_kept_in_words() {
+        let mut h = escape_dialog();
+        h.app.run("parameters.add", json!({"name":"label","expression":"Strip","unit":"text"})).unwrap();
+        h.frames(3);
+        let paste = |h: &mut crate::scenario::Harness, handle: &str, text: &str| {
+            h.run(&json!([{"click":{"handle":handle}}, {"key":"A","cmd":true}])).unwrap();
+            h.frame_with(vec![egui::Event::Paste(text.into())]);
+            h.step(&json!({"key":"Enter"})).unwrap();
+            h.frames(3);
+        };
+        paste(&mut h, "param:width", "20 mm − 5 mm");
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, "20 mm - 5 mm");
+        paste(&mut h, "param:label", "STRIP−4");
+        assert_eq!(h.app.session.doc.text_param("label").unwrap().text, "STRIP−4");
+        for name in ["width", "label"] {
+            h.app.run("parameters.favorite", json!({"name":name,"favorite":true})).unwrap();
+        }
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"params:key:toggle"}})).unwrap();
+        h.frames(3);
+        paste(&mut h, "params:key:width", "−7 mm");
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, "-7 mm");
+        paste(&mut h, "params:key:label", "A−B");
+        assert_eq!(h.app.session.doc.text_param("label").unwrap().text, "A−B");
+    }
+
     #[test]
     fn escape_discards_invalid_parameter_expression() {
         let mut h = escape_dialog();

@@ -390,6 +390,7 @@ mod tests {
         // The plane normal to each axis, cutting at that coordinate.
         assert_eq!(p("z=27"), json!({"plane": "XY", "at": 27.0}));
         assert_eq!(p("y=-5.5"), json!({"plane": "XZ", "at": -5.5}));
+        assert_eq!(p("y=−5.5"), p("y=-5.5"));
         assert_eq!(p("X=0"), json!({"plane": "YZ", "at": 0.0}));
         assert_eq!(p("z=27,flip"), json!({"plane": "XY", "at": 27.0, "flip": true}));
         // A named plane through the origin, and the command's own parameters.
