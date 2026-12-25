@@ -192,8 +192,8 @@ pub fn find_fillet_tsect_pnt(
 ///
 /// Not upstream (#39718): `near` is each surface's UV point on the solver's edge use beside the
 /// section, `None` where there is none on that surface. Over a domain extended past a seam a
-/// point near the seam has two feet, one of them on the extension, equally near; the drop's
-/// first is then taken only where it is the one on `near`'s side ([`foot_beside`]).
+/// point near the seam has two feet, one of them on the extension, and the drop gives either;
+/// its foot is then taken only where it is the one on `near`'s side ([`foot_beside`]).
 ///
 /// # Errors
 ///
@@ -2465,10 +2465,12 @@ mod tests {
         let line =
             Line::create_line_segment(3, Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 4.0), None)
                 .unwrap();
-        let mut s = Surface::from(
+        let revolved =
             SurfOfRevolution::create_canonical(&k, Curve::from(line), Vec3::ZERO, Vec3::Z, false)
-                .unwrap(),
-        );
+                .unwrap();
+        // the net alone, as a revolved spline's face has it: a surface of revolution drops a
+        // point by its angle and never lands on the extension
+        let mut s = Surface::from(revolved.base().clone());
         set_out_of_bounds_enabled(&mut s, true);
         let natural = s.natural_uv_domain_with_nurb(&k).unwrap();
         let [u, v] = seam_periods(&k, &s).unwrap();

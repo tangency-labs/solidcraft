@@ -17354,7 +17354,8 @@ fn a_wall_beside_a_revolved_spline_hub_s_seam_rounds_like_one_away_from_it() {
     };
     let (sharp, away, faces) = rounded(90.0, 1.0);
     assert!(away > sharp + 1.0, "the round adds material: {sharp} to {away}");
-    for (degrees, side) in [(330.0, 1.0), (345.0, 1.0), (350.0, 1.0), (30.0, -1.0), (15.0, -1.0)] {
+    // The last two, the side facing away from the seam, built before too.
+    for (degrees, side) in [(330.0, 1.0), (345.0, 1.0), (350.0, 1.0), (30.0, -1.0), (15.0, -1.0), (345.0, -1.0), (15.0, 1.0)] {
         let (_, v, n) = rounded(degrees, side);
         assert!((v - away).abs() < 1e-3, "the wall at {degrees}: volume {v}, away from the seam {away}");
         assert_eq!(n, faces, "the wall at {degrees}");
