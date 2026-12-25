@@ -90,6 +90,14 @@ pub fn length_mm(ex: &Exchange, id: u64) -> Option<f64> {
     }
 }
 
+/// The radians in plane angle unit `#id`, when its size can be read; `None` as in [`length_mm`].
+pub fn angle_rad(ex: &Exchange, id: u64) -> Option<f64> {
+    match factor(ex, id, 0, true)? {
+        (UnitKind::Angle, rad) => Some(rad),
+        _ => None,
+    }
+}
+
 /// [`unit_factor`]; `strict`: `None`, rather than 1, for a unit whose size is not stated, for an
 /// `SI_UNIT` whose base is not its kind's (the metre for a length, the radian for an angle), and
 /// for a conversion to a unit of another kind; and a conversion factor read from its measure
