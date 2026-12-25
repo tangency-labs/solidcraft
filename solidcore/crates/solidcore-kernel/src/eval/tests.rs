@@ -2923,6 +2923,42 @@ fn curve_closest_point_resolves_exact_distance_across_kinds() {
     assert!(inner
         .closest_point([0.0, TAU], Vec3::new(f64::INFINITY, 0.0, 0.0))
         .is_none());
+
+    // Steep wavy cubic B-spline (48 waves, 3.5 mm amplitude over 100 mm, plus 120 waves):
+    // per-span sampling finds exact distance 0 everywhere along the curve instead of missing dips.
+    for waves in [48usize, 120usize] {
+        let pts_per_wave = 8usize;
+        let n_ctrl = waves * pts_per_wave + 1;
+        let degree = 3usize;
+        let mut ctrl = Vec::with_capacity(n_ctrl);
+        for k in 0..n_ctrl {
+            let u = k as f64 / (n_ctrl - 1) as f64;
+            let x = 100.0 * u;
+            let angle = TAU * (k as f64) / (pts_per_wave as f64);
+            let y = 20.0 + 3.5 * det::sin(angle);
+            ctrl.push([x, y, 0.0]);
+        }
+        let interior = n_ctrl - degree - 1;
+        let mut knots = vec![0.0; degree + 1];
+        for i in 1..=interior {
+            knots.push(i as f64 / (interior + 1) as f64);
+        }
+        knots.extend(std::iter::repeat_n(1.0, degree + 1));
+        let wavy = CurveEval::new(&Curve::Spline {
+            knots,
+            points: ctrl,
+        })
+        .unwrap();
+        for k in 0..=400 {
+            let t = k as f64 / 400.0;
+            let on_curve = wavy.point(t).unwrap();
+            let (d, p) = wavy.closest_point([0.0, 1.0], on_curve).unwrap();
+            assert!(
+                d < 1e-11,
+                "wavy spline ({waves} waves) at t={t}: d={d}, p={p:?}"
+            );
+        }
+    }
 }
 
 /// A point off a surface along its normal has its foot where it left it; one moved sideways as

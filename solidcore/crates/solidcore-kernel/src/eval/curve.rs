@@ -370,28 +370,74 @@ impl CurveEval {
         }
     }
 
+    fn sample_parameters(&self, lo: f64, hi: f64) -> Vec<f64> {
+        let mut breaks: Vec<f64> = Vec::new();
+        breaks.push(lo);
+        let push_knots = |knots: &[f64], breaks: &mut Vec<f64>| {
+            for &k in knots {
+                if k.is_finite() && k > lo && k < hi && breaks.last().is_none_or(|&prev| k > prev) {
+                    breaks.push(k);
+                }
+            }
+        };
+        match self {
+            CurveEval::Spline(c) => push_knots(c.knots(), &mut breaks),
+            CurveEval::Intersection(x) => match &x.leader {
+                CurveEval::Spline(c) => push_knots(c.knots(), &mut breaks),
+                CurveEval::Polyline(pts) => {
+                    for i in 1..pts.len() {
+                        let k = i as f64;
+                        if k > lo && k < hi && breaks.last().is_none_or(|&prev| k > prev) {
+                            breaks.push(k);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        breaks.push(hi);
+        let spans = breaks.len().saturating_sub(1);
+        let per_span: usize = match spans {
+            0..=1 => 64,
+            2 => 32,
+            3 => 22,
+            4 => 16,
+            5 => 13,
+            6 => 11,
+            7 => 10,
+            _ => 8,
+        };
+        let mut ts: Vec<f64> = Vec::new();
+        for pair in breaks.windows(2) {
+            let [a, b] = *pair else { continue };
+            let step = (b - a) / per_span as f64;
+            for j in 0..per_span {
+                ts.push(a + step * j as f64);
+            }
+        }
+        ts.push(hi);
+        ts
+    }
+
     fn closest_by_refinement(&self, lo: f64, hi: f64, q: Vec3) -> Option<(f64, Vec3)> {
-        const SAMPLES: usize = 64;
         const STEPS: usize = 50;
-        let step = (hi - lo) / SAMPLES as f64;
+        let ts = self.sample_parameters(lo, hi);
         let at = |t: f64| {
             let p = self.point(t)?;
             let d = p.dist(q);
             (d.is_finite() && p.is_finite()).then_some((d, p))
         };
-        let mut samples = [None; SAMPLES + 1];
+        let mut samples: Vec<Option<f64>> = Vec::new();
         let mut best: Option<(f64, Vec3)> = None;
-        for (k, slot) in samples.iter_mut().enumerate() {
-            let t = if k == SAMPLES {
-                hi
-            } else {
-                lo + step * k as f64
-            };
+        for &t in &ts {
             if let Some((d, p)) = at(t) {
-                *slot = Some(d);
+                samples.push(Some(d));
                 if best.is_none_or(|(bd, _)| d < bd) {
                     best = Some((d, p));
                 }
+            } else {
+                samples.push(None);
             }
         }
         let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
@@ -411,16 +457,11 @@ impl CurveEval {
             if !(le_prev && le_next) {
                 continue;
             }
-            let mut a = if k == 0 {
-                lo
-            } else {
-                lo + step * k.saturating_sub(1) as f64
-            };
-            let mut b = if k == SAMPLES {
-                hi
-            } else {
-                lo + step * (k + 1) as f64
-            };
+            let mut a = k
+                .checked_sub(1)
+                .and_then(|j| ts.get(j).copied())
+                .unwrap_or(lo);
+            let mut b = ts.get(k + 1).copied().unwrap_or(hi);
             let mut x = b - ratio * (b - a);
             let mut y = a + ratio * (b - a);
             let mut fx = at(x).map_or(f64::INFINITY, |(d, _)| d);
