@@ -420,7 +420,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // which may build the shell without them; it says so, or the evaluation could keep its refusal
     // as final. That holds with no certified run behind it too: a preview would show, and offer to
     // later picks, a body OK does not make.
-    let attempt = |t: f64| {
+    let usual = |t: f64| {
         let first = by(t, ShellRules::Usual);
         let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
         if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
@@ -432,6 +432,26 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         }
         let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
         solidcore_ops::session::settling_by(first, || by(t, ShellRules::TouchingWalls), stands).map_err(|refusal| {
+            let (error, failure) = *refusal;
+            Box::new((crate::failure::remember(error, code), failure))
+        })
+    };
+    // A shell refused in all of those ways is made once more asking at the other end of an edge
+    // whether the face beside it runs on smoothly, where that gives another answer (#39058): last,
+    // as it moves or refuses walls beside a ball or a loft that build without it (#38780). A fast run
+    // leaves it to the certified run, as the rules above.
+    let attempt = |t: f64| {
+        let (first, ends_differ) = solidcore_ops::session::noting_edge_ends(|| usual(t));
+        if !ends_differ || stands(&first) {
+            return first;
+        }
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return first;
+        }
+        let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+        let near = || solidcore_ops::session::asking_at_near_ends(|| usual(t));
+        solidcore_ops::session::settling_by(first, near, stands).map_err(|refusal| {
             let (error, failure) = *refusal;
             Box::new((crate::failure::remember(error, code), failure))
         })

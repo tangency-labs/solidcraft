@@ -167,6 +167,47 @@ pub enum NodeEnds {
     Paired,
 }
 
+/// At which end of an edge an offset asks whether the face beside the edge's second face runs on
+/// smoothly from it, where that edge's offset is trimmed (not upstream,
+/// tangency-labs/solidcraft#39058): at the far end, as upstream does, or at the end being
+/// trimmed; and whether the two ends gave different answers. A face that runs on is not cut
+/// against. Neither end is right for every part: beside a ball or a loft the walls come out
+/// asked at the far end, and other lofts and rounds are refused so. A shell is asked at the far
+/// end, and at the near one only once it is refused. A clone notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct EdgeEnds {
+    near: bool,
+    differed: Arc<AtomicBool>,
+}
+
+impl EdgeEnds {
+    /// Asking at the end being trimmed.
+    #[must_use]
+    pub fn near() -> Self {
+        Self {
+            near: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the end being trimmed is asked.
+    #[must_use]
+    pub const fn asks_near(&self) -> bool {
+        self.near
+    }
+
+    /// Notes that the other end gives another answer than the one asked.
+    pub fn note_differed(&self) {
+        self.differed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the two ends of some edge gave different answers.
+    #[must_use]
+    pub fn differed(&self) -> bool {
+        self.differed.load(Ordering::Relaxed)
+    }
+}
+
 /// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
 /// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
 /// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
@@ -525,6 +566,9 @@ pub struct Caches {
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
     pub(crate) contacts: ContactReadings,
+    /// Not upstream (tangency-labs/solidcraft#39058): at which end of an edge an offset asks
+    /// whether its neighbour runs on ([`Kernel::set_edge_ends`]).
+    pub(crate) edge_ends: EdgeEnds,
 }
 
 impl Default for Caches {
@@ -549,6 +593,7 @@ impl Default for Caches {
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             contacts: ContactReadings::default(),
+            edge_ends: EdgeEnds::default(),
         }
     }
 }
@@ -573,6 +618,7 @@ impl Caches {
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             contacts: self.contacts.clone(),
+            edge_ends: self.edge_ends.clone(),
             ..Self::default()
         };
     }
@@ -3213,6 +3259,7 @@ impl Kernel {
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
+                edge_ends: k.caches.edge_ends.clone(),
                 ..Caches::default()
             },
             context: context.metadata_copy(),
@@ -3500,6 +3547,18 @@ impl Kernel {
     /// Reads such contacts by `readings` from now on ([`Kernel::contact_readings`]).
     pub fn set_contact_readings(&mut self, readings: ContactReadings) {
         self.caches.contacts = readings;
+    }
+
+    /// At which end of an edge this kernel's offsets ask whether its neighbour runs on, and where
+    /// they note that the other would answer otherwise ([`EdgeEnds`]).
+    #[must_use]
+    pub const fn edge_ends(&self) -> &EdgeEnds {
+        &self.caches.edge_ends
+    }
+
+    /// Asks there from now on ([`Kernel::edge_ends`]).
+    pub fn set_edge_ends(&mut self, ends: EdgeEnds) {
+        self.caches.edge_ends = ends;
     }
 
     /// Not upstream (tangency-labs/solidcraft#38397): with `always`, two UV trims that miss each

@@ -4089,6 +4089,16 @@ fn is_arc(k: &Kernel, c: &BSplineCurve, num_samples: u64, tol: f64) -> Result<Op
 
 // ---- the geometry creation --------------------------------------------------------------------
 
+/// (not upstream, solidcraft#39058) The vertex at which a neighbour of an edge's second face is
+/// asked whether it runs on smoothly from the edge, `far` or `near` as the kernel says
+/// ([`Kernel::edge_ends`]), and the edge's other end, where there is one.
+fn asked_end<O: Copy>(k: &Kernel, far: O, near: Option<O>) -> (O, Option<O>) {
+    match near {
+        Some(near) if k.edge_ends().asks_near() => (near, Some(far)),
+        near => (far, near),
+    }
+}
+
 /// (not upstream) Whether edge use `eu` lies on one of the faces `curve_faces` and its radial on
 /// the other: an edge between the two faces whose offsets a curve is the meeting of.
 fn between_faces<O: ClassObject + SolutionObject>(
@@ -6663,6 +6673,7 @@ impl OffsetGeometryCreation {
                         executive,
                         base_vertex,
                         base_vertex,
+                        None,
                         base_edge,
                         bcw,
                         uv_curve_base,
@@ -6682,9 +6693,11 @@ impl OffsetGeometryCreation {
                         .edgeuse_ccw(other_base)?
                         .ok_or(dangling("edge use without CCW"))?;
                     if obccw != other_base {
-                        let other_base_vertex = brep
+                        let far = brep
                             .edge_other_vertex(base_edge, base_vertex)?
                             .ok_or(dangling("edge without other vertex"))?;
+                        let near = brep.edgeuse_vertex(obccw)?;
+                        let (asked, other_end) = asked_end(k, far, near);
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;
@@ -6693,7 +6706,8 @@ impl OffsetGeometryCreation {
                             brep,
                             executive,
                             base_vertex,
-                            other_base_vertex,
+                            asked,
+                            other_end,
                             other_base_edge,
                             obccw,
                             uv_curve_other_base,
@@ -6727,6 +6741,7 @@ impl OffsetGeometryCreation {
                         executive,
                         base_vertex,
                         base_vertex,
+                        None,
                         base_edge,
                         bccw,
                         uv_curve_base,
@@ -6746,9 +6761,11 @@ impl OffsetGeometryCreation {
                         .edgeuse_cw(other_base)?
                         .ok_or(dangling("edge use without CW"))?;
                     if obcw != other_base {
-                        let other_base_vertex = brep
+                        let far = brep
                             .edge_other_vertex(base_edge, base_vertex)?
                             .ok_or(dangling("edge without other vertex"))?;
+                        let near = brep.edgeuse_vertex(other_base)?;
+                        let (asked, other_end) = asked_end(k, far, near);
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;
@@ -6757,7 +6774,8 @@ impl OffsetGeometryCreation {
                             brep,
                             executive,
                             base_vertex,
-                            other_base_vertex,
+                            asked,
+                            other_end,
                             other_base_edge,
                             obcw,
                             uv_curve_other_base,
@@ -8800,6 +8818,7 @@ impl OffsetGeometryCreation {
         executive: &mut impl OffsetExecutive<O>,
         base_vertex: O,
         vertex: O,
+        other_end: Option<O>,
         base_edge: O,
         neighbour: O,
         base_uv: Option<O>,
@@ -8850,7 +8869,16 @@ impl OffsetGeometryCreation {
             tan_uvs.push(base_uv);
         } else {
             // Look for intersecting surface
-            if !brep.vertex_are_edges_tangent(vertex, base_edge, n_edge, 1.0)? {
+            let runs_on = brep.vertex_are_edges_tangent(vertex, base_edge, n_edge, 1.0)?;
+            if let Some(end) = other_end {
+                // (an end that cannot be asked answers nothing)
+                match brep.vertex_are_edges_tangent(end, base_edge, n_edge, 1.0) {
+                    Ok(there) if there != runs_on => k.edge_ends().note_differed(),
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    _ => (),
+                }
+            }
+            if !runs_on {
                 let adj_eu = brep
                     .edgeuse_radial(neighbour)?
                     .ok_or(dangling("edge use without radial"))?;

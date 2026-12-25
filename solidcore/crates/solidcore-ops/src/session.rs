@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, EdgeEnds, Kernel,
+    KernelOptions, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -481,6 +481,35 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
     first
 }
 
+/// Runs `f` with this thread's offsets asking at `ends` whether an edge's neighbour runs on
+/// ([`EdgeEnds`]), putting back the thread's own after it, also when `f` panics.
+fn asking_at<R>(ends: EdgeEnds, f: impl FnOnce() -> R) -> R {
+    struct Restore(EdgeEnds);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EDGE_ENDS.with(|c| c.replace(std::mem::take(&mut self.0)));
+        }
+    }
+    let _restore = Restore(EDGE_ENDS.with(|c| c.replace(ends)));
+    f()
+}
+
+/// `f`, a shell, asked as every offset is, and whether asking at the near end of its edges could
+/// give another answer ([`asking_at_near_ends`], tangency-labs/solidcraft#39058).
+pub fn noting_edge_ends<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let ends = EdgeEnds::default();
+    let made = asking_at(ends.clone(), f);
+    (made, ends.differed())
+}
+
+/// `f`, a shell, with its offset asking at the end of an edge that is trimmed whether the
+/// neighbour there runs on smoothly ([`EdgeEnds::near`]). It builds shells that are refused asked
+/// at the far end, and moves or refuses others, so it is for a shell refused without it, and only
+/// where [`noting_edge_ends`] says the answers differ.
+pub fn asking_at_near_ends<R>(f: impl FnOnce() -> R) -> R {
+    asking_at(EdgeEnds::near(), f)
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
@@ -684,6 +713,7 @@ where
     let stop = AtomicBool::new(false);
     let (fixes, certify) = (current_fixes(), certifies());
     let contacts = CONTACTS.with(|c| c.borrow().clone());
+    let edge_ends = EDGE_ENDS.with(|c| c.borrow().clone());
     let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
     let run_loop = || loop {
         if stop.load(Ordering::Acquire) {
@@ -708,9 +738,11 @@ where
         with_thread_fixes(fixes, || {
             certifying(certify, || {
                 reading_contacts(contacts.clone(), || {
-                    crate::fuel::within(fuel, || match &token {
-                        Some(t) => crate::cancel::within(t, run_loop),
-                        None => run_loop(),
+                    asking_at(edge_ends.clone(), || {
+                        crate::fuel::within(fuel, || match &token {
+                            Some(t) => crate::cancel::within(t, run_loop),
+                            None => run_loop(),
+                        })
                     });
                 });
             });
@@ -849,6 +881,7 @@ where
         let certify = k.certify_geometry;
         let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
+        let edge_ends = k.edge_ends().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
         let call = CURRENT.with(Cell::get);
@@ -885,6 +918,7 @@ where
                 let memos = &memos;
                 let cancel = cancel.clone();
                 let contacts = contacts.clone();
+                let edge_ends = edge_ends.clone();
                 handles.push(scope.spawn(move || {
                     CURRENT.with(|c| c.set(call));
                     IN_CALL.with(|d| d.set(1));
@@ -898,6 +932,7 @@ where
                     wk.certify_geometry = certify;
                     wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
+                    wk.set_edge_ends(edge_ends);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);
@@ -984,6 +1019,9 @@ thread_local! {
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// At which end of an edge this thread's offsets ask ([`noting_edge_ends`]).
+    static EDGE_ENDS: std::cell::RefCell<EdgeEnds> =
+        std::cell::RefCell::new(EdgeEnds::default());
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
@@ -1446,6 +1484,7 @@ fn run_work(
     k.certify_geometry = certifies();
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
+    k.set_edge_ends(EDGE_ENDS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = match fuel_limit {

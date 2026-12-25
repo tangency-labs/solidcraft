@@ -769,7 +769,10 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 ///
 /// A shell refused by the usual rules on a body with a curved wall at a corner of four faces is
 /// made once more by the rules for such a wall ([`ShellRules::TouchingWalls`],
-/// solidcore#3776). Where that is refused too, the first refusal is the answer.
+/// solidcore#3776). One refused by those too is made once more asking at the near end of each
+/// edge whether its neighbour runs on, where that can give another answer
+/// ([`crate::session::asking_at_near_ends`], solidcraft#39058). Where every way is refused, the
+/// first refusal is the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -782,11 +785,19 @@ pub fn shell_with(
     contract: Contract,
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
-    crate::session::settling_by(
-        by(ShellRules::Usual),
-        || by(ShellRules::TouchingWalls),
-        |r| matches!(r, Ok(()) | Err(Error::Cancelled)),
-    )
+    let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
+    let made = || {
+        crate::session::settling_by(
+            by(ShellRules::Usual),
+            || by(ShellRules::TouchingWalls),
+            stands,
+        )
+    };
+    let (first, ends_differ) = crate::session::noting_edge_ends(made);
+    if !ends_differ {
+        return first;
+    }
+    crate::session::settling_by(first, || crate::session::asking_at_near_ends(made), stands)
 }
 
 /// The rules a shell's offset is made by.
