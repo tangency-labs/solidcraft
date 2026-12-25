@@ -386,10 +386,11 @@ pub struct StackSlot {
 /// Scroll the form just enough to show the field in use, when a message under the form has taken
 /// the room it was in: the message's remedy in the form, if the host names one
 /// ([`crate::note_remedy`]), else the field being typed in, else the one the host names
-/// ([`crate::note_field_in_use`]) if it shows in `whole`, the form's room without the message. One
-/// the user scrolled away from stays away. `left`: the field the host named before, if it now names
-/// another one. While that one shows in `whole`, the form follows to the new one wherever it is.
-fn keep_field_in_view(ui: &Ui, whole: egui::Rect, left: Option<egui::Id>) {
+/// ([`crate::note_field_in_use`]) if it shows in `room`, what the form had or would have without the
+/// message. One the user scrolled away from stays away. `left`: the field the host named before, if
+/// it now names another one. While that one shows in `room`, the form follows to the new one
+/// wherever it is.
+fn keep_field_in_view(ui: &Ui, room: egui::Rect, left: Option<egui::Id>) {
     let margin = Tokens::get().space_4;
     if let Some((remedy, align)) = crate::value_focus::remedy(ui.ctx()) {
         ui.scroll_to_rect(remedy.expand(margin), align);
@@ -397,9 +398,9 @@ fn keep_field_in_view(ui: &Ui, whole: egui::Rect, left: Option<egui::Id>) {
     }
     let in_form = |id| ui.ctx().read_response(id).filter(|field| field.layer_id == ui.layer_id() && ui.min_rect().contains_rect(field.rect));
     let typed_in = ui.ctx().memory(|m| m.focused()).and_then(in_form);
-    let follows = left.and_then(in_form).is_some_and(|left| whole.intersects(left.rect));
+    let follows = left.and_then(in_form).is_some_and(|left| room.intersects(left.rect));
     let named = crate::value_focus::field_in_use(ui.ctx()).and_then(in_form);
-    let field = typed_in.or_else(|| named.filter(|field| follows || whole.intersects(field.rect)));
+    let field = typed_in.or_else(|| named.filter(|field| follows || room.intersects(field.rect)));
     if let Some(field) = field {
         ui.scroll_to_rect(field.rect.expand(margin), None);
     }
@@ -1273,6 +1274,13 @@ impl<'a> Panel<'a> {
             let fields_height = held((room - notice_height - notice_gap).max(0.0));
             let fields_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), fields_height));
             let whole = egui::Rect::from_min_size(fields_rect.min, vec2(fields_rect.width(), held(room)));
+            // What the form showed in the last pass. A lower window or a card moved down leaves it
+            // less, and the message then covers a field that showed until now.
+            let shown_key = self.id.with("notice_fields");
+            let shown = ui.ctx().data(|d| d.get_temp(shown_key)).unwrap_or(fields_height);
+            ui.ctx().data_mut(|d| d.insert_temp(shown_key, fields_height));
+            let shown = egui::Rect::from_min_size(fields_rect.min, vec2(fields_rect.width(), shown));
+            let shrank = shown.height() > fields_height + 0.5;
             let state = if collapsed.as_deref().copied().unwrap_or(false) {
                 solidcraft_ui_registry::publish_count("dialog:body:content_height", 0.0);
                 ui.ctx().data_mut(|d| d.insert_temp(self.id.with("body_wants"), 0.0_f32));
@@ -1305,7 +1313,11 @@ impl<'a> Panel<'a> {
                                     // message can cover.
                                     let left = self.field_left(ui.ctx());
                                     if notice_grew || (notice_height > 0.0 && left.is_some()) {
-                                        keep_field_in_view(ui, whole, left);
+                                        keep_field_in_view(ui, whole.union(shown), left);
+                                    } else if notice_height > 0.0 && shrank {
+                                        // At once: the edge of a window being dragged outruns an animation.
+                                        ui.style_mut().scroll_animation = egui::style::ScrollAnimation::none();
+                                        keep_field_in_view(ui, shown, None);
                                     }
                                     state
                                 })

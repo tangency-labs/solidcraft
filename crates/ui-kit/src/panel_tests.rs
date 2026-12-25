@@ -2856,16 +2856,18 @@ fn a_feature_notice_keeps_the_field_typed_elsewhere_in_view() {
 }
 
 /// While a message stands, the field the host names can change: Tab in the box in the view (#39149).
-/// The form follows to one the message covers and back round to the first. Once the user has
-/// scrolled away from the field in use, it stays where it is.
+/// The form follows to one the message covers and back round to the first. In a lower window it
+/// keeps the field in use above the message. Once the user has scrolled away from that field, it
+/// stays where it is.
 #[test]
 fn a_feature_notice_follows_the_field_typed_elsewhere() {
     const ROW: f32 = 28.0;
     let ctx = crate::test_support::context();
-    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
     let time = std::cell::Cell::new(0.0);
-    // Where the `named` row is, the form's viewport and its offset, after the wheel moved it by `wheel`.
-    let draw = |named: usize, wheel: f32| {
+    // Where the `named` row is in a window of this height, the form's viewport and its offset, after the
+    // wheel moved it by `wheel`.
+    let draw = |named: usize, wheel: f32, height: f32| {
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, height));
         let field = std::cell::Cell::new(egui::Rect::NOTHING);
         for frame in 0..30 {
             let over = registry::rect_of("dialog:body:viewport").map(|form| form.center());
@@ -2916,14 +2918,16 @@ fn a_feature_notice_follows_the_field_typed_elsewhere() {
         }
         (field.get(), registry::rect_of("dialog:body:viewport").unwrap(), registry::count_of("dialog:body:scroll_y").unwrap())
     };
-    let (field, form, offset) = draw(0, 0.0);
+    let (field, form, offset) = draw(0, 0.0, 400.0);
     assert!(form.contains_rect(field) && offset == 0.0, "the first field shows: {field:?} in {form:?}");
-    for row in [8, 0, 15, 0] {
-        let (field, form, _) = draw(row, 0.0);
-        assert!(form.contains_rect(field), "row {row} is followed: {field:?} in {form:?}");
+    for (row, height) in [(8, 400.0), (0, 400.0), (15, 400.0), (15, 340.0), (15, 400.0), (0, 400.0)] {
+        let (field, form, _) = draw(row, 0.0, height);
+        assert!(form.contains_rect(field), "row {row} is followed at {height}: {field:?} in {form:?}");
     }
-    let (field, form, away) = draw(0, -2000.0);
+    let (field, form, away) = draw(0, -2000.0, 400.0);
     assert!(field.bottom() < form.top() && away > 0.0, "scrolled away from the first field: {field:?} in {form:?}");
-    let (field, form, offset) = draw(1, 0.0);
-    assert!(field.bottom() < form.top() && offset == away, "the next one does not bring the form back: {field:?} in {form:?}");
+    for height in [400.0, 340.0] {
+        let (field, form, offset) = draw(1, 0.0, height);
+        assert!(field.bottom() < form.top() && offset == away, "the next one does not bring the form back at {height}: {field:?} in {form:?}");
+    }
 }
