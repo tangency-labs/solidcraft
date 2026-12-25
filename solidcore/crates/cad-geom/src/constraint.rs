@@ -259,6 +259,13 @@ pub fn circumradius<T: Num>(a: V<T>, b: V<T>, c: V<T>) -> T {
     (b - a).len() * (c - b).len() * (a - c).len() / (T::num(2.0) * (b - a).cross(c - a).len())
 }
 
+/// The length of the arc from `s` through `m` to `e`. The angle at `m` between the two ends is half
+/// a turn less half the arc's sweep, so this holds for arcs of more than half a turn too.
+pub fn arc_length<T: Num>(s: V<T>, m: V<T>, e: V<T>) -> T {
+    let (u, v) = (s - m, m - e);
+    circumradius(s, m, e) * T::num(2.0) * u.cross(v).len().atan2(u.dot(v))
+}
+
 /// The point's vector offset from the infinite line through `a` and `b`.
 /// The denominator is floored at 1e-12, as for a vanishing solver direction.
 pub fn point_on_line<T: Num>(p: V<T>, a: V<T>, b: V<T>) -> [T; 3] {
@@ -847,6 +854,19 @@ mod tests {
         let image = across_plane(foot + n.scale(5.0), o, n);
         assert!((image - (foot - n.scale(5.0))).len() < 1e-12);
         assert!((across_plane(foot, o, n) - foot).len() < 1e-12);
+    }
+
+    #[test]
+    fn an_arc_length_covers_less_and_more_than_half_a_turn() {
+        // Radius 10 about (1, 2, 3) in a plane square to Y, from 0 to `sweep`.
+        let at = |a: f64| V::<f64>::of([1.0 + 10.0 * det::cos(a), 2.0, 3.0 + 10.0 * det::sin(a)]);
+        for degrees in [1.0_f64, 90.0, 180.0, 270.0, 359.0] {
+            let sweep = degrees.to_radians();
+            for middle in [0.5, 0.2] {
+                let length = arc_length(at(0.0), at(sweep * middle), at(sweep));
+                assert!((length - 10.0 * sweep).abs() < 1e-7, "{degrees}: {length}");
+            }
+        }
     }
 
     #[test]
