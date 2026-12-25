@@ -175,6 +175,7 @@ fn a_name_means_one_kind_of_file() {
             "Iges: iges igs",
             "Mjcf: mjcf",
             "Obj: obj",
+            "Osd: osd",
             "Rhino: 3dm",
             "Sdf: sdf",
             "Step: step stp",

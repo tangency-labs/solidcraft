@@ -57,7 +57,7 @@ use solidcraft_doc::drawing::centre_line::CentreLine;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::dimension::{Dimension, LabelKind, MAX_DECIMALS, Reference, reading_label};
 use solidcraft_doc::drawing::fold::{Axonometry, FoldFor, FoldRefusal, FoldSide, auxiliary_side};
-use solidcraft_doc::drawing::gdt::{Controls, FeatureFrame};
+use solidcraft_doc::drawing::gdt::{AxisPick, Controls, FeatureFrame};
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::symbol::PlacedSymbol;
@@ -317,8 +317,9 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "scale?: \"paper:model\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block; saved either way); ",
             "position_mm?: [x, y] for its centre (default the sheet's centre; with its scale fitted, the middle of the room above, below or beside the title block when that holds it at a larger preset); ",
             "align?: {bend: number, to: horizontal|vertical} or longest_edge: resolve the current numbered bend or longest exact straight outer edge once, choosing the nearest half-turn-equivalent pose; saves ordinary rotation only, and cannot accompany turn; ",
-            "turn?: 0 (default), 90, 180 or 270 degrees counter-clockwise → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?}. The flat pattern as sheet.flat_pattern reports it: its outlines and cut-outs as visible lines, bends up as chain lines (long dash, dot) and bends down as double-chain lines (long dash, two dots), narrow. Refused as sheet.flat_pattern refuses the body. One undo step; ",
+            "turn?: 0 (default), 90, 180 or 270 degrees counter-clockwise → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?}. The flat pattern as sheet.flat_pattern reports it: its outlines, cut-outs and pockets (engraved text) as visible lines, pockets not in its top face as hidden lines, bends up as chain lines (long dash, dot) and bends down as double-chain lines (long dash, two dots), narrow. Refused as sheet.flat_pattern refuses the body. One undo step; ",
             "no model is evaluated.",
+            " Its perforations' holes are drawn as visible circles too, cut into the solid or not. They join the sheet after everything else on it, 3 records each, view by view from the top of the sheet down: a view whose holes don't all fit in what is left of the sheet's 100000 records leaves out all of its own, and drawing.check and the view's reason in drawing.scene and drawing.export then say how many, as do this reply's warnings when no sheet could take them.",
         )),
     CommandSpec::new(DETAIL, "Detail View", crate::checked!("drawing.view.detail", detail))
         .icon("new")
@@ -1156,7 +1157,7 @@ fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
     }
     // A face's leader ends at a place on paper from the view's centre too.
     let turned_end = |controls: &mut Controls| {
-        if let Controls::Face { end, .. } = controls {
+        if let Controls::Face { end, .. } | Controls::Axis(AxisPick::Face { end, .. }) = controls {
             *end = turned(*end);
         }
     };
@@ -2681,7 +2682,13 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     let placed = crate::drawing_view::flat_on_sheet(s.drawing(FLAT)?, id, &Ok(flat), FLAT)?;
-    created_at(s, FLAT, id, request.scale.is_none(), placed)
+    let mut made = created_at(s, FLAT, id, request.scale.is_none(), placed)?;
+    // Too many holes for any sheet: said now, as the view is only drawn later.
+    let holes = shown.perforation_circles().len();
+    if !crate::drawing_view::holes_fit(0, holes) {
+        made["warnings"] = json!([crate::drawing_view::holes_left_out(holes)]);
+    }
+    Ok(made)
 }
 
 /// Where view `id`, staged in `staged`, goes `beside` its parent, for `cmd`: its centre, moved from

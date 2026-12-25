@@ -1703,8 +1703,8 @@ impl Drawing {
         }
         fn controls(c: &mut gdt::Controls, renames: &std::collections::HashMap<&str, &str>) {
             match c {
-                gdt::Controls::Edge { edge, .. } => name(&mut edge.body, renames),
-                gdt::Controls::Face { face, .. } => name(&mut face.body, renames),
+                gdt::Controls::Edge { edge, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge, .. }) => name(&mut edge.body, renames),
+                gdt::Controls::Face { face, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face, .. }) => name(&mut face.body, renames),
                 gdt::Controls::Dimension(_) => {}
             }
         }

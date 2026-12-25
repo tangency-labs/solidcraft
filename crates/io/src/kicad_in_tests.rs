@@ -26,6 +26,57 @@ fn reads_the_board_thickness_without_building_the_board() {
     assert_eq!(kicad_board_thickness(b"not a board"), None);
 }
 
+/// A pad the import draws as a plain rectangle of its size (a skewed trapezoid, a custom pad, a
+/// shape it does not know) is counted in one warning per kind; exact shapes say nothing.
+#[test]
+fn pads_drawn_as_plain_rectangles_are_counted_in_the_warnings() {
+    let pad = |shape: &str, extra: &str| format!(r#"(pad "1" smd {shape} (at 0 0) (size 1 1) {extra} (layers "F.Cu"))"#);
+    let source = format!(
+        r#"(kicad_pcb (general (thickness 1.6))
+      (footprint "test:pads" (layer "F.Cu") (at 5 5)
+        {} {} {} {} {} {} {}))"#,
+        pad("trapezoid", "(rect_delta 0 0.2)"),
+        pad("trapezoid", "(rect_delta 0.1 0)"),
+        pad("trapezoid", "(rect_delta 0 0)"),
+        pad("custom", ""),
+        pad("rect", ""),
+        pad("roundrect", "(roundrect_rratio 0.25)"),
+        pad("hexagon", ""),
+    );
+    let board = parse_kicad_board(source.as_bytes(), "pads.kicad_pcb").unwrap();
+    assert_eq!(
+        board.warnings,
+        [
+            "2 trapezoid pads are drawn as a plain rectangle of their size",
+            "1 custom pad is drawn as a plain rectangle of its size",
+            "1 other-shaped pad is drawn as a plain rectangle of its size",
+        ]
+    );
+}
+
+/// A board thickness outside what the import believes is replaced by 1.6 mm, and the warning
+/// names the value and the replacement; a thickness in range, or none, says nothing.
+#[test]
+fn a_board_thickness_that_is_replaced_is_named_in_the_warnings() {
+    // A caller who gives a thickness replaces the board's anyway: no word about 1.6 mm.
+    for source in ["(kicad_pcb (general (thickness 5000)))", "(kicad_pcb (general (thickness 0.001)))", "(kicad_pcb (general (thickness thick)))"] {
+        let options = KicadOptions { thickness: Some(0.8), ..KicadOptions::default() };
+        let board = parse_kicad_board_with(source.as_bytes(), "given.kicad_pcb", options).unwrap();
+        assert!(board.warnings.is_empty(), "{source}: {:?}", board.warnings);
+    }
+    let thin = parse_kicad_board(b"(kicad_pcb (general (thickness 0.001)))", "thin.kicad_pcb").unwrap();
+    assert_eq!(thin.thickness, 1.6);
+    assert_eq!(thin.warnings, ["the board's thickness 0.001 mm is outside 0.01 to 1000 mm, so 1.6 mm is used"]);
+    let thick = parse_kicad_board(b"(kicad_pcb (general (thickness 5000)))", "thick.kicad_pcb").unwrap();
+    assert_eq!(thick.warnings, ["the board's thickness 5000 mm is outside 0.01 to 1000 mm, so 1.6 mm is used"]);
+    let text = parse_kicad_board(b"(kicad_pcb (general (thickness thick)))", "text.kicad_pcb").unwrap();
+    assert_eq!(text.warnings, ["the board's thickness could not be read, so 1.6 mm is used"]);
+    for source in ["(kicad_pcb (general (thickness 0.8)))", "(kicad_pcb (general))", "(kicad_pcb)"] {
+        let board = parse_kicad_board(source.as_bytes(), "ok.kicad_pcb").unwrap();
+        assert!(board.warnings.is_empty(), "{source}: {:?}", board.warnings);
+    }
+}
+
 #[test]
 fn parses_thickness_footprint_properties_and_model_transform() {
     let board = parse_kicad_board(BOARD.as_bytes(), "test.kicad_pcb").unwrap();
@@ -3157,6 +3208,166 @@ fn a_project_finds_its_board_through_a_link() {
         assert_eq!(found, dir.join("demo.KICAD_PCB"));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Inline stackups reproduce the CC0 export measurements, in mm, without board files.
+fn exact_stack_board(rows: &[(&str, f64)], general: f64) -> String {
+    let layers = rows.iter().map(|(name, t)| format!("(layer \"{name}\" (thickness {t}))")).collect::<String>();
+    let tracks = rows
+        .iter()
+        .filter(|(name, _)| name.ends_with(".Cu"))
+        .map(|(name, _)| format!("(segment (start 2 2) (end 8 2) (width 0.3) (layer \"{name}\"))"))
+        .collect::<String>();
+    format!(
+        "(kicad_pcb (version 20240108) (general (thickness {general})) (setup (stackup {layers}))
+        (gr_rect (start 0 0) (end 10 10) (layer \"Edge.Cuts\") (width 0.05)) {tracks})"
+    )
+}
+
+fn exact_stack_meshes(source: &str, exact: bool, thickness: Option<f64>) -> (Vec<solidcraft_doc::MeshData>, Vec<String>) {
+    let options = KicadOptions {
+        stackup_exact: exact,
+        thickness,
+        copper: KicadCopper::Mesh,
+        representation: KicadRepresentation::Mesh,
+        components: false,
+        silkscreen: false,
+        ..Default::default()
+    };
+    let imported = read_kicad(source.as_bytes(), "stack.kicad_pcb", &options, &mut |_| Err("unused".into())).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("mesh import") };
+    (meshes, imported.feature.warnings)
+}
+
+fn assert_stack_band(meshes: &[solidcraft_doc::MeshData], name: &str, expected: (f64, f64)) {
+    let got = z_range(meshes.iter().find(|m| m.name == name).unwrap());
+    assert!((got.0 - expected.0).abs() <= 0.001 && (got.1 - expected.1).abs() <= 0.001, "{name}: {got:?}, expected {expected:?}");
+}
+
+const EXACT_FOUR: &[(&str, f64)] =
+    &[("F.Cu", 0.035), ("dielectric 1", 0.15), ("In1.Cu", 0.035), ("dielectric 2", 1.0), ("In2.Cu", 0.0175), ("dielectric 3", 0.25), ("B.Cu", 0.035)];
+
+#[test]
+fn exact_stackup_substrate_and_outer_foil_follow_measured_dimensions() {
+    // D excludes outer foils and masks; a general 1.6 with a total 1.2 gives D=1.11.
+    for (rows, general, d, front) in [
+        (EXACT_FOUR, 1.5425, 1.4525, 0.035),
+        (&[("F.Cu", 0.07), ("dielectric 1", 1.5), ("B.Cu", 0.035)][..], 1.625, 1.5, 0.07),
+        (&[("F.Cu", 0.035), ("dielectric 1", 1.11), ("B.Cu", 0.035)][..], 1.6, 1.11, 0.035),
+    ] {
+        let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(rows, general), true, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_stack_band(&meshes, "Copper F.Cu", (d, d + front));
+        assert_stack_band(&meshes, "Copper B.Cu", (-0.035, 0.0));
+        assert!((z_range(&meshes[0]).1 - d).abs() < 0.001);
+    }
+    let (meshes, _) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(2.0));
+    assert!((z_range(&meshes[0]).1 - 2.0).abs() < 0.001);
+    assert_stack_band(&meshes, "Copper In2.Cu", (0.25, 0.2675));
+}
+
+#[test]
+fn exact_stackup_inner_bottoms_are_absolute_measured_bands() {
+    let six = &[
+        ("F.Cu", 0.035),
+        ("dielectric 1", 0.1),
+        ("In1.Cu", 0.0175),
+        ("dielectric 2", 0.3),
+        ("In2.Cu", 0.035),
+        ("dielectric 3", 0.15),
+        ("In3.Cu", 0.035),
+        ("dielectric 4", 0.5),
+        ("In4.Cu", 0.0175),
+        ("dielectric 5", 0.12),
+        ("B.Cu", 0.035),
+    ];
+    for (rows, general, d, bands) in [
+        (EXACT_FOUR, 1.5425, 1.4525, vec![(1, 1.2675, 1.3025), (2, 0.25, 0.2675)]),
+        (&six[..], 1.365, 1.275, vec![(1, 1.1575, 1.175), (2, 0.8225, 0.8575), (3, 0.6375, 0.6725), (4, 0.12, 0.1375)]),
+    ] {
+        // Sum bottom-up: each dielectric plus each inner foil below the chosen foil.
+        let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(rows, general), true, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!((z_range(&meshes[0]).1 - d).abs() < 0.001);
+        assert_stack_band(&meshes, "Copper F.Cu", (d, d + 0.035));
+        assert_stack_band(&meshes, "Copper B.Cu", (-0.035, 0.0));
+        for (n, lo, hi) in bands {
+            assert_stack_band(&meshes, &format!("Copper In{n}.Cu"), (lo, hi));
+        }
+    }
+}
+
+#[test]
+fn exact_stackup_keeps_inner_foils_inside_a_thinner_typed_board() {
+    // In1 lies at 1.2675 to 1.3025 in the 1.4525 stackup; In2 has room in all but the last.
+    for (typed, in1) in [(1.3, (1.265, 1.3)), (1.0, (0.965, 1.0))] {
+        let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(typed));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!((z_range(&meshes[0]).1 - typed).abs() < 0.001);
+        assert_stack_band(&meshes, "Copper In1.Cu", in1);
+        assert_stack_band(&meshes, "Copper In2.Cu", (0.25, 0.2675));
+    }
+    // With no room for both foils, one beside the other, they are left out with a warning.
+    let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(0.05));
+    assert!(!meshes.iter().any(|m| m.name.starts_with("Copper In")));
+    assert!(warnings.iter().any(|w| w.contains("thinner than the copper")), "{warnings:?}");
+}
+
+#[test]
+fn exact_stackup_says_nothing_of_a_fallback_thickness_it_does_not_use() {
+    let source = exact_stack_board(EXACT_FOUR, 5000.0);
+    let (meshes, warnings) = exact_stack_meshes(&source, true, None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.4525).abs() < 0.001);
+    let (meshes, warnings) = exact_stack_meshes(&source, false, None);
+    assert!(warnings.iter().any(|w| w.contains("so 1.6 mm is used")), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.6).abs() < 0.001);
+}
+
+#[test]
+fn exact_stackup_invalid_input_falls_back_once_with_a_reason() {
+    for (stack, reason) in [
+        ("", "no setup stackup"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric) (layer B.Cu)))", "missing thickness"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness 1) addsublayer) (layer B.Cu)))", "sublayers"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness bad)) (layer B.Cu)))", "unreadable"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness -1)) (layer B.Cu)))", "out of range"),
+        ("(setup (stackup (layer F.Cu) (layer dielectric (thickness 0)) (layer B.Cu)))", "zero"),
+    ] {
+        let source = format!("(kicad_pcb (general (thickness 1.6)) {stack})");
+        let off = parse_kicad_board(source.as_bytes(), "b.kicad_pcb").unwrap();
+        let on = parse_kicad_board_with(source.as_bytes(), "b.kicad_pcb", KicadOptions { stackup_exact: true, ..Default::default() }).unwrap();
+        assert_eq!(on.thickness, off.thickness);
+        assert_eq!(on.inner_layers, off.inner_layers);
+        assert_eq!(on.warnings.len(), off.warnings.len() + 1);
+        assert!(on.warnings.last().unwrap().contains(reason), "{:?}", on.warnings);
+    }
+}
+
+#[test]
+fn exact_stackup_caps_individual_values_and_the_total() {
+    for rows in [
+        vec![("F.Cu", 0.035), ("dielectric 1", 2000.0), ("B.Cu", 0.035)],
+        vec![("F.Cu", 0.035), ("dielectric 1", 600.0), ("dielectric 2", 600.0), ("B.Cu", 0.035)],
+        vec![("F.Cu", 0.035), ("dielectric 1", f64::INFINITY), ("B.Cu", 0.035)],
+    ] {
+        let source = exact_stack_board(&rows, 1.6);
+        let board = parse_kicad_board_with(source.as_bytes(), "b.kicad_pcb", KicadOptions { stackup_exact: true, ..Default::default() }).unwrap();
+        assert_eq!(board.thickness, 1.6);
+        assert!(board.warnings.iter().any(|w| w.contains("exact stackup ignored")));
+    }
+}
+
+#[test]
+fn exact_stackup_off_preserves_general_thickness_and_scaled_centres() {
+    let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), false, None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.5425).abs() < 0.001);
+    assert_stack_band(&meshes, "Copper F.Cu", (1.5425, 1.5775));
+    assert_stack_band(&meshes, "Copper B.Cu", (-0.035, 0.0));
+    // Legacy centres use distance from the front divided by D, scaled by general T.
+    let centre = 1.5425 * (1.0 - (0.15 + 0.035 / 2.0) / 1.4525);
+    assert_stack_band(&meshes, "Copper In1.Cu", (centre - 0.0175, centre + 0.0175));
 }
 
 fn solder_mask_source(items: &str) -> String {
