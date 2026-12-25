@@ -135,6 +135,24 @@ fn a_wall_moves_out_past_a_valley_beside_an_outside_corner() {
     }
 }
 
+/// The first wall moved out at an outside corner by just what brings the new corner to the crease,
+/// the top and the bottom both creased there, so steep before it that their first halves cross
+/// 20 / 2.9 mm behind the crease, before the old corner. The part between them past the second wall
+/// is not the wall's: the move is built without it, or refused with the part left as it was.
+#[test]
+fn a_wall_moved_to_a_crease_of_top_and_bottom_takes_nothing_past_the_other_wall() {
+    let (slope, upper) = (0.5, [-2.9, 0.1]);
+    let lower = [2.9, -0.1];
+    for (crease, d) in [(12.0, 4.0), (8.0, 6.0)] {
+        let b = part(slope, crease, lower, upper);
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
+        let moved = offset_faces(&b, &order, &[f.expect("a wall")], d);
+        let out = if moved.is_ok() { d } else { 0.0 };
+        holds(&b, by_hand(slope, crease, lower, upper, [out, 0.0]));
+    }
+}
+
 /// The block x 0 to 40, y 0 to 30, z 0 to the lower of 38 + x and 40 + y / 2 with a leg in front
 /// of its wall y = 0, up to x = 40: `side` is the leg's other side, from that wall to the leg's
 /// end. `round` stands in for the last piece of the side.

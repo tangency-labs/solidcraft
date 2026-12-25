@@ -775,7 +775,10 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     // it is in). In a section a surface is a wall where two cells that reach the plane lie
     // across it alone and stand differently: an edge of the moved faces lies on it there.
     // Where it is no wall in the section, the body knows nothing of it there (a head's
-    // cylinder beside the shaft), and the cells across it stand alike. Where it is a wall and
+    // cylinder beside the shaft), and the cells across it stand alike: told only where two
+    // cells do lie across it at the plane in the section. Where its line passes the section by
+    // (a corner's other wall, past the place where two creases beside it cross), that is no
+    // sign of how they stand, and only speaks against another rule. Where it is a wall and
     // nothing stands on one side of it at the plane, nothing stands on that side past the
     // plane either: the wall goes on. A surface with no straight line in the old plane (a
     // ball, a cylinder askew) tells nothing. And two surfaces that cross never leave two
@@ -826,17 +829,19 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
         })
     };
     // what the rules say of the cell `i`, told by the others: `Some` it stands (on which face),
-    // `None` not
+    // `None` not; and whether one of them has a sign for it
     let tell = |i: usize, taken: &[Option<Option<FaceId>>]| {
         let known = |j: usize| (j != i).then(|| taken.get(j).copied().flatten()).flatten();
         let mut says: Vec<Option<FaceId>> = Vec::new();
+        let mut told = false;
         let Some(sides) = signs.get(i) else {
-            return says;
+            return (says, told);
         };
         for (t, side) in sides.iter().enumerate() {
             let Some(line) = lines.get(t).copied().flatten() else {
                 continue;
             };
+            let mut met = false;
             let mut wall = false;
             let mut stands_here = false;
             for (j, other) in signs.iter().enumerate() {
@@ -854,15 +859,18 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
                 }
                 let beyond = across(other, &[t]).filter(|&x| reaches.get(x) == Some(&true));
                 if let Some(there) = beyond.and_then(known) {
+                    met = true;
                     wall = wall || there.is_some() != stand.is_some();
                 }
             }
             if !wall {
                 if let Some(stand) = across(sides, &[t]).and_then(known) {
                     says.push(stand);
+                    told = told || met;
                 }
             } else if !stands_here {
                 says.push(None);
+                told = true;
             }
         }
         for t in 0..sides.len() {
@@ -874,10 +882,11 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
                     across(sides, &[t, u]).and_then(known),
                 ) {
                     says.push(Some(a));
+                    told = true;
                 }
             }
         }
-        says
+        (says, told)
     };
     loop {
         let mut found: Vec<(usize, Option<FaceId>)> = Vec::new();
@@ -885,12 +894,12 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
             if taken.get(i).copied().flatten().is_some() {
                 continue;
             }
-            let says = tell(i, &taken);
+            let (says, told) = tell(i, &taken);
             let on = says.iter().find_map(|stand| *stand);
             match (on, says.iter().any(Option::is_none)) {
                 (Some(_), true) => return Ok(Found::Answer(None)),
-                (None, false) => {}
-                (stand, _) => found.push((i, stand)),
+                (stand, _) if told => found.push((i, stand)),
+                _ => {}
             }
         }
         if found.is_empty() {
@@ -910,7 +919,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     // other piece. Where the rules, by the cells but itself, all say it stands, the piece past
     // the crossing is not told by it, and this is not a move for this way.
     for (i, &both) in mixed.iter().enumerate() {
-        let says = if both { tell(i, &taken) } else { Vec::new() };
+        let says = if both { tell(i, &taken).0 } else { Vec::new() };
         if !says.is_empty() && says.iter().all(Option::is_some) {
             return Ok(Found::Answer(None));
         }
