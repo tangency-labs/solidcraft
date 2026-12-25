@@ -2738,6 +2738,85 @@ pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelErr
     crate::failure::and_said(e, &why)
 }
 
+/// [`noting_continuation`], then [`noting_loose_edge`]: what may be behind a blend's failure `e`
+/// on exactly `edges` of `body`, asked only once it has failed.
+pub(crate) fn noting_causes(e: KernelError, body: &Body, edges: &[usize], hidden: &[bool]) -> KernelError {
+    noting_loose_edge(noting_continuation(e, body, edges, hidden), body, edges)
+}
+
+/// How many times the body's tolerance an imported edge's own may be before a failed blend names
+/// it ([`noting_loose_edge`]). The STEP reader gives an edge that lies on its faces the body's
+/// tolerance, and one that lies off them two to three times the gap. In a file accurate to
+/// 0.01 mm a gap of three times that already stops a chamfer; in a finer one it takes about 90.
+const LOOSE_IMPORTED_EDGE: f64 = 5.0;
+
+/// A blend's failure `e` on `edges` of `body` (the record's), naming the loosest imported edge
+/// among them, or else among those they meet at a corner, where it is looser than
+/// [`LOOSE_IMPORTED_EDGE`] (#39712): the import takes such an edge and most operations work on
+/// it, but a blend trims both faces back to it and can find them apart. Only a failure of the
+/// operation gets the note: a refusal (too large, not blendable) names its own reason. An edge
+/// counts as imported where every face beside it is ([`crate::FaceSource::Imported`]); a step
+/// that keeps no sources, as a blend does, leaves none to name.
+pub(crate) fn noting_loose_edge(e: KernelError, body: &Body, edges: &[usize]) -> KernelError {
+    if !matches!(e, KernelError::Failed(_) | KernelError::Wrapper { .. }) || e.to_string().contains(LOOSE_EDGE) {
+        return e;
+    }
+    match loose_imported_edge(body, edges) {
+        Some((at, tolerance)) => crate::failure::and_said(e, &format!(" ({})", loose_edge_note(at, tolerance, body.tolerance()))),
+        None => e,
+    }
+}
+
+/// The edge [`noting_loose_edge`] names: a point on it and its tolerance (mm).
+fn loose_imported_edge(body: &Body, edges: &[usize]) -> Option<(Vec3, f64)> {
+    let sources = body.face_sources()?;
+    let rec = crate::native::shared_brep_record(body).ok()?;
+    let corners: BTreeSet<u32> = edges.iter().filter_map(|&e| rec.edges.get(e)).flat_map(|e| e.vertices).collect();
+    let imported = |face: u32| matches!(sources.get(face as usize), Some(Some(crate::FaceSource::Imported { .. })));
+    let loosest = |wanted: &dyn Fn(usize, &solidcore_record::brep::Edge) -> bool| {
+        loosest_edge(&rec, LOOSE_IMPORTED_EDGE, |i, e| wanted(i, e) && !e.uses.is_empty() && e.uses.iter().all(|u| imported(u.face)))
+    };
+    let (edge, tolerance) = loosest(&|i, _| edges.contains(&i)).or_else(|| loosest(&|_, e| e.vertices.iter().any(|v| corners.contains(v))))?;
+    Some((edge_point(body, edge)?, tolerance))
+}
+
+/// The loosest edge of `rec` that `wanted` takes and whose tolerance is over `times` the body's,
+/// with that tolerance (mm).
+pub(crate) fn loosest_edge(rec: &Brep, times: f64, wanted: impl Fn(usize, &solidcore_record::brep::Edge) -> bool) -> Option<(usize, f64)> {
+    rec.edges
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| e.tolerance > times * rec.tolerance && wanted(*i, e))
+        .map(|(i, e)| (i, e.tolerance))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// What a note on a loose edge says of it: also how a failure that already has one is told.
+const LOOSE_EDGE: &str = "meets its faces only to within";
+
+/// A failure's words on the edge through `at`, whose tolerance is `tolerance` mm in a body accurate
+/// to `body` mm, and what to change. The tolerance covers the gap the import found and a margin.
+pub(crate) fn loose_edge_note(at: Vec3, tolerance: f64, body: f64) -> String {
+    format!(
+        "the edge at ({:.3}, {:.3}, {:.3}) {LOOSE_EDGE} {} mm, in a part accurate to {} mm, which may be why: if the part was \
+         imported, rebuild the faces at that edge in the program that made the file so that they meet, then export it again",
+        at.x,
+        at.y,
+        at.z,
+        short_mm(tolerance),
+        short_mm(body)
+    )
+}
+
+/// `v` mm to two significant digits, without an exponent.
+fn short_mm(v: f64) -> String {
+    // the exponent of `v` as it is written to two digits: 9.99e-5 is 0.00010
+    let exponent = format!("{v:.1e}").split_once('e').and_then(|(_, e)| e.parse::<i32>().ok()).unwrap_or(0);
+    let digits = usize::try_from(1 - exponent).unwrap_or(0);
+    let shown = format!("{v:.digits$}");
+    if shown.contains('.') { shown.trim_end_matches('0').trim_end_matches('.').to_string() } else { shown }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
