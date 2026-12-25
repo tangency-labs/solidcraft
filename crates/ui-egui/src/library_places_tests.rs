@@ -47,9 +47,9 @@ fn refused(h: &mut Harness, id: &str, params: Value) -> String {
 
 /// Opens a new tab in front of the design shown: that design's id, now in a background tab.
 fn send_behind(h: &mut Harness) -> String {
+    // An empty design's own tab would be reused.
+    run(h, "parameters.add", json!({"name": "width", "expression": "12 mm"}));
     let background = h.app.session.document_id.clone();
-    // Over the Start page an empty design's own tab would be reused.
-    h.app.home.open = false;
     assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
     assert_ne!(h.app.session.document_id, background, "a tab of its own");
     background
