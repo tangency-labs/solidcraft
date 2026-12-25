@@ -17038,21 +17038,21 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
+        // A point at the center of mass lists its bodies, one that is gone too: its row names it,
+        // to be taken out or picked again.
+        FeatureKind::ConstructionPoint { def: solidcraft_engine::doc::construct::PointDef::MassCenter { bodies } } => {
+            let mut d = start("construct.point.mass_center")?;
+            if let Some(input) = d.inputs.first_mut() {
+                input.items = bodies.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+            }
+            d
+        }
         // The other points are made of picks too, and come back as the axes do. A point at the
         // average of points keeps its whole saved list until its picks change.
         FeatureKind::ConstructionPoint { .. } => {
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
             let FeatureKind::ConstructionPoint { def } = &world else { return None };
-            // A point at the center of mass lists its bodies, one that is gone too: its row names
-            // it, to be taken out or picked again.
-            if let solidcraft_engine::doc::construct::PointDef::MassCenter { bodies } = def {
-                let mut d = start("construct.point.mass_center")?;
-                if let Some(input) = d.inputs.first_mut() {
-                    input.items = bodies.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
-                }
-                return Some(d);
-            }
             let (command, refs) = solidcraft_engine::cmd::picked_point_refs(def)?;
             let mut d = start(command)?;
             if let (Kind::Construct { other_side, .. }, solidcraft_engine::doc::construct::PointDef::EdgeAndPlane { other_side: saved, .. }) =
