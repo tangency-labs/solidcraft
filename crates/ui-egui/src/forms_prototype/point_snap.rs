@@ -90,6 +90,8 @@ fn find(targets: &Targets, delta: Vec3, proj: &Proj) -> Option<(Vec3, Vec3, Snap
 fn gather(app: &SolveApp, drag: &Drag, gizmo: bool, proj: &Proj) -> Targets {
     let Some(form) = &app.session.forms_prototype else { return Targets::default() };
     let point = |at: Vec3| SnapPoint { at, point: true, axis: None };
+    // The points a drag moves: those on the surface or, with Cage chosen, the control points.
+    let positions = cage::positions(app);
     // A point lands where it is pulled only if the surface solve takes it there: a frozen point
     // stays put, so does a Form Surface's rim handle (the solve keeps it on the support's rim), a
     // point on a mirror plane stays on it, and a point moved together with one of its mirror
@@ -102,12 +104,8 @@ fn gather(app: &SolveApp, drag: &Drag, gizmo: bool, proj: &Proj) -> Targets {
                 symmetry.orbit(id).is_ok_and(|orbit| orbit.len() > 1 && orbit.iter().all(|&v| v == id || !drag.indices.contains(&v)))
             })
     };
-    let whole = drag
-        .indices
-        .iter()
-        .zip(&drag.weights)
-        .filter(|&(&id, &weight)| weight >= 1.0 && lands(id))
-        .filter_map(|(&id, _)| form.surface.vertices.get(id).copied());
+    let whole =
+        drag.indices.iter().zip(&drag.weights).filter(|&(&id, &weight)| weight >= 1.0 && lands(id)).filter_map(|(&id, _)| positions.get(id).copied());
     // The middle of the selection is a moving point only if every selected point follows the
     // move: not about a custom pivot, which stays where it is, not across a mirror plane, and
     // not with a frozen point or a fixed rim handle in the selection.
@@ -132,14 +130,19 @@ fn gather(app: &SolveApp, drag: &Drag, gizmo: bool, proj: &Proj) -> Targets {
     // surface position depends on the cage points of the faces around it. With a Match, whose
     // extension rows reach one face further, so do the points that share a face with those. A
     // refined Form spreads a move over its coarser levels, so none of its points is a target.
+    // With Cage chosen the control points themselves are moved, and the others stay.
     let mut carried = moved;
-    let rings = if form.matching.is_some() { 2 } else { 1 };
+    let rings = match (form.matching.is_some(), cage::on(app)) {
+        (true, _) => 2,
+        (false, true) => 0,
+        (false, false) => 1,
+    };
     for _ in 0..rings {
         let ring: Vec<usize> = form.cage.faces.iter().filter(|face| face.iter().any(|v| carried.contains(v))).flatten().copied().collect();
         carried.extend(ring);
     }
     let own_points = form.hierarchy.is_none();
-    for (id, &at) in form.surface.vertices.iter().enumerate().filter(|_| own_points) {
+    for (id, &at) in positions.iter().enumerate().filter(|_| own_points) {
         if !carried.contains(&id) && form.selectable_control(id) && live_cad::handle_available(app, id) && surface::visible(app, proj, at) {
             add(at, SnapKind::Vertex);
         }

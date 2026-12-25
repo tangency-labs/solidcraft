@@ -69,7 +69,9 @@ and segments, or **CAD diagnostics** to run a CAD check.
    and only on curves the view draws (not hidden construction or projected
    geometry). The point it landed on is marked as a
    snap point. The point that lands is the one shown on the surface; its cage
-   point moves as far as the surface needs. It applies to drags in the view
+   point moves as far as the surface needs. With **Edit** set to **Cage**, the
+   dragged cage point itself lands, on another cage point or on the bodies and
+   sketches. It applies to drags in the view
    plane and to the gizmo's centre ball, and a point in reach wins over Snap
    translations; arrows, plane squares and Shift extrusion keep their step
    snapping. The moving points are those that take the whole move and land
@@ -79,7 +81,8 @@ and segments, or **CAD diagnostics** to run a CAD check.
    symmetric or a frozen point or fixed rim handle is selected, the middle of
    the selection; every such point is tried, however large the selection.
    The Form's points the move carries along are no targets: the moved points
-   and those sharing a face with one (two faces out with a Match), and on a
+   and, except in Cage, those sharing a face with one (two faces out with a
+   Match, in Cage too), and on a
    refined Form, whose coarser levels spread a move further, none of its points.
    **Snap scale** scales in whole steps of its increment (0.1 by default) from 1,
    along each scaled axis or uniformly with the centre handle; an axis that is not

@@ -3400,6 +3400,57 @@ mod tests {
         assert!(form.surface.vertices[centre].dist(Vec3::new(11.0, -2.0, 0.0)) < 1e-9, "{:?} {:?}", form.surface.vertices[centre], h.app.status);
         assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
     }
+    /// With Cage chosen, a drag moves the control point: it, not its point on the surface, lands on
+    /// a body's corner or on another control point, and one that shares a face with it stays.
+    #[test]
+    fn point_snap_lands_a_dragged_control_point_in_cage() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        // Wide enough that the middles of its edges are out of reach on screen from its corner.
+        let target = json!({"length":12,"width":12,"height":12,"corner":[60,-2,0],"operation":"new","body_name":"Target"});
+        app.session.execute("solid.box", &target).unwrap();
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[2,2,2],"levels":2})).unwrap();
+        app.ui.forms_cage = true;
+        app.forms_prototype.cage_shown = true;
+        fit(&mut app);
+        app.cam.fov = 0.0;
+        app.forms_prototype.pick = Pick::Vertex;
+        app.forms_prototype.point_snap.enabled = true;
+        let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        let (id, from) = outer_control(&app, &proj);
+        let controls = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        let skin = app.session.forms_prototype.as_ref().unwrap().surface.vertices.clone();
+        let screen = |at: Vec3| proj.to_screen(at).unwrap();
+        assert!(screen(from).distance(screen(skin[id])) > 20.0, "the control point stands well off the surface");
+        begin_drag_hit(&mut app, &proj, screen(from), egui::Modifiers::NONE, Element::Vertex(id));
+        assert!(app.forms_prototype.drag.as_ref().unwrap().control);
+        // A shown control point of a face the dragged one is on, alone where it is on screen.
+        let beside = {
+            let form = app.session.forms_prototype.as_ref().unwrap();
+            let faces = form.logical.faces.iter().filter(|face| face.contains(&id));
+            let alone = |v: usize| (0..controls.len()).all(|w| w == v || screen(controls[w]).distance(screen(controls[v])) > 25.0);
+            let shown = |v: &usize| *v != id && alone(*v) && surface::visible(&app, &proj, controls[*v]);
+            faces.flatten().copied().find(shown).unwrap()
+        };
+        let near = controls[beside] - from + proj.cam.basis().0 * 1e-3;
+        let landed = point_snap::snap(&mut app, false, near, &proj, false).unwrap();
+        assert!((from + landed).dist(controls[beside]) < 1e-9, "{landed:?}");
+        // Where a point on the surface is, no control point is: nothing to land on.
+        let off = skin[id] - from;
+        let found = point_snap::snap(&mut app, false, off, &proj, false);
+        assert!(found.is_none_or(|landed| (from + landed).dist(skin[id]) > 1e-3), "{found:?}");
+        // Onto the body's corner: the control point is exactly there, in one undo step, and the
+        // others stay.
+        let (corner, undo) = (Vec3::new(60.0, -2.0, 0.0), undo_steps(&app));
+        pull(&mut app, screen(corner) + egui::vec2(2.0, 1.0));
+        assert_eq!(point_snap::inspect(&app)["at"], json!([60.0, -2.0, 0.0]), "{:?}", app.status);
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        for (v, now) in form.control_positions().into_iter().enumerate() {
+            let expected = if v == id { corner } else { controls[v] };
+            assert!(now.dist(expected) < 1e-9, "control point {v} is at {now:?}, not {expected:?}");
+        }
+        assert!(form.surface.vertices[id].dist(corner) > 1.0, "the surface stays off its control point");
+        assert_eq!(undo_steps(&app), undo + 1);
+    }
     #[test]
     fn point_snap_reads_where_the_points_start_even_when_the_first_pull_is_free() {
         let (mut app, proj) = point_snap_sheet();
