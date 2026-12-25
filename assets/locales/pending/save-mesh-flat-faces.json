@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.save_mesh.flat_faces": "Flat faces",
+    "ui.save_mesh.flat_faces_compact": "Compact",
+    "ui.save_mesh.flat_faces_shaped": "Shaped",
+    "ui.save_mesh.flat_faces_tip": "Shaped meshes every flat face into evenly shaped triangles. Compact meshes it from its outline alone: the same shape in far fewer triangles, so a solid converted from a mesh keeps about the size of the original file."
+  },
+  "de": {
+    "ui.save_mesh.flat_faces": "Flache Flächen",
+    "ui.save_mesh.flat_faces_compact": "Kompakt",
+    "ui.save_mesh.flat_faces_shaped": "Geformt",
+    "ui.save_mesh.flat_faces_tip": "Geformt vernetzt jede flache Fläche in gleichmäßig geformte Dreiecke. Kompakt vernetzt sie nur aus ihrem Umriss: dieselbe Form mit weit weniger Dreiecken, sodass ein aus einem Netz konvertierter Körper etwa die Größe der ursprünglichen Datei behält."
+  },
+  "ar": {
+    "ui.save_mesh.flat_faces": "الأوجه المستوية",
+    "ui.save_mesh.flat_faces_compact": "مضغوط",
+    "ui.save_mesh.flat_faces_shaped": "مُشكَّل",
+    "ui.save_mesh.flat_faces_tip": "يقسّم «مُشكَّل» كل وجه مستوٍ إلى مثلثات منتظمة الشكل. ويقسّمه «مضغوط» من حدّه الخارجي فقط: الشكل نفسه بمثلثات أقل بكثير، فيبقى الجسم المحوَّل من شبكة بحجم الملف الأصلي تقريبًا."
+  },
+  "he": {
+    "ui.save_mesh.flat_faces": "פאות שטוחות",
+    "ui.save_mesh.flat_faces_compact": "דחוס",
+    "ui.save_mesh.flat_faces_shaped": "מעוצב",
+    "ui.save_mesh.flat_faces_tip": "מעוצב מחלק כל פאה שטוחה למשולשים בצורה אחידה. דחוס מחלק אותה מקו המתאר שלה בלבד: אותה צורה בהרבה פחות משולשים, כך שגוף שהומר מרשת שומר בערך על גודל הקובץ המקורי."
+  },
+  "ja": {
+    "ui.save_mesh.flat_faces": "平面",
+    "ui.save_mesh.flat_faces_compact": "コンパクト",
+    "ui.save_mesh.flat_faces_shaped": "整形",
+    "ui.save_mesh.flat_faces_tip": "整形は各平面を形の整った三角形でメッシュ化します。コンパクトは輪郭だけからメッシュ化します。形は同じで三角形がずっと少なく、メッシュから変換したソリッドは元のファイルとほぼ同じサイズになります。"
+  },
+  "ko": {
+    "ui.save_mesh.flat_faces": "평면",
+    "ui.save_mesh.flat_faces_compact": "간결",
+    "ui.save_mesh.flat_faces_shaped": "정형",
+    "ui.save_mesh.flat_faces_tip": "정형은 각 평면을 고른 모양의 삼각형으로 메시화합니다. 간결은 윤곽만으로 메시화합니다. 모양은 같고 삼각형은 훨씬 적어, 메시에서 변환한 솔리드가 원본 파일과 비슷한 크기를 유지합니다."
+  },
+  "vi": {
+    "ui.save_mesh.flat_faces": "Mặt phẳng",
+    "ui.save_mesh.flat_faces_compact": "Gọn",
+    "ui.save_mesh.flat_faces_shaped": "Định hình",
+    "ui.save_mesh.flat_faces_tip": "Định hình chia mỗi mặt phẳng thành các tam giác đều đặn. Gọn chia nó chỉ từ đường viền: cùng hình dạng với ít tam giác hơn nhiều, nên một khối chuyển từ lưới giữ kích thước gần bằng tệp gốc."
+  },
+  "zh": {
+    "ui.save_mesh.flat_faces": "平面",
+    "ui.save_mesh.flat_faces_compact": "紧凑",
+    "ui.save_mesh.flat_faces_shaped": "规整",
+    "ui.save_mesh.flat_faces_tip": "规整将每个平面划分为形状均匀的三角形。紧凑仅根据其轮廓划分：形状相同而三角形少得多，因此从网格转换的实体基本保持原文件的大小。"
+  }
+}
