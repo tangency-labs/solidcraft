@@ -1714,6 +1714,41 @@ fn an_open_names_every_old_link_it_cannot_read_and_settles_the_others() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An old link whose design can't be read and another link whose stored bodies can't be built are
+/// both named, and a link that is both only once, with why its design can't be read. Update Links
+/// reads the broken link's design again, and names the ones that are left.
+#[test]
+fn unread_links_are_named_beside_a_link_whose_bodies_cannot_be_built() {
+    let dir = folder("old-links-unread-and-broken");
+    let mut s = assembly_with_old_links(&dir, &["Good", "BadOne", "Both", "Broken"], &["Good", "BadOne", "Both"]);
+    for name in ["BadOne", "Both"] {
+        make_unreadable(&mut s, &dir, name);
+    }
+    for name in ["Both", "Broken"] {
+        let feature = s.doc.links[&component_named(&s, name)].feature;
+        s.doc_mut().feature_mut(feature).unwrap().kind = unreadable_import();
+    }
+    s.refresh();
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": assembly}));
+    let warnings = open_warnings(&reply);
+    let said = warnings.iter().find(|w| w.contains("Update Links")).expect("a warning");
+    let named = |text: &str| ["Good: ", "BadOne: ", "Both: ", "Broken: "].map(|name| text.matches(name).count());
+    assert_eq!(named(said), [0, 1, 1, 1], "{said}");
+    assert_eq!(said.matches("fix it before linking it").count(), 2, "{said}");
+    assert!(!said.contains("(+"), "{said}");
+    assert_eq!(part_number(&opened, "Good").as_deref(), Some("UNIT-3000"), "as it was saved");
+    assert!(!opened.is_dirty() && opened.undo.is_empty());
+
+    let error = opened.execute("component.update_links", &json!({})).unwrap_err().to_string();
+    assert_eq!(named(&error), [0, 1, 1, 0], "{error}");
+    assert_eq!(part_number(&opened, "Good").as_deref(), Some("UNIT-3000"), "a refused update changes nothing");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// When none of many old links can be read, the warning names the first five and counts the rest,
 /// and the design is as it was saved.
 #[test]
