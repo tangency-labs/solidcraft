@@ -1,5 +1,5 @@
 //! Shells that are refused when each edge of the wall is asked at its far end whether the face
-//! beside it runs on smoothly, and build when it is asked at the end being trimmed.
+//! beside it runs on smoothly, and build when it is asked at the end being trimmed (#39058).
 
 use super::*;
 
@@ -7,6 +7,28 @@ use super::*;
 fn shelled(s: &mut Session, params: Value) -> f64 {
     s.execute("solid.shell", &params).unwrap_or_else(|e| panic!("{params}: {e:?}"));
     volume(s)
+}
+
+/// #39058: a three-sided prism, the edge at its sharp corner rounded from 4.3025 to 7.8807, open at
+/// the round. The volume is the prism's less its hollow's: the triangle in by the wall, less its
+/// corner beyond the walls' square ends, plus what the round and its two rails enclose (the integral
+/// is with `a_prism_shelled_open_at_its_variable_round_is_right_or_refused_from_either_end` in
+/// solidcore-ops). With the two radii exchanged it built before, to the same volume.
+#[test]
+fn a_prism_open_at_a_round_that_grows_builds_as_the_one_that_shrinks() {
+    for (from, to, z) in [(4.3025, 7.8807, 10.10634316461161), (7.8807, 4.3025, 12.0 - 10.10634316461161)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let corners = json!([[0, 0], [60.0, 0], [52.66311796125398, 28.75058271755632]]);
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 12.0, "operation": "new", "body_name": "A"}));
+        let round = json!({"edges": [[0, 0, 6.0]], "type": "variable", "start": [0, 0, 0], "radius": from, "radius2": to, "body": "A"});
+        run(&mut s, "solid.fillet", round);
+        let at = [20.58068476460313, 2.997141789009814, z];
+        let got = shelled(&mut s, json!({"body": "A", "faces": [at], "thickness": 2.5591}));
+        assert!((got - 5650.3341).abs() < 1e-3, "{from} to {to}: {got}");
+    }
 }
 
 /// A lofted tube joined to a cylinder across its foot, open at the tube's other end. The wall of

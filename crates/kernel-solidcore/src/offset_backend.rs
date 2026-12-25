@@ -442,6 +442,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // leaves it to the certified run, as the rules above.
     let attempt = |t: f64| {
         let (first, ends_differ) = solidcore_ops::session::noting_edge_ends(|| usual(t));
+        eprintln!("DBGA wall {t} rigor {:?} differ {ends_differ} first {:?}", crate::rigor::rigor() == crate::rigor::Rigor::Fast, first.as_ref().err().map(|e| e.0.to_string()));
         if !ends_differ || stands(&first) {
             return first;
         }
@@ -450,7 +451,11 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             return first;
         }
         let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
-        let near = || solidcore_ops::session::asking_at_near_ends(|| usual(t));
+        let near = || {
+            let r = solidcore_ops::session::asking_at_near_ends(|| usual(t));
+            eprintln!("DBGN near {:?}", r.as_ref().err().map(|e| e.0.to_string()));
+            r
+        };
         solidcore_ops::session::settling_by(first, near, stands).map_err(|refusal| {
             let (error, failure) = *refusal;
             Box::new((crate::failure::remember(error, code), failure))

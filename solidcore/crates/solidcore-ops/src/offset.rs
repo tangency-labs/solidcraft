@@ -794,10 +794,16 @@ pub fn shell_with(
         )
     };
     let (first, ends_differ) = crate::session::noting_edge_ends(made);
+    eprintln!("DBGA differ {ends_differ} first {first:?}");
     if !ends_differ {
         return first;
     }
-    crate::session::settling_by(first, || crate::session::asking_at_near_ends(made), stands)
+    let near = || {
+        let r = crate::session::asking_at_near_ends(made);
+        eprintln!("DBGN near {r:?}");
+        r
+    };
+    crate::session::settling_by(first, near, stands)
 }
 
 /// The rules a shell's offset is made by.
