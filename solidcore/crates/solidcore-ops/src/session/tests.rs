@@ -1371,10 +1371,11 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
 
 /// #37299: an operation that is refused with an edge's two crossings of a face kept apart is done
 /// once more with one vertex for both, on this thread and on the ones it works on. The first
-/// answer is given where none were kept apart, where it stands, and where the second does not.
+/// answer is given where none were kept apart, where it stands, and where the second does not stand
+/// or does not hold.
 #[test]
 fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
-    let run = |kept: bool, good: &[u8]| {
+    let run = |kept: bool, good: &[u8], holds: bool| {
         let mut ran = 0_u8;
         let answer = settling_grazes(
             || {
@@ -1387,12 +1388,17 @@ fn a_refusal_with_crossings_kept_apart_is_tried_with_one_vertex_for_both() {
                 ran
             },
             |r| good.contains(r),
+            |r| {
+                assert_eq!(*r, 2, "only the second answer is asked");
+                holds
+            },
         );
         assert!(!grazes().are_shared());
         (answer, ran)
     };
-    assert_eq!(run(true, &[2]), (2, 2));
-    assert_eq!(run(true, &[]), (1, 2));
-    assert_eq!(run(true, &[1, 2]), (1, 1));
-    assert_eq!(run(false, &[2]), (1, 1));
+    assert_eq!(run(true, &[2], true), (2, 2));
+    assert_eq!(run(true, &[2], false), (1, 2));
+    assert_eq!(run(true, &[], true), (1, 2));
+    assert_eq!(run(true, &[1, 2], true), (1, 1));
+    assert_eq!(run(false, &[2], true), (1, 1));
 }

@@ -85,3 +85,47 @@ fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
         assert!(s.model.state().bodies.iter().all(|b| b.body.validity().is_empty()), "case {n}");
     }
 }
+
+/// An oval bar 0.000003 mm past the top of a grooved block, turned about its axis, intersected with it.
+/// Its side crosses edges of the block twice close together, and kept apart the kernel refuses them. With one
+/// vertex for both it gives a closed body of 168.16 mm³ that passes the check, a third too small: the
+/// combine is refused, or right.
+#[test]
+fn an_answer_with_one_vertex_for_two_crossings_is_held_against_the_two_bodies() {
+    let commands = [
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 12, "height": 10, "operation": "new", "body_name": "A"})),
+        (
+            "sketch.create",
+            json!({"plane": {"origin": [32.50724432901501, 17.476028808633764, 10], "x_dir": [0.9563357340528136, -0.29227036075125074, 0], "y_dir": [0, 0, 1]}, "name": "G0"}),
+        ),
+        ("sketch.line", json!({"points": [[-0.15, -4.8649], [0.15, -4.8649], [1.2634497399741003, 1], [-1.2634497399741003, 1]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "G0", "distance": 24, "operation": "cut", "targets": ["A"]})),
+        (
+            "solid.cylinder",
+            json!({"base": [11.098398897267707, -5.999596562260605, 10.0234], "axis": [-0.008199908105642284, 0.9999663801883837, 0], "radius": 2.142, "height": 24, "operation": "cut", "targets": ["A"]}),
+        ),
+        (
+            "solid.cylinder",
+            json!({"base": [21.943797635915022, -5.841522315589799, 10], "axis": [-0.16198313632625191, 0.9867935262991498, 0], "radius": 2.7749, "height": 24, "operation": "cut", "targets": ["A"]}),
+        ),
+        ("sketch.create", json!({"plane": {"origin": [1.4824, 6, 8.389961110144153], "x_dir": [0, 0, 1], "y_dir": [0, -1, 0]}, "name": "K"})),
+        ("sketch.ellipse", json!({"center": [0, 0], "major": [1.1369340652112898, 1.002814504961975], "minor_radius": 1.7234, "axes": false})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "K", "distance": 37.7897, "operation": "new", "body_name": "B"})),
+        ("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"})),
+    ];
+    let mut s = Session::default();
+    for (id, params) in &commands {
+        // (the combine may be refused)
+        let _ = s.execute(id, params);
+    }
+    let failed: Vec<usize> = s.model.results.iter().enumerate().filter(|(_, r)| r.error.is_some()).map(|(i, _)| i).collect();
+    if failed.is_empty() {
+        let volume = volume(&mut s);
+        // the bar's section inside the block's, summed along the bar
+        assert!(rel(volume, 245.8805911795312) < 1e-6, "{volume}");
+    } else {
+        assert_eq!(failed, [s.model.results.len() - 1], "only the combine");
+    }
+}

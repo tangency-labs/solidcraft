@@ -56,7 +56,8 @@ mod smlib {
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
     /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]). Where all
     /// that fails and an edge that grazes a face crossed it twice close together, all of it is tried
-    /// again with one vertex for both ([`solidcore_ops::session::settling_grazes`], #37299).
+    /// again with one vertex for both ([`solidcore_ops::session::settling_grazes`], #37299), and
+    /// that answer is held against points of the two bodies ([`agrees`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
@@ -69,7 +70,11 @@ mod smlib {
             )
         };
         let taken = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
-        let made = solidcore_ops::session::settling_grazes(|| settled(&[a, b], contacts, taken), taken);
+        let made = solidcore_ops::session::settling_grazes(
+            || settled(&[a, b], contacts, taken),
+            taken,
+            |r| agrees(a, b, op, r.as_ref().map(Option::as_ref)),
+        );
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
@@ -134,6 +139,31 @@ mod smlib {
                 ))
             }),
             Err(e) => stopped(&e).then_some(e),
+        }
+    }
+
+    /// How many points of each operand's faces [`agrees`] takes, at most.
+    const HELD_AGAINST: usize = 512;
+
+    /// Whether `made`, `a` op `b` done with one vertex for two crossings, is right at points spread
+    /// over the faces of `a` and `b` ([`refuted`]): held so, two edges can close a wrong piece that
+    /// passes the check. `false` where the points cannot be had, `true` for stopped work.
+    fn agrees(a: &Body, b: &Body, op: BoolOp, made: std::result::Result<Option<&Body>, &KernelError>) -> bool {
+        let made = match made {
+            Ok(made) => made,
+            Err(e) => return stopped(e),
+        };
+        let points = || -> Result<Vec<[f64; 3]>> {
+            let mut points = Vec::new();
+            for body in [a, b] {
+                // (a spacing this small is coarsened to give the most points allowed)
+                points.extend(body.area_samples(1e-3, HELD_AGAINST)?.points.into_iter().map(|p| p.point));
+            }
+            Ok(points)
+        };
+        match points() {
+            Ok(points) => refuted(a, b, op, made, &points).is_none_or(|e| stopped(&e)),
+            Err(e) => stopped(&e),
         }
     }
 
@@ -344,7 +374,12 @@ mod smlib {
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
         let taken = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
-        let made = solidcore_ops::session::settling_grazes(|| settled(bodies, contacts, taken), taken);
+        let attempt = || settled(bodies, contacts, taken);
+        // (only the union of two can be held against points of its pieces)
+        let made = match bodies {
+            [a, b] => solidcore_ops::session::settling_grazes(attempt, taken, |r| agrees(a, b, BoolOp::Union, r.as_ref().map(Some))),
+            _ => attempt(),
+        };
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 

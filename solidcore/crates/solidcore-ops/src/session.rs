@@ -489,12 +489,17 @@ pub(crate) fn holding_grazes<R>(grazes: Grazes, f: impl FnOnce() -> R) -> R {
 /// twice a few thousandths of a millimetre apart ([`Grazes`], tangency-labs/solidcraft#37299).
 /// Where the first answer does not stand (`stands`) and two such crossings were kept apart that
 /// one vertex could hold, the operation runs once more with a vertex for both. The second answer
-/// is returned only where it stands, and else the first, with its failure's words and code for
+/// is returned only where it stands and `holds`, what the caller knows of the answer without the
+/// operation, and else the first, with its failure's words and code for
 /// [`take_failure_detail`] and [`take_failure_code`].
 ///
 /// `stands` is asked of an answer only where two crossings were kept apart so. It is to be `true`
 /// for stopped work, which is then passed on and not tried again.
-pub fn settling_grazes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+pub fn settling_grazes<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    holds: impl Fn(&T) -> bool,
+) -> T {
     if grazes().are_shared() {
         return attempt();
     }
@@ -505,7 +510,7 @@ pub fn settling_grazes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) ->
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     let second = holding_grazes(Grazes::shared(), &mut attempt);
-    if stands(&second) {
+    if stands(&second) && holds(&second) {
         return second;
     }
     DETAIL.with(|d| d.replace(words));
