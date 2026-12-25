@@ -1304,6 +1304,27 @@ fn an_edit_before_the_rebuild_ended_leaves_one_body_of_the_two() {
     crate::wait_for_kept_designs();
 }
 
+/// A hole made in the window before the rebuild ended, in a body then kept as it was saved: Undo shows
+/// the body as rebuilt with the hole still in it, and the timeline is not rolled back to before it.
+/// The hole is 4 mm wide, through 40 mm as saved and 30 mm as rebuilt.
+#[test]
+fn undo_of_a_kept_body_leaves_a_hole_made_before_the_rebuild_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let hole = std::f64::consts::PI * 4.0;
+    let mut s = windowed();
+    s.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+    let bottom = s.model.state().body("Block").unwrap().measure().unwrap().bbox.min;
+    s.execute("solid.hole", &json!({"position": [bottom.x + 5.0, bottom.y + 10.0, bottom.z], "diameter": 4, "through": true})).unwrap();
+    let said = s.settle_recheck(true).join("\n");
+    assert!((volume(&s, "Block") - (8000.0 - hole * 40.0)).abs() < 1e-3, "as saved: {:?}: {said}", volumes(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.marker, None, "the timeline stays at its end");
+    assert!((volume(&s, "Block") - (6000.0 - hole * 30.0)).abs() < 1e-3, "as rebuilt: {:?}", volumes(&s));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!((volume(&s, "Block") - (8000.0 - hole * 40.0)).abs() < 1e-3, "as saved again: {:?}", volumes(&s));
+    crate::wait_for_kept_designs();
+}
+
 /// The command line's `--in` goes on with one body too, with nothing to undo.
 #[test]
 fn a_design_read_for_the_command_line_has_the_body_once() {
