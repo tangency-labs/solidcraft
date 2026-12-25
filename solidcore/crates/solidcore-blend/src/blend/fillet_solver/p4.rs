@@ -5404,7 +5404,8 @@ fn sync_solver_extensions(ops: &dyn FilletSolverOps, trace: [&Surface; 2]) -> Re
 /// order the edges were named in.
 ///
 /// The solver's surfaces take the trace surfaces' continuations first and hand theirs back
-/// after. A point keeps its values where both centres agree within `tol`.
+/// after. A point keeps its values where both centres agree within `tol`, and every point does
+/// outside [`crate::blend::fillet_executive::session::with_corner_stations`].
 ///
 /// # Errors
 ///
@@ -5416,6 +5417,9 @@ pub(crate) fn seat_points_on_extensions(
     points: &mut [TsectPnt],
     tol: f64,
 ) -> Result<()> {
+    if !crate::blend::fillet_executive::session::corner_stations() {
+        return Ok(());
+    }
     sync_solver_extensions(&*ops, trace)?;
     let distances = [
         offset_surface(&*ops, 0)?.offset_distance(),

@@ -131,6 +131,8 @@ mod two_offsets;
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`with_corner_stations`] is running on this thread.
+    static CORNER_STATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -213,6 +215,28 @@ pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
 /// Whether [`with_open_chains_one_offset`] is running on this thread.
 fn open_chains_one_offset() -> bool {
     OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
+}
+
+/// `f`, with the corners of chamfers held at every station solved from their own stations,
+/// whatever order the edges come in: each corner's offsets are set again before its edges and its
+/// vertices are made ([`set_stations_at_corner`]), the chamfer that meets the side edge farther
+/// along places the corner, and a foot beside its continued wall is put back on it
+/// (solidcraft#39098). For a blend refused without: neither way closes every rim the other does.
+pub fn with_corner_stations<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            CORNER_STATIONS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(CORNER_STATIONS.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_corner_stations`] is running on this thread.
+pub(in crate::blend) fn corner_stations() -> bool {
+    CORNER_STATIONS.with(std::cell::Cell::get)
 }
 
 /// Count one chain taken station by station ([`open_chains_held_stationwise`]).
@@ -1956,8 +1980,14 @@ fn set_stations_at_corner(
         };
         let ivl = target.edge(edge)?.interval;
         // (`edge::vertex` is the primary edge use's, which can run against the edge: the station
-        // was then the one at the edge's far end)
-        let t = if crate::topology::edge::start_vertex(target, edge)? == Some(vertex) {
+        // is then the one at the edge's far end. Rims are built that way that do not close with
+        // the near one, so the edge's own start is asked only where that was refused)
+        let start = if corner_stations() {
+            crate::topology::edge::start_vertex(target, edge)?
+        } else {
+            crate::topology::edge::vertex(target, edge)?
+        };
+        let t = if start == Some(vertex) {
             ivl.min()
         } else {
             ivl.max()
@@ -12051,13 +12081,17 @@ impl SessionObjects<'_> {
         )
     }
 
-    /// [`set_stations_at_corner`] of the corner `id`'s blended edges, at its vertex.
+    /// [`set_stations_at_corner`] of the corner `id`'s blended edges, at its vertex, in
+    /// [`with_corner_stations`].
     fn set_corner_stations(
         &mut self,
         k: &Kernel,
         id: FilletCornerId,
         executive: &FilletExecutive<FilletObject>,
     ) -> Result<()> {
+        if !corner_stations() {
+            return Ok(());
+        }
         let SessionObjects {
             target,
             solvers,

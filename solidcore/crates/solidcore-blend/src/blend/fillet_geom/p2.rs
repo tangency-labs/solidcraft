@@ -5453,7 +5453,8 @@ impl FilletBrep {
 
     /// Whether the farther of the two ends of `geoms` on the side edge places the vertex `v`: two
     /// chamfers, each held at every station, neither rolled over a smooth edge the whole length,
-    /// and no mate, which one of the two places by the face it lies on.
+    /// and no mate, which one of the two places by the face it lies on. Only in
+    /// [`crate::blend::fillet_executive::session::with_corner_stations`].
     ///
     /// # Errors
     /// Those of the lookups.
@@ -5464,7 +5465,10 @@ impl FilletBrep {
         geoms: [FilletGeomId; 2],
     ) -> Result<bool> {
         let [g1, g2] = geoms;
-        if g1 == g2 || self.fillet_vertex(v)?.mate(0).is_some() {
+        if !crate::blend::fillet_executive::session::corner_stations()
+            || g1 == g2
+            || self.fillet_vertex(v)?.mate(0).is_some()
+        {
             return Ok(false);
         }
         for g in geoms {
