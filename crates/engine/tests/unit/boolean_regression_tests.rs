@@ -518,6 +518,27 @@ fn half_a_rod_joined_to_a_post_that_reaches_a_hair_over_its_end_builds() {
     assert!((v - want).abs() < 1e-6 * want, "{v} against {want}");
 }
 
+/// #40512: a ring joined to an upright cylinder that touches its outermost circle from inside, to
+/// within 0.000002 mm. 0.72.0 builds it. The volume is integrated apart from the kernel: at the
+/// distance r from the ring's axis the cylinder holds the arc 2 r acos((r² + c² - R²) / 2 r c), and
+/// there the ring is as high as the two share.
+#[test]
+fn a_cylinder_that_touches_a_rings_outermost_circle_joins_it() {
+    let (x, z) = (3.5779993866982243, -4.224);
+    let mut s = crate::session();
+    let steps = json!([
+        {"command": "solid.torus", "params": {"center": [0, 0, 0], "major": 9.056, "minor": 3.407, "operation": "new", "body_name": "A"}},
+        {"command": "solid.cylinder", "params": {"base": [x, 0, z], "axis": [0, 0, 1], "radius": 8.885, "height": 7.098, "operation": "new", "body_name": "B"}},
+        {"command": "solid.move", "params": {"bodies": ["B"], "axis": [0, 0, 1], "angle": 314.92, "origin": [x, 0, z]}},
+        {"command": "solid.move", "params": {"bodies": ["B"], "axis": [0, 0, 1], "angle": 133.64, "origin": [0, 0, 0]}},
+        {"command": "solid.combine", "params": {"target": "A", "tools": ["B"], "operation": "join"}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let v = volume(&s, &only.name);
+    assert!((v - 3046.528777).abs() < 1e-5, "{v}");
+}
+
 /// #38841: a ball round a ring that touches it from inside all round, but for the ball's centre,
 /// 0.01 to 0.1 mm off the ring's axis. On the far side a sliver of the ring, 1 to 6 mm high and as
 /// thin as the offset, stands out of the ball. Its crossing was missed: a cut and an intersect gave
