@@ -32,6 +32,7 @@ pub mod carried;
 pub mod chain;
 pub mod chord_step;
 pub mod circle_points;
+pub mod close_points;
 pub mod constraint;
 pub mod cover;
 pub mod cylinder;

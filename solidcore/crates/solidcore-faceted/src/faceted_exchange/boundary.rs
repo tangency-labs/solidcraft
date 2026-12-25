@@ -2,51 +2,13 @@
 
 use crate::geom::geom_utility::p1::segment_point_distance;
 use crate::Vec3;
+use cad_geom::close_points::{around, cell, groups_within};
 use std::collections::HashMap;
-
-fn cell(p: Vec3, width: f64) -> [i64; 3] {
-    p.to_array().map(|x| (x / width).floor() as i64)
-}
-
-fn around([x, y, z]: [i64; 3]) -> impl Iterator<Item = [i64; 3]> {
-    (-1..=1).flat_map(move |dx| {
-        (-1..=1).flat_map(move |dy| {
-            (-1..=1).filter_map(move |dz| {
-                Some([x.checked_add(dx)?, y.checked_add(dy)?, z.checked_add(dz)?])
-            })
-        })
-    })
-}
 
 /// The first corner in each transitive group of points at most `tolerance` apart.
 /// These representatives describe connectivity; they do not move the source vertices.
 pub fn coincident_vertices(points: &[[f64; 3]], tolerance: f64) -> Vec<usize> {
-    fn root(parent: &mut HashMap<usize, usize>, mut at: usize) -> usize {
-        while let Some(&next) = parent.get(&at) {
-            let grandparent = parent.get(&next).copied().unwrap_or(next);
-            parent.insert(at, grandparent);
-            at = grandparent;
-        }
-        at
-    }
-    let mut cells: HashMap<_, Vec<(usize, Vec3)>> = HashMap::new();
-    let mut parent = HashMap::new();
-    for (i, p) in points.iter().copied().map(Vec3::from).enumerate() {
-        let here = cell(p, tolerance);
-        for near in around(here) {
-            for &(j, q) in cells.get(&near).into_iter().flatten() {
-                if p.distance_squared(q) <= tolerance * tolerance {
-                    let a = root(&mut parent, i);
-                    let b = root(&mut parent, j);
-                    if a != b {
-                        parent.insert(a.max(b), a.min(b));
-                    }
-                }
-            }
-        }
-        cells.entry(here).or_default().push((i, p));
-    }
-    (0..points.len()).map(|i| root(&mut parent, i)).collect()
+    groups_within(points, tolerance, |_, _| true)
 }
 
 #[derive(Clone, Copy)]
@@ -129,14 +91,14 @@ pub fn resolvable_rings<'a>(
         let mut previous = None;
         for i in 0..=steps {
             let p = edge.a + (edge.b - edge.a) * (i as f64 / steps as f64);
-            let here = cell(p, width);
+            let here = cell(p.to_array(), width);
             if previous.replace(here) != Some(here) {
                 cells.entry(here).or_default().push(edge);
             }
         }
     }
     edges.iter().all(|edge| {
-        around(cell(edge.a, width)).all(|near| {
+        around(cell(edge.a.to_array(), width)).all(|near| {
             cells.get(&near).into_iter().flatten().all(|other| {
                 (other.ring == edge.ring && (other.start == edge.start || other.end == edge.start))
                     || segment_point_distance(other.a, other.b, edge.a).0 >= precision
@@ -148,18 +110,6 @@ pub fn resolvable_rings<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn neighbouring_cells_at_integer_limits_do_not_wrap() {
-        for edge in [i64::MIN, i64::MAX] {
-            let cells: Vec<_> = around([edge; 3]).collect();
-            assert_eq!(cells.len(), 8);
-            assert!(cells
-                .iter()
-                .flatten()
-                .all(|&coordinate| coordinate.abs_diff(edge) <= 1));
-        }
-    }
 
     #[test]
     fn touching_edges_and_transitive_corners_are_not_independent() {

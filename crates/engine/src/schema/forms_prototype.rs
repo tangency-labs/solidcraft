@@ -273,6 +273,13 @@ pub struct Pull {
     #[serde(default = "yes")]
     pub clearance: bool,
 }
+/// What a Weld within a distance joined: `weld` in the reply of `form.prototype.topology` and
+/// `form.prototype.weld`, and of their previews. `points` points became `into` points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct WeldReply {
+    pub points: usize,
+    pub into: usize,
+}
 /// What a Pull did: `pull` in the reply of `form.prototype.pull` and of its preview.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct PullReply {
@@ -623,6 +630,9 @@ pub struct Topology {
     /// openings, from 0 (straight lines between the openings) to 1 (the default).
     #[serde(default = "full_blend")]
     pub blend: f64,
+    /// Weld within a distance, in mm: every two points on open rims at most this far apart join
+    /// (only the picked `vertices` when there are any), instead of the picked points into one.
+    pub within: Option<f64>,
 }
 fn full_blend() -> f64 {
     1.0
@@ -726,8 +736,12 @@ pub enum FormObject {
 #[serde(deny_unknown_fields)]
 pub struct Weld {
     pub other: FormObject,
-    pub first_edge: [usize; 2],
-    pub second_edge: [usize; 2],
+    /// A free edge of the opening on this Form and one on the other: the two equal openings join.
+    pub first_edge: Option<[usize; 2]>,
+    pub second_edge: Option<[usize; 2]>,
+    /// Instead of the openings, a distance in mm: every rim point of the other Form at most this
+    /// far from a rim point of this one joins it.
+    pub within: Option<f64>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -857,6 +871,9 @@ pub struct Reply {
     /// whether the evaluated Form keeps the offset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull: Option<PullReply>,
+    /// What a Weld within a distance joined, in its own reply and in its preview's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weld: Option<WeldReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
