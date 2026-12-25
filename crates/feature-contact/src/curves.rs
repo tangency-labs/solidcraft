@@ -51,6 +51,7 @@ pub(crate) fn too_many_pieces(profiles: &[WallCurve], band: f64) -> bool {
 }
 
 /// A loop's segment as the outlines take it: as it is, or a free-form one held between arcs.
+#[allow(clippy::large_enum_variant)] // a rational piece's weights make `Seg2` large; these are short-lived and few
 enum Run {
     Kept(Seg2),
     Held(Vec<ArcBand>),
