@@ -1259,6 +1259,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
     let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
     let owners = Owners {
+        picks: Default::default(),
         bodies: vec![shown],
         covered_edges: Vec::new(),
         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
@@ -3283,7 +3284,7 @@ fn a_change_of_line_group_redraws_the_views_in_its_widths() {
 #[test]
 fn a_replys_text_and_fonts_keep_to_its_schema() {
     let style = solidcraft_sketch::TextStyle::default();
-    let (runs, fonts) = solidcraft_sketch::paper_text("\u{d8}12", None, "", Vec2::new(20.0, 30.0), 3.5, 0.5, &style).unwrap().unwrap();
+    let (runs, fonts) = solidcraft_sketch::paper_text("⌀12", None, "", Vec2::new(20.0, 30.0), 3.5, 0.5, &style).unwrap().unwrap();
     let items = runs.into_iter().map(Item::Text).collect();
     let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items }]);
     scene.add_fonts(fonts);
@@ -3308,9 +3309,15 @@ fn a_replys_text_and_fonts_keep_to_its_schema() {
     let reply = serde_json::to_value(reply).unwrap();
     let schema = output_schema_for::<SheetSceneResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
-    assert_eq!(reply["scene"]["groups"][0]["items"][0]["kind"], json!("text"));
-    assert_eq!(reply["scene"]["fonts"][0]["id"], reply["scene"]["groups"][0]["items"][0]["font"]);
-    assert!(reply["scene"]["fonts"][0].get("bytes").is_none());
+    let items = reply["scene"]["groups"][0]["items"].as_array().unwrap();
+    let fonts = reply["scene"]["fonts"].as_array().unwrap();
+    assert_eq!((items.len(), fonts.len()), (2, 2));
+    assert_ne!(items[0]["font"], items[1]["font"]);
+    for item in items {
+        assert_eq!(item["kind"], json!("text"));
+        assert!(fonts.iter().any(|font| font["id"] == item["font"]));
+    }
+    assert!(fonts.iter().all(|font| font.get("bytes").is_none()));
 }
 
 /// A run of text moves with its group: its start moves, and nothing else changes.
@@ -4203,8 +4210,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
             let resolved = Resolved {
                 status: dimension::Status::Ok,
                 measured: None,
-                text: Some("Ø1.00 THRU".into()),
-                number: Some("Ø1.00".into()),
+                text: Some("⌀1.00 THRU".into()),
+                number: Some("⌀1.00".into()),
                 label: Some(LabelKind::Diameter),
                 tolerance: None,
                 warnings: vec![],
@@ -4610,6 +4617,89 @@ fn a_point_finds_the_nearest_stroke_within_the_band() {
     assert_eq!(near(10.0, 10.75, 0.5), None, "past a line's end");
     assert!(close(near(10.0, 10.0, 0.0), 3, 0.0), "on it, with no band");
     assert_eq!(near(f64::NAN, 0.0, 1.0), None);
+}
+
+/// The left of two equally close lines is painted last. A decoration on the pointer has no
+/// model owner. Changing the pick band, or moving to a curved or multi-piece stroke, reuses
+/// the same index and must give exactly the result of the original scan.
+#[test]
+fn indexed_line_picks_match_a_scan_and_skip_distant_strokes() {
+    let stroke = |path| Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None };
+    let vertical = |x| stroke(vec![Seg2::Line { a: Vec2::new(x, -2.0), b: Vec2::new(x, 2.0) }]);
+    let mut items: Vec<_> = (0..1024).map(|i| vertical(f64::from(1023 - 2 * i))).collect();
+    items.push(vertical(0.0));
+    items.push(stroke(vec![Seg2::Arc { center: Vec2::new(0.0, 20.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }]));
+    items.push(stroke(vec![
+        Seg2::Line { a: Vec2::new(-5.0, 30.0), b: Vec2::new(0.0, 35.0) },
+        Seg2::Line { a: Vec2::new(0.0, 35.0), b: Vec2::new(5.0, 30.0) },
+    ]));
+    let mut sources = vec![Some((0, Source::Edge { edge: 0, tangent: false })); items.len()];
+    sources[1024] = None;
+    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((512, 1.0)));
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0_f64.next_down()), None);
+    let mut candidates = 0;
+    owners.pick_runs(&items, Vec2::ZERO, 1.0, |_, count| candidates += count);
+    assert!(candidates < 64, "a local pick visited {candidates} of {} strokes", items.len());
+    for i in -32..=32 {
+        let x = f64::from(i) * 0.25;
+        for y in [0.0, 2.25, 15.0, 20.0, 32.5] {
+            let p = Vec2::new(x, y);
+            for band in [0.0, 0.25, 1.0, 5.0] {
+                let scan = nearest_indexed_stroke(items.iter().enumerate().filter(|(at, _)| *at != 1024), p, band);
+                assert_eq!(owners.nearest(&items, p, band), scan, "point {p:?}, band {band}");
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_line_picks_filter_each_run_and_include_the_last_partial_run() {
+    let stroke =
+        |x| Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(x, -1.0), b: Vec2::new(x, 1.0) }], closed: false, width_mm: 0.5, pattern: None };
+    let mut items = vec![Item::Stroke { path: Vec::new(), closed: false, width_mm: 0.5, pattern: None }; 32_769];
+    let mut sources = vec![None; items.len()];
+    // The first two strokes share one box. Only the second can be picked.
+    items[0] = stroke(0.0);
+    items[1] = stroke(1.0);
+    items[32_768] = stroke(-1.0);
+    sources[1] = Some((0, Source::Edge { edge: 0, tangent: false }));
+    sources[32_768] = Some((0, Source::Edge { edge: 1, tangent: false }));
+    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((32_768, 1.0)));
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 0.1), None);
+    assert_eq!(owners.nearest(&items, Vec2::new(1.0, 0.0), 0.0), Some((1, 0.0)));
+}
+
+/// A hover and a click share the index of what the view shows. A move changes only the
+/// centre, but redrawing at another scale must retire the old boxes.
+#[test]
+fn indexed_line_picks_follow_a_move_and_a_redraw() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    settled(&mut s, sheet);
+    // Repeat the block's strokes in place to exercise the indexed path on a small model.
+    let drawn = &mut s.drawing_scenes.views.get_mut(&front).unwrap().drawn;
+    let group = Arc::make_mut(drawn.group.as_mut().unwrap());
+    let old = drawn.owners.as_ref().unwrap();
+    let mut items = old.items.clone();
+    for _ in 0..8 {
+        group.items.extend_from_within(..);
+        items.extend_from_within(..);
+    }
+    let owners = Arc::new(Owners { bodies: old.bodies.clone(), items, covered_edges: Vec::new(), picks: Default::default() });
+    drawn.owners = Some(owners.clone());
+    let right = Vec2::new(175.0, 150.0);
+    let hover = line_shown_at(&mut s, sheet, right, 0.1).unwrap().unwrap();
+    assert!(owners.picks.get().is_some_and(Option::is_some));
+    assert_eq!(line_at(&mut s, sheet, right, 0.1).unwrap(), Some(hover.clone()));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"place": {"at": [160.0, 150.0]}}}));
+    assert_eq!(line_shown_at(&mut s, sheet, right, 0.1).unwrap(), None);
+    let moved = line_shown_at(&mut s, sheet, Vec2::new(185.0, 150.0), 0.1).unwrap().unwrap();
+    assert_eq!(moved.source, hover.source);
+    assert!(Arc::ptr_eq(&owners, s.drawing_scenes.views[&front].drawn.owners.as_ref().unwrap()));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
+    assert!(line_at(&mut s, sheet, Vec2::new(172.5, 150.0), 0.1).unwrap().is_some());
+    assert!(!Arc::ptr_eq(&owners, s.drawing_scenes.views[&front].drawn.owners.as_ref().unwrap()));
 }
 
 fn line_under(s: &mut Session, sheet: u64, point: [f64; 2], band: f64) -> Value {
@@ -6624,6 +6714,8 @@ fn centre_annotations_respect_the_cumulative_paper_budget() {
         kind,
         group: Some(Group { object, kind, items: vec![stroke.clone(); count] }),
         why: None,
+        fonts: Vec::new(),
+        pending: false,
         rim: None,
     };
     assembly.add_centre_annotations([mark(1, ObjectKind::CentreMark, 2), mark(2, ObjectKind::CentreLine, 1)]);
@@ -7216,7 +7308,7 @@ fn automatic_mark_scan_failure_is_reported_without_hiding_manual_annotations() {
     let frame = s.drawing_scenes.views.get(&front).unwrap().drawn.frame.unwrap();
     let d = s.drawing("test").unwrap().clone();
     let frames = BTreeMap::from([(front, (frame, Vec2::ZERO))]);
-    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)), &Default::default());
+    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)), &Default::default(), true);
     let record = sheet_of(&d, sheet).unwrap();
     let mut assembly = assemble_for_test(record, d.projection, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
     assembly.add_centre_annotations(marks);
@@ -9476,7 +9568,16 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
             for column in 0..30 {
                 let centre = Vec2::new(35.0 + 10.0 * f64::from(column), 35.0 + 10.0 * f64::from(row));
                 let group = marks::group(view, centre, 2.0, 0.5, drawing.line_group, is_iso_a_sheet(sheet)).unwrap();
-                annotations.push(Mark { object: view, view, kind: ObjectKind::CentreMark, group: Some(group), why: None, rim: None });
+                annotations.push(Mark {
+                    object: view,
+                    view,
+                    kind: ObjectKind::CentreMark,
+                    group: Some(group),
+                    why: None,
+                    fonts: Vec::new(),
+                    pending: false,
+                    rim: None,
+                });
                 let crossing = centre + Vec2::X;
                 assembly.gap_obstacles.lines.push((crossing - Vec2::Y * 0.5, crossing + Vec2::Y * 0.5));
                 let text = centre + Vec2::new(3.0, 3.0);

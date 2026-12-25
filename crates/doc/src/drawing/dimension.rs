@@ -103,8 +103,8 @@ use crate::display_units::{NumberFormat, decimal_text, format_value, unit_scale}
 use crate::expr;
 use crate::format::MAX_REAL;
 use crate::tolerance::{
-    DimensionStyle, DimensionValue, DimensionWarning, Repeat, Role, Tolerance, TolerancePresentation, ToleranceText, format_dimension,
-    format_limits_pair,
+    DIAMETER_SIGN, DimensionStyle, DimensionValue, DimensionWarning, Repeat, Role, SPHERICAL_DIAMETER, Tolerance, TolerancePresentation,
+    ToleranceText, format_dimension, format_limits_pair,
 };
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
@@ -215,7 +215,7 @@ fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format
         LabelKind::Radius => format!("R{}", length()),
         LabelKind::Diameter => format!("{DIAMETER_SIGN}{}", length()),
         LabelKind::SphericalRadius => format!("SR{}", length()),
-        LabelKind::SphericalDiameter => format!("S{DIAMETER_SIGN}{}", length()),
+        LabelKind::SphericalDiameter => format!("{SPHERICAL_DIAMETER}{}", length()),
     }
 }
 
@@ -307,9 +307,6 @@ pub const MAX_CHAIN_POINTS: usize = 64;
 pub const MAX_MODEL_NAME_BYTES: usize = 256;
 /// The most targets a set of dimensions from one origin measures.
 pub const MAX_SET_TARGETS: usize = 64;
-/// What a diameter's number follows: Ø (U+00D8), as tolerance texts write it. The diameter sign
-/// U+2300 isn't in the bundled fonts, so it would print as a missing glyph.
-pub(crate) const DIAMETER_SIGN: &str = "Ø";
 
 /// A tolerance or ISO 286 fit code on a single dimension (#26390): the one type sketch dimensions,
 /// model annotations and drawing dimensions share (RFC 0025, §4.3), saved as drawings always saved it.
@@ -3845,7 +3842,7 @@ fn label_prefix(kind: LabelKind) -> &'static str {
         LabelKind::Radius => "R",
         LabelKind::Diameter => DIAMETER_SIGN,
         LabelKind::SphericalRadius => "SR",
-        LabelKind::SphericalDiameter => "SØ",
+        LabelKind::SphericalDiameter => SPHERICAL_DIAMETER,
     }
 }
 

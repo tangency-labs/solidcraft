@@ -303,6 +303,14 @@ pub(crate) fn run_request(app: &mut SolveApp, d: &mut Dialog) {
     }
 }
 
+/// Names the rules' values that add a number without a unit (`Thickness + 0.02`), which gives
+/// another size in a design with another unit; None when there are none.
+fn without_a_unit(rules: &[PackRule]) -> Option<String> {
+    let found: Vec<String> =
+        rules.iter().flat_map(|row| row.lengths_without_a_unit().into_iter().map(|key| format!("{} ({key})", row.rule.name))).collect();
+    (!found.is_empty()).then(|| tr!("sheet.library.number_without_unit", values = &found.join(", ")))
+}
+
 fn import(app: &mut SolveApp, path: &str) -> (String, bool) {
     let bytes = match solidcraft_engine::io::vfs::read(path, library::MAX_PACK_BYTES) {
         Ok(bytes) => bytes,
@@ -322,6 +330,10 @@ fn import(app: &mut SolveApp, path: &str) -> (String, bool) {
     if !read.skipped.is_empty() {
         message.push(' ');
         message.push_str(&tr!("sheet.library.skipped", fields = &read.skipped.join(", ")));
+    }
+    if let Some(note) = without_a_unit(&read.pack.rules) {
+        message.push(' ');
+        message.push_str(&note);
     }
     (message, false)
 }
@@ -343,24 +355,26 @@ fn export(app: &mut SolveApp, path: &str) -> (String, bool) {
             row
         })
         .collect();
-    let mut not_written = Vec::new();
+    let mut notes = Vec::new();
     if !left_out.is_empty() {
-        not_written.push(tr!("sheet.library.export_newer", names = &left_out.join(", ")));
+        notes.push(tr!("sheet.library.export_newer", names = &left_out.join(", ")));
     }
     if !needs_design.is_empty() {
-        not_written.push(tr!("sheet.library.export_needs_design", names = &needs_design.join(", ")));
+        notes.push(tr!("sheet.library.export_needs_design", names = &needs_design.join(", ")));
     }
     let count = rows.len();
     if count == 0 {
         // No personal rule this version can write as a pack row.
-        return (not_written.join(" "), true);
+        return (notes.join(" "), true);
     }
+    // A personal rule saved before its numbers got their unit (#39398).
+    notes.extend(without_a_unit(&rows));
     let pack = RulePack { rules: rows, ..RulePack::default() };
     let text = if path.to_lowercase().ends_with(".csv") { library::write_csv(&pack) } else { library::write_json(&pack) };
     match solidcraft_engine::io::vfs::write(path, text.as_bytes()) {
         Ok(()) => {
             let mut message = tr!("sheet.library.exported", count = &count.to_string());
-            for note in &not_written {
+            for note in &notes {
                 message.push(' ');
                 message.push_str(note);
             }
