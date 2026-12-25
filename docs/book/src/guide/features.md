@@ -580,9 +580,11 @@ against the drafted wall. That includes a round along a top edge, a loop of top 
 at sharp corners, a root round where a rib meets a plate, and a boss's top round. Where the
 draft can't rebuild them, the rounds are refused as before. An inside corner drawn as an arc
 in the sketch goes to the draft the same way, and if it can't follow, the refusal says to draw
-the corner square and round it after the draft. Rounds that meet other rounds, such
-as a top round carried round corners that were rounded first, or the corners where three
-rounded edges meet, can't follow yet, and are refused as before.
+the corner square and round it after the draft. Rounds that meet other rounds only
+tangentially, such as a top round carried round corners that were rounded first, or the corners
+where three rounded edges meet, go to the draft too; where it can't put them back, the refusal
+lists them as rounds that can't follow. Rounds that meet another round along a sharp edge, or
+run on into a freeform corner patch, can't follow yet, and are refused before the draft.
 Certain shapes are refused, including a face with negative draft
 (an undercut: it widens away from the parting plane, so the mold half can't pull off), a hole or inside round that may need a core (one across the pull, off the parting plane),
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces

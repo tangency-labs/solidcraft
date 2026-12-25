@@ -390,57 +390,40 @@ fn left_to_the_kernel(facts: &[FaceFacts], i: usize, angle: f64, kept: &BTreeSet
     !rounds.meeting.contains(&i) && (rounds.corners.contains(&i) || follows_drafted_wall(facts, i, angle, kept))
 }
 
-/// The rounds of one side `body` (`facts`, its faces' facts against `pull`) whose proved range of
-/// normals reaches past the undercut threshold (a quarter turn and [`UNDERCUT_SLACK`]), asked
-/// exactly whether a point of them leans back past it (`kernel::normals_past`): the range is a
-/// bound, which can reach past the threshold where a round meets an upright wall (a boss's top
-/// round, from up to square to the pull: 90.37° on the kernel since d063c1be74). One with no such
-/// point has that threshold as the top of its range, still a proved bound. A torus the kernel
-/// can't settle either way has no proved range, so it's judged by the faces it rounds into
-/// ([`leans_back`]), as before its range was bounded. One with such a point, or a cylinder or a
-/// ball not settled, keeps its range, an undercut as before: a cylinder's range is read from its
-/// own arc, so one past the threshold leans back (the piece of a full round the parting plane
-/// cuts). Rounds are a Fillet's cylinders, tori and balls across the pull, not kept.
-///
-/// # Errors
-/// The kernel's that are passed on ([`passed_on`]: a stop among them); any other leaves the
-/// ranges as they were.
-fn rounds_proved_upright(body: &kernel::Body, facts: &mut [FaceFacts], pull: &Pull, kept: &BTreeSet<usize>) -> Result<()> {
+/// The tori across the pull of one side (`facts`, its faces' facts), not kept, whose proved range
+/// of normals straddles the undercut threshold (a quarter turn and [`UNDERCUT_SLACK`]): the range
+/// is a bound, which reaches past the threshold where a round meets an upright face (a boss's top
+/// round, from straight up to square to the pull, reads 0° to 90.37° on the kernel since
+/// d063c1be74, #40694). Where such a torus meets two faces tangentially along its edges, each with
+/// a proved range within the threshold, its normals run between theirs in each section
+/// ([`leans_back`]), so it doesn't lean back: its range is taken as not proved, and it's judged
+/// by those faces, as in 0.72.0. One with fewer such faces (a torus running on into another
+/// round, as in a flared knob), or with one that leans back, keeps its range: an undercut, as on
+/// main.
+fn tori_within_their_faces(facts: &mut [FaceFacts], kept: &BTreeSet<usize>) {
     use std::f64::consts::FRAC_PI_2;
     let threshold = FRAC_PI_2 + UNDERCUT_SLACK;
-    let asked: Vec<usize> = facts
+    let upright = |g: usize| facts.get(g).is_some_and(|g| g.normals.is_some_and(|[_, hi]| hi <= threshold));
+    let within: Vec<usize> = facts
         .iter()
         .enumerate()
         .filter(|&(i, f)| {
+            let beside: BTreeSet<usize> = f.tangent.iter().filter(|t| t.shares_edge && t.face != i).map(|t| t.face).collect();
             !kept.contains(&i)
                 && matches!(f.lie, Lie::RoundAcross | Lie::Other)
-                && matches!(f.shape, Shape::Cylinder | Shape::Torus | Shape::Sphere)
+                && f.shape == Shape::Torus
                 && f.catch == Catch::Free
-                && f.normals.is_some_and(|[_, hi]| hi > threshold)
+                && f.normals.is_some_and(|[lo, hi]| lo <= threshold && hi > threshold)
+                && beside.len() >= 2
+                && beside.iter().all(|&g| upright(g))
         })
         .map(|(i, _)| i)
         .collect();
-    if asked.is_empty() {
-        return Ok(());
-    }
-    let found = match kernel::normals_past(body, &asked, pull, threshold) {
-        Ok(found) => found,
-        Err(e) if passed_on(&e) => return Err(e.into()),
-        Err(_) => return Ok(()),
-    };
-    for (&i, past) in asked.iter().zip(&found) {
-        let Some(f) = facts.get_mut(i) else { continue };
-        match past {
-            NormalsPast::Nowhere => {
-                if let Some([lo, _]) = f.normals {
-                    f.normals = Some([lo.min(threshold), threshold]);
-                }
-            }
-            NormalsPast::Unknown if f.shape == Shape::Torus => f.normals = None,
-            _ => {}
+    for i in within {
+        if let Some(f) = facts.get_mut(i) {
+            f.normals = None;
         }
     }
-    Ok(())
 }
 
 /// What the kernel proves (`kernel::normals_past`) about the freeform faces of one side `body`
@@ -1589,7 +1572,7 @@ pub(crate) fn evaluate(
     // `kept` its faces kept as drawn, `cut_here` its pieces of faces the parting plane cuts.
     let side_of = |body: &kernel::Body, side: f64, kept: &BTreeSet<usize>, cut_here: &BTreeSet<usize>| -> Result<Sorted> {
         let mut facts = kernel::pull_side_facts(body, &pull(side))?;
-        rounds_proved_upright(body, &mut facts, &pull(side), kept)?;
+        tori_within_their_faces(&mut facts, kept);
         let proved = freeform_proofs(body, &facts, &pull(side), a, kept)?;
         // What the kernel's draft of the walls this side drafts does with its full rounds. A
         // round the parting plane cuts doesn't follow: the kernel keeps its top, which is on the
@@ -2241,6 +2224,53 @@ mod tests {
             let rounds = read(beside);
             assert!(!rounds.trimmed.contains(&0) && !refused(&rounds), "{beside:?}: {rounds:?}");
         }
+    }
+
+    /// A torus whose proved range only reaches past upright (a boss's top round, 0° to 90.37°:
+    /// #40694) is judged by the two faces it meets tangentially along its edges, each upright (the
+    /// post's wall and the boss's top), and goes to the kernel's draft. A torus whose range
+    /// straddles the threshold and that meets only one face it can be judged by (an S-flare on a
+    /// knob, two tori running on into each other below a wall: solidcore records no torus beside a
+    /// torus), or meets one that leans back (a face facing down), keeps its range: an undercut.
+    #[test]
+    fn a_straddling_torus_is_judged_by_its_faces_only_where_two_are_upright() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let angle = 3f64.to_radians();
+        let none = BTreeSet::new();
+        let side = |face| Tangent { face, shares_edge: true };
+        let wall = |plane| facts(Lie::Along, Shape::Cylinder, [FRAC_PI_2, FRAC_PI_2], Vec::new(), plane);
+        let sorted = |faces: &mut Vec<FaceFacts>| {
+            tori_within_their_faces(faces, &none);
+            sort_side_rounds(faces, angle, &none, &Rounds::default())
+        };
+        // the boss's top round, tangent to the post's wall and to the top
+        let mut boss = vec![
+            facts(Lie::Other, Shape::Torus, [0.0, FRAC_PI_2 + 0.372f64.to_radians()], vec![side(1), side(2)], None),
+            wall(None),
+            facts(Lie::Across, Shape::Plane, [0.0, 0.0], Vec::new(), Some(2)),
+        ];
+        let done = sorted(&mut boss);
+        assert_eq!(boss[0].normals, None);
+        assert!(done.refused.is_empty(), "{done:?}");
+        // the S-flare: a concave torus below the upper wall, then a convex one above the lower
+        // wall, meeting each other facing straight down; each records only its own wall
+        let mut flare = vec![
+            facts(Lie::Other, Shape::Torus, [FRAC_PI_2, PI], vec![side(2)], None),
+            facts(Lie::Other, Shape::Torus, [FRAC_PI_2 - 0.1, PI], vec![side(3)], None),
+            wall(None),
+            wall(None),
+        ];
+        let refused = sorted(&mut flare).refused;
+        assert!(flare[0].normals.is_some() && flare[1].normals.is_some());
+        assert!(refused.contains(&(0, Why::Undercut)) && refused.contains(&(1, Why::Undercut)), "{refused:?}");
+        // two faces met along edges, one of them facing down
+        let mut under = vec![
+            facts(Lie::Other, Shape::Torus, [FRAC_PI_2 - 0.1, PI], vec![side(1), side(2)], None),
+            wall(None),
+            facts(Lie::Across, Shape::Plane, [PI, PI], Vec::new(), Some(2)),
+        ];
+        let refused = sorted(&mut under).refused;
+        assert!(under[0].normals.is_some() && refused.contains(&(0, Why::Undercut)), "{refused:?}");
     }
 
     /// A round across the pull rides two drafted planes only where it meets them along edges:
