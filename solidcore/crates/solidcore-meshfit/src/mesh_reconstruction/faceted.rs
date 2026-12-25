@@ -132,13 +132,23 @@ pub(super) fn build(
     k: &mut Kernel,
     mesh: &TriMesh,
 ) -> std::result::Result<MeshReconstruction, ReconstructionError> {
-    build_traced(k, mesh).map(|(made, _)| made)
+    build_traced(k, mesh, Folds::Joined).map(|(made, _)| made)
+}
+
+/// What becomes of the two sides of a fold in a flat face.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Folds {
+    /// One face, where [`cancel_folds`] proves it.
+    Joined,
+    /// Two faces on each other.
+    Apart,
 }
 
 /// [`build`], with the face each triangle is part of.
 pub(super) fn build_traced(
     k: &mut Kernel,
     mesh: &TriMesh,
+    folds: Folds,
 ) -> std::result::Result<(MeshReconstruction, TriangleFaces), ReconstructionError> {
     let touching = edge_uses(mesh);
     let mut owner = Owners::new();
@@ -148,7 +158,10 @@ pub(super) fn build_traced(
         }
     }
     let (mut groups, mut planes) = planar_groups(k, mesh, &touching)?;
-    let joined = cancel_folds(k, mesh, &touching, &groups, &planes)?;
+    let joined = match folds {
+        Folds::Joined => cancel_folds(k, mesh, &touching, &groups, &planes)?,
+        Folds::Apart => None,
+    };
     split_touching_loop_groups(k, mesh, &mut groups, &mut planes)?;
     // The faces as they are without the join, whose numbers the solid's faces keep.
     let mut apart = None;
@@ -263,6 +276,7 @@ pub(super) fn build_traced(
         face_numbers,
         numbered: ReconstructionKind::Faceted,
         overlapping: false,
+        united: None,
     };
     Ok((made, faces))
 }

@@ -3388,6 +3388,8 @@ fn a_post_through_a_plate_is_united_with_it() {
 ///   z = 2 to 5.
 /// - 3 x 6 x 3 (54 mm³) below and beside the plate, on its lower edge x = 10 only: a solid of
 ///   its own.
+///
+/// 0.72.0 left parts that meet so as the mesh's facets, whose numbers its designs name.
 #[test]
 fn united_parts_may_touch_along_an_edge() {
     let mut boxed = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
@@ -3413,6 +3415,7 @@ fn united_parts_may_touch_along_an_edge() {
         let mut k = Kernel::default();
         let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
         assert!(!result.overlapping, "{what}");
+        assert!(matches!(result.united, Some(PlacesIn::Facets)), "{what}");
         let mut body = result.body;
         assert_eq!(regions_and_shells(&mut k, &body).0, regions, "{what}");
         let got = native::volume(&mut k, &mut body).unwrap().unwrap();

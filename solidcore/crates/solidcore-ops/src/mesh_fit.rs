@@ -6,7 +6,7 @@
 
 use solidcore::mesh_reconstruction::{
     reconstruct_leaving_strips_open, reconstruct_with_diagnostics,
-    MeshReconstruction as KernelReconstruction, ReconstructionError, MAX_TRIANGLES,
+    MeshReconstruction as KernelReconstruction, PlacesIn, ReconstructionError, MAX_TRIANGLES,
 };
 pub use solidcore::mesh_reconstruction::{ReconstructionKind, FACE_ORDER_VERSION};
 use solidcore::SolidError;
@@ -38,6 +38,20 @@ pub struct MeshReconstruction {
     /// Parts of the mesh may still run through each other in `body`, their shared volume
     /// counted twice.
     pub overlapping: bool,
+    /// For a mesh whose parts were united, what 0.72.0 numbered its faces by.
+    pub united: Option<UnitedPlaces>,
+}
+
+/// The numbers SolidCraft 0.72.0 gave the faces of a mesh whose parts are united: their places in
+/// the solid it made, with both sides of every fold, or the numbers of the mesh's facets where it
+/// did not unite the parts. Designs it saved name the faces by them.
+#[derive(Clone, Debug)]
+pub struct UnitedPlaces {
+    /// The representation of that solid.
+    pub kind: ReconstructionKind,
+    /// The numbers of each face of [`MeshReconstruction::body`], in ascending order; none for a
+    /// face that solid had not.
+    pub places: Vec<Vec<u32>>,
 }
 
 /// A source mesh as it is handed in: its corners (mm), and its triangles over them.
@@ -169,10 +183,10 @@ fn answered(
 /// The kernel's solid written as a record.
 fn exported(fitted: KernelReconstruction) -> Result<MeshReconstruction> {
     let (kind, numbered, overlapping) = (fitted.kind, fitted.numbered, fitted.overlapping);
-    let kept = fitted.face_numbers;
+    let (kept, united) = (fitted.face_numbers, fitted.united);
     let (body, order) = Body::new(fitted.body).to_record()?;
+    let places = order.record_faces();
     let face_numbers = if let Some(kept) = kept {
-        let places = order.record_faces();
         let mut numbers = vec![Vec::new(); body.faces.len()];
         for (face, number) in kept {
             if let Some(list) = places
@@ -186,12 +200,45 @@ fn exported(fitted: KernelReconstruction) -> Result<MeshReconstruction> {
     } else {
         (0..).take(body.faces.len()).map(|n| vec![n]).collect()
     };
+    let united = match united {
+        None => None,
+        Some(PlacesIn::Body) => Some(UnitedPlaces {
+            kind,
+            places: (0..).take(body.faces.len()).map(|n| vec![n]).collect(),
+        }),
+        Some(PlacesIn::Facets) => Some(UnitedPlaces {
+            kind: ReconstructionKind::Faceted,
+            places: face_numbers.clone(),
+        }),
+        Some(PlacesIn::Unfolded { body: was, faces }) => {
+            let was = match Body::new(*was).to_record() {
+                Ok((_, order)) => order.record_faces(),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                // No design can name the faces of a solid that has no record.
+                Err(_) => std::collections::BTreeMap::new(),
+            };
+            let mut numbers = vec![Vec::new(); body.faces.len()];
+            for (unfolded, face) in faces {
+                let list = places.get(&face);
+                let list = list.and_then(|&place| numbers.get_mut(place as usize));
+                if let (Some(list), Some(&number)) = (list, was.get(&unfolded)) {
+                    list.push(number);
+                }
+            }
+            numbers.iter_mut().for_each(|list| list.sort_unstable());
+            Some(UnitedPlaces {
+                kind,
+                places: numbers,
+            })
+        }
+    };
     Ok(MeshReconstruction {
         body,
         kind,
         face_numbers,
         numbered,
         overlapping,
+        united,
     })
 }
 
@@ -437,6 +484,9 @@ mod tests {
     /// has the number of the facet on its plane: one face for each, two for each of the post's
     /// walls, which the part cuts in two, and none for the triangle facing up. The plate and its
     /// post are both analytic, and their faces still have the facets' numbers.
+    ///
+    /// 0.72.0 counted the places of the faces instead: of the same solid, or of one of 16 faces
+    /// with the triangle facing up as a face of its own, whose place no face has now.
     #[test]
     #[allow(clippy::disallowed_methods)] // the test's own planes, not ops geometry
     fn united_parts_keep_the_numbers_of_the_meshs_facets() {
@@ -544,6 +594,18 @@ mod tests {
                     [part, post]
                 };
                 assert_eq!(found, wanted.concat(), "{what}");
+                let united = made.united.unwrap();
+                assert_eq!(united.kind, made.kind, "{what}");
+                let mut places = united.places.concat();
+                assert!(united.places.iter().all(|p| p.len() == 1), "{what}");
+                if !folded {
+                    assert!((0..).zip(&places).all(|(n, &place)| n == place), "{what}");
+                }
+                places.sort_unstable();
+                places.dedup();
+                assert_eq!(places.len(), made.body.faces.len(), "{what}");
+                let past = places.len() + usize::from(folded);
+                assert!((places[places.len() - 1] as usize) < past, "{what}");
             }
         }
     }
