@@ -1690,7 +1690,7 @@ fn retained_offset_target_patch(
 /// What [`offset_from_the_first`] makes of a face.
 enum FromTheFirst {
     /// Its new surface, and whether the face goes on the way its earlier offset went.
-    Moved(Surface, bool),
+    Moved(Box<Surface>, bool),
     /// The face was cut back from a surface it goes back towards, and that surface cannot be
     /// used: its net would be carried on where the surface was, straight.
     CutOff,
@@ -1741,18 +1741,16 @@ fn offset_from_the_first(
     };
     let middle = domain.evaluate(0.5, 0.5);
     let own_normal = own.evaluate_normal(k, middle, Side::Right, Side::Right)?;
-    // (on other parameters than the first surface's no way is known, and none is taken)
-    let same = if first.at_the_bases_parameters() {
-        let normal = first
+    let base_normal =
+        first
             .base()
-            .evaluate_normal(k, middle, Side::Right, Side::Right)?;
-        own_normal.dot(normal)
-    } else {
-        0.0
-    };
+            .evaluate_normal(k, first.base_parameters(middle), Side::Right, Side::Right)?;
+    let same = own_normal.dot(base_normal);
     let further = if same < 0.0 { -out } else { out };
-    // the net's proof as it now stands
-    let proved = same.abs() > SAME_WAY
+    // the net's proof as it now stands (on other parameters than the first surface's that surface
+    // does not fit the face's trims, and is not taken)
+    let proved = first.at_the_bases_parameters()
+        && same.abs() > SAME_WAY
         && match first.recertify(k, net) {
             Ok(bound) => bound <= first.bound().max(b.tolerance()),
             Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
@@ -1771,13 +1769,13 @@ fn offset_from_the_first(
     let onward = further * first.distance() > 0.0;
     let total = first.distance() + further;
     if total.abs() <= crate::math::EFF_ZERO {
-        return Ok(FromTheFirst::Moved(first.base().clone(), onward));
+        return Ok(FromTheFirst::Moved(Box::new(first.base().clone()), onward));
     }
     match first
         .base()
         .create_offset_surface(k, total, make.this_approx_tol_3d() / 10.0)?
     {
-        Some(moved) => Ok(FromTheFirst::Moved(moved, onward)),
+        Some(moved) => Ok(FromTheFirst::Moved(Box::new(moved), onward)),
         None => Err(failed(OffsetFailure::MoveCollapses { face: f, distance })),
     }
 }
@@ -2209,7 +2207,12 @@ fn planar_face_beyond_plane(
 /// which yields `||P(u, v) - Q(u, v)|| <= max_i ||P_i - Q_i|| + (max_i |1 - c v_i / w_i|) * diam(Q)`
 /// at every parameter `(u, v)` in the shared box, plus any certified procedural net bounds and
 /// outward-rounded arithmetic / refinement rounding enclosures.
-fn lies_on_extension(k: &Kernel, s: &Surface, target: &Surface, tol: f64) -> Result<bool> {
+pub(crate) fn lies_on_extension(
+    k: &Kernel,
+    s: &Surface,
+    target: &Surface,
+    tol: f64,
+) -> Result<bool> {
     use crate::geom::certified::{gamma, next_up, product_bounds, quotient_bounds, sum_bounds};
     use crate::nurbs::math::NOW;
     use crate::nurbs::srf_basic::Direction;
@@ -4568,7 +4571,7 @@ impl OffsetFacesExecutive {
             let surface = match offset_from_the_first(k, b, &make, f, distance)? {
                 FromTheFirst::Moved(surface, onward) => {
                     from_the_first = Some(from_the_first.unwrap_or(true) && onward);
-                    surface
+                    *surface
                 }
                 // no net of what is left of the face shows the part it needs back
                 FromTheFirst::CutOff => {

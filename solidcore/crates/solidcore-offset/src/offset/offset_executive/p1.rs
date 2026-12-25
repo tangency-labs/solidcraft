@@ -127,6 +127,7 @@ use crate::math::{Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::offset::offset_faces::lies_on_extension;
 use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
@@ -1642,10 +1643,10 @@ impl OffsetExecutive {
                 if let Some(SurfaceKind::OffsetSurface(offset)) =
                     brep.face(f)?.surface.as_ref().map(Surface::kind)
                 {
-                    let base = offset
-                        .extended_base_surface()
-                        .unwrap_or_else(|| offset.base_surface());
-                    carried_on.insert(f, base.clone());
+                    let base = offset.with_extended_base_surface(|extended| {
+                        extended.unwrap_or_else(|| offset.base_surface()).clone()
+                    });
+                    carried_on.insert(f, base);
                 }
             }
         }
@@ -1703,7 +1704,8 @@ impl OffsetExecutive {
 
         for (f, net, _) in &mut fix {
             if let Some(base) = carried_on.get(f) {
-                keep_the_whole_base(kernel, net, base, asked, approximation_tol_3d)?;
+                let body = brep.tolerance();
+                keep_the_whole_base(kernel, net, base, asked, approximation_tol_3d, body)?;
             }
         }
 
@@ -4962,7 +4964,10 @@ pub fn certified_offset_surface_with_joints(
 /// offset of, whole. What a face moved out reaches past its walls is cut off the net, and a later
 /// offset back in needs it again. Where the face goes past that surface on some side, the base is
 /// `carried_on`, the same surface as the operation carried it on, over the face and the surface's
-/// own extent. Nothing is changed where no proof is found ([`give_wider_base`]).
+/// own extent; only where the two are proved one surface over the box they share, since every face
+/// moved in the same step is in `asked`, by the same distance. The proof's limit is the tolerance
+/// the net was fitted to ([`offset_fit_tolerance`] of `asked_tol` and the body's). Nothing is
+/// changed where no proof is found ([`give_wider_base`]).
 ///
 /// # Errors
 ///
@@ -4972,36 +4977,50 @@ fn keep_the_whole_base(
     net: &mut Surface,
     carried_on: &Surface,
     asked: &[OffsetSurface],
-    limit: f64,
+    asked_tol: f64,
+    body: f64,
 ) -> Result<()> {
     let Some(distance) = net.offset_definition().map(OffsetDefinition::distance) else {
         return Ok(());
     };
+    let limit = offset_fit_tolerance(asked_tol, distance, body);
     let used = net.natural_uv_domain_with_nurb(kernel)?;
+    // first the surfaces that hold the whole face, then those it goes past
+    let mut gone_past = Vec::new();
     for offset in asked {
         if offset.offset_distance().to_bits() != distance.to_bits() {
             continue;
         }
-        let own = offset.base_surface();
+        let Some(own) = bare_net(kernel, offset.base_surface())? else {
+            continue;
+        };
         let whole = own.natural_uv_domain_with_nurb(kernel)?;
         if whole.contains_point(used.min(), 0.0) && whole.contains_point(used.max(), 0.0) {
-            if let Some(base) = bare_net(kernel, own)? {
-                if give_wider_base(kernel, net, base, limit)? {
-                    return Ok(());
-                }
+            if give_wider_base(kernel, net, own, limit)? {
+                return Ok(());
             }
+        } else {
+            gone_past.push((own, whole));
         }
-        // the face goes past the surface on some side: the two together
+    }
+    let Some(carried_on) = bare_net(kernel, carried_on)? else {
+        return Ok(());
+    };
+    let there = carried_on.natural_uv_domain_with_nurb(kernel)?;
+    for (own, whole) in gone_past {
+        match lies_on_extension(kernel, &carried_on, &own, limit) {
+            Ok(true) => {}
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Ok(false) | Err(_) => continue,
+        }
+        // the face goes past its surface on some side: the two together
         let mut base = carried_on.clone();
-        let there = base.natural_uv_domain_with_nurb(kernel)?;
         let mut both = there.intersect(&whole.union(&used))?;
         if crate::error::ignored(base.trim_with_domain(kernel, &mut both))?.is_none() {
             continue;
         }
-        if let Some(base) = bare_net(kernel, &base)? {
-            if give_wider_base(kernel, net, base, limit)? {
-                return Ok(());
-            }
+        if give_wider_base(kernel, net, base, limit)? {
+            return Ok(());
         }
     }
     Ok(())

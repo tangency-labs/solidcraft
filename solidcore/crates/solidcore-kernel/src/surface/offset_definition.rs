@@ -204,7 +204,8 @@ pub(crate) fn moved_offset_bound(
 /// the certified bound of the net from `S + d n` (module docs).
 #[derive(Debug, Clone)]
 pub struct OffsetDefinition {
-    /// The surface the offset is of (the sub-net the sheet was certified on).
+    /// The surface the offset is of: the sub-net the sheet was certified on, or that surface
+    /// whole ([`give_wider_base`]).
     pub(crate) base: Surface,
     /// The signed distance along the base's NURB normal.
     distance: f64,
@@ -329,6 +330,12 @@ impl OffsetDefinition {
     #[must_use]
     pub fn at_the_bases_parameters(&self) -> bool {
         self.map == OffsetMap::default()
+    }
+
+    /// The base's parameters at the net's `uv`.
+    #[must_use]
+    pub fn base_parameters(&self, uv: Point2) -> Point2 {
+        self.map.base_uv(uv)
     }
 
     /// Whether the base goes on past `net`, the natural domain of the definition's net, on some

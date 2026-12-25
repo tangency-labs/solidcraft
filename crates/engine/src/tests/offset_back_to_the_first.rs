@@ -62,6 +62,36 @@ fn a_spline_top_moved_out_and_back_is_the_top_as_drawn() {
     }
 }
 
+/// Two spline faces moved together, the bottom's parameters longer than the top's in the first ring
+/// and shorter in the second: each comes back to its own surface, whole, and not to as much of it
+/// as the other's parameters cover.
+#[test]
+fn two_spline_faces_moved_together_come_back_each_to_its_own() {
+    for (r0, r1) in [(8.0, 34.0), (14.0, 27.0)] {
+        let third = (r1 - r0) / 3.0;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Q"}));
+        run(&mut s, "sketch.line", json!({"points": [[11, 20], [r0, 0]]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[r0, 0], [r0 + third, -4], [r0 + 2.0 * third, -4], [r1, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[r1, 0], [30, 20]]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[30, 20], [24, 25], [17, 25], [11, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Q", "axis": "Z", "angle": "360 deg", "body_name": "Ring"}));
+        let want = volume(&mut s);
+        for d in [2.0, -2.0] {
+            let both: Vec<Value> = faces(&mut s, "Ring")
+                .iter()
+                .filter(|f| !matches!(f["surface_type"].as_str(), Some("plane" | "cylinder" | "cone")))
+                .map(|f| f["name"].clone())
+                .collect();
+            assert_eq!(both.len(), 2, "{both:?}");
+            run(&mut s, "solid.offset_face", json!({"body": "Ring", "faces": both, "distance": d}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
+        }
+        assert!(rel(volume(&mut s), want) < 1e-9, "{r0} to {r1}: {} not {want}", volume(&mut s));
+    }
+}
+
 /// A run of offsets is one offset by their sum, one fit away from the drawn surface and not one
 /// more each time; also in past where it was drawn, and in first.
 #[test]
