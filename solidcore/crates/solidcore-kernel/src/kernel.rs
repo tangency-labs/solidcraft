@@ -3931,7 +3931,7 @@ mod tests {
             R::SPLIT_AT_TOLERANCE,
             R::HOOK_IN_DOUBT,
         ];
-        assert!(bits.iter().all(|b| b.count_ones() == 1));
+        assert!(bits.iter().all(|b: &u16| b.is_power_of_two()));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones(), 9);
     }
 
