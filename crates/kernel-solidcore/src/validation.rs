@@ -312,22 +312,13 @@ impl DecodedCheck {
 /// ([`solidcraft_smlib::Brep::check_owned`]). Preserves [`KernelError::Internal`] when the
 /// solidcore wrapper catches a panic.
 pub(crate) fn check_decoded(what: &str, record: &Record) -> Result<DecodedCheck> {
-    check_decoded_scoped(what, record, &[], false)
-}
-
-/// [`check_decoded`] of the record solidcore's operations work on ([`Body::kernel_record`]) of
-/// `body`, its unproved faces ([`Body::unchecked_faces`]) taken as [`Body::smlib`] takes them for
-/// every later operation. A fillet built fast that the operation only carried over states a bound
-/// nobody proved: read without the list, a certified run refused the whole result for it (#39525).
-pub(crate) fn check_decoded_carrying(what: &str, body: &Body) -> Result<DecodedCheck> {
-    let unchecked = body.own().unwrap_or(body).unchecked_faces();
-    check_decoded_scoped(what, body.kernel_record(), &unchecked, false)
+    check_decoded_scoped(what, record, false)
 }
 
 /// [`check_decoded`] at the stitch's scope (`check_stitched`): the tolerance pass holds to
 /// [`solidcore_ops::check::ValidityScope::Stitched`], as a stitch's own check does.
-fn check_decoded_scoped(what: &str, record: &Record, unchecked: &[usize], stitched: bool) -> Result<DecodedCheck> {
-    let brep = match solidcraft_smlib::Brep::from_record_unchecked(record, true, unchecked) {
+fn check_decoded_scoped(what: &str, record: &Record, stitched: bool) -> Result<DecodedCheck> {
+    let brep = match solidcraft_smlib::Brep::from_record(record, true) {
         Ok(b) => b,
         Err(solidcraft_smlib::Error::Record(u)) => return Ok(DecodedCheck::Refused(u.to_string())),
         Err(e) => return Err(crate::smlib_error(format!("{what}: re-import"), e)),
@@ -345,7 +336,7 @@ fn check_imported_stitched(what: &str, body: &Body) -> Result<DecodedCheck> {
     }
     match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
         Ok(copy) => copy.check_stitched(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
-        Err(_) => check_decoded_scoped(what, body.record(), &[], true),
+        Err(_) => check_decoded_scoped(what, body.record(), true),
     }
 }
 
