@@ -30,6 +30,9 @@
 //! distance bound); an edge whose box misses the face's box narrowed to what the face holds
 //! ([`crate::query::face::p1::proved_bounding_box`]: a curved face's loose box is its surface's
 //! whole control net).
+//!
+//! [`faces_through_others`] asks the same of a few faces, sheets included: it intersects them with
+//! the rest of the body face by face, so it also finds a crossing that no edge runs through.
 
 use std::cell::Cell;
 
@@ -581,7 +584,7 @@ fn normal_inside(
 
 #[cfg(test)]
 mod tests {
-    use super::first_crossing;
+    use super::{faces_through_others, first_crossing};
     use crate::boolean::apart::finish_side_by_side_tail;
     use crate::boolean::merge::p3::combine_brep;
     use crate::kernel::Kernel;
@@ -677,5 +680,44 @@ mod tests {
         combine_brep(&mut k, &mut a, &b, None, None, true).unwrap();
         finish_side_by_side_tail(&mut k, &mut a).unwrap();
         assert_eq!(first_crossing(&k, &a).unwrap(), None);
+    }
+
+    /// Two boxes of one height, one moved by (5, 5): their walls cross over the whole height, at
+    /// (10, 5) and (5, 10), and their caps lie on one another, so no edge runs through the inside
+    /// of a face and `first_crossing` has none. With the second box 5 higher too, three walls of
+    /// each pass through two of the other's. Faces of one box only meet, and boxes apart do not.
+    #[test]
+    fn faces_that_cross_over_their_whole_height_pass_through_each_other() {
+        let mut k = Kernel::default();
+        let mut pair = |at: Vec3| {
+            let mut a = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            let b = create_box(&mut k, at, 10.0, 10.0, 10.0).unwrap();
+            combine_brep(&mut k, &mut a, &b, None, None, true).unwrap();
+            finish_side_by_side_tail(&mut k, &mut a).unwrap();
+            let faces = a.face_list().to_vec();
+            let mut met: Vec<[f64; 3]> = faces_through_others(&k, &a, &faces)
+                .unwrap()
+                .crossings
+                .iter()
+                .map(|c| c.at.to_array())
+                .collect();
+            met.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            (first_crossing(&k, &a).unwrap().is_some(), met)
+        };
+        let (edge, met) = pair(Vec3::new(5.0, 5.0, 0.0));
+        assert!(!edge, "no edge runs through a face");
+        assert_eq!(met.len(), 2, "{met:?}");
+        for (at, want) in met.iter().zip([[5.0, 10.0], [10.0, 5.0]]) {
+            assert!((at[0] - want[0]).abs() < 1e-9 && (at[1] - want[1]).abs() < 1e-9);
+            assert!(at[2] > 0.0 && at[2] < 10.0, "{met:?}");
+        }
+        let (edge, met) = pair(Vec3::new(5.0, 5.0, 5.0));
+        assert!(edge);
+        assert_eq!(met.len(), 6, "{met:?}");
+        assert!(met
+            .iter()
+            .flatten()
+            .all(|x| (5.0 - 1e-9..=10.0 + 1e-9).contains(x)));
+        assert_eq!(pair(Vec3::new(20.0, 0.0, 0.0)), (false, Vec::new()));
     }
 }
