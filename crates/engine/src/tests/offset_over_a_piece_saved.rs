@@ -100,8 +100,8 @@ fn faces_0_70_0_moved_across_a_piece_keep_it_when_the_step_runs_again() {
 
 /// #39274: `offset-beside-a-touching-piece-0.71.0.sc`, saved by SolidCraft 0.71.0. `P` and `N` are
 /// each two 10 cubes that share an edge, joined as one body. In `P` the upper one's top is moved 1
-/// out, in `N` the lower one's end 1 in; 0.71.0 made the lower cube a hollow of the upper one (1100
-/// - 1000, 1000 - 900). Opened, both are shown as saved, and the rebuild keeps them so and says it;
+/// out, in `N` the lower one's end 1 in; 0.71.0 made the lower cube a hollow of the upper one, so
+/// 1100 less 1000 and 1000 less 900. Opened, both are shown as saved, and the rebuild keeps them so and says it;
 /// Undo shows both with their two cubes, with no step failed.
 #[test]
 fn faces_0_71_0_moved_beside_a_touching_piece_keep_it_when_the_step_runs_again() {
