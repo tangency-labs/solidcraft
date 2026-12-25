@@ -2048,6 +2048,14 @@ impl OffsetExecutive {
             return Ok(());
         };
         let offset_brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
+        let rail = edge_of(offset_brep, offset)?;
+        if let Some(segment) = straight_rail(kernel, offset_brep.edge(rail)?)? {
+            let curve = present(
+                offset_brep.edge_mut(rail)?.curve.as_mut(),
+                OFFSET_EDGE_NO_CURVE,
+            )?;
+            *curve.kind_mut() = segment;
+        }
         // cpp:2812: ruled blend (0) between the original edge use and its offset edge use
         // (in the offset B-rep), curves in the same direction (1), no blend options
         let new_surface = crate::topology::brep::p1::create_edge_edge_blend(
@@ -6120,6 +6128,46 @@ fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
     let one_weight = !n.is_rational() || cpts.iter().all(|p| same(p.w, first.w));
     one_weight
         && (cpts.iter().all(|p| same(p.x, first.x)) || cpts.iter().all(|p| same(p.y, first.y)))
+}
+
+/// A straight offset rail can inherit a break at a surface knot just inside the trim.
+/// The ruled wall makes its rails compatible, copying that tiny span onto the other
+/// edge too. Where the span fails the curve check's pole test, use the single segment
+/// only if its distance at **each parameter** is within rounding and the edge tolerance.
+/// This preserves the end points, interval and UV trim, including the direction of travel.
+fn straight_rail(k: &Kernel, rail: &crate::topology::Edge) -> Result<Option<CurveKind>> {
+    use crate::curve::joint_copies::joint_knot_tolerance;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::crv_deviation::certified_distance;
+
+    let Some(CurveKind::BSpline(spline)) = rail.curve.as_ref().map(Curve::kind) else {
+        return Ok(None);
+    };
+    let Some(net) = spline.gw_nurb() else {
+        return Ok(None);
+    };
+    if net.cpts().len() <= net.degree() + 1
+        || net.is_rational()
+        || !spline.has_internal_pole(k, crate::geom::tol::ZONE_TOL_3D / 10.0)?
+    {
+        return Ok(None);
+    }
+    let [first, .., last] = net.cpts() else {
+        return Ok(None);
+    };
+    let interval = spline.natural_interval();
+    let (a, b) = (interval.min(), interval.max());
+    let line = BSplineCurve::from_data(3, 1, 3, 1, &[*first, *last], &[a, a, b, b])?;
+    let Some(segment) = line.gw_nurb() else {
+        return Ok(None);
+    };
+    let Some(bound) = ignored_unless_defect(certified_distance(net, segment))? else {
+        return Ok(None);
+    };
+    Ok(
+        (bound <= rail.tolerance && bound <= joint_knot_tolerance(spline)?)
+            .then_some(CurveKind::BSpline(line)),
+    )
 }
 
 /// The domain of `net`, an offset face's certified net, without its sliver ends (not upstream):
