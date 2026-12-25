@@ -61,7 +61,7 @@ fn build() -> String {
 /// computes the same numbers, so only caches of that source are its results. An update that left
 /// that source as it was (only the interface or the commands changed) reads the caches of the
 /// build before it; one that changed it (a kernel fix, the codec) evaluates the design again.
-fn evaluation() -> String {
+pub(super) fn evaluation() -> String {
     format!("{}/{}-{}", env!("SOLIDCRAFT_EVALUATION_SOURCE"), std::env::consts::ARCH, std::env::consts::OS)
 }
 
@@ -1049,6 +1049,39 @@ pub fn import_store_identity() -> Option<String> {
         return None;
     }
     Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestIdentity {
+    app: Option<String>,
+    build: Option<String>,
+    evaluation: Option<String>,
+    format: Option<String>,
+    kernel: Option<String>,
+    producer: Option<String>,
+}
+
+/// Whether a model cache manifest stream (`cache/model.json`) matches this running build's
+/// import-cache identity (format, producer, app version, build commit/target, evaluation source,
+/// and persistent kernel). Deserializes only the small identity fields so large `bodies`/`model`
+/// sections are skipped without allocating a full JSON tree. Returns `None` when persistent
+/// kernel caching is disabled or reading hits a transient I/O error (indeterminate), and
+/// `Some(false)` on confirmed corruption or mismatched identity.
+pub(super) fn manifest_matches_import_build(reader: impl std::io::Read) -> Option<bool> {
+    let kernel = solidcraft_kernel::persistent_cache_kernel()?;
+    let manifest = match serde_json::from_reader::<_, ManifestIdentity>(std::io::BufReader::new(reader)) {
+        Ok(manifest) => manifest,
+        Err(e) if e.is_io() => return None,
+        Err(_) => return Some(false),
+    };
+    Some(
+        manifest.format.as_deref() == Some(FORMAT)
+            && manifest.producer.as_deref() == Some(PRODUCER)
+            && manifest.app.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+            && manifest.build.as_deref() == Some(build().as_str())
+            && manifest.evaluation.as_deref() == Some(evaluation().as_str())
+            && manifest.kernel.as_deref() == Some(kernel.as_str()),
+    )
 }
 
 /// A build whose evaluation source could not be hashed (`"unknown"`) never trusts a cache,

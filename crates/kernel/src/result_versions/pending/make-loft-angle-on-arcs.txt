@@ -1,1 +1,0 @@
-make: a loft end angle turns the control points of a circle's arcs alike all round, so the wall between coaxial circles is a surface of revolution with no crease
