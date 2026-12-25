@@ -283,8 +283,10 @@ fn without_slanted<O: CarryOnOps>(
             .map_err(failed(what))?;
         let mut reached = false;
         for column in &over {
-            let within = ops.boolean(fill, column, CarryOnBool::Intersect);
-            reached = reached || within.map_err(failed(what))?.is_some();
+            // (one that fails is taken as reached: the blend only grazes the mouth there, and the
+            // cut below takes nothing where it does not reach the hole)
+            reached =
+                reached || !matches!(ops.boolean(fill, column, CarryOnBool::Intersect), Ok(None));
         }
         if !reached {
             continue;
