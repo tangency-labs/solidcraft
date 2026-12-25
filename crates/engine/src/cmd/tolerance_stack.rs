@@ -6,11 +6,10 @@
 
 use cad_geom::scatter::Distribution;
 use serde_json::Value;
-use solidcraft_doc::tolerance_study::NominalSource;
 use solidcraft_feature_tolerance::stack::{self, Row, RowInput, RowShare, Settings, Stack, StackRefusal};
 
 use super::CommandSpec;
-use super::tolerance_source::Sources;
+use super::tolerance_source::{SourceError, Sources};
 use crate::params::bad;
 use crate::schema::tolerance_stack::{
     CoatingEffect, DrawingDimensionReference, MonteCarloSummary, RssSummary, StackContributorInput, StackContributorReport, ToleranceDistribution,
@@ -74,7 +73,7 @@ fn resolve_contributor(sources: &mut Sources<'_>, idx: usize, input: &StackContr
     };
 
     let link = format!("contributors[{idx}] (`{label}`)");
-    let mut read = |source: NominalSource| sources.nominal(&source).map_err(|e| bad(CMD, format!("{link}: {}", e.why())));
+    let read = |value: std::result::Result<f64, SourceError>| value.map_err(|e| bad(CMD, format!("{link}: {}", e.why)));
     let (nominal, parameter, drawing_dimension) = match (input.nominal, &input.parameter, &input.drawing_dimension) {
         (Some(v), None, None) => {
             if !v.is_finite() {
@@ -87,9 +86,9 @@ fn resolve_contributor(sources: &mut Sources<'_>, idx: usize, input: &StackContr
             if trimmed.is_empty() {
                 return Err(bad(CMD, format!("contributors[{idx}] (`{label}`): `parameter` must not be empty")));
             }
-            (read(NominalSource::Parameter(trimmed.to_string()))?, Some(trimmed.to_string()), None)
+            (read(sources.parameter(trimmed))?, Some(trimmed.to_string()), None)
         }
-        (None, None, Some(source)) => (read(NominalSource::DrawingDimension(source.into()))?, None, Some(source.clone())),
+        (None, None, Some(source)) => (read(sources.drawing_dimension(&source.into()))?, None, Some(source.clone())),
         _ => return Err(bad(CMD, format!("{link}: give exactly one of `nominal`, `parameter` or `drawing_dimension`"))),
     };
 
@@ -171,7 +170,7 @@ fn tolerance_stack(s: &mut Session, p: &Value) -> Result<Value> {
     stack::check_row_count(params.contributors.len()).map_err(refused)?;
     let settings = Settings::new(params.min_clearance, params.rss_sigma, params.trials, params.seed).map_err(refused)?;
 
-    let mut sources = Sources::new(s, "contributor");
+    let mut sources = Sources::of_stack(s);
     let mut items = Vec::with_capacity(params.contributors.len());
     for (i, c) in params.contributors.iter().enumerate() {
         items.push(resolve_contributor(&mut sources, i, c)?);

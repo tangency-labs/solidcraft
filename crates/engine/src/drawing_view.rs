@@ -523,6 +523,13 @@ impl Choice {
         Choice { configuration, exploded: view.exploded.value, pose, study, study_evaluates: false }
     }
 
+    /// The design in row `configuration` of its table (none: as it is) and in position `pose`, for a
+    /// reader that has no view. Its key is [`ViewSessions::state`].
+    pub(crate) fn at(configuration: Option<u64>, pose: &Pose) -> Choice {
+        let (pose, study) = pose_key(pose);
+        Choice { configuration, exploded: Exploded::Assembled, pose, study, study_evaluates: false }
+    }
+
     /// The same choice in position `pose` instead of its own: the key of the session an overlay of a
     /// view drawing it draws from ([`overlays`]).
     pub fn with_pose(&self, pose: &Pose) -> Choice {
@@ -582,7 +589,16 @@ impl<'a> ViewSessions<'a> {
     /// which draws the design itself, with no copy. A row that isn't the active one, or that the design
     /// no longer has, never asks. Every map of views by what they draw is keyed by it.
     pub fn choice(&self, view: &ResolvedView) -> Choice {
-        let choice = Choice::of(view);
+        self.keyed(Choice::of(view))
+    }
+
+    /// The key of the session in `configuration` and `pose` ([`Choice::at`]), as [`ViewSessions::choice`]
+    /// gives a view's.
+    pub(crate) fn state(&self, configuration: Option<u64>, pose: &Pose) -> Choice {
+        self.keyed(Choice::at(configuration, pose))
+    }
+
+    fn keyed(&self, choice: Choice) -> Choice {
         let own = |row: &u64| self.placed.doc.configs.active_row().is_some_and(|active| active.id == *row) && self.matches();
         let study_evaluates = choice.study.and_then(|at| at.drawn(&self.placed.doc.assembly.studies)).is_some_and(|(m, _)| m.has_model_keys());
         Choice { configuration: choice.configuration.filter(|row| !own(row)), study_evaluates, ..choice }

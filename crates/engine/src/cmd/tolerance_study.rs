@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use solidcraft_doc::drawing_view::Pose;
 use solidcraft_doc::tolerance_study::{NominalSource, ToleranceStudy};
 use solidcraft_feature_tolerance::study::{
     self, Cause, ClosingDimension, ClosingResult, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES, Requirement, Study,
@@ -16,15 +17,19 @@ use solidcraft_feature_tolerance::study::{
 
 use super::CommandSpec;
 use super::tolerance_source::Sources;
+use super::tolerance_study_saved::Given;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
-    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyLinkedValue, StudyRequirement,
-    StudyRequirementLimit, StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
+    StudyCause, StudyClosingInput, StudyClosingReport, StudyConfiguration, StudyContribution, StudyEquationInput, StudyInputUsed, StudyMethod,
+    StudyRequirement, StudyRequirementLimit, StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "tolerance.study.evaluate";
+
+/// Raised when a change of the calculation gives other numbers for the same study.
+const CALCULATION_VERSION: u32 = 1;
 
 const CONTRACT: TypedContract<ToleranceStudyParams> = TypedContract::new();
 
@@ -39,8 +44,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "study: id|name (a saved one), or variables: [{name, nominal: mm | parameter: name | drawing_dimension: {drawing, dimension, member?}, tolerance?: ±mm | plus?/minus?: mm with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
-     → study?, name?, linked_values?: [{variable, nominal, parameter?, drawing_dimension?}], satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}]}]",
+    "study: id|name (a saved one), or variables: [{name, id?, nominal: mm | expression: \"30 mm\"|parameter|formula | drawing_dimension: {drawing, dimension, member?}, tolerance?: ±mm | plus?/minus?: mm with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
+     → study?, name?, configuration?, method, calculation_version, input_checksum, inputs: [{id?, variable, nominal, plus, minus, expression?, drawing_dimension?}], satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}]}]",
 )];
 
 fn refused(why: StudyRefusal) -> EngineError {
@@ -58,39 +63,65 @@ pub(super) fn limits(index: usize, input: &StudyVariableInput, cmd: &str) -> Res
     }
 }
 
-/// Where the nominal value of row `index` comes from.
+/// Where the nominal size of row `index` comes from.
 pub(super) fn source(index: usize, input: &StudyVariableInput, cmd: &str) -> Result<NominalSource> {
-    let refused = |why: &str| bad(cmd, format!("{}: {why}", study::row("variables", index, input.name.trim())));
-    match (input.nominal, &input.parameter, &input.drawing_dimension) {
-        (Some(nominal), None, None) => Ok(NominalSource::Value(nominal)),
-        (None, Some(name), None) if name.trim().is_empty() => Err(refused("`parameter` must not be empty")),
-        (None, Some(name), None) => Ok(NominalSource::Parameter(name.trim().to_string())),
-        (None, None, Some(at)) => Ok(NominalSource::DrawingDimension(at.into())),
-        _ => Err(refused("give exactly one of `nominal`, `parameter` or `drawing_dimension`")),
-    }
+    let given = Given { nominal: input.nominal, expression: input.expression.as_deref(), drawing_dimension: input.drawing_dimension.as_ref() };
+    super::tolerance_study_saved::nominal(given).map_err(|why| bad(cmd, format!("{}: {why}", study::row("variables", index, input.name.trim()))))
 }
 
-/// The nominal values (mm) of rows named and sourced as `rows` says. A source that gives none
-/// refuses the study with its row.
-fn nominals<'a>(s: &Session, rows: impl Iterator<Item = (&'a str, &'a NominalSource)>) -> Result<Vec<f64>> {
-    let mut sources = Sources::new(s, "variable");
-    rows.enumerate()
-        .map(|(i, (name, source))| sources.nominal(source).map_err(|e| bad(CMD, format!("{}: {}", study::row("variables", i, name), e.why()))))
-        .collect()
+/// A study with every size known, and where the sizes come from.
+struct Resolved {
+    study: Study,
+    inputs: Vec<StudyInputUsed>,
+    /// The ids of its closing dimensions, where it has them.
+    measures: Vec<Option<String>>,
 }
 
-/// The linked rows with the values they gave.
-fn linked<'a>(rows: impl Iterator<Item = (&'a str, &'a NominalSource)>, nominals: &[f64]) -> Vec<StudyLinkedValue> {
-    rows.zip(nominals)
-        .filter_map(|((name, source), &nominal)| {
-            let (parameter, drawing_dimension) = match source {
-                NominalSource::Value(_) => return None,
-                NominalSource::Parameter(parameter) => (Some(parameter.clone()), None),
-                NominalSource::DrawingDimension(at) => (None, Some((*at).into())),
+/// The variables with the values used. `sources` has a variable's id and what it reads, if it reads
+/// anything of the design.
+fn inputs_used<'a>(variables: &[Variable], sources: impl Iterator<Item = (Option<&'a str>, Option<&'a NominalSource>)>) -> Vec<StudyInputUsed> {
+    let used = |(v, (id, source)): (&Variable, (Option<&str>, Option<&NominalSource>))| {
+        let (expression, drawing_dimension) = match source {
+            None => (None, None),
+            Some(NominalSource::Expression(text)) => (Some(text.clone()), None),
+            Some(NominalSource::DrawingDimension(at)) => (None, Some((*at).into())),
+        };
+        StudyInputUsed {
+            id: id.map(str::to_owned),
+            variable: v.name.clone(),
+            nominal: v.nominal,
+            plus: v.limits.upper,
+            minus: v.limits.lower,
+            expression,
+            drawing_dimension,
+        }
+    };
+    variables.iter().zip(sources).map(used).collect()
+}
+
+/// SHA-256 of all that decides the result: the calculation, the numbers it is given, and which row
+/// each belongs to.
+fn checksum(resolved: &Resolved) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let Study { variables, closing_dimensions } = &resolved.study;
+    let row = |id: &Option<String>, name: &str| id.clone().unwrap_or_else(|| name.to_string());
+    let sizes: Vec<_> =
+        variables.iter().zip(&resolved.inputs).map(|(v, used)| (row(&used.id, &v.name), v.nominal, v.limits.lower, v.limits.upper)).collect();
+    let measures = closing_dimensions
+        .iter()
+        .zip(&resolved.measures)
+        .map(|(d, id)| {
+            // A kind of equation that is added has to be part of the checksum too.
+            let terms: Vec<(usize, f64)> = match &d.equation {
+                Equation::Linear(linear) => linear.terms.iter().map(|t| (t.variable, t.coefficient)).collect(),
+                _ => return Err(EngineError::Internal(CMD.to_string(), "an equation without a checksum".to_string())),
             };
-            Some(StudyLinkedValue { variable: name.to_string(), nominal, parameter, drawing_dimension })
+            Ok((row(id, &d.name), "linear", terms, d.requirement.map(|r| (r.min, r.max))))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    let text = serde_json::to_vec(&("worst_case", CALCULATION_VERSION, sizes, measures))
+        .map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))?;
+    Ok(Sha256::digest(text).iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// The equation with its variables looked up by name. `row` names the closing dimension.
@@ -174,8 +205,8 @@ fn report(dimension: &ClosingDimension, result: &ClosingResult, variables: &[Var
     }
 }
 
-/// The study a request holds, with its linked rows.
-fn given(s: &Session, inputs: &[StudyVariableInput], closing: &[StudyClosingInput]) -> Result<(Study, Vec<StudyLinkedValue>)> {
+/// The study a request holds.
+fn given(s: &Session, inputs: &[StudyVariableInput], closing: &[StudyClosingInput]) -> Result<Resolved> {
     // Before the rows are looked up, so that a huge request costs no more than reading it.
     if inputs.len() > MAX_VARIABLES {
         return Err(refused(StudyRefusal::TooManyVariables));
@@ -183,43 +214,84 @@ fn given(s: &Session, inputs: &[StudyVariableInput], closing: &[StudyClosingInpu
     if closing.len() > MAX_CLOSING_DIMENSIONS {
         return Err(refused(StudyRefusal::TooManyClosingDimensions));
     }
-    let limits = inputs.iter().enumerate().map(|(i, v)| limits(i, v, CMD)).collect::<Result<Vec<_>>>()?;
-    let sources = inputs.iter().enumerate().map(|(i, v)| source(i, v, CMD)).collect::<Result<Vec<_>>>()?;
-    let rows = || inputs.iter().map(|v| v.name.trim()).zip(&sources);
-    let nominals = nominals(s, rows())?;
-    let variables: Vec<Variable> = rows().zip(&nominals).zip(limits).map(|(((name, _), n), limits)| Variable::new(name, *n, limits)).collect();
+    let mut sources = Sources::of_study(s, Pose::Designed);
+    let (mut variables, mut read) = (Vec::with_capacity(inputs.len()), Vec::with_capacity(inputs.len()));
+    for (i, input) in inputs.iter().enumerate() {
+        let limits = limits(i, input, CMD)?;
+        // A number is taken as it is: nothing is saved, so it needs no text of its own.
+        let (nominal, source) = match (input.nominal, &input.expression, &input.drawing_dimension) {
+            (Some(nominal), None, None) => (nominal, None),
+            _ => {
+                let source = source(i, input, CMD)?;
+                let row = study::row("variables", i, input.name.trim());
+                (sources.nominal(&source).map_err(|e| bad(CMD, format!("{row}: {}", e.why)))?, Some(source))
+            }
+        };
+        variables.push(Variable::new(input.name.trim(), nominal, limits));
+        read.push(source);
+    }
     study::check_variables(&variables).map_err(refused)?;
-    let by_name: BTreeMap<&str, usize> = variables.iter().enumerate().map(|(i, v)| (v.name.as_str(), i)).collect();
-    let closing_dimensions = closing.iter().enumerate().map(|(i, c)| closing_dimension(i, c, &by_name)).collect::<Result<Vec<_>>>()?;
-    Ok((Study { variables, closing_dimensions }, linked(rows(), &nominals)))
+    let mut by_key: BTreeMap<&str, usize> = variables.iter().enumerate().map(|(i, v)| (v.name.as_str(), i)).collect();
+    for (i, id, name) in inputs.iter().enumerate().filter_map(|(i, input)| Some((i, input.id.as_deref()?, input.name.trim()))) {
+        if by_key.insert(id, i).is_some_and(|other| other != i) {
+            return Err(bad(CMD, format!("{}: another variable has the id or name `{}`", study::row("variables", i, name), study::shown(id))));
+        }
+    }
+    let closing_dimensions = closing.iter().enumerate().map(|(i, c)| closing_dimension(i, c, &by_key)).collect::<Result<Vec<_>>>()?;
+    Ok(Resolved {
+        inputs: inputs_used(&variables, inputs.iter().map(|input| input.id.as_deref()).zip(read.iter().map(Option::as_ref))),
+        measures: closing.iter().map(|c| c.id.clone()).collect(),
+        study: Study { variables, closing_dimensions },
+    })
 }
 
-/// A saved study with the values its sources give now, and its linked rows.
-fn saved(s: &Session, record: &ToleranceStudy) -> Result<(Study, Vec<StudyLinkedValue>)> {
-    let rows = || record.variables.iter().map(|v| (v.name.as_str(), &v.nominal));
-    let nominals = nominals(s, rows())?;
-    let study = record.study(&nominals).map_err(|e| bad(CMD, e.to_string()))?;
-    Ok((study, linked(rows(), &nominals)))
+/// A saved study with the sizes its sources give in `s`.
+fn resolved(s: &Session, record: &ToleranceStudy) -> Result<Resolved> {
+    let mut sources = Sources::of_study(s, Pose::Designed);
+    let nominals = record
+        .variables
+        .iter()
+        .enumerate()
+        .map(|(i, v)| sources.nominal(&v.nominal).map_err(|e| bad(CMD, format!("{}: {}", study::row("variables", i, &v.name), e.why))))
+        .collect::<Result<Vec<_>>>()?;
+    let study = record.study(&nominals).map_err(|e| super::tolerance_study_saved::invalid(CMD, e))?;
+    Ok(Resolved {
+        inputs: inputs_used(&study.variables, record.variables.iter().map(|v| (Some(v.id.as_str()), (!v.nominal.is_typed()).then_some(&v.nominal)))),
+        measures: record.measures.iter().map(|m| Some(m.id.clone())).collect(),
+        study,
+    })
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let params: ToleranceStudyParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    let (record, (study, linked_values)) = match (&params.study, &params.variables, &params.closing_dimensions) {
+    let (record, resolved) = match (&params.study, &params.variables, &params.closing_dimensions) {
         (Some(key), None, None) => {
             let record = super::tolerance_study_saved::saved(s, key, CMD)?;
-            (Some(record), saved(s, record)?)
+            let place = format!("study `{}`", record.name);
+            (Some(record), resolved(s, record).map_err(|e| super::tolerance_study_saved::at_place(e, &place, CMD))?)
         }
         (None, Some(variables), Some(closing)) => (None, given(s, variables, closing)?),
         _ => return Err(bad(CMD, "give a saved `study`, or `variables` and `closing_dimensions`")),
     };
-    let results = study::evaluate(&study).map_err(refused)?;
+    let study = &resolved.study;
+    let results = study::evaluate(study).map_err(refused)?;
     let reply = ToleranceStudyReply {
         study: record.map(|r| r.id),
         name: record.map(|r| r.name.clone()),
-        linked_values,
+        configuration: configuration(s),
+        method: StudyMethod::WorstCase,
+        calculation_version: CALCULATION_VERSION,
+        input_checksum: checksum(&resolved)?,
         satisfied: results.iter().all(|r| r.violations.is_empty()),
         closing_dimensions: study.closing_dimensions.iter().zip(&results).map(|(d, r)| report(d, r, &study.variables)).collect(),
+        inputs: resolved.inputs,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
+}
+
+/// The row of the configuration table `s`'s design is in, while it still matches it.
+fn configuration(s: &Session) -> Option<StudyConfiguration> {
+    let row = s.doc.configs.active_row().filter(|_| s.doc.configuration_matches())?;
+    Some(StudyConfiguration { id: row.id, name: row.name.clone() })
 }
