@@ -16776,6 +16776,41 @@ fn a_hem_beside_a_shorter_wall_that_leans_in_keeps_clear_of_its_top() {
     }
 }
 
+/// #19758: a wall only a little taller than a leaning one beside it has no room for the step: the
+/// cut-back line slants with the leaning wall and meets the taller wall's top before the gap's
+/// clearance past the shorter one is up. Its end is then cut back to its tip, as it was before
+/// the step, and not left on the meeting line, where a hem on its top ran into the shorter wall.
+/// The cut-back slants with the leaning wall, so the tip has no short sum by hand: the volumes
+/// are those the same parts had before the step (0.70.0), to the 0.001 mm³ reported, and the
+/// walls must come out as they did then.
+#[test]
+fn a_wall_too_little_taller_than_a_leaning_one_to_step_out_is_cut_back_to_its_tip() {
+    let short = |height: f64, angle: f64| json!({"edges": [[0, 25, 1]], "height": height, "angle": angle});
+    let tall = |height: f64| json!({"edges": [[30, 50, 1]], "height": height});
+    // The rule's bend radius, the flanges in order, the hem's pick height and gap, the volume.
+    let parts = [
+        ("20 at 75° beside 21", "0.5 mm", [short(20.0, 75.0), tall(21.0)], 21.0, 2.0, 5510.828),
+        ("15.3 before 15 at 60°", "3 mm", [tall(15.3), short(15.0, 60.0)], 15.3, 0.5, 4790.128),
+    ];
+    for (what, radius, flanges, top, gap, want) in parts {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name": "T1", "thickness": "1 mm", "bend_radius": radius, "k_factor": "0.5", "gap": "2 mm", "active": true}),
+        );
+        base(&mut s, 60.0, 50.0);
+        for flange in flanges {
+            run(&mut s, "sheet.flange", flange);
+        }
+        run(&mut s, "sheet.hem", json!({"edges": [[30, 50, top]], "length": 4, "gap": gap}));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{what}: {:?}", s.model.results);
+        assert_eq!(run(&mut s, "diagnostics.validation", json!({"prove": true}))["crossings"], json!([]), "{what}");
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-3, "{what}: {got} mm³, not {want}");
+    }
+}
+
 /// #19758: between the returns the web's top is its own edge again, on the line the two corners'
 /// rips lie on. It is a free edge, and a flange stands on it.
 #[test]

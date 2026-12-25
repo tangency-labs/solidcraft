@@ -4829,39 +4829,49 @@ pub(crate) fn close_corners_on(
             // the line too, but only by its own relief, and runs out to the line as it would made
             // first.
             let run = if level || !clear || (open_in.is_some() && inside > 0.0) { None } else { Some((run, moved.own.filter(|_| inside < 0.0))) };
+            // Where the step can't be made (beside a leaning flange the set-back line meets the
+            // top before the step would start), the side is set back to its tip, as with none.
             let mut work = crate::sheet::FlatWork::new();
             if trace_tail(&moved.region, &mut work) {
-                match solidcraft_feature_sheet_metal::set_back_past_to_line_with_history(
-                    &moved.region,
-                    moved.base,
-                    m,
-                    moved.rise + moved.base_ext,
-                    h + moved.base_ext,
-                    into,
-                    cut,
-                    moved.collapsed_past,
-                    run,
-                ) {
-                    Some(result) if !crossed(&result.region.outer) => {
+                let set_back = |run| {
+                    solidcraft_feature_sheet_metal::set_back_past_to_line_with_history(
+                        &moved.region,
+                        moved.base,
+                        m,
+                        moved.rise + moved.base_ext,
+                        h + moved.base_ext,
+                        into,
+                        cut,
+                        moved.collapsed_past,
+                        run,
+                    )
+                    .filter(|result| !crossed(&result.region.outer))
+                };
+                match set_back(run).or_else(|| run.and_then(|_| set_back(None))) {
+                    Some(result) => {
                         let source = tail_origins(&result.outer, moved.origins, &mut work);
                         (result.region, source)
                     }
-                    _ => (moved.region, moved.origins),
+                    None => (moved.region, moved.origins),
                 }
             } else {
-                match set_back_past_to_line(
-                    &moved.region,
-                    moved.base,
-                    m,
-                    moved.rise + moved.base_ext,
-                    h + moved.base_ext,
-                    into,
-                    cut,
-                    moved.collapsed_past,
-                    run,
-                ) {
-                    Some(region) if !crossed(&region.outer) => (region, RegionOrigins { outer: Vec::new(), holes: moved.origins.holes }),
-                    _ => (moved.region, moved.origins),
+                let set_back = |run| {
+                    set_back_past_to_line(
+                        &moved.region,
+                        moved.base,
+                        m,
+                        moved.rise + moved.base_ext,
+                        h + moved.base_ext,
+                        into,
+                        cut,
+                        moved.collapsed_past,
+                        run,
+                    )
+                    .filter(|region| !crossed(&region.outer))
+                };
+                match set_back(run).or_else(|| run.and_then(|_| set_back(None))) {
+                    Some(region) => (region, RegionOrigins { outer: Vec::new(), holes: moved.origins.holes }),
+                    None => (moved.region, moved.origins),
                 }
             }
         };
