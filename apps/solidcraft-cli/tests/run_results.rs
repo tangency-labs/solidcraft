@@ -44,7 +44,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 fn json_output(output: Output) -> Value {
@@ -54,6 +54,111 @@ fn json_output(output: Output) -> Value {
 
 fn body_count(path: &Path) -> Value {
     json_output(cli().arg("eval").arg(path).output().unwrap())["body_count"].clone()
+}
+
+/// Write to `path` the design of `s` with the model of `built` in it, as another version of
+/// SolidCraft that built the same features so would have saved it.
+fn save_as_another_version(path: &Path, s: &solidcraft_engine::Session, built: &solidcraft_engine::Session) {
+    use std::io::{Cursor, Read as _, Write as _};
+    let saved = built.model.saved(&built.doc).unwrap();
+    let bytes =
+        solidcraft_engine::io::write_design_container_with_cache(&s.doc, solidcraft_engine::io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut out = Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut out);
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+            manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+            manifest["build"] = json!(format!("{}/x86_64-windows", "1".repeat(40)));
+            manifest["app"] = json!("0.1.0-nightly.20200101");
+            data = serde_json::to_vec(&manifest).unwrap();
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap();
+    std::fs::write(path, out.into_inner()).unwrap();
+}
+
+/// `--in` with a design another version saved: a body that comes out differently is said on
+/// stderr and in the JSON report, and the run goes on with the rebuilt body and exits with 0, as
+/// before. One that comes out the same is not mentioned (#36738).
+#[test]
+fn a_design_whose_rebuild_differs_from_its_saved_model_says_so() {
+    let dir = Scratch::new();
+    let block = |height: f64| {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": height})).unwrap();
+        s
+    };
+    let (same, differs) = (dir.0.join("same.sc"), dir.0.join("differs.sc"));
+    save_as_another_version(&same, &block(30.0), &block(30.0));
+    save_as_another_version(&differs, &block(30.0), &block(40.0));
+    let script = dir.0.join("measure.json");
+    std::fs::write(&script, json!({"commands": [{"command": "inspect.measure", "params": {}}]}).to_string()).unwrap();
+    let volume = |report: &Value| report["total"]["volume_mm3"].as_f64().unwrap();
+    // 10 x 20 x 40 as it was saved, 10 x 20 x 30 rebuilt.
+    let what = "volume 8000.000 mm³ saved, 6000.000 mm³ rebuilt";
+
+    for args in [vec!["run", "--in"], vec!["run", "--quiet", "--json-out", "report.json", "--in"], vec!["eval", "--in"], vec!["eval"]] {
+        for (file, said) in [(&same, false), (&differs, true)] {
+            let output = cli().current_dir(&dir.0).args(&args).arg(file).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            let printed = if args.contains(&"--json-out") { std::fs::read(dir.0.join("report.json")).unwrap() } else { output.stdout };
+            let report: Value = serde_json::from_slice(&printed).unwrap();
+            assert!((volume(&report) - 6000.0).abs() < 1e-6, "{args:?}: the rebuilt body is used: {report}");
+            let lines = report["rebuilt_differently"].as_array().cloned().unwrap_or_default();
+            assert_eq!(lines.len(), usize::from(said), "{args:?}: {report}");
+            assert_eq!(stderr.matches("came out differently").count(), usize::from(said), "{args:?}: {stderr}");
+            for line in lines {
+                let line = line.as_str().unwrap();
+                assert!(line.starts_with("Block ") && line.contains(what) && line.ends_with("the rebuilt body is used"), "{line}");
+                assert!(stderr.contains(line), "{args:?}: {stderr}");
+            }
+        }
+    }
+
+    // With a script: the timings report has the field; a bare list of results stays a list.
+    let run = |more: &[&str]| cli().arg("run").arg(&script).arg("--in").arg(&differs).args(more).output().unwrap();
+    let timed = json_output(run(&["--results", "--timings"]));
+    assert_eq!(timed["rebuilt_differently"].as_array().map(Vec::len), Some(1), "{timed}");
+    let listed = run(&["--results"]);
+    assert!(String::from_utf8_lossy(&listed.stderr).contains(what), "{}", String::from_utf8_lossy(&listed.stderr));
+    assert_eq!(json_output(listed).as_array().map(Vec::len), Some(1));
+
+    // Saved by this version, the design has the rebuilt body: nothing is left to say.
+    let again = dir.0.join("again.sc");
+    assert!(cli().args(["run", "--quiet", "--in"]).arg(&differs).arg("--save").arg(&again).output().unwrap().status.success());
+    let reopened = cli().args(["eval", "--in"]).arg(&again).output().unwrap();
+    assert!(!String::from_utf8_lossy(&reopened.stderr).contains("came out differently"), "{}", String::from_utf8_lossy(&reopened.stderr));
+    assert!((volume(&json_output(reopened)) - 6000.0).abs() < 1e-6);
+}
+
+#[test]
+fn run_results_prints_the_copy_link_check_warning() {
+    let dir = Scratch::new();
+    let source = dir.0.join("assembly.sc");
+    let destination = dir.0.join("copy.sc");
+    let script = dir.0.join("copy.json");
+    let mut assembly = solidcraft_engine::doc::Document::new("Assembly");
+    assembly.links =
+        (1..=65_537).map(|id| (id, solidcraft_engine::doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
+    std::fs::write(&source, solidcraft_engine::io::write_design(&assembly).unwrap()).unwrap();
+    std::fs::write(&script, json!({"commands": [{"command": "file.copy", "params": {"path": source, "destination": destination}}]}).to_string())
+        .unwrap();
+
+    let results = json_output(cli().arg("run").arg(&script).arg("--results").output().unwrap());
+    assert!(destination.is_file());
+    assert_eq!(
+        results[0]["warnings"],
+        json!(["The link check for copy.sc reached its limit. No cycle was found in the links checked. You can continue using the design."])
+    );
 }
 
 #[test]
@@ -166,6 +271,99 @@ fn script_relative_restores_the_callers_folder_for_profiling_even_after_an_error
     }
 }
 
+/// #22473: a profile says which feature and which part of a STEP file each span was for. The
+/// inserted part's feature span names the feature; the spans run on worker threads for it name
+/// the item of the file they read.
+#[cfg(feature = "profile")]
+#[test]
+fn a_profile_names_the_feature_and_step_part_of_each_span() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.step");
+    let make = dir.0.join("make.json");
+    std::fs::write(
+        &make,
+        json!({"commands": [
+            {"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4}},
+            {"command": "file.export_step", "params": {"path": part.to_string_lossy()}},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let output = cli().current_dir(&dir.0).arg("run").arg(&make).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let insert = dir.0.join("insert.json");
+    std::fs::write(&insert, json!({"commands": [{"command": "file.insert_step", "params": {"path": part.to_string_lossy()}}]}).to_string()).unwrap();
+    // A kept import of the same STEP bytes would be loaded without reading the file, and no
+    // reading spans would be traced: keep this run's imports in the scratch folder.
+    let output = cli()
+        .current_dir(&dir.0)
+        .arg("run")
+        .arg(&insert)
+        .args(["--profile-out", "trace.json"])
+        .env("SOLIDCRAFT_IMPORT_CACHE_DIR", dir.0.join("imports"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.0.join("trace.json")).unwrap()).unwrap();
+    let spans: Vec<&serde_json::Value> = trace["traceEvents"].as_array().unwrap().iter().filter(|e| e["ph"] == "X").collect();
+    let features: Vec<_> = spans.iter().filter(|e| e["cat"] == "feature").collect();
+    assert!(!features.is_empty(), "{trace}");
+    assert!(features.iter().all(|e| e["args"]["feature"].is_string() && e["args"]["name"].is_string()), "{features:?}");
+    let bodies: Vec<_> = spans.iter().filter(|e| e["name"] == "step.body").collect();
+    assert!(!bodies.is_empty(), "{trace}");
+    assert!(bodies.iter().all(|e| e["args"]["item"].as_str().is_some_and(|item| item.starts_with('#'))), "{bodies:?}");
+    let reads: Vec<_> = spans.iter().filter(|e| e["name"] == "step.read_solid").collect();
+    assert!(!reads.is_empty(), "{trace}");
+    assert!(reads.iter().all(|e| e["args"]["item"].as_str().is_some_and(|item| item.starts_with('#'))), "{reads:?}");
+    let meshes: Vec<_> = spans.iter().filter(|e| e["name"] == "step.mesh_check").collect();
+    assert!(!meshes.is_empty(), "{trace}");
+    assert!(meshes.iter().all(|e| e["args"]["item"].as_str().is_some_and(|item| item.starts_with('#'))), "{meshes:?}");
+    for check in spans.iter().filter(|e| e["name"] == "step.check") {
+        assert!(check["args"]["part"].is_string(), "{check}");
+    }
+    for heal in spans.iter().filter(|e| e["name"] == "step.heal") {
+        assert!(heal["args"]["item"].as_str().is_some_and(|item| item.starts_with('#')), "{heal}");
+    }
+    for refused in spans.iter().filter(|e| e["name"] == "step.refused_surfaces") {
+        assert!(refused["args"]["item"].as_str().is_some_and(|item| item.starts_with('#')), "{refused}");
+    }
+}
+
+/// Both export paths should attribute the work before the format writer in a CLI trace.
+#[cfg(feature = "profile")]
+#[test]
+fn a_profile_shows_the_preparation_and_writer_of_each_export() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    for (ext, writer) in [("step", "step_export_bodies"), ("stl", "export_mesh")] {
+        let path = dir.0.join(format!("box.{ext}"));
+        let trace_path = dir.0.join(format!("{ext}.json"));
+        let output = cli().arg("run").arg(&script).arg("--out").arg(&path).arg("--profile-out").arg(&trace_path).output().unwrap();
+        assert!(output.status.success(), "{ext}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(std::fs::metadata(path).unwrap().len() > 0);
+        let trace: Value = serde_json::from_slice(&std::fs::read(trace_path).unwrap()).unwrap();
+        let events = trace["traceEvents"].as_array().unwrap();
+        let span = |category: &str, name: &str| {
+            events
+                .iter()
+                .find(|e| e["ph"] == "X" && e["cat"] == category && e["name"] == name)
+                .unwrap_or_else(|| panic!("{ext}: missing {category} {name} in {trace}"))
+        };
+        let contains = |outer: &Value, inner: &Value| {
+            let start = |s: &Value| s["ts"].as_f64().unwrap();
+            let end = |s: &Value| start(s) + s["dur"].as_f64().unwrap();
+            assert_eq!(outer["tid"], inner["tid"], "{ext}: {outer} and {inner}");
+            assert!(start(outer) <= start(inner) && end(inner) <= end(outer), "{ext}: expected {inner} inside {outer}");
+        };
+        let command = span("command", "file.export");
+        let write = span("export", "write");
+        for stage in [span("export", "world_state"), span("export", "painted"), write] {
+            contains(command, stage);
+        }
+        contains(write, span("kernel", writer));
+    }
+}
+
 #[test]
 fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
     let dir = Scratch::new();
@@ -180,6 +378,9 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
         (&["--quality"][..], "--quality needs a value"),
         (&["--quality", "best"][..], "--quality must be standard, fine or finest, not `best`"),
         (&["--quality", "standard", "--quality", "best"][..], "--quality is given more than once"),
+        (&["second.json"][..], "run takes one script or design, and `second.json` is a second one"),
+        // The second file is named before `--params-file` is read, not a read error about it.
+        (&["second.json", "--params-file", "missing.json"][..], "run takes one script or design, and `second.json` is a second one"),
     ];
     for existing in [false, true] {
         let saved = dir.0.join(format!("{existing}.solidcraft"));
@@ -217,6 +418,12 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
             }
         }
     }
+    // A short option before the script is refused as one, not taken for the script.
+    let exported = dir.0.join("short.stl");
+    let output = cli().arg("run").arg("-o").arg(&exported).arg(&script).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("run doesn't take -o"), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(!script_saved.exists() && !exported.exists());
 }
 
 #[test]
@@ -228,6 +435,9 @@ fn eval_and_inspect_reject_invalid_options_before_script_execution_or_reporting(
         (&["--in", "--quiet"][..], "--in needs a value"),
         (&["--out", "part.step"][..], "doesn't take --out"),
         (&["--unknown"][..], "doesn't take --unknown"),
+        // `eval edit.json part.sc` measured the script on an empty design: the design goes after --in.
+        (&["part.sc"][..], "takes one script or design, and `part.sc` is a second one; to run a script on a design, give the design with --in"),
+        (&["part.sc", "--params-file", "missing.json"][..], "takes one script or design, and `part.sc` is a second one"),
     ];
     for command in ["eval", "inspect"] {
         for existing in [false, true] {
@@ -275,7 +485,7 @@ fn cli_loads_both_design_encodings_by_contents() {
 /// dropped on open/resave, in either encoding: it opens with a warning, and saving keeps it.
 #[test]
 fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
-    use solidcraft_engine::{Session, doc, io};
+    use solidcraft_engine::{doc, io};
 
     let dir = Scratch::new();
     for version in [33, doc::format::FORMAT] {
@@ -287,7 +497,7 @@ fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
         {
             let source = dir.0.join(format!("experimental-{version}.{extension}"));
             std::fs::write(&source, &bytes).unwrap();
-            let mut session = Session::default();
+            let mut session = crate::cli_support::session();
             // It opens, and the reply says what it is.
             let reply = session.execute("doc.open", &json!({"path": source})).unwrap();
             let notice = reply["newer_file"]["notice"].as_str().unwrap().to_string();
@@ -322,10 +532,10 @@ fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
 /// the rest builds, the reply names it, and the saved file still holds it, under the file's number.
 #[test]
 fn the_cli_opens_a_newer_design_and_saving_keeps_what_it_cant_read() {
-    use solidcraft_engine::{Session, doc, io};
+    use solidcraft_engine::{doc, io};
 
     let dir = Scratch::new();
-    let mut session = Session::default();
+    let mut session = crate::cli_support::session();
     session.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     let mut file: Value = serde_json::from_slice(&io::write_design(&session.doc).unwrap()).unwrap();
     let newer = doc::format::format_string(doc::format::FORMAT + 1);
@@ -415,6 +625,28 @@ fn results_still_save_and_export_the_script_once() {
         assert!(std::fs::metadata(exported).unwrap().len() > 0);
         assert_eq!(body_count(exported), 1);
     }
+}
+
+/// #33370: `run --out part.usdz --purpose distribution` writes the package a phone's viewer opens,
+/// meshes alone with Y up; without `--purpose` the file is the one for CAD, as before. Beside it, a
+/// `--out` in another format is written as before.
+#[test]
+fn run_writes_a_usdz_for_viewers() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    let export = |name: &str, extra: &[&str]| {
+        let (usdz, stl) = (dir.0.join(name), dir.0.join(format!("{name}.stl")));
+        let output = cli().arg("run").arg(&script).args(["--quiet", "--out"]).arg(&usdz).arg("--out").arg(&stl).args(extra).output().unwrap();
+        assert!(output.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(stl_triangles(&stl) > 0);
+        assert_eq!(body_count(&usdz), 1);
+        // The package's layer is text, stored uncompressed.
+        String::from_utf8_lossy(&std::fs::read(&usdz).unwrap()).to_string()
+    };
+    let viewer = export("viewer.usdz", &["--purpose", "distribution"]);
+    assert!(viewer.contains("upAxis = \"Y\"") && viewer.contains("def Mesh") && !viewer.contains("BrepArray"), "{viewer}");
+    let cad = export("cad.usdz", &[]);
+    assert!(cad.contains("upAxis = \"Z\"") && cad.contains("BrepArray"), "{cad}");
 }
 
 /// The triangles of a binary STL: the count after its 80-byte header.
@@ -589,8 +821,10 @@ fn eval_rejects_unknown_options_and_missing_input_values_before_writing_a_report
 #[test]
 fn results_propagate_output_errors() {
     let dir = Scratch::new();
+    let blocked = dir.0.join("blocked");
+    std::fs::write(&blocked, b"not a folder").unwrap();
     for flag in ["--save", "--out"] {
-        let path = dir.0.join("missing").join(if flag == "--save" { "box.solidcraft" } else { "box.stl" });
+        let path = blocked.join(if flag == "--save" { "box.solidcraft" } else { "box.stl" });
         let output = cli().arg("run").arg(dir.script()).arg("--results").arg(flag).arg(&path).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(!output.stderr.is_empty());
@@ -670,7 +904,11 @@ fn snapshot_runs_its_script_on_the_in_design() {
         }
         Err(e) => panic!("{e}"),
     }
-    for (bad, says) in [(["--frobnicate", "1"], "doesn't take --frobnicate"), (["--width", "wide"], "--width must be 16 to 8192")] {
+    for (bad, says) in [
+        (["--frobnicate", "1"], "doesn't take --frobnicate"),
+        (["--width", "wide"], "--width must be 16 to 8192"),
+        (["second.json", "--no-grid"], "snapshot takes one script or design, and `second.json` is a second one"),
+    ] {
         let output = cli().arg("snapshot").arg(&base).arg("--out").arg(dir.0.join("x.png")).args(bad).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains(says), "{}", String::from_utf8_lossy(&output.stderr));
@@ -999,7 +1237,7 @@ fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_p
         );
     assert!(wat.contains("memory.grow"), "the fixture must actually request more than 128 MiB");
     std::fs::write(package.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
-    let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.1"],"runtime":{"module":"plugin.wasm","entries":["make"],"commands":["solid.box"],"limits":{"fuel":200_000_000_000_u64,"memory_mib":256,"deadline_ms":30000}}});
+    let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.1"],"runtime":{"module":"plugin.wasm","entries":["make"],"commands":["solid.box"],"limits":{"fuel":200_000_000_000_u64,"memory_mib":256,"host_calls":300,"deadline_ms":80000}}});
     std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
     let args = json!({"path":package}).to_string();
     let inspected = json_output(cli().args(["exec", "plugin.inspect", &args]).output().unwrap());
@@ -1012,10 +1250,13 @@ fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_p
     assert!(stderr.contains("Sample: it asks for 200000000000 fuel, and plugins may use 100000000000."), "{stderr}");
     assert!(stderr.contains("max_fuel in the --plugin-limits file"), "{stderr}");
     let policy = scratch.0.join("limits.json");
-    std::fs::write(&policy, json!({"max_fuel":u64::MAX,"max_memory_mib":512}).to_string()).unwrap();
+    let allowed = json!({"max_fuel":u64::MAX,"max_memory_mib":512,"max_host_calls":300,"max_deadline_ms":80000});
+    std::fs::write(&policy, allowed.to_string()).unwrap();
     let high = json_output(cli().arg("--plugin-limits").arg(&policy).args(["exec", "plugin.inspect", &args]).output().unwrap());
     assert_eq!(high["within_host_limits"], true);
     assert_eq!(high["host_limits"]["max_fuel"].as_u64(), Some(u64::MAX));
+    assert_eq!(high["host_limits"]["max_host_calls"], 300);
+    assert_eq!(high["host_limits"]["max_deadline_ms"], 80000);
     let output = cli().env_remove("RUST_LOG").arg("--plugin-limits").arg(&policy).args(["exec", "plugin.run", &run]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("fuel_consumed="), "fuel diagnostics are opt-in");
@@ -1030,6 +1271,14 @@ fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_p
     assert!(consumed > 0 && remaining < limit);
     assert_eq!(limit, 200_000_000_000);
     assert_eq!(consumed + remaining, limit);
+    // The reply carries the same figures without `--debug`, beside the run's limits (#26189).
+    let usage = serde_json::from_slice::<Value>(&output.stdout).unwrap()["usage"].clone();
+    assert_eq!((&usage["fuel_consumed"], &usage["fuel_limit"]), (&json!(consumed), &json!(limit)), "{usage}");
+    assert_eq!((&usage["host_calls"], &usage["host_calls_limit"]), (&json!(2), &json!(300)), "{usage}");
+    // The fixture grows its memory by 2048 pages, past the 128 MiB default ceiling, of the 256 MiB it asks for.
+    let (peak, memory_limit) = (usage["memory_peak_bytes"].as_u64().unwrap(), usage["memory_limit_bytes"].as_u64().unwrap());
+    assert!(peak > 128 << 20 && peak <= memory_limit && memory_limit == 256 << 20, "{usage}");
+    assert!(usage["running_ms"].as_u64().unwrap() <= 80000 && usage["deadline_ms"] == 80000, "{usage}");
     let mut bom = vec![0xef, 0xbb, 0xbf];
     bom.extend(json!({"max_memory_mib":512}).to_string().as_bytes());
     std::fs::write(&policy, bom).unwrap();
@@ -1041,6 +1290,17 @@ fn explicit_plugin_host_settings_allow_reviewed_larger_requests_and_reject_bad_p
         let output = cli().arg(format!("--plugin-limits={}", policy.display())).args(extra).output().unwrap();
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("controls local sessions"), "refuse before any connection attempt");
+    }
+    // Change only the ceiling under test from the policy that successfully ran this package.
+    // Require the startup diagnostic: failures during plugin.run instead name Sample.
+    for field in ["max_host_calls", "max_deadline_ms"] {
+        let mut bad = allowed.clone();
+        bad[field] = json!(0);
+        std::fs::write(&policy, bad.to_string()).unwrap();
+        let output = cli().arg("--plugin-limits").arg(&policy).args(["exec", "plugin.run", &run]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{field}: {stderr}");
+        assert!(stderr.contains("error: plugin: invalid manifest field host_limits: requires positive"), "{field}: {stderr}");
     }
     for bad in [json!({"max_fuel":0}), json!({"max_memory_mib":4097}), json!({"max_fuel":1.25}), json!({"unknown":true})] {
         std::fs::write(&policy, bad.to_string()).unwrap();
@@ -1206,6 +1466,92 @@ fn run_param_overrides_the_design_given_with_in_before_the_script_runs() {
     assert!((volume(&out) - 1501.0).abs() < 1e-6, "{out}");
 }
 
+/// #22309: a plain JSON command script is the template. `--param` (and `--params-file`) give a
+/// parameter the script adds itself, so the script runs with that value instead of its own, on
+/// every path `run` takes and in `eval`, and the script file is left as it was.
+#[test]
+fn run_param_sets_a_parameter_the_script_adds_itself() {
+    let scratch = Scratch::new();
+    let template = scratch.0.join("template.json");
+    let text = json!({"commands": [
+        {"command": "parameters.add", "params": {"name": "width", "expression": "20 mm"}},
+        {"command": "parameters.add", "params": {"name": "depth", "value": "10 mm"}},
+        {"command": "solid.box", "params": {"length": "width", "width": "depth", "height": 5}}
+    ]})
+    .to_string();
+    std::fs::write(&template, &text).unwrap();
+    let run = |extra: &[&str]| json_output(cli().arg("run").arg(&template).args(extra).output().unwrap());
+    assert!((volume(&run(&[])) - 1000.0).abs() < 1e-6);
+    let wider = run(&["--param", "width=30mm"]);
+    assert!((volume(&wider) - 1500.0).abs() < 1e-6, "{wider}");
+    // A `value` in the script is replaced too, and a later override of one name wins.
+    let both = run(&["--param", "depth=20mm", "--param", "width=30mm", "--param", "width=40mm"]);
+    assert!((volume(&both) - 4000.0).abs() < 1e-6, "{both}");
+    let evaluated = json_output(cli().arg("eval").arg(&template).args(["--param", "width=30mm"]).output().unwrap());
+    assert!((volume(&evaluated) - 1500.0).abs() < 1e-6, "{evaluated}");
+    // With --results, the script's own step reports the value given.
+    let results = run(&["--results", "--param", "width=30mm"]);
+    assert!((results[0]["value"].as_f64().unwrap() - 30.0).abs() < 1e-9, "{results}");
+    let file = scratch.0.join("sizes.json");
+    std::fs::write(&file, json!({"width": "30 mm", "depth": 20}).to_string()).unwrap();
+    let from_file = json_output(cli().arg("run").arg(&template).arg("--params-file").arg(&file).output().unwrap());
+    assert!((volume(&from_file) - 3000.0).abs() < 1e-6, "{from_file}");
+    // A design saved from it carries the value given.
+    let saved = scratch.0.join("cabinet.sc");
+    let made = cli().arg("run").arg(&template).args(["--param", "width=30mm", "--quiet", "--save"]).arg(&saved).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    assert!((volume(&json_output(cli().arg("run").arg(&saved).output().unwrap())) - 1500.0).abs() < 1e-6);
+    assert_eq!(std::fs::read_to_string(&template).unwrap(), text);
+}
+
+/// #22309: `--param` replaces the value a script starts a parameter with, at the first step that
+/// sets it; a `parameters.change` later in the script still changes it, as without the override.
+#[test]
+fn run_param_leaves_a_later_change_in_the_script_alone() {
+    let scratch = Scratch::new();
+    let template = scratch.0.join("template.json");
+    let text = json!({"commands": [
+        {"command": "parameters.add", "params": {"name": "width", "expression": "20 mm"}},
+        {"command": "solid.box", "params": {"length": "width", "width": 10, "height": 5}},
+        {"command": "parameters.change", "params": {"name": "width", "expression": "30 mm"}}
+    ]})
+    .to_string();
+    std::fs::write(&template, &text).unwrap();
+    let values = |extra: &[&str]| {
+        let results = json_output(cli().arg("run").arg(&template).arg("--results").args(extra).output().unwrap());
+        (results[0]["value"].as_f64().unwrap(), results[2]["value"].as_f64().unwrap())
+    };
+    let (first, last) = values(&[]);
+    assert!((first - 20.0).abs() < 1e-9 && (last - 30.0).abs() < 1e-9, "{first} {last}");
+    let (first, last) = values(&["--param", "width=100mm"]);
+    assert!((first - 100.0).abs() < 1e-9 && (last - 30.0).abs() < 1e-9, "{first} {last}");
+}
+
+/// #22309: with `--in DESIGN`, an override the design has is set on it before the script runs,
+/// and one only the script adds is given to the script; a name neither has fails, naming it.
+#[test]
+fn run_param_splits_overrides_between_the_design_and_the_script_on_top() {
+    let scratch = Scratch::new();
+    let design = parametric_design(&scratch);
+    let script = scratch.0.join("lid.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "parameters.add", "params": {"name": "lid", "expression": "1 mm"}},
+            {"command": "solid.box", "params": {"length": "lid", "width": 1, "height": 1, "corner": [100, 0, 0]}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let run = |extra: &[&str]| cli().arg("run").arg(&script).arg("--in").arg(&design).args(extra).output().unwrap();
+    let out = json_output(run(&["--param", "width=30mm", "--param", "lid=3mm"]));
+    assert!((volume(&out) - 1503.0).abs() < 1e-6, "{out}");
+    let typo = run(&["--param", "lidd=3mm"]);
+    assert!(!typo.status.success());
+    let words = String::from_utf8_lossy(&typo.stderr);
+    assert!(words.contains("lidd") && words.contains("the design has no parameter"), "{words}");
+}
+
 #[test]
 fn run_param_names_an_unknown_parameter_and_a_script_with_no_design() {
     let scratch = Scratch::new();
@@ -1247,4 +1593,92 @@ fn run_param_refuses_malformed_arguments_before_anything_is_written() {
         assert!(!String::from_utf8_lossy(&output.stderr).trim().is_empty(), "{extra:?}");
         assert!(!out.exists(), "{extra:?} wrote a file");
     }
+}
+
+#[test]
+fn pulled_form_acceptance_reopens_as_the_same_editable_solid() {
+    let dir = Scratch::new();
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/acceptance/forms_pulled_box.json");
+    let saved = dir.0.join("pulled-box.solidcraft");
+    let made = json_output(cli().arg("run").arg(recipe).arg("--save").arg(&saved).arg("--results").output().unwrap());
+    assert!(solidcraft_engine::io::is_design_container(&std::fs::read(&saved).unwrap()));
+
+    // The box starts on its top face, with point 0 at the negative X/Y corner.
+    let original = made[0]["points"].as_array().unwrap();
+    let pulled = made[1]["points"].as_array().unwrap();
+    assert_eq!(original.len(), 8);
+    assert_eq!(pulled.len(), 8);
+    assert_eq!(original[0], json!([-4.0, -4.0, 4.0]));
+    assert_eq!(pulled[0], json!([-4.0, -4.0, 5.0]));
+    assert_eq!(&pulled[1..], &original[1..]);
+    let faces = made[1]["faces"].as_array().unwrap();
+    assert_eq!(faces, made[0]["faces"].as_array().unwrap());
+    assert_eq!(faces.len(), 6);
+    assert!(faces.iter().all(|face| face.as_array().unwrap().len() == 4));
+    let feature = made[2]["feature"].as_u64().unwrap();
+
+    // Start a second CLI process from the saved design. Read its body before
+    // opening the Form for editing, since edit mode can roll the timeline back.
+    let inspect = dir.0.join("inspect.json");
+    std::fs::write(
+        &inspect,
+        json!({"commands": [
+            {"command":"inspect.measure","params":{}},
+            {"command":"model.body_features","params":{}},
+            {"command":"form.edit","params":{"feature":feature}},
+            {"command":"form.prototype.inspect","params":{}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let opened = json_output(cli().arg("run").arg(inspect).arg("--in").arg(saved).arg("--results").output().unwrap());
+    let saved_bodies = made[3]["bodies"].as_array().unwrap();
+    let rebuilt_bodies = opened[0]["bodies"].as_array().unwrap();
+    assert_eq!(saved_bodies.len(), 1);
+    assert_eq!(rebuilt_bodies.len(), 1);
+    let (a, b) = (&saved_bodies[0], &rebuilt_bodies[0]);
+    for body in [a, b] {
+        assert_eq!(body["closed"], true);
+        let volume = body["volume_mm3"].as_f64().unwrap();
+        assert!(volume.is_finite() && volume > 0.0);
+    }
+    for field in ["name", "faces", "edges", "vertices", "face_types"] {
+        assert_eq!(a.get(field).unwrap(), b.get(field).unwrap(), "{field} on reopen");
+    }
+    for field in ["volume_mm3", "area_mm2"] {
+        let expected = a[field].as_f64().unwrap();
+        let actual = b[field].as_f64().unwrap();
+        assert!((actual - expected).abs() <= expected.abs() * 1e-9, "{field} changed from {expected} to {actual}");
+    }
+    let history = opened[1]["bodies"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["body"], a["name"]);
+    assert_eq!(history[0]["features"], json!([{"id":feature,"name":"Pulled box"}]));
+    let edit = &opened[3];
+    assert_eq!(edit["active"], true);
+    assert_eq!(edit["editing_feature"], feature);
+    assert_eq!(edit["points"].as_array().unwrap(), pulled);
+    assert_eq!(edit["faces"].as_array().unwrap(), faces);
+}
+
+#[test]
+fn eval_reports_line_contact_notice_for_cylinders_overlapping_by_one_tolerance() {
+    let dir = Scratch::new();
+    let script = dir.0.join("script.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "solid.cylinder", "params": {"radius": 5, "height": 60, "base": [26, 0, -30], "operation": "new", "body_name": "Cyl"}},
+            {"command": "solid.cylinder", "params": {"radius": 5, "height": 60, "base": [35.99999, 0, -30], "operation": "join", "targets": ["Cyl"]}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let evaluated = json_output(cli().arg("eval").arg(&script).output().unwrap());
+    assert_eq!(evaluated["body_count"], 2, "{evaluated}");
+    let row = &evaluated["timeline"][1];
+    assert_eq!(row["notice"]["contact"], "along_line", "{row}");
+    assert_eq!(row["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{row}");
+    assert_eq!(row["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{row}");
+    assert!(evaluated["timeline"][0].get("notice").is_none(), "{evaluated}");
 }

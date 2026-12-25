@@ -19,8 +19,12 @@ mod adv_surface_intersector_get_tree;
 mod arena_uv_trim_owner;
 #[path = "../assert_valid_level0_helpers.rs"]
 mod assert_valid_level0_helpers;
+#[path = "../axial_common_axis.rs"]
+mod axial_common_axis;
 #[path = "../brep_query_cache_lifetime.rs"]
 mod brep_query_cache_lifetime;
+#[path = "../check_memo_incremental.rs"]
+mod check_memo_incremental;
 #[path = "../constructed_transforms.rs"]
 mod constructed_transforms;
 #[path = "../contact_between_bodies.rs"]
@@ -33,6 +37,8 @@ mod curve_assert_valid;
 mod curve_length_bound;
 #[path = "../curve_length_holds_its_accuracy.rs"]
 mod curve_length_holds_its_accuracy;
+#[path = "../drop_clamped_sliver.rs"]
+mod drop_clamped_sliver;
 #[path = "../extend_short_arc_long_rulings.rs"]
 mod extend_short_arc_long_rulings;
 #[path = "../face_closest_point_live_box.rs"]
@@ -63,6 +69,8 @@ mod fork_cae8618_l_box_corner_patch;
 mod fork_e36feb1_boundary_row_trim_pace;
 #[path = "../heal_edge_tolerance_covers_edge_face_gap.rs"]
 mod heal_edge_tolerance_covers_edge_face_gap;
+#[path = "../intersect_faces_read_only.rs"]
+mod intersect_faces_read_only;
 #[path = "../iso_curve_continuity.rs"]
 mod iso_curve_continuity;
 #[path = "../issue_1054_tight_box_interval_knots.rs"]
@@ -87,6 +95,8 @@ mod issue_16669_pole_trace_span_certified;
 mod issue_1672_torus_minus_z;
 #[path = "../issue_16735_trims_past_domain.rs"]
 mod issue_16735_trims_past_domain;
+#[path = "../issue_17062_ellipse_rounding_only_interval.rs"]
+mod issue_17062_ellipse_rounding_only_interval;
 #[path = "../issue_1767_bspline_surface_part.rs"]
 mod issue_1767_bspline_surface_part;
 #[path = "../issue_1799_tight_box_divides_at_knots.rs"]
@@ -167,6 +177,8 @@ mod public_copy_transforms;
 mod public_scale_ownership;
 #[path = "../query_normal_definition.rs"]
 mod query_normal_definition;
+#[path = "../recognise_analytic.rs"]
+mod recognise_analytic;
 #[path = "../section_frames.rs"]
 mod section_frames;
 #[path = "../sphere_drop_spans_certified.rs"]
@@ -175,6 +187,8 @@ mod sphere_drop_spans_certified;
 mod subdivide_face_v_knots;
 #[path = "../tangent_edge.rs"]
 mod tangent_edge;
+#[path = "../tight_box_planar_face_edges.rs"]
+mod tight_box_planar_face_edges;
 #[path = "../trim_boundary_seam_wrap.rs"]
 mod trim_boundary_seam_wrap;
 #[path = "../ub_285_nurb_fillet_shell.rs"]
@@ -183,6 +197,8 @@ mod ub_285_nurb_fillet_shell;
 mod unstitch_faces;
 #[path = "../uv_trim_owner_default_naming.rs"]
 mod uv_trim_owner_default_naming;
+#[path = "../vertex_chamfer_plan.rs"]
+mod vertex_chamfer_plan;
 #[path = "../wr211_ellipse_step_interval_full_turn.rs"]
 mod wr211_ellipse_step_interval_full_turn;
 #[path = "../wr263_public_uv_domain_failed_trim_evaluation.rs"]

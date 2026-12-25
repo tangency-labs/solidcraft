@@ -1,8 +1,94 @@
 use solidcraft_engine::Session;
 use solidcraft_engine::panels::*;
+use solidcraft_ui_text::Locale;
 
-use super::runtime::standalone_header_action;
 use super::*;
+
+pub(crate) struct CatalogueLayoutStore<'a>(pub(crate) &'a mut dyn commands::LayoutCatalogue);
+
+/// The refusal of a panel command while a saved layout waits to be restored. It names the one
+/// command that ends the wait (#32618).
+const RESTORE_PENDING: &str =
+    "the saved panel layout could not be restored yet, so panels cannot be changed; run Reset Layout to go back to the default layout";
+
+/// What a refused layout change was about, as the status line names it.
+#[derive(Clone, Copy)]
+pub(crate) enum PanelSubject<'a> {
+    /// A panel the user asked to see or place, by its title. When its place is refused the
+    /// panel stays out of reach, so the message also offers Reset Layout (#31020).
+    Panel(&'a str),
+    /// A panel or layout command, by its label. A place it refuses is an answer to that one
+    /// request: the layout is as it was, and resetting it would not help.
+    Command(&'a str),
+}
+
+/// A refused layout change as the window says it: the panel or command, then what failed, in
+/// `language`. The structured error ([`commands::error_text`]) stays what commands answer, for
+/// scripts and MCP; only the status line reads this (#31020).
+pub(crate) fn panel_error_message(language: Locale, subject: PanelSubject<'_>, reason: &PanelError) -> String {
+    let (PanelSubject::Panel(name) | PanelSubject::Command(name)) = subject;
+    match (reason.rule, subject) {
+        (Rule::Availability, _) if reason.detail == RESTORE_PENDING => {
+            tr!(language, "ui.panel_host.restore_pending", subject = name, reset = tr!(language, "cmd.layout.reset"))
+        }
+        (Rule::Placement, PanelSubject::Panel(_)) => {
+            tr!(language, "ui.panel_host.placement_failed", subject = name, reset = tr!(language, "cmd.layout.reset"))
+        }
+        (rule, _) => tr!(language, "ui.panel_host.refusal", subject = name, reason = language.text(super::rule_key(rule))),
+    }
+}
+
+/// [`panel_error_message`] for the error text of the command `id`, in this thread's language.
+/// `None` when `id` is no command that answers with a layout error, or `text` is not one: the
+/// caller then shows the text as any command's error.
+pub(crate) fn panel_command_message(id: &str, text: &str) -> Option<String> {
+    // The size limit of `commands::structured_error`. Only the commands that answer with a
+    // layout error are read as one: another command's output or a user's text never is.
+    if text.len() > 4096 || !text.starts_with('{') {
+        return None;
+    }
+    let language = solidcraft_ui_text::locale();
+    let subject = match id {
+        "view.timeline" | "view.history_layout" => PanelSubject::Panel(tr!(language, "ui.history_title")),
+        _ if id == "view.render_dock" || commands::is_command(id) => PanelSubject::Command(language.command(id, crate::command_label(id))),
+        _ => return None,
+    };
+    let reason = serde_json::from_str::<PanelError>(text).ok()?;
+    Some(panel_error_message(language, subject, &reason))
+}
+
+impl PanelLayoutStore for CatalogueLayoutStore<'_> {
+    fn remembered_key(&self, workspace: &WorkspaceId) -> Option<&[u8]> {
+        self.0.state().remembered(workspace).map(commands::StoredEnvelope::bytes)
+    }
+
+    fn current_envelope(&self, state: &LayoutReply, registry: &PanelRegistry) -> PanelResult<LayoutEnvelope> {
+        commands::current_envelope_snapshot(self.0, state, registry)
+    }
+
+    fn execute_action(&mut self, action: LayoutAction, sink: &mut dyn ActionSink, registry: &PanelRegistry) -> PanelResult<LayoutReply> {
+        commands::execute_layout_action(
+            action,
+            &mut commands::PanelCommandContext { sink, registry, catalogue: self.0, web: cfg!(target_arch = "wasm32") },
+        )
+    }
+}
+
+pub(crate) struct CatalogueLayoutStoreRef<'a>(pub(crate) &'a dyn commands::LayoutCatalogue);
+
+impl PanelLayoutStore for CatalogueLayoutStoreRef<'_> {
+    fn remembered_key(&self, workspace: &WorkspaceId) -> Option<&[u8]> {
+        self.0.state().remembered(workspace).map(commands::StoredEnvelope::bytes)
+    }
+
+    fn current_envelope(&self, state: &LayoutReply, registry: &PanelRegistry) -> PanelResult<LayoutEnvelope> {
+        commands::current_envelope_snapshot(self.0, state, registry)
+    }
+
+    fn execute_action(&mut self, _action: LayoutAction, _sink: &mut dyn ActionSink, _registry: &PanelRegistry) -> PanelResult<LayoutReply> {
+        Err(error(Rule::Capability, "read-only catalogue layout store"))
+    }
+}
 
 /// Later content adapters supply their own services. The app integration exposes
 /// only an immutable Session during refresh; a layout tick cannot run a document
@@ -24,9 +110,17 @@ pub struct AppPanelRuntime {
     services: Box<dyn AppPanelServices>,
     native: Box<dyn NativeHostAdapter>,
     #[cfg(not(target_arch = "wasm32"))]
-    desktop: Option<super::native::DesktopNativeAdapter>,
+    desktop: Option<super::DesktopNativeAdapter>,
+    /// The drag's window has its height before its panel measured its content.
+    #[cfg(not(target_arch = "wasm32"))]
+    drop_fit: bool,
+    /// A dropped window that fits its content once its panel has measured it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fit_window: Option<(InstanceId, std::time::Instant)>,
     host: Option<WorkspacePanelHost>,
     last_tick_frame: Option<u64>,
+    /// The `timeline_2d` preference as the last tick saw it: a change asks the bottom History to rise or lower.
+    pub(super) timeline_2d_seen: Option<bool>,
     detached_content: crate::semantic_content::Detached,
     last_error: Option<PanelError>,
     sync_error: Option<PanelError>,
@@ -48,8 +142,13 @@ impl AppPanelRuntime {
             native: Box::<InAppNativeAdapter>::default(),
             #[cfg(not(target_arch = "wasm32"))]
             desktop: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            drop_fit: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            fit_window: None,
             host: None,
             last_tick_frame: None,
+            timeline_2d_seen: None,
             detached_content: Default::default(),
             last_error: None,
             sync_error: None,
@@ -97,6 +196,13 @@ impl AppPanelRuntime {
             .ok_or_else(|| error(Rule::Availability, "shared panel host unavailable"))?
             .contextual_action(&self.runtime, action)
             .map(|_| ())
+    }
+
+    /// Only the designs `open` (by document id) are still open: the panel content of every other
+    /// one is released (#25366).
+    pub(crate) fn release_closed_documents(&mut self, open: &[String]) -> PanelResult<()> {
+        let open = open.iter().map(|id| DocumentId::new(id.clone())).collect::<PanelResult<std::collections::BTreeSet<_>>>()?;
+        self.with_adapters(|runtime, _native, services| runtime.release_closed_documents(&open, services.local))
     }
 
     pub fn last_error(&self) -> Option<&PanelError> {
@@ -288,8 +394,11 @@ impl AppPanelRuntime {
         catalogue.remember(&envelope, None, registry)?;
         self.restore_preference_catalogue(session, catalogue.state().clone(), envelope)?;
         if let Some(state) = &mut self.preferences {
-            let original = record.value();
-            state.rejected = record.rejected.or(Some(original));
+            // The record that waited is not kept beside the reset layouts (#32618): the next
+            // start would read it there, restore it over whatever was saved since, and wait
+            // again where it still cannot be placed. Its named layouts and other workspaces are
+            // in the catalogue above; only the arrangement the reset replaces is let go.
+            state.rejected = record.rejected;
             state.legacy = record.legacy;
             state.unread = record.unread;
             state.pending = None;
@@ -408,7 +517,7 @@ impl AppPanelRuntime {
         }
         let command = commands::parse_command(id, params)?;
         if !matches!(id, "panel.list" | "layout.get" | "layout.reset") && self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending; reset explicitly to recover"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         self.reconcile(session)?;
         if !matches!(&command, commands::PanelCommand::HeaderAction(_)) {
@@ -429,7 +538,7 @@ impl AppPanelRuntime {
     }
     pub fn command_batch(&mut self, session: &Session, steps: &[serde_json::Value]) -> PanelResult<serde_json::Value> {
         if self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         if let Some(host) = &mut self.host {
             host.cancel_gesture();
@@ -496,7 +605,7 @@ impl AppPanelRuntime {
     }
     pub fn dispatch(&mut self, session: &Session, action: LayoutAction) -> PanelResult<LayoutReply> {
         if action != LayoutAction::Inspect && self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         if let Some(host) = &mut self.host {
             host.cancel_gesture();
@@ -532,22 +641,35 @@ impl AppPanelRuntime {
     #[cfg(not(target_arch = "wasm32"))]
     fn enable_desktop_windows(&mut self, ctx: &egui::Context) -> PanelResult<()> {
         if self.production.is_some() && self.desktop.is_none() && !ctx.embed_viewports() {
-            let desktop = super::native::DesktopNativeAdapter::default();
+            let desktop = super::DesktopNativeAdapter::default();
             self.set_native_adapter(Box::new(desktop.clone()))?;
             self.desktop = Some(desktop);
         }
         Ok(())
     }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn desktop_adapter(&self) -> Option<super::DesktopNativeAdapter> {
+        self.desktop.clone()
+    }
 
+    /// `drawn`: the windows that drew the open menu (#19364).
     #[cfg(not(target_arch = "wasm32"))]
-    fn show_desktop_windows(&mut self, app: &mut crate::SolveApp, ctx: &egui::Context, enabled: bool) -> PanelResult<()> {
-        use super::native_ui::WindowAction;
+    fn show_desktop_windows(
+        &mut self,
+        app: &mut crate::SolveApp,
+        ctx: &egui::Context,
+        enabled: bool,
+        drawn: &mut Vec<egui::ViewportId>,
+    ) -> PanelResult<()> {
+        use super::NativeWindowAction as WindowAction;
 
         let (Some(desktop), Some(state)) = (self.desktop.clone(), self.production.clone()) else { return Ok(()) };
+        self.show_drop_window(ctx, &desktop);
         if !self.runtime.layout().layout().sections.iter().any(|section| section.location.zone() == Zone::Window) {
             return Ok(());
         }
         self.reconcile(&app.session)?;
+        let measure = self.host.as_ref().and_then(|host| host.frame()).and_then(|frame| frame.layout.geometry_policy.measure.clone());
         let windows: Vec<_> = self
             .runtime
             .layout()
@@ -561,6 +683,7 @@ impl AppPanelRuntime {
             .collect();
         let mut failure = None;
         for (host, section) in windows {
+            let drawn = &mut *drawn;
             let paint = (|| -> PanelResult<()> {
                 let layout = self.runtime.layout();
                 let available = section.tabs.iter().map(|id| (id.clone(), layout.availability(id))).collect();
@@ -575,16 +698,14 @@ impl AppPanelRuntime {
                     return Err(error(Rule::Lifecycle, "native window lost its layout registration"));
                 }
                 let title = self.runtime.instance_presentation(active)?.title;
-                let size = section.size;
-                let preferred =
-                    Size { width: size.width.max(360.0).clamp(min.width, max.width), height: size.height.max(440.0).clamp(min.height, max.height) };
+                let preferred = window_size(section.size, (min, max));
                 let Some(builder) = desktop.builder(ctx, &host, active, title, preferred, (min, max)) else { return Ok(()) };
                 let Some(viewport) = desktop.viewport_id(&host) else { return Ok(()) };
                 let action = match desktop.ready(ctx, &host, &builder) {
                     Ok(false) => return Ok(()),
                     Err(reason) => {
                         self.recover_unopened_window(&app.session, host, &section)?;
-                        app.set_status(solidcraft_ui_text::tr(super::workspace::rule_key(reason.rule)).to_owned(), true);
+                        app.set_status(solidcraft_ui_text::tr_by_id(super::rule_key(reason.rule)).to_owned(), true);
                         return Err(reason);
                     }
                     Ok(true) => {
@@ -597,9 +718,58 @@ impl AppPanelRuntime {
                             }
                             desktop.observe(ui.ctx(), &host, active);
                             let _blur = content.app.blur.begin(ui.ctx());
-                            solidcraft_ui_registry::isolated(|| {
-                                super::native_ui::paint(&mut self.runtime, &mut services, &mut content, &host, &section, ui, enabled)
-                            })
+                            let before = crate::semantic_content::presented_owners(content.app);
+                            let painted = solidcraft_ui_registry::isolated(|| {
+                                let action =
+                                    super::paint_native_window(&mut self.runtime, &mut services, &mut content, &host, &section, ui, enabled)?;
+                                if enabled
+                                    && !matches!(action, Some(WindowAction::Redock))
+                                    && ui.input(|input| input.viewport().visible() != Some(false))
+                                {
+                                    // Draw outside the panel body so its modal also works for a collapsed card.
+                                    content.finish_native_window(active, action.as_ref(), ui.ctx());
+                                }
+                                Ok(action)
+                            });
+                            // A window dropped before its panel measured its content fits
+                            // it once measured, as the app's side cards do.
+                            if self.fit_window.as_ref().is_some_and(|(fit, _)| fit == active) {
+                                let actions = self
+                                    .runtime
+                                    .layout()
+                                    .layout()
+                                    .instance(active)
+                                    .ok()
+                                    .and_then(|panel| self.runtime.layout().registry().get(&panel.kind).ok())
+                                    .is_some_and(|spec| !spec.header_actions.is_empty());
+                                let inner = ui.input(|input| input.viewport().inner_rect);
+                                let needed = inner.and_then(|inner| {
+                                    Some((
+                                        inner,
+                                        content_height(measure.as_deref(), active, inner.width(), super::native_window_chrome(ui.ctx(), actions))?,
+                                    ))
+                                });
+                                if let Some((inner, needed)) = needed {
+                                    let fitted = portrait(Size { width: inner.width(), height: needed }).height;
+                                    if fitted + 0.5 < inner.height() {
+                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(inner.width(), fitted)));
+                                    }
+                                    self.fit_window = None;
+                                } else if self.fit_window.as_ref().is_some_and(|(_, since)| since.elapsed() > std::time::Duration::from_secs(1)) {
+                                    self.fit_window = None;
+                                } else {
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                            // This window is drawn after the frame's rows opened their menus: it
+                            // opens and draws its own rows' menu (#19364).
+                            if let Some((at, target)) = crate::semantic_content::take_late_menu(content.app, &before) {
+                                crate::context_menu::open_in_window(content.app, ui.ctx().viewport_id(), at, target);
+                            }
+                            if crate::context_menu::show_in_window(content.app, ui.ctx()) {
+                                drawn.push(ui.ctx().viewport_id());
+                            }
+                            painted
                         });
                         self.services.set_presentation_viewport(None);
                         result?
@@ -627,6 +797,82 @@ impl AppPanelRuntime {
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// While a drag would pop a panel out, show the window it would open in, at
+    /// that screen place, with the panel's own paint: release opens it only where
+    /// this showed it. The panel's window then keeps that same window.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show_drop_window(&mut self, ctx: &egui::Context, desktop: &super::DesktopNativeAdapter) {
+        let Some(host) = self.host.as_mut() else { return };
+        if let Some((instance, outer)) = host.take_window_landing() {
+            desktop.place(ctx, &instance, super::egui_rect(outer));
+            self.fit_window = self.drop_fit.then(|| (instance.clone(), std::time::Instant::now()));
+            let opened = self.runtime.layout().layout().containing(&instance).ok().and_then(|section| match &section.location {
+                SectionLocation::Window { host, .. } => Some(host.clone()),
+                _ => None,
+            });
+            if let Some(viewport) = opened.and_then(|opened| desktop.adopt(&opened, &instance)) {
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+            }
+        }
+        let Some((instance, corner)) = host.window_landing_preview() else {
+            desktop.end_drop();
+            return;
+        };
+        // From the bottom strip, the panel is painted as the side card docking it
+        // at a side would make; its window takes that card's shape.
+        let side = host.leaving_side_card().filter(|card| card.instance == instance).map(|card| (card.outer.size, card.header.size.height));
+        let in_app = host.frame().and_then(|frame| {
+            let card = frame.layout.sections.iter().find(|card| card.instance == instance)?;
+            let measure = frame.layout.geometry_policy.measure.clone();
+            Some((card.zone, card.outer.size, card.header.size.height, frame.layout.capacity.size.height, measure))
+        });
+        let mut bootstrap = false;
+        let mut chrome = 0.0;
+        let layout = self.runtime.layout();
+        let landing = layout.layout().containing(&instance).ok().zip(layout.layout().instance(&instance).ok()).and_then(|(section, panel)| {
+            let spec = layout.registry().get(&panel.kind).ok()?;
+            let bounds = spec.size_bounds(Zone::Window);
+            chrome = super::native_window_chrome(ctx, !spec.header_actions.is_empty());
+            let size = match in_app {
+                None => window_size(section.size, bounds),
+                Some((zone, size, header, column, measure)) => {
+                    let width = spec.default_size.width;
+                    // From the bottom strip, the window is as long as the panel's measured
+                    // content needs; unmeasured, it starts at the dock's height and fits
+                    // once measured, as a side card does.
+                    let fitted = (zone == Zone::Bottom).then(|| content_height(measure.as_deref(), &instance, width, chrome)).flatten();
+                    bootstrap = zone == Zone::Bottom && fitted.is_none();
+                    let size = match side {
+                        // A side card is painted with its actions in it.
+                        Some((size, header)) => drop_window_size(Zone::Left, size, header, 0.0, width, column),
+                        None => drop_window_size(zone, size, header, chrome, width, fitted.map_or(column, |needed| needed.min(column))),
+                    };
+                    if zone == Zone::Bottom { portrait(size) } else { size }
+                }
+            };
+            desktop.landing(ctx, &instance, egui::pos2(corner.x, corner.y), size, bounds)
+        });
+        self.drop_fit = bootstrap;
+        let Some(outer) = landing else { return };
+        let title = self.runtime.instance_presentation(&instance).map(|presentation| presentation.title).unwrap_or_default();
+        let (viewport, builder) = desktop.drop_window(ctx, &instance, title, outer);
+        // Drawing needs the OS window: until it exists, nothing is shown.
+        if !desktop.drop_ready(ctx, &builder).unwrap_or(false) {
+            return;
+        }
+        let shown = ctx.show_viewport_immediate(viewport, builder, |ui, class| {
+            super::paint_native_drop(ui, host.window_card(), if side.is_some() { 0.0 } else { chrome });
+            class != egui::ViewportClass::EmbeddedWindow && ui.input(|input| input.viewport().native_pixels_per_point.is_some())
+        });
+        // The OS reports the window where it was before this frame's move, so
+        // release keeps the rectangle requested for it: where it is now shown.
+        if shown {
+            host.confirm_window_shown(corner, super::logical_rect(outer));
+        } else {
+            ctx.request_repaint();
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -676,6 +922,10 @@ impl AppPanelRuntime {
     pub fn host(&self) -> Option<&WorkspacePanelHost> {
         self.host.as_ref()
     }
+    #[cfg(test)]
+    pub(crate) fn host_mut(&mut self) -> Option<&mut WorkspacePanelHost> {
+        self.host.as_mut()
+    }
     pub fn enable_host(&mut self, options: HostOptions) -> PanelResult<()> {
         self.runtime.require_live()?;
         if self.host.is_some() {
@@ -721,7 +971,7 @@ impl AppPanelRuntime {
         self.reconcile(session)?;
         self.refresh_metrics()?;
         if let Some(host) = &mut self.host {
-            host.capture_reservations(&self.runtime, self.catalogue.as_ref())?;
+            host.capture_reservations(&self.runtime, &CatalogueLayoutStoreRef(self.catalogue.as_ref()))?;
             host.note_native_capabilities(self.native.capabilities());
         }
         let result = self.host.as_mut().ok_or_else(|| error(Rule::Lifecycle, "universal panel host disabled"))?.prepare_in_domain(
@@ -765,6 +1015,9 @@ impl AppPanelRuntime {
                     )?;
                 }
                 Err(reason) => {
+                    if reason.rule != Rule::NoSpace {
+                        log::warn!("saved panel layouts could not be placed ({:?}: {}); they are kept as they were", reason.rule, reason.detail);
+                    }
                     if let Some(state) = &mut self.preferences {
                         state.failed = true;
                         state.failed_environment = environment;
@@ -789,13 +1042,13 @@ impl AppPanelRuntime {
         app.panel_content_frame = self.host.as_ref().and_then(WorkspacePanelHost::frame).cloned();
         if let Some(frame) = &app.panel_content_frame {
             for section in &frame.layout.sections {
-                let rect = super::workspace::egui_rect(section.outer);
+                let rect = super::egui_rect(section.outer);
                 match section.instance.0.as_str() {
                     "browser" | "render-browser" => {
                         app.shell.browser = Some(rect);
                         crate::scenario::publish_rect("browser:card", rect);
                     }
-                    "history" => {
+                    "history" | "timeline-2d" => {
                         app.shell.history = Some(rect);
                         crate::scenario::publish_rect("history:card", rect);
                         crate::scenario::publish_rect(if section.zone == Zone::Bottom { "history:strip" } else { "history:vertical" }, rect);
@@ -839,7 +1092,7 @@ impl AppPanelRuntime {
         if deferred {
             host.show_deferred(ui, &mut self.runtime, self.native.as_mut(), &mut services)
         } else {
-            host.show(ui, &mut self.runtime, self.native.as_mut(), &mut services, self.catalogue.as_mut())
+            host.show(ui, &mut self.runtime, self.native.as_mut(), &mut services, &mut CatalogueLayoutStore(self.catalogue.as_mut()))
         }
     }
     fn prepare_host_paint(&mut self, session: &Session, ui: &egui::Ui) -> PanelResult<()> {
@@ -871,7 +1124,9 @@ impl AppPanelRuntime {
         self.refresh_metrics()?;
         let mut services = self.services.services();
         if let Some(host) = &mut self.host {
-            host.finish(ui, &mut self.runtime, self.native.as_mut(), &mut services, self.catalogue.as_mut())
+            let mut finish =
+                || host.finish(ui, &mut self.runtime, self.native.as_mut(), &mut services, &mut CatalogueLayoutStore(self.catalogue.as_mut()));
+            if let Some(state) = &self.production { state.with_widget_actions(finish) } else { finish() }
         } else {
             Ok(())
         }
@@ -895,7 +1150,7 @@ impl AppPanelRuntime {
     }
     fn refresh_reservations(&mut self) -> PanelResult<()> {
         if let Some(host) = &mut self.host {
-            host.capture_reservations(&self.runtime, self.catalogue.as_ref())?;
+            host.capture_reservations(&self.runtime, &CatalogueLayoutStoreRef(self.catalogue.as_ref()))?;
         }
         Ok(())
     }
@@ -998,7 +1253,7 @@ struct CommandActionSink<'a> {
 pub(super) struct AdmittedActionSink<'a, 'runtime, 'services> {
     pub(super) live: &'a mut RuntimeActionSink<'runtime, 'services>,
     pub(super) host: Option<&'a mut WorkspacePanelHost>,
-    pub(super) proposal: std::cell::RefCell<Option<super::runtime::RuntimeHostProposal>>,
+    pub(super) proposal: std::cell::RefCell<Option<super::RuntimeHostProposal>>,
 }
 impl AdmittedActionSink<'_, '_, '_> {
     fn project_owned(&self, action: LayoutAction, context: Option<&LayoutPreparationContext>) -> PanelResult<Layout> {
@@ -1051,7 +1306,7 @@ impl AdmittedActionSink<'_, '_, '_> {
             return Err(error(Rule::Revision, "panel dispatch intent changed"));
         }
         let reply = self.live.runtime.commit_host_proposal(proposal, self.live.native, self.live.services)?;
-        Ok(super::runtime::normalize_native_reply(reply, &self.live.native.capabilities()))
+        Ok(super::normalize_native_reply(reply, &self.live.native.capabilities()))
     }
 }
 impl ActionSink for AdmittedActionSink<'_, '_, '_> {
@@ -1100,6 +1355,14 @@ impl ActionSink for CommandActionSink<'_> {
 }
 
 impl crate::SolveApp {
+    /// The status line for a panel or layout command that failed where `finish_command` does not
+    /// follow it: Preferences › Layout, the workspace menu, and one started by its key or from
+    /// the command search.
+    pub(crate) fn report_layout_error(&mut self, id: &str, text: &str) {
+        let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        self.set_status(crate::friendly_error(id, text), true);
+    }
+
     /// Read-only command metadata uses the exact host eligibility used at execution.
     pub(crate) fn panel_contextual_disabled_reason(&self, action: ContextualPanelAction) -> Option<String> {
         let eligibility = self
@@ -1107,28 +1370,41 @@ impl crate::SolveApp {
             .as_ref()
             .ok_or_else(|| error(Rule::Availability, "shared panel host unavailable"))
             .and_then(|integration| integration.contextual_availability(&self.session, action));
-        eligibility.err().map(|reason| {
-            solidcraft_ui_text::Locale::for_language(&self.preferences.language).text(super::workspace::rule_key(reason.rule)).to_owned()
-        })
+        eligibility
+            .err()
+            .map(|reason| solidcraft_ui_text::Locale::for_language(&self.preferences.language).text(super::rule_key(reason.rule)).to_owned())
     }
 
     pub fn run_panel_command(&mut self, id: &str, params: &serde_json::Value) -> PanelResult<serde_json::Value> {
         super::production::refresh_production(self)?;
         // Parse even without a runtime: hostile/unknown fields never become a
         // misleading capability success or reach the document command path.
-        match self.panel_runtime.as_mut() {
+        let reply = match self.panel_runtime.as_mut() {
             Some(integration) => integration.command(&self.session, id, params),
             None => {
                 commands::parse_command(id, params)?;
                 Err(error(Rule::Capability, "application panel runtime is not enabled"))
             }
+        }?;
+        if matches!(id, "layout.reset" | "layout.apply") {
+            super::production::after_layout_replace(self, id == "layout.reset")?;
         }
+        Ok(reply)
     }
     pub fn run_panel_batch(&mut self, steps: &[serde_json::Value]) -> PanelResult<serde_json::Value> {
-        self.panel_runtime
+        let reply = self
+            .panel_runtime
             .as_mut()
             .ok_or_else(|| error(Rule::Capability, "application panel runtime is not enabled"))?
-            .command_batch(&self.session, steps)
+            .command_batch(&self.session, steps)?;
+        let reset =
+            steps.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(serde_json::Value::as_str) == Some("layout.reset"));
+        let applied = reset
+            || steps.iter().any(|step| step.get("command").or_else(|| step.get("id")).and_then(serde_json::Value::as_str) == Some("layout.apply"));
+        if applied {
+            super::production::after_layout_replace(self, reset)?;
+        }
+        Ok(reply)
     }
     pub fn enable_universal_panel_host(&mut self, options: HostOptions) -> PanelResult<()> {
         self.panel_runtime.as_mut().ok_or_else(|| error(Rule::Lifecycle, "enable a panel runtime before its host"))?.enable_host(options)
@@ -1206,16 +1482,55 @@ impl crate::SolveApp {
     }
 }
 
-pub(super) fn ensure_production(app: &mut crate::SolveApp) -> PanelResult<()> {
+pub(crate) fn ensure_production(app: &mut crate::SolveApp) -> PanelResult<()> {
     if app.panel_runtime.is_none() {
         super::production::enable_production(app)?;
     }
     Ok(())
 }
 
+/// A window from the bottom strip stays taller than wide (at least 4:3), so its
+/// panel keeps the vertical layout a side card has: a window at least as wide
+/// as tall lays its panel out wide.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn portrait(size: Size) -> Size {
+    Size { height: size.height.max(size.width * 4.0 / 3.0), ..size }
+}
+
+/// The height a panel window needs at `width` around `chrome`, when its panel
+/// sizes to its content and has measured it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn content_height(measure: Option<&dyn super::HostContentMetrics>, instance: &InstanceId, width: f32, chrome: f32) -> Option<f32> {
+    let request = ContentMeasureRequest { instance: instance.clone(), width, chrome_height: chrome };
+    let measure = measure?.measure(&request).ok()?;
+    (measure.policy == SideHeightPolicy::Content && measure.needed_height.is_finite() && measure.needed_height < MAX_LOGICAL)
+        .then_some(measure.needed_height)
+}
+
+/// The content size of a dragged-out panel's window: its card's size in the
+/// app, with the window's own `chrome` in place of the card's header (`header`
+/// high), so the body keeps its size. A panel in the bottom strip, whose strip
+/// is too low for a window, takes the shape of a new side column instead (as
+/// docking it at a side would): its kind's default width and the height of the
+/// app's dock area.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn drop_window_size(zone: Zone, card: Size, header: f32, chrome: f32, side_width: f32, column_height: f32) -> Size {
+    if zone == Zone::Bottom {
+        Size { width: side_width, height: column_height }
+    } else {
+        Size { width: card.width, height: card.height - header.clamp(0.0, card.height) + chrome }
+    }
+}
+
+/// A panel window's first inner size: its dock size, at least a usable window.
+#[cfg(not(target_arch = "wasm32"))]
+fn window_size(size: Size, (min, max): (Size, Size)) -> Size {
+    Size { width: size.width.max(360.0).clamp(min.width, max.width), height: size.height.max(440.0).clamp(min.height, max.height) }
+}
+
 pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     if let Err(reason) = ensure_production(app) {
-        app.set_status(solidcraft_ui_text::tr(super::workspace::rule_key(reason.rule)).to_owned(), true);
+        app.set_status(solidcraft_ui_text::tr_by_id(super::rule_key(reason.rule)).to_owned(), true);
         if let Some(integration) = &mut app.panel_runtime {
             integration.last_error = Some(reason);
         }
@@ -1223,9 +1538,11 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     if app.panel_runtime.as_ref().is_some_and(|integration| integration.last_tick_frame == Some(ctx.cumulative_frame_nr())) {
         return;
     }
+    crate::plugin_workspaces::tick(app, ctx);
     let plugin_error = super::plugin::sync(app).err();
     let production_error = super::production::drain_production_actions(app)
         .and_then(|()| super::production::sync_production_visibility(app))
+        .and_then(|()| super::production::sync_timeline_view(app))
         .and_then(|()| super::production::refresh_production(app))
         .err();
     if let Some(integration) = &mut app.panel_runtime {
@@ -1235,6 +1552,7 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     let direction = crate::i18n::panel_direction(&app.preferences.language);
     // The Browser's search field takes its title's place while it is open (#1634).
     let browser_header = crate::browser_search::bar_shown(app).then(crate::browser_search::header_min_width);
+    let history_row = app.panel_runtime.as_ref().map_or((false, false), super::production::history_row);
     if let Some(integration) = &mut app.panel_runtime {
         let frame = ctx.cumulative_frame_nr();
         if integration.last_tick_frame == Some(frame) {
@@ -1246,10 +1564,26 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
             && let Some(host) = &mut integration.host
         {
             host.set_header_action_visible(InstanceId("history".into()), ControlId("play".into()), app.preferences.history_play_button);
+            // The chevron raises the bottom row to the 2D Timeline and lowers it again; a History in a side column has neither.
+            let history = InstanceId("history".into());
+            for (action, shown) in [
+                (super::production::TIMELINE_EXPAND, history_row.0 && !history_row.1),
+                (super::production::TIMELINE_COLLAPSE, history_row.0 && history_row.1),
+                (super::production::TIMELINE_SETTINGS, history_row.0 && history_row.1),
+            ] {
+                let action = ControlId(action.into());
+                host.set_header_action_visible(history.clone(), action.clone(), shown);
+                host.set_header_action_trailing(history.clone(), action);
+            }
             host.set_header_content(InstanceId("browser".into()), browser_header);
             // The open search box holds the magnifier.
             host.set_header_action_visible(InstanceId("browser".into()), ControlId("magnifier".into()), browser_header.is_none());
+            // Deleting the design's notes is a row of the Assistant's menu, not a button beside New chat.
+            host.set_header_action_visible(InstanceId("assistant".into()), ControlId(super::production::DELETE_NOTES.into()), false);
             host.set_live_drag(app.preferences.live_panel_drag_preview);
+            host.set_float_on_empty_drop(true);
+            // #19054 and #19115 shipped with this on; 5921596eae dropped its preference and its default.
+            host.set_wide_grab(true);
         }
         let result = (|| {
             #[cfg(not(target_arch = "wasm32"))]
@@ -1277,13 +1611,28 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn show_desktop_windows(app: &mut crate::SolveApp, ctx: &egui::Context) {
+    if super::production::document_stale(app)
+        && let Err(reason) = super::production::refresh_production(app)
+        && let Some(integration) = &mut app.panel_runtime
+    {
+        integration.last_error = Some(reason);
+    }
+    if let Err(reason) = super::plugin::refresh_document_if_stale(app)
+        && let Some(integration) = &mut app.panel_runtime
+    {
+        integration.last_error = Some(reason);
+    }
     let Some(mut integration) = app.panel_runtime.take() else { return };
     let enabled = !crate::ui_kit::Container::modal_input_blocked(ctx);
-    if let Err(reason) = integration.show_desktop_windows(app, ctx, enabled) {
-        app.set_status(solidcraft_ui_text::tr(super::workspace::rule_key(reason.rule)).to_owned(), true);
+    let mut drawn = Vec::new();
+    let shown = integration.show_desktop_windows(app, ctx, enabled, &mut drawn);
+    crate::context_menu::close_unshown_window(app, &drawn);
+    if let Err(reason) = shown {
+        app.set_status(solidcraft_ui_text::tr_by_id(super::rule_key(reason.rule)).to_owned(), true);
         integration.last_error = Some(reason);
     }
     app.panel_runtime = Some(integration);
+    crate::context_menu::run_deferred(app);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1418,6 +1767,8 @@ pub(crate) fn prepare_pop_out_panels(
             host.note_egui_context(ui.ctx(), force_opaque);
             host.set_gap(gap)?;
             host.set_live_drag(app.preferences.live_panel_drag_preview);
+            host.set_float_on_empty_drop(true);
+            host.set_wide_grab(true);
         }
         runtime.prepare_host_in_domain(&app.session, logical_rect(domain), logical_rect(capacity), &chrome)?;
         if let Some(workspace) = workspace
@@ -1509,18 +1860,30 @@ impl crate::SolveApp {
         let force_opaque = self.services.reduce_transparency.as_ref().and_then(|read| read(true)) == Some(true);
         let direction = crate::i18n::panel_direction(&self.preferences.language);
         let shortcuts = crate::keymap::panel_shortcuts(self);
+        let axis_home = crate::viewport::axis_home(self, ui.ctx(), render_domain, &chrome);
         if visible {
             self.shell.cards = cards;
             self.shell.status_bar = status_bar;
         }
+        // Home can open a document, or the app bar can switch tabs, after the
+        // services tick. Refresh the document snapshots before the host reconciles
+        // so docked and popped-out panels stay available on the switch frame.
+        let restoring = self.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|prefs| prefs.pending.is_some());
+        let refresh = if restoring || super::production::document_stale(self) {
+            super::production::refresh_production(self).and_then(|()| super::plugin::refresh_document_if_stale(self))
+        } else {
+            super::plugin::refresh_document_if_stale(self)
+        };
         match &mut self.panel_runtime {
             Some(integration) => {
                 let result = (|| {
+                    refresh?;
                     integration.sync_native_direction(direction)?;
                     integration.set_keyboard_shortcuts(shortcuts);
                     if let Some(host) = &mut integration.host {
                         host.note_egui_context(ui.ctx(), force_opaque);
                         host.set_gap(gap)?;
+                        host.set_keep_clear(axis_home.map(|home| home.0), axis_home.map(|home| home.1));
                     }
                     integration.prepare_host_in_domain(&self.session, logical_rect(render_domain), logical_rect(placement), &chrome)
                 })();
@@ -1536,6 +1899,9 @@ impl crate::SolveApp {
     /// The caller keeps the app bar, ribbon, existing
     /// viewport/navigation and late feature/system overlays in their normal flow.
     pub(crate) fn universal_workspace_ui(&mut self, ui: &mut egui::Ui) {
+        // The UI pass up to here (the prompts and questions shown over the design) is a step of
+        // its own, apart from the workspace's steps below.
+        crate::frame_watch::step(self, "before the workspace");
         // Capture before either ribbon or bottom chrome consumes root layout.
         // Rendering and picking always share this full domain below the app bar.
         let render_domain = ui.available_rect_before_wrap();
@@ -1559,7 +1925,14 @@ impl crate::SolveApp {
             backdrop.edge_frame(solidcraft_theme::Tokens::get().panel),
             ui.available_rect_before_wrap(),
         );
+        if crate::timeline::name_followed(self) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        crate::feature_dims::show_waiting(self);
         crate::timeline::follow_view_pick(self);
+        // The timeline follows what the view picked, and may name the feature of a picked face:
+        // a slow frame says whether it was there, in the panels' layout or in the view.
+        crate::frame_watch::step(self, "view pick");
         crate::dialogs::sync_feature_edit(self);
         if cfg!(not(target_arch = "wasm32")) && self.preferences.agent_chat_popped {
             // Keep the previous embedded-window rect for hover shortcuts.
@@ -1580,9 +1953,11 @@ impl crate::SolveApp {
         self.shell.browser = None;
         self.shell.history = None;
         self.shell.workspace_panels.clear();
+        crate::review_pins::register(self);
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);
+        crate::frame_watch::step(self, "panel layout");
         self.shell.content = Some(render_domain);
         if render_domain.is_positive() && render_domain.is_finite() {
             crate::preview::update(self, ui.ctx());
@@ -1619,6 +1994,7 @@ impl crate::SolveApp {
                     self.panel_runtime = Some(integration);
                 }
             });
+        crate::frame_watch::step(self, "panels");
         // Legacy drawing chrome needs the measured ribbon and Browser bounds.
         if crate::drawing_workspace::active(self)
             && self.preferences.drawing_sheets_visibility == "legacy"
@@ -1639,8 +2015,123 @@ impl crate::SolveApp {
             crate::drawing_workspace::chrome(self, ui, render_domain);
         }
         crate::drawing_workspace::show_add_sheet(self, ui.ctx());
+        crate::drawing_workspace::tool_card(self, ui.ctx());
         if self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) && !self.preferences.agent_chat_popped {
             crate::agent_chat::finish_shared(self, ui.ctx());
         }
+    }
+}
+
+impl AppPanelRuntime {
+    /// Give a plugin workspace its immutable starting layout: the host panels it keeps, then the
+    /// plugin's own declared panels where it places them. The panels are the ones the shared
+    /// plugin-panel runtime draws, so a workspace adds placement, never a second widget set.
+    pub(crate) fn register_plugin_workspace(&mut self, workspace: &crate::plugin_workspaces::Workspace, base: &Layout) -> PanelResult<()> {
+        use commands::LayoutCatalogue as _;
+        let id = WorkspaceId::new(&workspace.id)?;
+        let registered = self.catalogue.state().summaries().iter().any(|entry| entry.id == id);
+        let mut placed = Vec::new();
+        for (dock, ids) in &workspace.spec.panels {
+            for panel in ids {
+                let declared = workspace
+                    .plugin
+                    .declarations
+                    .panels
+                    .iter()
+                    .find(|declared| declared.id == *panel)
+                    .ok_or_else(|| error(Rule::MissingTarget, "workspace places an undeclared panel"))?;
+                let instance = self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
+                placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible, declared.default_height.is_some()));
+            }
+        }
+        if registered {
+            return Ok(());
+        }
+        let registry = self.runtime.layout().registry().clone();
+        let mut layout = base.clone();
+        layout.workspace = id.clone();
+        layout.extent_priority_context = ExtentPriorityContext::default();
+        // A built-in panel the layout the user came from does not have (closed, or never part of
+        // it) is left out: a manifest that validated never fails the switch.
+        layout.instances.retain(|instance| workspace.spec.builtin_panels.contains(&instance.id.0));
+        let retained = layout.instances.iter().map(|instance| instance.id.clone()).collect::<std::collections::BTreeSet<_>>();
+        for section in &mut layout.sections {
+            section.tabs.retain(|instance| retained.contains(instance));
+            if !section.tabs.contains(&section.active)
+                && let Some(first) = section.tabs.first()
+            {
+                section.active = first.clone();
+            }
+        }
+        layout.sections.retain(|section| !section.tabs.is_empty());
+        layout.columns.retain(|column| layout.sections.iter().any(|section| section.column.as_ref() == Some(&column.id)));
+        for (zone, instance, shown, declared_height) in placed {
+            let kind = PanelKind::new(&instance.0)?;
+            let spec = registry.get(&kind)?;
+            let size = spec.default_size;
+            // A side column shares its height out evenly; a panel that declares its height asks for it.
+            let preferred_extent = (zone.side() && declared_height).then_some(size.height);
+            let section = SectionId::new(&instance.0)?;
+            let location = SectionLocation::Dock { zone };
+            let dock_key = format!("{}.{zone:?}", workspace.spec.id);
+            // A panel declared hidden is remembered at its place, closed, until the plugin shows it.
+            let column = (shown && zone.side()).then(|| ColumnId(crate::plugin_workspaces::identity(&workspace.plugin.id, &dock_key)));
+            if let Some(column) = &column
+                && !layout.columns.iter().any(|existing| existing.id == *column)
+            {
+                layout.columns.push(Column { id: column.clone(), zone, width: size.width });
+            }
+            let column_index = layout
+                .columns
+                .iter()
+                .filter(|existing| existing.zone == zone)
+                .position(|existing| Some(&existing.id) == column.as_ref())
+                .unwrap_or(0);
+            layout.instances.push(PanelInstance {
+                id: instance.clone(),
+                kind,
+                requested_open: shown,
+                memory: PlacementMemory {
+                    section: section.clone(),
+                    location: location.clone(),
+                    section_index: layout.sections.len(),
+                    tab_index: 0,
+                    size,
+                    collapsed: false,
+                    column: column.clone(),
+                    column_index,
+                    column_width: column.as_ref().map(|_| size.width),
+                    weight: 1.0,
+                    // A panel declared hidden claims its height when the plugin opens it; a remembered
+                    // extent here would block that claim.
+                    preferred_extent: preferred_extent.filter(|_| shown),
+                    extent_priority: 0,
+                },
+            });
+            if !shown {
+                continue;
+            }
+            layout.sections.push(Section {
+                id: section,
+                location,
+                tabs: vec![instance.clone()],
+                active: instance,
+                size,
+                collapsed: false,
+                column,
+                weight: 1.0,
+                preferred_extent,
+                extent_priority: 0,
+            });
+        }
+        normalize_column_widths(&mut layout, &registry)?;
+        validate(&layout, &registry)?;
+        let mut catalogue = commands::InMemoryCatalogue::from_snapshot(&self.catalogue.state().export()?, &registry)?;
+        let preset = crate::plugin_workspaces::identity(&workspace.plugin.id, &workspace.spec.id);
+        catalogue.register_builtin(&preset, &LayoutEnvelope::new(layout), &registry)?;
+        catalogue.register_workspace(commands::WorkspaceDescriptor { id, title_key: "ui.plugin_workspace.panel".into(), default_preset: preset })?;
+        let staged = self.catalogue.prepare(catalogue.state().clone())?;
+        self.catalogue.publish(staged);
+        Ok(())
     }
 }

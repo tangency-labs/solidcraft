@@ -1,0 +1,83 @@
+{
+  "en": {
+    "sketch_panel.flip": "Flip",
+    "sketch_panel.flip_auto": "Auto",
+    "sketch_panel.flip_hint": "Vertical turns the sketch upside down on the new plane. Horizontal turns it left to right. Auto turns it only when the new plane faces the other way.",
+    "sketch_panel.flip_horizontal": "Horizontal",
+    "sketch_panel.flip_off": "None",
+    "sketch_panel.flip_on_face": "A face already faces outward, so a sketch on it is not flipped.",
+    "sketch_panel.flip_vertical": "Vertical"
+  },
+  "ar": {
+    "sketch_panel.flip": "قلب",
+    "sketch_panel.flip_auto": "تلقائي",
+    "sketch_panel.flip_hint": "«عمودي» يقلب الرسم رأسًا على عقب على المستوى الجديد. «أفقي» يقلبه من اليسار إلى اليمين. «تلقائي» يقلبه فقط عندما يكون المستوى الجديد متجهًا إلى الجهة الأخرى.",
+    "sketch_panel.flip_horizontal": "أفقي",
+    "sketch_panel.flip_off": "بلا",
+    "sketch_panel.flip_on_face": "الوجه متجه إلى الخارج أصلًا، لذلك لا يُقلب رسم عليه.",
+    "sketch_panel.flip_vertical": "عمودي"
+  },
+  "de": {
+    "sketch_panel.flip": "Umkehren",
+    "sketch_panel.flip_auto": "Automatisch",
+    "sketch_panel.flip_hint": "Vertikal stellt die Skizze auf der neuen Ebene auf den Kopf. Horizontal dreht sie von links nach rechts. Automatisch dreht sie nur, wenn die neue Ebene in die andere Richtung zeigt.",
+    "sketch_panel.flip_horizontal": "Horizontal",
+    "sketch_panel.flip_off": "Keine",
+    "sketch_panel.flip_on_face": "Eine Fläche zeigt bereits nach außen, daher wird eine Skizze darauf nicht umgekehrt.",
+    "sketch_panel.flip_vertical": "Vertikal"
+  },
+  "he": {
+    "sketch_panel.flip": "היפוך",
+    "sketch_panel.flip_auto": "אוטומטי",
+    "sketch_panel.flip_hint": "„אנכי” הופך את הסקיצה על המישור החדש מלמעלה למטה. „אופקי” הופך אותה משמאל לימין. „אוטומטי” הופך אותה רק כשהמישור החדש פונה לצד השני.",
+    "sketch_panel.flip_horizontal": "אופקי",
+    "sketch_panel.flip_off": "ללא",
+    "sketch_panel.flip_on_face": "פאה כבר פונה החוצה, ולכן סקיצה עליה אינה מתהפכת.",
+    "sketch_panel.flip_vertical": "אנכי"
+  },
+  "ja": {
+    "sketch_panel.flip": "反転",
+    "sketch_panel.flip_auto": "自動",
+    "sketch_panel.flip_hint": "「垂直」は新しい平面上でスケッチを上下逆にします。「水平」は左右を反転します。「自動」は新しい平面が反対を向いているときだけ反転します。",
+    "sketch_panel.flip_horizontal": "水平",
+    "sketch_panel.flip_off": "なし",
+    "sketch_panel.flip_on_face": "面はすでに外側を向いているため、面上のスケッチは反転しません。",
+    "sketch_panel.flip_vertical": "垂直"
+  },
+  "ko": {
+    "sketch_panel.flip": "뒤집기",
+    "sketch_panel.flip_auto": "자동",
+    "sketch_panel.flip_hint": "세로는 새 평면에서 스케치를 위아래로 뒤집습니다. 가로는 좌우로 뒤집습니다. 자동은 새 평면이 반대쪽을 향할 때만 뒤집습니다.",
+    "sketch_panel.flip_horizontal": "가로",
+    "sketch_panel.flip_off": "없음",
+    "sketch_panel.flip_on_face": "면은 이미 바깥쪽을 향하므로 면 위의 스케치는 뒤집히지 않습니다.",
+    "sketch_panel.flip_vertical": "세로"
+  },
+  "pl": {
+    "sketch_panel.flip": "Odwróć",
+    "sketch_panel.flip_auto": "Auto",
+    "sketch_panel.flip_hint": "Pionowo obraca szkic na nowej płaszczyźnie do góry nogami. Poziomo obraca go z lewej na prawą. Auto obraca go tylko wtedy, gdy nowa płaszczyzna jest zwrócona w drugą stronę.",
+    "sketch_panel.flip_horizontal": "Poziomo",
+    "sketch_panel.flip_off": "Brak",
+    "sketch_panel.flip_on_face": "Ściana jest już zwrócona na zewnątrz, więc szkic na niej nie jest odwracany.",
+    "sketch_panel.flip_vertical": "Pionowo"
+  },
+  "vi": {
+    "sketch_panel.flip": "Lật",
+    "sketch_panel.flip_auto": "Tự động",
+    "sketch_panel.flip_hint": "Dọc lật ngược bản phác thảo trên mặt phẳng mới. Ngang lật nó từ trái sang phải. Tự động chỉ lật khi mặt phẳng mới hướng về phía ngược lại.",
+    "sketch_panel.flip_horizontal": "Ngang",
+    "sketch_panel.flip_off": "Không",
+    "sketch_panel.flip_on_face": "Một mặt đã hướng ra ngoài, nên bản phác thảo trên mặt đó không bị lật.",
+    "sketch_panel.flip_vertical": "Dọc"
+  },
+  "zh": {
+    "sketch_panel.flip": "翻转",
+    "sketch_panel.flip_auto": "自动",
+    "sketch_panel.flip_hint": "“垂直”将草图在新平面上上下颠倒。“水平”将其左右翻转。“自动”仅在新平面朝向相反一侧时翻转。",
+    "sketch_panel.flip_horizontal": "水平",
+    "sketch_panel.flip_off": "无",
+    "sketch_panel.flip_on_face": "面已朝外，因此其上的草图不会翻转。",
+    "sketch_panel.flip_vertical": "垂直"
+  }
+}

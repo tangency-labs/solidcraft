@@ -1,0 +1,4 @@
+# Dependencies on cadmpeg crates outside crates/cadmpeg and solidcore/crates/solidcore-cadir (RFC 0021 §3.4),
+# one a line: `<manifest path> -> <cadmpeg crate>  <reason, naming the issue that removes it>`. `cargo xtask layers`
+# (xtask/src/layers.rs, cadmpeg_check) fails on a use this list does not name, and on a listed use that is gone:
+# remove its line in the same pull request. Never add a line: call crates/cadmpeg's API in SolidCraft's own types.

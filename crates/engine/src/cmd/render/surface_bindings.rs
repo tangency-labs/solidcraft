@@ -4,12 +4,12 @@ use crate::schema::TypedContract;
 use crate::schema::render_bindings::{SurfaceBindParams, SurfaceBindingSaved, SurfaceUnbindParams};
 use crate::{Result, Session, params::bad};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{
     render_resources::HdrId,
     render_settings::{RenderJob, RenderSetup},
     render_surface::{BuiltinSurfaceSource, RenderBodyTarget, SavedSurface, SurfaceBindings, SurfaceSource},
 };
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_render::{ProductScene, job::textures::PlanarFrame};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -206,6 +206,7 @@ pub(super) fn unbind(s: &mut Session, params: &Value) -> Result<Value> {
     let input: SurfaceUnbindParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     input.target.validate().map_err(|e| bad(command, e.to_string()))?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
+    super::require_saved_setup(s, &input.name, command)?;
     setup.surfaces.remove(&input.target);
     publish(s, input.name, setup, command)
 }

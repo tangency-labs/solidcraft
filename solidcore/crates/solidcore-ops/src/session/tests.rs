@@ -114,6 +114,22 @@ fn a_solid_test_of_an_operand_moves_no_random_draw() {
     assert!(unmoved.unwrap());
 }
 
+/// A boolean that fails part way leaves its kernel's context saying that one is under way. The
+/// next call on that kernel starts without it: with it left on, a slide's union came out with
+/// another trim point in some runs, by which kernel it was handed.
+#[test]
+fn a_boolean_that_failed_is_not_under_way_in_the_next_call() {
+    all_fixes();
+    for _ in 0..20 {
+        let failed: Result<()> = run("fails", |k| {
+            k.context.set_doing_boolean(true);
+            Err(SolidError::invalid_input("test", "failed part way"))
+        });
+        assert!(failed.is_err());
+        assert!(run("next", |k| Ok(!k.context.doing_boolean())).unwrap());
+    }
+}
+
 /// A call that fails with a kernel error leaves the kernel's own words for the thread to
 /// take, once: the typed error keeps only the kernel's kind. A call that ends well leaves none.
 #[test]
@@ -136,6 +152,49 @@ fn a_kernel_failure_leaves_its_own_words_to_take() {
     assert_eq!(take_failure_detail(), None);
 }
 
+/// solidcraft#29646: a call that types a kernel error into a bare status itself and keeps its
+/// words leaves them to take, as a call failing with the kernel's error does. Words a call kept
+/// are not its detail when it refuses with something else, or with a status typed from another
+/// kernel error last; nor are they a later call's.
+#[test]
+fn a_bare_status_typed_inside_a_call_leaves_the_words_it_kept() {
+    all_fixes();
+    drop(take_failure_detail());
+    let kernel = SolidError::sm_err("the routine");
+    let words = kernel.to_string();
+    let r: Result<Result<()>> = run("keeps", move |_| {
+        keep_words(&kernel);
+        Ok(Err(status(kernel)))
+    });
+    assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(take_failure_detail(), Some(words));
+
+    // kept, then given up for a refusal of the call's own
+    let r: Result<Result<()>> = run("refuses otherwise", |_| {
+        let kernel = SolidError::sm_err("the routine");
+        keep_words(&kernel);
+        drop(status(kernel));
+        Ok(Err(Error::NoRoom))
+    });
+    assert_eq!(r.unwrap(), Err(Error::NoRoom));
+    assert_eq!(take_failure_detail(), None);
+
+    // kept for one kernel error, the status typed from another
+    let r: Result<Result<()>> = run("another", |_| {
+        keep_words(&SolidError::sm_err("the routine"));
+        Ok(Err(status(SolidError::sm_err("another routine"))))
+    });
+    assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(take_failure_detail(), None);
+
+    // not kept: the bare status alone, as before
+    let r: Result<Result<()>> = run("bare", |_| {
+        Ok(Err(status(SolidError::sm_err("the routine"))))
+    });
+    assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(take_failure_detail(), None);
+}
+
 /// A call that fails with a kernel error has the kernel's code: its kind's number and its
 /// operation, on the call; taken once, like the kernel's words.
 #[test]
@@ -150,6 +209,7 @@ fn a_kernel_failure_leaves_its_code_to_take() {
         call: "fails",
         kind: solidcore::error::ErrorKind::InvalidInput.code(),
         operation: "the routine",
+        class: ErrorClass::Unclassed,
     };
     assert_eq!(take_failure_code(), Some(code));
     assert_eq!(take_failure_code(), None, "taken once");
@@ -179,6 +239,7 @@ fn a_refusal_keeps_the_kernel_code_it_came_from() {
             call: "refuses",
             kind: solidcore::error::ErrorKind::InvalidInput.code(),
             operation: "the routine",
+            class: ErrorClass::Unclassed,
         })
     );
     let r: Result<Result<()>> = run("refuses itself", |_| {
@@ -193,6 +254,20 @@ fn a_refusal_keeps_the_kernel_code_it_came_from() {
             call: "refuses itself",
             kind: FailureCode::OPS,
             operation: "NoEffect",
+            class: ErrorClass::Unclassed,
+        })
+    );
+    let r: Result<Result<()>> = run("refuses mesh", |_| {
+        Ok(Err(Error::Mesh("uncertified fitted profile".into())))
+    });
+    assert_eq!(r, Ok(Err(Error::Mesh("uncertified fitted profile".into()))));
+    assert_eq!(
+        take_failure_code(),
+        Some(FailureCode {
+            call: "refuses mesh",
+            kind: FailureCode::OPS,
+            operation: "Mesh",
+            class: ErrorClass::Unclassed,
         })
     );
     let r: Result<()> = run("panics", |_| panic!("on purpose"));
@@ -203,6 +278,7 @@ fn a_refusal_keeps_the_kernel_code_it_came_from() {
             call: "panics",
             kind: FailureCode::OPS,
             operation: "Internal",
+            class: ErrorClass::Unclassed,
         })
     );
     let token = CancelToken::new();
@@ -210,6 +286,77 @@ fn a_refusal_keeps_the_kernel_code_it_came_from() {
     let r: Result<()> = crate::cancel::within(&token, || run("cancelled", |_| Ok(())));
     assert_eq!(r, Err(Error::Cancelled));
     assert_eq!(take_failure_code(), None);
+}
+
+/// A call's code carries the class solidcore gives the kernel error it failed with, read down
+/// its cause chain, whether the call fails with it or its answer refuses with it as ops typed
+/// it: a refusal, a defect, a port failure; a kind solidcore does not class, and a failure ops
+/// decided itself, are unclassed.
+#[test]
+fn a_failure_code_carries_the_kernels_class_of_its_error() {
+    use solidcore::blend::fillet_executive::NoRoomReason;
+    use solidcore::error::blend::BlendFailure;
+    use solidcore::error::{Failure, Reason};
+
+    all_fixes();
+    let _ = take_failure_code();
+    let refusal = || {
+        Failure::new(
+            "test::blend",
+            BlendFailure::NoRoom(NoRoomReason::BallDoesNotFit),
+        )
+        .into_error()
+    };
+    let defect = || Failure::new("test::blend", BlendFailure::StageFailed).into_error();
+    let over = |cause: SolidError| {
+        Failure::new("test::stage", Reason::Failed("a stage failed"))
+            .caused_by(cause)
+            .into_error()
+    };
+    let failing: Vec<(SolidError, ErrorClass)> = vec![
+        (refusal(), ErrorClass::Refusal),
+        (over(refusal()), ErrorClass::Refusal),
+        (defect(), ErrorClass::Defect),
+        (
+            SolidError::unported("test::callee", "test.unit"),
+            ErrorClass::PortFailure,
+        ),
+        (
+            SolidError::port_invariant("test::invariant", "broken"),
+            ErrorClass::PortFailure,
+        ),
+        (SolidError::sm_err("test::status"), ErrorClass::Unclassed),
+        (
+            SolidError::invalid_input("test::input", "bad"),
+            ErrorClass::Unclassed,
+        ),
+    ];
+    for (e, class) in failing {
+        let (kind, operation) = (e.kind().code(), e.operation());
+        let r: Result<()> = run("fails", |_| Err(e.clone()));
+        assert!(r.is_err(), "{e:?}");
+        let code = take_failure_code();
+        assert_eq!(
+            code,
+            Some(FailureCode {
+                call: "fails",
+                kind,
+                operation,
+                class
+            }),
+            "{e:?}"
+        );
+        // the same error, as ops typed it, refused in the call's answer
+        let r: Result<Result<()>> = run("refuses", |_| Ok(Err(status(e.clone()))));
+        assert!(matches!(r, Ok(Err(_))), "{e:?}");
+        assert_eq!(take_failure_code().map(|c| c.class), Some(class), "{e:?}");
+    }
+    let r: Result<Result<()>> = run("refuses itself", |_| Ok(Err(Error::NoEffect)));
+    assert_eq!(r, Ok(Err(Error::NoEffect)));
+    assert_eq!(
+        take_failure_code().map(|c| c.class),
+        Some(ErrorClass::Unclassed)
+    );
 }
 
 /// An attempt a call tries and gives up after its refusal was noted puts the note back: the
@@ -734,6 +881,232 @@ fn a_result_finished_after_the_cancel_is_not_returned() {
     assert_eq!(r, Ok(true), "the token is off the kernel after the call");
 }
 
+/// A call that spends its fuel part way stops at the kernel's next check with `OutOfFuel`, how
+/// much it spent and was given; the body it was editing is as it came in, and the failure's code
+/// is the kernel's out-of-fuel kind at the check that found the tank empty.
+#[test]
+fn a_call_out_of_fuel_part_way_stops_and_leaves_its_body() {
+    all_fixes();
+    let b = make_box([0.0; 3], [1.0; 3]).unwrap();
+    let before = points(&b);
+    let _ = take_failure_code();
+    let r: Result<()> = crate::fuel::within(crate::fuel::Fuel::Limit(3), || {
+        with_body("out of fuel part way", &b, |k, br| {
+            let v = br.vertex_list()[0];
+            br.vertex_mut(v)?.point = solidcore::Vec3::new(9.0, 9.0, 9.0);
+            loop {
+                k.check_cancelled("session::tests::loop")?;
+            }
+        })
+    });
+    assert_eq!(
+        r,
+        Err(Error::OutOfFuel {
+            op: "out of fuel part way",
+            spent: 4,
+            limit: 3,
+        })
+    );
+    assert_eq!(before, points(&b), "the edit was put back");
+    assert_eq!(
+        take_failure_code(),
+        Some(FailureCode {
+            call: "out of fuel part way",
+            kind: solidcore::error::ErrorKind::OutOfFuel.code(),
+            operation: "session::tests::loop",
+            class: ErrorClass::Unclassed,
+        })
+    );
+    let r: Result<bool> = run("reads", |k| Ok(k.cancel.is_none()));
+    assert_eq!(r, Ok(true), "no tank is left on the kernel after the call");
+}
+
+/// A call within its fuel answers what it answers without fuel; one whose kernel swallows the
+/// stop and finishes anyway still answers `OutOfFuel`, never a result built past its budget.
+#[test]
+fn fuel_takes_nothing_from_a_call_within_it_and_every_result_past_it() {
+    all_fixes();
+    let within = |n| {
+        crate::fuel::within(crate::fuel::Fuel::Limit(n), || {
+            run("polls five times", |k| {
+                let mut stops = 0;
+                for _ in 0..5 {
+                    // a fallback that drops the stop and carries on, as no kernel code should
+                    if k.check_cancelled("session::tests::swallowed").is_err() {
+                        stops += 1;
+                    }
+                }
+                Ok(stops)
+            })
+        })
+    };
+    assert_eq!(within(5), Ok(0));
+    assert_eq!(
+        within(4),
+        Err(Error::OutOfFuel {
+            op: "polls five times",
+            spent: 5,
+            limit: 4,
+        })
+    );
+    // the application's cancel is a cancel, whatever fuel is left
+    let token = CancelToken::new();
+    let r: Result<()> = crate::cancel::within(&token, || {
+        crate::fuel::within(crate::fuel::Fuel::Limit(100), || {
+            run("cancelled with fuel left", |k| {
+                token.cancel();
+                k.check_cancelled("session::tests::cancel")
+            })
+        })
+    });
+    assert_eq!(r, Err(Error::Cancelled));
+}
+
+/// A real boolean: with no limit (the default) it builds, and given one unit it stops at the
+/// kernel's first check past it with `OutOfFuel`, naming the call.
+#[test]
+fn a_boolean_out_of_fuel_is_refused_and_one_within_it_builds() {
+    all_fixes();
+    let pair = || {
+        (
+            make_box([0.0; 3], [2.0; 3]).unwrap(),
+            make_box([1.0; 3], [2.0; 3]).unwrap(),
+        )
+    };
+    let (a, b) = pair();
+    let built = crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+        .unwrap()
+        .expect("the union of two overlapping cubes");
+    // two cubes of side 2 overlapping in a unit cube: 8 + 8 - 1
+    let volume = built.volume(1e-10).unwrap();
+    assert!((volume - 15.0).abs() < 1e-8, "{volume}");
+    // the L-shaped steps of the union: 12 faces, 30 edges, 20 vertices (V - E + F = 2)
+    assert_eq!(built.counts().unwrap(), [12, 30, 20]);
+    let (a, b) = pair();
+    let r = crate::fuel::within(crate::fuel::Fuel::Limit(1), || {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+    });
+    assert!(
+        matches!(
+            r,
+            Err(Error::OutOfFuel {
+                op: "SmApiBoolean",
+                limit: 1,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+}
+
+/// #30917: `fuel::counting` measures the fuel spent by finished (and limited) ops calls on this
+/// thread, while leaving ordinary unlimited calls outside the scope without a counter on their
+/// normal parallel path.
+#[test]
+fn counting_reports_fuel_spent_by_finished_and_limited_calls() {
+    all_fixes();
+
+    // Outside `counting`, an unlimited call attaches no cancel/poll token.
+    assert_eq!(run("unlimited check", |k| Ok(k.cancel.is_none())), Ok(true));
+
+    let poll_n = |n: usize| {
+        run("polls n times", |k| {
+            for _ in 0..n {
+                k.check_cancelled("session::tests::poll_n")?;
+            }
+            Ok(())
+        })
+    };
+
+    // Single call, multiple calls, and nested scopes.
+    let (res, spent) = crate::fuel::counting(|| poll_n(5));
+    assert_eq!(res, Ok(()));
+    assert_eq!(spent, 5);
+
+    let (inner_spent, outer_spent) = crate::fuel::counting(|| {
+        poll_n(5).unwrap();
+        let ((), inner) = crate::fuel::counting(|| {
+            poll_n(3).unwrap();
+        });
+        poll_n(2).unwrap();
+        inner
+    });
+    assert_eq!(inner_spent, 3);
+    assert_eq!(outer_spent, 10);
+
+    // `map_parallel` runs serially inside `counting` so every item's polls are counted.
+    let (mapped, mapped_spent) =
+        crate::fuel::counting(|| map_parallel(vec![2, 3, 4], |n| poll_n(n).map(|()| n)));
+    assert_eq!(mapped, Ok(vec![2, 3, 4]));
+    assert_eq!(mapped_spent, 9);
+
+    // An active `Fuel::Limit` inside `counting` still enforces the limit and reports the fuel
+    // spent both when it finishes and when it runs out.
+    let (ok_lim, ok_spent) =
+        crate::fuel::counting(|| crate::fuel::within(crate::fuel::Fuel::Limit(5), || poll_n(5)));
+    assert_eq!(ok_lim, Ok(()));
+    assert_eq!(ok_spent, 5);
+
+    let (over_lim, over_spent) =
+        crate::fuel::counting(|| crate::fuel::within(crate::fuel::Fuel::Limit(4), || poll_n(5)));
+    assert_eq!(
+        over_lim,
+        Err(Error::OutOfFuel {
+            op: "polls n times",
+            spent: 5,
+            limit: 4,
+        })
+    );
+    assert_eq!(over_spent, 5);
+
+    // Real boolean: the count reported by `counting` is deterministic and matches the exact
+    // `Fuel::Limit` boundary (passes at `spent`, stops with `OutOfFuel` at `spent - 1`).
+    let pair = || {
+        (
+            make_box([0.0; 3], [2.0; 3]).unwrap(),
+            make_box([1.0; 3], [2.0; 3]).unwrap(),
+        )
+    };
+    let (a, b) = pair();
+    let (built, spent) =
+        crate::fuel::counting(|| crate::boolean::boolean(a, b, crate::BooleanOp::Union));
+    let built = built.unwrap().expect("union of overlapping cubes");
+    assert!((built.volume(1e-10).unwrap() - 15.0).abs() < 1e-8);
+    assert!(spent > 0, "boolean must spend fuel");
+
+    let (a, b) = pair();
+    let (built2, spent2) =
+        crate::fuel::counting(|| crate::boolean::boolean(a, b, crate::BooleanOp::Union));
+    assert!(built2.unwrap().is_some());
+    assert_eq!(spent2, spent, "counted fuel must be deterministic");
+
+    let (a, b) = pair();
+    let at_limit = crate::fuel::within(crate::fuel::Fuel::Limit(spent), || {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+    });
+    assert!(
+        at_limit.unwrap().is_some(),
+        "boolean must finish at exact measured limit {spent}"
+    );
+
+    let (a, b) = pair();
+    let below_limit = crate::fuel::within(crate::fuel::Fuel::Limit(spent - 1), || {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+    });
+    assert_eq!(
+        below_limit.err(),
+        Some(Error::OutOfFuel {
+            op: "SmApiBoolean",
+            spent,
+            limit: spent - 1,
+        })
+    );
+
+    // Outside `counting` again (and after a panic inside it), unlimited calls carry no counter.
+    let _ = catch_unwind(|| crate::fuel::counting(|| panic!("boom")));
+    assert_eq!(run("unlimited after", |k| Ok(k.cancel.is_none())), Ok(true));
+}
+
 /// Runs `f` on another thread and gives its answer: a failure here rather than a test that hangs
 /// when `f` waits for a call that does not end. The limit is no measure of speed: `f` is free to
 /// take all of it, and only a wait with no end fails.
@@ -815,4 +1188,183 @@ fn calls_locking_two_bodies_in_opposite_orders_both_finish() {
         "the comparison does not depend on the order"
     );
     assert!(forward.iter().all(|v| v.is_some() && *v == forward[0]));
+}
+
+/// A ring offset counts its ring as it commits it (#27064); the call around it may still not be
+/// kept (refused, cancelled, out of fuel), and its edit then goes. The ring goes with it: a
+/// refused call counts none, a kept one counts its own (from the review of #28584).
+#[test]
+fn a_call_not_kept_takes_back_the_rings_it_counted() {
+    use solidcore::kernel::WorkCounters;
+    let b = make_box([0.0; 3], [1.0; 3]).unwrap();
+    let (r, rings) = counted(WorkCounters::cylinder_rings, || {
+        with_body_proof("on purpose: refused after a ring", &b, |k, _, _, _| {
+            k.work_counters.add_cylinder_ring();
+            Ok(Err::<(), Error>(Error::Argument))
+        })
+    });
+    assert_eq!(r, Ok(Err(Error::Argument)));
+    assert_eq!(rings, 0, "the refused call's ring");
+    let (r, rings) = counted(WorkCounters::cylinder_rings, || {
+        with_body_proof("a ring kept", &b, |k, _, _, _| {
+            k.work_counters.add_cylinder_ring();
+            Ok(())
+        })
+    });
+    assert_eq!(r, Ok(()));
+    assert_eq!(rings, 1, "the kept call's ring");
+}
+
+/// #36862: an operation refused after a crossing was added is done once more with none added, and
+/// its answer then is the answer, a refusal too. A result, a refusal without such a crossing
+/// and stopped work are final.
+#[test]
+fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
+    let runs = |crossing: bool, answers: [Result<u8>; 2]| {
+        let mut answers = answers.into_iter();
+        let mut ran = 0;
+        let answer = settling_crossings(|| {
+            ran += 1;
+            if crossing && ran == 1 {
+                CONTACTS.with(|c| c.borrow().crossings().note());
+            }
+            answers.next().unwrap()
+        });
+        (answer, ran)
+    };
+    let refused = || Err(Error::Empty);
+    assert!(matches!(runs(true, [refused(), Ok(2)]), (Ok(2), 2)));
+    assert!(matches!(
+        runs(true, [refused(), Err(Error::Argument)]),
+        (Err(Error::Argument), 2)
+    ));
+    assert!(matches!(
+        runs(true, [refused(), Err(Error::Cancelled)]),
+        (Err(Error::Cancelled), 2)
+    ));
+    assert!(matches!(runs(true, [Ok(1), Ok(2)]), (Ok(1), 1)));
+    assert!(matches!(
+        runs(true, [Err(Error::Cancelled), Ok(2)]),
+        (Err(Error::Cancelled), 1)
+    ));
+    assert!(matches!(
+        runs(false, [refused(), Ok(2)]),
+        (Err(Error::Empty), 1)
+    ));
+}
+
+/// #36862: an answer that stands but is wrong at a dip beside an added crossing is made again
+/// without, and refused where that one is wrong at a dip far from thin. A dip within 100 tolerances
+/// is held against neither.
+#[test]
+fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
+    use solidcore::kernel::Dip;
+    let run = |tolerances: f64, wrong: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    if ran == 1 {
+                        c.crossings().note();
+                        c.crossings().note_dips(&[Dip {
+                            at: [0.0; 3],
+                            tolerances,
+                        }]);
+                    }
+                });
+                ran
+            },
+            |_| true,
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+        )
+    };
+    assert_eq!(run(5000.0, &[]), 1);
+    assert_eq!(run(5000.0, &[1]), 2);
+    assert_eq!(run(5000.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1, 2]), 2);
+    assert_eq!(run(50.0, &[1, 2]), 1);
+}
+
+/// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
+/// that also added a crossing and whose answer is wrong at a dip beside it. Made again without the
+/// crossing it is as wrong, for the split is still there, and that refusal is to lead to the cut
+/// without the split. Held against the dip alone the operation is refused, and with the splits
+/// alone the wrong body is kept.
+///
+/// The cut is a real one, of a pocket whose wall stops 0.00002 short of a block's side; the crossing
+/// and its dip are noted by the test, the pocket having no curved side, and the full check tells
+/// the wrong body. The block has 4.5 · 6 · 2.8 = 75.6. The pocket is 3.375 - 0.45 = 2.925 long,
+/// (5.99998 + 5.999974) / 2 - 1.8 = 4.199977 wide on average and 2.8 - 1.12 = 1.68 deep:
+/// 20.638686978. That leaves 54.961313022.
+#[test]
+fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split() {
+    use crate::boolean::boolean;
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use crate::{BooleanOp, CheckLevel};
+    use solidcore::kernel::Dip;
+    all_fixes();
+    // a prism as the app makes it: a profile extruded from its foot, read back
+    let made = |profile: [[f64; 2]; 4], z: f64, top: f64| {
+        let p = profile.map(|[x, y]| [x, y, z]);
+        let lines: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let body = extrude(&lines, up, top - z, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (record, _) = body.to_record().unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    let valid = |cut: &Body| {
+        let (record, _) = cut.to_record().unwrap();
+        let read = Body::from_record(&record, true).unwrap().0;
+        read.check(CheckLevel::All).unwrap().is_valid()
+    };
+    // for each run, whether an edge is split only strictly within the tolerance
+    let runs = std::cell::RefCell::new(Vec::new());
+    let cut = || {
+        CONTACTS.with(|c| {
+            let c = c.borrow();
+            let mut runs = runs.borrow_mut();
+            runs.push(c.is_strict());
+            // (the second run is the one with crossings left out)
+            if runs.len() != 2 {
+                c.crossings().note();
+                c.crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    tolerances: 5000.0,
+                }]);
+            }
+        });
+        certifying(false, || {
+            let block = made([[0.0, 0.0], [4.5, 0.0], [4.5, 6.0], [0.0, 6.0]], 0.0, 2.8);
+            let wall = [[3.375, 5.999974], [0.45, 5.99998]];
+            let pocket = made([[0.45, 1.8], [3.375, 1.8], wall[0], wall[1]], 1.12, 2.8);
+            boolean(block, pocket, BooleanOp::Subtract)
+        })
+    };
+    let wrong = |r: &Result<Option<Body>>, dips: &[[f64; 3]]| {
+        let body = r.as_ref().ok()?.as_ref()?;
+        (!dips.is_empty() && !valid(body)).then_some(Err(Error::Empty))
+    };
+
+    let body = settling_splits_held(cut, Result::is_ok, |_| true, wrong)
+        .unwrap()
+        .unwrap();
+    assert_eq!(runs.take(), [false, false, true]);
+    assert!(valid(&body));
+    let got = body.volume(1e-8).unwrap();
+    assert!((got - 54.961_313_022).abs() < 1e-10, "{got}");
+
+    let held = settling_contacts_held(cut, Result::is_ok, wrong);
+    assert!(matches!(held, Err(Error::Empty)));
+    assert_eq!(runs.take(), [false, false]);
+
+    let split = settling_splits(cut, Result::is_ok, |_| true);
+    assert!(!valid(&split.unwrap().unwrap()));
+    assert_eq!(runs.take(), [false]);
 }

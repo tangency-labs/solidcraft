@@ -1,0 +1,1057 @@
+{
+ "description": "A generic machined stiffened panel for Midsurface: a pocketed web 400 x 300 with its top-right corner cut at 45 degrees, 2 mm thick with a thickness joggle to 3 mm for x > 250 through a ramp from x = 240 (a 5.71 degree drafted wall); a perimeter cap wall 3 mm thick and 28 tall whose inner faces are drafted 2 degrees, under a cap flange 2.5 thick and 12 wide; stiffeners 3 thick and 22 tall at x = 100, x = 200 and along y = 150, and an angled stiffener at 36.87 degrees, each side drafted 1.5 degrees; lightening holes, a 20 mm hole reinforced by a 44 mm pad (4 mm thick locally) and two holes through the cap flange; a lofted lug (rectangle to circle) and a curved fairing lofted through three arched sections. No fillets.",
+ "commands": [
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "OutlineSketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      400,
+      0
+     ],
+     [
+      400,
+      180
+     ],
+     [
+      280,
+      300
+     ],
+     [
+      0,
+      300
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4",
+     "l5"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 3,
+    "name": "Web",
+    "body_name": "Panel"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "name": "JoggleSketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -1,
+      -2
+     ],
+     [
+      240,
+      -2
+     ],
+     [
+      250,
+      -3
+     ],
+     [
+      250,
+      -4
+     ],
+     [
+      -1,
+      -4
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4",
+     "l5"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 1000,
+    "direction": "symmetric",
+    "operation": "cut",
+    "name": "Joggle"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "CapWallSketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      400,
+      0
+     ],
+     [
+      400,
+      180
+     ],
+     [
+      280,
+      300
+     ],
+     [
+      0,
+      300
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      3,
+      3
+     ],
+     [
+      397,
+      3
+     ],
+     [
+      397,
+      178.757359
+     ],
+     [
+      278.757359,
+      297
+     ],
+     [
+      3,
+      297
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4",
+     "l5",
+     "l6",
+     "l7",
+     "l8",
+     "l9",
+     "l10"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 28,
+    "operation": "join",
+    "name": "CapWall"
+   }
+  },
+  {
+   "command": "solid.draft",
+   "params": {
+    "body": "Panel",
+    "faces": [
+     [
+      200.0,
+      3.0,
+      15
+     ],
+     [
+      397.0,
+      90.87868,
+      15
+     ],
+     [
+      337.87868,
+      237.87868,
+      15
+     ],
+     [
+      140.87868,
+      297.0,
+      15
+     ],
+     [
+      3.0,
+      150.0,
+      15
+     ]
+    ],
+    "angle": "2 deg",
+    "neutral": "XY",
+    "name": "CapDraft"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": 28,
+    "name": "CapFlangeSketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      400,
+      0
+     ],
+     [
+      400,
+      180
+     ],
+     [
+      280,
+      300
+     ],
+     [
+      0,
+      300
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      12,
+      12
+     ],
+     [
+      388,
+      12
+     ],
+     [
+      388,
+      175.029437
+     ],
+     [
+      275.029437,
+      288
+     ],
+     [
+      12,
+      288
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4",
+     "l5",
+     "l6",
+     "l7",
+     "l8",
+     "l9",
+     "l10"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 2.5,
+    "operation": "join",
+    "name": "CapFlange"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "RibX100Sketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      101.5,
+      1.0
+     ],
+     [
+      101.5,
+      299.0
+     ],
+     [
+      98.5,
+      299.0
+     ],
+     [
+      98.5,
+      1.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 22,
+    "operation": "new",
+    "name": "RibX100",
+    "body_name": "RibX100"
+   }
+  },
+  {
+   "command": "solid.draft",
+   "params": {
+    "body": "RibX100",
+    "faces": [
+     [
+      101.5,
+      150.0,
+      12
+     ],
+     [
+      98.5,
+      150.0,
+      12
+     ]
+    ],
+    "angle": "1.5 deg",
+    "neutral": "XY",
+    "name": "RibX100Draft"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "RibX200Sketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      201.5,
+      1.0
+     ],
+     [
+      201.5,
+      299.0
+     ],
+     [
+      198.5,
+      299.0
+     ],
+     [
+      198.5,
+      1.0
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 22,
+    "operation": "new",
+    "name": "RibX200",
+    "body_name": "RibX200"
+   }
+  },
+  {
+   "command": "solid.draft",
+   "params": {
+    "body": "RibX200",
+    "faces": [
+     [
+      201.5,
+      150.0,
+      12
+     ],
+     [
+      198.5,
+      150.0,
+      12
+     ]
+    ],
+    "angle": "1.5 deg",
+    "neutral": "XY",
+    "name": "RibX200Draft"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "RibY150Sketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      1.0,
+      148.5
+     ],
+     [
+      399.0,
+      148.5
+     ],
+     [
+      399.0,
+      151.5
+     ],
+     [
+      1.0,
+      151.5
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 22,
+    "operation": "new",
+    "name": "RibY150",
+    "body_name": "RibY150"
+   }
+  },
+  {
+   "command": "solid.draft",
+   "params": {
+    "body": "RibY150",
+    "faces": [
+     [
+      200.0,
+      148.5,
+      12
+     ],
+     [
+      200.0,
+      151.5,
+      12
+     ]
+    ],
+    "angle": "1.5 deg",
+    "neutral": "XY",
+    "name": "RibY150Draft"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "RibDiagonalSketch"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      200.9,
+      0.3
+     ],
+     [
+      399.4,
+      149.175
+     ],
+     [
+      397.6,
+      151.575
+     ],
+     [
+      199.1,
+      2.7
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.extrude",
+   "params": {
+    "distance": 22,
+    "operation": "new",
+    "name": "RibDiagonal",
+    "body_name": "RibDiagonal"
+   }
+  },
+  {
+   "command": "solid.draft",
+   "params": {
+    "body": "RibDiagonal",
+    "faces": [
+     [
+      300.15,
+      74.7375,
+      12
+     ],
+     [
+      298.35,
+      77.1375,
+      12
+     ]
+    ],
+    "angle": "1.5 deg",
+    "neutral": "XY",
+    "name": "RibDiagonalDraft"
+   }
+  },
+  {
+   "command": "solid.combine",
+   "params": {
+    "target": "Panel",
+    "tools": [
+     "RibX100",
+     "RibX200",
+     "RibY150",
+     "RibDiagonal"
+    ],
+    "operation": "join",
+    "name": "Stiffeners"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "position": [
+     50,
+     75,
+     2
+    ],
+    "diameter": 40,
+    "name": "Lightening1"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "position": [
+     50,
+     225,
+     2
+    ],
+    "diameter": 40,
+    "name": "Lightening2"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "position": [
+     150,
+     75,
+     2
+    ],
+    "diameter": 40,
+    "name": "Lightening3"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "position": [
+     320,
+     210,
+     3
+    ],
+    "diameter": 40,
+    "name": "Lightening4"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "position": [
+     340,
+     50,
+     3
+    ],
+    "diameter": 30,
+    "name": "Lightening5"
+   }
+  },
+  {
+   "command": "solid.cylinder",
+   "params": {
+    "diameter": 44,
+    "height": 2,
+    "base": [
+     150,
+     225,
+     2
+    ],
+    "operation": "join",
+    "name": "Pad"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "position": [
+     150,
+     225,
+     4
+    ],
+    "diameter": 20,
+    "name": "PadHole"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "position": [
+     7.5,
+     100,
+     30.5
+    ],
+    "diameter": 5,
+    "depth": 2.5,
+    "name": "CapHole1"
+   }
+  },
+  {
+   "command": "solid.hole",
+   "params": {
+    "position": [
+     200,
+     7.5,
+     30.5
+    ],
+    "diameter": 5,
+    "depth": 2.5,
+    "name": "CapHole2"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "offset": 160,
+    "name": "FairingS1"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      20,
+      -1.5
+     ],
+     [
+      80,
+      -1.5
+     ]
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     80,
+     -1.5
+    ],
+    "end": [
+     20,
+     -1.5
+    ],
+    "through": [
+     50,
+     -12
+    ]
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "a1"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "offset": 180,
+    "name": "FairingS2"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      15,
+      -1.5
+     ],
+     [
+      85,
+      -1.5
+     ]
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     85,
+     -1.5
+    ],
+    "end": [
+     15,
+     -1.5
+    ],
+    "through": [
+     40,
+     -18
+    ]
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "a1"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XZ",
+    "offset": 200,
+    "name": "FairingS3"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      30,
+      -1.5
+     ],
+     [
+      70,
+      -1.5
+     ]
+    ]
+   }
+  },
+  {
+   "command": "sketch.arc.three_point",
+   "params": {
+    "start": [
+     70,
+     -1.5
+    ],
+    "end": [
+     30,
+     -1.5
+    ],
+    "through": [
+     55,
+     -9
+    ]
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "a1"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.loft",
+   "params": {
+    "sections": [
+     {
+      "sketch": "FairingS1"
+     },
+     {
+      "sketch": "FairingS2"
+     },
+     {
+      "sketch": "FairingS3"
+     }
+    ],
+    "operation": "join",
+    "name": "Fairing"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": 2.5,
+    "name": "LugBase"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      265,
+      235
+     ],
+     [
+      295,
+      235
+     ],
+     [
+      295,
+      255
+     ],
+     [
+      265,
+      255
+     ]
+    ],
+    "closed": true
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "l1",
+     "l2",
+     "l3",
+     "l4"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "offset": 23,
+    "name": "LugTop"
+   }
+  },
+  {
+   "command": "sketch.circle.center",
+   "params": {
+    "center": [
+     280,
+     245
+    ],
+    "radius": 8
+   }
+  },
+  {
+   "command": "sketch.constraint.fix",
+   "params": {
+    "entities": [
+     "c1"
+    ],
+    "fixed": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "solid.loft",
+   "params": {
+    "sections": [
+     {
+      "sketch": "LugBase"
+     },
+     {
+      "sketch": "LugTop"
+     }
+    ],
+    "operation": "join",
+    "name": "Lug"
+   }
+  }
+ ]
+}

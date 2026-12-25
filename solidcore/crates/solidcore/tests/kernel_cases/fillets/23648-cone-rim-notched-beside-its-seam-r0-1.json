@@ -1,0 +1,380 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b10": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "revolve",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "angle": 6.283185307179586,
+    "cap": true,
+    "direction": [
+     -0.0,
+     -0.0,
+     -1.0
+    ],
+    "origin": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "profile": [
+     {
+      "line": {
+       "end": [
+        2.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        1.0,
+        0.0,
+        3.0
+       ],
+       "start": [
+        2.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        3.0
+       ],
+       "start": [
+        1.0,
+        0.0,
+        3.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        3.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 1.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        0.9927966596691141,
+        0.11981148755377824,
+        2.0
+       ],
+       "end": 6.896285307179586,
+       "radius": 0.12,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.6131
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b5",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b9"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 19.20937271229855,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        19.20937271229855,
+        -19.20937271229855,
+        1.5
+       ],
+       "start": [
+        -19.20937271229855,
+        -19.20937271229855,
+        1.5
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        19.20937271229855,
+        19.20937271229855,
+        1.5
+       ],
+       "start": [
+        19.20937271229855,
+        -19.20937271229855,
+        1.5
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -19.20937271229855,
+        19.20937271229855,
+        1.5
+       ],
+       "start": [
+        19.20937271229855,
+        19.20937271229855,
+        1.5
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -19.20937271229855,
+        -19.20937271229855,
+        1.5
+       ],
+       "start": [
+        -19.20937271229855,
+        19.20937271229855,
+        1.5
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b6",
+    "b10"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "op": "intersect"
+   }
+  },
+  {
+   "inputs": [
+    "b11"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b18"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b18"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b19"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b19"
+   ],
+   "op": "blend_dropping",
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         0.9999999999999998,
+         0.0,
+         3.0000000000000004
+        ],
+        [
+         0.9712970478277266,
+         0.23786980657734255,
+         3.0000000000000004
+        ]
+       ],
+       "index": 2
+      },
+      {
+       "at": [
+        [
+         0.9712970478277266,
+         0.23786980657734255,
+         3.0000000000000004
+        ],
+        [
+         0.999999999611266,
+         2.7883109439826895e-05,
+         3.0000000000000004
+        ]
+       ],
+       "index": 6
+      },
+      {
+       "at": [
+        [
+         0.999999999611266,
+         2.7883109439826895e-05,
+         3.0000000000000004
+        ],
+        [
+         0.9999999999999998,
+         0.0,
+         3.0000000000000004
+        ]
+       ],
+       "index": 5
+      }
+     ],
+     "points": [
+      [
+       -0.9925787376556656,
+       -0.11975141447473903,
+       3.0000000000000004
+      ],
+      [
+       0.8736678655217525,
+       0.10544065878651658,
+       3.0
+      ],
+      [
+       0.9999999998056328,
+       1.3941554719913447e-05,
+       3.0000000000000004
+      ]
+     ],
+     "tolerance": 0.226
+    },
+    "kind": "round",
+    "sizes": [
+     0.1,
+     0.1,
+     0.1
+    ],
+    "turn": "auto"
+   },
+   "outputs": [
+    "b20"
+   ]
+  }
+ ],
+ "case": "23648-cone-rim-notched-beside-its-seam-r0-1",
+ "expected": {
+  "body_count": 1,
+  "method": "By parts. The top half of the frustum, z 1.5..3: pi 1.5/3 (1.5^2 + 1.5 + 1) = 7.4612826. The notch, z 2..3: the integral of the lens of its disk (R0.12, centre 0.9999999 from the axis) and the cone's section (radius 2 - z/3), 0.0416620, so 7.4196206 unrounded. The rim round: the plane z = 3 and the cone meet at 90 + atan(1/3) = 108.435 deg inside; its section removes r^2 (cot(54.2175 deg) - (pi - 108.435 deg)/2) = 9.62363e-4, centroid 0.989442 from the axis (Pappus), over the rim's 2 pi - 0.240193 + 2.788e-5 = 6.043041 rad: 0.0057542. The notch round: the plane and the notch's wall at 90 deg, the part outside the wall, section r^2 (1 - pi/4) = 2.14602e-3, centroid 0.12 + r (10 - 3 pi)/(12 - 3 pi) = 0.142337 from the notch's axis, over its 2 acos(0.06) = 3.021521 rad inside the rim: 0.0009229. V = 7.4129434. At each of the two corners the rounds' sweeps, ended at the vertices' sections, differ from the corner's own volume only within the larger setback s = r of the vertex along each edge: at most 2 (9.62363e-4 + 2.14602e-3) 2 s = 6.2e-4 a corner, 1.25e-3 for both. V in [7.4117001, 7.4141868], which leaves out the unrounded part (7.4196206).",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#23648"
+  ],
+  "volume_mm3": [
+   7.4117001,
+   7.4141868
+  ],
+  "what": "a cone frustum (R2 at the base, R1 at the top, 3 high, revolved: its seam at angle 0) with a R0.12 notch cut 1 deep into its top rim, the notch's circle meeting the rim 2.788e-5 round from the seam (stress corpus S9529), split at z = 1.5: the top half's rim loop (the rim arc, the notch arc and the rim's 2.788e-5 piece past the seam) rounded r 0.1"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "23648-cone-rim-notched-beside-its-seam-r0-1.bodies.json.gz",
+ "result": [
+  {
+   "body": "Funnel",
+   "made": "b20"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#23648"
+ ],
+ "ungraded": [],
+ "what": "a cone frustum (R2 at the base, R1 at the top, 3 high, revolved: its seam at angle 0) with a R0.12 notch cut 1 deep into its top rim, the notch's circle meeting the rim 2.788e-5 round from the seam (stress corpus S9529), split at z = 1.5: the top half's rim loop (the rim arc, the notch arc and the rim's 2.788e-5 piece past the seam) rounded r 0.1",
+ "why_not": []
+}

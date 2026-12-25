@@ -4,18 +4,36 @@ import sys, glob, os, re, tomllib, xml.etree.ElementTree as ET
 import icon_palette
 from pathlib import Path
 d = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-pal = tomllib.load(open(d + '/palette.toml', 'rb'))
+pal = tomllib.load(open(icon_palette.palette_path(d), 'rb'))
 light = {r.get('source', r['light']) for r in pal['roles'].values()}
 OK_TAGS = {'svg', 'title', 'path', 'circle', 'defs', 'mask', 'clipPath', 'g'}
-FAMILIES = {'model', 'small', 'flat', 'workspace'}
+FAMILIES = {'model', 'small', 'flat', 'workspace', 'help'}
 bad = []
 def err(f, m): bad.append('%s: %s' % (os.path.relpath(f, d), m))
 files = sorted(glob.glob(d + '/svg/*/*.svg'))
+# A master's picture: its elements with their attributes (in any order) and children, without
+# <title> and ids. A url(#id) points at the number of its element among those referred to, in the
+# order they appear, so a renamed mask is still the same picture and two that trade names are not.
+# Two masters with one picture are a copy: the same artwork under another name belongs in
+# aliases.toml, where the choice is visible (#35680).
+URL = re.compile(r'url\(#([^)]*)\)')
+def drawing(root, ns):
+    used = {m for e in root.iter() for v in e.attrib.values() for m in URL.findall(v)}
+    number = {}
+    for e in root.iter():
+        if e.get('id') in used: number.setdefault(e.get('id'), '%d' % len(number))
+    def picture(e):
+        tag = e.tag.replace(ns, '')
+        if tag == 'title': return None
+        attrs = ((k, URL.sub(lambda m: 'url(%s)' % number.get(m.group(1), '#' + m.group(1)), v)) for k, v in e.attrib.items() if k != 'id')
+        return (tag, tuple(sorted(attrs)), tuple(p for p in map(picture, e) if p))
+    return picture(root)
+drawings = {}
 # Keep the collection free of generated previews, reports and authoring snapshots.
 for path in Path(d).rglob('*'):
     if not path.is_file(): continue
     rel = path.relative_to(d).as_posix()
-    allowed = (rel in {'palette.toml', 'aliases.toml', 'review.json', 'references.toml', 'requested_icons.txt'}
+    allowed = (rel in {'aliases.toml', 'review.json', 'references.toml', 'requested_icons.txt'}
                or path.suffix == '.md'
                or (rel.startswith('svg/') and path.suffix == '.svg')
                or (path.parent in {Path(d) / 'tools', Path(d) / 'tools/author'} and path.suffix == '.py')
@@ -54,6 +72,11 @@ for f in files:
             walk(c, m)
     walk(t, False)
     if len(ids) != len(set(ids)): err(f, 'duplicate ids')
+    drawings[f] = drawing(t, ns)
+first = {}
+for f, picture in drawings.items():
+    if picture in first: err(f, 'draws the same picture as %s; use an alias in aliases.toml' % os.path.relpath(first[picture], d))
+    else: first[picture] = f
 # every small/ master has a model/ counterpart; aliases point at real masters
 names = {os.path.basename(f)[:-4] for f in files if '/small/' not in f}
 for f in files:
@@ -78,7 +101,7 @@ if os.path.exists(references):
         for name in category['icons']:
             if name not in names and name not in al: err(references, name + ': reference artwork is missing')
 for message in icon_palette.validation_errors(pal, names | set(al)):
-    err(d + '/palette.toml', message)
+    err(icon_palette.palette_path(d), message)
 # the review page lies its icons on the real app surfaces: its colours must be the app's tokens
 def app_tokens():
     src = open(os.path.join(d, '..', '..', '..', '..', 'crates', 'theme', 'src', 'palettes.rs'), encoding='utf-8').read()

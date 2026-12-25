@@ -3,6 +3,16 @@ use crate::dialogs_assembly::SnapKind;
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcraft_theme::Tokens;
 
+/// A pick's number, in the order picked: a small chip centred on `centre`. The Measure tool numbers
+/// its items with it, and a constraint tool the picks it is holding (#28169).
+pub(crate) fn pick_number(painter: &egui::Painter, t: &Tokens, centre: Pos2, n: &str) -> egui::Rect {
+    let galley = painter.layout_no_wrap(n.to_owned(), egui::FontId::proportional(t.font_label), t.text);
+    let rect = egui::Rect::from_center_size(centre, galley.size() + vec2(8.0, 4.0));
+    painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, t.manipulator), egui::StrokeKind::Inside);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, t.text);
+    rect
+}
+
 pub(crate) fn snap(painter: &egui::Painter, c: Pos2, tip: Option<Pos2>, kind: SnapKind, col: Color32, tag: Option<&str>) {
     // A dark halo under every stroke keeps the glyph readable on light and dark faces alike.
     let ic = Tokens::get().icons;
@@ -82,6 +92,8 @@ pub(crate) fn snap_hint(painter: &egui::Painter, c: Pos2, kind: SnapKind, col: C
 pub(crate) fn glyph_icon(name: &str) -> Option<&'static str> {
     Some(match name {
         "Coincident" => "c_coincident",
+        "Horizontal" => "c_horizontal",
+        "Vertical" => "c_vertical",
         "Parallel" => "c_parallel",
         "Perpendicular" => "c_perpendicular",
         "Collinear" => "c_collinear",
@@ -92,15 +104,24 @@ pub(crate) fn glyph_icon(name: &str) -> Option<&'static str> {
         "MidPoint" | "PointAlong" => "c_midpoint",
         "Symmetry" => "c_symmetry",
         "Fix" => "c_fix",
+        "Pierce" => "c_pierce",
         _ => return None,
     })
 }
-pub(crate) fn glyph_letter(name: &str) -> &'static str {
-    match name {
-        "Horizontal" => "-",
-        "Vertical" => "|",
-        _ => "?",
-    }
+
+/// Constraint icon id for an automatic snap / inference label when one exists.
+pub(crate) fn snap_icon(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "//" => "c_parallel",
+        "\u{22a5}" => "c_perpendicular",
+        "T" => "c_tangent",
+        "Mid" => "c_midpoint",
+        "H" => "c_horizontal",
+        "V" => "c_vertical",
+        "H+V" => "c_hv",
+        "On" | "End" | "Pt" => "c_coincident",
+        _ => return None,
+    })
 }
 /// A dimension arrow with a rim of `rim` around it, so it reads on a bright face (#17575).
 pub(crate) fn dimension_arrow_rimmed(painter: &egui::Painter, t: Pos2, back: Pos2, col: Color32, rim: Color32) {

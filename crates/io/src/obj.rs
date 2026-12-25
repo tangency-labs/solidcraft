@@ -1,10 +1,12 @@
 //! Wavefront OBJ import: polygon meshes (`v`, `f` with any of `v`, `v/vt`, `v//vn`, `v/vt/vn`,
 //! negative indices counting back), one mesh body per object (`o`, else group `g`). Polygons
-//! are split into fans. Authored corner normals and smoothing groups are retained. Texture
-//! coordinates and materials are not consumed. The file is
-//! untrusted: counts are capped and bad lines become warnings.
+//! are split into fans, or for a concave one into triangles inside its outline, and the
+//! diagonals a split adds inside a face are recorded so the viewport keeps them out of the drawn
+//! edges. Authored corner normals and smoothing groups are retained. Texture coordinates and
+//! materials are not consumed. The file is untrusted: counts are capped and bad lines become
+//! warnings.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
 #[derive(Clone, Copy)]
@@ -18,6 +20,33 @@ struct Face {
     smoothing: u32,
 }
 
+/// Whether a line is a data line (a vertex, normal, texture coordinate or element) that ends in a
+/// backslash, which the format reads as continuing on the next line. A name line is not one:
+/// a name may end in a backslash.
+fn continues(line: &str) -> bool {
+    // A backslash inside a comment continues nothing: the comment ends the line.
+    let line = line.split('#').next().unwrap_or("").trim_end();
+    line.ends_with('\\') && matches!(line.split_whitespace().next(), Some("v" | "vn" | "vt" | "vp" | "f" | "l" | "p"))
+}
+
+/// `first`, a line for which [`continues`] is true, joined with the lines after it that its
+/// backslashes continue, one space where each backslash was.
+fn join_continued<'a>(first: &str, rest: &mut impl Iterator<Item = &'a str>) -> String {
+    let mut joined = first.split('#').next().unwrap_or("").trim_end().trim_end_matches('\\').to_string();
+    for next in rest.by_ref() {
+        joined.push(' ');
+        let next = next.split('#').next().unwrap_or("").trim_end();
+        match next.strip_suffix('\\') {
+            Some(more) => joined.push_str(more),
+            None => {
+                joined.push_str(next);
+                break;
+            }
+        }
+    }
+    joined
+}
+
 fn index(token: &str, len: usize) -> Option<u32> {
     let value: i64 = token.parse().ok()?;
     let len = i64::try_from(len).ok()?;
@@ -25,6 +54,7 @@ fn index(token: &str, len: usize) -> Option<u32> {
     (0..len).contains(&value).then(|| u32::try_from(value).ok()).flatten()
 }
 
+use crate::polygon::beyond_a_fan;
 use crate::threemf::MeshObject;
 use crate::{IoError, Result};
 
@@ -36,16 +66,29 @@ const MAX_TRIANGLES: usize = 20_000_000;
 pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let text = String::from_utf8_lossy(bytes);
     let mut verts: Vec<Vec3> = Vec::new();
-    // Objects: name and polygons as vertex indices into `verts`.
-    let mut objects: Vec<(String, Vec<Face>)> = vec![(default_name.to_string(), Vec::new())];
+    // Objects: name, polygons as vertex indices into `verts`, and the fan diagonals
+    // (file-vertex pairs) their splits add inside a face.
+    let mut objects: Vec<(String, Vec<Face>, Vec<[u32; 2]>)> = vec![(default_name.to_string(), Vec::new(), Vec::new())];
     let mut warnings: Vec<String> = Vec::new();
     let mut bad_lines = 0usize;
+    // Elements that are not faces: polylines, points, and free-form curves and surfaces.
+    let (mut polylines, mut points, mut free_form) = (0usize, 0usize, 0usize);
     let mut triangles = 0usize;
+    // Face lines read, usable or not.
+    let mut face_lines = 0usize;
     let mut named_by_o = false;
     let mut normals = Vec::<Vec3>::new();
     let mut smoothing = 0u32;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
+    let mut lines = crate::text_lines(&text);
+    while let Some(first) = lines.next() {
+        let joined;
+        let raw = if continues(first) {
+            joined = join_continued(first, &mut lines);
+            joined.as_str()
+        } else {
+            first
+        };
+        let line = raw.split('#').next().unwrap_or("").trim();
         let mut it = line.split_whitespace();
         match it.next() {
             Some("v") => {
@@ -85,18 +128,30 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
             }
             Some("o") | Some("g") => {
                 let is_o = line.starts_with('o');
-                let name = it.collect::<Vec<_>>().join(" ");
+                // The name is the rest of the line as written, with its own spacing: `A  B` and
+                // `A B` are two names. A `#` in it is part of the name (`o Part #2`, as this
+                // crate's writer names a body called that), not a comment. A `#` right after the
+                // keyword (`o# note`) leaves no name at all. A tab or other control character
+                // becomes a space, as this crate's writer writes one: a body's name holds none.
+                let name = match raw.trim_start().split_once(char::is_whitespace) {
+                    Some(("o" | "g", rest)) => {
+                        let spaced: String = rest.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        spaced.trim().to_string()
+                    }
+                    _ => String::new(),
+                };
                 if name.is_empty() || (!is_o && named_by_o) {
                     continue;
                 }
                 named_by_o |= is_o;
                 match objects.last_mut() {
                     // An empty object takes the name instead of starting another.
-                    Some((n, tris)) if tris.is_empty() => *n = name,
-                    _ => objects.push((name, Vec::new())),
+                    Some((n, tris, _)) if tris.is_empty() => *n = name,
+                    _ => objects.push((name, Vec::new(), Vec::new())),
                 }
             }
             Some("f") => {
+                face_lines += 1;
                 let corners: Option<Vec<Corner>> = it
                     .map(|tok| {
                         let mut fields = tok.split('/');
@@ -113,9 +168,37 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                         if triangles > MAX_TRIANGLES {
                             return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                         }
-                        if let Some((_, tris)) = objects.last_mut() {
-                            for k in 1..p.len() - 1 {
-                                tris.push(Face { corners: [p[0], p[k], p[k + 1]], smoothing });
+                        if let Some((_, tris, diags)) = objects.last_mut() {
+                            let split = if p.len() > 3 {
+                                let corners: Vec<Vec3> = p.iter().filter_map(|c| verts.get(c.vertex as usize).copied()).collect();
+                                beyond_a_fan(&corners)
+                            } else {
+                                None
+                            };
+                            // Each triangle as places in `p`: the split's, else the fan's.
+                            let places: Vec<[usize; 3]> = split.unwrap_or_else(|| (1..p.len() - 1).map(|k| [0, k, k + 1]).collect());
+                            tris.extend(places.iter().map(|t| Face { corners: t.map(|i| p[i]), smoothing }));
+                            // The split's diagonals: the sides it adds inside the polygon.
+                            // A triangle face adds none. A pair that is a side of the polygon's
+                            // own perimeter is the outline, not a split's side (a face listing
+                            // its first corner again, as `f 1 2 3 1` does), so it is left out:
+                            // marking it would hide a boundary (#26924).
+                            let mut side = std::collections::HashSet::new();
+                            if p.len() > 3 {
+                                for i in 0..p.len() {
+                                    let (a, b) = (p[i].vertex, p[(i + 1) % p.len()].vertex);
+                                    if a != b {
+                                        side.insert((a.min(b), a.max(b)));
+                                    }
+                                }
+                            }
+                            // Two triangles share each diagonal: it is listed once.
+                            for &[i, j, k] in places.iter().filter(|_| p.len() > 3) {
+                                for (a, b) in [(p[i].vertex, p[j].vertex), (p[j].vertex, p[k].vertex), (p[k].vertex, p[i].vertex)] {
+                                    if a != b && side.insert((a.min(b), a.max(b))) {
+                                        diags.push([a.min(b), a.max(b)]);
+                                    }
+                                }
                             }
                         }
                     }
@@ -125,14 +208,23 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                     return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                 }
             }
+            Some("l") => polylines += 1,
+            Some("p") => points += 1,
+            Some("curv" | "curv2" | "surf") => free_form += 1,
             _ => {}
         }
     }
     if bad_lines > 0 {
         warnings.push(format!("{bad_lines} vertex or face line(s) could not be read and were left out"));
     }
+    // Only faces make a solid: say what else the file held that was left out.
+    for (count, what) in [(polylines, "line (l)"), (points, "point (p)"), (free_form, "free-form curve or surface (curv, curv2, surf)")] {
+        if count > 0 {
+            warnings.push(format!("{count} {what} element(s) are not faces and were left out"));
+        }
+    }
     let mut out = Vec::new();
-    for (name, tris) in objects {
+    for (name, tris, diags) in objects {
         if tris.is_empty() {
             continue;
         }
@@ -151,6 +243,9 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
             }
             triangles.push(nt);
         }
+        // Every face corner is a triangle corner, so the diagonals' vertices are all in
+        // `map`; give them the object's own indices like the triangles.
+        let fan_diagonals: Vec<[u32; 2]> = diags.iter().filter_map(|&[a, b]| Some([*map.get(&a)?, *map.get(&b)?])).collect();
         let mesh = solidcraft_geom::Mesh { positions, triangles, ..Default::default() };
         let annotated = tris.iter().any(|f| f.smoothing != 0 || f.corners.iter().any(|c| c.normal.is_some()));
         let mut corner_normals = Vec::new();
@@ -165,10 +260,17 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 }
             }
         }
-        out.push(MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, ..Default::default() });
+        out.push(MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, ..Default::default() });
     }
     if out.is_empty() {
-        return Err(IoError::Invalid("OBJ has no faces".into()));
+        // Faces that were all left out are not a file without faces: say what was wrong with them.
+        return Err(IoError::Invalid(if face_lines > 0 && bad_lines > 0 {
+            format!(
+                "OBJ has no usable faces: {bad_lines} vertex, normal or face line(s) could not be read (a coordinate is not a finite number, a normal does not have three numbers, or a face has fewer than three corners or names a vertex the file does not have)"
+            )
+        } else {
+            "OBJ has no faces".into()
+        }));
     }
     Ok((out, warnings))
 }
@@ -176,6 +278,22 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
+
+    #[test]
+    fn lines_points_and_free_form_elements_are_counted_as_left_out() {
+        let src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nl 1 2\nl 2 3\np 1\ncurv 0 1 1 2 3\nsurf 0 1 0 1 1 2 3\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(
+            warnings,
+            [
+                "2 line (l) element(s) are not faces and were left out",
+                "1 point (p) element(s) are not faces and were left out",
+                "2 free-form curve or surface (curv, curv2, surf) element(s) are not faces and were left out"
+            ]
+        );
+    }
 
     #[test]
     fn authored_corner_normals_and_smoothing_groups_survive_import() {
@@ -208,7 +326,7 @@ mod tests {
         assert_eq!(object.triangles.len(), 3);
         assert_eq!(object.corner_normals.len(), 3);
         let theta = 15f64.to_radians();
-        let shared = Vec3::new(0., theta.sin(), theta.cos());
+        let shared = Vec3::new(0., theta.det_sin(), theta.det_cos());
         assert!((object.corner_normals[0][0] - shared).len() < 1e-12);
         assert_eq!(object.corner_normals[0][0], object.corner_normals[2][1]);
         assert!(object.corner_normals[1].iter().all(|n| n.is_finite() && (n.len() - 1.).abs() < 1e-12));
@@ -232,6 +350,177 @@ mod tests {
         assert_eq!(objs[1].triangles.len(), 1);
     }
 
+    /// A body's name may hold a `#` ("Plate #2"), and the writer writes it as it is. Read back,
+    /// each body keeps its name and its own triangles: a `#` in a name line is not a comment.
+    #[test]
+    fn a_name_with_a_hash_in_it_reads_back_as_written() {
+        let tetrahedron = solidcraft_geom::Mesh {
+            positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+            ..Default::default()
+        };
+        let names = ["Plate #1", "#2", "Plate", "a#b # c"];
+        let written = crate::obj(&names.map(|name| (name.to_string(), tetrahedron.clone())));
+        let (objs, warnings) = read_obj(written.as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len(), o.positions.len())).collect::<Vec<_>>(), names.map(|name| (name, 4, 4)));
+        // A comment is still a comment: on its own line, and after the numbers of another line.
+        let src = "# o Not a name\no Tri\nv 0 0 0 # origin\nv 1 0 0\nv 0 1 0\nf 1 2 3 # the face\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len())).collect::<Vec<_>>(), [("Tri", 1)]);
+        // A comment right after the keyword names nothing, so the groups after it are still read.
+        let src = "o# a note\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\ng First\nf 1 2 3\ng Second\nf 1 2 4\n";
+        let (objs, _) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len())).collect::<Vec<_>>(), [("First", 1), ("Second", 1)]);
+    }
+
+    /// Names that differ only in their spacing are different names, and each reads back as
+    /// written. Spacing round the name is not part of it.
+    #[test]
+    fn a_name_keeps_the_spacing_inside_it() {
+        let tetrahedron = solidcraft_geom::Mesh {
+            positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+            ..Default::default()
+        };
+        let names = ["Base  plate", "Base plate", "Left   side"];
+        let written = crate::obj(&names.map(|name| (name.to_string(), tetrahedron.clone())));
+        let (objs, warnings) = read_obj(written.as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), names);
+        // A tab or other control character in a name is one space, one at its edge none.
+        let src = " \to \t Spaced \t out\u{1}of\tdoors \u{1}\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let (objs, _) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Spaced   out of doors"]);
+    }
+
+    #[test]
+    fn polygons_record_the_diagonals_their_fan_split_added() {
+        // Two quads: each fan adds one diagonal, from the face's first corner to the corner
+        // the first triangle does not use, as the object's own vertex indices (#26924).
+        let src = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 2 3 4\nf 5 6 7 8\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "quads").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs[0].fan_diagonals, [[0, 2], [4, 6]]);
+        // A pentagon's fan adds two diagonals; a triangle's face adds none.
+        let pent = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0.5 0.5 1\nf 1 2 3 4 5\n";
+        let (objs, _) = read_obj(pent.as_bytes(), "pent").unwrap();
+        assert_eq!(objs[0].fan_diagonals, [[0, 2], [0, 3]]);
+        let tri = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let (objs, _) = read_obj(tri.as_bytes(), "tri").unwrap();
+        assert!(objs[0].fan_diagonals.is_empty());
+        // A face repeating a corner marks no side for the pair that collapsed onto it, and
+        // none that is a side of the polygon's own perimeter: `f 1 2 3 1`'s split side is
+        // the closing boundary edge 2-0, and `f 1 2 1 3 4`'s fan side 0-2 is its perimeter
+        // 0-2, not a diagonal inside the face. Marking either would hide an outline.
+        let rep = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3 1\nf 1 1 1 1\nf 1 2 1 3 4\n";
+        let (objs, _) = read_obj(rep.as_bytes(), "rep").unwrap();
+        assert!(objs[0].fan_diagonals.is_empty());
+        // The diagonals name the same vertices as the triangles they came from.
+        let (objs, _) = read_obj(src.as_bytes(), "quads").unwrap();
+        let object = &objs[0];
+        for &[a, b] in &object.fan_diagonals {
+            assert!(object.triangles.iter().any(|t| t.contains(&a) && t.contains(&b)), "diagonal {a}-{b} lies on a triangle side");
+        }
+    }
+
+    /// An L-shaped plate whose top and bottom are one six-sided face each, as a modeller writes
+    /// them, starting at any corner: 3 x 1 of volume in a closed body, not a notch filled in.
+    #[test]
+    fn a_concave_face_keeps_its_notch() {
+        let ell = [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)];
+        for start in 0..6 {
+            let mut src = String::new();
+            for z in [0, 1] {
+                for (x, y) in ell {
+                    src += &format!("v {x} {y} {z}\n");
+                }
+            }
+            let round = |k: usize| (start + k) % 6;
+            let face =
+                |corners: &mut dyn Iterator<Item = usize>| format!("f {}\n", corners.map(|c| (c + 1).to_string()).collect::<Vec<_>>().join(" "));
+            src += &face(&mut (0..6).rev().map(round));
+            src += &face(&mut (0..6).map(|k| round(k) + 6));
+            for k in 0..6 {
+                let next = (k + 1) % 6;
+                src += &face(&mut [k, next, next + 6, k + 6].into_iter());
+            }
+            let (objs, warnings) = read_obj(src.as_bytes(), "plate").unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let plate = &objs[0];
+            assert_eq!(plate.triangles.len(), 2 * 4 + 6 * 2);
+            let area: f64 = plate
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| plate.positions[i as usize]);
+                    0.5 * (b - a).cross(c - a).len()
+                })
+                .sum();
+            assert!((area - (2.0 * 3.0 + 8.0)).abs() < 1e-12, "corner {start}: area {area}");
+            // Three diagonals inside each L, one in each side.
+            assert_eq!(plate.fan_diagonals.len(), 2 * 3 + 6);
+            let volume: f64 = plate
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| plate.positions[i as usize]);
+                    a.dot(b.cross(c)) / 6.0
+                })
+                .sum();
+            assert!((volume - 3.0).abs() < 1e-12, "corner {start}: volume {volume}");
+        }
+    }
+
+    /// A file whose faces are all unreadable is not a file with no faces: the error says how many
+    /// lines could not be read and why they can fail. A file with no face lines keeps its message.
+    #[test]
+    fn a_file_whose_faces_are_all_unreadable_says_so() {
+        for src in [
+            "v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n",
+            "v 0 0 0\nv 1 0 0\nf 1 2\n",
+        ] {
+            let error = read_obj(src.as_bytes(), "x").unwrap_err().to_string();
+            assert!(error.starts_with("OBJ has no usable faces: ") && error.contains("could not be read"), "{src:?}: {error}");
+        }
+        let error = read_obj(b"v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", "x").unwrap_err().to_string();
+        assert!(error.contains(": 2 vertex, normal or face line(s)"), "{error}");
+        // A normal with too few numbers is counted too, and named in the reasons.
+        let error = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0\nf 1 2 4\n", "x").unwrap_err().to_string();
+        assert!(error.contains(": 2 vertex, normal or face line(s)") && error.contains("a normal does not have three numbers"), "{error}");
+        for src in ["", "v 0 0 0\nv 1 0 0\n", "v 0 0 0\nl 1 1\n", "v nan 0 0\n"] {
+            assert_eq!(read_obj(src.as_bytes(), "x").unwrap_err().to_string(), "OBJ has no faces", "{src:?}");
+        }
+    }
+
+    /// A data line that ends in a backslash goes on in the next line, as the format says, so a long
+    /// face may be written over several lines. A name that ends in a backslash is only a name.
+    #[test]
+    fn a_data_line_ending_in_a_backslash_goes_on_in_the_next() {
+        let (objs, warnings) = read_obj(b"v 0 0 0\nv 1 0 \\\n0\nv 0 1 0\nv 1 1 0\nf 1 2 \\\n  3 \\\n4\n", "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0].positions.len(), 4);
+        assert_eq!(objs[0].triangles.len(), 2, "the quad over three lines is two triangles");
+        assert_eq!(objs[0].positions[1], Vec3::new(1.0, 0.0, 0.0), "a vertex over two lines keeps its z");
+        let (objs, warnings) = read_obj(b"o C:\\parts\\\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!((objs[0].name.as_str(), objs[0].triangles.len()), ("C:\\parts\\", 1));
+        // A continued last line is the whole file, with nothing after it to join.
+        let (objs, _) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 \\", "x").unwrap();
+        assert_eq!(objs[0].triangles.len(), 1);
+        // A backslash inside a comment ends nothing: the next line is still its own record.
+        let (objs, warnings) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0 # note \\\nf 1 2 3\n", "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs[0].triangles.len(), 1, "a comment's backslash does not swallow the face");
+        // A comment after a real continuation is dropped, and the next line still joins.
+        let (objs, _) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 \\\n3 # done\n", "x").unwrap();
+        assert_eq!(objs[0].triangles.len(), 1);
+    }
+
     #[test]
     fn hostile_obj_never_panics() {
         for src in [
@@ -248,5 +537,16 @@ mod tests {
             assert!(r.is_ok(), "{src:?}");
         }
         assert!(read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nf 1 2 x", "x").unwrap().1.len() == 1);
+    }
+
+    #[test]
+    fn carriage_return_line_ends_read_like_line_feeds() {
+        let lf = "o Tri # note\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 \\\n2 3\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
+            let (objects, warnings) = read_obj(text.as_bytes(), "x").unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert!(warnings.is_empty(), "{text:?}: {warnings:?}");
+            assert_eq!(objects.len(), 1, "{text:?}");
+            assert_eq!((objects[0].positions.len(), objects[0].triangles.len()), (3, 1), "{text:?}");
+        }
     }
 }

@@ -25,9 +25,12 @@ const TOLERANCE: f64 = 1e-6;
 
 pub fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
+        Some("precompile") => precompile(&args[1..]),
         Some("check") => check(&args[1..]),
         Some("test") => test(&args[1..]),
-        Some(other) => Err(format!("plugin: unknown action `{other}`; use plugin check or plugin test\n{}", crate::plugin_usage(None))),
+        Some(other) => {
+            Err(format!("plugin: unknown action `{other}`; use plugin check, plugin test or plugin precompile\n{}", crate::plugin_usage(None)))
+        }
         None => Err(crate::plugin_usage(None)),
     }
 }
@@ -341,7 +344,7 @@ fn read_cases(tests: &Path) -> Result<Vec<(String, Result<Case, String>)>, Strin
         }
     }
     files.sort();
-    Ok(files
+    let read: Vec<(String, Result<Case, String>)> = files
         .into_iter()
         .map(|file| {
             let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -350,7 +353,21 @@ fn read_cases(tests: &Path) -> Result<Vec<(String, Result<Case, String>)>, Strin
                 .and_then(|bytes| serde_json::from_slice::<Case>(&bytes).map_err(|e| format!("tests/{name}.json: {e}")));
             (name, case)
         })
-        .collect())
+        .collect();
+    // A design or file a case runs on lives in the tests folder too: a JSON design there is that
+    // case's input, not a case of its own.
+    let inputs: Vec<String> = read
+        .iter()
+        .filter_map(|(_, case)| case.as_ref().ok())
+        .flat_map(|case| [case.design.as_deref(), case.file.as_deref()])
+        .flatten()
+        .map(|input| input.trim_start_matches("./").to_owned())
+        .collect();
+    let is_input = |name: &str| {
+        let file = format!("{name}.json");
+        inputs.iter().any(|input| if cfg!(windows) { input.eq_ignore_ascii_case(&file) } else { *input == file })
+    };
+    Ok(read.into_iter().filter(|(name, _)| !is_input(name)).collect())
 }
 
 /// The parameters a command's or exporter's dialog would start with: each field's default. `None`
@@ -499,6 +516,10 @@ fn run_case(
             (None, _) => Session::default(),
         };
         s.plugin_state.plugins_dir = Some(plugins.to_path_buf());
+        // Cases never read or overwrite the user's settings, including an environment override.
+        let settings = work.join("settings");
+        std::fs::create_dir_all(&settings).map_err(|e| format!("{}: {e}", settings.display()))?;
+        s.plugin_state.user.user_settings_dir = Some(settings);
         let installed_path = installed.to_string_lossy().into_owned();
         let approval = s.execute("plugin.inspect", &json!({"path": installed_path})).map_err(|e| e.to_string())?["approval"]
             .as_str()
@@ -634,4 +655,20 @@ fn contains(actual: &Value, expected: &Value, tolerance: f64, at: &str) -> Resul
         _ if actual == expected => Ok(()),
         _ => Err(format!("{at} is {actual}, and the test expects {expected}")),
     }
+}
+
+fn precompile(args: &[String]) -> Result<(), String> {
+    if args.len() != 1 || args.first().is_some_and(|arg| arg.starts_with('-')) {
+        return Err("usage: solidcraft-cli plugin precompile <plugin>".into());
+    }
+    let mut session = Session::default();
+    let report = session.execute("plugin.precompile", &json!({"plugin": args.first()})).map_err(|e| e.to_string())?;
+    let plugin = report["plugin"].as_str().unwrap_or_default();
+    let version = report["version"].as_str().unwrap_or_default();
+    if report["cached"] == "already" {
+        println!("{plugin} {version} already in the cache");
+    } else {
+        println!("Compiled {plugin} {version} into the plugin cache in {:.2} s", report["seconds"].as_f64().unwrap_or_default());
+    }
+    Ok(())
 }

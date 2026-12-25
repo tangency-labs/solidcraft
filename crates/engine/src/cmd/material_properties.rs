@@ -15,11 +15,11 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("material.properties.va
     .doc_only()
     .contract(&VALIDATE_CONTRACT)
     .output(output_schema_for::<CardValidated>)
-    .params("card: schema_version 1 engineering material card in SI units. Returns numerical consistency, derived isotropic moduli, missing conditions and sources needing review. Read-only; does not assign/save properties or provide an analysis solver. See docs/physical-material-cards.md"),
+    .params("card: schema_version 1, 2 or 3 engineering material card in SI units. Returns numerical consistency, derived isotropic moduli, missing conditions, properties without a basis and sources needing review. Read-only; does not assign/save properties or provide an analysis solver. See docs/physical-material-cards.md"),
     CommandSpec::new("material.properties.directional", "Directional Elastic Modulus", crate::checked!("material.properties.directional", directional)).icon("material").noundo().doc_only()
         .contract(&DIRECTIONAL_CONTRACT)
         .output(output_schema_for::<CardModulus>)
-        .params("card: schema_version 1 engineering material card; direction: three finite nonzero-vector components in the card's material-local axes. Returns normalized direction, Young modulus in Pa and source/condition review. Read-only constitutive query; no structural solver, persistence or body-axis assignment. See docs/physical-material-cards.md")];
+        .params("card: schema_version 1, 2 or 3 engineering material card; direction: three finite nonzero-vector components in the card's material-local axes. Returns normalized direction, Young modulus in Pa and source/condition review. Read-only constitutive query; no structural solver, persistence or body-axis assignment. See docs/physical-material-cards.md")];
 
 fn directional(_: &mut Session, params: &Value) -> Result<Value> {
     let cmd = "material.properties.directional";
@@ -104,7 +104,7 @@ mod tests {
     fn material_inspection_preserves_legacy_entries_and_reports_unknowns_and_density_separately() {
         let mut s = fixture();
         let built_in = s.execute("material.list", &json!({})).unwrap();
-        for &(name, density) in solidcraft_doc::MATERIALS {
+        for &(name, density, _) in solidcraft_doc::MATERIALS {
             let row = built_in["materials"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap();
             assert_eq!(*row, json!({"name":name,"density_g_cm3":density}));
             let inspected = s.execute("material.inspect", &json!({"material":name.to_lowercase()})).unwrap();
@@ -164,6 +164,30 @@ mod tests {
         card["properties"][0]["data"]["model"]["poisson_ratio"] = json!(0.6);
         assert!(s.execute("material.properties.validate", &json!({"card":card})).is_err());
     }
+    /// A schema 2 card's report names the properties without a basis, and the directional
+    /// query reads its one elasticity past repeated strengths.
+    #[test]
+    fn validation_lists_properties_without_a_basis_and_directional_reads_past_repeats() {
+        let mut s = Session::default();
+        let card = json!({"schema_version":2,"designation":"Synthetic printed fixture","family":"other",
+            "sources":[{"id":"test","title":"Original synthetic fixture","kind":"illustrative"}],
+            "properties":[
+                {"source_id":"test","basis":"typical","data":{"kind":"elasticity","model":{"symmetry":"isotropic","young_modulus_pa":12e9,"poisson_ratio":0.25}}},
+                {"source_id":"test","basis":"typical","conditions":{"direction":"xy"},"data":{"kind":"tensile_strength","pa":5e7}},
+                {"source_id":"test","conditions":{"direction":"z"},"data":{"kind":"tensile_strength","pa":3.5e7}}]});
+        let result = s.execute("material.properties.validate", &json!({"card":card})).unwrap();
+        assert_eq!(result["validation"]["schema_version"], 2);
+        assert_eq!(result["validation"]["unspecified_basis"], json!(["tensile_strength:z"]));
+        assert_eq!(result["validation"]["property_kinds"], json!(["elasticity", "tensile_strength"]));
+        let response = s.execute("material.properties.directional", &json!({"card":card,"direction":[1,2,3]})).unwrap();
+        assert_eq!(response["young_modulus_pa"], 12e9);
+        assert_eq!(response["validation"]["missing_condition_fields"]["tensile_strength:z"], json!(["temperature_k", "state"]));
+        let mut v1 = card.clone();
+        v1["schema_version"] = json!(1);
+        let refused = s.execute("material.properties.validate", &json!({"card":v1})).unwrap_err().to_string();
+        assert!(refused.contains("schema_version 2"), "{refused}");
+    }
+
     #[test]
     fn validation_preserves_document_history_selection_and_evaluation() {
         let mut s = Session::default();

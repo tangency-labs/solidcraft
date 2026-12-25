@@ -3,7 +3,8 @@
 //! (distance from the centre equals the radius) is a double root there, so it converged to only
 //! sqrt(residual) of tangent and lost a row of rank when the start already was tangent.
 
-use solidcore_record::Vec2;
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 use crate::tests::{Lcg, v};
@@ -12,7 +13,7 @@ use crate::*;
 /// Circumcentre of three points.
 fn circumcentre(a: Vec2, t: Vec2, b: Vec2) -> Vec2 {
     let d = 2.0 * (a.x * (t.y - b.y) + t.x * (b.y - a.y) + b.x * (a.y - t.y));
-    let (a2, t2, b2) = (a.len().powi(2), t.len().powi(2), b.len().powi(2));
+    let (a2, t2, b2) = (a.len().det_powi(2), t.len().det_powi(2), b.len().det_powi(2));
     Vec2::new((a2 * (t.y - b.y) + t2 * (b.y - a.y) + b2 * (a.y - t.y)) / d, (a2 * (b.x - t.x) + t2 * (a.x - b.x) + b2 * (t.x - a.x)) / d)
 }
 
@@ -260,4 +261,128 @@ fn a_tangent_is_never_failing_while_the_sketch_is_solved() {
             assert!(rep.failing.is_empty(), "trial {trial}: {rep:?}");
         }
     }
+}
+
+/// Fixed lines y = -12 (two pieces, the second ending at x = 16.8) and x = 20, and an arc from
+/// that end to a point on x = 20, tangent to both lines. Its start is held on y = -12 only by
+/// being fixed there. Touching y = -12 at (16.8, -12) puts the centre at x = 16.8; touching
+/// x = 20 at the end gives r = 20 - 16.8 = 3.2, so the centre is at y = -12 + 3.2 = -8.8.
+fn held_end_fillet() -> (Sketch, usize) {
+    let mut sk = Sketch::new();
+    let l1 = sk.add_line(v(10.0, -12.0), v(20.0, -12.0), None, None, None).unwrap();
+    let l2 = sk.add_line(v(20.0, -12.0), v(20.0, 0.0), None, None, None).unwrap();
+    let l3 = sk.add_line(v(0.0, -12.0), v(16.8, -12.0), None, None, None).unwrap();
+    for l in [l1, l2, l3] {
+        sk.curves[l].fixed = true;
+    }
+    let CurveKind::Line { b: start, .. } = sk.curves[l3].kind.clone() else { panic!("line") };
+    let arc = sk.add_arc(v(17.4, -9.2), v(16.8, -12.0), v(20.0, -9.2), [None, Some(start), None], None).unwrap();
+    let CurveKind::Arc { b: end, .. } = sk.curves[arc].kind.clone() else { panic!("arc") };
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: end, c: l2 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: arc, b: l1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: arc, b: l2 }, None).unwrap();
+    (sk, arc)
+}
+
+#[test]
+fn a_tangent_at_an_end_held_partway_along_a_fixed_line_is_exact() {
+    let (mut sk, arc) = held_end_fillet();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    let centre = sk.center(arc).unwrap();
+    assert!(centre.dist(v(16.8, -8.8)) < 1e-9, "{centre:?}");
+    assert!((sk.radius(arc).unwrap() - 3.2).abs() < 1e-9);
+    assert_eq!(rep.dof, 0, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+}
+
+#[test]
+fn a_vertical_beside_the_held_end_tangent_is_redundant() {
+    let (mut sk, arc) = held_end_fillet();
+    let CurveKind::Arc { c, a, .. } = sk.curves[arc].kind.clone() else { panic!("arc") };
+    sk.add_constraint(ConstraintKind::VerticalPoints { p: c, q: a }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert!(sk.center(arc).unwrap().dist(v(16.8, -8.8)) < 1e-9);
+    assert_eq!(rep.dof, 0, "{rep:?}");
+    assert_eq!(rep.redundant.len(), 1, "{rep:?}");
+}
+
+#[test]
+fn an_arc_tangent_at_an_end_held_on_a_fixed_circle_is_exact() {
+    // The arc starts at the fixed point (3, 4) of the fixed circle of radius 5 at the origin
+    // (9 + 16 = 25) and its centre is on y = 8. Touching there puts the centre on the line
+    // through the origin and (3, 4): (6, 8), radius 5.
+    let mut sk = Sketch::new();
+    let circle = sk.add_circle(v(0.0, 0.0), 5.0, None, None).unwrap();
+    let line = sk.add_line(v(0.0, 8.0), v(20.0, 8.0), None, None, None).unwrap();
+    for c in [circle, line] {
+        sk.curves[c].fixed = true;
+    }
+    let p = sk.add_point(v(3.0, 4.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+    let arc = sk.add_arc(v(6.4, 7.7), v(3.0, 4.0), v(11.2, 8.1), [None, Some(p), None], None).unwrap();
+    let CurveKind::Arc { c, .. } = sk.curves[arc].kind.clone() else { panic!("arc") };
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: c, c: line }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: arc, b: circle }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    let centre = sk.center(arc).unwrap();
+    assert!(centre.dist(v(6.0, 8.0)) < 1e-9, "{centre:?}");
+    assert!((sk.radius(arc).unwrap() - 5.0).abs() < 1e-9);
+    // Centre 2 + end 2, less the arc's own equation, the centre on the line and the tangent.
+    assert_eq!(rep.dof, 1, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+}
+
+#[test]
+fn a_gap_far_from_the_origin_is_not_a_touch_point() {
+    // The line is y = 0 around x = 1e8. A start 1e-5 above it is not on it; one at y = 0 is.
+    for (y, held) in [(1e-5, false), (0.0, true)] {
+        let mut sk = Sketch::new();
+        let line = sk.add_line(v(1e8 - 10.0, 0.0), v(1e8 + 10.0, 0.0), None, None, None).unwrap();
+        sk.curves[line].fixed = true;
+        let start = sk.add_point(v(1e8, y), None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: start }, None).unwrap();
+        let arc = sk.add_arc(v(1e8, 1.0), v(1e8, y), v(1e8 + 1.0, 1.0), [None, Some(start), None], None).unwrap();
+        let on_curve = crate::solver::points_on_curves(&sk);
+        let k = ConstraintKind::Tangent { a: arc, b: line };
+        assert_eq!(crate::solver::touch_point(&sk, &k, &on_curve, &mut None), held.then_some(start), "y = {y}");
+    }
+}
+
+#[test]
+fn a_point_left_on_the_line_by_the_solver_is_a_touch_point() {
+    // The line is y = 0. The solver takes a sketch as solved up to 1e-9, so a point held 9e-10 off
+    // the line is on it; one 2e-9 off is not.
+    for (y, held) in [(9e-10, true), (-9e-10, true), (2e-9, false)] {
+        let mut sk = Sketch::new();
+        let line = sk.add_line(v(-10.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+        sk.curves[line].fixed = true;
+        let start = sk.add_point(v(0.0, y), None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: start }, None).unwrap();
+        let arc = sk.add_arc(v(0.0, 1.0), v(0.0, y), v(1.0, 1.0), [None, Some(start), None], None).unwrap();
+        let on_curve = crate::solver::points_on_curves(&sk);
+        let k = ConstraintKind::Tangent { a: arc, b: line };
+        assert_eq!(crate::solver::touch_point(&sk, &k, &on_curve, &mut None), held.then_some(start), "y = {y}");
+    }
+}
+
+#[test]
+fn a_driven_point_on_curve_is_not_a_touch_point() {
+    // The fixed circle of radius 1 at (0, 10) is 9 clear of the fixed line y = 0. A driven
+    // point-on-curve holds nothing, so the fixed point (0, 0) is not on the circle.
+    let mut sk = Sketch::new();
+    let circle = sk.add_circle(v(0.0, 10.0), 1.0, None, None).unwrap();
+    let line = sk.add_line(v(-10.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    for c in [circle, line] {
+        sk.curves[c].fixed = true;
+    }
+    let p = sk.add_point(v(0.0, 0.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: circle }, None).unwrap();
+    sk.constraints.last_mut().unwrap().driven = true;
+    sk.add_constraint(ConstraintKind::Tangent { a: line, b: circle }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(!rep.ok(), "{rep:?}");
 }

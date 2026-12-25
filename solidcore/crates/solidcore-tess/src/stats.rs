@@ -31,6 +31,10 @@ pub struct PlanStats {
     /// each keeps its nodes at the rules' own level (valid, only finer), no face is refused, and
     /// the edge is named here with the coarser sampling's error.
     pub kept_strict: Vec<RefusedEdge>,
+    /// Edges of a narrow band whose finer sampling, to the band's width, failed: each keeps its
+    /// nodes at the rules' own level, so its chords may cross the band, and is named here with
+    /// the finer sampling's error.
+    pub kept_coarse: Vec<RefusedEdge>,
     /// Edges whose sampling stopped at a bound ([`EdgeCap`]) with a segment still wanting a
     /// split: their chords may lie off them by more than the tolerance (no refinement follows an
     /// edge's sampling), each named with the bound and how far its chords lie off.
@@ -76,6 +80,8 @@ pub enum ShapeLimit {
     /// A point it would add encroaches on a boundary side on no edge (a pole's collapsed side,
     /// the line a seamless face is cut along), which no node can be put on: kept whole.
     SidesOnNoEdge,
+    /// An extra shaping point would exceed the edge node budget. Its boundary is kept whole.
+    EdgeNodes,
     /// The point it would add lies nearer a node than a quarter of the triangle's longest side
     /// (where the surface's Delaunay rule could not be kept in (u, v)): not added, as it would
     /// make a sliver.

@@ -11,6 +11,7 @@
 //! directly. Platform primary is Ctrl on Windows/Linux and Cmd on macOS; the
 //! physical Ctrl key on macOS is never treated as primary.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 
 use egui::Modifiers;
@@ -62,6 +63,11 @@ impl Held {
     /// Host-platform normalisation without an egui context (tests, prefs helpers).
     pub fn from_modifiers(m: Modifiers) -> Self {
         Self::new(m, Platform::host())
+    }
+
+    /// Preview matching preserves physical Control even when Command is also held.
+    pub fn for_preview(m: Modifiers, platform: Platform) -> Self {
+        Self { other: platform == Platform::Mac && m.ctrl, ..Self::new(m, platform) }
     }
 }
 
@@ -141,7 +147,7 @@ impl ModifierCombo {
     pub fn shown_label(self) -> String {
         let platform = Platform::host();
         if self == Self::CTRL_ALT {
-            return solidcraft_ui_text::format("ui.modifiers_either", &[("first", ctrl_name_for(platform)), ("second", alt_name_for(platform))]);
+            return tr!("ui.modifiers_either", first = ctrl_name_for(platform), second = alt_name_for(platform));
         }
         if self == Self::NONE {
             return solidcraft_ui_text::tr_label("None").to_string();
@@ -166,6 +172,85 @@ pub fn alt_name_for(platform: Platform) -> &'static str {
     match platform {
         Platform::Mac => "Option",
         Platform::Other => "Alt",
+    }
+}
+
+/// A hint written with the Ctrl and Alt key names, with the keys a Mac has for them: Cmd and
+/// Option. Every language's text is rewritten, German Strg and Basque Ktrl too. Only for text
+/// whose keys really are Cmd and Option on a Mac: the camera drags take the Control key there, and
+/// their help keeps saying Ctrl.
+pub fn mac_key_names<'a>(ctx: &egui::Context, text: &'a str) -> Cow<'a, str> {
+    if Platform::of(ctx) != Platform::Mac {
+        return Cow::Borrowed(text);
+    }
+    let latin = |c: char| c.is_alphabetic() && c < '\u{250}';
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    for c in text.chars().map(Some).chain([None]) {
+        if let Some(c) = c.filter(|c| latin(*c)) {
+            word.push(c);
+            continue;
+        }
+        out.push_str(match word.as_str() {
+            "Ctrl" | "Strg" | "Ktrl" => ctrl_name_for(Platform::Mac),
+            "Alt" => alt_name_for(Platform::Mac),
+            other => other,
+        });
+        word.clear();
+        out.extend(c);
+    }
+    Cow::Owned(out)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewModifier {
+    Control,
+    Primary,
+    #[default]
+    PrimaryAtLeast,
+    Alt,
+    Shift,
+    Disabled,
+}
+
+impl PreviewModifier {
+    pub const CHOICES: [Self; 6] = [Self::Control, Self::Primary, Self::PrimaryAtLeast, Self::Alt, Self::Shift, Self::Disabled];
+
+    pub fn label(self, platform: Platform) -> &'static str {
+        match self {
+            Self::Control => "Control",
+            Self::Primary => ctrl_name_for(platform),
+            Self::PrimaryAtLeast => match platform {
+                Platform::Mac => "Cmd + modifiers",
+                Platform::Other => "Ctrl + modifiers",
+            },
+            Self::Alt => alt_name_for(platform),
+            Self::Shift => "Shift",
+            Self::Disabled => "None",
+        }
+    }
+
+    pub fn shown_label(self, platform: Platform, app: &crate::SolveApp) -> &'static str {
+        if self == Self::PrimaryAtLeast {
+            match platform {
+                Platform::Mac => tr!(app, "prefs.preview_reselect_primary_at_least_mac"),
+                Platform::Other => tr!(app, "prefs.preview_reselect_primary_at_least"),
+            }
+        } else {
+            app.tr_label(self.label(platform))
+        }
+    }
+
+    pub fn matches(self, held: Held, platform: Platform) -> bool {
+        match self {
+            Self::Control if platform == Platform::Mac => held.other && !held.primary && !held.alt && !held.shift,
+            Self::Control | Self::Primary => ModifierCombo::CTRL.matches(held, Match::Exact),
+            Self::PrimaryAtLeast => ModifierCombo::CTRL.matches(held, Match::AtLeast),
+            Self::Alt => ModifierCombo::ALT.matches(held, Match::Exact),
+            Self::Shift => ModifierCombo::SHIFT.matches(held, Match::Exact),
+            Self::Disabled => false,
+        }
     }
 }
 
@@ -242,6 +327,7 @@ pub enum ModAction {
     ExtendPair = 10,
     KeepSnapPoints = 11,
     SquareRectangle = 12,
+    TraceTolerance = 13,
 }
 
 impl ModAction {
@@ -259,6 +345,7 @@ impl ModAction {
         Self::ExtendPair,
         Self::KeepSnapPoints,
         Self::SquareRectangle,
+        Self::TraceTolerance,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -276,6 +363,7 @@ impl ModAction {
             Self::ExtendPair => "extend_pair",
             Self::KeepSnapPoints => "keep_snap_points",
             Self::SquareRectangle => "square_rectangle",
+            Self::TraceTolerance => "trace_tolerance",
         }
     }
 
@@ -335,11 +423,13 @@ pub enum Scope {
     SketchDraw,
     SketchDrag,
     Manipulator,
-    /// Feature dialogs with a live preview (Primary can roll the preview back for reselect).
+    /// Feature dialogs with a live preview (reselect uses the preview modifier preference).
     FeaturePreview,
     /// Point inputs that take snap points (Move, Align, Measure, joints): a held key keeps the
     /// shown points while the pointer moves.
     PointPick,
+    /// Transient image-region tracing controls.
+    CanvasTrace,
 }
 
 impl Scope {
@@ -350,9 +440,18 @@ impl Scope {
             Self::Manipulator => MANIPULATOR_BINDINGS,
             Self::FeaturePreview => FEATURE_PREVIEW_BINDINGS,
             Self::PointPick => POINT_PICK_BINDINGS,
+            Self::CanvasTrace => TRACE_BINDINGS,
         }
     }
 }
+
+const TRACE_BINDINGS: &[Binding] = &[Binding {
+    action: ModAction::TraceTolerance,
+    defaults: &[ModifierCombo::ALT],
+    matching: Match::Exact,
+    trigger: Trigger::Live,
+    rebindable: true,
+}];
 
 const SELECTION_BINDINGS: &[Binding] = &[
     Binding { action: ModAction::SelectAdd, defaults: &[ModifierCombo::SHIFT], matching: Match::AtLeast, trigger: Trigger::Press, rebindable: true },
@@ -392,14 +491,8 @@ const MANIPULATOR_BINDINGS: &[Binding] = &[Binding {
     rebindable: true,
 }];
 
-const FEATURE_PREVIEW_BINDINGS: &[Binding] = &[Binding {
-    // Hold Primary to roll the command preview back so obscured geometry can be (re)selected.
-    action: ModAction::PreviewReselect,
-    defaults: &[ModifierCombo::CTRL],
-    matching: Match::AtLeast,
-    trigger: Trigger::Live,
-    rebindable: true,
-}];
+const FEATURE_PREVIEW_BINDINGS: &[Binding] =
+    &[Binding { action: ModAction::PreviewReselect, defaults: &[], matching: Match::Exact, trigger: Trigger::Live, rebindable: true }];
 
 const POINT_PICK_BINDINGS: &[Binding] = &[Binding {
     // Hold Shift to keep the shown snap points while the pointer crosses other edges and faces.
@@ -453,12 +546,9 @@ pub fn selection_click(held: Held, shift_add_only: bool) -> (bool, bool) {
     (add, allow_toggle)
 }
 
-/// Whether preview reselect should apply: Primary chord matched and no manipulator drag under way.
-pub fn preview_reselect(held: Held, manipulator_dragging: bool) -> bool {
-    if manipulator_dragging {
-        return false;
-    }
-    resolve(&[Scope::FeaturePreview], None, held, Trigger::Live).contains(ModAction::PreviewReselect)
+/// Whether the configured preview modifier is held without a manipulator drag.
+pub fn preview_reselect(binding: PreviewModifier, held: Held, platform: Platform, manipulator_dragging: bool) -> bool {
+    !manipulator_dragging && binding.matches(held, platform)
 }
 
 /// Whether the held keys keep the shown snap points where they are (Shift by default).
@@ -528,6 +618,68 @@ pub fn resolve(context: &[Scope], tool: Option<&ToolModifiers>, held: Held, trig
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_modifier_uses_physical_control_and_leaves_screenshot_chords_alone() {
+        let control = Modifiers { ctrl: true, ..Default::default() };
+        let command = Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        let screenshot = Modifiers { shift: true, ..command };
+        let binding = PreviewModifier::Control;
+        assert!(binding.matches(Held::for_preview(control, Platform::Mac), Platform::Mac));
+        for modifiers in [Modifiers::default(), command, screenshot] {
+            assert!(!binding.matches(Held::for_preview(modifiers, Platform::Mac), Platform::Mac));
+        }
+        assert!(binding.matches(Held::for_preview(control, Platform::Other), Platform::Other));
+        assert!(PreviewModifier::Primary.matches(Held::new(command, Platform::Mac), Platform::Mac));
+        assert!(!PreviewModifier::Primary.matches(Held::new(screenshot, Platform::Mac), Platform::Mac));
+        assert!(PreviewModifier::Alt.matches(Held::new(Modifiers::ALT, Platform::Mac), Platform::Mac));
+        assert!(PreviewModifier::Shift.matches(Held::new(Modifiers::SHIFT, Platform::Mac), Platform::Mac));
+        assert!(!PreviewModifier::Disabled.matches(Held::new(control, Platform::Mac), Platform::Mac));
+    }
+
+    #[test]
+    fn preview_modifier_default_preserves_legacy_primary_matching() {
+        assert_eq!(PreviewModifier::default(), PreviewModifier::PrimaryAtLeast);
+        assert_eq!(serde_json::to_value(PreviewModifier::PrimaryAtLeast).unwrap(), "primary_at_least");
+        assert_eq!(serde_json::from_value::<PreviewModifier>(serde_json::json!("primary_at_least")).unwrap(), PreviewModifier::PrimaryAtLeast);
+        for platform in [Platform::Mac, Platform::Other] {
+            for bits in 0..16 {
+                let modifiers = Modifiers {
+                    ctrl: bits & 1 != 0,
+                    shift: bits & 2 != 0,
+                    alt: bits & 4 != 0,
+                    command: bits & 8 != 0,
+                    mac_cmd: platform == Platform::Mac && bits & 8 != 0,
+                };
+                let held = Held::for_preview(modifiers, platform);
+                assert_eq!(
+                    PreviewModifier::default().matches(held, platform),
+                    ModifierCombo::CTRL.matches(Held::new(modifiers, platform), Match::AtLeast)
+                );
+                assert_eq!(PreviewModifier::Primary.matches(held, platform), ModifierCombo::CTRL.matches(held, Match::Exact));
+            }
+        }
+        let screenshot = Modifiers { command: true, mac_cmd: true, shift: true, ..Default::default() };
+        let held = Held::new(screenshot, Platform::Mac);
+        assert!(PreviewModifier::PrimaryAtLeast.matches(held, Platform::Mac));
+        assert!(PreviewModifier::default().matches(held, Platform::Mac));
+        assert!(!PreviewModifier::PrimaryAtLeast.matches(Held::new(Modifiers::CTRL, Platform::Mac), Platform::Mac));
+    }
+
+    #[test]
+    fn preview_modifier_primary_rejects_command_with_physical_control() {
+        let command = Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        let command_control = Modifiers { ctrl: true, ..command };
+        let primary = Held::for_preview(command, Platform::Mac);
+        let combined = Held::for_preview(command_control, Platform::Mac);
+        assert!(PreviewModifier::Primary.matches(primary, Platform::Mac));
+        assert!(combined.other, "physical Control survives Command normalisation");
+        assert!(!PreviewModifier::Primary.matches(combined, Platform::Mac));
+        assert!(!PreviewModifier::Control.matches(combined, Platform::Mac));
+        assert!(PreviewModifier::default().matches(combined, Platform::Mac), "legacy matching permits extra modifiers");
+        assert!(!preview_reselect(PreviewModifier::Primary, combined, Platform::Mac, false));
+        assert!(!preview_reselect(PreviewModifier::default(), combined, Platform::Mac, true));
+    }
 
     fn mods(shift: bool, ctrl: bool, alt: bool) -> Modifiers {
         Modifiers { shift, ctrl, alt, command: ctrl, ..Default::default() }
@@ -609,10 +761,10 @@ mod tests {
     }
 
     #[test]
-    fn preview_reselect_resolves_from_feature_preview_scope() {
+    fn preview_reselect_has_no_hardcoded_primary_binding() {
         let primary = Held { primary: true, ..Default::default() };
         let set = resolve(&[Scope::FeaturePreview], None, primary, Trigger::Live);
-        assert!(set.contains(ModAction::PreviewReselect));
+        assert!(!set.contains(ModAction::PreviewReselect));
         let press = resolve(&[Scope::FeaturePreview], None, primary, Trigger::Press);
         assert!(!press.contains(ModAction::PreviewReselect));
     }
@@ -620,8 +772,10 @@ mod tests {
     #[test]
     fn preview_reselect_skips_while_manipulator_dragging() {
         let primary = Held { primary: true, ..Default::default() };
-        assert!(preview_reselect(primary, false));
-        assert!(!preview_reselect(primary, true), "Ctrl free-drag must not hide the preview");
+        for binding in PreviewModifier::CHOICES {
+            assert!(!preview_reselect(binding, primary, Platform::Other, true), "free-drag must not hide the preview");
+        }
+        assert!(preview_reselect(PreviewModifier::Control, primary, Platform::Other, false));
         set_manipulator_dragging(true);
         assert!(manipulator_dragging());
         set_manipulator_dragging(false);
@@ -694,6 +848,35 @@ mod tests {
     }
 
     #[test]
+    fn rounded_and_three_point_rectangles_share_the_square_action() {
+        let held = Held { shift: true, ..Default::default() };
+        let scopes = [Scope::SketchDraw, Scope::SketchDrag];
+        for tool in ["sketch.rectangle.rounded", "sketch.rectangle.three_point"] {
+            let live = resolve(&scopes, descriptor(tool), held, Trigger::Live);
+            assert!(live.contains(ModAction::SquareRectangle), "{tool}");
+            assert!(!live.contains(ModAction::TargetMidpoint), "{tool}");
+            let plain = resolve(&scopes, descriptor(tool), Held::default(), Trigger::Live);
+            assert!(!plain.contains(ModAction::SquareRectangle), "{tool}");
+        }
+        let edge_center = resolve(&scopes, descriptor("sketch.rectangle.edge_center"), held, Trigger::Live);
+        assert!(!edge_center.contains(ModAction::SquareRectangle));
+    }
+
+    #[test]
+    fn canvas_trace_alt_wheel_leaves_selection_and_zoom_combinations_alone() {
+        let action = |held| resolve(&[Scope::CanvasTrace], None, held, Trigger::Live).contains(ModAction::TraceTolerance);
+        assert!(action(Held { alt: true, ..Default::default() }));
+        for held in [
+            Held::default(),
+            Held { primary: true, ..Default::default() },
+            Held { alt: true, primary: true, ..Default::default() },
+            Held { alt: true, shift: true, ..Default::default() },
+        ] {
+            assert!(!action(held));
+        }
+    }
+
+    #[test]
     fn action_ids_are_unique() {
         let mut seen = std::collections::BTreeSet::new();
         for a in ModAction::ALL {
@@ -731,5 +914,64 @@ mod tests {
         for entry in HOSTS.iter().flat_map(|h| h.iter()) {
             assert_ne!(entry.audit, Audit::Unaudited, "{} still Unaudited", entry.tool);
         }
+    }
+
+    /// A hint that names Ctrl or Alt names Cmd or Option on a Mac, in every language.
+    #[test]
+    fn hints_name_cmd_and_option_on_a_mac_in_every_language() {
+        const HINTS: [&str; 8] = [
+            "ui.agent_chat_placeholder_busy",
+            "ui.agent_chat_send_now_tip",
+            "ui.ai_toolbar_button_note",
+            "ui.browser_search_tip",
+            "ui.frame_arrow_a_tip",
+            "ui.frame_rotate_tip",
+            "forms.prototype.short_help",
+            "render.pick_help",
+        ];
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Mac);
+        let _h = crate::scenario::Harness::new();
+        assert!(solidcraft_ui_text::locales().len() >= 20, "the catalogs are installed");
+        for catalog in solidcraft_ui_text::locales() {
+            let language = catalog.id;
+            let _scope = solidcraft_ui_text::scope(language);
+            for key in HINTS {
+                let shown = mac_key_names(&ctx, solidcraft_ui_text::tr_by_id(key)).into_owned();
+                assert!(shown.contains("Cmd"), "{language} {key}: {shown}");
+                for other in ["Ctrl", "Strg", "Ktrl"] {
+                    assert!(!shown.contains(other), "{language} {key}: {shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mac_key_names_rewrite_whole_words_only() {
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Mac);
+        assert_eq!(mac_key_names(&ctx, "Alt+Left, Ctrl-click, Altitude, とCtrlを"), "Option+Left, Cmd-click, Altitude, とCmdを");
+        ctx.set_os(egui::os::OperatingSystem::Nix);
+        assert_eq!(mac_key_names(&ctx, "Alt or Ctrl"), "Alt or Ctrl");
+    }
+
+    /// The app bar's editor says Option+Left/Right on a Mac, the keys that move an item there.
+    #[test]
+    fn the_app_bar_editor_names_option_on_a_mac() {
+        let mut h = crate::scenario::Harness::new();
+        h.ctx.set_os(egui::os::OperatingSystem::Mac);
+        h.app.home.open = false;
+        h.app.toolbar_custom.app_bar_customizing = true;
+        h.frames(4);
+        let mut texts = Vec::new();
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    texts.push(text.galley.text().to_string());
+                }
+            });
+        }
+        let hint = texts.iter().find(|t| t.contains("Left/Right")).unwrap_or_else(|| panic!("the editor's key hint: {texts:?}"));
+        assert!(hint.contains("Option+Left/Right"), "{hint}");
     }
 }

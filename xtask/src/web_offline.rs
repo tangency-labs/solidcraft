@@ -53,7 +53,7 @@ pub fn generate(root: &Path, dir: &Path) -> Result<(String, usize), String> {
     if !files.iter().any(|(name, _)| name == "index.html") {
         return Err(format!("web-offline: {} has no index.html", dir.display()));
     }
-    let manifest: Vec<Value> = files.iter().map(|(name, bytes)| json!({ "file": name, "sha256": sha256(bytes) })).collect();
+    let manifest: Vec<Value> = files.iter().map(|(name, bytes)| json!({ "file": name, "sha256": sha256(bytes), "size": bytes.len() })).collect();
     let manifest = Value::Array(manifest);
     let digest = sha256(manifest.to_string().as_bytes());
     let version = format!("{}-{}", env!("CARGO_PKG_VERSION"), digest.get(..16).unwrap_or(&digest));
@@ -169,7 +169,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(n, 2, "on-demand files aren't listed");
         assert_eq!(build["version"], version.as_str());
-        assert_eq!(build["files"][1], json!({ "file": "snippets/a.js", "sha256": sha256(b"abc") }));
+        assert_eq!(build["files"][1], json!({ "file": "snippets/a.js", "sha256": sha256(b"abc"), "size": 3 }));
         assert_eq!(build["files"][0]["file"], "index.html");
+    }
+
+    #[test]
+    fn the_release_web_build_uses_the_smaller_download_profile() {
+        let read = |path: &str| std::fs::read_to_string(crate::root().join(path)).unwrap();
+        let page = read("apps/solidcraft-web/index.html");
+        // One wasm: the app, which also runs the Forms compute worker (compute-worker.js).
+        let links: Vec<&str> = page.lines().filter(|line| line.contains("data-trunk rel=\"rust\"")).collect();
+        assert_eq!(links.len(), 1, "{links:?}");
+        for link in links {
+            assert!(link.contains("data-cargo-profile-release=\"web-release\""), "{link}");
+        }
+
+        let manifest: toml::Table = read("Cargo.toml").parse().unwrap();
+        let web = &manifest["profile"]["web-release"];
+        assert_eq!(web["inherits"].as_str(), Some("release"));
+        assert_eq!(web["opt-level"].as_str(), Some("s"));
+        // Geometry, the sketch solver and drawing stay optimised for speed.
+        for name in ["solidcore", "solidcraft-kernel", "solidcraft-sketch", "solidcraft-render"] {
+            assert_eq!(web["package"][name]["opt-level"].as_integer(), Some(3), "{name}");
+        }
     }
 }

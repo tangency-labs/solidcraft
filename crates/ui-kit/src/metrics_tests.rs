@@ -36,7 +36,7 @@ fn a_growing_form_widens_past_the_cap_and_publishes_the_card_extra() {
     for _ in 0..3 {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(300.0);
-            scope_grow(ui, key, |ui| {
+            scope_grow(ui, key, 300.0, |ui| {
                 let mut value = String::new();
                 row(ui, long, |ui| field(ui, &mut value));
             });
@@ -165,4 +165,15 @@ fn a_tile_taller_than_its_text_area_keeps_the_title_at_the_top() {
     let area = egui::Rect::from_min_max(egui::pos2(0.0, 16.0), egui::pos2(100.0, 68.0));
     assert_eq!(crate::file_view::text_top(area, 40.0), 22.0, "a group that fits is centred");
     assert_eq!(crate::file_view::text_top(area, 60.0), 16.0, "a taller group starts at the top");
+}
+
+#[test]
+fn compact_table_row_height_drops_space_8_and_regular_is_unchanged() {
+    let t = Tokens::get();
+    assert_eq!(TableDensity::default(), TableDensity::Regular);
+    assert_eq!(table_row_height(), t.control_height + t.space_8);
+    assert_eq!(compact_table_row_height(), t.control_height);
+    assert_eq!(TableDensity::Regular.row_height(), table_row_height());
+    assert_eq!(TableDensity::Compact.row_height(), compact_table_row_height());
+    assert!(compact_table_row_height() < table_row_height());
 }

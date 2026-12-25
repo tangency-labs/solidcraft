@@ -6,12 +6,23 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::point_cloud::{Filter, MAX_COORD, MAX_FILTERS, MAX_NAMES, POINT_SIZE};
 
 use super::check::whole;
 use super::component::{MatrixParam, MatrixTolerance, refusal};
 use super::file::{CloudUnits, MaxPoints, OpenPath};
 use super::types::IdOrName;
+
+/// The up axis of a point cloud file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CloudUp {
+    /// Z up, as the design is.
+    Z,
+    /// Y up, as many scanners and phone scanning apps write.
+    Y,
+}
 
 /// Insert a point cloud: the points of a `.ply`, `.pcd`, `.e57`, `.xyz`, `.pts` or `.asc` file
 /// join the design as a reference to model from. They are drawn as points and never become a body;
@@ -33,6 +44,10 @@ pub struct PointCloudInsertParams {
     /// Default: mm, and m for an E57 file (the format is always in metres).
     #[serde(default)]
     pub units: Option<CloudUnits>,
+    /// The file's up axis: `y` turns the points a quarter turn about X so the file's Y is the
+    /// design's Z, for a scan written with Y up. Default: z (the points as the file has them).
+    #[serde(default)]
+    pub up: Option<CloudUp>,
     /// The most points kept; a file with more is thinned evenly. Default: 5000000.
     #[serde(default)]
     pub max_points: Option<MaxPoints>,
@@ -68,7 +83,8 @@ pub struct PointCloudInsertParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudInsertResult {
     /// The cloud's id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: ObjectId,
     /// Its name in the design.
     pub name: String,
     /// How many points it has.
@@ -90,7 +106,8 @@ pub struct PointCloudInsertResult {
 
 /// Edit a point cloud: its name, whether it is drawn, the size of its points, how they are
 /// coloured and which of them are shown. A key left out keeps what the cloud has; the points
-/// themselves change only with `units`, which scales them, and `matrix`, which moves them.
+/// themselves change only with `units`, which scales them, `up`, which turns them, and `matrix`,
+/// which moves them.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointCloudEditParams {
@@ -124,6 +141,10 @@ pub struct PointCloudEditParams {
     /// The file's length unit: the points are scaled from the unit they were read as to this one.
     #[serde(default)]
     pub units: Option<CloudUnits>,
+    /// The file's up axis: the points are turned from the axis they were read with to this one,
+    /// in the cloud's own frame, so its placement is kept.
+    #[serde(default)]
+    pub up: Option<CloudUp>,
     /// Where the cloud sits: a rigid row-major 3×4 or 4×4 matrix, as `occurrence.move` takes it.
     /// `null` leaves the placement as it is.
     #[serde(default)]
@@ -141,7 +162,8 @@ pub struct PointCloudEditParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudEditResult {
     /// The cloud that was edited, by id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: ObjectId,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -355,7 +377,8 @@ pub struct PointCloudReloadParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudReloadResult {
     /// The cloud's id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: ObjectId,
     /// How many points it has now.
     pub points: usize,
     /// How many segments it has now.
@@ -378,7 +401,8 @@ pub struct PointCloudDeleteParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudDeleteResult {
     /// The cloud that was deleted, by id.
-    pub deleted: u64,
+    #[schemars(with = "u64")]
+    pub deleted: ObjectId,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -403,7 +427,8 @@ pub struct PointCloudListResult {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudInfo {
     /// The cloud's id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: ObjectId,
     /// Its name in the design.
     pub name: String,
     /// The file it was read from (its name only).
@@ -420,6 +445,8 @@ pub struct PointCloudInfo {
     pub source_points: u64,
     /// The file's length unit: `mm`, `cm`, `m`, `in` or `ft`.
     pub units: String,
+    /// The file's up axis the points were turned from: `z` or `y`.
+    pub up: String,
     /// Whether it is drawn.
     pub visible: bool,
     /// Size of a point on screen (pixels).
@@ -478,7 +505,3 @@ pub enum PointCloudFilterKeeps {
     /// Which are one of these whole numbers, for a property with named values.
     Values { values: Vec<i32> },
 }
-
-#[cfg(test)]
-#[path = "point_cloud_tests.rs"]
-mod tests;

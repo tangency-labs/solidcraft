@@ -339,6 +339,7 @@ impl<'app> WgpuWinitApp<'app> {
             window: Some(Arc::clone(&window)),
             raw_display_handle: window.display_handle().map(|h| h.as_raw()),
             raw_window_handle: window.window_handle().map(|h| h.as_raw()),
+            embedded_views: integration.frame.embedded_views().clone(),
         };
         let app = {
             profiling::scope!("user_app_creator");
@@ -508,7 +509,7 @@ impl WinitApp for WgpuWinitApp<'_> {
         _: winit::event::DeviceId,
         event: winit::event::DeviceEvent,
     ) -> crate::Result<EventResult> {
-        if let winit::event::DeviceEvent::MouseMotion { delta } = &event
+        if let winit::event::DeviceEvent::MouseMotion { delta } = event
             && let Some(running) = &mut self.running
         {
             // `MouseMotion` is not associated with any window, so we deliver it to
@@ -520,18 +521,12 @@ impl WinitApp for WgpuWinitApp<'_> {
             let viewports = &mut shared.viewports;
             if let Some(window_id) = focused_viewport
                 .and_then(|id| viewports.get_mut(&id))
-                .and_then(|viewport| viewport.on_mouse_motion(*delta))
+                .and_then(|viewport| viewport.on_mouse_motion(delta))
                 .or_else(|| {
                     viewports
                         .values_mut()
-                        .find_map(|viewport| viewport.on_mouse_motion(*delta))
+                        .find_map(|viewport| viewport.on_mouse_motion(delta))
                 })
-                && winit_integration::repaint_for_device_event(
-                    running.app.as_mut(),
-                    &event,
-                    true,
-                    shared.viewport_from_window.get(&window_id).copied(),
-                )
             {
                 return Ok(EventResult::RepaintNext(window_id));
             }
@@ -807,6 +802,19 @@ impl WgpuWinitRunning<'_> {
             painter.set_surface_config(surface_config);
         }
 
+        // A view below egui's surface shows through it, so the surface has to keep its alpha.
+        // It stays that way once it is: a view that was shown is likely shown again, and each
+        // switch reconfigures the surface.
+        let shows_views_below = winit_integration::shows_views_below(&platform_output);
+        if shows_views_below {
+            painter.set_transparent(viewport_id, true);
+        }
+
+        // Otherwise a view below egui moves before the frame that cleared its new rect appears,
+        // and the window background shows through the old rect.
+        // Switching is cheap, so turn it off again to avoid the added latency.
+        painter.set_present_with_transaction(viewport_id, shows_views_below);
+
         let Some(viewport) = viewports.get_mut(&viewport_id) else {
             return Ok(EventResult::Wait);
         };
@@ -930,7 +938,6 @@ impl WgpuWinitRunning<'_> {
         let Self {
             integration,
             shared,
-            app,
             ..
         } = self;
         let mut shared = shared.borrow_mut();
@@ -1007,7 +1014,9 @@ impl WgpuWinitRunning<'_> {
                 let physical_size = viewport_id
                     .and_then(|id| shared.viewports.get(&id))
                     .and_then(|viewport| viewport.window.as_ref())
-                    .map_or(*physical_size, |window| window.inner_size());
+                    .map_or(*physical_size, |window| {
+                        egui_wgpu::winit::surface_size(window)
+                    });
 
                 // Resize with 0 width and height is used by winit to signal a minimize event on Windows.
                 // See: https://github.com/rust-windowing/winit/issues/208
@@ -1073,16 +1082,9 @@ impl WgpuWinitRunning<'_> {
             })
             .unwrap_or_default();
 
-        let repaint = winit_integration::repaint_for_event(
-            app.as_mut(),
-            event,
-            event_response.repaint,
-            viewport_id,
-        );
-
         if integration.should_close() {
             EventResult::CloseRequested
-        } else if repaint {
+        } else if event_response.repaint {
             if repaint_asap {
                 EventResult::RepaintNow(window_id)
             } else {
@@ -1320,13 +1322,23 @@ fn render_immediate_viewport(
     }
 
     let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
+
+    let mut screenshot_commands = vec![];
+    viewport.actions_requested.retain(|cmd| {
+        if let ActionRequested::Screenshot(callback) = cmd {
+            screenshot_commands.push(callback.clone());
+            false
+        } else {
+            true
+        }
+    });
     painter.paint_and_update_textures(
         ids.this,
         pixels_per_point,
         [0.0, 0.0, 0.0, 0.0],
         &clipped_primitives,
         &mut viewport.pending_delta,
-        vec![],
+        screenshot_commands,
         window,
     );
 
@@ -1423,9 +1435,17 @@ fn initialize_or_update_viewport<'a>(
             .and_then(|vp| vp.builder.icon.clone());
     }
 
+    let root_transparent = viewports
+        .get(&ViewportId::ROOT)
+        .and_then(|viewport| viewport.builder.transparent);
+
     match viewports.entry(ids.this) {
         Entry::Vacant(entry) => {
             // New viewport:
+            if ids.this != ViewportId::ROOT && builder.transparent.is_none() {
+                // Child viewports inherit the root setting unless they explicitly override it.
+                builder.transparent = root_transparent;
+            }
             log::debug!("Creating new viewport {:?} ({:?})", ids.this, builder.title);
             entry.insert(Viewport {
                 ids,

@@ -35,13 +35,15 @@
 
 use solidcore::blend::fillet_executive::api::create_face_from_surface;
 use solidcore::geom::tol::USE_DEFAULT;
+use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_internal_point;
 use solidcore::query::continuity::{point_side, FaceSide};
 use solidcore::sweep::section_blend::{
-    section_blend_surface, section_frames_outward as kernel_frames, EndOrder, SectionFrame,
+    open_section_turns, section_blend_surface, section_frames_outward as kernel_frames, EndOrder,
+    SectionFrame,
 };
 use solidcore::topology::brep::p3::new_brep;
-use solidcore::Vec3;
+use solidcore::{SolidError, Vec3};
 
 use crate::body::{finish, Body, Expect};
 use crate::continuity::{ContinuityTolerances, SeamReport, MAX_STATIONS, MIN_STATIONS};
@@ -160,7 +162,7 @@ pub fn blend_edges(
                 (Ok(a), Ok(b)) => (a, b),
                 (Err(e), _) | (_, Err(e)) => return Ok(Err(status(e))),
             };
-            match crossed(&first, &second) {
+            match crossed(k, &first, &second) {
                 Ok(true) => second.reverse(),
                 Ok(false) => {}
                 Err(e) => return Ok(Err(e)),
@@ -192,23 +194,25 @@ fn end_order(c: Continuity) -> EndOrder {
 }
 
 /// Whether the second section's stations, as they run, pair the first's ends with the farther
-/// ends: the first section's start is nearer the second's end than its start, and the first's
-/// end nearer the second's start than its end ([`crate::measure::point_distance`], the
-/// kernel's). Where the two ends disagree the stations are kept as they run.
+/// ends, the kernel's rule for turning an open section round
+/// ([`solidcore::sweep::section_blend::open_section_turns`]): the two ends together lie farther
+/// apart as they run than crosswise. Both ends are judged together, so edges of different
+/// lengths, or shifted along each other, are paired the right way round (#35705). A tie, and a
+/// closed edge (no ends to pair), keep the stations as they run.
 ///
 /// # Errors
-/// Those of the distances (a station not finite).
-fn crossed(first: &[SectionFrame], second: &[SectionFrame]) -> Result<bool> {
+/// Those of the kernel's rule (a station not finite).
+fn crossed(k: &Kernel, first: &[SectionFrame], second: &[SectionFrame]) -> Result<bool> {
     let (Some(a0), Some(a1), Some(b0), Some(b1)) =
         (first.first(), first.last(), second.first(), second.last())
     else {
         return Ok(false);
     };
-    let at = |f: &SectionFrame| [f.p.x, f.p.y, f.p.z];
-    let apart = |f: &SectionFrame, g: &SectionFrame| {
-        crate::measure::point_distance(at(f), at(g)).map(|d| d.value)
-    };
-    Ok(apart(a0, b1)? < apart(a0, b0)? && apart(a1, b0)? < apart(a1, b1)?)
+    match open_section_turns(k, &[[a0.p, a1.p], [b0.p, b1.p]]) {
+        Ok(turns) => Ok(turns.get(1).copied().unwrap_or(false)),
+        Err(SolidError::Unsupported { .. }) => Ok(false),
+        Err(e) => Err(status(e)),
+    }
 }
 
 /// The seam `blend` makes with each side's sheet: the blend and copies of the sheets in one body,
@@ -222,7 +226,7 @@ fn seams(
     let [from, to] = sides;
     let all = crate::stitch::gather(&[blend, from.body, to.body])?;
     let (sewn, _) = crate::stitch::stitch(all, how.stitch_tolerance)?;
-    let order = native_order(&sewn);
+    let order = sewn.own_order();
     let mut out = Vec::with_capacity(2);
     for middle in middles {
         let Some((edge, _)) = nearest_edge(&sewn, &order, middle)? else {
@@ -248,18 +252,6 @@ fn seams(
         out.push(seam);
     }
     <[SeamReport; 2]>::try_from(out).map_err(|_| Error::Exception)
-}
-
-/// The record order of `body` that is its own lists (faces, edges and vertices as the kernel
-/// holds them).
-fn native_order(body: &Body) -> Order {
-    let g = body.lock();
-    Order {
-        split_edges: 0,
-        faces: g.face_list().to_vec(),
-        edges: g.edge_list().to_vec(),
-        vertices: g.vertex_list().to_vec(),
-    }
 }
 
 /// The edge of `body` (by its index in `order`) nearest `p`, with how far it is (the kernel's
@@ -372,9 +364,9 @@ pub fn fillet_sheets(a: &Body, b: &Body, how: &FilletSheets) -> Result<Fillet> {
     if !valid {
         return Err(Error::Argument);
     }
-    let (a_order, b_order) = (native_order(a), native_order(b));
+    let (a_order, b_order) = (a.own_order(), b.own_order());
     let (sewn, _) = crate::stitch::stitch(crate::stitch::gather(&[a, b])?, how.tolerance)?;
-    let order = native_order(&sewn);
+    let order = sewn.own_order();
     // the edges the sheets share once sewn: each runs along an edge of both
     let mut shared = Vec::new();
     for i in 0..order.edges.len() {
@@ -393,7 +385,7 @@ pub fn fillet_sheets(a: &Body, b: &Body, how: &FilletSheets) -> Result<Fillet> {
     }
     let sizes = vec![size; shared.len()];
     let blended = crate::blend::blend(&sewn, kind, &shared, &sizes, &[], crate::Corners::Filled)?;
-    let rounded = native_order(&sewn);
+    let rounded = sewn.own_order();
     // The fillet's faces are the ones the kernel's blend made. Every other face is a sheet's,
     // cut back: the first's where a point inside it lies on the first sheet, else the
     // second's (the blend makes the faces it trims anew, so a face's id does not say which).
@@ -435,7 +427,7 @@ pub fn fillet_sheets(a: &Body, b: &Body, how: &FilletSheets) -> Result<Fillet> {
         None
     };
     // the seams: the fillet's edges that are edges between two faces of the rounded body
-    let fillet_order = native_order(&fillet);
+    let fillet_order = fillet.own_order();
     let mut seams = Vec::new();
     for i in 0..fillet_order.edges.len() {
         let middle = fillet.edge_middle(&fillet_order, i)?;
@@ -525,7 +517,7 @@ pub fn fillet_crossing(a: &Body, b: &Body, how: &FilletCrossing) -> Result<Fille
         return Err(Error::Argument);
     }
     for sheet in [a, b] {
-        if native_order(sheet).faces.len() != 1 {
+        if sheet.own_order().faces.len() != 1 {
             return Err(Error::Unsupported(
                 "a fillet between crossing sheets takes sheets of one face each",
             ));
@@ -545,7 +537,7 @@ pub fn fillet_crossing(a: &Body, b: &Body, how: &FilletCrossing) -> Result<Fille
 /// [`Error::Unsupported`] for a sheet `other` does not cut in two, or a piece its side does not
 /// decide; those of the face removal.
 fn half(cut: &Body, other: &Body, side: SheetSide, tol: f64) -> Result<Body> {
-    let order = native_order(cut);
+    let order = cut.own_order();
     if order.faces.len() < 2 {
         return Err(Error::Unsupported(
             "the sheets do not cross: a fillet between sheets that stand apart is not built",

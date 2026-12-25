@@ -170,6 +170,7 @@ impl TabThemeState {
         let mut view = if environment.viewport.is_none() { tokens } else { target.view };
         view.viewport_top = tokens.viewport_top;
         view.viewport_bottom = tokens.viewport_bottom;
+        view.viewport_middle = tokens.viewport_middle;
         let tab_surfaces = self.prepared.as_ref().is_some_and(|p| p.enabled && !p.file.tabs.is_empty());
         (PublishedTab { environment, tokens, view, tab_surfaces }, target.accent, self.fade.is_some())
     }
@@ -464,7 +465,7 @@ mod tests {
         assert_eq!(publish().0.tokens.axis_x, before.with_vision(true, ColorVision::Tritan).axis_x);
         set_viewport_dark(Some(false));
         assert_eq!(publish().0.tokens.viewport_top, Tokens::light().viewport_top);
-        set_viewport_background(Some([3, 7, 11]));
+        set_viewport_background(Some(solidcraft_theme::ViewBackground::flat([3, 7, 11])));
         assert_eq!(publish().0.tokens.viewport_top, Color32::from_rgb(3, 7, 11));
         set_viewport_background(None);
         set_viewport_dark(None);
@@ -485,7 +486,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
                 publish_tab("SKETCH", false, false, ui.ctx());
                 let t = Tokens::get();
-                solidcraft_viewport_egui::paint_background(ui.painter(), ui.max_rect(), t.viewport_top, t.viewport_bottom);
+                solidcraft_viewport_egui::paint_background(ui.painter(), ui.max_rect(), t.viewport_top, t.viewport_middle, t.viewport_bottom);
             });
             let colors: Vec<_> = out
                 .shapes
@@ -613,5 +614,64 @@ mod tests {
             publish("SKETCH", 2.1);
             assert_eq!(ctx.global_style().visuals, before, "restoring a no-option theme must release the surface fills");
         }
+    }
+
+    /// Every built-in theme's accent option (its own, or the app's default): every swatch and the Custom corners keep
+    /// text on the accent and on its soft tint at 4.5:1 and the accent itself at 3:1 on the panel; tab accents stay.
+    #[test]
+    fn every_accent_a_theme_offers_stays_readable() {
+        use crate::theme_accent::AccentSwatch;
+        use crate::theme_files::OptionValue;
+        crate::workspace::install_tabs();
+        let mut files: Vec<crate::theme_files::ThemeFile> = crate::theme_files::builtin().to_vec();
+        files.extend(["dark", "light"].into_iter().filter_map(|id| crate::theme_files::mode_file(id).cloned()));
+        let mut checked = 0;
+        for file in &files {
+            let Some(spec) = crate::theme_files::accent_spec(file) else {
+                assert!(file.accent_off, "{}: no accent option without an opt-out", file.id);
+                continue;
+            };
+            let dark = file.base.is_dark();
+            let base = crate::theme_files::resolve_with(file, &BTreeMap::new());
+            let (text_floor, mark_floor) = spec.floors();
+            let mut values: Vec<OptionValue> = (0..spec.swatch_list().len()).map(|i| OptionValue::Num(i as f32)).collect();
+            if let Some(limits) = spec.custom_limits(dark) {
+                for hue in (0..360).step_by(30) {
+                    for vividness in [limits.vividness.0, limits.vividness.1] {
+                        values.push(OptionValue::Accent { hue: hue as f32, vividness });
+                    }
+                }
+            }
+            for value in values {
+                let saved = BTreeMap::from([("accent".to_string(), value.clone())]);
+                let t = crate::theme_files::resolve_with(file, &saved);
+                let name = format!("{} {value:?}", file.id);
+                let own = matches!(value, OptionValue::Num(0.0)) && matches!(spec.swatch_list().first(), Some(AccentSwatch::Plain(c)) if c == "own");
+                if own {
+                    assert_eq!(t, base, "{name}: the theme's own accent changes nothing");
+                    continue;
+                }
+                let ink = contrast_ratio(t.selected_ink, t.accent_soft);
+                assert!(ink >= text_floor.min(4.5), "{name}: selected ink {ink:.2}:1 on the soft tint");
+                let on = contrast_ratio(t.on_accent, t.accent);
+                assert!(on >= text_floor.min(4.5), "{name}: ink on the accent {on:.2}:1");
+                let mark = contrast_ratio(t.accent, t.panel.to_opaque());
+                assert!(mark >= 1.5_f64.max(mark_floor.min(3.0)), "{name}: accent on the panel {mark:.2}:1");
+                for tab in ["SKETCH", "SURFACE", "SHEET METAL"] {
+                    assert_eq!(
+                        crate::workspace::tab_accent(&t, tab).color,
+                        crate::workspace::tab_accent(&base, tab).color,
+                        "{name}: {tab} keeps its own accent"
+                    );
+                }
+                assert_eq!(
+                    (t.error, t.warning, t.axis_x, t.axis_y, t.axis_z),
+                    (base.error, base.warning, base.axis_x, base.axis_y, base.axis_z),
+                    "{name}: meaning colours are untouched"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 40, "the sweep ran ({checked} choices)");
     }
 }

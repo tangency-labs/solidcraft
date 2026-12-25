@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::expr::Expr;
 use solidcraft_doc::{FeatureKind, PlaneRef, end_cap};
 use solidcraft_geom::PlaneGeom;
-use solidcraft_kernel::{ParallelTurnError, parallel_turn};
+use solidcraft_kernel::{ParallelTurnError, turn_to_parallel};
 
 const CONTRACT: TypedContract<RotateMemberParams> = TypedContract::new();
 
@@ -20,11 +20,11 @@ pub static COMMANDS: &[CommandSpec] =
         .at("WELDMENTS", "MODIFY")
         .icon("rotate_member")
         .enabled(not_in_sketch)
-        .params("face: {face:[x,y,z],body,index,path?} a face of the frame member to turn, picked in world mm; angle: the angle the member is turned to about its own line, counter-clockwise looking back from the line's end (an angle or a parameter expression; 0 = as the Frame Member laid it, turned about the profile's centre). Adds a step after the Frame Member. parallel_to?: a straight edge, a sketch line ({sketch, curve}) or an axis: the angle is worked out once so the picked flat side ends up parallel to it (the nearest turn, within a quarter turn of the member's current one), and only that angle is stored, not the line; it wins over `angle` when both are given. Common name field supported.")];
+        .params(concat!("face: {face:[x,y,z],body,index,path?} a face of the frame member to turn, picked in world mm; angle: the angle the member is turned to about its own line, counter-clockwise looking back from the line's end (an angle or a parameter expression; 0 = as the Frame Member laid it, turned about the profile's centre). Adds a step after the Frame Member. parallel_to?: a straight edge, a sketch line ({sketch, curve}) or an axis: the angle is worked out once so the picked flat side ends up parallel to it (the nearest turn, within a quarter turn of the member's current one), and only that angle is stored, not the line; it wins over `angle` when both are given", feature_common_doc!()))];
 
 fn rotate_member_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "frame.rotate_member";
-    let args: RotateMemberParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: RotateMemberParams = crate::schema::read(cmd, p)?;
     let allowed = CONTRACT.allowed_keys();
     if let Some(key) = p.as_object().and_then(|object| object.keys().find(|key| !allowed.contains(key.as_str()))) {
         return Err(bad(cmd, format!("unknown parameter `{key}`")));
@@ -79,8 +79,8 @@ fn parallel_angle(s: &Session, plane: &PlaneRef, member: &end_cap::Member, targe
     let axis = end_cap::member_axis(&s.doc, &s.model.state(), member).map_err(|_| bad(cmd, "Select a face of a frame member"))?;
     let PlaneRef::Face { plane: picked, .. } = plane else { return Err(bad(cmd, "Select a face of a frame member")) };
     let normal = picked.normal();
-    let v = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
-    let delta = parallel_turn(v(axis), v(normal), v(line)).map_err(|e| match e {
+    let v = |v: cad_values::Vec3| [v.x, v.y, v.z];
+    let delta = turn_to_parallel(v(axis), v(normal), v(line)).map_err(|e| match e {
         ParallelTurnError::NotASide => bad(cmd, "The member's face must be a flat side"),
         ParallelTurnError::NotALine => line_err(),
         ParallelTurnError::AlongAxis => bad(cmd, "That line runs along the member: its sides are already parallel to it"),

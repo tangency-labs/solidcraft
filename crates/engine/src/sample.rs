@@ -51,11 +51,14 @@ pub fn samples() -> Vec<Sample> {
     ]
 }
 
+/// The base's two corners by the hem are cut back 8 along the side flanges and 6 along the hem, so
+/// that the hem ends clear of their bends, which start 4 mm (radius and thickness) from the edge.
 fn bracket() -> Value {
+    let base = [[8, 0], [120, 0], [120, 60], [8, 60], [8, 54], [0, 54], [0, 6], [8, 6]];
     json!({"commands": [
         {"command": "sheet.manage_rules", "params": {"name": "Steel 2mm", "thickness": "2 mm", "bend_radius": "Thickness", "active": true}},
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Base"}},
-        {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [120, 60]}},
+        {"command": "sketch.line", "params": {"points": base, "closed": true}},
         {"command": "sketch.finish", "params": {}},
         {"command": "sheet.flange", "params": {"sketch": "Base"}},
         {"command": "sheet.flange", "params": {"edges": [[60, 0, 2], [60, 60, 2]], "height": 30}},
@@ -141,6 +144,118 @@ fn vents() -> Value {
 mod tests {
     use solidcraft_geom::MeshGeom;
 
+    /// Refs #11296: an open line becomes a sheet, then a solid by extruding its face.
+    #[test]
+    fn line_surface_face_extrudes_to_a_solid() {
+        let mut session = crate::Session::default();
+        session
+            .run_script(&serde_json::json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": "XY"}},
+                {"command": "sketch.line", "params": {"points": [[0, 0], [20, 0]]}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "surface.extrude", "params": {"curves": ["l1"], "distance": 10}},
+                {"command": "solid.extrude", "params": {"face": [10, 0, 5], "face_body": "Body1", "distance": -11, "operation": "join"}}
+            ]}))
+            .unwrap();
+        let measured = session.execute("inspect.measure", &serde_json::json!({})).unwrap();
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["closed"], true);
+        // Rectangular prism: line length 20 × surface height 10 × extrusion depth 11.
+        assert!((bodies[0]["volume_mm3"].as_f64().unwrap() - 2200.0).abs() < 1e-6);
+    }
+
+    /// Refs #11389: split the flange with its own annular face, rather than a plane.
+    #[test]
+    fn flange_splits_at_its_own_ten_mm_face() {
+        let mut session = crate::Session::default();
+        session.run_script(&super::flange()).unwrap();
+        session
+            .execute(
+                "solid.split_body",
+                &serde_json::json!({
+                    "body": "Flange", "tool": {"body": "Flange", "point": [30, 0, 10]}
+                }),
+            )
+            .unwrap();
+        let measured = session.execute("inspect.measure", &serde_json::json!({})).unwrap();
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let mut volumes: Vec<f64> = bodies
+            .iter()
+            .map(|body| {
+                assert_eq!(body["closed"], true);
+                body["volume_mm3"].as_f64().unwrap()
+            })
+            .collect();
+        volumes.sort_by(f64::total_cmp);
+        // Hub annulus (r22, bore r12) × 16; flange annulus (r50, bore r12)
+        // × 10, less six r4.5 through-holes. The split conserves both pieces.
+        let pi = std::f64::consts::PI;
+        let expected = [pi * (22.0 * 22.0 - 12.0 * 12.0) * 16.0, pi * (50.0 * 50.0 - 12.0 * 12.0 - 6.0 * 4.5 * 4.5) * 10.0];
+        for (actual, expected) in volumes.iter().zip(expected) {
+            assert!((actual - expected).abs() < 0.01, "{actual} vs {expected}");
+        }
+    }
+
+    /// Refs #11487: replay the reported pick on the assembled hinge, including its placement.
+    #[test]
+    fn hinge_chamfer_accepts_the_reported_edge_pick() {
+        let mut session = crate::Session::default();
+        session.run_script(&super::hinge()).unwrap();
+        session
+            .execute(
+                "solid.chamfer",
+                &serde_json::json!({
+                    "edges": [[20, 0, 3]], "distance": "1 mm"
+                }),
+            )
+            .unwrap();
+        let measured = session.execute("inspect.measure", &serde_json::json!({})).unwrap();
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies.iter().all(|body| body["closed"] == true));
+        // The 40 × 30 × 3 leaf loses a triangular prism: 40 × 1 × 1 / 2.
+        let leaf = bodies.iter().find(|body| body["name"] == "Body1").unwrap();
+        assert!((leaf["volume_mm3"].as_f64().unwrap() - 3580.0).abs() < 1e-6);
+    }
+
+    // Refs #2686: restoring a face extrusion after suppressing its earlier fillet.
+    #[test]
+    fn vent_top_extrusion_survives_fillet_suppression_and_restore() {
+        let mut session = crate::Session::default();
+        session.run_script(&super::vents()).unwrap();
+        session
+            .execute(
+                "solid.extrude",
+                &serde_json::json!({
+                    "face": [60, 40, 4], "distance": 12, "operation": "join", "name": "Top"
+                }),
+            )
+            .unwrap();
+        // (120*80 - 18*6*14)*16; four R8 corner cutouts span that same height.
+        let square = 129408.0;
+        let rounded = square - (4.0 - std::f64::consts::PI) * cad_geom::det::powi(8.0_f64, 2) * 16.0;
+        for (feature, suppressed, expected) in
+            [("Top", true, None), ("Fillet1", true, None), ("Top", false, Some(square)), ("Fillet1", false, Some(rounded))]
+        {
+            session
+                .execute(
+                    "timeline.suppress",
+                    &serde_json::json!({
+                        "feature": feature, "suppressed": suppressed
+                    }),
+                )
+                .unwrap();
+            if let Some(expected) = expected {
+                let state = session.model.state();
+                assert_eq!(state.bodies.len(), 1);
+                let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+                assert!((volume - expected).abs() < 0.01, "{feature}: {volume} vs {expected}");
+            }
+        }
+    }
+
     #[test]
     fn plate_boss_and_bore_planes_follow_thickness_without_weak_face_references() {
         let mut session = crate::Session::default();
@@ -166,17 +281,17 @@ mod tests {
         let world = session.world_state().unwrap();
         let plate = world.body("Plate").unwrap().mesh();
         assert!((plate.bounds().max.z - 26.).abs() < 1e-6);
-        assert!(plate.contains(solidcore_record::Vec3::new(5., 25., 10.)));
-        assert!(plate.contains(solidcore_record::Vec3::new(40., 35., 24.)));
-        assert!(!plate.contains(solidcore_record::Vec3::new(40., 25., 24.)));
-        assert!(!plate.contains(solidcore_record::Vec3::new(40., 25., 2.)));
-        assert!(plate.contains(solidcore_record::Vec3::new(40., 35., 2.)));
+        assert!(plate.contains(solidcraft_kernel::api::record::Vec3::new(5., 25., 10.)));
+        assert!(plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 35., 24.)));
+        assert!(!plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 25., 24.)));
+        assert!(!plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 25., 2.)));
+        assert!(plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 35., 2.)));
         let reopened = crate::Session::new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
         assert!((reopened.model.state().sketch(bore).unwrap().plane.origin.z - 26.).abs() < 1e-6);
         let reopened_world = reopened.world_state().unwrap();
         let reopened_plate = reopened_world.body("Plate").unwrap().mesh();
-        assert!(!reopened_plate.contains(solidcore_record::Vec3::new(40., 25., 2.)));
-        assert!(reopened_plate.contains(solidcore_record::Vec3::new(40., 35., 2.)));
+        assert!(!reopened_plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 25., 2.)));
+        assert!(reopened_plate.contains(solidcraft_kernel::api::record::Vec3::new(40., 35., 2.)));
     }
 
     /// Every built-in sample builds without a failing feature or joint, and without a panic on
@@ -214,5 +329,16 @@ mod tests {
         }
         std::panic::set_hook(prev);
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// The bracket's hem used to run on beside the bends of both side flanges (#36248).
+    #[test]
+    fn the_sheet_metal_bracket_opens_without_a_warning() {
+        let bracket = super::samples().into_iter().find(|s| s.name == "Sheet Metal Bracket").unwrap();
+        let mut session = crate::Session::default();
+        session.run_script(&(bracket.script)()).unwrap();
+        for r in &session.model.results {
+            assert!(r.error.is_none() && r.warning.is_none(), "{r:?}");
+        }
     }
 }

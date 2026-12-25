@@ -6,13 +6,19 @@
 //! its surface's whole parameter box: a 10 mm square, or a quarter of a cylinder of radius 10 and
 //! height 10.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
-use super::trim::{extend_sheet, untrim_face};
+use super::trim::{extend_sheet_measured, untrim_face};
 use super::{Body, area, counts, make_box, make_cylinder, to_arrays};
 use crate::export::native;
-use crate::trim::Continuation;
-use crate::{BooleanOp, Error};
+use crate::trim::{Continuation, Measure};
+use crate::{BooleanOp, Error, Result};
+
+/// The sheet extended all along its edge, the note left out: what `Brep::extend_sheet` asks.
+fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f64, how: Continuation) -> Result<Body> {
+    extend_sheet_measured(sheet, point, tol, distance, how, Measure::AllAlong).map(|(b, _)| b)
+}
 
 const TOL: f64 = 0.01;
 /// A point on the top face, away from the hole.
@@ -300,8 +306,23 @@ fn a_sub_resolution_extension_is_not_reported_as_a_changed_sheet() {
     let sheet = Sheet::Square.core();
     let was = native(&to_arrays(&sheet).unwrap()).unwrap().0;
     for how in [Continuation::Natural, Continuation::Tangent, Continuation::Curvature] {
-        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NotExact));
+        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NoEffect));
         assert_eq!(native(&to_arrays(&sheet).unwrap()).unwrap().0, was);
+    }
+}
+
+/// The quarter cylinder continued round its axis past its full turn (the rest of the turn is
+/// 15 pi = 47.12 long, short of 50): too far, carried with the kernel's reason and the longest
+/// distance that works when it names one (never past the rest of the turn), not folded into
+/// `NotExact` (#32273: a search for a length shortens it).
+#[test]
+fn an_extension_past_a_full_turn_is_too_far_with_its_reason() {
+    use solidcore_ops::extend::ExtendRefusal;
+    match extend_sheet(&Sheet::QuarterCylinder.core(), [10.0, 0.0, 5.0], TOL, 50.0, Continuation::Natural) {
+        Err(Error::ExtendTooFar { why: ExtendRefusal::OverATurn, largest }) => {
+            assert!(largest.is_none_or(|l| l > 0.0 && l <= 15.0 * PI * (1.0 + 1e-9)), "{largest:?}");
+        }
+        other => panic!("{:?}", other.err()),
     }
 }
 
@@ -317,7 +338,87 @@ fn hostile_extend_arguments_are_refused() {
         assert_eq!(extend_sheet(&s, p, TOL, t, Continuation::Natural).err(), Some(Error::Argument), "distance {t}");
     }
     let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
-    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unsupported));
-    // A face that is not its surface's whole box: a square with a hole.
-    assert_eq!(extend_sheet(&holed_sheet(), [20.0, 5.0, 0.0], TOL, 5.0, Continuation::Natural).err(), Some(Error::Unsupported));
+    // solidcore-ops' reason is carried, not dropped (#30989)
+    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unported("plane faces that do not merge into one")));
+}
+
+/// A plane face that is not its plane's whole box, a 20 mm square with a 3 mm hole, grows its trim
+/// within the plane: the edge through (20, 5) moves 5 mm out, the hole is kept, so the area is
+/// 25 x 20 less the hole.
+#[test]
+fn a_holed_plane_sheet_grows_its_trim() {
+    let grown = extend_sheet(&holed_sheet(), [20.0, 5.0, 0.0], TOL, 5.0, Continuation::Natural).unwrap();
+    let want = 25.0 * 20.0 - PI * 9.0;
+    let got = area(&grown, 1e-8).unwrap();
+    assert!(rel(got, want) < 1e-6, "area {got}, {want}");
+    assert_eq!(counts(&grown).unwrap()[0], 1);
+}
+
+/// Every face of a box and of a holed plate yields an interior point on its boundary, strictly
+/// inside its face span (for the box, one distinct point on each of the six faces), and a stopped
+/// token still gets the same answer.
+#[test]
+fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
+    let b = make_box([1.0, -2.0, 3.0], [10.0, 20.0, 30.0]).unwrap();
+    assert_eq!(counts(&b).unwrap(), [6, 12, 8]);
+    let pts = super::trim::face_points(&b).unwrap();
+    assert_eq!(pts.len(), 6);
+    let lo = [1.0, -2.0, 3.0];
+    let hi = [11.0, 18.0, 33.0];
+    let mut sides = std::collections::BTreeSet::new();
+    for &p in &pts {
+        assert!(p.iter().all(|x| x.is_finite()), "{p:?}");
+        assert_eq!(super::classify_point(&b, p).unwrap(), crate::measure::PointClass::OnBoundary, "{p:?}");
+        let mut on = None;
+        for axis in 0..3 {
+            assert!(p[axis] >= lo[axis] - 1e-9 && p[axis] <= hi[axis] + 1e-9, "{p:?}");
+            if (p[axis] - lo[axis]).abs() < 1e-9 {
+                assert!(on.replace((axis, false)).is_none(), "edge/corner {p:?}");
+            } else if (p[axis] - hi[axis]).abs() < 1e-9 {
+                assert!(on.replace((axis, true)).is_none(), "edge/corner {p:?}");
+            } else {
+                assert!(p[axis] > lo[axis] + 1e-6 && p[axis] < hi[axis] - 1e-6, "too close to edge: {p:?}");
+            }
+        }
+        assert!(sides.insert(on.expect("point must lie on a box face")), "duplicate face {p:?}");
+    }
+    assert_eq!(sides.len(), 6);
+
+    let stop = crate::stop::Stop::new();
+    stop.stop();
+    assert_eq!(stop.within(|| super::trim::face_points(&b)).unwrap(), pts);
+
+    let p = plate();
+    assert_eq!(counts(&p).unwrap(), [7, 15, 10]);
+    let plate_pts = super::trim::face_points(&p).unwrap();
+    assert_eq!(plate_pts.len(), 7);
+    let mut plate_faces = std::collections::BTreeSet::new();
+    for &pt in &plate_pts {
+        assert!(pt.iter().all(|x| x.is_finite()), "{pt:?}");
+        assert_eq!(super::classify_point(&p, pt).unwrap(), crate::measure::PointClass::OnBoundary, "{pt:?}");
+        let [x, y, z] = pt;
+        let r = (x - 10.0).det_hypot(y - 10.0);
+        let in_x = x > 1e-6 && x < 20.0 - 1e-6;
+        let in_y = y > 1e-6 && y < 20.0 - 1e-6;
+        let in_z = z > 1e-6 && z < 5.0 - 1e-6;
+        let tag = if x.abs() < 1e-6 && in_y && in_z {
+            0
+        } else if (x - 20.0).abs() < 1e-6 && in_y && in_z {
+            1
+        } else if y.abs() < 1e-6 && in_x && in_z {
+            2
+        } else if (y - 20.0).abs() < 1e-6 && in_x && in_z {
+            3
+        } else if z.abs() < 1e-6 && in_x && in_y && r > 3.0 + 1e-6 {
+            4
+        } else if (z - 5.0).abs() < 1e-6 && in_x && in_y && r > 3.0 + 1e-6 {
+            5
+        } else if (r - 3.0).abs() < 1e-6 && in_z {
+            6
+        } else {
+            panic!("point {pt:?} not strictly inside any face of the holed plate");
+        };
+        assert!(plate_faces.insert(tag), "duplicate plate face {tag}: {pt:?}");
+    }
+    assert_eq!(plate_faces.len(), 7);
 }

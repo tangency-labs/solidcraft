@@ -21,8 +21,11 @@ use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, PI};
-use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+use solidcore::primitive::api_primitives::{
+    create_box, create_cone, create_cylinder, create_sphere,
+};
 use solidcore::primitive::api_surface_ops::create_offset_surface;
 use solidcore::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
 use solidcore::surface::procedural_blend::exact::ExactClass;
@@ -102,11 +105,11 @@ fn ball_and_peg_round_volume() -> f64 {
     // int rho (zc - sqrt(1 - (rho - 3)^2)) drho, u = rho - 3
     let arc = |u: f64| {
         let w = 1.0 - u * u;
-        -(w * w.sqrt()) / 3.0 + 3.0 * (u * w.sqrt() + u.asin()) / 2.0
+        -(w * w.sqrt()) / 3.0 + 3.0 * (u * w.sqrt() + det::asin(u)) / 2.0
     };
     let ball_part = zc * (2.5f64 * 2.5 - 2.0 * 2.0) / 2.0 - (arc(-0.5) - arc(-1.0));
     // int rho sqrt(25 - rho^2) drho
-    let sphere = |rho: f64| -(25.0 - rho * rho).powf(1.5) / 3.0;
+    let sphere = |rho: f64| -det::powf(25.0 - rho * rho, 1.5) / 3.0;
     let sphere_part = sphere(2.5) - sphere(2.0);
     2.0 * PI * (ball_part - sphere_part)
 }
@@ -136,7 +139,7 @@ fn revolved_off_spine(k: &Kernel, b: &Brep) -> f64 {
                     .evaluate_point(k, solidcore::geom::vector2d::Point2::new(u, v))
                     .unwrap();
                 let rho = (p.x * p.x + p.y * p.y).sqrt();
-                let off = ((rho - 3.0).powi(2) + (p.z - zc).powi(2)).sqrt() - 1.0;
+                let off = (det::powi(rho - 3.0, 2) + det::powi(p.z - zc, 2)).sqrt() - 1.0;
                 worst = worst.max(off.abs());
             }
         }
@@ -326,26 +329,40 @@ fn assert_records_round_trip(k: &Kernel, b: &Brep) -> usize {
     n
 }
 
-/// `a` and `b` evaluate alike over a 9 x 9 grid of `a`'s natural domain, to the rounding of
-/// the part (64 ulps of its size, 25).
+/// `a` and `b` evaluate alike over a 9 x 9 grid of `a`'s natural domain, to 64 ulps of the
+/// larger point, and at least of a 25 mm part.
 fn assert_same_points(
     k: &Kernel,
     a: &solidcore::surface::surface::Surface,
     b: &solidcore::surface::surface::Surface,
     what: &str,
 ) {
+    assert_points_within(k, a, b, 0.0, what);
+}
+
+/// As [`assert_same_points`], and also within `allow` millimetres. A short sweep's
+/// trigonometric point can sit about `R ε / θ²` off the original, which is past 64 ulps.
+fn assert_points_within(
+    k: &Kernel,
+    a: &solidcore::surface::surface::Surface,
+    b: &solidcore::surface::surface::Surface,
+    allow: f64,
+    what: &str,
+) {
     let d = a.natural_uv_domain_with_nurb(k).unwrap();
-    let tol = 64.0 * f64::EPSILON * 25.0;
     for i in 0..=8 {
         for j in 0..=8 {
             let uv = solidcore::geom::vector2d::Point2::new(
                 d.min().x + (d.max().x - d.min().x) * f64::from(i) / 8.0,
                 d.min().y + (d.max().y - d.min().y) * f64::from(j) / 8.0,
             );
-            let off =
-                (a.evaluate_point(k, uv).unwrap() - b.evaluate_point(k, uv).unwrap()).length();
+            let pa = a.evaluate_point(k, uv).unwrap();
+            let pb = b.evaluate_point(k, uv).unwrap();
+            let size = pa.length().max(pb.length()).max(25.0);
+            let off = (pa - pb).length();
+            let bound = (64.0 * f64::EPSILON * size).max(allow);
             assert!(
-                off <= tol,
+                off <= bound,
                 "{what} rebuilt from its record is {off:e} off at {uv:?}"
             );
         }
@@ -434,6 +451,35 @@ fn a_moved_exact_round_is_certified_again() {
             }
         }
         assert!(exact_rebuild(&k, &off).is_err());
+    }
+}
+
+/// T-4533: with "Certify geometry" off, an exact round is still proved where it is built
+/// (`ExactRound::recertify`), so a net off its class's surface is refused as it is with the
+/// setting on. Taken unproved, such a round was kept with a bound of 0 and no unchecked mark, and
+/// the first reader that certifies refused the whole body ("the definition of face N does not
+/// certify its net within 0"), so a fillet that built in 0.53 failed in 0.54.
+#[test]
+fn an_exact_round_off_its_surface_is_refused_with_certify_geometry_off() {
+    let (mut k, b) = plate_and_boss_body(true);
+    k.certify_geometry = false;
+    let rounds = exact_rounds(&b);
+    assert!(!rounds.is_empty(), "the plate and boss has no exact round");
+    for (f, class) in rounds {
+        let s = face::surface(&b, f).unwrap().unwrap();
+        // a support moved apart from the net, as `a_moved_exact_round_is_certified_again` moves it
+        let mut off = exact_to_record(&k, s).unwrap();
+        if let SupportRecord::Nurbs { form, .. } = &mut off.supports[0] {
+            for p in &mut form.points {
+                for x in p.iter_mut() {
+                    *x += 1e-3;
+                }
+            }
+        }
+        assert!(
+            exact_rebuild(&k, &off).is_err(),
+            "a {class:?} round off its surface was taken unproved with Certify Geometry off"
+        );
     }
 }
 
@@ -649,7 +695,7 @@ fn short_rib_rounded(sweep: f64) -> (Kernel, Brep, f64, [usize; 3]) {
     let turn = -sweep.to_radians() / 2.0;
     let rib: Vec<Vec3> = SHORT_RIB
         .iter()
-        .map(|p| Vec3::new(p[0], p[1] * turn.cos(), p[1] * turn.sin()))
+        .map(|p| Vec3::new(p[0], p[1] * det::cos(turn), p[1] * det::sin(turn)))
         .collect();
     let mut k = Kernel {
         fixes: solidcore::kernel::UpstreamFixes::all(),
@@ -694,32 +740,33 @@ const SHORT_RIB: [[f64; 2]; 3] = [
 /// feet and the ball's centre, less the ball's sector between the feet, by Pappus.
 fn short_rib_round_per_radian() -> f64 {
     let unit = |d: [f64; 2]| {
-        let l = d[0].hypot(d[1]);
+        let l = det::hypot(d[0], d[1]);
         [d[0] / l, d[1] / l]
     };
     let c = SHORT_RIB[0];
     let back = unit([-1.0, -0.25]);
     let up = unit([SHORT_RIB[1][0] - c[0], SHORT_RIB[1][1] - c[1]]);
-    let phi = (back[0] * up[0] + back[1] * up[1]).acos();
-    let t = 1.0 / (phi / 2.0).tan();
+    let phi = det::acos(back[0] * up[0] + back[1] * up[1]);
+    let t = 1.0 / det::tan(phi / 2.0);
     let b = unit([back[0] + up[0], back[1] + up[1]]);
-    let centre = c[1] + b[1] / (phi / 2.0).sin();
+    let centre = c[1] + b[1] / det::sin(phi / 2.0);
     let foot = |d: [f64; 2]| c[1] + d[1] * t;
     let kite = t;
     let kite_rho = (2.0 * c[1] + foot(back) + foot(up) + 2.0 * centre) / 6.0;
     let half = (PI - phi) / 2.0;
     let sector = half;
-    let sector_rho = centre - b[1] * 2.0 * half.sin() / (3.0 * half);
+    let sector_rho = centre - b[1] * 2.0 * det::sin(half) / (3.0 * half);
     kite * kite_rho - sector * sector_rho
 }
 
 /// #19724, on stabler's construction from #19859: a round between the frustum's cone and a
-/// rib's cone a few degrees wide. The rib's cone is one short arc span, and the cone read off
-/// its form's control rows (`AnalyticSupport::derive`) does not prove that form (`build`:
-/// "a support's analytic kind disagrees with its NURBS form"). The record labelled it a cone
-/// all the same, and reading the round back refused it. A support is now labelled only where
-/// reading derives it back, so the rib's goes as its form and the frustum's keeps its label;
-/// both rounds read back as themselves, Circle rounds of radius 1 certified again.
+/// rib's cone a few degrees wide. The rib is one short rational arc. Rebuilding its centre
+/// from that arc does not meet the evaluation bound, so the record keeps the cone the round
+/// was built on, and a reader uses it only where the form lies on it. Both supports stay
+/// cones, and both rounds read back as Circle rounds of radius 1. Placing the recognised
+/// sweep on that axis leaves the recognised angular zero, so a trigonometric point moves by
+/// about the radius times machine epsilon over the square of the sweep: about 8×10⁻¹² mm at
+/// 1° and radius 30 mm. The round trip is the record and the re-certification.
 #[test]
 fn a_round_on_a_short_rib_s_cone_reads_back_from_its_record() {
     use solidcore::surface::procedural_blend::record::SupportKindRecord;
@@ -748,32 +795,256 @@ fn a_round_on_a_short_rib_s_cone_reads_back_from_its_record() {
             vec![ExactClass::Circle; 2],
             "{sweep} degrees"
         );
-        assert_eq!(assert_records_round_trip(&k, &b), 2, "{sweep} degrees");
+        let mut rounds = 0;
         for (f, _) in exact_rounds(&b) {
             let s = face::surface(&b, f).unwrap().unwrap();
             let round = s.procedural_blend().unwrap().exact().unwrap();
             assert!((round.radius() - 1.0).abs() <= 1e-12, "{}", round.radius());
             let rec = exact_to_record(&k, s).unwrap();
+            let json = serde_json::to_string(&rec).unwrap();
+            let rebuilt = exact_rebuild(&k, &serde_json::from_str(&json).unwrap()).unwrap();
+            assert_eq!(
+                exact_to_record(&k, &rebuilt).unwrap(),
+                rec,
+                "{sweep} degrees"
+            );
+            // R ε / θ² at 1° and radius 30 mm is about 8×10⁻¹² mm. A hundred times that
+            // still rejects a centre a micrometre off.
+            let near = 1e-9;
+            let (round, again) = (
+                s.procedural_blend().unwrap(),
+                rebuilt.procedural_blend().unwrap(),
+            );
+            assert_points_within(&k, s, &rebuilt, near, "the round");
+            for i in 0..2 {
+                assert_points_within(
+                    &k,
+                    round.support(i).unwrap(),
+                    again.support(i).unwrap(),
+                    near,
+                    "a support",
+                );
+            }
+            rounds += 1;
             for (i, support) in rec.supports.iter().enumerate() {
-                let SupportRecord::Nurbs { kind, .. } = support else {
+                let SupportRecord::Nurbs {
+                    kind, revolution, ..
+                } = support
+                else {
                     panic!("{sweep} degrees: support {i} is a blend");
                 };
-                // the frustum's side runs to rho 24 + x / 4; the rib's leaves it
-                let d = support_middle(&k, round.support(i).unwrap());
-                let on_frustum = (d.y.hypot(d.z) - (24.0 + d.x / 4.0)).abs() <= 1e-6;
-                let want = if on_frustum {
-                    SupportKindRecord::Cone
-                } else {
-                    SupportKindRecord::Free
-                };
-                assert_eq!(*kind, want, "{sweep} degrees: support {i} at {d:?}");
+                assert_eq!(
+                    *kind,
+                    SupportKindRecord::Cone,
+                    "{sweep} degrees: support {i}"
+                );
+                assert!(
+                    revolution.is_some(),
+                    "{sweep} degrees: support {i} has no cone"
+                );
+            }
+        }
+        assert_eq!(rounds, 2, "{sweep} degrees");
+    }
+}
+
+/// The r3 boss's r1 concave foot has a circular spine of radius 4. An inward
+/// wall of 3 consumes the cylindrical support, but the foot's ball grows to r4:
+/// its exact parallel surface still exists. At 3.25 the same holds past collapse.
+/// At 2.75 the support survives and the round keeps its definition.
+#[test]
+fn an_analytic_round_offsets_when_its_support_collapses() {
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    let (k, b) = plate_and_boss_body(true);
+    let (f, _) = exact_rounds(&b)
+        .into_iter()
+        .find(|(_, c)| *c == ExactClass::Circle)
+        .unwrap();
+    let s = face::surface(&b, f).unwrap().unwrap();
+    let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+    // The material's outward normal at a concave foot points towards its ball.
+    for wall in [2.75, 3.0, 3.25] {
+        let d = -wall;
+        let off = create_offset_surface(&k, s, d).unwrap();
+        assert_eq!(off.procedural_blend().is_some(), wall < 3.0);
+        for i in 1..8 {
+            for j in 1..8 {
+                let uv = dom.evaluate(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                let e = s.evaluate(&k, uv, 1, 1, EvaluateFlags::default()).unwrap();
+                let n = e[1][0].cross(e[0][1]).unitize().unwrap();
+                let want = e[0][0] + n * d;
+                let got = off.evaluate_point(&k, uv).unwrap();
+                assert!(
+                    got.distance(want) < 1e-11,
+                    "wall {wall}: {got:?} != {want:?}"
+                );
             }
         }
     }
 }
 
-/// A surface's point at the middle of its natural domain.
-fn support_middle(k: &Kernel, s: &solidcore::surface::surface::Surface) -> Point3 {
-    let d = s.natural_uv_domain_with_nurb(k).unwrap();
-    s.evaluate_point(k, d.evaluate(0.5, 0.5)).unwrap()
+// ---- Tickets #8049: a round about a circle is stored as the torus it is ----
+
+/// The round faces of `b` stored as tori (their definition's net labelled one), with the
+/// (major, minor) radii of the revolved arc.
+fn tori(k: &Kernel, b: &Brep) -> Vec<(solidcore::topology::FaceId, f64, f64)> {
+    use solidcore::surface::procedural_blend::convert::face_definition;
+    use solidcore::surface::procedural_blend::exact::circle_round_torus;
+    use solidcore::surface::procedural_blend::record::{ExactNetKindRecord, FaceDefinition};
+    b.faces()
+        .ids()
+        .filter_map(|f| {
+            let s = face::surface(b, f).unwrap()?;
+            match face_definition(k, s).unwrap()? {
+                FaceDefinition::ExactRound(d) if d.net_kind == ExactNetKindRecord::Torus => {
+                    let (_, _, major, minor) = circle_round_torus(s).unwrap().unwrap();
+                    Some((f, major, minor))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The area of the quarter tube of radius `r` about the circle of radius `big`, from the
+/// tube's angle `from` to `to` (measured from the outward radial direction):
+/// `int 2 pi (big + r cos a) r da`.
+fn tube_area(big: f64, r: f64, from: f64, to: f64) -> f64 {
+    2.0 * PI * r * (big * (to - from) + r * (det::sin(to) - det::sin(from)))
+}
+
+#[test]
+fn a_boss_foot_round_is_a_torus_with_its_closed_form_area() {
+    use solidcore::mass::integrator::properties::face_area;
+    let (k, mut b) = plate_and_boss_body(true);
+    // the r1 ball rolls round the r3 boss on the plate's top (z = 4): its centre circle is
+    // rho = 4 at z = 5, so the round is the torus R 4, r 1, its tube from pi (in, on the
+    // boss) to 3 pi / 2 (down, on the plate)
+    let tori = tori(&k, &b);
+    assert_eq!(tori.len(), 1, "the foot's round is a torus");
+    let (f, major, minor) = tori[0];
+    assert!(
+        (major - 4.0).abs() < 1e-12 && (minor - 1.0).abs() < 1e-12,
+        "{major} {minor}"
+    );
+    // it keeps its circle-class definition
+    assert_eq!(
+        exact_rounds(&b)
+            .iter()
+            .find(|(g, _)| *g == f)
+            .map(|(_, c)| *c),
+        Some(ExactClass::Circle)
+    );
+    let area = face_area(&k, &mut b, f, 1e-12).unwrap();
+    let want = tube_area(4.0, 1.0, PI, 1.5 * PI);
+    assert!((area - want).abs() < 1e-9 * want, "{area} != {want}");
+    // the volume is the closed form's (as `the_line_and_circle_rounds_are_their_definitions`)
+    let foot = 2.0 * PI * (3.5 - (PI - 1.0 / 3.0));
+    let expected = 1600.0 + 54.0 * PI + foot - 20.0 * (1.0 - PI / 4.0);
+    let v = volume(&k, &mut b);
+    assert!((v - expected).abs() < 1e-9 * expected, "{v} != {expected}");
+}
+
+/// A 20 x 20 x 4 plate with a hole of radius `hole` through its middle, tilted `tilt_deg`
+/// about x, the hole's rim on the top rounded r1: the plate, its volume before the round and
+/// the round's result.
+fn plate_with_rounded_hole(tilt_deg: f64, hole: f64) -> (Kernel, Brep, f64, solidcore::Result<()>) {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::Vec3;
+    let mut k = Kernel::default();
+    k.fixes.fillet_exact_round_classes = true;
+    let plate = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 4.0).unwrap();
+    let mut drill = create_cylinder(&mut k, Point3::new(0.0, 0.0, -10.0), hole, 20.0).unwrap();
+    let tilt = tilt_deg.to_radians();
+    let pl = Axis2Placement::new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, det::cos(tilt), det::sin(tilt)),
+    );
+    solidcore::topology::brep::p5::transform(&mut k, &mut drill, &pl, None, false).unwrap();
+    let mut b = boolean_difference(&mut k, plate, drill).unwrap();
+    let before = volume(&k, &mut b);
+    let rim = edges_where(&k, &b, |m| {
+        (m.z - 4.0).abs() < 1e-6 && m.x.abs() < 9.0 && m.y.abs() < 9.0
+    });
+    // (one edge, or two where the drill's seam splits a leaning hole's rim)
+    assert!(!rim.is_empty(), "the hole's top rim");
+    let r = fillet_edges(&mut k, &mut b, &rim, 1.0, 1, 1, 1.0);
+    (k, b, before, r)
+}
+
+#[test]
+fn a_hole_rim_round_is_a_torus_with_its_closed_form_area_and_volume() {
+    use solidcore::mass::integrator::properties::face_area;
+    let (k, mut b, before, r) = plate_with_rounded_hole(0.0, 3.0);
+    r.unwrap();
+    // the r1 ball rolls round the r3 hole's rim inside the plate: its centre circle is rho =
+    // 4 at z = 3, the round the torus R 4, r 1, its tube from pi / 2 (up, on the top) to pi
+    // (in, on the hole's wall)
+    let tori = tori(&k, &b);
+    assert_eq!(tori.len(), 1, "the rim's round is a torus");
+    let (f, major, minor) = tori[0];
+    assert!(
+        (major - 4.0).abs() < 1e-12 && (minor - 1.0).abs() < 1e-12,
+        "{major} {minor}"
+    );
+    let area = face_area(&k, &mut b, f, 1e-12).unwrap();
+    let want = tube_area(4.0, 1.0, 0.5 * PI, PI);
+    assert!((area - want).abs() < 1e-9 * want, "{area} != {want}");
+    // Pappus: the spandrel (1 - pi/4) r^2 turned about the axis at its centroid, which is
+    // (5/6 - pi/4) / (1 - pi/4) out from the rim's corner (rho = 3)
+    let spandrel = 1.0 - PI / 4.0;
+    let centroid = 3.0 + (5.0 / 6.0 - PI / 4.0) / spandrel;
+    let removed = 2.0 * PI * centroid * spandrel;
+    let v = volume(&k, &mut b);
+    assert!(
+        (v - (before - removed)).abs() < 1e-9 * v,
+        "{v} != {before} - {removed}"
+    );
+}
+
+#[test]
+fn a_leaning_hole_s_rim_round_is_no_torus() {
+    // the hole leans 20 degrees: its rim on the top is an ellipse, the ball's centre runs on
+    // no circle, and the round is a blend, not a torus
+    let (k, b, _, r) = plate_with_rounded_hole(20.0, 3.0);
+    r.unwrap();
+    assert!(
+        tori(&k, &b).is_empty(),
+        "a leaning hole's rim round is not a torus"
+    );
+}
+
+#[test]
+fn a_cone_foot_round_is_a_torus_with_its_closed_form_area() {
+    use solidcore::mass::integrator::properties::face_area;
+    // a 20 x 20 x 4 plate with a cone from radius 6 at z = 0 to 3 at z = 10 standing on it,
+    // the foot (z = 4) rounded r1: the cone's side is the line rho + 0.3 z = 6, its outward
+    // normal (1, 0.3) / sqrt 1.09 at alpha = atan 0.3 above the radial direction
+    let mut k = Kernel::default();
+    k.fixes.fillet_exact_round_classes = true;
+    let plate = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 4.0).unwrap();
+    let cone = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 6.0, 3.0, 10.0).unwrap();
+    let mut b = boolean_union(&mut k, plate, cone).unwrap();
+    let foot = edges_where(&k, &b, |m| {
+        (m.z - 4.0).abs() < 1e-6 && ((m.x * m.x + m.y * m.y).sqrt() - 4.8).abs() < 1e-6
+    });
+    assert!(!foot.is_empty(), "the cone's foot");
+    fillet_edges(&mut k, &mut b, &foot, 1.0, 1, 1, 1.0).unwrap();
+    // the ball's centre is 1 above the plate (z = 5) and 1 off the side:
+    // (rho + 0.3 * 5 - 6) / sqrt 1.09 = 1, so rho = 4.5 + sqrt 1.09; its tube runs from
+    // pi + alpha (on the cone) to 3 pi / 2 (down, on the plate)
+    let major = 4.5 + 1.09f64.sqrt();
+    let alpha = det::atan(0.3);
+    let tori = tori(&k, &b);
+    assert_eq!(tori.len(), 1, "the foot's round is a torus");
+    let (f, got_major, minor) = tori[0];
+    assert!(
+        (got_major - major).abs() < 1e-12 && (minor - 1.0).abs() < 1e-12,
+        "{got_major} {minor}"
+    );
+    let area = face_area(&k, &mut b, f, 1e-12).unwrap();
+    let want = tube_area(major, 1.0, PI + alpha, 1.5 * PI);
+    assert!((area - want).abs() < 1e-9 * want, "{area} != {want}");
 }

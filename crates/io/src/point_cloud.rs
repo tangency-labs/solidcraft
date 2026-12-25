@@ -4,7 +4,7 @@
 //! semicolons between the values; an ASC file is the same text). A file with more points than asked for is thinned
 //! evenly (every n-th point). The points are kept relative to the first one, in single precision.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::point_cloud::{MAX_COORD, MAX_POINTS};
 
 use crate::{IoError, Result};
@@ -16,7 +16,7 @@ pub const MAX_POINT_CLOUD_BYTES: usize = 1 << 30;
 pub const DEFAULT_MAX_POINTS: usize = 5_000_000;
 /// Is this a point cloud file we read (`.ply`, `.pcd`, `.e57`, `.xyz`, `.pts`, `.asc`, any case)?
 pub fn is_point_cloud_path(path: &str) -> bool {
-    has_extension(path, &["ply", "pcd", "e57", "xyz", "pts", "asc"])
+    crate::formats::target_of(path) == Some(crate::formats::ImportTarget::PointCloud)
 }
 
 /// Is this a PLY file (`.ply`, any case)?
@@ -83,23 +83,18 @@ impl Keep {
 /// whatever its name) whose lengths are `scale` millimetres each, keeping at most `max_points`
 /// points.
 pub fn read_point_cloud(bytes: &[u8], file: &str, scale: f64, max_points: usize) -> Result<CloudFile> {
-    crate::limits::check(crate::limits::Kind::PointCloud, bytes.len() as u64).map_err(IoError::Invalid)?;
-    if !(scale.is_finite() && scale > 0.0 && scale <= 1e6) {
-        return Err(IoError::Invalid("the point cloud's scale must be positive".into()));
-    }
+    crate::formats::read_cloud(bytes, file, &crate::formats::ReadOptions { mm_per_unit: scale, max_points, ..Default::default() })
+}
+
+/// Reads the points of a file, with their properties beside them, keeping at most so many.
+pub(crate) type CloudTable = fn(&[u8], usize) -> Result<crate::ply_complex::PlyCloud>;
+
+/// The cloud of a file whose lengths are `scale` millimetres each, at most `max_points` of it:
+/// its points as `table` reads them, or lines of numbers without one.
+pub(crate) fn read_with(bytes: &[u8], scale: f64, max_points: usize, table: Option<CloudTable>) -> Result<CloudFile> {
     let max = max_points.clamp(1, MAX_POINTS);
     let mut keep = Keep { scale, origin: None, out: CloudFile::default(), colored: false, bad: 0, max };
-    let ply = crate::ply::is_ply(bytes) || (is_ply_path(file) && !bytes.is_empty());
-    // A PLY, PCD or E57 file gives its points with their properties beside them.
-    let table = if ply {
-        Some(crate::ply_complex::read_ply_cloud(bytes, max)?)
-    } else if has_extension(file, &["pcd"]) {
-        Some(crate::pcd::read_pcd_cloud(bytes, max)?)
-    } else if has_extension(file, &["e57"]) {
-        Some(crate::e57::read_e57_cloud(bytes, max)?)
-    } else {
-        None
-    };
+    let table = table.map(|read| read(bytes, max)).transpose()?;
     let stride;
     if let Some(r) = table {
         // Points without a position were left out before thinning: they count as unread.
@@ -165,15 +160,16 @@ fn read_xyz(bytes: &[u8], keep: &mut Keep) -> Result<u64> {
     let text = String::from_utf8_lossy(bytes);
     let text = text.trim_start_matches('\u{feff}');
     // An ESRI grid is an ASC file too, but one of heights in rows: read as points it is nonsense.
-    let first = text.lines().find_map(|line| line.split_whitespace().next());
+    let first = crate::text_lines(text).find_map(|line| line.split_whitespace().next());
     if first.is_some_and(|word| word.eq_ignore_ascii_case("ncols")) {
         return Err(IoError::Invalid("the file is a grid of heights (an ESRI ASCII grid), not a list of points".into()));
     }
     let mut v = Vec::with_capacity(16);
     // Count point rows when the physical lines could exceed the cap. A PTS count line,
     // comments, blank lines and invalid rows are not part of the sampling stride.
-    let stride = if text.lines().nth(keep.max).is_some() {
-        let points = text.lines().filter(|line| numbers(line, &mut v) && v.len() >= 3 && keep.scaled_point([v[0], v[1], v[2]]).is_some()).count();
+    let stride = if crate::text_lines(text).nth(keep.max).is_some() {
+        let points =
+            crate::text_lines(text).filter(|line| numbers(line, &mut v) && v.len() >= 3 && keep.scaled_point([v[0], v[1], v[2]]).is_some()).count();
         points.div_ceil(keep.max).max(1) as u64
     } else {
         1
@@ -182,7 +178,7 @@ fn read_xyz(bytes: &[u8], keep: &mut Keep) -> Result<u64> {
     let mut rgb_at: Option<Option<usize>> = None;
     let mut data = 0u64;
     let mut eligible = 0u64;
-    for line in text.lines() {
+    for line in crate::text_lines(text) {
         if !numbers(line, &mut v) {
             if !line.trim().is_empty() && !line.trim_start().starts_with('#') && !line.trim_start().starts_with("//") {
                 keep.bad += 1;
@@ -406,5 +402,18 @@ mod tests {
         }
         assert!(is_point_cloud_path("x.PLY") && is_point_cloud_path("y.xyz") && is_point_cloud_path("z.pts") && !is_point_cloud_path("w.stl"));
         assert!(is_point_cloud_path("x.PCD") && is_point_cloud_path("y.asc") && is_point_cloud_path("z.E57") && !is_point_cloud_path("w.las"));
+    }
+
+    #[test]
+    fn an_xyz_file_with_carriage_return_line_ends_has_one_point_a_line() {
+        let lf = "0 0 0\n1 0 0\n2 0 0\n3 0 0\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
+            let c = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+            assert_eq!(c.points, [0., 0., 0., 1., 0., 0., 2., 0., 0., 3., 0., 0.], "{text:?}");
+            assert!(c.colors.is_empty() && c.warnings.is_empty(), "{text:?}: {:?}", c.warnings);
+            // The point limit counts the lines too, so the file is thinned evenly.
+            let thinned = read_point_cloud(text.as_bytes(), "a.xyz", 1.0, 2).unwrap();
+            assert_eq!((thinned.source_points, &thinned.points[..]), (4, &[0., 0., 0., 2., 0., 0.][..]), "{text:?}");
+        }
     }
 }

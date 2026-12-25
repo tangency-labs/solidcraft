@@ -7,7 +7,7 @@
 //! face is seen at a grazing angle. Once the view and the model have stood still for
 //! [`crate::viewport::REFINE_STILL_MS`], a job off the window thread casts rays from points
 //! along every edge on the screen toward the viewer, against the exact trimmed faces of the
-//! opaque bodies there ([`solidcraft_engine::geom::hlr::occlusion`]), and makes an edge layer:
+//! opaque bodies there ([`solidcraft_engine::kernel::hlr::occlusion`]), and makes an edge layer:
 //! the visible stretches of those edges (and in Shaded with hidden edges the hidden ones), which
 //! the GPU draws instead of those bodies' lines in the model scene. Any change of the view or
 //! the model drops it at once, so a moving view draws the model's own lines as before.
@@ -19,9 +19,9 @@
 
 use crate::SolveApp;
 use crate::gpu::{EdgeLayer, PaletteIndex, ReplacedLines};
-use solidcore_record::Vec3;
-use solidcraft_engine::geom::hlr::{self, occlusion};
-use solidcraft_engine::geom::prelude::*;
+use cad_values::Vec3;
+use solidcraft_engine::geom::Aabb3;
+use solidcraft_engine::kernel::hlr::{self, occlusion};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -287,7 +287,7 @@ fn snapshot(app: &SolveApp, proj: &crate::viewport::Proj) -> (Vec<JobBody>, std:
         if body.is_mesh() {
             continue;
         }
-        live.insert(std::ptr::from_ref(body.record()) as usize);
+        live.insert(record_key(body));
         let on_screen = match crate::viewport::screen_box(proj, bx, 0.0) {
             Some(r) => r.intersects(proj.rect),
             None => proj.cam.fov > 0.0 && lens.in_front(bx),
@@ -314,6 +314,12 @@ struct Input {
     snapshot_ms: f64,
 }
 
+/// What a body's prepared faces are kept under: where its record is (0 in a build whose kernel
+/// has none, which prepares nothing).
+fn record_key(body: &solidcraft_engine::kernel::Body) -> usize {
+    body.try_record().map_or(0, |r| std::ptr::from_ref(r) as usize)
+}
+
 /// The job: prepare the bodies not prepared yet, then work out the edges on the screen, on as
 /// many threads as the machine has to spare.
 fn run(input: Input, cache: &Mutex<Cache>, cancel: &AtomicBool, progress: &Progress) -> (Option<EdgeLayer>, Stats) {
@@ -322,7 +328,7 @@ fn run(input: Input, cache: &Mutex<Cache>, cancel: &AtomicBool, progress: &Progr
     let stop = || cancel.load(Ordering::Relaxed);
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).max(1));
     // 1. Prepared bodies, by record.
-    let keys: Vec<usize> = input.bodies.iter().map(|b| std::ptr::from_ref(b.body.record()) as usize).collect();
+    let keys: Vec<usize> = input.bodies.iter().map(|b| record_key(&b.body)).collect();
     let mut have: HashMap<usize, Arc<Option<hlr::Prepared>>> = HashMap::new();
     let mut todo: Vec<(usize, &solidcraft_engine::kernel::Body)> = Vec::new();
     if let Ok(c) = cache.lock() {
@@ -351,7 +357,7 @@ fn run(input: Input, cache: &Mutex<Cache>, cancel: &AtomicBool, progress: &Progr
                     let t = crate::now_ms();
                     let options = hlr::Options { trim_samples: TRIM_SAMPLES, lazy: true, ..hlr::Options::default() };
                     let late = || stop() || crate::now_ms() - t > PREPARE_BUDGET_MS;
-                    let p = hlr::prepare_cancellable(body.record(), &options, &late).ok();
+                    let p = body.try_record().ok().and_then(|r| hlr::prepare_cancellable(r, &options, &late).ok());
                     if let Ok(mut m) = made.lock() {
                         m.push((*k, Arc::new(p), crate::now_ms() - t));
                     }
@@ -411,7 +417,7 @@ fn run(input: Input, cache: &Mutex<Cache>, cancel: &AtomicBool, progress: &Progr
         let m = b.place;
         let col = |c: usize| Vec3::new(m[c][0], m[c][1], m[c][2]);
         let placement = hlr::Placement { body: 0, rotation: [col(0), col(1), col(2)], translation: col(3) };
-        if !placement.rigid() {
+        if !hlr::rigid(&placement) {
             stats.refused += 1;
             continue;
         }
@@ -436,9 +442,7 @@ fn run(input: Input, cache: &Mutex<Cache>, cancel: &AtomicBool, progress: &Progr
     let proj = input.proj;
     let lens = crate::display_lod::Lens::new(&proj.cam, input.height_px);
     let toward = -lens.back;
-    let mm_per_px = move |p: Vec3| {
-        if lens.perspective { (p - lens.eye).dot(toward).max(lens.near) / lens.scale } else { 1.0 / lens.scale }
-    };
+    let mm_per_px = |p: Vec3| 1.0 / lens.px_per_mm(&Aabb3 { min: p, max: p });
     let eye = if lens.perspective { occlusion::Eye::At(lens.eye) } else { occlusion::Eye::Along(toward) };
     // Each drawn edge on the screen with its body's place in `drawn`, body by body.
     let items: Vec<(usize, &Draw, usize, usize)> = drawn

@@ -35,6 +35,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
@@ -169,9 +170,10 @@ fn a_round_past_its_side_edge_end_is_cut_by_the_end_face() {
 /// P = (22,0,10), the plane x + z = 32, oblique to the edge. A round of radius r has its rail
 /// on F at z = 12 - r, which meets G's plane at x = 20 + r: past P once r > 2 (at r = 3,
 /// (23,0,9), where the plane square to the edge at the vertex, x = 20, holds (20,0,9), short
-/// of P along the side). The end is cut by G's plane and the start by the left face's plane
-/// x + z = 12, parallel to it 20 apart along x, so the round takes off its straight section
-/// over 20 as on the unsheared block: `r^2 (1 - pi/4) 20`.
+/// of P along the side). For r <= 2 the end stays inside G and takes off `r^2 (1 - pi/4) 20`;
+/// for r > 2 the blend caps at the cross-section plane x = 22 through the concave edge at P
+/// instead of extending G's plane under the lower step z = 10, preserving the undercut sliver
+/// `int_0^{r-2} (r - 2 - u) (r - sqrt(r^2 - u^2)) du` over x in [22, 32 - z], z in [12 - r, 10].
 const SHEARED: [[f64; 2]; 6] = [
     [12.0, 0.0],
     [52.0, 0.0],
@@ -181,12 +183,22 @@ const SHEARED: [[f64; 2]; 6] = [
     [0.0, 12.0],
 ];
 
+fn sheared_oblique_cap_sliver(r: f64, riser_h: f64) -> f64 {
+    if r <= riser_h {
+        return 0.0;
+    }
+    let h = r - riser_h;
+    let s = (r * r - h * h).sqrt();
+    0.5 * r * h * h - h * (0.5 * h * s + 0.5 * r * r * det::asin(h / r))
+        + (r * r * r - s * s * s) / 3.0
+}
+
 #[test]
 fn a_round_past_an_oblique_end_face_is_cut_by_its_plane() {
     // the sheared block's volume: the step's 40 x 10 parallelogram and the 20 x 2 one above
     let block = (40.0 * 10.0 + 20.0 * 2.0) * DEPTH;
     for r in [1.5, 3.0] {
-        let want = block - straight(r);
+        let want = block - straight(r) + sheared_oblique_cap_sliver(r, 2.0);
         match round_top_front_of(&SHEARED, r) {
             Outcome::Built(v) => assert!(
                 (v - want).abs() < 1e-6 * block,
@@ -279,10 +291,10 @@ fn ring_with_wedge(k: &mut Kernel) -> Brep {
     let (t, c) = ([-4.0, 46.0], [-4.0 + 0.5 * s2, 46.0 - 0.5 * s2]);
     let e = [c[0] - 0.5, c[1]];
     let turn = (225.0_f64 + 17.0).to_radians();
-    let r = [4.0 * turn.cos(), 50.0 + 4.0 * turn.sin()];
+    let r = [4.0 * det::cos(turn), 50.0 + 4.0 * det::sin(turn)];
     // the profile in the half-plane at `deg` about the x axis: (x, radius)
     let profile = |k: &mut Kernel, deg: f64, points: &[[f64; 2]]| -> Vec<Curve> {
-        let (cos, sin) = (deg.to_radians().cos(), deg.to_radians().sin());
+        let (cos, sin) = (det::cos(deg.to_radians()), det::sin(deg.to_radians()));
         let at = |p: [f64; 2]| Point3::new(p[0], p[1] * cos, p[1] * sin);
         let radial = Vec3::new(0.0, cos, sin);
         let frame = Axis2Placement::new(at(c), Vec3::new(1.0, 0.0, 0.0), radial);
@@ -339,23 +351,23 @@ fn ring_with_wedge(k: &mut Kernel) -> Brep {
 /// arc's centre less the arc's sector, by its moment about the axis.
 fn wedge_round() -> f64 {
     let (r, d) = (0.5_f64, 17.0_f64.to_radians());
-    let along = |deg: f64| [deg.to_radians().cos(), deg.to_radians().sin()];
+    let along = |deg: f64| [det::cos(deg.to_radians()), det::sin(deg.to_radians())];
     let (p, u1, u2) = ([0.0, 50.0], along(45.0), along(242.0));
     let half = (std::f64::consts::PI - d) / 2.0;
     let bisector = [
-        (u1[0] + u2[0]) / 2.0 / half.cos(),
-        (u1[1] + u2[1]) / 2.0 / half.cos(),
+        (u1[0] + u2[0]) / 2.0 / det::cos(half),
+        (u1[1] + u2[1]) / 2.0 / det::cos(half),
     ];
     let at = |u: [f64; 2], t: f64| [p[0] + t * u[0], p[1] + t * u[1]];
-    let (a, b) = (at(u1, r / half.tan()), at(u2, r / half.tan()));
-    let c = at(bisector, r / half.sin());
+    let (a, b) = (at(u1, r / det::tan(half)), at(u2, r / det::tan(half)));
+    let c = at(bisector, r / det::sin(half));
     // a triangle's area and moment about the axis (its centroid's radius)
     let tri = |q: [f64; 2], s: [f64; 2]| {
         let area = ((q[0] - p[0]) * (s[1] - p[1]) - (s[0] - p[0]) * (q[1] - p[1])).abs() / 2.0;
         area * (p[1] + q[1] + s[1]) / 3.0
     };
     let sector = r * r * d / 2.0;
-    let centroid = c[1] - 4.0 * r * (d / 2.0).sin() / (3.0 * d) * bisector[1];
+    let centroid = c[1] - 4.0 * r * det::sin(d / 2.0) / (3.0 * d) * bisector[1];
     (tri(a, c) + tri(c, b) - sector * centroid) * 10.0_f64.to_radians()
 }
 
@@ -366,7 +378,7 @@ fn a_concave_round_whose_face_runs_on_past_the_end_face_builds() {
     let v0 = volume(&k, &mut b);
     let faces = b.face_list().len();
     // the seam: the arc at x = 0 of radius 50, 10 degrees long
-    let on_seam = |p: Point3| p.x.abs() < 1e-6 && (p.y.hypot(p.z) - 50.0).abs() < 1e-6;
+    let on_seam = |p: Point3| p.x.abs() < 1e-6 && (det::hypot(p.y, p.z) - 50.0).abs() < 1e-6;
     let seam: Vec<EdgeId> = b
         .edges()
         .ids()
@@ -418,7 +430,7 @@ fn d_with_block(k: &mut Kernel) -> Brep {
         Vec3::new(1.0, 0.0, 0.0),
         Vec3::new(0.0, 0.0, 1.0),
     );
-    let end = (0.6_f64).asin().to_degrees();
+    let end = det::asin(0.6_f64).to_degrees();
     let arc = Ellipse::create_canonical_circle(
         k,
         &frame,
@@ -441,8 +453,6 @@ fn round_d_with_block(r: f64) -> Outcome {
     // as themselves (so the rail past V is the exact circle on F)
     let mut k = kernel();
     k.fixes.linear_sweep_arc_is_cylinder = true;
-    k.fixes.offset_extension_from_base = true;
-    k.fixes.offset_extension_as_itself = true;
     let mut b = d_with_block(&mut k);
     let top = Point3::new(0.0, 0.0, 12.5);
     let e = b
@@ -453,7 +463,7 @@ fn round_d_with_block(r: f64) -> Outcome {
             let c = edge::curve(&b, e).unwrap().unwrap();
             [ivl.min(), ivl.mid(), ivl.max()].iter().all(|&t| {
                 let p = c.evaluate_point(&k, t).unwrap();
-                p.y.abs() < 1e-9 && (p.x.hypot(p.z) - 12.5).abs() < 1e-9
+                p.y.abs() < 1e-9 && (det::hypot(p.x, p.z) - 12.5).abs() < 1e-9
             }) && c.evaluate_point(&k, ivl.mid()).unwrap().distance(top) < 1e-6
         })
         .expect("the arc on the front cap");

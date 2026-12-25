@@ -1,0 +1,300 @@
+//! (not upstream) A body's soundness: its check at `SM_LEVEL_2`, and for a closed body,
+//! whether it is a manifold solid of positive volume. The local operation measures its
+//! input's [`standing`] (the check with the body's own owner naming, and the manifold
+//! test) and its result's, and the result's [`volume_sign`] only to test it is positive
+//! ([`crate::topology::brep::local_operation::local_operation`]); the goldens soundness
+//! probe (`goldens::soundness`) measures result bodies with [`soundness`] (the geometry's
+//! recorded owners).
+
+use std::collections::BTreeMap;
+
+use crate::error::{EntityRef, Result};
+use crate::geom::attribute::ObjectKey;
+use crate::geom::object::ObjectRef;
+use crate::kernel::Kernel;
+use crate::topology::Brep;
+
+use super::assert_valid::{check_brep_with_keys, BrepCheck, CheckLevel};
+use crate::mass::enclosure::VolumeSign;
+
+/// What [`soundness`] measured of one body.
+#[derive(Debug, Clone)]
+pub struct Soundness {
+    /// The check at [`CheckLevel::Level2`], its geometry's owners taken as the geometry
+    /// records them.
+    pub check: BrepCheck,
+    /// Whether the body is a manifold solid ([`crate::topology::brep::is_manifold_solid`]).
+    pub manifold: bool,
+    /// Its volume's sign, when it is a manifold solid ([`volume_sign`]).
+    pub volume: Option<VolumeSign>,
+    /// Whether the body has no face: a solid offset to nothing (#2092), which is an
+    /// answer, not a defect.
+    pub empty: bool,
+}
+
+impl Soundness {
+    /// Whether the body is sound as the result of an operation on an input that was a
+    /// manifold solid (`input_solid`) or not: the check is clean, and the body is a manifold
+    /// solid whose volume is proved positive (an undecided sign is not), as it must be where
+    /// the input was one; where the input was not, a body that is no manifold solid passes on
+    /// its check alone (a sheet's offset is a sheet). A solid's offset that comes back as
+    /// loose sheets is not sound (#13685); one that comes back with no face at all is: the
+    /// solid offset to nothing (#2092), returned as an empty body by design.
+    #[must_use]
+    pub fn sound(&self, input_solid: bool) -> bool {
+        let positive = matches!(self.volume, Some(VolumeSign::Positive(_)));
+        self.check.is_valid()
+            && if input_solid {
+                self.empty || (self.manifold && positive)
+            } else {
+                !self.manifold || positive
+            }
+    }
+}
+
+/// What [`standing`] measured of one body: its check and whether it is a manifold solid,
+/// not its volume.
+#[derive(Debug, Clone)]
+pub struct Standing {
+    /// The check at [`CheckLevel::Level2`], its geometry's owners the identities the
+    /// body's naming scheme names its entities by.
+    pub check: BrepCheck,
+    /// Whether the body is a manifold solid ([`crate::topology::brep::is_manifold_solid`]).
+    pub manifold: bool,
+}
+
+/// Measures `b`: [`check_brep_with_keys`] at [`CheckLevel::Level2`], each geometry's owner
+/// the identity the geometry records (an edge's curve's, a face's surface's, an edge use's
+/// UV trim curve's; an edge use without a trim the identity the body names it by, which the
+/// trim the check makes is owned under), then the manifold test and, for a manifold solid,
+/// the volume. What is checked is the body's geometry, not a caller's naming of it (a
+/// runner names a body's entities by identities of its own): the owner tests cannot fail.
+/// [`standing`] checks the owners.
+///
+/// The check makes the UV trim curves and caches its evaluations need on `b`: measure a
+/// private copy ([`Brep::clone_standing_for_self`]) to leave a body as it was.
+///
+/// # Errors
+///
+/// Those of the check, the manifold test and the volume.
+pub fn soundness(k: &mut Kernel, b: &mut Brep) -> Result<Soundness> {
+    let mut owners = BTreeMap::new();
+    for (id, e) in b.edges().iter() {
+        if let Some(o) = e.curve.as_ref().and_then(crate::curve::curve::Curve::owner) {
+            owners.insert(EntityRef::Edge(id), o);
+        }
+    }
+    for (id, f) in b.faces().iter() {
+        if let Some(o) = f
+            .surface
+            .as_ref()
+            .and_then(crate::surface::surface::Surface::owner)
+        {
+            owners.insert(EntityRef::Face(id), o);
+        }
+    }
+    for (id, u) in b.edgeuses().iter() {
+        let o = match u.uv_trim_curve.as_ref() {
+            Some(trim) => trim.owner(),
+            None => Some(b.owner_identity(EntityRef::Edgeuse(id))),
+        };
+        if let Some(o) = o {
+            owners.insert(EntityRef::Edgeuse(id), o);
+        }
+    }
+    let keys = |e: EntityRef| {
+        owners.get(&e).copied().unwrap_or(ObjectRef {
+            type_code: 0,
+            key: ObjectKey(0),
+        })
+    };
+    let check = check_brep_with_keys(k, b, CheckLevel::Level2, &keys)?;
+    let manifold = crate::topology::brep::p2::is_manifold_solid(b)?;
+    let empty = crate::topology::brep::p1::num_faces(b) == 0;
+    let volume = if manifold {
+        Some(volume_sign(k, b)?)
+    } else {
+        None
+    };
+    Ok(Soundness {
+        check,
+        manifold,
+        volume,
+        empty,
+    })
+}
+
+/// Measures `b`'s standing: [`check_brep_with_keys`] at [`CheckLevel::Level2`], each
+/// geometry's owner the identity `b`'s naming scheme names the entity by
+/// ([`Brep::owner_identity`], as the operations that bind geometry set it), so a curve or
+/// surface owned under another entity's identity fails the owner tests; then the manifold
+/// test. Its volume is not measured ([`volume_sign`]).
+///
+/// As for [`soundness`], the check edits what it measures: measure a private copy.
+///
+/// # Errors
+///
+/// Those of the check and the manifold test.
+pub fn standing(k: &mut Kernel, b: &mut Brep) -> Result<Standing> {
+    // the B-rep is borrowed mutably by the check: its naming and recorded keys are copied
+    let naming = b.naming();
+    let recorded = b.geometry_owner_keys().clone();
+    let keys =
+        |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
+    let check = check_brep_with_keys(k, b, CheckLevel::Level2, &keys)?;
+    let manifold = crate::topology::brep::p2::is_manifold_solid(b)?;
+    Ok(Standing { check, manifold })
+}
+
+/// Whether an operation that held a manifold solid lost it: `Some(NotManifoldSolid)` when
+/// the result is no manifold solid and the input was one. An input that was no solid is not
+/// blamed on the operation. The one rule of the local operation's final gate
+/// (`topology::brep::local_operation`, `refuse_unsound`) and of the finished offset's and
+/// shell's (`offset::offset_executive::p2`, `offset_brep` and `shell_brep`).
+///
+/// The input is asked only when the result is no solid, so a sound result costs no second
+/// scan of the input and an input that cannot be queried does not fail a sound result.
+///
+/// # Errors
+///
+/// Those of `input`.
+pub fn lost_manifold(
+    result_manifold: bool,
+    input: impl FnOnce() -> Result<bool>,
+) -> Result<Option<crate::error::offset::Unsoundness>> {
+    if result_manifold || !input()? {
+        return Ok(None);
+    }
+    Ok(Some(crate::error::offset::Unsoundness::NotManifoldSolid))
+}
+
+/// Whether a body an operation built has a face whose parameter domain has no area (a point,
+/// or no width in u or v) or an edge whose parameter interval is empty: the domains and
+/// intervals the body's record carries as they are ([`crate::topology::face::p2::uv_domain`],
+/// [`crate::topology::edge::interval`]), which no valid record has (its validation asks each
+/// to be an interval with `min < max`, `cad_values::brep::check_interval`; a plane's domain is
+/// written with its ends in order, so only ends that coincide are empty there). Such a body
+/// can be closed and manifold and still have no valid record: the check a shell's final gate
+/// makes (`offset::offset_executive::p2`, solidcraft#35746), one pass over the faces and edges
+/// that evaluates no geometry. The first face found is named by its surface kind; `None` when
+/// every face and edge has its extent.
+///
+/// # Errors
+///
+/// [`crate::error::SolidError::NotFound`] for a dangling id.
+pub fn empty_parameters(b: &Brep) -> Result<Option<crate::error::offset::Unsoundness>> {
+    use crate::error::offset::Unsoundness;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face::p2 as face2;
+    use std::cmp::Ordering;
+    // not `lo < hi` (a NaN end included), as the record's validation asks
+    let empty = |lo: f64, hi: f64| lo.partial_cmp(&hi) != Some(Ordering::Less);
+    // a plane's domain goes to the record scaled and its ends put in order
+    // (`surface::face_surface::record_face`): only ends that coincide (or a NaN) are empty
+    let flat = |lo: f64, hi: f64| lo.partial_cmp(&hi).is_none_or(Ordering::is_eq);
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        // a face without a surface has no record at all: the export says so
+        let Some(s) = face2::surface(b, f)? else {
+            continue;
+        };
+        let d = face2::uv_domain(b, f)?;
+        let no_area = if matches!(s.kind(), SurfaceKind::Plane(_)) {
+            flat(d.u_min(), d.u_max()) || flat(d.v_min(), d.v_max())
+        } else {
+            empty(d.u_min(), d.u_max()) || empty(d.v_min(), d.v_max())
+        };
+        if no_area {
+            let surface = surface_noun(s);
+            return Ok(Some(Unsoundness::FaceWithoutArea { surface }));
+        }
+    }
+    for e in crate::topology::brep::p1::edges(b, None)? {
+        let i = crate::topology::edge::interval(b, e)?;
+        if empty(i.min(), i.max()) {
+            return Ok(Some(Unsoundness::EdgeWithoutInterval));
+        }
+    }
+    Ok(None)
+}
+
+/// A surface's kind in words, as a refusal names a face by it ([`empty_parameters`]).
+fn surface_noun(s: &crate::surface::surface::Surface) -> &'static str {
+    use crate::surface::surface::SurfaceKind;
+    if s.procedural_blend().is_some() {
+        return "round";
+    }
+    match s.kind() {
+        SurfaceKind::Plane(_) => "plane",
+        SurfaceKind::Cone(c) if c.is_cylinder_class() => "cylinder",
+        SurfaceKind::Cone(_) => "cone",
+        SurfaceKind::Sphere(_) | SurfaceKind::BallPatch(_) => "sphere",
+        SurfaceKind::Torus(_) => "torus",
+        SurfaceKind::SurfOfRevolution(_) => "surface of revolution",
+        SurfaceKind::SurfOfExtrusion(_) => "surface of extrusion",
+        SurfaceKind::OffsetSurface(_) => "offset surface",
+        SurfaceKind::ProceduralBlend(_) => "round",
+        SurfaceKind::BSpline(_)
+        | SurfaceKind::CurveBounded(_)
+        | SurfaceKind::Step(_)
+        | SurfaceKind::SrfInVolume(_) => "spline surface",
+    }
+}
+
+/// The sign of the manifold solid `b`'s volume, from its certified enclosure
+/// ([`crate::mass::enclosure::volume_sign`]): positive or negative where the enclosure
+/// proves it, undecided where it still holds 0 after its budget. A face whose net is
+/// certified within ε > 0 of its definition is read on its net: the sign is the stored
+/// body's (#3170 widens it by ε).
+///
+/// # Errors
+///
+/// Those of [`crate::mass::enclosure::volume_sign`].
+pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
+    crate::mass::enclosure::volume_sign(k, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::empty_parameters;
+    use crate::error::offset::Unsoundness;
+    use crate::geom::extent1d::Extent1d;
+    use crate::geom::extent2d::Extent2d;
+    use crate::kernel::Kernel;
+    use crate::primitive::api_primitives::create_box;
+    use crate::topology::face::p2 as face2;
+    use crate::Point3;
+
+    /// A 10 mm box built by the kernel: every face and edge has its extent.
+    fn unit_box() -> crate::topology::Brep {
+        let mut k = Kernel::default();
+        create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap()
+    }
+
+    /// solidcraft#35746/#35926: the shell's final gate passes a sound box, names a face whose
+    /// domain has shrunk to a point (by its surface's kind) and an edge whose interval is empty.
+    #[test]
+    fn empty_parameters_names_a_face_of_no_area_and_an_edge_without_interval() {
+        let b = unit_box();
+        assert_eq!(empty_parameters(&b).unwrap(), None);
+
+        let mut b = unit_box();
+        let f = crate::topology::brep::p1::faces(&b, None).unwrap()[0];
+        let d = face2::uv_domain(&b, f).unwrap();
+        let point = Extent2d::from_bounds(d.u_min(), d.v_min(), d.u_min(), d.v_min());
+        face2::set_uv_domain(&mut b, f, &point).unwrap();
+        assert_eq!(
+            empty_parameters(&b).unwrap(),
+            Some(Unsoundness::FaceWithoutArea { surface: "plane" })
+        );
+
+        let mut b = unit_box();
+        let e = crate::topology::brep::p1::edges(&b, None).unwrap()[0];
+        let i = crate::topology::edge::interval(&b, e).unwrap();
+        crate::topology::edge::set_interval(&mut b, e, &Extent1d::from_min_max(i.min(), i.min()))
+            .unwrap();
+        assert_eq!(
+            empty_parameters(&b).unwrap(),
+            Some(Unsoundness::EdgeWithoutInterval)
+        );
+    }
+}

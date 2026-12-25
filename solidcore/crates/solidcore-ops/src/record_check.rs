@@ -15,6 +15,17 @@ pub fn validate(b: &Brep) -> Result<()> {
     geometry(b)
 }
 
+/// [`Brep::validate_file`] for a file of `file_bytes`, then [`geometry`].
+///
+/// # Errors
+/// The first check the record fails, as text. Past the file's item cap the message says the
+/// file is valid but too large and names the count and the cap. A geometric record the kernel
+/// refuses is that error's message (`to_string`).
+pub fn validate_file(b: &Brep, file_bytes: u64) -> std::result::Result<(), String> {
+    b.validate_file(file_bytes)?;
+    geometry(b).map_err(|e| e.to_string())
+}
+
 /// [`Brep::validate_built`] (a record the kernel built), then [`geometry`].
 ///
 /// # Errors
@@ -22,6 +33,22 @@ pub fn validate(b: &Brep) -> Result<()> {
 pub fn validate_built(b: &Brep) -> Result<()> {
     b.validate_built()?;
     geometry(b)
+}
+
+/// Whether every use's pcurve is given over all of its edge's interval, so that it can be read
+/// at each of the edge's parameters.
+#[must_use]
+pub fn pcurves_cover_edges(b: &Brep) -> bool {
+    use solidcore_record::brep::Loop;
+    let uses = b.faces.iter().flat_map(|f| &f.loops).flat_map(|l| match l {
+        Loop::Edges { edges } => edges.as_slice(),
+        Loop::Vertex { .. } => &[],
+    });
+    uses.into_iter().all(|u| {
+        let edge = b.edges.get(u.edge as usize).map(|e| e.interval);
+        edge.zip(u.pcurve.interval())
+            .is_some_and(|([a, z], [lo, hi])| lo <= a && a < z && z <= hi)
+    })
 }
 
 /// Every edge's and face's geometric records ([`curve`], [`surface`]). Call on a record its
@@ -39,7 +66,7 @@ pub fn geometry(b: &Brep) -> Result<()> {
     for f in &b.faces {
         // (a blend's label is its definition, which its structural validation checks and the
         // kernel certifies its net against when the face is built; its geometry is its form)
-        if !matches!(f.surface, Surface::Blend { .. }) {
+        if !matches!(f.surface, Surface::Blend { .. } | Surface::Sweep { .. }) {
             surface(&f.surface)?;
         }
         if let Some(n) = &f.nurbs {
@@ -77,6 +104,155 @@ pub fn surface(s: &Surface) -> Result<()> {
 
 pub use solidcore::eval::agreement::{Mismatch, Problem, Record, AREA_SAMPLES};
 
+/// Two faces of a sheet that face different ways: the first edge (in record order) between two
+/// faces of open shells that both run along it the same way in their sides' walks, ascending.
+/// Neighbours facing one way run along the edge they share in opposite directions; a face's walk
+/// is its loops' order about the side its shell uses it by (`forward`), so a use runs along its
+/// edge when it does in the loop (`!upper`) and the face is used forward, or neither. `None`
+/// where every pair of open-shell neighbours faces one way. An edge with other than two uses, or
+/// both on one face (a seam), says nothing.
+#[must_use]
+pub fn faces_facing_apart(b: &Brep) -> Option<[u32; 2]> {
+    use solidcore_record::brep::Shell;
+    let mut side: Vec<Option<bool>> = vec![None; b.faces.len()];
+    for (i, shell) in b.shells.iter().enumerate() {
+        let Shell::Faces { faces, .. } = shell else {
+            continue;
+        };
+        let listed = b
+            .regions
+            .iter()
+            .filter(|g| g.shells.iter().any(|&x| x as usize == i))
+            .count();
+        if listed != 1 {
+            continue;
+        }
+        for f in faces {
+            if let Some(slot) = side.get_mut(f.face as usize) {
+                slot.get_or_insert(f.forward);
+            }
+        }
+    }
+    let along = |u: &solidcore_record::brep::EdgeUseRef| {
+        side.get(u.face as usize)
+            .copied()
+            .flatten()
+            .map(|forward| u.upper != forward)
+    };
+    b.edges.iter().find_map(|e| match e.uses.as_slice() {
+        [x, y] if x.face != y.face => {
+            let (a, z) = (along(x)?, along(y)?);
+            (a == z).then(|| [x.face.min(y.face), x.face.max(y.face)])
+        }
+        _ => None,
+    })
+}
+
+/// The faces of a flat sheet that `patches` would only double: closed by them, it would be a shell
+/// of no volume. Each patch is the record edges it runs along. Faces and patches that share an
+/// edge are one piece, read from the edges' uses (a record shell can also be joined at a vertex
+/// alone); a piece is closed when a patch runs along every edge only one face uses. The faces of a
+/// closed piece all in one plane, within the record's tolerance inside the box from `min` to `max`
+/// ([`crate::face_surface::same_surface`]; the body's box), are such a sheet: the patches between
+/// edges of that plane are taken to lie in it. A patch along some of a sheet's edges, or one that
+/// joins it to faces out of its plane, does not double it. Of several sheets the one with the
+/// lowest face, its faces ascending; `None` where no patch does so.
+///
+/// # Errors
+/// [`crate::Error::Argument`] for a patch along an edge past the record's; the kernel's for a
+/// plane of no normal or a box that is empty or not finite.
+pub fn sheet_doubled_by(
+    b: &Brep,
+    patches: &[Vec<usize>],
+    min: [f64; 3],
+    max: [f64; 3],
+) -> crate::Result<Option<Vec<usize>>> {
+    use crate::prism::root;
+    // The faces, then the patches, as one union-find whose roots are each piece's lowest index.
+    let faces = b.faces.len();
+    let mut parent: Vec<usize> = (0..faces + patches.len()).collect();
+    let mut along: Vec<Vec<usize>> = vec![Vec::new(); b.edges.len()];
+    for (i, edges) in patches.iter().enumerate() {
+        for &e in edges {
+            let by = along.get_mut(e).ok_or(crate::Error::Argument)?;
+            by.push(faces + i);
+        }
+    }
+    for (edge, by) in b.edges.iter().zip(&along) {
+        let mut sides = edge
+            .uses
+            .iter()
+            .map(|u| u.face as usize)
+            .chain(by.iter().copied());
+        let Some(first) = sides.next() else {
+            continue;
+        };
+        for side in sides {
+            let (x, y) = (root(&mut parent, first), root(&mut parent, side));
+            if let Some(slot) = parent.get_mut(x.max(y)) {
+                *slot = x.min(y);
+            }
+        }
+    }
+    let mut closed = std::collections::BTreeMap::new();
+    for patch in faces..parent.len() {
+        closed.insert(root(&mut parent, patch), Vec::new());
+    }
+    for (edge, by) in b.edges.iter().zip(&along) {
+        if let ([open], []) = (edge.uses.as_slice(), by.as_slice()) {
+            closed.remove(&root(&mut parent, open.face as usize));
+        }
+    }
+    for f in 0..faces {
+        if let Some(piece) = closed.get_mut(&root(&mut parent, f)) {
+            piece.push(f);
+        }
+    }
+    for piece in closed.into_values() {
+        if in_one_plane(b, &piece, min, max)? {
+            return Ok(Some(piece));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `faces` are all planes, and one plane within the record's tolerance inside the box
+/// from `min` to `max` ([`crate::face_surface::same_surface`]); not for no faces.
+fn in_one_plane(b: &Brep, faces: &[usize], min: [f64; 3], max: [f64; 3]) -> crate::Result<bool> {
+    use crate::datum::{face_analytic, Analytic as Datum};
+    use crate::face_surface::{same_surface, Analytic};
+    let plane = |f: usize| -> crate::Result<Option<Analytic>> {
+        let planar = b.faces.get(f).is_some_and(|f| {
+            matches!(
+                f.surface,
+                Surface::Plane { .. } | Surface::PlaneThrough { .. }
+            )
+        });
+        if !planar {
+            return Ok(None);
+        }
+        Ok(match face_analytic(b, f)? {
+            Datum::Plane { point, normal } => Some(Analytic::Plane { point, normal }),
+            _ => None,
+        })
+    };
+    let Some((&first, rest)) = faces.split_first() else {
+        return Ok(false);
+    };
+    let Some(support) = plane(first)? else {
+        return Ok(false);
+    };
+    for &f in rest {
+        let Some(other) = plane(f)? else {
+            return Ok(false);
+        };
+        if !same_surface(support, other, b.tolerance, min, max)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// That the record's geometry agrees with its topology, within its tolerances
 /// ([`solidcore::eval::agreement::check`]): each edge's curve meets its vertices, each pcurve lifts
 /// onto its edge's curve and continues the use before it, each loop encloses (u, v) area and turns
@@ -86,6 +262,28 @@ pub use solidcore::eval::agreement::{Mismatch, Problem, Record, AREA_SAMPLES};
 /// # Errors
 /// The first record that disagrees, and how.
 pub fn agreement(b: &Brep) -> std::result::Result<(), Mismatch> {
+    with_view(b, solidcore::eval::agreement::check)
+}
+
+/// The largest distance [`agreement`] measures between two points of the record that should
+/// coincide, and where ([`solidcore::eval::agreement::largest_gap`]): how far the record's
+/// geometry strays from its topology, past its tolerances or within them. `Ok(None)` for a record
+/// with nothing to measure. Call on a record its structural validation accepted.
+///
+/// # Errors
+/// What [`agreement`] refuses other than a gap past its tolerance.
+pub fn largest_gap(b: &Brep) -> std::result::Result<Option<Gap>, Mismatch> {
+    with_view(b, solidcore::eval::agreement::largest_gap)
+}
+
+pub use solidcore::eval::agreement::Gap;
+
+/// `f` on the record as the agreement check reads it (its curves, surfaces and pcurves in the
+/// kernel's evaluation types); a record too deep to convert is refused as unevaluable.
+fn with_view<T>(
+    b: &Brep,
+    f: impl FnOnce(&solidcore::eval::agreement::View<'_>) -> std::result::Result<T, Mismatch>,
+) -> std::result::Result<T, Mismatch> {
     use solidcore::eval::agreement as a;
     let unconvertible = |record: Record, e: Invalid| Mismatch {
         record,
@@ -169,7 +367,7 @@ pub fn agreement(b: &Brep) -> std::result::Result<(), Mismatch> {
                 .collect(),
         })
         .collect();
-    a::check(&a::View {
+    f(&a::View {
         edges: &edges,
         vertices: &vertices,
         faces: &faces,

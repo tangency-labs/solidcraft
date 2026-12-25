@@ -6,9 +6,13 @@
 //!   ([`record_of`], [`record_face`]): a line as the kernel holds it, a conic by its own frame and
 //!   its NURBS form, proved on each other; an analytic face by its label and its NURBS form,
 //!   proved (`lies_on`); a plane by its placement, its parameters its kernel ones times its
-//!   scales. Nothing is sampled. A curve or surface with no NURBS form (an offset) is refused.
+//!   scales. Nothing is sampled. A curve with no NURBS form is refused; an implicit offset surface is
+//!   written as its certified net within the face's approximation tolerance
+//!   ([`solidcore_record::brep::approximation_tolerance`]),
+//!   which keeps the offset as the face's definition.
 //!   A blend face goes as its definition and its net ([`face_definition`]: a procedural blend, a
-//!   round of an exact class whose net has no analytic label); a use with no UV trim gets one the
+//!   round of an exact class whose net has no analytic label), and so does a screw-swept wall
+//!   ([`face_sweep`]); a use with no UV trim gets one the
 //!   kernel makes by fitting.
 //! - **Pcurves:** every use's pcurve is the kernel's own UV trim (made first where a use has
 //!   none, by the kernel's fit), its knots on the edge record's interval ([`record_trim`]). A face's parameters in
@@ -28,14 +32,17 @@
 //! - **Tolerances:** each edge's and vertex's own (the largest of its own, the body's and its
 //!   faces'), the body's the least of them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use solidcore::curve::from_parameters::{intersection_tolerance, record_of, record_trim};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::kernel::Kernel;
+use solidcore::offset::offset_executive::p1::certified_offset_surface;
 use solidcore::surface::face_surface::record_face;
 use solidcore::surface::procedural_blend::convert::face_definition;
+use solidcore::surface::procedural_sweep::record::face_sweep;
+use solidcore::surface::surface::p2::SurfaceKind;
 use solidcore::topology::brep::create_missing_uv_trim_curves;
 use solidcore::topology::brep::outer_shells::outer_shells;
 use solidcore::topology::brep::p1 as bl;
@@ -47,18 +54,20 @@ use solidcore::topology::EdgeuseId;
 use solidcore::topology::{edge, vertex};
 use solidcore::{Brep, EdgeId, FaceId};
 use solidcore_record::brep as r;
+use solidcore_record::brep::approximation_tolerance;
 
 use super::{Order, Unsupported, R};
 
-/// A blend face's record: its definition as its label and its net as its NURBS form (the form the
-/// face was written with, or its surface when that is the net itself), when the kernel reads a
-/// definition off it ([`face_definition`]) and the net is a NURBS surface; otherwise the face as
-/// written.
+/// A blend or screw-swept face's record: its definition as its label and its net as its NURBS
+/// form (the form the face was written with, or its surface when that is the net itself), when
+/// the kernel reads a definition off it ([`face_definition`], [`face_sweep`]) and the net is a
+/// NURBS surface; otherwise the face as written.
 fn with_definition(
     k: &Kernel,
     surface: &solidcore::surface::surface::Surface,
     label: r::Surface,
     form: Option<r::Surface>,
+    face_tolerance: f64,
 ) -> R<(r::Surface, Option<r::Surface>)> {
     let net = form.as_ref().unwrap_or(&label);
     if !matches!(
@@ -67,12 +76,34 @@ fn with_definition(
     ) {
         return Ok((label, form));
     }
-    let Some(definition) = face_definition(k, surface)? else {
-        return Ok((label, form));
-    };
-    let net = form.unwrap_or(label);
-    let definition = Box::new(crate::blend::record_blend(definition));
-    Ok((r::Surface::Blend { definition }, Some(net)))
+    if let Some(definition) = face_definition(k, surface)? {
+        // an offset is written with the bound it proves from the numbers it writes, and only within
+        // the face's own tolerance (the certified net is within it of the definition): a face whose
+        // tolerance is below its net's bound is refused, not written
+        if let solidcore::surface::procedural_blend::record::FaceDefinition::Offset(o) = &definition
+        {
+            #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+            if !(o.bound <= face_tolerance) {
+                return Err(Unsupported::Invalid(
+                    "an offset's certified bound is above the face's tolerance",
+                ));
+            }
+        }
+        let net = form.unwrap_or(label);
+        let definition = Box::new(crate::blend::record_blend(definition));
+        return Ok((r::Surface::Blend { definition }, Some(net)));
+    }
+    // A screw-swept wall's net: its definition as its label.
+    if let Some(definition) = face_sweep(k, surface)
+        .ok()
+        .flatten()
+        .and_then(|d| crate::sweep::record_sweep(&d))
+    {
+        let net = form.unwrap_or(label);
+        let definition = Box::new(definition);
+        return Ok((r::Surface::Sweep { definition }, Some(net)));
+    }
+    Ok((label, form))
 }
 
 fn index(i: usize) -> R<u32> {
@@ -123,7 +154,7 @@ struct Edge {
 ///
 /// # Errors
 ///
-/// [`Unsupported::NotYet`] for wire and point shells, wire edges, and touching the record
+/// [`Unsupported::NotYet`] for wire edges embedded in a face shell, and touching the record
 /// cannot split; [`Unsupported::Kernel`] for a curve or surface with no exact record, or a
 /// step the kernel refuses; [`Unsupported::Invalid`] for kernel data that does not hold
 /// together or a record that does not validate.
@@ -140,7 +171,7 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
         uv_curve_key: &|_: EdgeuseId| ObjectKey(0),
         surface_key: &|_: FaceId| ObjectKey(0),
     };
-    let bd = BrepData::from_brep(b, &env, &mut Vec::new())?;
+    let bd = BrepData::from_brep(k, b, &env, &mut Vec::new())?;
     let face_ids = bl::faces(b, None)?;
     let edge_ids = bl::edges(b, None)?;
     let vertex_ids = bl::vertices(b, None)?;
@@ -152,8 +183,13 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
             "the kernel's data lists differ from its body's",
         ));
     }
-    if bd.edgeuses.iter().any(|u| u.eu_type != 0) {
-        return Err(Unsupported::NotYet("wire edges"));
+    for u in &bd.edgeuses {
+        match u.eu_type {
+            0 => {}
+            2 if at(&bd.shells, data_index(u.shell)?)?.shell_type == 1 => {}
+            2 => return Err(Unsupported::NotYet("wire edges embedded in a shell")),
+            _ => return Err(Unsupported::NotYet("wire edges")),
+        }
     }
     let tolerances = tolerances(b, &edge_ids, &vertex_ids)?;
 
@@ -187,12 +223,34 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
             .surface
             .as_ref()
             .ok_or(Unsupported::Invalid("a face without a surface"))?;
+        // an implicit offset surface has no exact record: its certified net stands in for it,
+        // within the face's approximation tolerance, and keeps the offset as its definition
+        let certified;
+        let tol = approximation_tolerance(
+            solidcore::topology::face::p2::tolerance(b, f)?,
+            tolerances.body,
+        );
+        // the face's own tolerance, or the record's where it has none (as the approximation reads it)
+        let own = solidcore::topology::face::p2::tolerance(b, f)?;
+        let face_tolerance = if own.is_finite() && own > 0.0 {
+            own
+        } else {
+            tolerances.body
+        };
+        let surface = match surface.kind() {
+            SurfaceKind::OffsetSurface(offset) => {
+                certified = certified_offset_surface(k, offset, tol)?.0;
+                &certified
+            }
+            _ => surface,
+        };
         let made = record_face(k, surface, &fd.uv_domain)?;
         let (label, form) = with_definition(
             k,
             surface,
             crate::record_surface(made.surface)?,
             made.nurbs.map(crate::record_surface).transpose()?,
+            face_tolerance,
         )?;
         let mut face = Face {
             surface: label,
@@ -303,10 +361,19 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
     }
     let void: Vec<bool> = bd.regions.iter().map(|g| g.is_void != 0).collect();
     let material = |r: usize| r > 0 && void.get(r) == Some(&false);
+    let any_material = (0..region_shells.len()).any(material);
+    let is_outer = |shell: usize, reg: usize| {
+        reg > 0 && region_shells.get(reg).and_then(|b| b.first()) == Some(&shell)
+    };
     let mut shell_faceuses = Vec::new();
     for sd in &bd.shells {
+        if sd.shell_type != 0 {
+            // a wire or vertex shell: no faceuses
+            shell_faceuses.push(0..0);
+            continue;
+        }
         if sd.num_faceuses == 0 {
-            return Err(Unsupported::NotYet("wire and point shells"));
+            return Err(Unsupported::Invalid("a face shell without faces"));
         }
         let start = data_index(sd.faceuse_start)?;
         let end = start
@@ -352,8 +419,19 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
                     let here = region_of.get(s).copied().unwrap_or(0);
                     let there = region_of.get(other).copied().unwrap_or(0);
                     match (material(here), material(there)) {
-                        (false, true) => Side::Solid(other),
+                        (false, true) => Side::Closed(other),
                         (true, false) => continue,
+                        (false, false) if !any_material => {
+                            match (is_outer(s, here), is_outer(other, there)) {
+                                (false, true) => Side::Closed(other),
+                                (true, false) => continue,
+                                _ => {
+                                    return Err(Unsupported::NotYet(
+                                        "a face between two material regions or two empty ones",
+                                    ))
+                                }
+                            }
+                        }
                         _ => {
                             return Err(Unsupported::NotYet(
                                 "a face between two material regions or two empty ones",
@@ -371,6 +449,8 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
                     side: key,
                     empty: Vec::new(),
                     faces: Vec::new(),
+                    from: Vec::new(),
+                    kind: Kind::Faces,
                 });
                 groups
                     .len()
@@ -382,14 +462,54 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
                 group.empty.push(s);
             }
             group.faces.push((index(f)?, same == agrees));
+            group.from.push(s);
         }
     }
-    let mut regions = record_regions(&region_shells, &region_of, &groups, material)?;
+    // A wire or vertex shell is a record shell of its own, in its one region; a wire shell's
+    // edges in the data's order.
+    for (s, sd) in bd.shells.iter().enumerate() {
+        let kind = match sd.shell_type {
+            0 => continue,
+            1 => {
+                let mut edges = Vec::new();
+                for u in bd.edgeuses.iter().filter(|u| u.eu_type == 2) {
+                    if data_index(u.shell)? == s {
+                        edges.push(index(data_index(u.edge)?)?);
+                    }
+                }
+                edges.sort_unstable();
+                edges.dedup();
+                Kind::Wire(edges)
+            }
+            2 => Kind::Vertex(index(data_index(sd.vertex)?)?),
+            _ => return Err(Unsupported::Invalid("shell type")),
+        };
+        groups.push(Group {
+            side: Side::Wire(s),
+            empty: Vec::new(),
+            faces: Vec::new(),
+            from: Vec::new(),
+            kind,
+        });
+    }
+    let mut regions = match record_regions(&region_shells, &region_of, &groups, material) {
+        Err(refused @ Unsupported::NotYet(_)) => {
+            if !part_pockets(&mut groups, &region_of, &faces)? {
+                return Err(refused);
+            }
+            record_regions(&region_shells, &region_of, &groups, material)?
+        }
+        other => other?,
+    };
     let sheet: Vec<bool> = groups
         .iter()
         .map(|g| matches!(g.side, Side::Sheet(_)))
         .collect();
-    let shells: Vec<Vec<(u32, bool)>> = groups.into_iter().map(|g| g.faces).collect();
+    let (mut shells, mut kinds) = (Vec::new(), Vec::new());
+    for g in groups {
+        shells.push(g.faces);
+        kinds.push(Some(g.kind));
+    }
     // Shells renumbered in first appearance walking the regions.
     let mut order: Vec<u32> = Vec::new();
     for g in &regions {
@@ -416,6 +536,15 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
         .iter()
         .map(|s| sheet.get(*s as usize).copied().unwrap_or(false))
         .collect();
+    let kinds: Vec<Kind> = order
+        .iter()
+        .map(|s| {
+            kinds
+                .get_mut(*s as usize)
+                .and_then(Option::take)
+                .ok_or(Unsupported::Invalid("shell"))
+        })
+        .collect::<R<_>>()?;
 
     // Round each edge: the kernel's radial order of its uses, and the side of each face the
     // material is on, which say which faces bound the same material where a solid touches
@@ -434,6 +563,7 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
         faces,
         edges,
         shells,
+        kinds,
         sheets,
         regions,
         radial,
@@ -535,10 +665,13 @@ fn tolerances(b: &Brep, edge_ids: &[EdgeId], vertex_ids: &[solidcore::VertexId])
 /// Which runtime shell a record shell is made from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
-    /// The material side of a closed boundary.
-    Solid(usize),
+    /// The enclosed side of a closed boundary (a material region, or an enclosed void region of
+    /// an all-void closed sheet).
+    Closed(usize),
     /// A sheet's one shell, both uses of each face in it.
     Sheet(usize),
+    /// A wire or vertex shell.
+    Wire(usize),
 }
 
 /// One record shell: its runtime shell, the runtime shells on its empty side, and its faces as
@@ -547,6 +680,16 @@ struct Group {
     side: Side,
     empty: Vec<usize>,
     faces: Vec<(u32, bool)>,
+    /// The empty runtime shell each of `faces` is used from.
+    from: Vec<usize>,
+    kind: Kind,
+}
+
+/// What a record shell holds: faces, wire edges or one vertex (data indices).
+enum Kind {
+    Faces,
+    Wire(Vec<u32>),
+    Vertex(u32),
 }
 
 /// The root of `r`'s set in the union-find `root`.
@@ -555,6 +698,67 @@ fn find(root: &[usize], mut r: usize) -> usize {
         r = up;
     }
     r
+}
+
+/// Closed pockets of empty space that one boundary of material faces together (two cavities
+/// that share an edge: the material keeps one shell round both, each pocket its own), given a
+/// record shell each: every group facing bounded regions only, whose faces from each region
+/// close up by themselves (each edge used an even number of times), is parted by region.
+/// Whether any was.
+fn part_pockets(groups: &mut Vec<Group>, region_of: &[usize], faces: &[Face]) -> R<bool> {
+    let mut parted = Vec::new();
+    let mut any = false;
+    for g in groups.drain(..) {
+        let mut parts: Vec<(usize, Group)> = Vec::new();
+        for (&face, &s) in g.faces.iter().zip(&g.from) {
+            let region = *at(region_of, s)?;
+            let slot = if let Some(slot) = parts.iter().position(|p| p.0 == region) {
+                slot
+            } else {
+                let part = Group {
+                    side: g.side,
+                    empty: Vec::new(),
+                    faces: Vec::new(),
+                    from: Vec::new(),
+                    kind: Kind::Faces,
+                };
+                parts.push((region, part));
+                parts
+                    .len()
+                    .checked_sub(1)
+                    .ok_or(Unsupported::Invalid("shell"))?
+            };
+            let part = &mut parts.get_mut(slot).ok_or(Unsupported::Invalid("shell"))?.1;
+            if !part.empty.contains(&s) {
+                part.empty.push(s);
+            }
+            part.faces.push(face);
+            part.from.push(s);
+        }
+        let mut closed = parts.len() > 1 && parts.iter().all(|p| p.0 != 0);
+        for (_, part) in &parts {
+            let mut odd = HashSet::new();
+            for &(f, _) in &part.faces {
+                for l in &at(faces, f as usize)?.loops {
+                    let Loop::Edges(uses) = l else { continue };
+                    for &(e, _) in uses {
+                        if !odd.remove(&e) {
+                            odd.insert(e);
+                        }
+                    }
+                }
+            }
+            closed &= odd.is_empty();
+        }
+        if closed {
+            any = true;
+            parted.extend(parts.into_iter().map(|p| p.1));
+        } else {
+            parted.push(g);
+        }
+    }
+    *groups = parted;
+    Ok(any)
 }
 
 /// The record's regions, each listing its record shells (`groups` by index), outer first.
@@ -648,8 +852,8 @@ fn record_regions(
         let list = |s: usize, listed: &mut Vec<u32>| -> R<()> {
             for (g, group) in groups.iter().enumerate() {
                 let here = match group.side {
-                    Side::Solid(m) => m == s || group.empty.contains(&s),
-                    Side::Sheet(a) => a == s,
+                    Side::Closed(m) => m == s || group.empty.contains(&s),
+                    Side::Sheet(a) | Side::Wire(a) => a == s,
                 };
                 let id = index(g)?;
                 if here && !listed.contains(&id) {
@@ -690,6 +894,8 @@ struct Parts {
     faces: Vec<Face>,
     edges: Vec<Edge>,
     shells: Vec<Vec<(u32, bool)>>,
+    /// What each record shell holds: its faces are in `shells`.
+    kinds: Vec<Kind>,
     /// Whether each record shell is a sheet's (not a solid's closed boundary).
     sheets: Vec<bool>,
     regions: Vec<r::Region>,
@@ -767,8 +973,9 @@ struct Sources {
 }
 
 /// The record in canonical order: faces in first appearance through the shells, edges
-/// through the faces (a face whose first oriented face is reversed walked backwards),
-/// vertices through the edges and then the vertex loops; validated. With it, the data face,
+/// through the faces (a face whose first oriented face is reversed walked backwards) and then
+/// the wire shells, vertices through the edges, then the vertex loops, then the vertex shells;
+/// validated. With it, the data face,
 /// edge and vertex of each record one.
 fn canonical(
     parts: Parts,
@@ -780,6 +987,7 @@ fn canonical(
         mut faces,
         mut edges,
         shells,
+        kinds,
         sheets,
         regions,
         radial,
@@ -845,8 +1053,22 @@ fn canonical(
             }
         }
     }
+    // then wire edges walking shells
+    for kind in &kinds {
+        let Kind::Wire(wire) = kind else { continue };
+        for &e in wire {
+            let slot = edge_new
+                .get_mut(e as usize)
+                .ok_or(Unsupported::Invalid("edge"))?;
+            if slot.is_none() {
+                *slot = Some(index(edge_order.len())?);
+                edge_order.push(e);
+                edge_uses.push(Vec::new());
+            }
+        }
+    }
     if edge_order.len() != edges.len() {
-        return Err(Unsupported::NotYet("wire edges"));
+        return Err(Unsupported::Invalid("an edge no face or wire shell uses"));
     }
     if edge_uses.iter().any(|u| u.len() > 2) {
         return Err(Unsupported::NotYet("a solid touching itself along an edge"));
@@ -881,6 +1103,13 @@ fn canonical(
             if let Loop::Vertex(v) = l {
                 loop_vertices.insert((fi, li), visit(*v)?);
             }
+        }
+    }
+    // then vertex shells walking shells
+    let mut shell_vertices = Vec::new();
+    for kind in &kinds {
+        if let Kind::Vertex(v) = kind {
+            shell_vertices.push(visit(*v)?);
         }
     }
     if vertex_order.len() != n_vertices {
@@ -951,7 +1180,23 @@ fn canonical(
         });
     }
     let mut shell_records = Vec::new();
-    for s in shells {
+    let mut shell_vertices = shell_vertices.into_iter();
+    for (s, kind) in shells.into_iter().zip(kinds) {
+        match kind {
+            Kind::Faces => {}
+            Kind::Wire(wire) => {
+                let edges = wire.into_iter().map(edge_id).collect::<R<_>>()?;
+                shell_records.push(r::Shell::Wire { edges });
+                continue;
+            }
+            Kind::Vertex(_) => {
+                let vertex = shell_vertices
+                    .next()
+                    .ok_or(Unsupported::Invalid("vertex shell"))?;
+                shell_records.push(r::Shell::Vertex { vertex });
+                continue;
+            }
+        }
         let mut faces = Vec::new();
         for (f, forward) in s {
             faces.push(r::OrientedFace {

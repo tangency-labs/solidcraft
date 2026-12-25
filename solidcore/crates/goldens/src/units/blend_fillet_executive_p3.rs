@@ -30,8 +30,6 @@ mod attributed;
 mod contract;
 #[path = "blend_fillet_executive_p3/end_to_end.rs"]
 mod end_to_end;
-#[cfg(test)]
-pub(crate) use end_to_end::result_body_of;
 #[path = "blend_fillet_executive_p3/preview.rs"]
 mod preview;
 #[path = "blend_fillet_executive_p3/surface_bodies.rs"]
@@ -849,14 +847,14 @@ fn output(values: &[f64]) -> Result<Output, HarnessError> {
 }
 
 fn rust(input: &Inputs) -> Result<Output, HarnessError> {
-    rust_with_fixes(input, &solidcore::kernel::UpstreamFixes::default())
+    rust_with_fixes(input, solidcore::kernel::UpstreamFixes::default())
 }
 
 /// [`rust`] with the opt-in `fixes` on the record's kernel (runner tests only; the gate
 /// runs the default).
 fn rust_with_fixes(
     input: &Inputs,
-    fixes: &solidcore::kernel::UpstreamFixes,
+    fixes: solidcore::kernel::UpstreamFixes,
 ) -> Result<Output, HarnessError> {
     if let Some(example) = input.upstream_case {
         contract::validate_upstream_fixture(example).map_err(|e| HarnessError::new(e.to_string()))?;
@@ -873,7 +871,7 @@ fn rust_with_fixes(
         return Err(HarnessError::new("short executive record"));
     };
     let mut k = crate::runner_kernel();
-    k.fixes = *fixes;
+    k.fixes = fixes;
     k.context.set_doing_boolean(*prior_boolean != 0.0);
     let mut b = solidcore::topology::Brep::new();
     // Apply SmZoneTol3d's default-sentinel/fabs conversion, then write the member.
@@ -902,6 +900,8 @@ fn rust_with_fixes(
         global_merge: *global != 0.0,
         trimming: *trimming != 0.0,
         classification: *classification != 0.0,
+        keep_in_fills: false,
+        run_on_past_gaps: false,
     };
     executive.error = ErrorInfo {
         code: *seed_code as i32,
@@ -1090,17 +1090,18 @@ mod tests {
         let mut fixes = UpstreamFixes::default();
         set(&mut fixes);
         let input = create_fillet_brep_record();
-        let off = rust_with_fixes(&input, &UpstreamFixes::default()).unwrap();
+        let off = rust_with_fixes(&input, UpstreamFixes::default()).unwrap();
         assert_eq!(off.deferred, None);
         assert_eq!(off.ints["status_error_flags"][0], 0, "{off:?}");
-        let on = rust_with_fixes(&input, &fixes).unwrap();
+        let on = rust_with_fixes(&input, fixes).unwrap();
         assert_eq!(on, off);
     }
 
-    /// WR-542/649: `BandsClearOtherRails` (`geometry_bands_clear_other_rails`).
+    /// WR-542/649: `BandsClearOtherRails` (`geometry_bands_clear_other_rails`), which runs
+    /// with every flag off: the record is not deferred and succeeds.
     #[test]
     fn bands_hook_answers_with_no_blend() {
-        reaches_hook_as_with_flags_off(|f| f.fillet_refuse_overlapping_bands = true);
+        reaches_hook_as_with_flags_off(|_| {});
     }
 
     /// WR-546: the stitch with `SmFilletPatchStitchCallback`

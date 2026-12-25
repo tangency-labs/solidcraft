@@ -8,6 +8,10 @@
 macro_rules! assistant_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// Additional folders the built-in Assistant's MCP server may read, write and open
+            /// linked designs from (`--allow-path`, #20326). Empty by default: only the open
+            /// design's folder, the recovery folder and the server's scratch folder are in reach.
+            agent_allowed_paths: Vec<String> = Vec::new(), PAGE_ASSISTANT;
             agent_chat_open_at_start: bool = false, PAGE_ASSISTANT;
             /// Whether the chat is in its own window instead of the side panel, and that window's place
             /// and size as the system last reported them (`[x, y, width, height]`, points; `x` can be
@@ -16,6 +20,8 @@ macro_rules! assistant_preferences {
             /// Changes the agent may make for one message; 0 is no limit.
             agent_chat_turn_limit: u32 = crate::agent_chat::gate::DEFAULT_TURN_LIMIT, PAGE_ASSISTANT;
             agent_chat_window: Option<[f32; 4]> = None, PAGE_ASSISTANT;
+            /// Saved per-agent harness configuration values (`option_id -> value`), applied when connecting.
+            agent_config_values: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> = Default::default(), PAGE_ASSISTANT;
             /// When SolidCraft starts: connect the agent started last (`agent_last`, else the one a new
             /// conversation starts with), and open the panel (#7009). Off by default: an agent starts
             /// only when a message is sent or Connect is pressed, and the panel opens when asked for.
@@ -27,14 +33,28 @@ macro_rules! assistant_preferences {
             agent_control: bool = false, PAGE_ASSISTANT;
             /// The control channel's port. The default one takes the next free port when it is taken.
             agent_control_port: u16 = 27878, PAGE_ASSISTANT;
+            /// Switch to a design tab opened by the Assistant (`true` by default). Off: Assistant-opened
+            /// tabs open in the background without stealing the active non-blank tab, and the turn targets
+            /// the opened tab there.
+            agent_follow_opened_tabs: bool = true, PAGE_ASSISTANT;
+            /// Discovered agents removed by the user; refreshing discovery does not bring them back.
+            agent_hidden_discovered: std::collections::BTreeSet<String> = Default::default(), PAGE_ASSISTANT;
             /// An agent's slow commands over the control channel (MCP) compute off the window thread,
             /// so the window stays live while they run (#1989, [`crate::control_job`]), the default. Off:
             /// they run on the window thread, and the window waits for each.
             agent_off_thread: bool = true, PAGE_ASSISTANT;
             agent_permissions: std::collections::BTreeMap<String, crate::agent_chat::agents::Mode> = Default::default(), PAGE_ASSISTANT;
+            /// Saved per-agent service tier preference for OpenAI/Anthropic API endpoints.
+            agent_service_tiers: std::collections::BTreeMap<String, crate::agent_chat::agents::ServiceTier> = Default::default(), PAGE_ASSISTANT;
+            /// Keep one Assistant conversation across open design tabs and Edit in Place instead of a
+            /// separate chat per tab (#16282). Off by default so each tab keeps its own chat.
+            agent_shared_session: bool = false, PAGE_ASSISTANT;
             /// Each reply's thinking (the dimmed text a model streams while it works) starts folded, with
             /// a control to open it (#17072). Off: it is shown open, as before.
             agent_thinking_folded: bool = true, PAGE_ASSISTANT;
+            /// Optional per-agent allowlist of model IDs shown in the Assistant model picker.
+            /// Empty or absent means all models reported by that agent are shown.
+            agent_visible_models: std::collections::BTreeMap<String, Vec<String>> = Default::default(), PAGE_ASSISTANT;
             /// AI features (docs/agent-chat.md): the master switch. Off: no AI button, shortcut, menu
             /// entry or panel, and nothing is looked for or started.
             ai_features: bool = true, PAGE_ASSISTANT;

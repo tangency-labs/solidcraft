@@ -45,6 +45,11 @@ pub struct ViewportInfo {
     /// Current monitor size in egui points.
     pub monitor_size: Option<Vec2>,
 
+    /// The refresh rate of the current monitor, in Hz.
+    ///
+    /// `None` if unknown, which it always is on the web.
+    pub monitor_refresh_rate: Option<f32>,
+
     /// The inner rectangle of the native window, in monitor space and ui points scale.
     ///
     /// This is the content rectangle of the viewport.
@@ -84,6 +89,13 @@ pub struct ViewportInfo {
     /// Not all platforms support this.
     /// On platforms that don't, this will be `None` or `Some(false)`.
     pub occluded: Option<bool>,
+
+    /// The native window this viewport is shown in, when the integration knows it: the window
+    /// handle (`HWND`) on Windows, `None` elsewhere.
+    ///
+    /// SolidCraft: code that answers the system for a window (its hit test, say) is given this
+    /// handle by the system, and finds what the viewport laid out by it.
+    pub native_window: Option<u64>,
 }
 
 impl ViewportInfo {
@@ -123,6 +135,7 @@ impl ViewportInfo {
             events: core::mem::take(&mut self.events),
             native_pixels_per_point: self.native_pixels_per_point,
             monitor_size: self.monitor_size,
+            monitor_refresh_rate: self.monitor_refresh_rate,
             inner_rect: self.inner_rect,
             outer_rect: self.outer_rect,
             minimized: self.minimized,
@@ -130,6 +143,7 @@ impl ViewportInfo {
             fullscreen: self.fullscreen,
             focused: self.focused,
             occluded: self.occluded,
+            native_window: self.native_window,
         }
     }
 
@@ -140,6 +154,7 @@ impl ViewportInfo {
             events,
             native_pixels_per_point,
             monitor_size,
+            monitor_refresh_rate,
             inner_rect,
             outer_rect,
             minimized,
@@ -147,6 +162,7 @@ impl ViewportInfo {
             fullscreen,
             focused,
             occluded,
+            native_window,
         } = self;
 
         crate::Grid::new("viewport_info").show(ui, |ui| {
@@ -168,6 +184,10 @@ impl ViewportInfo {
 
             ui.label("Monitor size:");
             ui.label(opt_as_str(monitor_size));
+            ui.end_row();
+
+            ui.label("Monitor refresh rate (Hz):");
+            ui.label(opt_as_str(monitor_refresh_rate));
             ui.end_row();
 
             ui.label("Inner rect:");
@@ -196,6 +216,10 @@ impl ViewportInfo {
 
             ui.label("Occluded:");
             ui.label(opt_as_str(occluded));
+            ui.end_row();
+
+            ui.label("Native window:");
+            ui.label(opt_as_str(native_window));
             ui.end_row();
 
             let visible = self.visible();

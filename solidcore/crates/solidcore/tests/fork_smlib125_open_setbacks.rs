@@ -24,6 +24,7 @@
 )] // test helpers
 
 use solidcore::blend::blend_corner::BlendCornerEvent;
+use solidcore::blend::blend_refusal::{BlendRefusal, SetbackUncertifiedWhy};
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::boolean::api_brep::boolean_difference;
@@ -38,7 +39,7 @@ use solidcore::query::api_queries::{get_edges, get_faces};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::{edge, EdgeId, VertexId};
-use solidcore::{Brep, Kernel};
+use solidcore::{Brep, Kernel, SolidError};
 
 /// Every fix.
 fn all_fixes() -> Kernel {
@@ -131,6 +132,7 @@ struct Blended {
     event: Option<Option<BlendCornerEvent>>,
     code: i32,
     comment: String,
+    refusal: Option<BlendRefusal>,
 }
 
 /// The fork capi's `smlib_blend_setback(_open)`: the edges at `at` rounded at `radius`
@@ -166,7 +168,7 @@ fn blend_asked(
     let radii = vec![radius; edges.len()];
     let xs = vec![FilletSurfaceGeneratorType::Circular; edges.len()];
     let v = vertex_at(&b, corner);
-    let (ok, event, code, comment) = {
+    let (ok, event, code, comment, refusal) = {
         let mut s = FilletSession::new(k, &mut b).unwrap();
         s.prepare_per_edge_constant_radius(k, &edges, &radii, &xs, 1, 1.0)
             .unwrap();
@@ -174,9 +176,9 @@ fn blend_asked(
         if fill {
             s.set_set_back_fill(v, setback, 0.0, open);
         }
-        let mut ok = s.create_corners(k, None).is_ok();
+        let mut result = s.create_corners(k, None).map(drop);
         let mut event = None;
-        if ok {
+        if result.is_ok() {
             for c in s.fillet_corners().unwrap() {
                 if s.corner(c).unwrap().vertex == Some(v) {
                     event = Some(s.corner(c).unwrap().blend.as_ref().map(|b| b.event));
@@ -185,16 +187,27 @@ fn blend_asked(
                     }
                 }
             }
-            ok = s.do_filleting(k, None).is_ok();
+            result = s.do_filleting(k, None);
         }
+        let refusal = match result {
+            Err(SolidError::BlendRefused { refusal, .. }) => Some(refusal),
+            _ => None,
+        };
         let info = s.error_info();
-        (ok, event, info.code, info.comment.clone())
+        (
+            result.is_ok(),
+            event,
+            info.code,
+            info.comment.clone(),
+            refusal,
+        )
     };
     Blended {
         body: ok.then_some(b),
         event,
         code,
         comment,
+        refusal,
     }
 }
 
@@ -401,6 +414,7 @@ fn setback_beside_a_curved_face_is_the_setback_through_either_door() {
         let bx = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 40.0, 20.0).unwrap();
         let cyl = create_cylinder(&mut k, Point3::new(40.0, 40.0, -5.0), 20.0, 30.0).unwrap();
         let b = boolean_difference(&mut k, bx, cyl).unwrap();
+        let v = vertex_at(&b, [20.0, 40.0, 20.0]);
         let r = blend_asked(
             &mut k,
             b,
@@ -418,6 +432,14 @@ fn setback_beside_a_curved_face_is_the_setback_through_either_door() {
             r.comment.contains("no setback up to twice 4 keeps the setback corner's fill no more concave than its faces"),
             "{fill} {dist}: {}",
             r.comment
+        );
+        assert_eq!(
+            r.refusal,
+            Some(BlendRefusal::SetbackUncertified {
+                vertex: v,
+                why: SetbackUncertifiedWhy::ConcaveFill,
+            }),
+            "{fill} {dist}"
         );
     }
 }
@@ -442,8 +464,8 @@ fn bar_into_post(k: &mut Kernel, open: bool) -> Blended {
 /// builds the sheet of 10 faces, 30 edges and 21 vertices, 9 of them free. In solidcore
 /// the trim classified the bar's inside as outside (the B-rep ray built its face caches
 /// afresh while the target was being edited, without their trims) and refused the blend
-/// as `NoRoom`, until #2503 (`brep_ray_classifies_current_trims`, WR-732, which `all_fixes`
-/// turns on): the trim classifies against the faces' current trims.
+/// as `NoRoom`, until #2503 (WR-732): the trim classifies against the faces' current
+/// trims.
 #[test]
 fn open_hole_on_a_body_with_a_closed_face_is_the_corner_nine_edges() {
     let mut k = all_fixes();

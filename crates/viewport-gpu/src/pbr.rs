@@ -63,7 +63,8 @@ fn pbr_brdf(base: vec3<f32>, parameters: vec3<f32>, n: vec3<f32>, v: vec3<f32>, 
     return specular + (vec3<f32>(1.0) - pbr_fresnel(f0, nv, parameters.x, parameters.z)) * (vec3<f32>(1.0) - pbr_fresnel(f0, nl, parameters.x, parameters.z)) * diffuse;
 }
 
-// `pbr_materials`, the palette's PBR materials, is declared in viewport.wgsl.
+// `pbr_materials`, the palette's PBR materials, and `material_at`, where an entry's are in it, are
+// declared in viewport.wgsl.
 
 // A placement of a shared smooth mesh whose palette entry names its material (the product
 // preview's instanced PBR parts): moved as `vs_tri_inst` moves it.
@@ -74,16 +75,18 @@ fn vs_pbr_inst(
     @location(3) r0: vec4<f32>,
     @location(4) r1: vec4<f32>,
     @location(5) r2: vec4<f32>,
-    @location(6) c: u32,
+    @location(6) word: u32,
     @location(9) s: u32,
 ) -> PbrOut {
     let q = vec4<f32>(p, 1.0);
+    // Without the model's hover mark (`HOVER_FLAG`), which is never part of an index.
+    let c = word & 0x7fffffffu;
     // Moved with its body, like every other placement (`placed_by` in viewport.wgsl): by its own
     // motion, else its entry's (read only while something moves).
     var m = 0u;
     if (u.screen.z >= 0.5) { m = placement_motion(s, palette_entry(c)); }
     let wp = placed_by(m, vec3<f32>(dot(r0, q), dot(r1, q), dot(r2, q)));
-    let at = vec2<u32>(c & 2047u, (c >> 11u) * 2u);
+    let at = material_at(c);
     var o: PbrOut;
     o.pos = face_pushed(u.vp * vec4<f32>(wp, 1.0));
     o.n = turned_by(m, vec3<f32>(dot(r0.xyz, n), dot(r1.xyz, n), dot(r2.xyz, n)));
@@ -98,7 +101,7 @@ fn vs_pbr_inst(
 // A built triangle vertex whose palette entry names its material (the product preview's blocks).
 @vertex
 fn vs_pbr_palette(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) c: u32) -> PbrOut {
-    let at = vec2<u32>(c & 2047u, (c >> 11u) * 2u);
+    let at = material_at(c);
     // Moved with its body, like every other built triangle.
     let m = motion_at(c);
     let wp = placed_by(m, p);

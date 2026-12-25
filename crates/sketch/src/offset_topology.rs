@@ -3,12 +3,12 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Seg2, Vec2};
 
 use crate::{Curve, CurveKind, OffsetChain, Sketch, SketchError};
 type Result<T> = std::result::Result<T, SketchError>;
-const MAX_GROUPS: usize = 128;
+pub(crate) const MAX_GROUPS: usize = 128;
 const MAX_ROLES: usize = 512;
 const MAX_TOTAL_ROLES: usize = 20_000;
 const MAX_WORK: usize = 262_144;
@@ -625,6 +625,8 @@ impl Sketch {
                     fixed: false,
                     infinite: false,
                     spline_handle_of: None,
+                    spline_control_polygon_of: None,
+                    cut_from: None,
                 });
                 outputs.push(output);
             }
@@ -635,6 +637,7 @@ impl Sketch {
             outputs: outputs.clone(),
             distance,
             closed: true,
+            free_ends: false,
             topology: Some(OffsetTopology { version: 1, id: association.clone(), roles }),
         });
         candidate.validate_offset_topologies()?;
@@ -780,6 +783,8 @@ impl Sketch {
                         fixed: role.flags.fixed,
                         infinite: role.flags.infinite,
                         spline_handle_of: None,
+                        spline_control_polygon_of: None,
+                        cut_from: None,
                     });
                 }
                 outputs.push(role.output.clone());

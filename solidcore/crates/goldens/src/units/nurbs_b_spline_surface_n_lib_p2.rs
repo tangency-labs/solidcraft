@@ -45,6 +45,7 @@ use solidcore::SolidError;
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, CaseSource, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 600;
@@ -601,6 +602,7 @@ fn rust(k: &Kernel, i: &Inputs) -> Result<Output, HarnessError> {
                 deriv_surfs: ds.as_ref().map(|[a, b]| [a.as_ref(), b.as_ref()]),
                 degree: *degree,
                 section_params: None,
+                homogeneous_spacing: false,
             };
             BSplineSurface::create_skinned_surface(k, &secs, opts).map(|s| {
                 o.push(1.0);
@@ -1144,7 +1146,7 @@ fn plane_loop(rng: &mut Rng, k: usize) -> (Vec<InlineCrv>, Vec<InlineCrv>, Inlin
     let uvs: Vec<[f64; 2]> = (0..k)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / k as f64 + std::f64::consts::PI;
-            [0.5 + 0.3 * a.cos(), 0.5 + 0.3 * a.sin()]
+            [0.5 + 0.3 * det::cos(a), 0.5 + 0.3 * det::sin(a)]
         })
         .collect();
     let to3 = |uv: [f64; 2]| [4.0 * uv[0], 4.0 * uv[1], z0 + 4.0 * uv[1] * tilt];
@@ -1334,8 +1336,8 @@ fn gen_analytic_corner(rng: &mut Rng) -> Inputs {
             let t = turn + std::f64::consts::TAU * i as f64 / sides as f64;
             let t = if reverse { -t } else { t };
             [
-                0.5 * (lo.x + hi.x) + frac * (hi.x - lo.x) * t.cos(),
-                0.5 * (lo.y + hi.y) + frac * (hi.y - lo.y) * t.sin(),
+                0.5 * (lo.x + hi.x) + frac * (hi.x - lo.x) * det::cos(t),
+                0.5 * (lo.y + hi.y) + frac * (hi.y - lo.y) * det::sin(t),
             ]
         };
         let mut c3 = Vec::with_capacity(sides);

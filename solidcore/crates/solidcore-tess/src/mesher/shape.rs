@@ -11,7 +11,9 @@
 //!   surface by more than the tolerance gets a point at its circumcentre: the centre of its 3D
 //!   circle, put on the surface at its closest point (from the parameters the triangle's own
 //!   map from its plane gives it), so the point is chosen in 3D, and (u, v) only locates it.
-//!   A point nearer a node than [`CROWDED`] of the triangle's longest side is not added.
+//!   A point nearer a node than [`CROWDED`] of the triangle's longest side is not added. Its sag
+//!   is measured from its corners' points on the surface: a boundary node is its edge's point,
+//!   off the face by up to the edge's tolerance, a gap no point added in the face narrows.
 //! - A point that would encroach on a boundary side (lie within the ball the side is a diameter
 //!   of, or past it) is not added: the side is split instead, which the face cannot do alone,
 //!   since the side is an edge's segment its neighbour shares. The sides are returned, to be put
@@ -37,6 +39,7 @@ use crate::ShapeLimit;
 use solidcore::Vec3;
 
 use super::size::{SizeAt, local};
+use solidcore::math::det;
 
 /// A side is split once it is this many times the side asked (as [`super::cdt`]'s refinement).
 const LONG: f64 = 1.5;
@@ -68,6 +71,14 @@ pub(crate) struct Rules<'a> {
     /// The parameters of a 3D point on or near the surface (within the distance given), from
     /// the parameters given, unwrapped to them: the face's surface's closest point.
     pub project: &'a dyn Fn(Vec3, [f64; 2], f64) -> Option<[f64; 2]>,
+    /// How far a point near the surface lies off it, given the parameters it stands for (0 where
+    /// the surface does not evaluate there).
+    pub off: &'a dyn Fn([f64; 2], Vec3) -> f64,
+    /// How far the middle of the triangle with these corners on the surface lies off it, given the
+    /// mean of their parameters.
+    pub middle_off: &'a dyn Fn([f64; 2], [Vec3; 3]) -> f64,
+    /// Where the surface lies off a side though its middle does not ([`super::cdt::Sag::strays`]).
+    pub strays: super::cdt::Strays<'a>,
 }
 
 /// A point is not added nearer a node than this fraction of the longest side of the triangle it
@@ -130,7 +141,7 @@ fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
 /// The angle at `o` between the directions to `a` and `b` (radians; 0 where one is empty).
 fn angle(o: Vec3, a: Vec3, b: Vec3) -> f64 {
     let (x, y) = (a - o, b - o);
-    x.cross(y).len().atan2(x.dot(y))
+    det::atan2(x.cross(y).len(), x.dot(y))
 }
 
 impl Mesh<'_> {
@@ -259,13 +270,13 @@ impl Mesh<'_> {
             let size = (0..3)
                 .map(|k| {
                     let [p0, p1, _] = super::rot3(ps, k);
-                    (p1[0] - p0[0]).hypot(p1[1] - p0[1])
+                    det::hypot(p1[0] - p0[0], p1[1] - p0[1])
                 })
                 .fold(0.0, f64::max);
             for k in 0..3 {
                 let [a, b, _] = super::rot3(tri, k);
                 let [pa, pb, _] = super::rot3(ps, k);
-                let len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+                let len = det::hypot(pb[0] - pa[0], pb[1] - pa[1]);
                 if !(len > 0.0) {
                     continue;
                 }
@@ -374,6 +385,12 @@ pub(crate) fn shape(
             }
         }
     }
+    // Each boundary node's point on the surface, at its parameters. A boundary node is its edge's
+    // point, which may stand off the face by as much as the edge's tolerance ([`super::boundary`]):
+    // a gap of the record that no split narrows. A triangle's sag is measured from its corners'
+    // points on the surface, so it is refined for how far it cuts across the surface, not for
+    // that gap, which every triangle along the edge would otherwise keep however small it got.
+    let on_surface: Vec<Option<Vec3>> = (0..boundary).map(|i| uv.get(i).and_then(|&q| point(q))).collect();
     let stuck = vec![false; tris.len()];
     let frozen: Vec<bool> = (0..tris.len()).map(|t| fans.contains(&t)).collect();
     let ring: std::collections::BTreeMap<(u32, u32), u8> = ring_sides.iter().map(|&(a, b)| (key(a, b), 0)).collect();
@@ -389,7 +406,7 @@ pub(crate) fn shape(
     all.sort_unstable();
     m.flip(all, per);
     let h_at = |p: Vec3| local(rules.h, rules.size_at, p);
-    let floor = if rules.tol.is_finite() && rules.tol > 0.0 { (1e-3 * rules.tol).powi(2) } else { 0.0 };
+    let floor = if rules.tol.is_finite() && rules.tol > 0.0 { det::powi(1e-3 * rules.tol, 2) } else { 0.0 };
     let mut limits: Vec<ShapeLimit> = Vec::new();
     // The sides points would encroach on, by their nodes in index order.
     let mut encroached: std::collections::BTreeMap<(u32, u32), (u32, u32)> = std::collections::BTreeMap::new();
@@ -402,6 +419,8 @@ pub(crate) fn shape(
         t.sort_unstable();
         t
     };
+    // Whether each side looked at strays between its middle and its ends: its nodes never move.
+    let mut strays: BitsMap<(u32, u32), bool> = BitsMap::default();
     let mut queue: VecDeque<u32> = (0..m.tris.len()).filter_map(|t| u32::try_from(t).ok()).collect();
     while let Some(ti) = queue.pop_front() {
         let Some(&t) = m.tris.get(ti as usize) else { continue };
@@ -412,15 +431,25 @@ pub(crate) fn shape(
         // Its angles, sides, and how far its middle and its inner sides' middles lie off the surface.
         let angles = [angle(a, b, c), angle(b, c, a), angle(c, a, b)];
         let (sharpest, at) = angles.iter().copied().enumerate().map(|(k, x)| (x, k)).fold((f64::INFINITY, 0), |best, x| if x.0 < best.0 { x } else { best });
-        let centroid = (a + b + c) * (1.0 / 3.0);
+        // An inner node is its point on the surface; a boundary node where the surface does not
+        // evaluate is taken where it is, as `off` takes a middle that does not evaluate.
+        let on = |i: u32, p: Vec3| on_surface.get(i as usize).copied().flatten().unwrap_or(p);
+        let (sa, sb, sc) = (on(t[0], a), on(t[1], b), on(t[2], c));
         let middle = [(qa[0] + qb[0] + qc[0]) / 3.0, (qa[1] + qb[1] + qc[1]) / 3.0];
-        let off = |q: [f64; 2], x: Vec3| point(q).map_or(0.0, |s| s.dist(x));
+        let off = rules.off;
         let long = [(a, b), (b, c), (c, a)].iter().any(|(x, y)| x.dist(*y) > LONG * h_at((*x + *y) * 0.5));
-        let sags = off(middle, centroid) > rules.tol
+        let sags = (rules.middle_off)(middle, [sa, sb, sc]) > rules.tol
             || (0..3).any(|k| {
                 let [i, j, _] = super::rot3(t, k);
-                let ([pi, pj, _], [ui, uj, _]) = (super::rot3([a, b, c], k), super::rot3([qa, qb, qc], k));
+                let ([pi, pj, _], [ui, uj, _]) = (super::rot3([sa, sb, sc], k), super::rot3([qa, qb, qc], k));
                 !m.kept(key(i, j)) && off([(ui[0] + uj[0]) * 0.5, (ui[1] + uj[1]) * 0.5], (pi + pj) * 0.5) > rules.tol
+            });
+        // A side whose middle is on the surface may still cut across a narrow bump beside it.
+        let sags = sags
+            || (0..3).any(|k| {
+                let [i, j, _] = super::rot3(t, k);
+                let ([pi, pj, _], [ui, uj, _]) = (super::rot3([sa, sb, sc], k), super::rot3([qa, qb, qc], k));
+                !m.kept(key(i, j)) && *strays.entry(key(i, j)).or_insert_with(|| (rules.strays)([ui, uj], [pi, pj]).is_some())
             });
         let sharp = sharpest < rules.min_angle;
         if !(sharp || long || sags) {
@@ -636,7 +665,7 @@ fn off_centre(m: &Mesh<'_>, e: (u32, u32), rules: &Rules) -> Option<(u32, [f64; 
     if !(length > 0.0 && reach > 0.0) {
         return None;
     }
-    let height = 0.5 * length * (rules.min_angle * (1.0 + 1e-3)).tan();
+    let height = 0.5 * length * det::tan(rules.min_angle * (1.0 + 1e-3));
     let target = mid + across * (height / reach);
     let qm = [0.5 * (qx[0] + qy[0]), 0.5 * (qx[1] + qy[1])];
     let f = height / reach;

@@ -3,6 +3,7 @@
 //! `NoRoomReason::BreaksThrough` refuses them as [`Error::TooLarge`] with
 //! [`RoomReason::BreaksThrough`].
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
+use solidcore::math::det;
 
 mod common;
 
@@ -299,8 +300,8 @@ fn a_curved_face_clear_of_the_band_leaves_its_stretches_judged() {
 fn tapered_hollow() -> Body {
     use solidcore_ops::boolean::boolean;
     let hollow = make_box([-50.0, -30.0, -1.0], [100.0, 60.0, 41.0]).unwrap();
-    let a = 0.02_f64.atan();
-    let (c, s) = (a.cos(), a.sin());
+    let a = det::atan(0.02_f64);
+    let (c, s) = (det::cos(a), det::sin(a));
     hollow
         .transform(&[
             [c, s, 0.0, 0.0],
@@ -345,8 +346,8 @@ fn oblique_end() -> Body {
     let hollow = make_box([-50.0, -30.0, -1.0], [110.0, 60.0, 41.0]).unwrap();
     let cut = make_box([0.0, -100.0, -10.0], [100.0, 200.0, 70.0]).unwrap();
     // turned about z so that its x = 0 face has normal (1, -0.1, 0), then moved to x = 46
-    let a = (-0.1_f64).atan();
-    let (c, s) = (a.cos(), a.sin());
+    let a = det::atan(-0.1_f64);
+    let (c, s) = (det::cos(a), det::sin(a));
     // (rows are the images of x, y, z and the move, as `Body::transform` reads them)
     cut.transform(&[
         [c, s, 0.0, 0.0],
@@ -478,4 +479,460 @@ fn an_inside_round_never_loaded_is_no_fill() {
         session.error_info().no_room_reason(),
         Some(NoRoomReason::BreaksThrough)
     );
+}
+
+/// A box `size` at `lo` hollowed `wall` to a closed void (no face open), less the box `notch`
+/// (its corner and size): S8496's plate and #19696's block.
+fn hollowed_and_notched(lo: [f64; 3], size: [f64; 3], wall: f64, notch: [[f64; 3]; 2]) -> Body {
+    let outer = make_box(lo, size).unwrap();
+    let order = outer.own_order();
+    shell(&outer, &order, &[], -wall).unwrap();
+    let notch = make_box(notch[0], notch[1]).unwrap();
+    boolean::boolean(outer, notch, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// The volume a mitred round `r` of a top face's outline takes off past its faces where the
+/// top is a slab `d` < r thick over the hollow, along a run of length `a` (the notch's back
+/// edge) and its two inner corners. Over a top point at plan distance t from the outline the
+/// round drops the top by g(t) = r - sqrt(r^2 - (r - t)^2), the slab's depth `d` where
+/// g(t) > d, t < t0 = r - u0, u0 = sqrt(r^2 - c^2), c = r - d. The level sets there have
+/// length a + 4t (the back edge and, at each inner corner, the max-norm square's two sides),
+/// so the round's own integral takes E = integral of (g - d)(a + 4t) over [0, t0] more than
+/// the slab holds: with u = r - t and A = a + 4r,
+/// E = c A (r - u0) - 2 c^3 - A (r^2 asin(c / r) - u0 c) / 2 + 4 c^3 / 3.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn past_the_slab(r: f64, d: f64, a: f64) -> f64 {
+    let c = r - d;
+    let u0 = (r * r - c * c).sqrt();
+    let big_a = a + 4.0 * r;
+    c * big_a * (r - u0) - 2.0 * c.powi(3) - big_a * (r * r * (c / r).asin() - u0 * c) / 2.0
+        + 4.0 * c.powi(3) / 3.0
+}
+
+/// The volume a mitred round `r` takes off a top face's outline of length `l0` with six
+/// convex and two reflex right-angled corners, every wall under it upright and deep
+/// (s3267's): L(t) = l0 - 8t, so L0 r^2 (1 - pi/4) - 8 r^3 (5/6 - pi/4).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn mitred_outline(r: f64, l0: f64) -> f64 {
+    l0 * r * r * QUARTER - 8.0 * r.powi(3) * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4)
+}
+
+/// The top loop's eight edges by their middles, rounded `r` with mitred turns: the volume,
+/// and the face count.
+fn round_top_loop(b: &Body, middles: &[[f64; 3]; 8], r: f64) -> (f64, usize) {
+    let edges: Vec<usize> = middles.iter().map(|&p| edge_at(b, p)).collect();
+    let options = BlendOptions {
+        turn: Turn::Mitre,
+        ..BlendOptions::default()
+    };
+    blend_with(b, Blend::Round, &edges, &[r], &[], Corners::Filled, options).unwrap();
+    (volume(b), b.counts().unwrap()[0])
+}
+
+fn within(v: f64, want: f64, rel: f64) {
+    assert!((v - want).abs() <= rel * want, "{v} vs {want}");
+}
+
+/// #19696: a 60 x 40 x 25 block hollowed to 2.4 mm walls, a 4.8 x 4.8 notch 12.5 deep
+/// centred on its top's +Y edge (through the wall into the hollow), the top's outer loop
+/// rounded 2.8 with mitred turns, scaled by s. The notch's back edge and its two inner
+/// corners lie over the hollow, under a 2.4 slab: the round runs past the slab's underside
+/// there and its pieces past it are trimmed off at the creases. The shape is the same at
+/// every scale, so it builds at every scale: at half size and below a piece's probe point
+/// came within the trim's tolerance of the piece's own crease and was refused as lying on
+/// the body's boundary away from its creases. V0 = 60 40 25 - 55.2 35.2 20.2 - 4.8 2.4 12.5
+/// (the notch takes only the wall), less s3267's mitred outline (L0 = 204.8), plus what
+/// the slab does not hold ([`past_the_slab`]); each scaled by s^3. Faces: bottom, top, five
+/// outer sides, the notch's sides and floor (its back is rounded away), eight rounds, the
+/// hollow's six = 23.
+#[test]
+fn a_round_past_a_slab_over_a_hollow_builds_at_every_scale() {
+    all_fixes();
+    let v0 = 60.0 * 40.0 * 25.0 - 55.2 * 35.2 * 20.2 - 4.8 * 2.4 * 12.5;
+    let want = v0 - mitred_outline(2.8, 204.8) + past_the_slab(2.8, 2.4, 4.8);
+    for s in [2.0, 1.0, 0.75, 0.7, 0.5, 0.1] {
+        let b = hollowed_and_notched(
+            [-30.0 * s, -20.0 * s, 0.0],
+            [60.0 * s, 40.0 * s, 25.0 * s],
+            2.4 * s,
+            [[-2.4 * s, 17.6 * s, 12.5 * s], [4.8 * s, 4.8 * s, 12.5 * s]],
+        );
+        let top = 25.0 * s;
+        let middles = [
+            [0.0, -20.0 * s, top],
+            [30.0 * s, 0.0, top],
+            [-30.0 * s, 0.0, top],
+            [-16.2 * s, 20.0 * s, top],
+            [16.2 * s, 20.0 * s, top],
+            [0.0, 17.6 * s, top],
+            [-2.4 * s, 18.8 * s, top],
+            [2.4 * s, 18.8 * s, top],
+        ];
+        let (v, faces) = round_top_loop(&b, &middles, 2.8 * s);
+        within(v, want * s * s * s, 1e-9);
+        assert_eq!(faces, 23, "scale {s}");
+    }
+}
+
+/// #19696, S8496: a 1000 x 200 x 1 plate hollowed to 0.24 mm walls, a 0.48 x 0.48 notch
+/// 0.5 deep centred on its top's +Y edge, the top's outer loop rounded 0.28 with mitred
+/// turns: the block's corner at a tenth of its size (the slab 0.24, the notch reaching 0.24
+/// into the top, r 0.28) on a part 1000 long. V0 = 1000 200 1 - 999.52 199.52 0.52 - 0.48
+/// 0.24 0.5, less the mitred outline (L0 = 2400.48), plus [`past_the_slab`]. Faces as the
+/// block's: 23.
+#[test]
+fn a_round_past_a_slab_over_a_hollow_builds_on_a_long_thin_plate() {
+    all_fixes();
+    let b = hollowed_and_notched(
+        [-500.0, -100.0, 0.0],
+        [1000.0, 200.0, 1.0],
+        0.24,
+        [[-0.24, 99.76, 0.5], [0.48, 0.48, 0.5]],
+    );
+    let middles = [
+        [0.0, -100.0, 1.0],
+        [500.0, 0.0, 1.0],
+        [-500.0, 0.0, 1.0],
+        [-250.0, 100.0, 1.0],
+        [250.0, 100.0, 1.0],
+        [0.0, 99.76, 1.0],
+        [-0.24, 99.88, 1.0],
+        [0.24, 99.88, 1.0],
+    ];
+    let v0 = 1000.0 * 200.0 * 1.0 - 999.52 * 199.52 * 0.52 - 0.48 * 0.24 * 0.5;
+    let want = v0 - mitred_outline(0.28, 2400.48) + past_the_slab(0.28, 0.24, 0.48);
+    let (v, faces) = round_top_loop(&b, &middles, 0.28);
+    within(v, want, 1e-9);
+    assert_eq!(faces, 23);
+}
+
+/// #34666: a 40 x 30 x 20 box with its four upright edges rounded R5 and an internal spherical
+/// void of radius 1.9 at (20, 1.91, 18.09) (0.01 below z = 20 and 0.01 behind y = 0): rounding
+/// the top rim at r = 2 reaches 0.027 mm into the void over |x - 20| < 0.3208 mm, which sits
+/// strictly between the 32 uniform stations along the 30 mm y = 0 edge. The break-through check
+/// finds it (past the exact tangency limit r = (1.91 sqrt(2) - 1.9) / (sqrt(2) - 1) = 1.934144
+/// mm), and the round is then built past the void (`blend::past_voids`): the void opens into the round's face, and the round takes the
+/// unvoided closed form less the ball's piece beyond the round's surface, which the void had
+/// already taken. That piece, across each section of the round normal to the edge at distance
+/// s from the ball's centre: the ball's disc of radius rho = sqrt(R^2 - s^2), its centre
+/// d = 0.09 sqrt(2) off the round's axis, outside the round's circle of radius r, all of it in
+/// the round's corner; pi rho^2 less the two circles' overlap, integrated over s (Simpson).
+#[test]
+#[allow(clippy::disallowed_methods)] // a closed-form oracle, not ops geometry
+fn a_round_into_an_internal_void_sphere_opens_into_it() {
+    all_fixes();
+    // volumes to well under the ball's piece (a few thousandths), the part being some 23500
+    let fine = |b: &Body| b.volume(1e-12).unwrap();
+    let rounded = |b: &Body, edges: &[usize], r: f64| {
+        let c = b.copy().unwrap();
+        blend(&c, Blend::Round, edges, &[r], &[], Corners::Filled).unwrap();
+        assert!(c.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        fine(&c)
+    };
+    let rounded_box = || {
+        let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+        let verticals = [
+            edge_at(&b, [0.0, 0.0, 10.0]),
+            edge_at(&b, [40.0, 0.0, 10.0]),
+            edge_at(&b, [40.0, 30.0, 10.0]),
+            edge_at(&b, [0.0, 30.0, 10.0]),
+        ];
+        blend(&b, Blend::Round, &verticals, &[5.0], &[], Corners::Filled).unwrap();
+        b
+    };
+    let b = rounded_box();
+    let void = make_sphere([20.0, 1.91, 18.09], 1.9).unwrap();
+    let b = boolean::boolean(b, void, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+
+    let c = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let top_edges: Vec<usize> = [
+        [20.0, 0.0, 20.0],
+        [40.0, 15.0, 20.0],
+        [20.0, 30.0, 20.0],
+        [0.0, 15.0, 20.0],
+        [c, c, 20.0],
+        [40.0 - c, c, 20.0],
+        [40.0 - c, 30.0 - c, 20.0],
+        [c, 30.0 - c, 20.0],
+    ]
+    .into_iter()
+    .map(|p| edge_at(&b, p))
+    .collect();
+
+    // the unvoided round's closed form: a quarter's corner along the four straight runs, and
+    // the four torus corners round the R5 arcs
+    let taken_clear = |r: f64| {
+        let straight_len = 2.0 * (30.0 + 20.0);
+        let corner_torus_taken = 2.0
+            * std::f64::consts::PI
+            * r
+            * r
+            * (5.0 * QUARTER - (5.0 / 6.0 - std::f64::consts::FRAC_PI_4) * r);
+        QUARTER * r * r * straight_len + corner_torus_taken
+    };
+    // the ball's piece beyond the round's circle of radius `r`, its centre `d` off the axis
+    let beyond = |r: f64, d: f64, big: f64| {
+        let outside = |rho: f64| {
+            if d + rho <= r {
+                return 0.0;
+            }
+            let overlap = if d + r <= rho {
+                std::f64::consts::PI * r * r
+            } else {
+                let a = ((d * d + rho * rho - r * r) / (2.0 * d * rho)).clamp(-1.0, 1.0);
+                let b = ((d * d + r * r - rho * rho) / (2.0 * d * r)).clamp(-1.0, 1.0);
+                let k = (-d + rho + r) * (d + rho - r) * (d - rho + r) * (d + rho + r);
+                rho * rho * det::acos(a) + r * r * det::acos(b) - 0.5 * det::sqrt(k.max(0.0))
+            };
+            std::f64::consts::PI * rho * rho - overlap
+        };
+        // where rho = r - d, the disc first reaches past the circle
+        let s0 = det::sqrt(big * big - (r - d) * (r - d));
+        let n = 200_000;
+        let h = 2.0 * s0 / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let s = -s0 + f64::from(i) * h;
+            let w = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += w * outside(det::sqrt((big * big - s * s).max(0.0)));
+        }
+        sum * h / 3.0
+    };
+
+    let s2 = std::f64::consts::SQRT_2;
+    let v_before = fine(&b);
+    let lens = beyond(2.0, 0.09 * s2, 1.9);
+    assert!(lens > 1e-3, "{lens}");
+    let v_after = rounded(&b, &top_edges, 2.0);
+    let want = taken_clear(2.0) - lens;
+    assert!(
+        ((v_before - v_after) - want).abs() < 1e-6,
+        "r=2: taken={} want={want} (lens {lens})",
+        v_before - v_after
+    );
+
+    // Just below the exact tangency limit (1.934144 mm), the round stays strictly inside the solid
+    // and takes the unvoided round's closed form.
+    let r_ok = 1.92;
+    let v_after = rounded(&b, &top_edges, r_ok);
+    assert!(
+        ((v_before - v_after) - taken_clear(r_ok)).abs() < 1e-6,
+        "r={r_ok}: taken={} want={}",
+        v_before - v_after,
+        taken_clear(r_ok)
+    );
+
+    // A narrow internal spherical void tucked behind one of the R5 curved corner arcs (at 45 deg
+    // on the (5, 5) corner, 0.01 inside the cylinder and 0.01 below z = 20), its arc rounded 2:
+    // the round opens into it there too. The ball's piece beyond the round is measured
+    // independently: what the round takes off the part without the void, intersected with the
+    // ball.
+    let rad_from_corner = 5.0 - 1.91;
+    let cx = 5.0 - rad_from_corner * std::f64::consts::FRAC_1_SQRT_2;
+    let corner_mid = [c, c, 20.0];
+    let clear = rounded_box();
+    let clear_edge = edge_at(&clear, corner_mid);
+    let clear_before = fine(&clear);
+    let rounded_clear = clear.copy().unwrap();
+    blend(
+        &rounded_clear,
+        Blend::Round,
+        &[clear_edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let clear_taken = clear_before - fine(&rounded_clear);
+    let removed = boolean::boolean(clear, rounded_clear, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let in_ball = boolean::boolean(
+        removed,
+        make_sphere([cx, cx, 18.09], 1.9).unwrap(),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let corner_lens = fine(&in_ball);
+    assert!(corner_lens > 1e-4, "{corner_lens}");
+
+    let b_corner = rounded_box();
+    let void_corner = make_sphere([cx, cx, 18.09], 1.9).unwrap();
+    let b_corner = boolean::boolean(b_corner, void_corner, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let corner_edge = edge_at(&b_corner, corner_mid);
+    let corner_before = fine(&b_corner);
+    let built = b_corner.copy().unwrap();
+    blend(
+        &built,
+        Blend::Round,
+        &[corner_edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(built.check(CheckLevel::All).unwrap().is_valid());
+    let got = corner_before - fine(&built);
+    assert!(
+        (got - (clear_taken - corner_lens)).abs() < 1e-6,
+        "corner: taken={got} want={} (lens {corner_lens})",
+        clear_taken - corner_lens
+    );
+    let ok_corner = b_corner.copy().unwrap();
+    blend(
+        &ok_corner,
+        Blend::Round,
+        &[corner_edge],
+        &[1.8],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(ok_corner.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The #34666 part with a ball void tucked behind its (5, 5) corner arc, as in
+/// [`a_round_into_an_internal_void_sphere_opens_into_it`]: the box 40 x 30 x 20, its four
+/// upright edges rounded 5, less the ball of radius 1.9 at (cx, cx, 18.09), 0.01 inside the
+/// corner's cylinder and 0.01 below z = 20, so a round of 2 on the corner's top arc reaches
+/// into it. With the arc's middle.
+fn box_with_a_void_behind_its_corner() -> (Body, [f64; 3]) {
+    let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+    let verticals = [
+        edge_at(&b, [0.0, 0.0, 10.0]),
+        edge_at(&b, [40.0, 0.0, 10.0]),
+        edge_at(&b, [40.0, 30.0, 10.0]),
+        edge_at(&b, [0.0, 30.0, 10.0]),
+    ];
+    blend(&b, Blend::Round, &verticals, &[5.0], &[], Corners::Filled).unwrap();
+    let cx = 5.0 - (5.0 - 1.91) * std::f64::consts::FRAC_1_SQRT_2;
+    let b = boolean::boolean(
+        b,
+        make_sphere([cx, cx, 18.09], 1.9).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let c = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    (b, [c, c, 20.0])
+}
+
+/// tangency-labs/solidcraft#34856 review: a void that holds material (a hollow of radius 4 at
+/// (20, 15, 10) with a ball of radius 2 floating in it, so the hollow's region has two shells,
+/// its own and the ball's) beside the void the corner's round reaches into. Filling the hollow
+/// by its outer shell alone and cutting it again would take the floating ball away with it, so
+/// the retry past the voids is not made: the round is refused as breaking through, as it was
+/// before the retry, and the part keeps every bit of its material (its volume unchanged to the
+/// bit, the ball's 32 pi / 3 still in it). The same part without the floating ball builds.
+#[test]
+fn a_round_into_a_void_beside_a_hollow_holding_a_ball_keeps_the_ball() {
+    all_fixes();
+    let (b, corner_mid) = box_with_a_void_behind_its_corner();
+    let hollow = make_sphere([20.0, 15.0, 10.0], 4.0).unwrap();
+    let b = boolean::boolean(b, hollow, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    // without the floating ball the retry builds the round
+    let open = b.copy().unwrap();
+    let open_edge = edge_at(&open, corner_mid);
+    blend(
+        &open,
+        Blend::Round,
+        &[open_edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(open.check(CheckLevel::All).unwrap().is_valid());
+
+    let ball = make_sphere([20.0, 15.0, 10.0], 2.0).unwrap();
+    let without_ball = b.volume(1e-12).unwrap();
+    let b = boolean::boolean(b, ball, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let before = b.volume(1e-12).unwrap();
+    let ball_volume = 32.0 * std::f64::consts::PI / 3.0;
+    assert!(
+        ((before - without_ball) - ball_volume).abs() < 1e-6,
+        "{before} {without_ball}"
+    );
+    // the premise: a void region of two shells (the hollow's and the floating ball's)
+    let (record, _) = b.to_record().unwrap();
+    assert!(
+        record.regions.iter().any(|r| r.void && r.shells.len() == 2),
+        "{:?}",
+        record.regions
+    );
+    let edge = edge_at(&b, corner_mid);
+    let bits = before.to_bits();
+    let counts = b.counts().unwrap();
+    match blend(&b, Blend::Round, &[edge], &[2.0], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::BreaksThrough),
+            ..
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.volume(1e-12).unwrap().to_bits(), bits);
+    assert_eq!(b.counts().unwrap(), counts);
+}
+
+/// tangency-labs/solidcraft#34856 review: a round into a void that is stopped is a stop
+/// wherever the retry past the voids is when it stops (the copies, the void's solid read back,
+/// the booleans, the blend on the filled part, the checks), never the refusal the retry gives
+/// back: cancelled at eight polls spread over the whole call, it answers `Cancelled` or, where
+/// the cancel lands in a last poll nothing stops at, the round; on a call's fuel of 1000 units,
+/// `OutOfFuel` or the round. The part is unchanged by every stop. (The void's solid read back
+/// alone, stopped: `blend::past_voids`' own test.)
+#[test]
+fn a_stopped_round_into_a_void_is_a_stop() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::fuel::{self, Fuel};
+    all_fixes();
+    let (b, corner_mid) = box_with_a_void_behind_its_corner();
+    let edge = edge_at(&b, corner_mid);
+    let before = b.volume(1e-12).unwrap().to_bits();
+    // the copy and the volume taken under the stop too: either may be what stops
+    let round = || {
+        let c = b.copy()?;
+        blend(&c, Blend::Round, &[edge], &[2.0], &[], Corners::Filled)?;
+        c.volume(1e-12)
+    };
+    // unstopped, counted: it builds, and spends this many polls
+    let counted = CancelToken::after_polls(u64::MAX);
+    let want = cancel::within(&counted, round).unwrap_or_else(|e| panic!("{e} {e:?}"));
+    let polls = counted.polls().unwrap();
+    assert!(polls >= 64, "{polls}");
+    let mut cancelled = 0;
+    for k in 1..=8 {
+        let n = (polls * k / 8).clamp(1, polls);
+        let token = CancelToken::after_polls(n);
+        match cancel::within(&token, round) {
+            Err(Error::Cancelled) => cancelled += 1,
+            Ok(v) => assert_eq!(v.to_bits(), want.to_bits(), "poll {n}"),
+            other => panic!("cancelled at poll {n} of {polls}: {other:?}"),
+        }
+        assert_eq!(b.volume(1e-12).unwrap().to_bits(), before, "poll {n}");
+    }
+    assert!(cancelled >= 7, "{cancelled} of 8 cancelled");
+    match fuel::within(Fuel::Limit(1000), round) {
+        Ok(v) => assert_eq!(v.to_bits(), want.to_bits()),
+        Err(Error::OutOfFuel { .. }) => {}
+        Err(other) => panic!("{other} {other:?}"),
+    }
+    assert_eq!(b.volume(1e-12).unwrap().to_bits(), before);
 }
