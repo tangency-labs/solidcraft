@@ -1502,7 +1502,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             // a design saved before `corners` moves each face on its own, as it always did (#32027)
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
-            let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
+            let (made, kept_apart, cross) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &crate::plain(faces))?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
                 let picks = if *chain { smooth_chain(mb, &crate::plain(faces)) } else { crate::plain(faces) };
@@ -1515,11 +1515,28 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                 }
                 let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
-                Ok((Traced::step(moved, &[&mb.traced()]), kept_apart))
+                // Joined, two faces that share no corner can still move through each other: said,
+                // and built as it always was (#40106). Moved apart, faces may cross as asked.
+                let cross = if d != 0.0 && corners == kernel::OffsetCorners::Extended {
+                    match kernel::offsets_that_cross(&mb.body, &moved) {
+                        Ok(cross) => cross,
+                        Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                        Err(e) => {
+                            log::warn!("Surface Offset `{}`: its faces could not be compared for crossing each other: {e}", f.name);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((Traced::step(moved, &[&mb.traced()]), kept_apart, cross))
             })?;
             // faces extended corners could not join move apart: never silently (#32027)
             for note in kept_apart {
                 append_warning(warning, format!("Offset: {note}"));
+            }
+            if let Some(cross) = cross {
+                append_warning(warning, format!("Offset: {cross}"));
             }
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
