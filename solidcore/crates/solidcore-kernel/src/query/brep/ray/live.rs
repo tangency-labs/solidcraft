@@ -235,21 +235,24 @@ impl KeptFaceCaches {
     }
 
     /// Runs `f` with a [`BrepFaceServices`] seeded from the kept face caches for `(k, brep)`
-    /// and puts the updated caches back afterwards.
-    pub fn with_services<T>(
+    /// and puts the updated caches back afterwards. `brep` is a `&mut Brep` or a lent
+    /// [`BrepEdit`].
+    pub fn with_services<'b, T>(
         &self,
         k: &Kernel,
-        brep: &mut Brep,
+        brep: impl Into<BrepEdit<'b>>,
         f: impl FnOnce(&mut BrepFaceServices<'_>) -> Result<T>,
     ) -> Result<T> {
-        let key = FaceCacheKey::of(k, brep);
+        let brep = brep.into();
+        let key = FaceCacheKey::of(k, &brep);
         let caches = self.take(&key);
         let built_before: Vec<FaceId> = built_faces(&caches).collect();
-        let mut services = BrepFaceServices::with_caches(brep, caches);
+        let mut services = BrepFaceServices::with_edit(brep, caches);
         let res = f(&mut services);
         let caches = services.into_caches();
+        // (`built_before` is sorted, as in `solve_mutable_brep_point_kept`)
         let built = built_faces(&caches)
-            .filter(|face| !built_before.contains(face))
+            .filter(|face| built_before.binary_search(face).is_err())
             .count();
         self.put(&key, caches, built);
         res

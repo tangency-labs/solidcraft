@@ -743,6 +743,14 @@ impl MeshIndex {
         self.first_triangle(mesh, o, dir)
     }
 
+    /// Successive ray crossings through this mesh's triangle index, with the first
+    /// beyond `limit`, bounded by `maximum` hits. Shared with modelling mesh walls.
+    pub fn crossing_distances(&self, mesh: &Mesh, o: Vec3, dir: Vec3, limit: f64, tol: f64, maximum: usize) -> Vec<f64> {
+        cad_geom::ray_frame::crossing_distances(o, dir, limit, tol, maximum, |origin, direction| {
+            self.first_triangle(mesh, origin, direction).map(|(distance, _)| distance)
+        })
+    }
+
     fn first_triangle(&self, mesh: &Mesh, o: Vec3, dir: Vec3) -> Option<(f64, usize)> {
         let frame = crate::mesh::RayFrame::new(o, dir)?;
         if mesh.triangle_count() != self.triangle_count {

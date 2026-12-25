@@ -137,6 +137,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 
 /// Entry points that ask no kernel, so have nothing to say here.
 const NO_KERNEL: &[&str] = &[
+    "of_body",
     "inertia_tensor",
     "is_valid",
     "failed_tests",
