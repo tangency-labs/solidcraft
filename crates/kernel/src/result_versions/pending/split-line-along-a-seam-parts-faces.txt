@@ -1,0 +1,1 @@
+split: a Split Face line along a cylinder's seam is kept with the faces it parts, so a colour on one stays off the other (#39630)

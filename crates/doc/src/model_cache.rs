@@ -586,18 +586,24 @@ impl Writer {
             return *i;
         }
         let names = crate::naming::names(b);
-        // A Split Face piece's former name follows, and the pieces a split line on a seam parts
-        // from a face (only then, so other records read as before).
+        // A Split Face piece's former name follows (only then, so other records read as before).
         let info: Vec<Json> = names
             .info
             .iter()
             .map(|i| match &i.former {
-                former if !i.parted.is_empty() => json!([i.aliases, i.bounds, i.verified, i.synonyms, former, i.parted]),
                 Some(former) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former]),
                 None => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
             })
             .collect();
-        self.names.push(json!({"faces": *names.faces, "info": info}));
+        let mut record = json!({"faces": *names.faces, "info": info});
+        // The pieces a split line on a seam parts from a face, by face: beside `info`, whose items
+        // earlier versions read only as long as they knew them; they pass over a key they don't know.
+        let parted: Vec<(usize, &std::collections::BTreeSet<String>)> =
+            names.info.iter().enumerate().filter(|(_, i)| !i.parted.is_empty()).map(|(face, i)| (face, &i.parted)).collect();
+        if !parted.is_empty() {
+            record["parted"] = json!(parted);
+        }
+        self.names.push(record);
         self.names_index.insert(id, self.names.len() - 1);
         self.names.len() - 1
     }
@@ -1193,17 +1199,9 @@ impl PendingChecks {
 }
 
 /// A face's [`FaceInfo`] as the model cache keeps it: its aliases, bounds, whether exact, its
-/// synonyms and, for a Split Face piece, the name it had before (absent in records without one),
-/// then the roles of the pieces a split line on a seam parts from it (absent where none is).
+/// synonyms and, for a Split Face piece, the name it had before (absent in records without one).
 #[derive(serde::Deserialize)]
-struct SavedFaceInfo(
-    Vec<String>,
-    std::collections::BTreeSet<String>,
-    bool,
-    Vec<String>,
-    #[serde(default)] Option<String>,
-    #[serde(default)] std::collections::BTreeSet<String>,
-);
+struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
 
 /// `T` read from a saved record where it is: `serde_json::from_value` would take a copy of the
 /// record's whole JSON first.
@@ -1261,17 +1259,23 @@ impl SavedModel {
             if info.len() != faces.len() {
                 return Err(bad("saved model: names"));
             }
-            let info = info
+            let mut info: Vec<FaceInfo> = info
                 .into_iter()
-                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former, parted)| FaceInfo {
+                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former)| FaceInfo {
                     aliases,
                     synonyms,
                     bounds,
                     verified,
                     former,
-                    parted,
+                    ..FaceInfo::default()
                 })
                 .collect();
+            if let Some(parted) = n.get("parted") {
+                let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
+                for (face, roles) in parted {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
+                }
+            }
             names.push(Arc::new(Names::new(faces, info)));
         }
         let sketches: Vec<Arc<SolvedSketch>> = kernel::map_on_threads(list("sketches")?, 16, |s: &Json| -> Result<Arc<SolvedSketch>> {

@@ -1216,6 +1216,10 @@ fn a_colour_stays_on_its_side_of_a_split_line_on_the_seam_of_a_split_face() {
         assert_eq!(coloured(&s, &copy), [(face_at(&s, &copy, there).0, red)], "{degrees}, the copy");
 
         let saved = s.model.saved(&s.doc).unwrap();
+        // Earlier versions refuse a whole saved model with a face record of more than five items.
+        let names = saved.records["names"].as_array().unwrap();
+        assert!(names.iter().any(|n| n.get("parted").is_some()), "the parted faces are saved");
+        assert!(names.iter().flat_map(|n| n["info"].as_array().unwrap()).all(|i| i.as_array().unwrap().len() <= 5));
         s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
         assert_eq!(coloured(&s, "B"), [(face_at(&s, "B", at).0, red)], "{degrees}, saved");
         assert_eq!(coloured(&s, &copy), [(face_at(&s, &copy, there).0, red)], "{degrees}, the copy saved");
