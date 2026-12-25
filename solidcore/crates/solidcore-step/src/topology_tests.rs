@@ -9652,6 +9652,12 @@ enum Run {
 /// 5 + u v) with its control points `off` mm above, whose loops (the first the outer one) are `loops`.
 fn patch_sheet(off: f64, loops: &[Vec<Run>]) -> p21::Exchange {
     let mut w = W::default();
+    let model = patch_model(&mut w, off, loops);
+    w.file_with_uncertainty(&[model], 1e-5)
+}
+
+/// The surface model of a [`patch_sheet`], written into `w`.
+fn patch_model(w: &mut W, off: f64, loops: &[Vec<Run>]) -> u64 {
     let mut vertices: Vec<(V, u64)> = Vec::new();
     let mut vertex = |w: &mut W, p: V| -> (u64, V) {
         if let Some((_, id)) = vertices.iter().find(|(q, _)| *q == p) {
@@ -9667,11 +9673,11 @@ fn patch_sheet(off: f64, loops: &[Vec<Run>]) -> p21::Exchange {
         for run in l {
             let e = match run {
                 Run::Line(a, b) => {
-                    let (va, vb) = (vertex(&mut w, *a), vertex(&mut w, *b));
+                    let (va, vb) = (vertex(w, *a), vertex(w, *b));
                     w.line_edge(va, vb, true, len3(sub3(*b, *a)))
                 }
                 Run::Bulge => {
-                    let (va, vb) = (vertex(&mut w, [0.0, 10.0, 5.0]), vertex(&mut w, [0.0, 0.0, 5.0]));
+                    let (va, vb) = (vertex(w, [0.0, 10.0, 5.0]), vertex(w, [0.0, 0.0, 5.0]));
                     let poles = [[0.0, 10.0, 5.0], [8.0 / 3.0, 20.0 / 3.0, 5.0 + 0.8 / 3.0], [8.0 / 3.0, 10.0 / 3.0, 5.0], [0.0, 0.0, 5.0]];
                     let ids: Vec<u64> = poles.iter().map(|p| w.pt(*p)).collect();
                     let c = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&ids)));
@@ -9689,8 +9695,7 @@ fn patch_sheet(off: f64, loops: &[Vec<Run>]) -> p21::Exchange {
     ));
     let face = w.face(&bounds, patch, true);
     let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
-    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('patch',(#{open}))"));
-    w.file_with_uncertainty(&[model], 1e-5)
+    w.add(format!("SHELL_BASED_SURFACE_MODEL('patch',(#{open}))"))
 }
 
 /// The four corners of [`patch_sheet`]'s patch, counter-clockwise in (u, v).
@@ -9712,6 +9717,48 @@ fn read_sheet(ex: &p21::Exchange, off: f64) -> (Brep, usize, usize) {
     let b = r.solids.into_iter().next().expect("a sheet").brep;
     let raised = b.edges.iter().filter(|e| e.tolerance >= 3.0 * off && e.tolerance <= 3.0 * off * 1.001).count();
     (b, kernel.0.load(std::sync::atomic::Ordering::Relaxed), raised)
+}
+
+/// The caller's fuel and "Certify geometry" hold on every thread the solids are read on: a
+/// [`Trims`] asked there for a pcurve sees them, as it does on the calling thread.
+#[test]
+fn solids_read_on_several_threads_are_read_under_the_callers_settings() {
+    use solidcore_ops::fuel::{self, Fuel};
+    use solidcore_ops::session::{certifies, certifying};
+    struct Seen(OnPatch, std::sync::Mutex<Vec<(std::thread::ThreadId, bool, Fuel)>>);
+    impl Trims for Seen {
+        fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            self.1.lock().unwrap().push((std::thread::current().id(), certifies(), fuel::current()));
+            self.0.trims(face)
+        }
+    }
+    let mut w = W::default();
+    let models: Vec<u64> = (0..6)
+        .map(|_| {
+            let mut trimmed: Vec<Run> = patch_sides().into_iter().take(3).collect();
+            trimmed.push(Run::Bulge);
+            patch_model(&mut w, 2e-5, &[trimmed])
+        })
+        .collect();
+    let ex = w.file_with_uncertainty(&models, 1e-5);
+    let here = std::thread::current().id();
+    for (certify, limit) in [(false, Fuel::Limit(1 << 40)), (true, Fuel::Times(3))] {
+        let read = |threads| {
+            let seen = Seen(OnPatch(Default::default()), std::sync::Mutex::default());
+            let solids = certifying(certify, || fuel::within(limit, || read_solids_in(&ex, Some(&seen), threads, MAX_FILE_FACES)));
+            assert_eq!((solids.solids.len(), solids.failures.len()), (models.len(), 0), "{:?}", solids.failures);
+            (format!("{solids:?}"), seen.1.into_inner().unwrap())
+        };
+        let ((one, on_one), (several, on_several)) = (read(1), read(4));
+        assert_eq!(several, one);
+        assert_eq!((on_one.len(), on_several.len()), (models.len(), models.len()), "each sheet asks once");
+        for (thread, certified, fuel) in on_one.iter().chain(&on_several) {
+            assert_eq!((*certified, *fuel), (certify, limit), "{thread:?}");
+        }
+        assert!(on_one.iter().all(|s| s.0 == here));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(on_several.iter().all(|s| s.0 != here), "read on the threads");
+    }
 }
 
 /// A face is raised for the proof only as a whole patch: exactly one loop of four uses on the

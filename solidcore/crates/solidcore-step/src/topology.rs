@@ -416,7 +416,9 @@ fn read_ahead(
         return HashMap::new();
     }
     order.sort_by(|a, b| b.cmp(a));
-    let token = solidcore_ops::cancel::current();
+    // (a new thread starts with the defaults: each reads under the caller's token, fuel and
+    // "Certify geometry", which the pcurves the kernel makes go by)
+    let (token, fuel, certify) = (solidcore_ops::cancel::current(), solidcore_ops::fuel::current(), solidcore_ops::session::certifies());
     let next = AtomicUsize::new(0);
     let work = || {
         let mut made = Vec::new();
@@ -441,9 +443,13 @@ fn read_ahead(
         };
         // (the solids are beside each other already: their gap proofs do not share pieces of
         // tens of microseconds over the kept pool as well)
-        solidcore::among_workers(|| match &token {
-            Some(t) => solidcore_ops::cancel::within(t, read),
-            None => read(),
+        solidcore::among_workers(|| {
+            solidcore_ops::session::certifying(certify, || {
+                solidcore_ops::fuel::within(fuel, || match &token {
+                    Some(t) => solidcore_ops::cancel::within(t, read),
+                    None => read(),
+                });
+            });
         });
         made
     };
