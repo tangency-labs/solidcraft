@@ -1,4 +1,5 @@
 //! Coordinate stencils used by an editable Catmull–Clark cage.
+use cad_geom::cage_limit::VertexRule;
 use solidcore_kernel::eval::vec::VecExt;
 use solidcore_kernel::math::det;
 use solidcore_kernel::Vec3;
@@ -295,13 +296,12 @@ pub fn step_points(
             .get(vertex)
             .ok_or_else(|| bad("invalid corner sharpness"))?;
         let surviving: Vec<_> = creases.iter().copied().filter(|(s, _)| *s > 1.0).collect();
-        let rule = |corner: bool, count: usize| if corner { 3 } else { count.min(3) };
-        let parent = rule(corner > 0.0, creases.len());
-        let child = rule(corner > 1.0, surviving.len());
+        let parent = VertexRule::of(corner > 0.0, creases.len());
+        let child = VertexRule::of(corner > 1.0, surviving.len());
         let mask = |rule, creases: &[(f64, usize)]| -> solidcore_kernel::Result<Vec3> {
             match rule {
-                0 | 1 => Ok(smooth),
-                2 => {
+                VertexRule::Smooth => Ok(smooth),
+                VertexRule::Crease => {
                     let (_, a) = creases
                         .first()
                         .ok_or_else(|| bad("missing crease endpoint"))?;
@@ -310,10 +310,10 @@ pub fn step_points(
                         .ok_or_else(|| bad("missing crease endpoint"))?;
                     Ok((p * 6.0 + point(*a)? + point(*b)?) / 8.0)
                 }
-                _ => Ok(p),
+                VertexRule::Corner => Ok(p),
             }
         };
-        let value = if parent < 2 {
+        let value = if parent == VertexRule::Smooth {
             smooth
         } else if parent == child {
             mask(parent, &creases)?
@@ -433,23 +433,25 @@ pub fn vertex_normals(
     Ok(normals)
 }
 
-/// Limit point of a corner along a boundary or a pair of sharp edges.
-pub fn crease_limit(point: Vec3, [a, b]: [Vec3; 2]) -> Vec3 {
-    (point * 4.0 + a + b) / 6.0
+/// Limit point of a corner along a boundary or a pair of sharp edges
+/// ([`cad_geom::cage_limit::crease_limit`]).
+pub fn crease_limit(point: Vec3, ends: [Vec3; 2]) -> Vec3 {
+    let limit = cad_geom::cage_limit::crease_limit(point.to_array(), ends.map(Vec3::to_array));
+    Vec3::from_array(limit)
 }
 
-/// Limit point of a smooth quad fan. Supply radial and opposite vertices
-/// in source order so the stencil keeps the evaluator's rounding order.
+/// Limit point of a smooth quad fan ([`cad_geom::cage_limit::smooth_limit`]). Supply radial
+/// and opposite vertices in source order so the stencil keeps the evaluator's rounding order.
 pub fn smooth_limit(
     point: Vec3,
     neighbors: impl IntoIterator<Item = Vec3>,
     diagonals: impl IntoIterator<Item = Vec3>,
     valence: usize,
 ) -> Vec3 {
-    let neighbors = neighbors.into_iter().fold(Vec3::ZERO, |sum, p| sum + p);
-    let diagonals = diagonals.into_iter().fold(Vec3::ZERO, |sum, p| sum + p);
-    let n = valence as f64;
-    (point * (n * n) + neighbors * 4.0 + diagonals) / (n * (n + 5.0))
+    let neighbors = neighbors.into_iter().map(Vec3::to_array);
+    let diagonals = diagonals.into_iter().map(Vec3::to_array);
+    let limit = cad_geom::cage_limit::smooth_limit(point.to_array(), neighbors, diagonals, valence);
+    Vec3::from_array(limit)
 }
 
 /// The tangents of the curves along the edges of a smooth extraordinary vertex, brought into one

@@ -545,6 +545,44 @@ Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage 
 - **Elsewhere:** extrude in a freeform or subdivision workspace.
 - **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
 
+### Form Loft
+
+A command that starts a Form from two or more closed, flat sections by joining them in their
+order.
+
+The Form's surface passes through points set on every section, as a Form Extrude's passes through
+points set on its profile, so more segments around follow a curved section more closely. Every
+section has as many sharp corners, and the corners of one pair with those of the next. The
+Form's cage follows its sections until it is sculpted, as a Form Pipe follows its path. Rails
+shape it between the sections. Compare Loft, which makes an exact solid through profiles; a Form
+Loft makes a cage to sculpt.
+
+- **In SolidCraft:** `form.loft` with `sections` (2 to 32, each `{sketch, curves?}` or `{body,
+  edges?}`), `rails` (up to 8, named as sections are), `segments`, `layers`, `corner_angle` and
+  `caps`; a Form's saved `pipe` record keeps the first section as its source and carries
+  `generator: {loft: {sections, rails, settings}}` with the others, `rails` only when it has any.
+- **Don't use:** Form blend, Form skin, cage loft (for this command).
+- **Elsewhere:** loft in a freeform or subdivision workspace.
+- **For translators:** not Loft and not Surface Loft.
+
+### Form Revolve
+
+A command that starts a Form from one profile by turning the profile about an axis in its plane.
+
+The profile is open or closed and lies on one side of the axis. Where it meets the axis the Form
+has a *pole*. The Form's cage follows the profile and the axis until it is sculpted, as a Form
+Pipe follows its path. Compare Revolve, which makes an exact solid from a profile; a Form Revolve
+makes a cage to sculpt.
+
+- **In SolidCraft:** `form.revolve` with the `axis` a Revolve takes (a sketch line, `x`, `y`, `X`,
+  `Y`, `Z`, a construction axis, `{origin, dir}` or `{edge|face: [x,y,z]}`), `angle` (positive
+  towards the sketch normal's side, as a Revolve turns), `symmetric`, `segments`, `around`,
+  `corner_angle` and `caps`; a Form's saved `pipe` record carries `generator: {revolve: …}`
+  beside its source, with the axis saved as a Revolve saves its own.
+- **Don't use:** Form lathe, Form spin, cage revolve (for this command).
+- **Elsewhere:** revolve in a freeform or subdivision workspace.
+- **For translators:** not Revolve and not Surface Revolve.
+
 ### frozen point
 
 A Form control point that edits of the Form's shape leave where it is.
@@ -1061,6 +1099,21 @@ design, which then keeps a copy of its own. It is an app setting, not part of a 
 - **Elsewhere:** rule library, sheet metal style library.
 - **For translators:** "personal" as in the user's own, not private or confidential.
 
+### pole (of a Form Revolve)
+
+A point where the profile of a Form Revolve meets its axis.
+
+The rings of quads around the axis stop short of a pole, and a grid of quads closes the Form over
+it. The Form is round there, as on a ball, or has a sharp tip, as on a cone, when the profile
+leaves the axis at more than half the corner angle from square to it: it then turns into its
+mirror image across the axis by more than the corner angle.
+
+- **In SolidCraft:** the ends of the profile of `form.revolve` that lie on the axis; `around` is
+  raised to a multiple of 8 for a full turn with a pole.
+- **Don't use:** apex, singularity, cap (a cap closes the end of a part of a turn).
+- **Elsewhere:** pole, apex.
+- **For translators:** not a magnetic pole and not a pole of a spline's control net.
+
 ### pose (of a flexible occurrence)
 
 The arrangement of the components inside one flexible occurrence of a linked subassembly.
@@ -1120,6 +1173,31 @@ design's parameters.
 - **Don't use:** amount, count (for a quantity).
 - **Elsewhere:** quantity, BOM quantity, base quantity.
 - **For translators:** not a count of placements (`count`).
+
+### rail (of a Form Loft)
+
+An open curve that touches every section of a Form Loft and that the Form's surface follows
+between the sections.
+
+A rail is one open run of sketch curves or CAD edges, such as the side outline of a fuselage
+drawn across its formers. It touches a section where it passes the section's plane within 0.01 mm
+of the section's outline. The sections stay as they are; each ring of the cage between two
+sections is moved so that the surface passes through the rail there. Between two neighbouring
+rails up to a third of a turn apart the ring is carried as one figure about its middle, so rails
+at the top, the bottom and the sides of a round fuselage give elliptic sections between them.
+One rail's pull, and that of rails further apart, is full at the rail and eases out to nothing at
+the next rail on that side, or half-way round the loft.
+The surface meets a rail at the rings of the cage only and runs in a smooth curve from one ring
+to the next, not along the rail itself, so more segments along the loft (**Along**) follow a bent
+rail more closely. A loft with rails takes at least two segments along the loft between each two
+sections.
+
+- **In SolidCraft:** the `rails` of `form.loft` and of the `loft` generator in a Form's saved
+  `pipe` record; the **Rail 1**, **Rail 2**, … rows of the Form Loft panel with **Add rail** and
+  **Remove last rail**.
+- **Don't use:** guide, guide curve, spine, path (for a rail of a Form Loft).
+- **Elsewhere:** guide curve, guide rail, rail.
+- **For translators:** the catalog's word for a rail (`ui.rail`), not a railing or a track.
 
 ### reference edge
 

@@ -13,6 +13,8 @@ with other workbenches or of general downstream kernel robustness.
 
 In the **Surface** tab, choose **Forms** to create a primitive, **Form Pipe**
 for a sketch/edge path, **Form Extrude** for a closed sketch or edge profile,
+**Form Revolve** for a sketch or edge profile turned about an axis,
+**Form Loft** for closed sketch or edge sections joined in their order,
 or **Form Surface** for an existing CAD face. The
 primitive selector offers Box, Cylinder, Quadball, Sphere, Pipe, Plane, Torus
 and Tube.
@@ -668,6 +670,274 @@ sides whose corners cannot all be corners of the grid, such as a triangle, one
 lies on a side; Finish is then slower and can ask for a larger CAD fit
 tolerance.
 
+Form Revolve starts a Form from one profile of sketch curves or CAD edges and
+turns it about an axis. The profile is one chain of curves, open or closed, in
+a plane through the axis and on one side of it. The **Axis** is a straight
+line of the profile's sketch, a centerline or another construction line first,
+or the X, Y or Z axis; the command takes every axis a Revolve takes, and saves
+it the same way: also a line of another sketch, the sketch's own x or y axis,
+a construction axis, a component's origin axis, a straight CAD edge or the
+axis of a round face, and a point with a direction, whose point may follow
+parameters. The axis of a profile drawn in a sketch lies in the plane of that
+sketch, as a Revolve's does. A positive **Angle** turns such a profile towards
+the side the sketch normal points to, whichever way the axis points, exactly
+as a Revolve turns it. A profile of CAD edges or of curves of a 3D sketch has
+no such plane and turns right-handed about its axis: a stated direction as
+given, an edge as a Revolve reads it. 360 degrees closes the turn on itself.
+**Symmetric** splits the angle to both sides of the profile. **Along profile**
+sets the segments along the profile and **Around axis** those around the axis;
+the points are set on the profile as for Form Extrude and turned about the
+axis, and the cage is solved so that the Form's surface passes through them. A
+corner that turns by more than the **Corner angle** takes a point of its own
+and stays a sharp circle around the axis.
+
+A profile may meet the axis at its ends. Each such end is a pole: the rings
+of quads stop short of it, and a grid of quads closes the Form over it, of
+four quarters for a full turn and one for each started quarter of a part of a
+turn. The segments around the axis are then raised to a multiple of 8 for a
+full turn, and of two for each started quarter of a part of one. Where the profile
+leaves the axis at more than half the corner angle from square to it, so that it
+turns into its mirror image across the axis by more than the corner angle, the
+pole is a sharp tip, as on a cone; otherwise the surface is round there, as on
+a ball. Beside a sharp tip the cage takes a few short rings of quads, which
+count toward its faces: they keep the surface close to the cone, by about
+0.005 mm at most on the cones this was measured on, which is no guarantee for
+every profile. A tip so
+blunt that it stays round can fail to finish; see the limits below. A
+closed profile may lie along the axis with one whole side, which is then left
+out: a half disc on its diameter turns into a ball. The lines with which an
+open profile starts or ends on the axis are left out in the same way, and so
+is a line drawn on the axis apart from the profile, so the centerline of a
+sketch may be part of the selection. A closed profile off the axis makes a ring, and for a
+part of a turn **Close ends** fills both ends as Form Extrude does, so that
+the Form finishes to a solid. A full turn keeps to its circles within 0.007 %
+of their radius with 16 segments around the axis. A part of a turn runs out
+straight at its two ends, as every open edge of a Form does, and lies inside
+the circle beside them: by 0.05 % of the radius with 16 segments in 90
+degrees and by 0.19 % with 16 in 180 degrees; more segments around the axis
+bring it closer. Like a pipe, the cage follows the sketch of its profile and
+what gives its axis until it is sculpted: a line of another sketch, also one in
+another component when either component moves, a construction axis, a CAD
+edge, the origin axis of a component where that component is placed, and the
+parameters of a stated point. Regenerating replaces the sculpted cage.
+
+Form Revolve refuses an axis that is not straight, a profile that branches or
+makes more than one run beside the axis, one that crosses the axis, lies out
+of a plane through it, or touches it anywhere but at its ends or along one
+whole side, and one that crosses or touches itself, open or closed, as Form
+Extrude refuses it. The two ends of an open profile that come as close as that
+to each other touch as well: close the profile. An end or a closed profile
+that lies just off the axis, nearer than a thousandth of the profile's widest
+radius, is refused as well: put it on the axis or move it clearly away. So is
+a turn whose rings of controls would lie closer together than two points of a
+Form may, as with many segments around a small angle close to the axis: take
+fewer segments around the axis or a larger angle. So is a profile whose curve
+through its stations swings onto or across the axis between them, as one close
+to the axis with few segments can: use more segments along the profile. A profile
+that meets the axis at both ends takes at least 3 segments, a closed one at
+least 3, and a full turn at least 3 around the axis. Each segment around the
+axis spans less than a half turn, so a part of a turn of 180 degrees or more
+takes at least 2: between two rings a half turn apart the cage would pass
+through the axis, and further apart it would run the short way round, against
+the turn, with its faces inward. A profile that meets the axis has enough
+segments from its poles. Closed ends are refused
+for a part of a turn of a closed profile that lies along the axis with one
+side; make a full turn, or clear **Close ends**. An open profile takes no
+closed ends, so the setting does not matter for it.
+The limits on the source and the cage's 1875 faces are Form Extrude's.
+Form Revolve does not refuse a round tip that Finish cannot build, as no simple
+rule tells it in advance: the CAD kernel's own check refused the round tip of
+a cone of 76 degrees half angle, at a corner angle of 30 with 8 segments along
+the profile, with 48 and with 64 segments around the axis, and passed it with
+56. A corner angle below twice the angle at which the profile leaves square to
+the axis makes the tip sharp, which finishes: for that cone, whose side leaves
+at 14 degrees, below 28; 13 and 10 finished with 64 segments around.
+
+Form Loft starts a Form from 2 to 32 sections, each one closed loop of sketch
+curves or CAD edges in a plane of its own, and joins them in their
+order. The first section is the Form's source and the others are saved beside
+it. **Around** sets the segments around every section: each section takes the
+same number between its corners, shared out by the lengths of its sides added
+up over all sections, so that a point of one section joins the same point of
+the next and a corner a corner. **Along** sets the segments along the loft,
+shared out by how far apart the middles of the sections lie, at least one
+between two sections. The points are set on every section as for Form Extrude,
+and the cage is solved so that the Form's surface passes through them: between
+two of its points a curved section, such as a circle, is followed only as
+closely as the segments around it allow. Between the sections the surface
+follows the natural cubic spline through those points, so two sections are
+joined in straight lines, as a frustum of two squares is. Every section has as
+many sharp corners, and each stays a sharp edge along the loft. Each section
+starts where it lies nearest to the one before, so the loft does not twist:
+seen from the middles of the two, at the corner, or for a section without
+corners such as a circle at the point, from which its corners or points lie
+least far from those of the one before, summed as squares. A section drawn the
+other way round, or the list of sections in the other order, still makes a
+Form that faces outward and closes. **Close ends** closes the first and
+the last section flat in their own planes, so that the Form finishes to a
+solid. In the panel each section has rows of its own that choose its source
+the way Form Pipe's do: a whole sketch, or a body with **All edges** or the
+edges clicked in the view while the section's **Pick section edges in view**
+is on. The choice between a sketch and CAD edges is offered while the design
+has both. A loft opened without sketches offers the bodies, and each section
+waits for its edges. **Add section** and **Remove last** change the number of
+sections. The command also takes a list of curves for a section. A reopened
+panel keeps each of the Form's sections, its CAD edges and chosen curves
+included, until its own rows are changed: changing one section leaves the
+others as they are saved, and a section added and removed again changes
+nothing. Like a pipe, the cage
+follows all its sections until it is sculpted, and regenerating replaces the
+sculpted cage.
+
+**Rails** shape a loft between its sections, as the side outline and the top
+outline of a fuselage do between its formers. A rail is one open run of sketch
+curves or CAD edges that touches every section: it passes each section's plane
+within 0.01 mm of the section's outline. Curves are read as chords that lie
+within 0.00025 mm of them, which the 0.01 mm takes in. A rail that touches a
+section within that 0.01 mm of a sharp corner is on the corner. It may be
+drawn from the first section to the last or the other way, and may run on
+beyond both.
+Form Loft follows up to 8 rails. Where a rail touches a section is its place
+around that section; between two sections its place starts out moving evenly
+from the one to the other, the shorter way round. The sections stay as they
+are, and so do closed ends. With rails every two sections have a ring of the
+cage between them:
+**Along** then gives each stretch between two sections two segments at the
+least, and the rest by how far apart the sections lie, as without rails. Eight
+sections at 0, 50, 150, 300, 450, 550, 620 and 650 mm with 16 segments along
+take 1, 2, 4, 4, 2, 2 and 1 without rails and 2, 2, 3, 3, 2, 2 and 2 with
+them, so adding the first rail to a loft moves its rings.
+Each ring of the cage between two sections is moved: across the loft, in
+the plane that turns by even angles from the one section's plane to the
+other's, the rail passes in one point, and the ring is moved so that the
+surface passes through that point. Which point of the ring comes to lie there
+is not asked. The rail's place on the ring is looked for along the ring, from
+where the rail was drawn: the place where the rail's point lies straight off
+the ring. At a sharp corner of the ring the search goes on round the corner
+where the point lies on along the next side, and the corner is the place only
+where the point lies beyond it seen along both sides that meet there. From its
+place the ring moves straight out to the rail, and a corner onto it. A rail
+that passes a little beside the middle of a side so moves the side out and
+does not take the side's middle along with it. A rail that is drawn along a
+sharp corner of the sections, on the corner of both sections beside the ring,
+keeps that corner on it wherever its point lies. A point that lies in front
+of both sides that meet at a corner is reached by the side on which the
+rail's place lies as drawn; a rail that crosses from the one side to the
+other and has its place on the corner there is reached by the side after the
+corner. Each time a ring is moved, the least of all the moves that would
+bring it through its rails as they were just read are taken; that holds for
+the one move and not for the sum of them. Between two
+neighbouring rails that open no more than a third of a turn at the ring's
+middle, the ring is carried as one flat figure: its middle stays, and its
+points at the two rails go with the rails.
+Rails at the top, the bottom and both sides of a round fuselage so
+stretch each quarter of a circle into the quarter of an ellipse through its
+two rails: four rails that each lie 2 mm outside a circle of radius 10 mm
+give the circle of radius 12 mm, and rails 2 mm outside it at one side and
+5 mm above it at the top give the quarter of the ellipse 12 by 15 mm between
+them. Where two neighbouring rails open wider, as two that lie opposite, or
+there is one rail only, a rail's move is full at the rail and eases out to
+nothing at the next rail on that side, or half-way round the ring where the
+next rail is further off or there is none. One rail so leaves the far side of
+the loft where it was, and two rails that lie opposite share the ring between
+them. A corner beside a rail moves with the ring and stays sharp. A rail that
+lies on the loft as it is moves no ring, and a loft without rails is the
+loft it was.
+At every ring between the sections the surface passes through each rail.
+With four segments around a square section the ring is its four corners and
+runs straight between them, so four rails at the middles of the sides each
+ask for a side: rails that lie 2, 1, 0 and 3 mm outside the sides of a square
+of 20 mm give the rectangle from (-13, -12) to (11, 10) mm, with a side
+through each rail. Rails that all lie 0.2 mm beside those middles, the same
+way round, move the corners of that rectangle by 0.05 mm. A ring is moved and
+read again until it passes every rail within 0.0000001 mm. A move that brings
+it no nearer to its rails is taken back and ends that, and so do 64 moves. The
+loft is refused if the ring then stays further than 0.01 mm from a rail, the
+distance by which a rail touches a section, with the distance in the message.
+The surface meets a rail at the rings of the cage only. Between two rings it
+follows the curve through the rail's points on the rings and not the rail
+itself, so a bent rail is followed as closely as the segments along the loft
+allow, least closely beside the sections: a higher **Along** brings the
+surface closer to its rails. Measured on two circles of radius 10, 30 apart,
+with an arc for a rail that bulges 2 at mid-height:
+with 4 segments along the loft the surface lies 0.049 off the arc
+at the middle of the segment beside a section and 0.010 at the middle of the
+next; with 16 segments 0.0034 and 0.0009, and less than 0.0003 further in.
+A single rail that touches a section between two of its points moves the
+points on both sides of it, so the far side of the loft does not stay exactly
+where it was: on those circles with 16 segments around, the arc half-way
+between two points moves the far side by 0.001. A section that curves inward
+between two rails is carried with the rest, and its points there can take a
+move against a rail's.
+In the panel **Add rail** adds a row **Rail 1**, **Rail 2** and so on below
+the sections, chosen as a section's is: a whole sketch, or a body with its
+edges. A sketch whose curves make several separate runs, such as the top and
+the bottom outline in one side view, gives one rail for each run, saved with
+its own curves. **Remove last rail** takes the last row away. The command
+takes `rails` as it takes `sections`; without the list the open Form keeps
+the rails it has, and an empty list removes them. The Form follows its rails
+as it follows its sections, and frozen points are kept through a regeneration
+only while the sections and the rails stay the same.
+
+Form Loft refuses a section that Form Extrude refuses as a profile, sections
+with different numbers of sharp corners, two neighbouring sections whose
+middles lie at one place or a section between two whose middles do, and a
+section that lies within 5 degrees of the way from the section before it to
+the one after it. It refuses a section at which the loft turns back, so that
+it would run through the section's plane to the other side than the way from
+the section before it to the one after it leads, as at the second of three
+sections at heights 0, 10 and 5 mm: give the sections in the order in which
+the loft passes them. A loft that turns without turning back, as through the
+sections of a bent tube that each lie square to it, is not refused. It refuses
+two sections that meet where the loft joins them, such as two squares hinged
+on a common side or two circles that touch where one is tilted about their
+common tangent, and sections that lie so unevenly for the segments along the
+loft that the cage would run back along it: take more segments along the loft
+or space the sections more evenly. It refuses sections between two of which
+the loft would fold through itself: where the spline swings so far past narrow
+sections that two points of the cage's rings meet or pass one another between
+those rings, so that the Form narrows to nothing and comes out inside out, or
+its walls pass through each other. Circles of radius 10, 1, 1 and 10 mm that
+lie 10 mm apart do so between the two small ones, where the spline through 10,
+1, 1 and 10 comes to -0.35; with a third small circle half way between those
+two, or with radii 10, 6, 6 and 10, which narrow to 5.4 mm there, they are
+lofted. Add a section where the loft folds, or make the sections beside it
+less different. An arch through level sections, of which one faces up and the
+next down, would be flat between those two and is refused the same way: turn
+each section square to the loft.
+Form Loft does not look for sections that cross each other elsewhere.
+Of rails it refuses more than 8, a rail that closes on itself or at which
+three curves meet in one point, a rail that does not reach a section's plane
+or crosses it more than 8 times, and one
+that passes it further than 0.01 mm from the section's outline, with that
+distance in the message. It refuses a rail that does not touch the sections
+one after another in the order of the loft, a rail that runs back along the
+loft between two sections, so that it passes the plane of a ring more than
+once or not at all, a rail of which a stretch lies in the plane of a ring, so
+that it runs across the loft there and passes the ring at no one point, and
+two rails that lie less than one segment apart around the loft: where they
+touch a section, at their places as drawn between two sections, or where
+their points lie straight off a ring between two sections as it is lofted
+without rails. Up to a hundred-thousandth of a segment less is let pass, so
+rails drawn exactly a segment apart on a curved section, which reading it as
+chords brings a hair nearer, are not refused, as rails on the middles of the
+six segments of a circle. Two rails that pass beyond one corner of such a
+ring, seen along both sides that meet in it, both have the corner for their place and are
+refused so. Take more segments around the
+sections, or one rail there. It refuses rails
+that no ring was found to pass through together within 0.01 mm, with the
+distance in the message. With rails it refuses fewer
+segments along the loft than two for each stretch between two sections, 14
+for eight sections, and names that number.
+The rings that rails have moved are checked as the loft's own are, so a rail that
+pulls the loft back along itself, or neighbouring points of a ring past one
+another, is refused with those words and a pointer to the rails. Whether a
+rail pulls one side of a ring through the other side is not looked for on its
+own.
+Closed ends are refused for an end section with a sharp corner that turns
+inward, as for Form Extrude. The cage's 1875 faces are Form Extrude's: with
+open ends 125 segments around the sections take 15 along the loft.
+
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the
 editable Surface face grid. Saved features retain their own source data.
@@ -701,7 +971,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |
-| `form.surface`, `form.pipe`, `form.extrude` | Start source-driven Forms |
+| `form.surface`, `form.pipe`, `form.extrude`, `form.revolve`, `form.loft` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
 | `form.edit` | Reopen a saved Form feature |

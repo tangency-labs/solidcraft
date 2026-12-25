@@ -175,8 +175,8 @@ impl Context {
         let inverse = crate::kernel::affine::inverse(&frame).map_err(|_| error("the pipe author frame is not invertible"))?;
         let state = pipe_source_state(&self.document, &self.before, self.component, frame)?;
         let mut local = pipe.as_ref().clone();
-        local.source.transform_picks(&inverse);
-        definition.cage = local.recompute(&definition.cage, &state)?;
+        local.transform_picks(&inverse);
+        definition.cage = local.recompute(&definition.cage, &doc::forms::SourceModel::new(&self.document, self.component, &state, &self.before))?;
         Ok(())
     }
     fn tolerance(&self, requested: Option<f64>) -> Result<f64> {
