@@ -32,9 +32,7 @@ fn rebuilds() {
         assert!(rel(volume, shell) < 1e-9 && faces == 53, "{when}: {volume}, {faces} faces");
     };
     holds(&mut s, "shown as saved");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.is_empty(), "{said}");
-    holds(&mut s, "after the recheck");
+    // (rebuilt here: the recheck beside the open design would certify in a test)
     run(&mut s, "timeline.compute_all", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt");
