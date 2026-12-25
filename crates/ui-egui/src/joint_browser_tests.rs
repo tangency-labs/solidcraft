@@ -1804,6 +1804,53 @@ fn an_annotation_on_the_outline_is_dimmed_only_behind_a_body_that_rises_past_it(
     }
 }
 
+/// #39544: a hole seen along its axis is an outline too, and an annotation on its wall is not dimmed when its
+/// leader comes through the part. The facets drawn for the wall are up to 0.1% of the block's 53.9 mm inside
+/// its radius of 6 mm, and the front of the block is drawn up to them, over the wall's own line. A cover in
+/// front with a hole of 5.9 mm reaches past every facet, and hides the wall.
+#[test]
+fn an_annotation_on_a_holes_wall_is_dimmed_only_behind_a_smaller_hole() {
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "opening", "expression": "7", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    let cover = json!({"length": 40, "width": 5, "height": 30, "corner": [0, -20, 0], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    for (body, radius, base) in [("Block", json!(6), [20, -1, 15]), ("Cover", json!("opening"), [20, -21, 15])] {
+        let hole = json!({"radius": radius, "height": 22, "base": base, "axis": "Y", "operation": "cut", "targets": [body]});
+        h.app.run("solid.cylinder", hole).unwrap();
+    }
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    // Round the hole, 10 mm behind the front, each with its box farther out the same way.
+    let ends: Vec<([f64; 3], &str)> = [0.0_f64, 37.0, 90.0, 131.0, 180.0, 223.0, 270.0, 311.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, degrees)| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let (end, at) = ([20.0 + 6.0 * cos, 10.0, 15.0 + 6.0 * sin], [20.0 + 40.0 * cos, 15.0 + 40.0 * sin]);
+            let on = json!({"plane": plane, "controls": {"face": end}, "at": at});
+            if i % 2 == 0 {
+                h.app.run("annotation.datum.add", on).unwrap();
+                return (end, "triangle");
+            }
+            let mut frame = on;
+            frame["characteristic"] = json!("cylindricity");
+            frame["tolerance_mm"] = json!(0.05);
+            h.app.run("annotation.frame.add", frame).unwrap();
+            (end, "arrowhead")
+        })
+        .collect();
+    look(&mut h, "front");
+    let full = solidcraft_theme::Tokens::get().text;
+    for (opening, expected) in [(7.0, false), (5.9, true), (6.5, false)] {
+        h.app.run("parameters.change", json!({"name": "opening", "expression": format!("{opening} mm")})).unwrap();
+        h.frames(3);
+        for (at, sign) in &ends {
+            let signs = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, (*at).into()) == Some(*sign));
+            assert_eq!(signs, [!expected, expected], "the {sign} at {at:?} in full and dimmed, the cover's hole {opening} mm");
+        }
+    }
+}
+
 /// #39544: a datum on a size dimension has its triangle on the dimension line, at the point of it
 /// nearest the box, as on a drawing sheet (#31806), and so has the tool's preview of it. The whole base is on
 /// the slanted line, and the leader comes to the apex, on the box's side. A frame on the dimension keeps its

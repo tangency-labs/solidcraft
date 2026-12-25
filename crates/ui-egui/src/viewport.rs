@@ -16572,17 +16572,18 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
 }
 
 /// Whether the model hides the sign painted over the 3D scene at `at`, a point of face `on` (its
-/// body's name in the scene and its index there) or of an edge, that reaches to the points `sign` on
-/// screen. A sign is hidden when a body, or a section's cut face, is in front of all of them and all
-/// round `at`: one on a face or an edge at the model's outline is seen, half over the body and half
-/// beside it or all of it over the body. Wireframe draws no faces, so nothing is hidden. None while a
-/// large body's pick index is still being built.
+/// body's name in the scene and its index there, with the unit `normal` at `at`) or of an edge, that
+/// reaches to the points `sign` on screen. A sign is hidden when a body, or a section's cut face, is in
+/// front of all of them and all round `at`: one on a face or an edge at the model's outline is seen,
+/// half over the body and half beside it or all of it over the body. Wireframe draws no faces, so
+/// nothing is hidden. None while a large body's pick index is still being built.
 pub(crate) fn sign_covered(
     app: &SolveApp,
     proj: &Proj,
     at: Vec3,
     sign: &[Pos2],
     on: Option<(&str, usize)>,
+    normal: Option<Vec3>,
     feedback: Option<&egui::Context>,
 ) -> Option<bool> {
     if app.ui.visual_style == 2 || sign.is_empty() {
@@ -16608,7 +16609,11 @@ pub(crate) fn sign_covered(
     // `at` is on the model. Where that is the outline of what is in front of it, the ray to it goes along
     // the border of a face there, and rounding alone says whether it meets the face. So it is hidden only
     // when the rays that pass it by no more than rounding, on every side, meet something too.
-    let Some(end) = proj.to_screen(at) else { return Some(true) };
+    let drawn = match on.zip(normal) {
+        Some((on, normal)) => on_facet(app, at, on, normal, feedback)?,
+        None => at,
+    };
+    let Some(end) = proj.to_screen(drawn) else { return Some(true) };
     let round = Rect::from_center_size(end, proj.rounding(end) * 2.0);
     for beside in [round.left_top(), round.right_top(), round.left_bottom(), round.right_bottom()] {
         if !covered(beside)? {
@@ -16616,6 +16621,32 @@ pub(crate) fn sign_covered(
         }
     }
     Some(true)
+}
+
+/// Where the view draws `at`, a point of face `face` of the scene's body `body` with the unit normal `normal`
+/// there: on the nearest facet of the face along the normal. The facets of a curved face lie off it by up to
+/// the mesh's tolerance, and what borders on the face, like the front round a hole, is drawn up to them. `at`
+/// itself when the face has no facet that near. None while a large body's pick index is still being built,
+/// when `feedback` is given to ask for another frame.
+fn on_facet(app: &SolveApp, at: Vec3, (body, face): (&str, usize), normal: Vec3, feedback: Option<&egui::Context>) -> Option<Vec3> {
+    let st = crate::open_meshing::shown_world(app);
+    let Some((i, b)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == body) else { return Some(at) };
+    let (m, place) = b.mesh_in_place();
+    let place = joint_motions::moved_by(app, i).map_or(place, |delta| solidcraft_engine::doc::mat_mul(&delta, &place));
+    let index = app.viewport.pick_index.of(&m);
+    if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
+        return None;
+    }
+    let near = pick_slack(body_bounds(app, &st).get(i).map_or(0.0, |(_, bb)| bb.diagonal()));
+    let step = 1e-6 * (1.0 + scene_radius(app));
+    let own = |_: f64, triangle: usize| m.tri_face.get(triangle).is_some_and(|f| *f as usize == face);
+    // Each way from a step behind the point, so that a facet the point is on is met too.
+    let facets = [normal, -normal].into_iter().filter_map(|way| {
+        let (t, _) = first_kept_mesh_face(&m, index.as_deref(), &place, (at - way * step, way), near, step, own)?;
+        Some((t - step, way))
+    });
+    let nearest = facets.min_by(|(a, _), (b, _)| a.abs().total_cmp(&b.abs()));
+    Some(nearest.map_or(at, |(t, way)| at + way * t))
 }
 
 /// Whether a section's cut face is drawn before `t_at` along the view ray `o + d·t`: the ray comes into

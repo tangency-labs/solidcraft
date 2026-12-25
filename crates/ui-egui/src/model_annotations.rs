@@ -374,7 +374,7 @@ fn hidden_ends(app: &SolveApp, ctx: &egui::Context, proj: &Proj, placed: &Arc<Ve
         let drawn = leader(rect, end.into(), p.kind, p.on_seen_face(proj), Tokens::get().text, scale / BASE_PIXELS_PER_MM);
         let sign = sign_points(end, drawn.as_ref().map(|(_, sign)| sign));
         let on = p.face.as_ref().map(|(body, face)| (body.as_str(), *face));
-        match crate::viewport::sign_covered(app, proj, at, &sign, on, Some(ctx)) {
+        match crate::viewport::sign_covered(app, proj, at, &sign, on, p.normal, Some(ctx)) {
             Some(true) => {
                 hidden.insert(p.id);
             }
