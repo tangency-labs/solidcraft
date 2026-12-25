@@ -1214,7 +1214,7 @@ mod tests {
         assert!(sk.points.len() > before.points.len(), "the offset gained points");
         assert!(crate::joints_doubled_back(&before, &sk).is_empty(), "the joint is smooth still");
         sk.points[start].pos.x = 160.0;
-        assert_eq!(crate::joints_doubled_back(&before, &sk), [tangent.clone()]);
+        assert_eq!(crate::joints_doubled_back(&before, &sk), std::slice::from_ref(&tangent));
         // A joint is told by its ids, not by its places in the tables.
         let mut moved = sk.clone();
         moved.constraints.insert(0, moved.constraints[0].clone());
