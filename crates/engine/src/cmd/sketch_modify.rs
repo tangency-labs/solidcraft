@@ -5976,37 +5976,125 @@ struct OffsetOptions {
     distance2: Option<f64>,
 }
 
-/// The curves a chain from `first` may walk: every eligible curve of its kind (drawn or
-/// construction) when the chain follows, else only the picks. A picked curve of the other kind is
-/// walked too, so an arc and the construction line it meets offset joined (#5569), but not where it
-/// ends at a corner of two curves of the first kind, such as a diagonal of a rectangle: there it
-/// would be a second way on and break their chain open. An infinite line, which has no end to meet, is not walked either.
-fn offset_pool(sk: &Sketch, first: usize, sel: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Vec<usize> {
+/// The curves a chain from `first` may walk: only `sel`, the picks still to offset, without Chain.
+/// With it, every eligible curve of the first one's kind (drawn or construction), or where picks of
+/// both kinds meet, the chains [`mixed_chain`] joins. `selection` is every pick, those offset
+/// already too.
+fn offset_pool(
+    sk: &Sketch,
+    first: usize,
+    sel: &[usize],
+    selection: &[usize],
+    eligible: &std::collections::HashSet<String>,
+    use_chain: bool,
+) -> Vec<usize> {
     if !use_chain {
         return sel.to_vec();
     }
     let construction = sk.curves.get(first).is_some_and(|f| f.construction);
-    let of_kind = |i: &usize, kind: bool| sk.curves.get(*i).is_some_and(|c| eligible.contains(&c.id) && c.construction == kind);
-    let mut pool: Vec<usize> = (0..sk.curves.len()).filter(|i| of_kind(i, construction)).collect();
-    let mut others: Vec<usize> =
-        sel.iter().copied().filter(|i| of_kind(i, !construction) && sk.curves.get(*i).is_some_and(|c| !c.infinite)).collect();
-    if others.is_empty() {
-        return pool;
+    let of_kind =
+        |kind: bool| (0..sk.curves.len()).filter(move |i| sk.curves.get(*i).is_some_and(|c| eligible.contains(&c.id) && c.construction == kind));
+    let own = || of_kind(construction).collect();
+    let finite = |c: &usize| sk.curves.get(*c).is_some_and(|c| !c.infinite);
+    let other_picked = selection.iter().any(|c| finite(c) && sk.curves.get(*c).is_some_and(|c| c.construction != construction));
+    if !other_picked || !finite(&first) {
+        return own();
     }
+    let pools = [false, true].map(|kind| of_kind(kind).filter(|c| finite(c)).collect::<Vec<_>>());
+    mixed_chain(sk, first, selection, &pools).unwrap_or_else(own)
+}
+
+/// The curves of the chain through `first` where picked drawn and construction curves meet (#5569),
+/// from the finite drawn curves and the finite construction curves in `pools`; `None` where the
+/// chain has curves of one kind only, and is walked as without the other kind.
+///
+/// Each kind is chained by itself first, as [`chain`] does. Two open chains, each with a pick in it,
+/// join where one drawn curve and one construction curve end at a corner. Of several construction
+/// curves there, the one that is picked counts, so the radius drawn to an arc's end does not keep a
+/// picked line off it. Where two drawn curves meet, as at a corner of a rectangle its diagonal ends
+/// on, a construction curve would be a second way on and does not join. Nothing here depends on
+/// which curve was picked first.
+fn mixed_chain(sk: &Sketch, first: usize, selection: &[usize], pools: &[Vec<usize>; 2]) -> Option<Vec<usize>> {
     let groups = coincident_points(sk);
     let joint = |p: usize| groups.get(p).copied().unwrap_or(p);
     let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends());
-    let index = EndIndex::new(sk, &pool, ends, joint);
     let same = |a: usize, b: usize| joint(a) == joint(b) || sk.point(a).zip(sk.point(b)).is_some_and(|(p, q)| p.dist(q) <= ENDPOINT_JOIN);
-    let corner = |at: usize| {
-        let near = index.candidates(joint(at), sk.point(at)).into_iter().filter_map(|i| pool.get(i));
-        near.filter(|c| ends(**c).is_some_and(|(a, b)| same(a, at) || same(b, at))).count() > 1
+    let meets = |c: usize, at: usize| ends(c).is_some_and(|(a, b)| same(a, at) || same(b, at));
+    let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
+    let [drawn, construction] = pools;
+    let indices = [EndIndex::new(sk, drawn, ends, joint), EndIndex::new(sk, construction, ends, joint)];
+    let at_corner = |pool: &[usize], index: &EndIndex, at: usize| -> Vec<usize> {
+        index.candidates(joint(at), sk.point(at)).into_iter().filter_map(|i| pool.get(i).copied()).filter(|c| meets(*c, at)).collect()
     };
-    others.retain(|c| ends(*c).is_some_and(|(a, b)| !corner(a) && !corner(b)));
-    pool.extend(others);
-    pool.sort_unstable();
-    pool.dedup();
-    pool
+    // The one drawn curve and the one construction curve that may join at a corner.
+    let pair = |at: usize| -> Option<[usize; 2]> {
+        let [on_drawn, on_construction] = &indices;
+        let [line] = at_corner(drawn, on_drawn, at)[..] else { return None };
+        let mut helpers = at_corner(construction, on_construction, at);
+        if helpers.len() > 1 {
+            helpers.retain(|c| picked.contains(c));
+        }
+        let [helper] = helpers[..] else { return None };
+        Some([line, helper])
+    };
+    let is_construction = |c: usize| sk.curves.get(c).is_some_and(|c| c.construction);
+    // The open chain of one kind through a curve, when a pick is in it, with its two ends.
+    let whole = |c: usize| -> Option<(Vec<(usize, bool)>, [usize; 2])> {
+        let pool = if is_construction(c) { construction } else { drawn };
+        let (order, closed, _) = chain(sk, c, pool, selection);
+        let ((head, head_on), (tail, tail_on)) = (order.first().copied()?, order.last().copied()?);
+        let (start, end) = (ends(head)?, ends(tail)?);
+        let open = [if head_on { start.0 } else { start.1 }, if tail_on { end.1 } else { end.0 }];
+        (!closed && order.iter().any(|(c, _)| picked.contains(c))).then_some((order, open))
+    };
+    // A construction chain that goes on along an unpicked curve, past a corner where its picked
+    // curve joins a drawn chain, ends at that corner.
+    let run = |c: usize| -> Option<(Vec<(usize, bool)>, [usize; 2])> {
+        let (mut order, mut open) = whole(c)?;
+        if !is_construction(c) {
+            return Some((order, open));
+        }
+        let after = |(c, on): (usize, bool)| ends(c).map(|(a, b)| if on { b } else { a });
+        let joins = |at: usize| pair(at).is_some_and(|[line, _]| whole(line).is_some());
+        let cuts: Vec<(usize, usize)> = (0..order.len().saturating_sub(1))
+            .filter_map(|k| Some((k + 1, order.get(k).copied().and_then(after)?)))
+            .filter(|(_, at)| joins(*at))
+            .collect();
+        let here = order.iter().position(|(o, _)| *o == c)?;
+        if let Some((k, at)) = cuts.iter().find(|(k, _)| *k > here) {
+            order.truncate(*k);
+            open[1] = *at;
+        }
+        if let Some((k, at)) = cuts.iter().rev().find(|(k, _)| *k <= here) {
+            order.drain(..*k);
+            open[0] = *at;
+        }
+        order.iter().any(|(c, _)| picked.contains(c)).then_some((order, open))
+    };
+    let (order, open) = run(first)?;
+    let mut both = false;
+    let mut joined: std::collections::BTreeSet<usize> = order.iter().map(|(c, _)| *c).collect();
+    let cut = is_construction(first) && whole(first).is_some_and(|(all, _)| all.len() > joined.len());
+    let mut corners = Vec::from(open);
+    while let Some(at) = corners.pop() {
+        let Some([line, helper]) = pair(at) else { continue };
+        // The chain has to come to the corner by one of the two; the other is what it meets.
+        let next = match (joined.contains(&line), joined.contains(&helper)) {
+            (true, false) => helper,
+            (false, true) => line,
+            _ => continue,
+        };
+        if let Some((order, open)) = run(next) {
+            both = true;
+            joined.extend(order.iter().map(|(c, _)| *c));
+            corners.extend(open);
+        }
+    }
+    // Nowhere may a third curve of the chain meet a corner: it would be a second way on.
+    let pool: Vec<usize> = joined.into_iter().collect();
+    let index = EndIndex::new(sk, &pool, ends, joint);
+    let clear = |c: &usize| ends(*c).is_some_and(|(a, b)| [a, b].into_iter().all(|at| at_corner(&pool, &index, at).len() <= 2));
+    ((both || cut) && pool.iter().all(clear)).then_some(pool)
 }
 
 /// Whether Offset would leave the curve `id` out if it were picked next, after `picks` (curve
@@ -6021,11 +6109,12 @@ pub fn offset_leaves_out(sk: &Sketch, picks: &[String], id: &str, use_chain: boo
         return false;
     }
     pending.push(next);
+    let selection = pending.clone();
     let eligible: std::collections::HashSet<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
     // The groups the command offsets one after another; each takes at least its first pick. Once
     // a group takes `next`, or only `next` is left, no group leaves it out.
     while let Some(&first) = pending.first().filter(|c| **c != next && pending.contains(&next)) {
-        let pool = offset_pool(sk, first, &pending, &eligible, use_chain);
+        let pool = offset_pool(sk, first, &pending, &selection, &eligible, use_chain);
         let (order, _, strays) = chain(sk, first, &pool, &pending);
         if strays.contains(&next) {
             return true;
@@ -6079,7 +6168,7 @@ fn host_chain_forward(sk: &Sketch, host: usize, selection: &[usize], eligible: &
         if guard > 10_000 {
             return None;
         }
-        let pool = offset_pool(sk, first, &pending, eligible, use_chain);
+        let pool = offset_pool(sk, first, &pending, selection, eligible, use_chain);
         let (order, _, strays) = chain(sk, first, &pool, &pending);
         if let Some((_, forward)) = order.iter().find(|(curve, _)| *curve == host) {
             return Some(*forward);
@@ -6250,7 +6339,7 @@ fn offset_group(
     }
     // The chain is walked once, before anything is created: a second side has to follow the
     // same source curves, not a pool the first side has already added its output to.
-    let pool = offset_pool(sk, first, &sel, eligible, use_chain);
+    let pool = offset_pool(sk, first, &sel, selection, eligible, use_chain);
     // Side: toward `side`, else the sign. A positive distance offsets to the left of the walk.
     // A line or an arc says directly which side `side` is on (the half-plane; inside or outside
     // the circle, as for a circle above), so neither rounding of a tiny step nor an arc too small

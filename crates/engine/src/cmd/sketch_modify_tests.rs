@@ -208,6 +208,77 @@ fn offset_joins_an_arc_and_a_picked_construction_line() {
     }
     assert_eq!(offset(false, &["arc"]), [(1, vec![])]);
     assert_eq!(offset(true, &["arc", "line"]), [(1, vec![]), (1, vec![])]);
+    assert_eq!(offset(true, &["line", "arc"]), [(1, vec![]), (1, vec![])]);
+}
+
+/// #5569: how many curves each chain has, and whether it closes, is the same whichever curve is
+/// picked first. Drawn lines and construction lines, each by its own points, meet at equal
+/// coordinates.
+#[test]
+fn offset_of_drawn_and_construction_lines_does_not_depend_on_the_pick_order() {
+    type Lines<'a> = &'a [(&'a str, [f64; 2], [f64; 2])];
+    let offset = |drawn: Lines, dashed: Lines, picks: &[&str]| -> Vec<(usize, bool)> {
+        let mut s = new_sketch();
+        for (lines, construction) in [(drawn, false), (dashed, true)] {
+            for (id, a, b) in lines {
+                run(&mut s, "sketch.line", json!({"points": [a, b], "construction": construction, "ids": [id]}));
+            }
+        }
+        let picks: Vec<String> = picks.iter().map(|p| p.to_string()).collect();
+        run(&mut s, "sketch.offset", json!({"curves": picks, "distance": 0.5}));
+        let sk = sketch(&s);
+        let mut chains: Vec<_> = sk.offsets.iter().map(|o| (o.sources.len(), o.closed)).collect();
+        chains.sort_unstable();
+        chains
+    };
+    // Every order of the picks.
+    fn orders<'a>(picks: &[&'a str]) -> Vec<Vec<&'a str>> {
+        if picks.len() < 2 {
+            return vec![picks.to_vec()];
+        }
+        (0..picks.len())
+            .flat_map(|k| {
+                let mut rest = picks.to_vec();
+                let first = rest.remove(k);
+                orders(&rest).into_iter().map(move |tail| [vec![first], tail].concat())
+            })
+            .collect()
+    }
+    let square: Lines =
+        &[("s1", [0.0, 0.0], [20.0, 0.0]), ("s2", [20.0, 0.0], [20.0, 20.0]), ("s3", [20.0, 20.0], [0.0, 20.0]), ("s4", [0.0, 20.0], [0.0, 0.0])];
+    let diagonals: Lines = &[("d1", [0.0, 0.0], [20.0, 20.0]), ("d2", [20.0, 0.0], [0.0, 20.0])];
+    let outline: Lines = &[("a", [0.0, 0.0], [20.0, 0.0]), ("b", [20.0, 0.0], [20.0, 20.0]), ("c", [20.0, 20.0], [40.0, 25.0])];
+    let path: Lines = &[("near", [40.0, 25.0], [50.0, 45.0]), ("far", [50.0, 45.0], [80.0, 50.0])];
+    let (one, one_open) = (&outline[..1], (1, false));
+    // Lines from the end of `a`, at (20, 0).
+    let up: (&str, [f64; 2], [f64; 2]) = ("up", [20.0, 0.0], [25.0, 20.0]);
+    let radius = ("radius", [20.0, 0.0], [10.0, -30.0]);
+    let back = ("back", [25.0, 20.0], [0.0, 0.0]);
+    let cases: &[(&str, Lines, Lines, &[&str], &[(usize, bool)])] = &[
+        ("a side and the diagonal", square, &diagonals[..1], &["s1", "d1"], &[one_open, (4, true)]),
+        ("all sides and the diagonal", square, &diagonals[..1], &["s1", "s2", "s3", "s4", "d1"], &[one_open, (4, true)]),
+        ("a side and both diagonals", square, diagonals, &["s3", "d1", "d2"], &[one_open, one_open, (4, true)]),
+        ("an outline and the line at its end", outline, &path[..1], &["a", "near"], &[(4, false)]),
+        ("the outline's pieces and the line", outline, &path[..1], &["a", "b", "c", "near"], &[(4, false)]),
+        ("an outline and the near line of a path", outline, path, &["a", "near"], &[(5, false)]),
+        ("an outline and the far line of a path", outline, path, &["b", "far"], &[(5, false)]),
+        ("the path alone", outline, path, &["far"], &[(2, false)]),
+        ("a triangle of one drawn line and two others", one, &[up, back], &["a", "up"], &[(3, true)]),
+        ("a line beside one that is not picked", one, &[up, radius], &["a", "up"], &[(2, false)]),
+        ("two picked lines at one end", one, &[up, radius], &["a", "up", "radius"], &[one_open, (2, false)]),
+        (
+            "a line that meets a drawn one not picked",
+            outline,
+            &[("on", [40.0, 25.0], [50.0, 60.0]), ("off", [60.0, 0.0], [70.0, 5.0])],
+            &["a", "off"],
+            &[one_open, (3, false)],
+        ),
+    ];
+    for (what, drawn, dashed, picks, expected) in cases {
+        for picks in orders(picks) {
+            assert_eq!(offset(drawn, dashed, &picks), *expected, "{what}: {picks:?}");
+        }
+    }
 }
 
 /// A construction line does not chain with drawn curves at a corner where two of them meet, so one
@@ -12306,9 +12377,10 @@ fn offset_leaves_out_before(sk: &Sketch, picks: &[String], id: &str, use_chain: 
         return false;
     }
     pending.push(next);
+    let selection = pending.clone();
     let eligible: HashSet<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
     while let Some(&first) = pending.first().filter(|c| **c != next && pending.contains(&next)) {
-        let pool = offset_pool(sk, first, &pending, &eligible, use_chain);
+        let pool = offset_pool(sk, first, &pending, &selection, &eligible, use_chain);
         let (order, _, strays) = chain_before(sk, first, &pool, &pending);
         if strays.contains(&next) {
             return true;
@@ -12394,7 +12466,7 @@ fn assert_parity_everywhere(sk: &Sketch, picks: &[Vec<usize>]) {
     for picked in picks {
         for start in picked.first().copied().into_iter().chain(0..sk.curves.len()) {
             for use_chain in [true, false] {
-                let pool = offset_pool(sk, start, picked, &eligible, use_chain);
+                let pool = offset_pool(sk, start, picked, picked, &eligible, use_chain);
                 assert_chain_parity(sk, start, &pool, picked);
             }
         }
@@ -12426,7 +12498,7 @@ fn chain_and_leaves_out_match_the_full_scan_on_random_sketches() {
             let picks: Vec<usize> = (0..1 + rng.below(8)).map(|_| rng.below(n)).collect();
             let start = picks[0];
             for use_chain in [true, false] {
-                let pool = offset_pool(&sk, start, &picks, &eligible, use_chain);
+                let pool = offset_pool(&sk, start, &picks, &picks, &eligible, use_chain);
                 let got = chain(&sk, start, &pool, &picks);
                 assert_eq!(got, chain_before(&sk, start, &pool, &picks), "round {round}, picks {picks:?}, chain {use_chain}");
                 closed += usize::from(got.1);
