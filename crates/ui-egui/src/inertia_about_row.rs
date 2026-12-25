@@ -10,6 +10,7 @@ use egui::Stroke;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::construct::GeoRef;
 use solidcraft_engine::doc::{ModelState, naming};
+use solidcraft_engine::geom::Vec3Geom as _;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_ui_intent::form::{GeometryPick, PickOutcome};
 
