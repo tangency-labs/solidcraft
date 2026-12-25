@@ -155,7 +155,9 @@ pub use query::{
 pub use refusals::{
     CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, OffsetCause, RepairRefusal,
 };
-pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
+pub use regions::{
+    OutlineRegion, OutlineSegment, ParallelFace, ParallelFaces, PlanarFaceOn, PlanarFaceOutline, PlaneDirection, RegionPlace, Regions,
+};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};

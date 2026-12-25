@@ -451,6 +451,7 @@ mesh.section_stack                sketches on a row of planes through a mesh bod
 model.body_features               a listing of the model's timeline per body; crates/engine/src/schema/inspect_tests.rs
 model.control_net                 exact read query: crates/engine/tests/unit/cmd/control_net_tests.rs and solidcore-ops surface_cvs tests
 model.edges                       a listing of the model's topology
+model.face_outlines               exact read-only planar face outline query; crates/engine/src/cmd/model_queries_tests.rs and solidcore-ops prism tests
 model.faces                       a listing of the model's topology
 model.mesh                        a plugin's bounded copy of a body's display mesh; crates/engine/src/plugin/tests.rs
 model.select                      a read-only query of the model's faces and edges; crates/engine/src/cmd/model_select_tests.rs

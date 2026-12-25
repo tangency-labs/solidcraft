@@ -467,6 +467,16 @@ when the design's parameters change. Compare *spline*, whose points are placed b
 - **Elsewhere:** equation-driven curve, curve from equation, function plot.
 - **For translators:** "equation" is a mathematical formula, not a balance or an equality constraint.
 
+### face outline
+
+The closed outer boundary and any inner hole boundaries of one planar face.
+
+- **In SolidCraft:** `model.face_outlines` reads exact analytic lines, arcs and full circles from
+  the B-rep in model-space millimetres. Unsupported curves and mesh bodies are refused, never
+  replaced with a mesh. `offset`, `limit` and `next` page the selected faces; refresh face indices
+  after model edits.
+- **For translators:** the boundary of one planar face, not the silhouette of the whole body.
+
 ### feature
 
 One step in the timeline that creates or changes geometry, such as an extrude, a fillet or a

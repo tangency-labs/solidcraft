@@ -2015,7 +2015,7 @@ fn face_points_of_first(b: &Brep) -> Option<Point3> {
 
 /// An orthonormal frame at `origin` whose normal is the unit `n`: x the unit vector square to `n`
 /// along the world axis it is least along, y = n × x.
-fn frame_from_normal(origin: Point3, n: Vec3) -> Option<Frame> {
+pub(super) fn frame_from_normal(origin: Point3, n: Vec3) -> Option<Frame> {
     if !((n.length() - 1.0).abs() <= 1e-12) {
         return None;
     }

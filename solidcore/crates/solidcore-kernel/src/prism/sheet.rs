@@ -9,13 +9,13 @@
 
 use std::collections::HashMap;
 
-use super::profile::{simple_loops_with_data, to_local, Loop2, Region2, Seg2};
+use super::profile::{simple_loops_with_data, to_local, to_world, Loop2, Region2, Seg2};
 use super::read::{planar_pieces, principal, short_line, Run};
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
-use crate::math::Point2;
+use crate::math::{Point2, Point3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{face_get_boundary_loops, get_faces};
 use crate::surface::surface::SurfaceKind;
@@ -23,6 +23,68 @@ use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "prism::sheet::sheet_regions";
 const OP_LOOPS: &str = "prism::sheet::region_loops";
+const OP_OUTLINE: &str = "prism::sheet::planar_face_outline";
+
+/// The most edges one planar face outline read may visit.
+pub const MAX_FACE_OUTLINE_EDGES: usize = 4096;
+
+/// One analytic segment of a planar face's outline in 3D model coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutlineSegment {
+    /// Straight segment from `a` to `b`.
+    Line {
+        /// Start point (mm).
+        a: [f64; 3],
+        /// End point (mm).
+        b: [f64; 3],
+    },
+    /// Circular arc sweeping `sweep_rad` (right-handed about `axis`) from `start`.
+    Arc {
+        /// Circle centre (mm).
+        center: [f64; 3],
+        /// Circle radius (mm).
+        radius: f64,
+        /// Unit plane normal (axis of rotation).
+        axis: [f64; 3],
+        /// Start point on the circle (mm).
+        start: [f64; 3],
+        /// Signed sweep angle in radians, right-handed about `axis`.
+        sweep_rad: f64,
+    },
+    /// Full circle sweeping `sweep_rad` (±2π, right-handed about `axis`) from `start`.
+    Circle {
+        /// Circle centre (mm).
+        center: [f64; 3],
+        /// Circle radius (mm).
+        radius: f64,
+        /// Unit plane normal (axis of rotation).
+        axis: [f64; 3],
+        /// Start point on the circle (mm).
+        start: [f64; 3],
+        /// Signed full-turn sweep angle in radians (±2π), right-handed about `axis`.
+        sweep_rad: f64,
+    },
+}
+
+/// One connected region of a planar face's outline: its outer loop and any inner hole loops.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineRegion {
+    /// Outer boundary loop, counter-clockwise when viewed against the face's outward normal.
+    pub outer: Vec<OutlineSegment>,
+    /// Inner hole loops, clockwise when viewed against the face's outward normal.
+    pub holes: Vec<Vec<OutlineSegment>>,
+}
+
+/// One analytic planar face's exact outline in 3D model coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanarFaceOutline {
+    /// A point on the face's plane (mm).
+    pub origin: [f64; 3],
+    /// The face's outward unit normal.
+    pub normal: [f64; 3],
+    /// The face's regions in canonical order.
+    pub regions: Vec<OutlineRegion>,
+}
 
 /// The most work one reading of a sheet may do (curve spans times their knots, and so on).
 pub const READ_WORK: usize = 2_000_000;
@@ -835,4 +897,211 @@ fn start_at_smallest_with_data<T>(lp: &mut Loop2, data: &mut Vec<T>, tol: f64) -
         .map(|(_, value)| value)
         .collect();
     Ok((k, lp.signed_area()?.value.abs()))
+}
+
+fn outline_refused(reason: &'static str) -> SolidError {
+    SolidError::Unsupported {
+        operation: OP_OUTLINE,
+        reason,
+    }
+}
+
+fn clean_point(p: Point3) -> Result<[f64; 3]> {
+    let out = [p.x + 0.0, p.y + 0.0, p.z + 0.0];
+    if !out.iter().all(|c| c.is_finite()) {
+        return Err(outline_refused("non-finite outline coordinate"));
+    }
+    Ok(out)
+}
+
+fn clean_vec(v: Vec3) -> Result<[f64; 3]> {
+    let out = [v.x + 0.0, v.y + 0.0, v.z + 0.0];
+    if !out.iter().all(|c| c.is_finite()) {
+        return Err(outline_refused("non-finite outline direction"));
+    }
+    Ok(out)
+}
+
+fn full_circle_loop(
+    frame: &Frame,
+    axis: [f64; 3],
+    segs: &[Seg2],
+    tol: f64,
+) -> Result<Option<OutlineSegment>> {
+    let Some(
+        first @ Seg2::Arc {
+            center: c0,
+            radius: r0,
+            sweep: s0,
+            ..
+        },
+    ) = segs.first()
+    else {
+        return Ok(None);
+    };
+    if !(*r0 > tol && r0.is_finite() && s0.is_finite() && *s0 != 0.0) {
+        return Ok(None);
+    }
+    let sign = s0.signum();
+    let mut total_sweep = 0.0;
+    for seg in segs {
+        let Seg2::Arc {
+            center,
+            radius,
+            sweep,
+            ..
+        } = *seg
+        else {
+            return Ok(None);
+        };
+        if !(radius.is_finite()
+            && sweep.is_finite()
+            && sweep != 0.0
+            && sweep.signum() == sign
+            && center.distance(*c0) <= tol
+            && (radius - *r0).abs() <= tol)
+        {
+            return Ok(None);
+        }
+        total_sweep += sweep;
+    }
+    let angular_tol = (tol / *r0).max(1e-9);
+    if (total_sweep.abs() - std::f64::consts::TAU).abs() > angular_tol {
+        return Ok(None);
+    }
+    let center = clean_point(to_world(frame, *c0, 0.0))?;
+    let start = clean_point(to_world(frame, first.start(), 0.0))?;
+    Ok(Some(OutlineSegment::Circle {
+        center,
+        radius: *r0 + 0.0,
+        axis,
+        start,
+        sweep_rad: sign * std::f64::consts::TAU,
+    }))
+}
+
+fn loop_to_outline(
+    frame: &Frame,
+    axis: [f64; 3],
+    lp: &Loop2,
+    tol: f64,
+) -> Result<Vec<OutlineSegment>> {
+    if lp.segs.is_empty() {
+        return Err(outline_refused("an empty boundary loop"));
+    }
+    if let Some(circle) = full_circle_loop(frame, axis, &lp.segs, tol)? {
+        return Ok(vec![circle]);
+    }
+    let mut out = Vec::with_capacity(lp.segs.len());
+    for seg in &lp.segs {
+        match *seg {
+            Seg2::Line { a, b } => {
+                out.push(OutlineSegment::Line {
+                    a: clean_point(to_world(frame, a, 0.0))?,
+                    b: clean_point(to_world(frame, b, 0.0))?,
+                });
+            }
+            Seg2::Arc {
+                center,
+                radius,
+                sweep,
+                ..
+            } => {
+                if !(radius.is_finite() && radius > 0.0 && sweep.is_finite() && sweep != 0.0) {
+                    return Err(outline_refused("degenerate arc segment"));
+                }
+                let center_3d = clean_point(to_world(frame, center, 0.0))?;
+                let start_3d = clean_point(to_world(frame, seg.start(), 0.0))?;
+                let angular_tol = (tol / radius).max(1e-9);
+                if (sweep.abs() - std::f64::consts::TAU).abs() <= angular_tol {
+                    out.push(OutlineSegment::Circle {
+                        center: center_3d,
+                        radius: radius + 0.0,
+                        axis,
+                        start: start_3d,
+                        sweep_rad: sweep.signum() * std::f64::consts::TAU,
+                    });
+                } else {
+                    out.push(OutlineSegment::Arc {
+                        center: center_3d,
+                        radius: radius + 0.0,
+                        axis,
+                        start: start_3d,
+                        sweep_rad: sweep + 0.0,
+                    });
+                }
+            }
+            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
+                return Err(outline_refused(
+                    "free-form curve; only lines, arcs and circles are supported",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One analytic planar face of `b` read as exact 3D outline regions (outer loops counter-clockwise
+/// about the face's outward unit normal, hole loops clockwise) in model millimetres. Only analytic
+/// lines, arcs and full circles are emitted; free-form edges and non-planar faces are refused.
+///
+/// # Errors
+/// `Unsupported` for a non-analytic face, a face with more than [`MAX_FACE_OUTLINE_EDGES`] edges,
+/// a free-form boundary curve, or a boundary not read exactly; those of the topology walk.
+pub fn planar_face_outline(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<PlanarFaceOutline> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(outline_refused("tolerance must be positive and finite"));
+    }
+    let surface = b
+        .face(face)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| outline_refused("a face without a surface"))?;
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Err(outline_refused("face is not an analytic plane"));
+    };
+    let loops = face_get_boundary_loops(b, face)?;
+    if loops.edges.len() > MAX_FACE_OUTLINE_EDGES {
+        return Err(outline_refused("face exceeds the 4096-edge budget"));
+    }
+    if loops.edge_counts.is_empty() || loops.edge_counts.contains(&0) {
+        return Err(outline_refused("face has an empty or vertex boundary loop"));
+    }
+    let (origin, _, _) = plane.is_planar();
+    let natural_normal = plane.evaluate_normal();
+    let natural = super::measure::outward_is_natural(b, face).unwrap_or(true);
+    let outward = (if natural {
+        natural_normal
+    } else {
+        -natural_normal
+    })
+    .unitize()
+    .map_err(|_| outline_refused("face has no usable plane normal"))?;
+    let frame = super::measure::frame_from_normal(origin, outward)
+        .ok_or_else(|| outline_refused("face has no usable plane frame"))?;
+    let axis = clean_vec(outward)?;
+    let origin_arr = clean_point(origin)?;
+    let read = planar_face_regions(k, b, &frame, tol, |f, _| Ok(f == face))?;
+    if read.regions.is_empty() {
+        return Err(outline_refused("face has no outer loop"));
+    }
+    let mut regions = Vec::with_capacity(read.regions.len());
+    for r in &read.regions {
+        let outer = loop_to_outline(&frame, axis, &r.outer, tol)?;
+        let mut holes = Vec::with_capacity(r.holes.len());
+        for h in &r.holes {
+            holes.push(loop_to_outline(&frame, axis, h, tol)?);
+        }
+        regions.push(OutlineRegion { outer, holes });
+    }
+    Ok(PlanarFaceOutline {
+        origin: origin_arr,
+        normal: axis,
+        regions,
+    })
 }

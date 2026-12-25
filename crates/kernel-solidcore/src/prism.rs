@@ -108,6 +108,41 @@ pub fn planar_faces_on(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec
     })
 }
 
+/// One analytic planar face of `body` (by record face index) as exact 3D outline regions
+/// (lines, arcs and full circles in model millimetres). solidcore's
+/// ([`solidcore_ops::prism::planar_face_outline`]).
+pub fn planar_face_outline(body: &Body, face: usize) -> Result<solidcraft_kernel_api::PlanarFaceOutline> {
+    let form =
+        body.ops_body_result("planar face outline", || KernelError::Invalid("a B-rep body is required; mesh bodies are not supported".into()))?;
+    let (ops, order) = &*form;
+    let map_seg = |s: solidcore_ops::prism::OutlineSegment| match s {
+        solidcore_ops::prism::OutlineSegment::Line { a, b } => solidcraft_kernel_api::OutlineSegment::Line { a, b },
+        solidcore_ops::prism::OutlineSegment::Arc { center, radius, axis, start, sweep_rad } => {
+            solidcraft_kernel_api::OutlineSegment::Arc { center, radius, axis, start, sweep_rad }
+        }
+        solidcore_ops::prism::OutlineSegment::Circle { center, radius, axis, start, sweep_rad } => {
+            solidcraft_kernel_api::OutlineSegment::Circle { center, radius, axis, start, sweep_rad }
+        }
+    };
+    crate::guard("planar face outline", || match solidcore_ops::prism::planar_face_outline(ops, order, face) {
+        Ok(outline) => Ok(solidcraft_kernel_api::PlanarFaceOutline {
+            origin: outline.origin,
+            normal: outline.normal,
+            regions: outline
+                .regions
+                .into_iter()
+                .map(|r| solidcraft_kernel_api::OutlineRegion {
+                    outer: r.outer.into_iter().map(map_seg).collect(),
+                    holes: r.holes.into_iter().map(|h| h.into_iter().map(map_seg).collect()).collect(),
+                })
+                .collect(),
+        }),
+        Err(solidcore_ops::Error::Argument) => Err(KernelError::Invalid("planar face outline: face index is out of range".into())),
+        Err(solidcore_ops::Error::Empty) => Err(KernelError::Invalid("planar face outline: a body without edges".into())),
+        Err(e) => Err(plane_read_error("planar face outline", e)),
+    })
+}
+
 /// `body`'s faces seen along `plane`'s normal: its planar faces parallel to the plane as regions
 /// in the plane's coordinates, each with its level and whether it faces along the normal, and the
 /// counts of walls and other faces, read to the body's own tolerance. A mesh body, a body without

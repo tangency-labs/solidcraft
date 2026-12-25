@@ -619,8 +619,8 @@ pub use prism::fill_margin;
 pub use prism::offset_planar_regions;
 pub use prism::subtract_planar_openings;
 pub use prism::{
-    BoundaryLoop, InputBoundary, RegionWithHistory, parallel_faces, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
-    plane_section_regions, region_place, region_reach_lower, regions_overlap,
+    BoundaryLoop, InputBoundary, RegionWithHistory, parallel_faces, planar_face_outline, planar_faces_on, planar_regions_boolean,
+    planar_regions_boolean_with_history, plane_section_regions, region_place, region_reach_lower, regions_overlap,
 };
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
@@ -674,6 +674,7 @@ pub use solidcraft_kernel_api::body_values::{SeamExtreme, SeamExtremes};
 pub use solidcraft_kernel_api::measure::ParallelTurnError;
 pub use solidcraft_kernel_api::op_values::{Contact, ContactKind, OpenStretch, RunArc};
 pub use solidcraft_kernel_api::op_values::{Straight, StraightBy};
+pub use solidcraft_kernel_api::{OutlineRegion, OutlineSegment, PlanarFaceOutline};
 /// What [`chamfer_corner_scope`] holds.
 pub use solidcraft_smlib::ChamferCornerScope;
 /// What [`fillet_overflow_scope`] holds.

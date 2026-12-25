@@ -1670,6 +1670,139 @@ pub struct PlanarFaceOn {
 
 impl Answer for Vec<PlanarFaceOn> {}
 impl Answer for Vec<Region2> {}
+impl Answer for PlanarFaceOutline {}
+
+/// One analytic segment of a planar face's outline in 3D model coordinates, as
+/// [`planar_face_outline`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutlineSegment {
+    /// Straight segment from `a` to `b`.
+    Line {
+        /// Start point (mm).
+        a: Vec3,
+        /// End point (mm).
+        b: Vec3,
+    },
+    /// Circular arc sweeping `sweep_rad` (right-handed about `axis`) from `start`.
+    Arc {
+        /// Circle centre (mm).
+        center: Vec3,
+        /// Circle radius (mm).
+        radius: f64,
+        /// Unit plane normal (axis of rotation).
+        axis: Vec3,
+        /// Start point on the circle (mm).
+        start: Vec3,
+        /// Signed sweep angle in radians, right-handed about `axis`.
+        sweep_rad: f64,
+    },
+    /// Full circle sweeping `sweep_rad` (±2π, right-handed about `axis`) from `start`.
+    Circle {
+        /// Circle centre (mm).
+        center: Vec3,
+        /// Circle radius (mm).
+        radius: f64,
+        /// Unit plane normal (axis of rotation).
+        axis: Vec3,
+        /// Start point on the circle (mm).
+        start: Vec3,
+        /// Signed full-turn sweep angle in radians (±2π), right-handed about `axis`.
+        sweep_rad: f64,
+    },
+}
+
+/// One connected region of a planar face's outline, as [`planar_face_outline`] reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineRegion {
+    /// Outer loop, counter-clockwise about the face's outward unit normal.
+    pub outer: Vec<OutlineSegment>,
+    /// Inner hole loops, clockwise about the face's outward unit normal.
+    pub holes: Vec<Vec<OutlineSegment>>,
+}
+
+/// One analytic planar face's exact outline in 3D model coordinates, as
+/// [`planar_face_outline`] reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanarFaceOutline {
+    /// A point on the face's plane (mm).
+    pub origin: Vec3,
+    /// The face's outward unit normal.
+    pub normal: Vec3,
+    /// The face's regions in canonical order.
+    pub regions: Vec<OutlineRegion>,
+}
+
+fn map_outline_segment(s: sheet::OutlineSegment) -> OutlineSegment {
+    match s {
+        sheet::OutlineSegment::Line { a, b } => OutlineSegment::Line {
+            a: Vec3::from(a),
+            b: Vec3::from(b),
+        },
+        sheet::OutlineSegment::Arc {
+            center,
+            radius,
+            axis,
+            start,
+            sweep_rad,
+        } => OutlineSegment::Arc {
+            center: Vec3::from(center),
+            radius,
+            axis: Vec3::from(axis),
+            start: Vec3::from(start),
+            sweep_rad,
+        },
+        sheet::OutlineSegment::Circle {
+            center,
+            radius,
+            axis,
+            start,
+            sweep_rad,
+        } => OutlineSegment::Circle {
+            center: Vec3::from(center),
+            radius,
+            axis: Vec3::from(axis),
+            start: Vec3::from(start),
+            sweep_rad,
+        },
+    }
+}
+
+/// One analytic planar face of `body` (at `face` in `order`), read as exact 3D outline regions
+/// (lines, arcs and full circles in model millimetres, [`sheet::planar_face_outline`]). Nothing
+/// is changed.
+///
+/// # Errors
+/// [`Error::Argument`] when `face` is out of range; [`Error::Empty`] for a body without edges;
+/// the kernel's refusal for a non-analytic face, a face over the edge limit, or a free-form
+/// boundary edge; those of the session.
+pub fn planar_face_outline(body: &Body, order: &Order, face: usize) -> Result<PlanarFaceOutline> {
+    let Some(&face_id) = order.faces.get(face) else {
+        return Err(Error::Argument);
+    };
+    let read = read_body("planar_face_outline", body, |k, b| {
+        let Some(tolerance) = read::planar_edges_tolerance(b) else {
+            return Ok(None);
+        };
+        let outline = sheet::planar_face_outline(k, b, face_id, tolerance)?;
+        Ok(Some(PlanarFaceOutline {
+            origin: Vec3::from(outline.origin),
+            normal: Vec3::from(outline.normal),
+            regions: outline
+                .regions
+                .into_iter()
+                .map(|r| OutlineRegion {
+                    outer: r.outer.into_iter().map(map_outline_segment).collect(),
+                    holes: r
+                        .holes
+                        .into_iter()
+                        .map(|h| h.into_iter().map(map_outline_segment).collect())
+                        .collect(),
+                })
+                .collect(),
+        }))
+    })?;
+    read.ok_or(Error::Empty)
+}
 
 /// Every planar face of `body` lying in `plane` (every vertex within `tolerance` of it), with its
 /// outward unit normal and its regions in the plane's coordinates ([`sheet::planar_face_regions`]),

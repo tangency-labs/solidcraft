@@ -43,6 +43,66 @@ pub struct PlanarFaceOn {
     pub regions: Vec<Region2>,
 }
 
+/// One analytic segment of a planar face's outline in 3D model coordinates
+/// ([`Regions::planar_face_outline`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutlineSegment {
+    /// Straight segment from `a` to `b`.
+    Line {
+        /// Start point (mm).
+        a: Vec3,
+        /// End point (mm).
+        b: Vec3,
+    },
+    /// Circular arc sweeping `sweep_rad` (right-handed about `axis`) from `start`.
+    Arc {
+        /// Circle centre (mm).
+        center: Vec3,
+        /// Circle radius (mm).
+        radius: f64,
+        /// Unit plane normal (axis of rotation).
+        axis: Vec3,
+        /// Start point on the circle (mm).
+        start: Vec3,
+        /// Signed sweep angle in radians, right-handed about `axis`.
+        sweep_rad: f64,
+    },
+    /// Full circle sweeping `sweep_rad` (±2π, right-handed about `axis`) from `start`.
+    Circle {
+        /// Circle centre (mm).
+        center: Vec3,
+        /// Circle radius (mm).
+        radius: f64,
+        /// Unit plane normal (axis of rotation).
+        axis: Vec3,
+        /// Start point on the circle (mm).
+        start: Vec3,
+        /// Signed full-turn sweep angle in radians (±2π), right-handed about `axis`.
+        sweep_rad: f64,
+    },
+}
+
+/// One connected region of a planar face's outline ([`Regions::planar_face_outline`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineRegion {
+    /// Outer loop, counter-clockwise when viewed against the face's outward normal.
+    pub outer: Vec<OutlineSegment>,
+    /// Inner hole loops, clockwise when viewed against the face's outward normal.
+    pub holes: Vec<Vec<OutlineSegment>>,
+}
+
+/// One analytic planar face's exact outline in 3D model coordinates
+/// ([`Regions::planar_face_outline`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanarFaceOutline {
+    /// A point on the face's plane (mm).
+    pub origin: Vec3,
+    /// The face's outward unit normal.
+    pub normal: Vec3,
+    /// The face's regions in canonical order.
+    pub regions: Vec<OutlineRegion>,
+}
+
 /// One planar face of a body parallel to a plane ([`Regions::parallel_faces`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParallelFace {
@@ -98,6 +158,11 @@ pub trait Regions: Backend {
     /// order. An error for a mesh body, a `tolerance` that is not positive and finite, and a face
     /// on the plane whose outward side is not decided or whose edges are not read exactly.
     fn planar_faces_on(&self, body: &Self::Form, plane: &Plane, tolerance: f64) -> Result<Vec<PlanarFaceOn>, Self::Error>;
+
+    /// One analytic planar face of `body` (by record face index) as exact 3D outline regions
+    /// (lines, arcs and full circles in model millimetres). An error for a mesh body, an
+    /// out-of-range or non-planar face, a face over the edge limit, or a free-form boundary curve.
+    fn planar_face_outline(&self, body: &Self::Form, face: usize) -> Result<PlanarFaceOutline, Self::Error>;
 
     /// `body`'s section by `plane` as closed regions in the plane's coordinates, loops joined end
     /// to end within `tolerance` and holes placed. An error for a mesh body, a section that is not

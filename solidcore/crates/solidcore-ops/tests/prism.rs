@@ -4188,3 +4188,62 @@ fn a_planar_union_keeps_a_gently_curved_polylines_vertices_exact() {
     );
     assert!((area(&out[1]) - 40.0).abs() < 1e-9, "got {}", area(&out[1]));
 }
+
+/// `planar_face_outline` reads a box's top face as 4 counter-clockwise lines in z = 5,
+/// a cylinder's top cap as one full counter-clockwise circle, and refuses curved or out-of-range faces.
+#[test]
+fn planar_face_outline_reads_analytic_planes_and_refuses_curved_faces() {
+    use solidcore_ops::prism::{planar_face_outline, OutlineSegment};
+
+    all_fixes();
+    let body = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let order = body.own_order();
+    let top_index = (0..order.faces.len())
+        .find(|&i| {
+            planar_face_outline(&body, &order, i)
+                .is_ok_and(|o| o.normal.z > 0.99 && (o.origin.z - 5.0).abs() < 1e-9)
+        })
+        .expect("box has a +Z top face");
+    let top = planar_face_outline(&body, &order, top_index).unwrap();
+    assert_eq!(top.regions.len(), 1);
+    assert_eq!(top.regions[0].outer.len(), 4);
+    assert!(top.regions[0].holes.is_empty());
+    for seg in &top.regions[0].outer {
+        match *seg {
+            OutlineSegment::Line { a, b } => {
+                assert!((a.z - 5.0).abs() < 1e-9 && (b.z - 5.0).abs() < 1e-9);
+            }
+            other => panic!("expected line segment on box face, got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        planar_face_outline(&body, &order, order.faces.len()),
+        Err(Error::Argument)
+    ));
+
+    let cyl = make_cylinder([0.0, 0.0, 0.0], 4.0, 8.0).unwrap();
+    let cyl_order = cyl.own_order();
+    let mut planar_caps = 0usize;
+    let mut curved_refused = 0usize;
+    for i in 0..cyl_order.faces.len() {
+        match planar_face_outline(&cyl, &cyl_order, i) {
+            Ok(cap) => {
+                planar_caps += 1;
+                assert_eq!(cap.regions.len(), 1);
+                assert_eq!(cap.regions[0].outer.len(), 1);
+                match cap.regions[0].outer[0] {
+                    OutlineSegment::Circle {
+                        radius, sweep_rad, ..
+                    } => {
+                        assert!((radius - 4.0).abs() < 1e-9);
+                        assert!((sweep_rad - TAU).abs() < 1e-9);
+                    }
+                    other => panic!("expected full circle cap, got {other:?}"),
+                }
+            }
+            Err(_) => curved_refused += 1,
+        }
+    }
+    assert_eq!(planar_caps, 2);
+    assert_eq!(curved_refused, 1);
+}
