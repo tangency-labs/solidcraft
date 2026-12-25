@@ -162,8 +162,8 @@ pub(crate) trait ChordAt: Copy {
     /// The one for the triangle `t`.
     fn over(self, t: [Vec3; 3]) -> f64;
     /// The facet angle the finished triangle `t` is held to, `None` where the lines and points it is
-    /// made of hold it already: all but what reaches into the box of a finer plan, whose lines may be
-    /// those of the rest of the face.
+    /// made of hold it already: all but what reaches into the box of a plan with a finer angle there,
+    /// whose lines may be those of the rest of the face.
     fn turn_over(self, t: [Vec3; 3]) -> Option<Turn>;
 }
 
@@ -200,7 +200,9 @@ impl ChordAt for &Rules {
     }
     fn turn_over(self, t: [Vec3; 3]) -> Option<Turn> {
         let own = Rules::over(self, t);
-        own.focus.and(own.turn)
+        let (focus, turn) = (own.focus?, own.turn?);
+        // (asked for the same angle everywhere, the plan is the one without a box, to the bit)
+        focus.turn.is_none_or(|outside| turn.angle < outside.angle).then_some(turn)
     }
 }
 

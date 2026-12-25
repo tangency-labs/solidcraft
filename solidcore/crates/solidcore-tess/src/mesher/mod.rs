@@ -2974,7 +2974,7 @@ fn relax_crowded_faces(
             // (a thread's flank) the chords of its two sides would cross and its triangles fold
             // onto each other. Each chord keeps to half the edge's gap to its faces' other edges.
             // `gaps` holds every edge's gap from the nodes before any relaxing.
-            let gap = gaps.get(e).copied().unwrap_or(2.0 * rules.outside().tol);
+            let gap = gaps.get(e).copied().unwrap_or_else(|| 2.0 * rules.outside().tol);
             let relaxed = size::Rules {
                 tol: relaxed.tol.min((gap * NARROW_SHARE).max(rules.tol * NARROW_FLOOR)),
                 focus: relaxed.focus.map(|f| size::Focus { tol: f.tol.min((gap * NARROW_SHARE).max(f.tol * NARROW_FLOOR)), ..f }),

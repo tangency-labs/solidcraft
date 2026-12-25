@@ -286,7 +286,8 @@ fn side_turn(s: &super::poles::Face, a: [f64; 2], b: [f64; 2]) -> Option<f64> {
         let (_, su, sv) = s.derivs(q[0], q[1]).map(crate::vec::k3)?;
         su.cross(sv).normalized()
     };
-    Some(det::acos(normal(a)?.dot(normal(b)?).max(-1.0).min(1.0)))
+    let (a, b) = (normal(a)?, normal(b)?);
+    Some(det::atan2(a.cross(b).len(), a.dot(b)))
 }
 
 /// Finite surface point at `q`, which may lack a regular normal at a pole.
