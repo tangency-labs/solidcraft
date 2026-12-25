@@ -9,7 +9,7 @@ People trust SolidCraft with their designs. This outranks feature work.
 
 ## In non-test code
 - No `unwrap()`, `expect()`, `panic!`, `unreachable!`, `todo!` or `unimplemented!`. Every crate in `crates/` has the `#![deny(clippy::unwrap_used, ...)]` line for these six in `src/lib.rs`; copy it into a new crate. `cargo xtask layers` checks the line and `cargo xtask ci` runs clippy with `-D warnings`.
-- No `unsafe` (`unsafe_code = "forbid"`). The exceptions have no safe API; each module says why at its top, and its crate denies `unsafe_code` instead:
+- No `unsafe` (`unsafe_code = "forbid"`). The exceptions have no safe API; the module or its crate's Cargo.toml says why, and the crate denies `unsafe_code` instead:
   - macOS: `crates/threedx-client/src/macos.rs`, `crates/bookmarks/src/macos.rs`, `apps/solidcraft-quicklook`, and in `apps/solidcraft/src` `open_documents.rs` (two functions), `native_crash_macos.rs`, `native_titlebar_macos.rs`
   - Windows, in `apps/solidcraft/src`: `native_crash.rs`, `native_frame.rs`, `cli_close.rs`, `cli_console.rs`, `local_zone.rs`, `space_mouse/windows_hid.rs`
   - tests only: `crates/engine-app/src/lib.rs` (`test-support` runs `install` when a test binary loads)
