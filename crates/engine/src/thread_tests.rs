@@ -7827,3 +7827,58 @@ fn a_split_beside_a_threaded_bore_gives_the_outside_no_thread() {
     let threads = threads_and_their_bodies(&mut s);
     assert_eq!(threads.len(), 1, "{threads:?}");
 }
+
+/// Each thread record's body, its side, and the heights its stretch runs between (threads along Z).
+fn thread_heights(s: &Session) -> Vec<(String, bool, f64, f64)> {
+    let state = s.model.state();
+    let mut out: Vec<(String, bool, f64, f64)> = state
+        .threads
+        .iter()
+        .chain(state.modelled_threads.values().flatten())
+        .map(|t| {
+            let [a, b] = [t.start, t.end].map(|at| t.axis_point.z + t.axis.vec().z * at);
+            (t.body.clone(), t.internal, a.min(b), a.max(b))
+        })
+        .collect();
+    out.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// A tapped through hole cut across leaves each piece the length of thread it has, not all of it.
+#[test]
+fn a_thread_cut_across_is_listed_at_each_pieces_length() {
+    for modeled in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "thread": "M6", "extent": "through", "modeled": modeled}));
+        run(&mut s, "solid.split_body", json!({"body": "Plate", "plane": {"origin": [0, 0, 4], "normal": [0, 0, 1]}}));
+        let threads = thread_heights(&s);
+        let heights: Vec<(f64, f64)> = threads.iter().map(|t| (t.2, t.3)).collect();
+        let want = [(0.0, 4.0), (4.0, 10.0)];
+        assert!(
+            heights.len() == 2 && heights.iter().zip(want).all(|(a, b)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6),
+            "{modeled}: {threads:?}"
+        );
+    }
+}
+
+/// A screw stands in a tapped hole, on the same axis. A cut through both that keeps what it removes
+/// leaves no piece of one with the other's thread.
+#[test]
+fn a_screw_and_its_tapped_hole_keep_their_own_threads_when_cut_through() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "thread": "M6", "extent": "through"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 3, "height": 20, "operation": "new", "body_name": "Screw"}));
+    run(&mut s, "solid.thread", json!({"face": [23, 20, 15], "designation": "M6"}));
+    run(&mut s, "solid.box", json!({"corner": [-1, -1, 4], "length": 42, "width": 42, "height": 2, "operation": "cut", "keep_removed": true}));
+    let threads = thread_heights(&s);
+    assert!(threads.len() > 2, "{threads:?}");
+    for (body, internal, ..) in &threads {
+        let wide = s.model.state().body(body).map(|b| {
+            let b = b.body.exact_bounds().unwrap();
+            b.max.x - b.min.x > 10.0
+        });
+        assert_eq!(wide, Some(*internal), "{threads:?}");
+    }
+}

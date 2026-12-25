@@ -27374,31 +27374,40 @@ fn dedup_threads(st: &mut ModelState) {
     st.modelled_threads.retain(|_, made| !made.is_empty());
 }
 
-/// Whether `body` has some of thread `t`'s wall: a cylinder on its axis, between the diameters of
-/// the thread, that runs along part of its length.
-fn has_thread_wall(body: &Body, t: &ThreadInfo) -> bool {
+/// The stretch of thread `t` that `body` has the wall of, along the thread's axis: from the lowest
+/// to the highest of its cylinders on that axis, between the diameters of the thread and facing the
+/// same way. `None` when it has no such wall.
+fn thread_wall_stretch(body: &Body, t: &ThreadInfo) -> Option<(f64, f64)> {
     let tol = (t.radius * 1e-6).max(1e-6);
     let low = t.radius.min(t.major_diameter * 0.5 - t.pitch) - tol;
     let high = t.radius.max(t.major_diameter * 0.5) + tol;
     let thread = (t.axis_point.into(), t.axis.vec().into(), (t.start, t.end));
-    (0..body.face_count()).any(|face| {
-        let Some(kernel::FaceSurface::Cylinder { radius, .. }) = kernel::face_surface(body, face) else { return false };
+    let walls = (0..body.face_count()).filter_map(|face| {
+        let Some(kernel::FaceSurface::Cylinder { radius, .. }) = kernel::face_surface(body, face) else { return None };
         if radius < low || radius > high {
-            return false;
+            return None;
         }
-        let Some(wall) = kernel::exact_cylinder_face(body, face) else { return false };
-        // A bore is no shaft: the outside of a thin boss is on its bore's axis too.
-        if wall.internal != t.internal {
-            return false;
+        // A bore is no shaft: the outside of a thin boss is on its bore's axis too, and a screw in
+        // its tapped hole is on the hole's.
+        let wall = kernel::exact_cylinder_face(body, face).filter(|wall| wall.internal == t.internal)?;
+        let (origin, axis): ([f64; 3], [f64; 3]) = (wall.axis_point.into(), wall.axis.vec().into());
+        if kernel::coaxial_overlap(thread, (origin, axis, (wall.start, wall.end)), tol, 1e-6) <= tol {
+            return None;
         }
-        let wall = (wall.axis_point.into(), wall.axis.vec().into(), (wall.start, wall.end));
-        kernel::coaxial_overlap(thread, wall, tol, 1e-6) > tol
-    })
+        // The wall's ends, measured along the thread's axis.
+        let [a, b] = [wall.start, wall.end].map(|at| {
+            let end = solidcraft_kernel::affine::parallelogram_point(origin, axis, axis, at, 0.0);
+            solidcraft_kernel::affine::distance_along(thread.0, thread.1, end)
+        });
+        Some((a.min(b).max(t.start), a.max(b).min(t.end)))
+    });
+    walls.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// A body divided into `pieces` (its own name among them) takes each thread record to the pieces
-/// that have its wall, a copy for each when it was divided along the thread. A record no piece
-/// has the wall of stays as it was.
+/// that have its wall. Where several have it, each takes a copy with the stretch its own walls
+/// cover: all of it when the thread was halved along its axis, a part when it was cut across. A
+/// record no piece has the wall of stays as it was.
 fn split_threads(st: &mut ModelState, source: &str, pieces: &[String]) {
     if pieces.len() < 2 {
         return;
@@ -27408,11 +27417,16 @@ fn split_threads(st: &mut ModelState, source: &str, pieces: &[String]) {
         if t.body != source {
             return out.push(t);
         }
-        let mut held = pieces.iter().filter(|name| bodies.iter().any(|b| b.name == **name && has_thread_wall(&b.body, &t))).peekable();
-        if held.peek().is_none() {
-            return out.push(t);
+        let held: Vec<_> = pieces
+            .iter()
+            .filter_map(|name| bodies.iter().find(|b| b.name == *name).and_then(|b| thread_wall_stretch(&b.body, &t)).map(|s| (name, s)))
+            .collect();
+        match held.as_slice() {
+            [] => out.push(t),
+            // The only piece with the wall keeps the record as it was.
+            [(name, _)] => out.push(ThreadInfo { body: (*name).clone(), ..t }),
+            _ => out.extend(held.into_iter().map(|(name, (start, end))| ThreadInfo { body: name.clone(), start, end, ..t.clone() })),
         }
-        out.extend(held.map(|name| ThreadInfo { body: name.clone(), ..t.clone() }));
     };
     for list in std::iter::once(&mut st.threads).chain(st.modelled_threads.values_mut()) {
         if list.iter().any(|t| t.body == source) {
