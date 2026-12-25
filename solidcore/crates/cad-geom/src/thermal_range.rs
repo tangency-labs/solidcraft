@@ -7,7 +7,7 @@
 //! and with them fixed the sum is a straight line in each group's temperature. So its ends lie at
 //! ends of the groups' temperature ranges, one choice a group, and no search is needed.
 
-use crate::linear_range::{linear_range, Input, LinearRange, Term};
+use crate::linear_range::{Input, LinearRange, Term, linear_range};
 
 /// A length that grows with temperature.
 #[derive(Clone, Copy, Debug, PartialEq)]
