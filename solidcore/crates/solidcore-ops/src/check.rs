@@ -1,7 +1,7 @@
 //! The kernel's validity check: `SmBrep::ValidatePointers`, then `AssertValid` over the whole
 //! topology graph, reported a line per failed test.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use solidcore::geom::assert_array::{obj_type_string, AssertArray, AssertReport, ObjectKey};
@@ -13,7 +13,7 @@ use solidcore::topology::brep::validation::{
 
 /// What a check holds the tolerance pass to: [`ValidityScope::Stitched`] for a body a stitch produced.
 pub use solidcore::topology::brep::validation::ValidityScope;
-use solidcore::topology::edgeuse::p1::blend_gap_samples;
+use solidcore::topology::edgeuse::p1::{blend_gap_samples, edge_lies_on_its_faces};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::Brep;
 use solidcore::topology::NamingScheme;
@@ -165,6 +165,52 @@ impl Body {
             Ok(checked)
         })?;
         report(checked, &owners)
+    }
+
+    /// [`Body::check`], for a caller whose only other answer is a refusal
+    /// (tangency-labs/solidcraft#38626): where every test that fails is an edge's gap to its
+    /// faces (`SmBrep` #4 "Edge/Surface gap" and `SmEdge` #13) and each edge they name lies
+    /// within its tolerance of its faces by its trims
+    /// ([`solidcore::topology::edgeuse::p1::edge_lies_on_its_faces`]), the body is valid. Those
+    /// tests look for the nearest point of a face from a guess and can stop at a farther one, so
+    /// they can refuse an exact wall. With any other failure, or one named edge still off a
+    /// face, the report is [`Body::check`]'s.
+    ///
+    /// Not for a choice between two ways of building: a body [`Body::check`] refuses and this
+    /// passes would change which one is taken.
+    ///
+    /// # Errors
+    /// Those of [`Body::check`].
+    pub fn check_or_by_trims(&self, level: CheckLevel) -> Result<CheckReport> {
+        let refused = self.check(level)?;
+        if refused.is_valid() {
+            return Ok(refused);
+        }
+        let lv = kernel_level(level);
+        let trusted_record = self.lock().trusted_record();
+        let passes = measure_body_mapped("check by trims", self, |k, b, _| {
+            if trusted_record {
+                b.set_validate_only(true);
+            }
+            let check = check_brep_scoped(k, b, lv, ValidityScope::Body)?;
+            let Some(edges) = edges_off_their_faces_only(b, &check) else {
+                return Ok(false);
+            };
+            for e in edges {
+                if !edge_lies_on_its_faces(k, b, e)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(if passes {
+            CheckReport {
+                failures: 0,
+                text: String::new(),
+            }
+        } else {
+            refused
+        })
     }
 
     /// The first edge of the body that runs through the inside of one of its faces
@@ -416,6 +462,31 @@ impl Body {
 /// [`FlatCorners::flags`](solidcore::surface::surface::p7::FlatCorners::flags)'s bit for each corner of
 /// [`FlatCorners::points`](solidcore::surface::surface::p7::FlatCorners::points), in that order.
 const FLAT_CORNER_BITS: [u32; 4] = [1, 2, 4, 8];
+
+/// The edges of `b` the failures of `check` name, where every one of them is an edge's gap to its
+/// faces: `SmBrep`'s tolerance pass #4 or `SmEdge` #13. `None` for any other failure among them,
+/// one that names no edge, or a check that failed without a report.
+fn edges_off_their_faces_only(b: &Brep, check: &BrepCheck) -> Option<BTreeSet<EdgeId>> {
+    let mut edges = BTreeSet::new();
+    let mut reports = 0;
+    for r in check.failures() {
+        let gap = match obj_type_string(r.reporting_type) {
+            "SmBrep" => r.list_index == 2 && r.test_index == 4,
+            "SmEdge" => r.test_index == 13 && r.name == "Bad Edge loc",
+            _ => false,
+        };
+        if !gap {
+            return None;
+        }
+        let edge = [r.owner, r.other, r.reporter]
+            .into_iter()
+            .flatten()
+            .find_map(|key| edge_of_report_key(b, key))?;
+        edges.insert(edge);
+        reports += 1;
+    }
+    (check.pointers.is_passed() && reports == check.failure_count() && reports > 0).then_some(edges)
+}
 
 /// The kernel's level for `level`.
 const fn kernel_level(level: CheckLevel) -> KernelCheckLevel {

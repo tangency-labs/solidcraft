@@ -4892,7 +4892,12 @@ mod imp {
 
     /// A result SMLib's own check accepts, as its record.
     fn checked(r: &SmBrep, what: &'static str) -> Result<Brep> {
-        let check = r.check(CheckLevel::All).map_err(sm(what))?;
+        kept(r, r.check(CheckLevel::All), what)
+    }
+
+    /// The record of `r`, unless `check`, what its check said, refuses it.
+    fn kept(r: &SmBrep, check: solidcraft_smlib::Result<solidcraft_smlib::CheckReport>, what: &'static str) -> Result<Brep> {
+        let check = check.map_err(sm(what))?;
         if !check.is_valid() {
             return Err(failed(format!("SMLib {what}: SMLib's check refuses the result: {check}")));
         }
@@ -5421,8 +5426,12 @@ mod imp {
 
     /// The chain swept along the smooth `path`, turning with it, or only moving along it when
     /// `translate`.
+    ///
+    /// The check is the sheet's last word, there is no other way to build it, so its refusal for a
+    /// gap the edges' trims do not show is none ([`SmBrep::check_or_by_trims`], #38626).
     pub(super) fn swept(curves: &[Curve], path: &[crate::PathSeg], translate: bool) -> Result<Brep> {
-        checked(&SmBrep::sweep(curves, &route(path)?, frame(translate), false).map_err(sm("surface sweep"))?, "surface sweep")
+        let made = SmBrep::sweep(curves, &route(path)?, frame(translate), false).map_err(sm("surface sweep"))?;
+        kept(&made, made.check_or_by_trims(CheckLevel::All), "surface sweep")
     }
 
     /// `q` moved by the motion `a`.

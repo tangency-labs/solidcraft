@@ -1144,7 +1144,8 @@ pub fn fit_tolerance(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
                     hit.into_option()
                 } else {
                     k.work_counters.add_fit_gap_calc();
-                    let computed = ignored(eu1::dropped_edge_face_gap(k, b, eu))?.map(|g| g.gap_3d);
+                    let computed =
+                        ignored(eu1::calc_max_edge_face_gap(k, b, eu, false))?.map(|g| g.gap_3d);
                     k.caches
                         .fit_gap_memo
                         .lock()
@@ -1154,15 +1155,7 @@ pub fn fit_tolerance(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
                 }
             } else {
                 k.work_counters.add_fit_gap_calc();
-                ignored(eu1::dropped_edge_face_gap(k, b, eu))?.map(|g| g.gap_3d)
-            };
-            // (held to the edge's own trim as the cached gap is, which the memo's key does not
-            // hold: tangency-labs/solidcraft#38626)
-            let measured = match measured {
-                Some(g) => {
-                    Some(eu1::gap_on_trim(k, b, eu, g)?.map_or(g, |(_, _, on_trim)| on_trim))
-                }
-                None => None,
+                ignored(eu1::calc_max_edge_face_gap(k, b, eu, false))?.map(|g| g.gap_3d)
             };
             if measured.is_some() {
                 measured_faces.insert(face);

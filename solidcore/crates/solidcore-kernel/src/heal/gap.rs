@@ -2924,15 +2924,13 @@ impl<'a> GapFunction<'a> {
 
     /// Not upstream (tangency-labs/solidcraft#38626): the longest of a `CrvSrf` gap function's
     /// samples with each point of the curve taken to the surface point `uv_trim`, the curve's
-    /// UV trim, names at the same parameter, in place of a drop: the curve parameter, the
-    /// surface parameters and the length. The parameters are the ones [`Self::max_gap_sample`]
-    /// samples.
+    /// UV trim, names at the same parameter, in place of a drop. The parameters are the ones
+    /// [`Self::max_gap_sample`] samples.
     ///
     /// Any point of the surface is at least as far from the sample as the nearest one, so this
-    /// length is never under the largest distance from the samples to the surface. A drop is a
-    /// local solve and can stop at a farther point (the next fold of a wavy surface); a longest
-    /// drop over this length shows that one did. `None` where the trim's interval does not hold
-    /// a sample's parameter, or an evaluation fails or is not finite.
+    /// length is never under the largest distance from the samples to the surface. `None` where
+    /// the trim's interval does not hold a sample's parameter, or an evaluation fails or is not
+    /// finite.
     ///
     /// # Errors
     ///
@@ -2942,13 +2940,13 @@ impl<'a> GapFunction<'a> {
         &mut self,
         k: &Kernel,
         uv_trim: &Curve,
-    ) -> Result<Option<(f64, Point2, f64)>> {
+    ) -> Result<Option<f64>> {
         let GapGeometry::CrvSrf { curve, other } = self.geometry else {
             return Ok(None);
         };
         let vals = self.sample_normalized_values(k)?;
         let domain = other.natural_uv_domain_with_nurb(k)?;
-        let mut longest: Option<(f64, Point2, f64)> = None;
+        let mut longest = 0.0_f64;
         for ii in 0..self.sample_cnt_u {
             let t = self.sample_ivl_u.evaluate(at(&vals, ii)?);
             if !uv_trim.natural_interval().contains_value(t, EFF_ZERO) {
@@ -2970,11 +2968,9 @@ impl<'a> GapFunction<'a> {
             if !length.is_finite() {
                 return Ok(None);
             }
-            if longest.is_none_or(|(_, _, most)| length > most) {
-                longest = Some((t, uv, length));
-            }
+            longest = longest.max(length);
         }
-        Ok(longest)
+        Ok(Some(longest))
     }
 }
 

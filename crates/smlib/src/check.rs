@@ -64,6 +64,14 @@ impl Brep {
         core::check_scoped(self.core(), level, solidcore_ops::check::ValidityScope::Stitched)
     }
 
+    /// [`Brep::check`], for a caller whose only other answer is a refusal (#38626): a body refused
+    /// for its edges' gaps to their faces and nothing else is judged again by the edges' trims, as
+    /// the check can take a point of an edge to the wrong fold of a wavy face. Never for a choice
+    /// between two ways of building ([`solidcore_ops::Body::check_or_by_trims`]).
+    pub fn check_or_by_trims(&self, level: CheckLevel) -> Result<CheckReport> {
+        core::check_or_by_trims(self.core(), level)
+    }
+
     /// [`Brep::check`]'s tests of faces `faces` with their loops and of edges `edges` with the
     /// vertices at their ends (indices in the body's face and edge orders), and none other: not
     /// the pointer check, the tolerance pass or the tests of the body as a whole, its regions and
