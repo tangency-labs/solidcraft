@@ -704,18 +704,116 @@ fn intersect_uv_box(a: Option<[f64; 4]>, b: [f64; 4]) -> Option<[f64; 4]> {
     }
 }
 
+/// Whether the closed segment from `a` to `b` intersects the closed rectangle `[u0, u1, v0, v1]`.
+fn segment_intersects_box(a: [f64; 2], b: [f64; 2], [u0, u1, v0, v1]: [f64; 4]) -> bool {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [(-dx, a[0] - u0), (dx, u1 - a[0]), (-dy, a[1] - v0), (dy, v1 - a[1])] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return false;
+                }
+                if t > t0 {
+                    t0 = t;
+                }
+            } else {
+                if t < t0 {
+                    return false;
+                }
+                if t < t1 {
+                    t1 = t;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+/// Whether `(u, v)` lies within `eps2` (squared) of the closed segment `a..=b`.
+fn point_near_segment(u: f64, v: f64, a: [f64; 2], b: [f64; 2], eps2: f64) -> bool {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { (((u - a[0]) * dx + (v - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    let (px, py) = (a[0] + t * dx - u, a[1] + t * dy - v);
+    px * px + py * py <= eps2
+}
+
+/// A face's trimmed region in base-spline `(u, v)`, bounded by its inverted outer and hole loops.
+/// Uses even-odd parity across all closed loops so loop order and winding need not be assumed.
+struct UvLoopRegion {
+    /// Closed 2D polylines (`first == last`, at least 4 points each).
+    loops: Vec<Vec<[f64; 2]>>,
+    /// Squared boundary tolerance in `(u, v)`.
+    edge_eps2: f64,
+}
+
+impl UvLoopRegion {
+    fn new(loops: Vec<Vec<[f64; 2]>>, uv_box: [f64; 4]) -> Option<Self> {
+        if loops.is_empty() || loops.iter().any(|l| l.len() < 4) {
+            return None;
+        }
+        let scale = (uv_box[1] - uv_box[0]).max(uv_box[3] - uv_box[2]).max(1.0);
+        let eps = 1e-9 * scale;
+        Some(Self { loops, edge_eps2: eps * eps })
+    }
+}
+
+impl solidcore::offset::construction::sheets::FaceRegion for UvLoopRegion {
+    fn place(&self, range: [f64; 4], _: &solidcore::offset::construction::sheets::Reach) -> solidcore::offset::construction::sheets::Place {
+        use solidcore::offset::construction::sheets::Place;
+        for poly in &self.loops {
+            for (&a, &b) in poly.iter().zip(poly.iter().skip(1)) {
+                if segment_intersects_box(a, b, range) {
+                    return Place::Unknown;
+                }
+            }
+        }
+        let um = 0.5 * (range[0] + range[1]);
+        let vm = 0.5 * (range[2] + range[3]);
+        if self.contains(um, vm) { Place::Inside } else { Place::Outside }
+    }
+
+    fn needs_reach(&self) -> bool {
+        false
+    }
+
+    fn contains(&self, u: f64, v: f64) -> bool {
+        let mut inside = false;
+        for poly in &self.loops {
+            for (&a, &b) in poly.iter().zip(poly.iter().skip(1)) {
+                if point_near_segment(u, v, a, b, self.edge_eps2) {
+                    return true;
+                }
+                if (a[1] > v) != (b[1] > v) {
+                    let x_cross = a[0] + (v - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                    if u < x_cross {
+                        inside = !inside;
+                    }
+                }
+            }
+        }
+        inside
+    }
+}
+
 /// The parameter region of a base spline over which the regularity/fold check may run.
 enum OffsetUvRegion {
     /// Known non-empty `[u_min, u_max, v_min, v_max]` box from trim bounds and/or inverted face
-    /// boundary points.
-    Box([f64; 4]),
+    /// boundary points, optionally narrowed to the face's inverted outer and hole loops.
+    Bounded { uv_box: [f64; 4], loops: Option<UvLoopRegion> },
     /// Neither face boundary points nor trim bounds were supplied: the face covers the whole
     /// spline domain.
     WholeSurface,
-    /// Face boundary points (or trim bounds) were supplied, but the face's parameter box could
-    /// not be determined (e.g. a failed `drop_point` inversion or a flat box from iso-parametric
-    /// edge endpoints as in `curve_from_faces`). Keep `main`'s certified-offset path rather than
-    /// refusing a fold found outside the unknown region.
+    /// Face boundary points (or trim bounds) were supplied, but the face's parameter region could
+    /// not be determined reliably (e.g. a failed `drop_point` inversion, a boundary point whose
+    /// `S + d n` misses by more than `tol`, or a flat box as in `curve_from_faces`). Keep `main`'s
+    /// certified-offset path rather than refusing a fold found outside the unknown region.
     Unknown,
 }
 
@@ -740,17 +838,21 @@ fn bspline_trim_uv(mut s: &Surface, mut trim_uv: Option<[f64; 4]>) -> Option<[f6
 }
 
 /// The region of `base` that the face uses, narrowed by any `RECTANGULAR_TRIMMED_SURFACE` bounds
-/// (`trim_uv`) and by inverting `ext.points` onto `base` (preferring the pre-image whose offset
-/// point `S(u, v) + d n(u, v)` matches `p`). Returns `OffsetUvRegion::Unknown` if inversion fails
-/// or yields a flat/empty box so the caller falls back to `main`'s certified-offset path rather
-/// than checking folds over the whole stored spline.
-fn offset_face_uv_box(
+/// (`trim_uv`) and by inverting the face's boundary loops (`ext.walks`) or points (`ext.points`)
+/// onto `base` (verifying that `S(u, v) + d n(u, v)` lands within `tol` of the boundary point,
+/// falling back to dropping onto the exact `OffsetSurface` when `base` has a closer unrelated
+/// bend). Returns `OffsetUvRegion::Unknown` if inversion fails, misses `tol`, or yields a
+/// flat/empty box so the caller keeps `main`'s certified-offset path rather than refusing a fold
+/// outside the unknown region.
+#[allow(clippy::too_many_arguments)]
+fn offset_face_uv_region(
     kernel: &solidcore::kernel::Kernel,
     s: &BSurface,
     base: &solidcore::nurbs::srf_basic::Surface,
     p: usize,
     q: usize,
     d: f64,
+    tol: f64,
     ext: &Extent,
     trim_uv: Option<[f64; 4]>,
     composed: bool,
@@ -782,64 +884,291 @@ fn offset_face_uv_box(
             None => return OffsetUvRegion::Unknown,
         },
     };
-    if ext.points.is_empty() {
+    if ext.points.is_empty() && ext.walks.is_empty() {
         return match clamped_trim {
-            Some(ct) => OffsetUvRegion::Box(ct),
+            Some(uv_box) => OffsetUvRegion::Bounded { uv_box, loops: None },
             None => OffsetUvRegion::WholeSurface,
         };
     }
+    if composed {
+        // `ext` lies on an outer composed offset, not on `S + d n`: use `trim_uv` if present,
+        // otherwise keep `main`'s path rather than inverting against the wrong offset distance.
+        return match clamped_trim {
+            Some(uv_box) => OffsetUvRegion::Bounded { uv_box, loops: None },
+            None => OffsetUvRegion::Unknown,
+        };
+    }
     let [su0, su1, sv0, sv1] = clamped_trim.unwrap_or(domain);
+    let Some(eval) = solidcore_convert::surface(s).ok().and_then(|es| solidcore::eval::SurfaceEval::new(&es).ok()) else {
+        return OffsetUvRegion::Unknown;
+    };
     let ksurf = KernelSurface::from(BSplineSurface::from_nurb(base.clone(), false));
-    let eval = solidcore_convert::surface(s).ok().and_then(|es| solidcore::eval::SurfaceEval::new(&es).ok());
+    let mut offset_seeds: Option<(usize, usize, Vec<([f64; 2], solidcore::math::Vec3)>)> = None;
     let search = Extent2d::from_bounds(su0, sv0, su1, sv1);
     let opts = DropPointOptions { want_solutions: true, ..DropPointOptions::default() };
+    let hu = 1e-6 * (su1 - su0).max(1.0);
+    let hv = 1e-6 * (sv1 - sv0).max(1.0);
+
+    let eval_offset = |u: f64, v: f64| -> Option<solidcore::math::Vec3> {
+        let (pt, su, sv) = eval.derivs(u, v)?;
+        let n = su.cross(sv).unitize().ok()?;
+        let q = pt + n * d;
+        (q.x.is_finite() && q.y.is_finite() && q.z.is_finite()).then_some(q)
+    };
+
+    // Damped Gauss-Newton polish on `F(u, v) = S(u, v) + d n(u, v) - target` inside `[su0, su1] x
+    // [sv0, sv1]`. Returns the polished `(residual, [u, v])`.
+    let polish_offset = |seed: [f64; 2], target: solidcore::math::Vec3| -> Option<(f64, [f64; 2])> {
+        let mut u = seed[0].max(su0).min(su1);
+        let mut v = seed[1].max(sv0).min(sv1);
+        let mut q = eval_offset(u, v)?;
+        let mut err2 = (q - target).length_squared();
+        if !err2.is_finite() {
+            return None;
+        }
+        let target_err2 = (tol * 0.25) * (tol * 0.25);
+        for _ in 0..16 {
+            if err2 <= target_err2 {
+                break;
+            }
+            let u_lo_s = (u - hu).max(su0);
+            let u_hi_s = (u + hu).min(su1);
+            let v_lo_s = (v - hv).max(sv0);
+            let v_hi_s = (v + hv).min(sv1);
+            let du_span = u_hi_s - u_lo_s;
+            let dv_span = v_hi_s - v_lo_s;
+            if !(du_span > 0.0 && dv_span > 0.0) {
+                break;
+            }
+            let (Some(qu0), Some(qu1), Some(qv0), Some(qv1)) =
+                (eval_offset(u_lo_s, v), eval_offset(u_hi_s, v), eval_offset(u, v_lo_s), eval_offset(u, v_hi_s))
+            else {
+                break;
+            };
+            let fu = (qu1 - qu0) * (1.0 / du_span);
+            let fv = (qv1 - qv0) * (1.0 / dv_span);
+            let r = q - target;
+            let a = fu.dot(fu);
+            let b = fu.dot(fv);
+            let c = fv.dot(fv);
+            let damp = 1e-12 * (a + c).max(1.0);
+            let (a, c) = (a + damp, c + damp);
+            let det = a * c - b * b;
+            if !(det > 1e-30 && det.is_finite()) {
+                break;
+            }
+            let rhs0 = -fu.dot(r);
+            let rhs1 = -fv.dot(r);
+            let du = (c * rhs0 - b * rhs1) / det;
+            let dv = (-b * rhs0 + a * rhs1) / det;
+            if !(du.is_finite() && dv.is_finite()) {
+                break;
+            }
+            let mut alpha = 1.0_f64;
+            let mut improved = false;
+            for _ in 0..8 {
+                let nu = (u + alpha * du).max(su0).min(su1);
+                let nv = (v + alpha * dv).max(sv0).min(sv1);
+                if let Some(nq) = eval_offset(nu, nv) {
+                    let nerr2 = (nq - target).length_squared();
+                    if nerr2.is_finite() && nerr2 < err2 {
+                        u = nu;
+                        v = nv;
+                        q = nq;
+                        err2 = nerr2;
+                        improved = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !improved {
+                break;
+            }
+        }
+        Some((err2.sqrt(), [u, v]))
+    };
+
+    let pick_best = |target: solidcore::math::Vec3, drop: &solidcore::surface::surface::p5::DropPoint<NoObject>| -> Option<(f64, [f64; 2])> {
+        let mut best: Option<(f64, f64, [f64; 2])> = None;
+        let mut consider = |u: f64, v: f64, sol_val: f64| {
+            if !(u.is_finite() && v.is_finite() && u >= su0 - 1e-12 && u <= su1 + 1e-12 && v >= sv0 - 1e-12 && v <= sv1 + 1e-12) {
+                return;
+            }
+            let u = u.max(su0).min(su1);
+            let v = v.max(sv0).min(sv1);
+            let Some(q) = eval_offset(u, v) else {
+                return;
+            };
+            let residual = (q - target).length();
+            if !residual.is_finite() {
+                return;
+            }
+            let better = match best {
+                None => true,
+                Some((br, bs, _)) => residual < br - 1e-12 || ((residual - br).abs() <= 1e-12 && sol_val < bs),
+            };
+            if better {
+                best = Some((residual, sol_val, [u, v]));
+            }
+        };
+        if drop.success {
+            consider(drop.result_uv.x, drop.result_uv.y, drop.gap);
+        }
+        for sol in drop.solutions.as_slice() {
+            if let (Ok(u), Ok(v)) = (sol.start.param(0), sol.start.param(1)) {
+                consider(u, v, sol.start.solution_value);
+            }
+        }
+        best.map(|(r, _, uv)| (r, uv))
+    };
+
+    let mut invert = |pt: Vec3, hint: Option<[f64; 2]>| -> Option<[f64; 2]> {
+        let p3 = Point3::new(pt.x, pt.y, pt.z);
+        let target = solidcore::math::Vec3::new(pt.x, pt.y, pt.z);
+        // 1. Continue along the current loop branch when a neighbouring UV is known.
+        if let Some(h) = hint
+            && let Some((r, uv)) = polish_offset(h, target)
+            && r <= tol
+        {
+            return Some(uv);
+        }
+        // 2. Fast drop onto the base spline; accept only when `S + d n` hits `pt` within `tol`.
+        if let Ok(drop) = ksurf.drop_point::<NoObject>(kernel, p3, &search, &opts)
+            && drop.success
+            && let Some((residual, uv)) = pick_best(target, &drop)
+        {
+            if residual <= tol {
+                return Some(uv);
+            }
+            if let Some((pr, puv)) = polish_offset(uv, target)
+                && pr <= tol
+            {
+                return Some(puv);
+            }
+        }
+        // 3. When `|d|` exceeds a bend elsewhere on the base spline (or across a folded arch), the
+        // closest point on the base can land off the face; polish from the lowest grid local minima
+        // of `|S + d n - pt|` (one per sheet/branch) and accept only when `S + d n` hits within `tol`.
+        let (nu, nv, seeds) = offset_seeds.get_or_insert_with(|| {
+            let nu = (base.cpts().len() * 4).clamp(16, 64);
+            let nv = (cols * 4).clamp(8, 64);
+            let mut out = Vec::new();
+            for i in 0..=nu {
+                let u = su0 + (su1 - su0) * (i as f64) / (nu as f64);
+                for j in 0..=nv {
+                    let v = sv0 + (sv1 - sv0) * (j as f64) / (nv as f64);
+                    let q = eval_offset(u, v).unwrap_or(solidcore::math::Vec3::new(f64::NAN, f64::NAN, f64::NAN));
+                    out.push(([u, v], q));
+                }
+            }
+            (nu, nv, out)
+        });
+        let (nu, nv) = (*nu, *nv);
+        let stride = nv + 1;
+        let d2_at = |i: usize, j: usize| -> f64 {
+            seeds
+                .get(i * stride + j)
+                .map(|&(_, q)| {
+                    let v = (q - target).length_squared();
+                    if v.is_finite() { v } else { f64::INFINITY }
+                })
+                .unwrap_or(f64::INFINITY)
+        };
+        let mut local_mins: [Option<(f64, [f64; 2])>; 4] = [None; 4];
+        let mut global_near: [Option<(f64, [f64; 2])>; 4] = [None; 4];
+        let push_top = |arr: &mut [Option<(f64, [f64; 2])>; 4], mut cand: (f64, [f64; 2])| {
+            for slot in arr {
+                match slot {
+                    None => {
+                        *slot = Some(cand);
+                        break;
+                    }
+                    Some(prev) if cand.0 < prev.0 => {
+                        std::mem::swap(prev, &mut cand);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        for i in 0..=nu {
+            for j in 0..=nv {
+                let d2 = d2_at(i, j);
+                if !d2.is_finite() {
+                    continue;
+                }
+                let Some(&(uv, _)) = seeds.get(i * stride + j) else {
+                    continue;
+                };
+                push_top(&mut global_near, (d2, uv));
+                let is_local_min = (i == 0 || d2 <= d2_at(i - 1, j))
+                    && (i == nu || d2 <= d2_at(i + 1, j))
+                    && (j == 0 || d2 <= d2_at(i, j - 1))
+                    && (j == nv || d2 <= d2_at(i, j + 1));
+                if is_local_min {
+                    push_top(&mut local_mins, (d2, uv));
+                }
+            }
+        }
+        for seed in local_mins.into_iter().chain(global_near).flatten() {
+            if let Some((r, uv)) = polish_offset(seed.1, target)
+                && r <= tol
+            {
+                return Some(uv);
+            }
+        }
+        None
+    };
 
     let (mut u_lo, mut u_hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut v_lo, mut v_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &p in &ext.points {
-        let Ok(drop) = ksurf.drop_point::<NoObject>(kernel, Point3::new(p.x, p.y, p.z), &search, &opts) else {
-            return OffsetUvRegion::Unknown;
-        };
-        if !drop.success || drop.solutions.is_empty() {
-            return OffsetUvRegion::Unknown;
-        }
-        let target = solidcore::math::Vec3::new(p.x, p.y, p.z);
-        let mut best: Option<(f64, f64, [f64; 2])> = None;
-        for sol in drop.solutions.as_slice() {
-            let (Ok(u), Ok(v)) = (sol.start.param(0), sol.start.param(1)) else {
-                continue;
-            };
-            if !(u.is_finite() && v.is_finite()) {
-                continue;
-            }
-            let residual = if !composed
-                && let Some(ref ev) = eval
-                && let Some((pt, su, sv)) = ev.derivs(u, v)
-                && let Ok(n) = su.cross(sv).unitize()
-            {
-                (pt + n * d - target).length()
-            } else {
-                sol.start.solution_value
-            };
-            let metric = if residual.is_finite() { residual } else { sol.start.solution_value };
-            let better = match best {
-                None => true,
-                Some((bm, bs, _)) => metric < bm - 1e-12 || ((metric - bm).abs() <= 1e-12 && sol.start.solution_value < bs),
-            };
-            if better {
-                best = Some((metric, sol.start.solution_value, [u, v]));
-            }
-        }
-        let Some((_, _, [u, v])) = best else {
-            return OffsetUvRegion::Unknown;
-        };
+    let mut record_uv = |[u, v]: [f64; 2]| {
         u_lo = u_lo.min(u);
         u_hi = u_hi.max(u);
         v_lo = v_lo.min(v);
         v_hi = v_hi.max(v);
+    };
+
+    if !ext.walks.is_empty() && ext.seam.is_empty() {
+        let mut uv_loops = Vec::new();
+        for walk in &ext.walks {
+            let mut poly = Vec::new();
+            let mut prev: Option<[f64; 2]> = None;
+            for &pt in walk {
+                let Some(uv) = invert(pt, prev) else {
+                    return OffsetUvRegion::Unknown;
+                };
+                prev = Some(uv);
+                record_uv(uv);
+                poly.push(uv);
+            }
+            if let (Some(&first), Some(&last)) = (poly.first(), poly.last()) {
+                let du = first[0] - last[0];
+                let dv = first[1] - last[1];
+                if du * du + dv * dv > 1e-24 {
+                    poly.push(first);
+                }
+            }
+            if poly.len() < 4 {
+                return OffsetUvRegion::Unknown;
+            }
+            uv_loops.push(poly);
+        }
+        let Some(uv_box) = intersect_strict_uv_box([su0, su1, sv0, sv1], [u_lo, u_hi, v_lo, v_hi]) else {
+            return OffsetUvRegion::Unknown;
+        };
+        let loops = UvLoopRegion::new(uv_loops, uv_box);
+        return OffsetUvRegion::Bounded { uv_box, loops };
+    }
+
+    for &pt in &ext.points {
+        let Some(uv) = invert(pt, None) else {
+            return OffsetUvRegion::Unknown;
+        };
+        record_uv(uv);
     }
     match intersect_strict_uv_box([su0, su1, sv0, sv1], [u_lo, u_hi, v_lo, v_hi]) {
-        Some(b) => OffsetUvRegion::Box(b),
+        Some(uv_box) => OffsetUvRegion::Bounded { uv_box, loops: None },
         None => OffsetUvRegion::Unknown,
     }
 }
@@ -854,7 +1183,7 @@ fn offset_face_uv_box(
 fn spline_offset(s: &BSurface, d: f64, tol: f64, ext: &Extent, trim_uv: Option<[f64; 4]>, composed: bool) -> R<BSurface> {
     use solidcore::nurbs::math::{CPoint, NOW};
     use solidcore::nurbs::srf_basic::Surface as Nurb;
-    use solidcore::offset::construction::sheets::{Regularity, certify_regular, least_wall};
+    use solidcore::offset::construction::sheets::{Regularity, certify_regular, certify_regular_on, least_wall, least_wall_on};
     if d == 0.0 {
         return Ok(s.clone());
     }
@@ -877,28 +1206,45 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64, ext: &Extent, trim_uv: Option<[
     let (p, q) = (degree(u_knots, rows)?, degree(v_knots, cols)?);
     let base = Nurb::new(net, p, q, u_knots.clone(), v_knots.clone()).map_err(|e| format!("an offset spline: {e}"))?;
     let kernel = solidcore::kernel::Kernel::default();
-    let check_region = match offset_face_uv_box(&kernel, s, &base, p, q, d, ext, trim_uv, composed) {
-        OffsetUvRegion::Box(b) => Some(Some(b)),
-        OffsetUvRegion::WholeSurface => Some(None),
-        OffsetUvRegion::Unknown => None,
-    };
-    if let Some(uv_box) = check_region {
-        // A check that fails has found no fold: the offset below then decides alone.
-        match certify_regular(&kernel, &base, d, uv_box) {
+    match offset_face_uv_region(&kernel, s, &base, p, q, d, tol, ext, trim_uv, composed) {
+        OffsetUvRegion::Bounded { uv_box, loops } => {
+            // A check that fails has found no fold: the offset below then decides alone.
+            let reg = match &loops {
+                Some(region) => certify_regular_on(&kernel, &base, d, Some(uv_box), region, None),
+                None => certify_regular(&kernel, &base, d, Some(uv_box)),
+            };
+            match reg {
+                Ok(Regularity::Regular) | Err(_) => {}
+                Ok(Regularity::Folds { .. }) => {
+                    return Err("an offset spline that folds past its curvature".into());
+                }
+                Ok(Regularity::NotCertified) => {
+                    let wall = match &loops {
+                        Some(region) => least_wall_on(&kernel, &base, d, Some(uv_box), region),
+                        None => least_wall(&kernel, &base, d, Some(uv_box)),
+                    };
+                    if let Ok(Some(largest)) = wall
+                        && largest <= d.abs() + tol
+                    {
+                        return Err("an offset spline that collapses or folds past its curvature".into());
+                    }
+                }
+            }
+        }
+        OffsetUvRegion::WholeSurface => match certify_regular(&kernel, &base, d, None) {
             Ok(Regularity::Regular) | Err(_) => {}
             Ok(Regularity::Folds { .. }) => {
                 return Err("an offset spline that folds past its curvature".into());
             }
             Ok(Regularity::NotCertified) => {
-                if let Ok(Some(largest)) = least_wall(&kernel, &base, d, uv_box)
+                if let Ok(Some(largest)) = least_wall(&kernel, &base, d, None)
                     && largest <= d.abs() + tol
                 {
                     return Err("an offset spline that collapses or folds past its curvature".into());
                 }
-                // Inconclusive proof with no detected collapse or fold: fall through to main's
-                // certified-fit offset path rather than refusing a regular offset.
             }
-        }
+        },
+        OffsetUvRegion::Unknown => {}
     }
     let made = solidcore::offset::construction::sheets::certified_offset(&kernel, &base, d, tol)
         .map_err(|e| unsupported(format!("an OFFSET_SURFACE of a spline the kernel cannot offset within the file's tolerance: {e}")))?;

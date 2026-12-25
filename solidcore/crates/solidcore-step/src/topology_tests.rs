@@ -12297,6 +12297,193 @@ fn issue_33611_offset_of_spline_past_curvature_is_refused() {
         let mapped = swept::map_surface(&s, &flat_ext, TOL, false).unwrap().0;
         assert!(matches!(mapped, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "flat u-line extent: {mapped:?}");
     }
+
+    // 5. Regular rectangular face on a 3x1 spline whose offset distance (36.968539) is larger
+    // than the curvature radius of a sharp bend elsewhere on the spline (u in [2, 3]), so the
+    // nearest point on the base spline lands on the distant bend with `S + d n` far from the
+    // boundary point. The inversion must reject mismatched `S + d n` solutions and import cleanly.
+    {
+        let rows: [[(f64, f64, f64); 2]; 7] = [
+            [(0.00000, 0.00000, 0.00000), (0.00000, 28.59267, 0.00000)],
+            [(1.85610, 0.00000, -0.07781), (1.85610, 28.59267, -0.10115)],
+            [(3.71220, 0.00000, -0.15561), (3.71220, 28.59267, -0.20230)],
+            [(5.56830, 0.00000, -0.15561), (5.56830, 28.59267, -0.20230)],
+            [(7.42440, 0.00000, -1.44065), (7.42440, 28.59267, -1.87284)],
+            [(9.28050, 0.00000, -0.15561), (9.28050, 28.59267, -0.20230)],
+            [(11.13660, 0.00000, 0.00000), (11.13660, 28.59267, 0.00000)],
+        ];
+        let mut pts = String::new();
+        let mut grid = Vec::new();
+        let mut id = 20;
+        for row in &rows {
+            let mut ids = Vec::new();
+            for &(x, y, z) in row {
+                pts.push_str(&format!("#{id}=CARTESIAN_POINT('',({},{},{}));", real(x), real(y), real(z)));
+                ids.push(format!("#{id}"));
+                id += 1;
+            }
+            grid.push(format!("({})", ids.join(",")));
+        }
+        let basis = format!(
+            "{pts}#11=B_SPLINE_SURFACE_WITH_KNOTS('',3,1,({}),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,1,4),(2,2),(0.,1.,2.,3.,4.),(0.,1.),.UNSPECIFIED.);",
+            grid.join(",")
+        );
+        let d = 36.968539;
+        let data = format!("{header}{basis}#10=OFFSET_SURFACE('',#11,{},.F.);\n", real(d));
+        let exch = parse(&data);
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let corners = [(0.350770, 0.050000), (1.789062, 0.050000), (1.789062, 0.950000), (0.350770, 0.950000)];
+        let mut walk = Vec::new();
+        for i in 0..corners.len() {
+            let (u0, v0) = corners[i];
+            let (u1, v1) = corners[(i + 1) % corners.len()];
+            for k in 0..8 {
+                let t = f64::from(k) / 8.0;
+                walk.push(v3(s.point(u0 + (u1 - u0) * t, v0 + (v1 - v0) * t).unwrap()));
+            }
+        }
+        walk.push(walk[0]);
+        let ext = swept::Extent { points: walk.clone(), seam: Vec::new(), walks: vec![walk], curves: Vec::new() };
+        let mapped = swept::map_surface(&s, &ext, TOL, false).unwrap().0;
+        assert!(matches!(mapped, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "distant bend regular face: {mapped:?}");
+    }
+
+    // 6. Regular L-shaped face on a 3x3 spline at d = -14.770139 whose missing corner contains a
+    // tight bend: the UV bounding box covers the bend, but the face's 6-corner L outline leaves it
+    // out, so the L-shaped face must import while the full rectangular box is refused.
+    {
+        let rows: [[(f64, f64, f64); 4]; 7] = [
+            [(0.00000, 0.00000, 0.00000), (0.00000, 4.85857, 0.00000), (0.00000, 9.71714, 0.00000), (0.00000, 14.57571, 0.00000)],
+            [(1.54597, 0.00000, -0.05098), (1.54597, 4.85857, -0.05098), (1.54597, 9.71714, -0.07851), (1.54597, 14.57571, -0.09687)],
+            [(3.09195, 0.00000, -0.08157), (3.09195, 4.85857, -0.08157), (3.09195, 9.71714, -0.13663), (3.09195, 14.57571, -0.17334)],
+            [(4.63792, 0.00000, -0.09177), (4.63792, 4.85857, -0.09177), (4.63792, 9.71714, -0.14683), (4.63792, 14.57571, -0.18354)],
+            [(6.18389, 0.00000, -0.08157), (6.18389, 4.85857, -0.08157), (6.18389, 9.71714, -0.52421), (6.18389, 14.57571, -0.81931)],
+            [(7.72986, 0.00000, -0.05098), (7.72986, 4.85857, -0.05098), (7.72986, 9.71714, -0.10604), (7.72986, 14.57571, -0.14275)],
+            [(9.27584, 0.00000, 0.00000), (9.27584, 4.85857, 0.00000), (9.27584, 9.71714, 0.00000), (9.27584, 14.57571, 0.00000)],
+        ];
+        let mut pts = String::new();
+        let mut grid = Vec::new();
+        let mut id = 20;
+        for row in &rows {
+            let mut ids = Vec::new();
+            for &(x, y, z) in row {
+                pts.push_str(&format!("#{id}=CARTESIAN_POINT('',({},{},{}));", real(x), real(y), real(z)));
+                ids.push(format!("#{id}"));
+                id += 1;
+            }
+            grid.push(format!("({})", ids.join(",")));
+        }
+        let basis = format!(
+            "{pts}#11=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,.F.,.F.,.F.,(4,1,1,1,4),(4,4),(0.,1.,2.,3.,4.),(0.,1.),.UNSPECIFIED.);",
+            grid.join(",")
+        );
+        let d = -14.770139;
+        let data = format!("{header}{basis}#10=OFFSET_SURFACE('',#11,{},.F.);\n", real(d));
+        let exch = parse(&data);
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let l_corners =
+            [(0.050000, 0.030000), (3.950000, 0.030000), (3.950000, 0.343543), (1.316947, 0.343543), (1.316947, 0.970000), (0.050000, 0.970000)];
+        let mut walk = Vec::new();
+        for i in 0..l_corners.len() {
+            let (u0, v0) = l_corners[i];
+            let (u1, v1) = l_corners[(i + 1) % l_corners.len()];
+            for k in 0..8 {
+                let t = f64::from(k) / 8.0;
+                walk.push(v3(s.point(u0 + (u1 - u0) * t, v0 + (v1 - v0) * t).unwrap()));
+            }
+        }
+        walk.push(walk[0]);
+        let ext = swept::Extent { points: walk.clone(), seam: Vec::new(), walks: vec![walk], curves: Vec::new() };
+        let mapped = swept::map_surface(&s, &ext, TOL, false).unwrap().0;
+        assert!(matches!(mapped, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "L-shaped regular face: {mapped:?}");
+
+        // Full rectangular box covering the missing corner must still refuse.
+        let err_full = map_offset(&basis, (0.05, 3.95), (0.03, 0.97), d).unwrap_err();
+        assert!(err_full.contains("fold") || err_full.contains("curvature"), "full box over bend: {err_full}");
+    }
+
+    // 7. Gentle crown with a sharp boss at (30, 20) over 40 x 30 mm (2 mm spans), offset by -3 mm
+    // and -4 mm: a round hole removing the boss, an L-shaped outline, and a slanting cut all stay
+    // regular and must import, while the untrimmed rectangle covering the boss must be refused.
+    {
+        let u_knots: Vec<f64> = [0.0, 0.0, 0.0].into_iter().chain((0..=20).map(|i| 2.0 * i as f64)).chain([40.0, 40.0, 40.0]).collect();
+        let v_knots: Vec<f64> = [0.0, 0.0, 0.0].into_iter().chain((0..=15).map(|i| 2.0 * i as f64)).chain([30.0, 30.0, 30.0]).collect();
+        let greville = |ks: &[f64]| -> Vec<f64> { (0..ks.len() - 4).map(|i| (ks[i + 1] + ks[i + 2] + ks[i + 3]) / 3.0).collect() };
+        let gx = greville(&u_knots);
+        let gy = greville(&v_knots);
+        let mut pts = String::new();
+        let mut grid = Vec::new();
+        let mut id = 20;
+        for &x in &gx {
+            let mut ids = Vec::new();
+            for &y in &gy {
+                let (dx, dy) = (x - 30.0, y - 20.0);
+                let z = -(x - 20.0) * (x - 20.0) / 160.0 + 3.0 * solidcore::math::det::exp(-(dx * dx + dy * dy) / 12.5);
+                pts.push_str(&format!("#{id}=CARTESIAN_POINT('',({},{},{}));", real(x), real(y), real(z)));
+                ids.push(format!("#{id}"));
+                id += 1;
+            }
+            grid.push(format!("({})", ids.join(",")));
+        }
+        let u_mults = std::iter::once("4").chain(std::iter::repeat_n("1", 19)).chain(std::iter::once("4")).collect::<Vec<_>>().join(",");
+        let v_mults = std::iter::once("4").chain(std::iter::repeat_n("1", 14)).chain(std::iter::once("4")).collect::<Vec<_>>().join(",");
+        let u_vals = (0..=20).map(|i| real(2.0 * i as f64)).collect::<Vec<_>>().join(",");
+        let v_vals = (0..=15).map(|i| real(2.0 * i as f64)).collect::<Vec<_>>().join(",");
+        let basis = format!(
+            "{pts}#11=B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,.F.,.F.,.F.,({u_mults}),({v_mults}),({u_vals}),({v_vals}),.UNSPECIFIED.);",
+            grid.join(",")
+        );
+        let poly_walk = |s: &crate::geom::Surface, corners: &[(f64, f64)]| -> Vec<Vec3> {
+            let mut w = Vec::new();
+            for i in 0..corners.len() {
+                let (u0, v0) = corners[i];
+                let (u1, v1) = corners[(i + 1) % corners.len()];
+                for k in 0..8 {
+                    let t = f64::from(k) / 8.0;
+                    w.push(v3(s.point(u0 + (u1 - u0) * t, v0 + (v1 - v0) * t).unwrap()));
+                }
+            }
+            w.push(w[0]);
+            w
+        };
+        for d in [-3.0, -4.0] {
+            let data = format!("{header}{basis}#10=OFFSET_SURFACE('',#11,{},.F.);\n", real(d));
+            let exch = parse(&data);
+            let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+
+            // Outer rectangle [2..38] x [2..28] with round hole of radius 7 at (30, 20): imports.
+            let outer = poly_walk(&s, &[(2.0, 2.0), (38.0, 2.0), (38.0, 28.0), (2.0, 28.0)]);
+            let mut hole: Vec<Vec3> = (0..32)
+                .map(|k| {
+                    let th = std::f64::consts::TAU * f64::from(k) / 32.0;
+                    v3(s.point(30.0 + 7.0 * solidcore::math::det::cos(th), 20.0 + 7.0 * solidcore::math::det::sin(th)).unwrap())
+                })
+                .collect();
+            hole.push(hole[0]);
+            let mut pts_all = outer.clone();
+            pts_all.extend_from_slice(&hole);
+            let ext_hole = swept::Extent { points: pts_all, seam: Vec::new(), walks: vec![outer.clone(), hole], curves: Vec::new() };
+            let mapped = swept::map_surface(&s, &ext_hole, TOL, false).unwrap().0;
+            assert!(matches!(mapped, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "round hole d={d}: {mapped:?}");
+
+            // L-shaped outline leaving the boss out: imports.
+            let l_walk = poly_walk(&s, &[(2.0, 2.0), (38.0, 2.0), (38.0, 12.0), (22.0, 12.0), (22.0, 28.0), (2.0, 28.0)]);
+            let ext_l = swept::Extent { points: l_walk.clone(), seam: Vec::new(), walks: vec![l_walk], curves: Vec::new() };
+            let mapped_l = swept::map_surface(&s, &ext_l, TOL, false).unwrap().0;
+            assert!(matches!(mapped_l, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "L-shape d={d}: {mapped_l:?}");
+
+            // Slanting cut leaving the boss out (x + y <= 44, > 4.2 mm clear of the boss peak at (30, 20)): imports.
+            let slant_walk = poly_walk(&s, &[(2.0, 2.0), (38.0, 2.0), (38.0, 6.0), (16.0, 28.0), (2.0, 28.0)]);
+            let ext_slant = swept::Extent { points: slant_walk.clone(), seam: Vec::new(), walks: vec![slant_walk], curves: Vec::new() };
+            let mapped_slant = swept::map_surface(&s, &ext_slant, TOL, false).unwrap().0;
+            assert!(matches!(mapped_slant, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "slanting d={d}: {mapped_slant:?}");
+
+            // Full rectangle covering the boss: refused.
+            let ext_full = swept::Extent { points: outer.clone(), seam: Vec::new(), walks: vec![outer], curves: Vec::new() };
+            let err_boss = swept::map_surface(&s, &ext_full, TOL, false).unwrap_err();
+            assert!(err_boss.contains("fold") || err_boss.contains("curvature"), "boss on face d={d}: {err_boss}");
+        }
+    }
 }
 
 /// #32903: a shelled 270-degree revolve with a sphere cut exported to STEP and imported back
