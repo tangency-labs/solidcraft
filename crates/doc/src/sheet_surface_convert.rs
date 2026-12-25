@@ -6270,7 +6270,7 @@ mod tests {
     use std::f64::consts::PI;
 
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
-    use solidcraft_geom::{PlaneGeom, Seg2Geom};
+    use solidcraft_geom::{PlaneGeom, Seg2Geom, Vec2Geom};
 
     use super::{extent_across, strip_steps};
 
