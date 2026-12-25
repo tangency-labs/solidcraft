@@ -531,7 +531,8 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
                 let l = linear(&at);
                 let volume = s.volume * det3(&l).abs();
                 // g/cm³ × mm³ is mg; kg is 1e-6 of that.
-                let mass = volume * density * 1e-6;
+                // A body given a mass (`body.mass`) weighs that; its inertia scales with it.
+                let mass = doc.body_mass(&body.name).unwrap_or(volume * density * 1e-6);
                 let inertia = s.gyration.map(|g| inertia::from_gyration(&inertia::transformed(&g, &l), mass));
                 let part = MassBody { mass, center: apply_point(&at, s.centroid), inertia };
                 if !(part.is_finite() && volume.is_finite()) {

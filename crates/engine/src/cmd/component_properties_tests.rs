@@ -1239,6 +1239,68 @@ fn a_body_left_out_of_the_mass_weighs_nothing() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// A body given a mass (`body.mass`'s `mass`, kg) weighs that, not its volume times its
+/// material's density, wherever mass is worked out: component and assembly properties, Measure,
+/// the bill of materials, and the URDF, MJCF and OpenUSD exports. Its centre of mass stays its
+/// shape's and its inertia scales by the same factor; it keeps its material. `null` takes the
+/// mass off. Saved in the design, kept across a rename; refused for several bodies, below or at
+/// 0, and with `include: false`.
+#[test]
+fn a_body_given_a_mass_weighs_it() {
+    let mut s = Session::default();
+    let (component, _, body) = box_at(&mut s, "Link", 0.0);
+    let before = run(&mut s, "component.properties", json!({"component": component}));
+    let m0 = before["total"]["mass_g"].as_f64().unwrap();
+    let out = run(&mut s, "body.mass", json!({"body": body, "mass": 0.25}));
+    assert_eq!(out, json!({"bodies": [body], "include": true, "mass": 0.25}));
+    let given = run(&mut s, "component.properties", json!({"component": component}));
+    close(&given["total"]["mass_g"], 250.0);
+    for axis in 0..3 {
+        close(&given["total"]["center_of_mass"][axis], before["total"]["center_of_mass"][axis].as_f64().unwrap());
+    }
+    let scaled = tensor(&before["total"]["inertia_g_mm2"]).map(|row| row.map(|x| x * 250.0 / m0));
+    tensor_close(&given["total"]["inertia_g_mm2"], scaled, 1e-9);
+    let assembly = run(&mut s, "assembly.mass_properties", json!({}));
+    let kg: f64 = assembly["occurrences"].as_array().unwrap().iter().filter_map(|o| o["mass"]["mass_kg"].as_f64()).sum();
+    assert!((kg - 0.25).abs() < 1e-12, "{assembly}");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": [body]}));
+    close(&measured["bodies"][0]["mass_g"], 250.0);
+    assert_eq!(measured["bodies"][0]["material"].as_str(), Some(s.doc.body_material(&body).as_str()), "it keeps its material");
+    // URDF and MJCF weigh it as given.
+    let mjcf = solidcraft_io::mjcf(&s.doc, &s.doc.painted(&s.model.state()), "t").unwrap().xml;
+    assert!(mjcf.contains("mass=\"0.25\""), "{mjcf}");
+    // OpenUSD physics writes it as the link's mass.
+    let dir = std::env::temp_dir().join(format!("solidcraft-body-mass-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("link.usda");
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    let usd = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let line = usd.lines().find(|l| l.contains("float physics:mass = ")).unwrap_or_else(|| panic!("{usd}"));
+    let written: f64 = line.rsplit('=').next().unwrap().trim().parse().unwrap();
+    assert!((written - 0.25).abs() < 1e-6, "{line}");
+
+    let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.body_mass(&body), Some(0.25), "saved in the design");
+    run(&mut s, "body.rename", json!({"body": body, "name": "Block"}));
+    assert_eq!(s.doc.body_mass("Block"), Some(0.25), "follows the rename");
+    let before_refusals = s.doc.to_json();
+    for bad in [
+        json!({"bodies": ["Block"], "mass": 1.0}),
+        json!({"component": component, "mass": 1.0}),
+        json!({"body": "Block", "mass": 0.0}),
+        json!({"body": "Block", "mass": -1.0}),
+        json!({"body": "Block", "mass": "heavy"}),
+        json!({"body": "Block", "mass": 1.0, "include": false}),
+    ] {
+        assert!(s.execute("body.mass", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.to_json(), before_refusals);
+    let cleared = run(&mut s, "body.mass", json!({"body": "Block", "mass": null}));
+    assert_eq!(cleared, json!({"bodies": ["Block"], "include": true}));
+    close(&run(&mut s, "component.properties", json!({"component": component}))["total"]["mass_g"], m0);
+}
+
 /// A mesh body shows its triangle edges when set to, the other bodies keep their look, and a
 /// solid is refused: it has no triangles of its own. Saved in the design, kept across a rename,
 /// one undo step.

@@ -302,7 +302,9 @@ pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, o
             out.bodies += 1;
             continue;
         }
-        match crate::urdf::weigh_body(definitions, definition, &at, doc.density(b.definition_name())) {
+        match crate::urdf::weigh_body(definitions, definition, &at, doc.density(b.definition_name()))
+            .map(|m| m.map(|m| crate::urdf::given_mass(doc, b.definition_name(), m)))
+        {
             Ok(Some(mass)) => {
                 masses.push(mass);
                 if !collides {

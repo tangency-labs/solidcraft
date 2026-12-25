@@ -1221,7 +1221,10 @@ impl<'a> Tree<'a> {
             None => 0.0,
         };
         // A negative volume (a body inside out) is unknown, never a negative mass.
-        body.volume().map(|v| (v - holes) * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+        body.volume()
+            .map(|v| (v - holes) * scale)
+            .filter(|v| *v >= 0.0)
+            .map(|v| (self.doc.body_mass(&body.name).map_or(v * self.doc.density(&body.name) / 1000.0, |kg| kg * 1000.0), 1))
     }
 }
 

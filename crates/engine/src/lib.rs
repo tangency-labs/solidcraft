@@ -5656,6 +5656,12 @@ impl Session {
                     self.doc_mut().massless_bodies.insert(copy.clone());
                     changed = true;
                 }
+                if !self.doc.body_masses.contains_key(&copy)
+                    && let Some(mass) = self.doc.body_masses.get(&source).copied()
+                {
+                    self.doc_mut().body_masses.insert(copy.clone(), mass);
+                    changed = true;
+                }
                 if !self.doc.collision_shapes.contains_key(&copy)
                     && let Some(shape) = self.doc.collision_shapes.get(&source).copied()
                 {
@@ -9261,6 +9267,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         edgeless_bodies,
         triangle_edge_bodies,
         massless_bodies,
+        body_masses,
         user_materials,
         appearances,
         body_components,
@@ -9339,6 +9346,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *edgeless_bodies == b.edgeless_bodies
         && *triangle_edge_bodies == b.triangle_edge_bodies
         && *massless_bodies == b.massless_bodies
+        && *body_masses == b.body_masses
         && *user_materials == b.user_materials
         && *appearances == b.appearances
         && *body_components == b.body_components

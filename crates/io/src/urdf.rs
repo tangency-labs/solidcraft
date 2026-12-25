@@ -574,7 +574,17 @@ pub(crate) fn measured_body_mass(doc: &Document, state: &ModelState, b: &solidcr
         return Ok(None);
     }
     let at = doc.model_body_offset(b).unwrap_or(&IDENTITY);
-    weigh_body(state, b, at, doc.density(&b.name))
+    Ok(weigh_body(state, b, at, doc.density(&b.name))?.map(|m| given_mass(doc, &b.name, m)))
+}
+
+/// `weighed` (mass kg, centre, inertia kg mm²) as body `name` weighs it: at its given mass
+/// (`body.mass`), its inertia scaled by the same factor and its centre unchanged; else as weighed.
+pub(crate) fn given_mass(doc: &Document, name: &str, weighed: BodyMass) -> BodyMass {
+    let (mass, centre, inertia) = weighed;
+    match doc.body_mass(name) {
+        Some(given) if mass > 0.0 => (given, centre, inertia.map(|row| row.map(|x| x * given / mass))),
+        _ => weighed,
+    }
 }
 
 /// The mass, centre of mass and inertia of `b` moved by `at`, at `density` (g/cm³): exact where
