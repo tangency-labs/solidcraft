@@ -269,7 +269,7 @@ fn two_curves_measure_the_distances_worked_out_by_hand() {
 
     let long = line(s, "Long", [-10.0, 0.0, 0.0], [50.0, 0.0, 0.0]);
     let tilted = line(s, "Tilted", [0.0, 0.0, 0.0], [40.0, 0.0, 0.4]);
-    let whole = 40.0_f64.hypot(0.4);
+    let whole = cad_geom::det::hypot(40.0, 0.4);
     let m = curves(s, &tilted, &long, json!(true));
     assert_apart(&m, [0.4, 0.2, whole, 0.0]);
     let at: [f64; 3] = std::array::from_fn(|k| f(&m["measured"]["largest"]["at"][k]));
