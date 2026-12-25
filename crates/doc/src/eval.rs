@@ -20372,6 +20372,8 @@ fn blend_raw(
     }
     let input = mb.traced();
     let (mut used, mut tapered) = (None, Vec::new());
+    // The picks whose edges a larger round removed whole, whatever the section.
+    let mut gone = Vec::new();
     // The blended body, and the lineage of what the last blend started from.
     let (nb, from) = match &f.kind {
         FeatureKind::Fillet { style: crate::FilletStyle::TwoDistance { distance2, flip }, fit, corner, setbacks, .. } => {
@@ -20388,7 +20390,9 @@ fn blend_raw(
             for c in setbacks {
                 corners.push((c.vertex.0, val(vals, &c.distance, Kind::Length)?));
             }
-            (kernel::fillet_g2_with_g2_corners(&mb.body, edges, r, &corners)?, input)
+            let (b, removed) = kernel::fillet_g2_with_g2_corners_removing(&mb.body, edges, r, &corners)?;
+            gone = removed;
+            (b, input)
         }
         FeatureKind::Fillet { corner, setbacks, .. } if matches!(corner, crate::FilletCorner::G2) || !setbacks.is_empty() => {
             // Each setback: its corner's vertex and its distance.
@@ -20397,11 +20401,19 @@ fn blend_raw(
                 corners.push((c.vertex.0, val(vals, &c.distance, Kind::Length)?));
             }
             match corner {
-                crate::FilletCorner::G2 => (kernel::fillet_g2_corners(&mb.body, edges, r, &corners)?, input),
+                crate::FilletCorner::G2 => {
+                    let (b, removed) = kernel::fillet_g2_corners_removing(&mb.body, edges, r, &corners)?;
+                    gone = removed;
+                    (b, input)
+                }
                 crate::FilletCorner::Rolling => (kernel::fillet_setback(&mb.body, edges, r, &corners)?, input),
             }
         }
-        FeatureKind::Fillet { style: crate::FilletStyle::Chord, .. } => (kernel::fillet_chord(&mb.body, edges, r)?, input),
+        FeatureKind::Fillet { style: crate::FilletStyle::Chord, .. } => {
+            let (b, removed) = kernel::fillet_chord_removing(&mb.body, edges, r)?;
+            gone = removed;
+            (b, input)
+        }
         FeatureKind::Fillet { style: crate::FilletStyle::Variable { radius2, start, mid, smooth }, tangent_chain, .. } => {
             let r2 = val(vals, radius2, Kind::Length)?;
             let mut pts = vec![(0.0, r), (1.0, r2)];
@@ -20429,13 +20441,11 @@ fn blend_raw(
             (b, input)
         }
         FeatureKind::Fillet { fit, turn, .. } => {
-            let (b, u, gone) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
+            let (b, u, removed) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
             if let Some(u) = &u {
                 append_warning(warning, reduced_note(u, r));
             }
-            if !gone.is_empty() {
-                append_warning(warning, removed_note(&gone));
-            }
+            gone = removed;
             used = u;
             (b, input)
         }
@@ -20450,6 +20460,9 @@ fn blend_raw(
         }
         _ => return Err(DocError::Invalid("blend".into())),
     };
+    if !gone.is_empty() {
+        append_warning(warning, removed_note(&gone));
+    }
     Ok((nb, from, used, tapered))
 }
 
