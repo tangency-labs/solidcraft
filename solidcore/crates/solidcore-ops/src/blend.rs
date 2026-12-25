@@ -10977,15 +10977,12 @@ fn strips_on_joined_edges(
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
     use solidcore::blend::run_out::{swallowed_strips, RunOutKind};
-    let (out, order, seen) = match asked.order {
-        Some(o) => {
-            let (out, mapped, seen) = body.copy_counted_with_order(o)?;
-            (out, Some(mapped), seen)
-        }
-        None => {
-            let (out, seen) = body.copy_counted()?;
-            (out, None, seen)
-        }
+    let (out, order, seen) = if let Some(o) = asked.order {
+        let (out, mapped, seen) = body.copy_counted_with_order(o)?;
+        (out, Some(mapped), seen)
+    } else {
+        let (out, seen) = body.copy_counted()?;
+        (out, None, seen)
     };
     let joined = with_body("blend_strips_without_splits", &out, |k, b| {
         let native = b.edge_list().to_vec();
