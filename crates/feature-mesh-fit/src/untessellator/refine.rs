@@ -632,7 +632,7 @@ pub fn flat_ends(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> Vec
     gave
 }
 
-/// The plane, cylinder or cone that `tris`, on a sphere or a ring without a hole, are one row of facets of: their
+/// The plane, cylinder or cone that `tris`, on a sphere or a ring, are one row of facets of: their
 /// corners are on two circles round its axis, and it runs much nearer to them than the sphere, which misses them by
 /// more than the tolerance.
 fn one_row(tris: &[usize], mesh: &Mesh, sphere: &Surface) -> Option<Surface> {
@@ -653,7 +653,8 @@ fn one_row(tris: &[usize], mesh: &Mesh, sphere: &Surface) -> Option<Surface> {
 
 /// ONE ROW IS NO BALL. Any two circles round one axis lie on a sphere, so the corners of a single row of facets do,
 /// whatever it is a row of; and a few facets of a long wall pin a sphere down where they leave a cone's axis open, or
-/// its apex further off than is plausible. A ring without a hole is held no better. Groups on one such surface, touching
+/// its apex further off than is plausible. A ring without a hole is held no better, nor is one with a hole, unless a face
+/// beside the row runs on smoothly from it (runs_smoothly_into), as beside a fillet. Groups on one such surface, touching
 /// or in one supergroup, are taken together: where all of them are one row (one_row), they take the plane, cylinder or
 /// cone it lies along, those that touch as one group. Where there are other rows of the ball, it stands. Groups given
 /// away are left empty and leave their supergroup, for the caller to drop. Returns how many rows were found. `owner`
@@ -661,16 +662,17 @@ fn one_row(tris: &[usize], mesh: &Mesh, sphere: &Surface) -> Option<Surface> {
 pub fn single_rows(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64]) -> usize {
     let tol = mesh.exact();
     // a ring without a hole is a ball too, to the rounding of the corners when its middle is a point
-    let ball = |s: &Surface| match *s {
+    let round = |gi: usize, s: &Surface| match *s {
         Surface::Sphere { .. } => true,
-        Surface::Torus { major, minor, .. } => major < minor,
+        Surface::Torus { major, minor, .. } => major < minor || !runs_smoothly_into(gi, mesh, groups, owner, s),
         Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } => false,
     };
-    let sphere = |g: &Group| g.fit.map(|f| f.surface).filter(|s| ball(s) && !g.tris.is_empty());
+    let on_round: Vec<Option<Surface>> =
+        groups.iter().enumerate().map(|(gi, g)| g.fit.map(|f| f.surface).filter(|s| !g.tris.is_empty() && round(gi, s))).collect();
     let mut done = vec![false; groups.len()];
     let mut sets: Vec<(Vec<usize>, Surface)> = Vec::new();
     for gi in 0..groups.len() {
-        let Some(s) = sphere(&groups[gi]).filter(|_| !done[gi]) else { continue };
+        let Some(s) = on_round[gi].filter(|_| !done[gi]) else { continue };
         done[gi] = true;
         let mut set = vec![gi];
         let mut i = 0;
@@ -678,7 +680,7 @@ pub fn single_rows(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64]) -> usiz
             i += 1;
             let family = (0..groups.len()).filter(|&h| groups[g].supergroup.is_some() && groups[h].supergroup == groups[g].supergroup);
             for h in next_to(mesh, owner, &groups[g].tris, g).into_iter().chain(family) {
-                if !done[h] && sphere(&groups[h]).is_some() && worst_distance(&groups[h].tris, mesh, &s, tol) <= tol {
+                if !done[h] && on_round[h].is_some() && worst_distance(&groups[h].tris, mesh, &s, tol) <= tol {
                     done[h] = true;
                     set.push(h);
                 }
@@ -708,7 +710,7 @@ pub fn single_rows(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64]) -> usiz
             let (fit, max_deviation) = fit_on(&part, mesh, &s);
             let g = &mut groups[h];
             (g.tris, g.kind, g.fit, g.max_deviation) = (part, Some(s.kind()), Some(fit), max_deviation);
-            g.typed_by = "one row of facets: straight, not a ball";
+            g.typed_by = "one row of facets: straight, not a ball or ring";
         }
         rows += 1;
     }
@@ -3404,6 +3406,37 @@ mod tests {
             assert_eq!((groups.len(), groups[0].kind, groups[0].typed_by), (1, Some(Kind::Torus), typed_by), "{angles:?}");
             assert!(middle_off(&groups[0].tris, &mesh, &ring) > 0.12);
         }
+    }
+
+    /// A row between the circles of radius 4.8388 and 6.9685, 6.8818 apart, is on the ring of radius 10.613 round a tube
+    /// of radius 6.105 as well, and bulges in by 1.18 mm there: it is the cone. Two rows of a ring stay the ring, and so
+    /// does one row that a shaft runs into smoothly.
+    #[test]
+    fn one_row_of_a_ring_with_a_hole_is_its_cone() {
+        let (major, minor) = (10.612949, 6.105338);
+        let ring = Surface::Torus { axis: [0.0, 0.0, 1.0], center: [0.0; 3], major, minor };
+        let height = |r: f64| (minor * minor - (major - r) * (major - r)).sqrt();
+        let (low, middle, high) = ((-height(4.8388), 4.8388), (height(6.9685), 6.9685), (height(8.5), 8.5));
+        assert!((middle.0 - low.0 - 6.8818).abs() < 1e-3, "{}", middle.0 - low.0);
+        let read = |mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut Vec<i64>| {
+            single_rows(mesh, groups, owner);
+            groups[0].kind
+        };
+        let row = turned(&[low, middle], 48);
+        let mut groups = one_group(&row, Some(ring));
+        assert_eq!(read(&row, &mut groups, &mut vec![0i64; row.count]), Some(Kind::Cone));
+        let two = turned(&[low, middle, high], 48);
+        let mut groups = one_group(&two, Some(ring));
+        assert_eq!(read(&two, &mut groups, &mut vec![0i64; two.count]), Some(Kind::Torus));
+        // the ring's inside, straight up at its waist, and a shaft on from there; a step round is two facets of each
+        let shaft = turned(&[(-5.0, major - minor), (0.0, major - minor), middle], 48);
+        let mut groups = one_group(&shaft, Some(ring));
+        let (on_shaft, on_ring): (Vec<usize>, Vec<usize>) = (0..shaft.count).partition(|t| t % 4 < 2);
+        let mut owner = vec![0i64; shaft.count];
+        let cylinder = Surface::Cylinder { axis: [0.0, 0.0, 1.0], point: [0.0; 3], radius: major - minor };
+        put_face(&shaft, &mut groups, &mut owner, 0, (on_ring, ring), None, "");
+        put_face(&shaft, &mut groups, &mut owner, 1, (on_shaft, cylinder), None, "");
+        assert_eq!(read(&shaft, &mut groups, &mut owner), Some(Kind::Torus));
     }
 
     /// Directions are counted round the circle: two 0.1° apart across ±180° are one, however the axis' frame
