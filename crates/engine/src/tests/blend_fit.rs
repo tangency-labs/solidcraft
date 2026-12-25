@@ -3984,3 +3984,18 @@ fn a_chamfer_on_a_bored_ball_builds_beside_the_pole() {
         assert!((got - want).abs() < 0.01, "chamfer {size}: {got} against {want}");
     }
 }
+
+/// #39297's cause on another part: a round along the edge between a cylinder and a leaning flat. The
+/// section at the edge's end touches the cylinder just past its seam, and the round was refused as
+/// larger than the faces allow. The volume is integrated apart from the kernel: at each height the
+/// ball of radius 3 that touches the wall and the flat from inside, and the corner outside its arc.
+#[test]
+fn a_round_between_a_cylinder_and_a_leaning_flat_builds_beside_the_seam() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 18, "height": 35, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}));
+    let flat = json!({"base": [0, -5, 0], "radius": 120, "height": 120, "axis": [0, -1, 0.4], "operation": "cut", "targets": ["P"]});
+    run(&mut s, "solid.cylinder", flat);
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[17.9991, 0.18, 12.95]], "radius": 3}));
+    let got = volume(&mut s);
+    assert!((got - 15214.3059).abs() < 0.01, "{got}");
+}
