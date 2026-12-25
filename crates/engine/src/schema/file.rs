@@ -1191,8 +1191,8 @@ impl<'de> Deserialize<'de> for ExportParams {
                 Some(v) => Some(v.as_bool().ok_or_else(|| refuse::<D::Error>("`images` must be true or false"))?),
             };
         }
-        out.lay_on_print_faces = for_print_flag(m.get("lay_on_print_faces"), "lay_on_print_faces", format).map_err(refuse)?;
-        out.side_by_side = for_print_flag(m.get("side_by_side"), "side_by_side", format).map_err(refuse)?;
+        out.lay_on_print_faces = for_print_flag(m.get("lay_on_print_faces"), "lay_on_print_faces", format).map_err(refuse::<D::Error>)?;
+        out.side_by_side = for_print_flag(m.get("side_by_side"), "side_by_side", format).map_err(refuse::<D::Error>)?;
         out.flat_faces = match m.get("flat_faces") {
             None | Some(Value::Null) => None,
             Some(Value::String(v)) if v == "shaped" => Some(FlatFacesParam::Shaped),

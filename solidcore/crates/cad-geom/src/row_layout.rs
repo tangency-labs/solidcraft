@@ -46,17 +46,15 @@ pub fn rows(sizes: &[Vec2], gap: f64) -> Option<RowLayout> {
     let (mut across, mut next_row) = (0.0_f64, 0.0_f64);
     for (i, size) in order {
         let found = rows.iter().position(|r| r.next + size.x <= width);
-        let row = match found.and_then(|r| rows.get_mut(r)) {
-            Some(row) => row,
-            None => {
-                rows.push(Row {
-                    y: next_row,
-                    next: 0.0,
-                });
-                next_row += size.y + gap;
-                rows.last_mut()?
-            }
-        };
+        let last = rows.len();
+        if found.is_none() {
+            rows.push(Row {
+                y: next_row,
+                next: 0.0,
+            });
+            next_row += size.y + gap;
+        }
+        let row = rows.get_mut(found.unwrap_or(last))?;
         placed.push((i, Vec2::new(row.next + 0.5 * size.x, row.y + 0.5 * size.y)));
         across = across.max(row.next + size.x);
         row.next += size.x + gap;
