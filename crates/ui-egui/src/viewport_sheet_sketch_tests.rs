@@ -25,7 +25,8 @@ fn sketching_after(place: Place, before: impl FnOnce(&mut Harness)) -> Harness {
     h.app.preferences.workspace_follows_view = false;
     h.app.home.open = false;
     before(&mut h);
-    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+    // In millimetres whatever the design's units: a bare number is in those.
+    h.app.run("solid.box", json!({"length": "40 mm", "width": "20 mm", "height": "3 mm"})).unwrap();
     crate::workspace::enter(&mut h.app, "drawing").unwrap();
     h.app.run("drawing.create", json!({})).unwrap();
     let owner = match place {
@@ -398,6 +399,24 @@ fn keys_and_the_ring_are_the_sketchs_on_a_sheet() {
     h.app.run("sketch.finish", json!({})).unwrap();
     assert_eq!(key(&h, "M"), Some("solid.move"));
     assert!(!finish(&h));
+}
+
+/// A sketch tool starts by its key on a sheet, D the sketch's own Dimension and not the drawing's, and a
+/// model command's key does nothing to the model behind it.
+#[test]
+fn a_sketch_tools_key_starts_it_on_a_sheet() {
+    let mut h = sketching(Place::Sheet);
+    for (key, tool) in [("L", "sketch.line"), ("D", "sketch.dimension")] {
+        h.run(&json!([{"key": key}, {"frames": 2}])).unwrap();
+        assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some(tool), "{key}");
+        assert!(!crate::drawing_workspace::placing_dimension(&h.app), "{key}");
+        h.run(&json!([{"key": "Escape"}, {"frames": 40}])).unwrap();
+        assert!(h.app.tool.is_none(), "{key}: Esc puts the tool down");
+    }
+    let model = h.app.session.doc.features.len();
+    h.run(&json!([{"key": "E"}, {"frames": 2}])).unwrap();
+    assert!(h.app.tool.is_none() && h.app.dialog.is_none() && h.app.session.doc.features.len() == model);
+    assert!(h.app.session.active_sheet_sketch.is_some(), "the sketch stays open");
 }
 
 /// Every tool of the Sketch tab does something on a sheet, or is greyed with the reason.

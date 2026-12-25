@@ -590,14 +590,16 @@ fn boxed_hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<(f
 /// What a click at `point_mm` takes on a sheet of `d` drawn as `scene`: a sketch by its lines, within
 /// `band_mm`, else the smaller of the fill painted there, by the area it paints, and what [`hit`]
 /// finds. A fill on a view's own sketch is taken before that view, however small the view: it lies on
-/// the view. A line gives way to text and tables drawn there, never to the box round a view, a dimension
+/// the view. A line gives way to text and tables whose box holds the point, never to the box round a view, a dimension
 /// or a picture, so a sketch over a view can be picked and the view inside it still can. A fill is only
 /// where its region of `fills` is, so the hole in one is not it. Only the sketches and fills whose box
 /// holds the point have their lines and regions measured.
 pub fn pick(d: &Drawing, scene: &Scene, objects: &[SheetObject], fills: &[FillState], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
     let sized = boxed_hit(objects, point_mm, band_mm);
     let boxed = sized.map(|(_, hit)| hit);
-    if !boxed.is_none_or(|hit| gives_way_to_lines(hit.kind)) || !point_mm.is_finite() || !band_mm.is_finite() || band_mm < 0.0 {
+    // Within the band beside a text isn't on it: a view's label stands closer to the view than the band.
+    let on_it = |hit: Hit| boxed_hit(objects, point_mm, 0.0).is_some_and(|(_, under)| (under.object, under.kind) == (hit.object, hit.kind));
+    if boxed.is_some_and(|hit| !gives_way_to_lines(hit.kind) && on_it(hit)) || !point_mm.is_finite() || !band_mm.is_finite() || band_mm < 0.0 {
         return boxed;
     }
     let mut smallest = sized.map(|(area, _)| area);

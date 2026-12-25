@@ -1060,7 +1060,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
 /// the sketch tool bound to the key does in a sketch. None while a sheet sketch is being edited,
 /// where the key is the sketch's own.
 fn sheet_tool(app: &SolveApp, on_sheet: bool, key: &str) -> Option<&'static str> {
-    if !on_sheet || app.session.active_sketch.is_some() {
+    if !on_sheet || app.session.active_sketch.is_some() || crate::sketch_view::on_sheet(app) {
         return None;
     }
     crate::keymap::commands_for(app, key).into_iter().find_map(crate::drawing_workspace::counterpart)
@@ -3751,8 +3751,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             app.start("ui.palette");
             continue;
         }
+        // A sketch open on the sheet has a sketch's own keys: its tools', Escape as in the model's sketch
+        // (below), and Backspace for a spline's last point.
+        let sheet_sketch = drawing && design_shown(app) && crate::sketch_view::on_sheet(app);
+        if sheet_sketch && k == Key::Backspace && mods.is_none() && crate::tools::undo_spline_point(app) {
+            continue;
+        }
         // Escape as in the model: the tool or drag under way first, then the selection.
-        if drawing && k == Key::Escape {
+        if drawing && !sheet_sketch && k == Key::Escape {
             // As in a sketch: the first Esc drops the picks of the Dimension, Balloon or Center
             // Line tool, the next leaves it.
             if cancel_unfinished(app)
@@ -3925,7 +3931,15 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 continue;
             }
         }
-        if !shown {
+        // Of the model's commands none runs over a sheet, so they never change the design behind it.
+        if sheet_sketch && k != Key::Escape {
+            let key = crate::keymap::key_name(k, mods);
+            if crate::keymap::command_for(app, &key).is_some_and(|id| crate::keymap::scope(id) == crate::keymap::Scope::Sketch) {
+                ran.push(index);
+                crate::keymap::press(app, &key, repeat);
+            }
+        }
+        if !shown && !(sheet_sketch && k == Key::Escape) {
             continue;
         }
         match k {

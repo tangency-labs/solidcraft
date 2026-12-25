@@ -4578,6 +4578,9 @@ fn a_sketch_line_gives_way_to_text_and_the_later_sketch_wins() {
     }
     for kind in [ObjectKind::Note, ObjectKind::Balloon, ObjectKind::PartsList, ObjectKind::FeatureFrame, ObjectKind::ViewLabel] {
         assert_eq!(over(kind), Some(1), "{kind:?}");
+        let beside = [object_at(1, kind, [40.0, 50.5], [60.0, 55.0]), drawn[0], drawn[1]];
+        let at = |y: f64| pick(d, &scene, &beside, &[], Vec2::new(50.0, y), 1.0).map(|hit| hit.object);
+        assert_eq!((at(50.0), at(50.8)), (Some(sketches[1]), Some(1)), "{kind:?}: the text is hit where it is, not beside it");
     }
     for (point, band) in [(Vec2::new(f64::NAN, 50.0), 1.0), (Vec2::new(50.0, 50.0), f64::NAN), (Vec2::new(50.0, 50.0), -1.0)] {
         assert_eq!(pick(d, &scene, &drawn, &[], point, band), None, "{point:?} {band}");
