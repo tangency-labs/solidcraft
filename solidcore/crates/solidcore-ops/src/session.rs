@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, StepsPastSides, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CylinderLenses, Dip, Kernel,
+    KernelOptions, NodeEnds, StepsPastSides, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -225,8 +225,15 @@ pub fn certifies() -> bool {
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]),
-/// putting back the thread's own after it, also when `f` panics.
+/// putting back the thread's own after it, also when `f` panics. The lenses of crossing cylinders
+/// are taken as the thread takes them ([`settling_lenses`]).
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
+    let lenses = CONTACTS.with(|c| c.borrow().lenses().clone());
+    reading_as_given(readings.with_lenses(&lenses), f)
+}
+
+/// [`reading_contacts`] with the lenses taken as `readings` says too.
+fn reading_as_given<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     struct Restore(ContactReadings);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -441,6 +448,41 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
     reading_contacts(without, &mut attempt)
 }
 
+/// `attempt`, an operation whose booleans may fail because two crossing cylinders overlap by a hair
+/// and the lens they cut out of each other's walls is looked for ([`CylinderLenses`],
+/// tangency-labs/solidcraft#39510): its rim can bend too sharply for the result's check. Where that
+/// came into it and the answer does not stand (`stands`), the operation is done once more without.
+/// That answer is returned where it stands, and the first otherwise, with its failure's words and
+/// code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is asked only where that came into it. It is to be `true` for stopped work, which is then
+/// passed on and not tried again.
+pub fn settling_lenses<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.lenses().are_left_out() {
+        return attempt();
+    }
+    let lenses = CylinderLenses::default();
+    let first = reading_as_given(own.clone().with_lenses(&lenses), &mut attempt);
+    if !lenses.any() {
+        return first;
+    }
+    // (an attempt this one is part of looked for one too)
+    own.lenses().note();
+    if stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let without = own.with_lenses(&CylinderLenses::left_out());
+    let answer = reading_as_given(without, &mut attempt);
+    if stands(&answer) {
+        return answer;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BallReading {
@@ -507,6 +549,25 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
         if stands(&answer) {
             return answer;
         }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,
+/// the same operation made another way, where that one does. Where neither stands it is `first`,
+/// with its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) -> bool) -> T {
+    if stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = second();
+    if stands(&second) {
+        return second;
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
