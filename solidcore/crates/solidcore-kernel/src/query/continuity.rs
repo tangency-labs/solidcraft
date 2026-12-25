@@ -24,6 +24,13 @@
 //! face use in its own B-rep and the curve to measure along, for the seam where two separate
 //! sheets meet (one sheet's edge over the part the other's runs with it).
 //!
+//! Separate sheets need not touch. [`continuity_between`] reaches each face from its own edge:
+//! face a from the station on its edge, face b from that station's foot on the other edge, over
+//! the run the two edges share. A surface goes on past the edge it is trimmed at, so one point
+//! dropped on both would read no gap between two sheets of one plane with a slit between them.
+//! Where the two edges are one curve the two drops are one point, and the measure is
+//! [`continuity_over`]'s.
+//!
 //! A face closed on itself has its seam inside one face, which no pair of face uses reaches:
 //! [`closed_seam_along`] measures it the same way, between the two halves of the face's surface
 //! that meet there (the surface split across its middle, each half meeting the seam on one side
@@ -36,6 +43,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 
 use crate::curve::curve::Curve;
+use crate::curve::proximity::{foot_on, Run};
 use crate::error::query::QueryFailure;
 use crate::error::{Result, SolidError};
 use crate::eval::normal_section::normal_section;
@@ -431,6 +439,15 @@ pub fn continuity_on_surfaces(
     sides: [(&Surface, f64); 2],
     guess: [Option<Point2>; 2],
 ) -> Result<Option<ContinuityAt>> {
+    let Some((point, tangent)) = station_on(k, curve, t)? else {
+        return Ok(None);
+    };
+    measure_at(k, point, tangent, [point, point], sides, guess)
+}
+
+/// The point of `curve` at `t` and its unit tangent there; `None` where the curve has none or a
+/// value is not finite.
+fn station_on(k: &Kernel, curve: &Curve, t: f64) -> Result<Option<(Point3, Vec3)>> {
     if !t.is_finite() {
         return Err(SolidError::invalid_input(
             OP,
@@ -445,29 +462,43 @@ pub fn continuity_on_surfaces(
     if !(speed > 0.0 && speed.is_finite() && finite(point)) {
         return Ok(None);
     }
-    let tangent = d1 * (1.0 / speed);
+    Ok(Some((point, d1 * (1.0 / speed))))
+}
+
+/// The measure at the station `point` of a seam running along `tangent`, each surface reached by
+/// dropping its own point of `from` on it (the station itself on both, for one edge); `None` as
+/// [`continuity_at`].
+fn measure_at(
+    k: &Kernel,
+    point: Point3,
+    tangent: Vec3,
+    from: [Point3; 2],
+    sides: [(&Surface, f64); 2],
+    guess: [Option<Point2>; 2],
+) -> Result<Option<ContinuityAt>> {
     // one face at the station, with its normal section across the edge; `None` as below
-    let one_side = |(s, sign): (&Surface, f64), g: Option<Point2>| -> Result<Option<_>> {
-        let Some(one) = side(k, s, sign, point, g)? else {
-            return Ok(None);
+    let one_side =
+        |(s, sign): (&Surface, f64), p: Point3, g: Option<Point2>| -> Result<Option<_>> {
+            let Some(one) = side(k, s, sign, p, g)? else {
+                return Ok(None);
+            };
+            // across the edge, in the face's tangent plane
+            let across = one.normal.cross(tangent);
+            let len = across.length();
+            if !(len > 0.0 && len.is_finite()) {
+                return Ok(None);
+            }
+            let d = partials(k, s, one.uv)?;
+            let Some(jet) = normal_section(&d, one.normal, across * (1.0 / len)) else {
+                return Ok(None);
+            };
+            Ok(Some((one, jet.values())))
         };
-        // across the edge, in the face's tangent plane
-        let across = one.normal.cross(tangent);
-        let len = across.length();
-        if !(len > 0.0 && len.is_finite()) {
-            return Ok(None);
-        }
-        let d = partials(k, s, one.uv)?;
-        let Some(jet) = normal_section(&d, one.normal, across * (1.0 / len)) else {
-            return Ok(None);
-        };
-        Ok(Some((one, jet.values())))
-    };
-    let ([s0, s1], [g0, g1]) = (sides, guess);
-    let Some((a, ja)) = one_side(s0, g0)? else {
+    let ([s0, s1], [p0, p1], [g0, g1]) = (sides, from, guess);
+    let Some((a, ja)) = one_side(s0, p0, g0)? else {
         return Ok(None);
     };
-    let Some((bb, jb)) = one_side(s1, g1)? else {
+    let Some((bb, jb)) = one_side(s1, p1, g1)? else {
         return Ok(None);
     };
     let opposed = a.normal.dot(bb.normal) < 0.0;
@@ -679,6 +710,104 @@ pub fn continuity_over_surfaces(
         });
     }
     Ok(out)
+}
+
+/// The measure along the run where the edges of two separate sheets lie together
+/// ([`Curve::proved_overlap`]'s `run`): `stations` even steps of the first edge's parameter over its
+/// part of the run, its ends included, each face reached from its own edge (`edges`: each edge's
+/// curve and interval; `sides`: each edge's face use). The first face is reached from the
+/// station, the second from the station's foot on the second edge over its part of the run, so
+/// the gap is the distance between the two sheets' edges and not between their surfaces, which
+/// go on past them. Each station's [`ContinuityStation::edge_fraction`] is its fraction of the
+/// first edge's interval, its point the first edge's. Stations that say nothing, or that have no
+/// foot on the second edge, are left out.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a run not finite; those of [`continuity_on`] and of the drop
+/// on the second edge.
+pub fn continuity_between(
+    k: &Kernel,
+    edges: [(&Curve, Extent1d); 2],
+    run: &Run,
+    sides: [(&Brep, FaceuseId); 2],
+    stations: usize,
+) -> Result<Vec<ContinuityStation>> {
+    let [(first, interval), (second, _)] = edges;
+    let ([[f0, f1], _], [_, theirs]) = (run.fractions, run.intervals);
+    if ![f0, f1, theirs.min(), theirs.max()]
+        .iter()
+        .all(|x| x.is_finite())
+    {
+        return Err(SolidError::invalid_input(OP, "a run that is not finite"));
+    }
+    let surfaces = resolve_sides(sides)?;
+    let mut out = Vec::new();
+    let mut guess: [Option<Point2>; 2] = [None, None];
+    for step in fractions(stations, false) {
+        let f = f0 + (f1 - f0) * step;
+        let Some((point, tangent)) = station_on(k, first, interval.evaluate(f))? else {
+            continue;
+        };
+        let Some((s, _)) = foot_on(k, second, &theirs, point)? else {
+            continue;
+        };
+        let across = second.evaluate_point(k, s)?;
+        if !finite(across) {
+            continue;
+        }
+        let Some(m) = measure_at(k, point, tangent, [point, across], surfaces, guess)? else {
+            continue;
+        };
+        guess = [Some(m.uv[0]), Some(m.uv[1])];
+        out.push(ContinuityStation {
+            edge_fraction: f,
+            measure: m,
+            normal_angle_deg: m.normal_angle.to_degrees(),
+        });
+    }
+    Ok(out)
+}
+
+/// A part of an edge's curve ([`edge_part`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgePart {
+    /// Its arc length.
+    pub length: f64,
+    /// Points of the curve at even steps over it, its ends included.
+    pub points: Vec<Point3>,
+}
+
+/// The part `part` of `curve` over `interval` (fractions of it, `[start, end]`): its arc length
+/// ([`Curve::length`] at `accuracy`) and its points at `stations` even steps, the ends included.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a part or a length not finite; those of the evaluations.
+pub fn edge_part(
+    k: &Kernel,
+    curve: &Curve,
+    interval: Extent1d,
+    part: [f64; 2],
+    stations: usize,
+    accuracy: f64,
+) -> Result<EdgePart> {
+    let [f0, f1] = part;
+    if !(f0.is_finite() && f1.is_finite()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a part of an edge that is not finite",
+        ));
+    }
+    let whole = Extent1d::from_min_max(interval.evaluate(f0), interval.evaluate(f1));
+    let length = curve.length(k, &whole, accuracy)?;
+    if !length.is_finite() {
+        return Err(SolidError::invalid_input(OP, "an edge of no finite length"));
+    }
+    let points = fractions(stations, false)
+        .map(|step| curve.evaluate_point(k, interval.evaluate(f0 + (f1 - f0) * step)))
+        .collect::<Result<_>>()?;
+    Ok(EdgePart { length, points })
 }
 
 /// How far a curve is from one surface, at `stations` even steps over the part `part` of

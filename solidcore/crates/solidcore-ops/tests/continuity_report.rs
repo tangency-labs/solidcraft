@@ -4,6 +4,8 @@
 //! length 1 / R pointing at the axis. Separate sheets: where their boundary edges meet, each
 //! seam measured as the same pair sewn into one body measures it; sheets apart have none; a seam
 //! over part of an edge runs over that part only; a seam along a whole closed curve is one seam.
+//! Sheets that do not touch (solidcraft#40197): the gap between their edges, wherever it lies,
+//! and what the seam leaves over of the longer edge.
 
 #![allow(
     clippy::unwrap_used,
@@ -15,7 +17,9 @@
 mod common;
 
 use common::edge_at;
-use solidcore_ops::continuity::{sheet_seams, ContinuityTolerances, G1AllAlong, SeamReport};
+use solidcore_ops::continuity::{
+    sheet_seams, sheet_seams_along, ContinuityTolerances, G1AllAlong, SeamReport, SheetSeams,
+};
 use solidcore_ops::stitch::sew;
 use solidcore_ops::sweep::{loft, planar_faces, Curve};
 use solidcore_ops::{blend, make_box, make_cylinder, Blend, Body, Corners, Error, Order};
@@ -329,6 +333,199 @@ fn a_disc_capping_a_tube_meets_it_in_one_seam_round_the_whole_circle() {
                 "{reference:?} G{o}: {w:?} apart, {j:?} sewn"
             );
         }
+    }
+}
+
+/// The sheet `profile(z)` sweeps from z = 0 to `height`: ruled between its two ends.
+fn ruled(height: f64, profile: impl Fn(f64) -> Curve) -> (Body, Order) {
+    let body = loft(&[vec![profile(0.0)], vec![profile(height)]], 1, false).unwrap();
+    let (_, order) = body.to_record().unwrap();
+    (body, order)
+}
+
+/// The sheet over the line from `a` to `b` in the xy plane, `height` high.
+fn wall(height: f64, a: [f64; 2], b: [f64; 2]) -> (Body, Order) {
+    ruled(height, |z| Curve::Line {
+        start: [a[0], a[1], z],
+        end: [b[0], b[1], z],
+    })
+}
+
+/// The seams of `a` and `b` found within half a millimetre.
+fn between(a: &(Body, Order), b: &(Body, Order)) -> SheetSeams {
+    sheet_seams(&[(&a.0, &a.1), (&b.0, &b.1)], 0.5, 9, tolerances()).unwrap()
+}
+
+/// solidcraft#40197: the wall over (0, 0) to (20, 0), 8 high, and one that starts at its end
+/// x = 20: straight on; 0.02 to its side; turned 1.5 degrees about the seam; round a tangent
+/// arc of radius 10; straight on but 5 high. Each seam reads the offset, the turn, 1 / 10 and
+/// nothing else, over 8 (over 5 with 3 left open), and the same with the two walls exchanged.
+#[test]
+fn walls_that_meet_at_an_edge_read_their_offset_turn_and_curvature() {
+    let first = wall(8.0, [0.0, 0.0], [20.0, 0.0]);
+    let turn = 1.5_f64.to_radians();
+    let arc = ruled(8.0, |z| Curve::Arc {
+        center: [20.0, 10.0, z],
+        axis: [0.0, 0.0, 1.0],
+        reference: [0.0, -1.0, 0.0],
+        radius: 10.0,
+        start: 0.0,
+        end: std::f64::consts::FRAC_PI_2,
+    });
+    let rows = [
+        (
+            "straight on",
+            wall(8.0, [20.0, 0.0], [32.0, 0.0]),
+            [0.0; 3],
+            Some(4),
+            8.0,
+        ),
+        (
+            "beside",
+            wall(8.0, [20.0, 0.02], [32.0, 0.02]),
+            [0.02, 0.0, 0.0],
+            None,
+            8.0,
+        ),
+        (
+            "turned",
+            wall(
+                8.0,
+                [20.0, 0.0],
+                [20.0 + 12.0 * turn.cos(), 12.0 * turn.sin()],
+            ),
+            [0.0, turn, 0.0],
+            Some(0),
+            8.0,
+        ),
+        ("round", arc, [0.0, 0.0, 0.1], Some(1), 8.0),
+        (
+            "lower",
+            wall(5.0, [20.0, 0.0], [32.0, 0.0]),
+            [0.0; 3],
+            Some(4),
+            5.0,
+        ),
+    ];
+    for (name, second, expected, order, length) in &rows {
+        for (swapped, r) in [
+            (false, between(&first, second)),
+            (true, between(second, &first)),
+        ] {
+            assert_eq!(r.seams.len(), 1, "{name}: {r:?}");
+            assert!(
+                r.unproved.is_empty() && r.unmeasured.is_empty(),
+                "{name}: {r:?}"
+            );
+            let seam = &r.seams[0];
+            assert!((seam.length_mm - length).abs() <= 1e-9, "{name}: {seam:?}");
+            assert_eq!(seam.report.order_at_stations, *order, "{name}: {seam:?}");
+            assert_eq!(seam.report.stations.len(), 9, "{name}: {seam:?}");
+            for (o, (w, e)) in worst(&seam.report).iter().zip(expected).enumerate() {
+                assert!(
+                    (w - e).abs() <= 1e-9,
+                    "{name} G{o}: {w} against {e}, swapped {swapped}"
+                );
+            }
+            // the walls' own outline: three edges of each, less the first's where part is open
+            assert_eq!(r.alone, 6, "{name}: {r:?}");
+            if *length == 8.0 {
+                assert!(r.open.is_empty(), "{name}: {r:?}");
+                continue;
+            }
+            let [open] = &r.open[..] else {
+                panic!("{name}: {r:?}");
+            };
+            assert_eq!(open.sheet, usize::from(swapped), "the higher wall's edge");
+            assert_eq!(open.edge, seam.edges[usize::from(swapped)]);
+            assert!((open.length_mm - 3.0).abs() <= 1e-9, "{open:?}");
+            assert_eq!(open.points.len(), 9);
+            for p in &open.points {
+                assert!(
+                    (p[0] - 20.0).abs() <= 1e-9 && p[1].abs() <= 1e-9,
+                    "{open:?}"
+                );
+                assert!(p[2] >= 5.0 - 1e-9 && p[2] <= 8.0 + 1e-9, "{open:?}");
+            }
+        }
+    }
+}
+
+/// Two walls of one plane with a slit of 0.02 between them: their surfaces are one plane, which
+/// goes on over the slit, and their edges are 0.02 apart. The seam reads the slit.
+#[test]
+fn a_slit_between_two_walls_of_one_plane_is_a_gap() {
+    let first = wall(8.0, [0.0, 0.0], [20.0, 0.0]);
+    let second = wall(8.0, [20.02, 0.0], [32.0, 0.0]);
+    let r = between(&first, &second);
+    assert_eq!(r.seams.len(), 1, "{r:?}");
+    for st in &r.seams[0].report.stations {
+        assert!((st.gap_mm - 0.02).abs() <= 1e-9, "{st:?}");
+        assert!(st.normal_angle_rad <= 1e-9, "{st:?}");
+    }
+    assert_eq!(r.seams[0].report.order_at_stations, None, "not even G0");
+}
+
+/// A wall that ends 0.3 below the other's top leaves 0.3 of its edge open, though that is less
+/// than the half millimetre the edges are sought within: the shorter edge's end bounds the
+/// seam. Two walls whose edges cross at one point, and two that share a corner only, have no seam.
+#[test]
+fn a_seam_ends_where_the_shorter_edge_ends_and_a_crossing_is_none() {
+    let first = wall(8.0, [0.0, 0.0], [20.0, 0.0]);
+    let r = between(&first, &wall(7.7, [20.0, 0.0], [32.0, 0.0]));
+    assert_eq!((r.seams.len(), r.open.len()), (1, 1), "{r:?}");
+    assert!((r.seams[0].length_mm - 7.7).abs() <= 1e-9, "{r:?}");
+    assert!((r.open[0].length_mm - 0.3).abs() <= 1e-9, "{r:?}");
+
+    // its edge at z = 4 runs from x = 20, y = -5 to 5, across the first's at (20, 0, 4)
+    let across = skinned_from([[20.0, -5.0, 4.0], [20.0, 5.0, 4.0]], [12.0, 0.0, 0.0]);
+    // its edge runs from the first's top corner on along y
+    let corner = skinned_from([[20.0, 0.0, 8.0], [20.0, 9.0, 8.0]], [12.0, 0.0, 0.0]);
+    // 0.7 long across the first's: both of its ends are within the half millimetre
+    let short = skinned_from([[20.0, -0.35, 4.0], [20.0, 0.35, 4.0]], [12.0, 0.0, 0.0]);
+    for (name, second) in [("across", across), ("corner", corner), ("short", short)] {
+        for r in [between(&first, &second), between(&second, &first)] {
+            assert!(r.seams.is_empty() && r.open.is_empty(), "{name}: {r:?}");
+            assert!(
+                r.unproved.is_empty() && r.unmeasured.is_empty(),
+                "{name}: {r:?}"
+            );
+        }
+    }
+}
+
+/// The sheet the line `line` sweeps along `by`.
+fn skinned_from(line: [[f64; 3]; 2], by: [f64; 3]) -> (Body, Order) {
+    let at = |t: f64| {
+        let [start, end] = line.map(|p| std::array::from_fn(|i| p[i] + t * by[i]));
+        vec![Curve::Line { start, end }]
+    };
+    let body = loft(&[at(0.0), at(1.0)], 1, false).unwrap();
+    let (_, order) = body.to_record().unwrap();
+    (body, order)
+}
+
+/// Only the edges named are looked at: the two along the seam give the seam; one of the first
+/// wall's outline has no partner and is open over its whole length; an edge that is not a
+/// boundary edge, and lists for another number of sheets, are refused.
+#[test]
+fn named_edges_are_measured_alone_and_open_where_they_meet_nothing() {
+    let first = wall(8.0, [0.0, 0.0], [20.0, 0.0]);
+    let second = wall(5.0, [20.0, 0.0], [32.0, 0.0]);
+    let both = [(&first.0, &first.1), (&second.0, &second.1)];
+    let [a, b] = between(&first, &second).seams[0].edges;
+    let named = |edges: &[&[usize]]| sheet_seams_along(&both, edges, 0.5, 9, tolerances());
+    let r = named(&[&[a], &[b]]).unwrap();
+    assert_eq!((r.seams.len(), r.open.len(), r.alone), (1, 1, 0), "{r:?}");
+    let other = (0..4).find(|e| *e != a).unwrap();
+    let r = named(&[&[other], &[b]]).unwrap();
+    assert!(r.seams.is_empty(), "{r:?}");
+    let lengths: Vec<f64> = r.open.iter().map(|o| o.length_mm).collect();
+    assert_eq!(r.open.len(), 2, "both whole edges: {r:?}");
+    assert!(r.open.iter().all(|o| o.along == [0.0, 1.0]), "{r:?}");
+    assert!((lengths[1] - 5.0).abs() <= 1e-9, "{r:?}");
+    for bad in [&[&[4_usize][..], &[b][..]][..], &[&[a][..]][..]] {
+        assert_eq!(named(bad).unwrap_err(), Error::Argument, "{bad:?}");
     }
 }
 
