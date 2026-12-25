@@ -16,7 +16,7 @@ use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, PropertyAttributes};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
-use solidcore::query::api_queries::brep_is_closed_touching_solids;
+use solidcore::query::api_queries::{brep_is_closed_touching_solids, curve_length_and_midpoint};
 use solidcore::query::brep::KeptFaceCaches;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
@@ -1745,13 +1745,8 @@ fn failing_edge_point(k: &Kernel, b: &Brep, c: &BrepCheck) -> Option<[f64; 3]> {
             .find_map(|key| edge_of_report_key(b, key))
     })?;
     let edge = b.edge(e).ok()?;
-    let p = edge
-        .curve
-        .as_ref()?
-        .evaluate_point(k, edge.interval.mid())
-        .ok()?;
-    let at = [p.x, p.y, p.z];
-    at.iter().all(|x| x.is_finite()).then_some(at)
+    let (_, p) = curve_length_and_midpoint(k, edge.curve.as_ref()?, &edge.interval).ok()??;
+    Some([p.x, p.y, p.z])
 }
 
 /// [`Contract::Closed`]: a result has faces ([`Error::Empty`] if not), and a solid input gives
