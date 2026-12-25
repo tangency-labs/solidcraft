@@ -32786,8 +32786,16 @@ struct ReplayCutBatch<'a> {
 fn earlier_bodies(history: &ReplayHistory<'_>, st: &ModelState, mb: &ModelBody) -> Vec<Option<(usize, Body)>> {
     let names = crate::naming::face_names(mb);
     let position = |id: u64| history.results.iter().position(|r| r.id == id);
-    // the timeline positions of the Moves that moved `mb` in place
-    let moves: Vec<usize> = st.moved.iter().filter(|(_, m)| m.bodies.contains(&mb.name)).filter_map(|(&id, _)| position(id)).collect();
+    // Only in-place Moves cut off healing history. Align records are for feature copies
+    // and can be absent from an adopted prefix with no such copier.
+    let moves: Vec<usize> = st
+        .moved
+        .iter()
+        .filter(|(_, m)| m.bodies.contains(&mb.name))
+        .filter_map(|(&id, _)| history.doc.feature(id))
+        .filter(|f| matches!(f.kind, FeatureKind::Move { copy: false, .. }))
+        .filter_map(|f| position(f.id))
+        .collect();
     let mut by_feature: BTreeMap<u64, Option<(usize, Body)>> = BTreeMap::new();
     names
         .iter()

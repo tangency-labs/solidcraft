@@ -173,8 +173,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 crate::body_transfer_sheet::move_surface_sheet(&mut st.surface_sheets, mb, &m)?;
                 moved.push(n.0);
             }
-            // Copies of earlier features follow the same motion as the bodies (#40529).
-            st.moved.insert(f.id, MoveRecord { bodies: moved, motion: m });
+            // An identity Align on just one participant must not break a shared Move
+            // when copying an earlier feature. Keep even the smallest real motion.
+            if m == crate::IDENTITY {
+                st.moved.remove(&f.id);
+            } else {
+                st.moved.insert(f.id, MoveRecord { bodies: moved, motion: m });
+            }
             Ok(())
         }
         FeatureKind::Remove { bodies, body_features } => {

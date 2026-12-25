@@ -3243,6 +3243,59 @@ mod tests {
         assert!(untagged.up_to_first_changed(&doc).is_none());
     }
 
+    /// A feature copier needs Align's motion, but Delete Face must see the same body before
+    /// the round whether the prefix was built here or adopted without motion records.
+    #[test]
+    fn align_before_a_delete_face_keeps_the_same_healing_history_after_adoption() {
+        let kind = |v| serde_json::from_value::<FeatureKind>(v).unwrap();
+        let mut doc = Document::new("Align before Delete Face");
+        let block = kind(json!({"type": "box", "corner": [0, 0, 0], "length": "20", "width": "20", "height": "20", "operation": "new_body"}));
+        let base = doc.add_feature(block, None).unwrap();
+        doc.feature_mut(base).unwrap().body_names = vec!["Block".into()];
+        let fillet = kind(json!({"type": "fillet", "edges": [[10, 0, 20]], "radius": "2", "tangent_chain": false, "turn": "auto"}));
+        let round = doc.add_feature(fillet, None).unwrap();
+        let mut moved_doc = doc.clone();
+        moved_doc.add_feature(kind(json!({"type": "move", "bodies": ["Block"], "translate": ["0", "6", "0"]})), None).unwrap();
+        doc.add_feature(kind(json!({"type": "align", "bodies": ["Block"], "from": [0, 0, 0], "to": [0, 6, 0]})), None).unwrap();
+
+        // The R2 axis is now at y = 2 + 6, z = 18. Pick the middle of the quarter circle.
+        let pick = Vec3::new(10.0, 8.0 - std::f64::consts::SQRT_2, 18.0 + std::f64::consts::SQRT_2);
+        let before_round = |doc: &Document, model: &Model| {
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+            let state = model.state();
+            let block = state.body("Block").unwrap();
+            let face = crate::appearance::face_index_at(block, pick).unwrap();
+            assert_eq!(crate::persistent_name::made_by(&crate::naming::face_names(block)[face]), Some(round));
+            let history = ReplayHistory { doc, results: &model.results, empty: &model.empty };
+            earlier_bodies(&history, &state, block)[face].clone()
+        };
+        let mut moved = Model::new();
+        moved.evaluate(&moved_doc);
+        assert!(before_round(&moved_doc, &moved).is_none(), "an in-place Move still cuts off history");
+
+        let mut fresh = Model::new();
+        fresh.evaluate(&doc);
+        let saved = fresh.saved(&doc).unwrap();
+        assert!(saved.records.get("move_records").is_none());
+        let mut adopted = Model::adopt(&doc, &saved).unwrap();
+        assert!(adopted.state().moved.is_empty());
+        let original = &fresh.result(base).unwrap().state.body("Block").unwrap().body;
+        for model in [&fresh, &adopted] {
+            let (at, body) = before_round(&doc, model).expect("the round retains its pre-fillet box");
+            assert_eq!(at, doc.feature_index(round).unwrap());
+            assert!(body.same_content(original));
+        }
+
+        doc.add_feature(FeatureKind::DeleteFace { faces: vec![crate::FacePick(pick)], body: None, heal: true, grow: false }, None).unwrap();
+        for model in [&mut fresh, &mut adopted] {
+            model.evaluate(&doc);
+            assert_eq!(model.last_recomputed, 1, "only Delete Face");
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+            let volume = model.state().body("Block").unwrap().body.volume_at(1e-6).unwrap();
+            assert!((volume - 8000.0).abs() < 1e-6, "the healed 20 mm cube has volume {volume}");
+        }
+    }
+
     /// A Delete Face's saved result names the offset family, the family whose number its heals
     /// raise. One saved before it did (0.62.0 and earlier: Delete Face ran no routed operation, so
     /// its tag named no offset number and no raise of it ever made the result again) is evaluated

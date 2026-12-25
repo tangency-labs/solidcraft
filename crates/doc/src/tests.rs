@@ -2257,6 +2257,41 @@ fn boxed(doc: &mut Document, component: u64, name: &str, x: f64, body_names: &[&
 }
 
 #[test]
+fn align_before_a_feature_mirror_omits_only_exact_identity_align_records() {
+    let mut doc = Document::new("Identity Align");
+    let seed = boxed(&mut doc, 0, "Box", 10.0, &["A"]);
+    let align = |dy: f64| serde_json::json!({"type": "align", "bodies": ["A"], "from": [0, 0, 0], "to": [0, dy, 0]});
+    add_in(&mut doc, 0, "Already there", align(0.0));
+    let id = doc.find_feature("Already there").unwrap().id;
+    // Keep Move after Align so its own fingerprint change cannot invalidate Align.
+    add_in(&mut doc, 0, "Move", serde_json::json!({"type": "move", "bodies": ["A"], "translate": ["0", "0", "0"]}));
+    let moved = doc.find_feature("Move").unwrap().id;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    no_errors(&model);
+    let before = model.result(id).unwrap().fingerprint();
+    add_in(&mut doc, 0, "Mirror", serde_json::json!({"type": "mirror", "features": [seed], "plane": {"type": "origin", "name": "YZ"}}));
+    model.evaluate(&doc);
+    no_errors(&model);
+    assert_ne!(model.result(id).unwrap().fingerprint(), before);
+    let saved = model.saved(&doc).unwrap();
+    assert_eq!(saved.records["move_records"], 2);
+    let adopted = Model::adopt(&doc, &saved).unwrap();
+    for state in [model.state(), adopted.state()] {
+        assert!(!state.moved.contains_key(&id));
+        assert_eq!(state.moved[&moved].motion, IDENTITY);
+    }
+
+    // Below the tolerance of is_identity, but still a real translation.
+    let dy = 1e-13;
+    add_in(&mut doc, 0, "Nudge", align(dy));
+    model.evaluate(&doc);
+    no_errors(&model);
+    let nudge = doc.find_feature("Nudge").unwrap().id;
+    assert_eq!(apply_point(&model.state().moved[&nudge].motion, Vec3::ZERO), Vec3::new(0.0, dy, 0.0));
+}
+
+#[test]
 fn align_before_a_body_mirror_records_only_resolved_bodies_and_needs_no_saved_records() {
     let mut doc = Document::new("Align by feature");
     let seed = boxed(&mut doc, 0, "Box", 10.0, &["A"]);

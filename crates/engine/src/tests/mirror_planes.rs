@@ -1322,6 +1322,32 @@ fn a_nested_mirror_after_a_seed_move_saved_by_0_65_0_says_it_came_out_differentl
     assert!((rebuilt[0] - 10.0).abs() < 1e-6 && (rebuilt[1] - 30.0).abs() < 1e-6, "after Undo, outer copies sit at [10, 30]: {rebuilt:?}");
 }
 
+/// The two plates from #39643 share a Move. Aligning just Top to its current position
+/// leaves the bore at 20 - 50 = -30 in both, so both copies belong at +30.
+#[test]
+fn align_before_a_mirror_on_one_plate_keeps_the_shared_move_when_already_aligned() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 10, "body_name": "Top"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, -10], "length": 100, "width": 40, "height": 10, "body_name": "Bottom", "operation": "new_body"}),
+    );
+    run(&mut s, "solid.box", json!({"corner": [0, 200, 0], "length": 20, "width": 20, "height": 10, "body_name": "Third", "operation": "new_body"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 20, "name": "Through"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Top", "Bottom"], "translate": [-50, 0, 0]}));
+    run(&mut s, "solid.align", json!({"bodies": ["Top"], "from": [0, 0, 0], "to": [0, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Through"], "plane": "YZ"}));
+    for body in ["Top", "Bottom"] {
+        let report = run(&mut s, "inspect.holes", json!({"body": body}));
+        let holes = report["holes"].as_array().unwrap();
+        assert_eq!(holes.len(), 2, "{report}");
+        for x in [-30.0, 30.0] {
+            assert!(holes.iter().any(|h| (h["center"][0].as_f64().unwrap() - x).abs() < 1e-6), "{report}");
+        }
+    }
+}
+
 /// #39643: an untargeted hole or cut carries its Pattern and Mirror copies by the body it
 /// actually cut, even when a second untouched body in the design was not moved.
 #[test]
