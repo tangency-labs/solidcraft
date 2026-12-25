@@ -1033,7 +1033,11 @@ impl FilletBrep {
                 Ok(traced) if traced.curve_3d.as_ref().is_some_and(doubles_back) => {
                     let surfaces = [fillet_surface1, fillet_surface2];
                     let ends = [start_fv, end_fv];
-                    let line = self.line_on_both_fillets(k, ends, surfaces, approx_tol)?;
+                    let line = match self.line_on_both_fillets(k, ends, surfaces, approx_tol) {
+                        // (a step the proof cannot take is no line, as the trace was the edge)
+                        Err(SolidError::Unported { .. }) => None,
+                        line => line?,
+                    };
                     Ok(line.unwrap_or(traced))
                 }
                 traced => traced,
