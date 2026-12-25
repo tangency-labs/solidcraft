@@ -264,7 +264,7 @@ fn copy_carried_attributes(
 
 /// Clones a propagating attribute for placement in a destination B-rep without downgrading
 /// reference behaviors to [`Behavior::Copy`] on `Long`, `Vector3d`, and `Color` attributes.
-fn clone_propagated(a: &Attribute) -> Attribute {
+pub(super) fn clone_propagated(a: &Attribute) -> Attribute {
     if a.behavior().is_reference() {
         let id = a.attribute_id();
         let behavior = a.behavior();
@@ -466,7 +466,7 @@ fn propagate_inner_edge_and_vertex_attributes(
 }
 
 /// The midpoint of `e`'s two end vertices in `b`, when both exist.
-fn edge_mid_point(b: &Brep, e: EdgeId) -> crate::Result<Option<Vec3>> {
+pub(super) fn edge_mid_point(b: &Brep, e: EdgeId) -> crate::Result<Option<Vec3>> {
     let Some(v0) = edge::start_vertex(b, e)? else {
         return Ok(None);
     };
@@ -509,7 +509,7 @@ fn clear_offset_roles(b: &mut Brep) -> crate::Result<()> {
 
 /// The frame on the plane of face `f` of `b`, its normal the plane's: `None` for a face that is
 /// not planar.
-fn frame_of(b: &Brep, f: FaceId) -> crate::Result<Option<Frame>> {
+pub(super) fn frame_of(b: &Brep, f: FaceId) -> crate::Result<Option<Frame>> {
     let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
         return Ok(None);
     };
@@ -540,13 +540,13 @@ fn frame_of(b: &Brep, f: FaceId) -> crate::Result<Option<Frame>> {
 }
 
 /// Points of a frame in 3D.
-struct Place<'a> {
-    frame: &'a Frame,
+pub(super) struct Place<'a> {
+    pub(super) frame: &'a Frame,
 }
 
 impl Place<'_> {
     /// The point at `p` in the frame's plane, `level` along its normal.
-    fn at(&self, p: Point2, level: f64) -> Vec3 {
+    pub(super) fn at(&self, p: Point2, level: f64) -> Vec3 {
         let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
         let (o, x, y) = (
             v(self.frame.origin),
@@ -557,7 +557,7 @@ impl Place<'_> {
     }
 
     /// The 2D coordinates of `p` projected onto the frame's plane.
-    fn project(&self, p: Vec3) -> Point2 {
+    pub(super) fn project(&self, p: Vec3) -> Point2 {
         let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
         let d = p - v(self.frame.origin);
         Point2::new(d.dot(v(self.frame.x_axis)), d.dot(v(self.frame.y_axis)))
@@ -576,7 +576,12 @@ fn centre(lp: &Loop2) -> Point2 {
 }
 
 /// The one face of `b` that `p` lies on, inside its boundary, when exactly one does.
-fn only_face(k: &Kernel, b: &mut Brep, p: Vec3, tol: f64) -> crate::Result<Option<FaceId>> {
+pub(super) fn only_face(
+    k: &Kernel,
+    b: &mut Brep,
+    p: Vec3,
+    tol: f64,
+) -> crate::Result<Option<FaceId>> {
     let mut found = None;
     for f in b.face_list().to_vec() {
         let mut pc = PointClassification::new(zone_tol3d(k, tol));
