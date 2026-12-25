@@ -274,7 +274,7 @@ fn a_known_process_is_used_as_given() {
     // 30.1 - 29.65; the triangle's half width over sqrt 6.
     let m = &r["measures"][0]["prediction"];
     near(&m["mean"]["lower"], 0.45);
-    near(&m["std_dev"], (0.02_f64.powi(2) + 0.15_f64.powi(2) / 6.0).sqrt());
+    near(&m["std_dev"], (0.02_f64 * 0.02 + 0.15 * 0.15 / 6.0).sqrt());
     assert_eq!(m["all_normal"], false);
 
     // 30.1 - 29.6 = 0.5, moved in full by 0.4 to either side.
