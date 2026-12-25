@@ -205,7 +205,7 @@ fn thinned(
     tol: f64,
     size: f64,
 ) -> Result<Option<Vec<TcPt>>> {
-    let mut along = Vec::with_capacity(rc.len());
+    let mut along = Vec::new();
     let mut length = 0.0;
     for (i, p) in rc.iter().enumerate() {
         if let Some(prev) = i.checked_sub(1).and_then(|j| rc.get(j)) {
