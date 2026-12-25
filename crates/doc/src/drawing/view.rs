@@ -1302,8 +1302,8 @@ impl Drawing {
     }
 
     /// The view `object` sits on, which a move of the view takes it along with: a dimension's, a
-    /// balloon's, a centre mark's, line's or circle's, a GD&T frame's or datum feature's, a note's or
-    /// placed symbol's anchored to a view, and a view's sketch. None for a view and for what is placed
+    /// balloon's, a centre mark's, line's or circle's, a GD&T frame's or datum feature's, a weld
+    /// symbol's, a note's or placed symbol's anchored to a view, and a view's sketch. None for a view and for what is placed
     /// on the sheet.
     pub fn view_under(&self, object: u64) -> Option<u64> {
         self.dimension(object)
@@ -1314,6 +1314,7 @@ impl Drawing {
             .or_else(|| self.centre_circle(object).map(|c| c.view))
             .or_else(|| self.feature_frame(object).map(|f| f.view))
             .or_else(|| self.datum_feature(object).map(|f| f.view))
+            .or_else(|| self.weld_annotation(object).map(|w| w.view))
             .or_else(|| self.notes.by_id(object).and_then(|n| n.anchor.view()))
             .or_else(|| self.placed_symbols.by_id(object).and_then(|p| p.anchor.view()))
             .or_else(|| self.sketches.iter().find(|sketch| sketch.id == object).and_then(|sketch| sketch.owner.view()))
