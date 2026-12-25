@@ -527,9 +527,70 @@ pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &
     crossing_notes(ss, selection, &format!("`{}` {verb}", feature.name))
 }
 
-/// [`crossing_loop_notes`] for a section worked out before there is a feature.
-pub fn crossing_section_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<String> {
-    crossing_notes(ss, selection, "the section takes")
+/// [`crossing_loop_notes`] for a section worked out before there is a feature: what to check about
+/// the section that `selection` makes of the profiles `made_of` (by index). Two notes more are
+/// about splines: one that crosses itself, and one the outline only follows closely.
+pub fn crossing_section_notes(ss: &SolvedSketch, selection: &ProfileSel, made_of: &[usize]) -> Vec<String> {
+    let mut notes = crossing_notes(ss, selection, "the section takes");
+    notes.extend(
+        own_crossings(ss, made_of).iter().map(|id| format!("`{id}` crosses or touches itself, so the section may not be all that it closes")),
+    );
+    notes.extend(
+        sampled_splines(ss, made_of)
+            .iter()
+            .map(|id| format!("the outline follows `{id}` in short straight pieces, so the figures are close to the curve's, not exact")),
+    );
+    notes
+}
+
+/// The curves of `ss` by id.
+fn curves_by_id(ss: &SolvedSketch) -> std::collections::HashMap<&str, usize> {
+    ss.sketch.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect()
+}
+
+/// Whether curve `ci` of `ss` is a spline.
+fn is_spline(ss: &SolvedSketch, ci: usize) -> bool {
+    ss.sketch.curves.get(ci).is_some_and(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. }))
+}
+
+/// The ids of the curves `curves` (by index) of `ss`.
+fn curve_ids(ss: &SolvedSketch, curves: BTreeSet<usize>) -> Vec<String> {
+    curves.into_iter().filter_map(|ci| ss.sketch.curves.get(ci)).map(|c| c.id.clone()).collect()
+}
+
+/// The splines round the profiles `made_of` (by index) of `ss` that cross or touch themselves
+/// ([`cad_geom::bezier::curve_meets_itself`]). [`solidcraft_sketch::crossing_loops`] asks lines
+/// and arcs only.
+pub(crate) fn own_crossings(ss: &SolvedSketch, made_of: &[usize]) -> Vec<String> {
+    let by_id = curves_by_id(ss);
+    let profiles = made_of.iter().filter_map(|i| ss.profiles.get(*i));
+    let mut curves: BTreeSet<usize> = profiles.flat_map(|p| p.curve_ids()).filter_map(|id| by_id.get(id.as_str()).copied()).collect();
+    curves.retain(|&ci| is_spline(ss, ci) && ss.sketch.exact_segs(ci).is_some_and(|segs| cad_geom::bezier::curve_meets_itself(&segs)));
+    curve_ids(ss, curves)
+}
+
+/// The splines round those of the profiles `made_of` (by index) of `ss` whose outline has straight
+/// pieces that none of its curves has. The profile search looks for crossings on short chords of a
+/// spline and puts the curve itself back afterwards; the chords stay where one span of a spline
+/// crosses itself, and for a spline with no exact pieces ([`solidcraft_sketch::Sketch::exact_segs`]).
+fn sampled_splines(ss: &SolvedSketch, made_of: &[usize]) -> Vec<String> {
+    let by_id = curves_by_id(ss);
+    let ends = |s: &Seg2| if let Seg2::Line { a, b } = *s { Some((a, b)) } else { None };
+    let pieces = |ci: usize| ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.line_or_arc_seg(ci).into_iter().collect());
+    let mut sampled = BTreeSet::new();
+    for profile in made_of.iter().filter_map(|i| ss.profiles.get(*i)) {
+        let curves: BTreeSet<usize> = profile.curve_ids().iter().filter_map(|id| by_id.get(id.as_str()).copied()).collect();
+        if !curves.iter().any(|&ci| is_spline(ss, ci)) {
+            continue;
+        }
+        let straight: Vec<(Vec2, Vec2)> = curves.iter().flat_map(|&ci| pieces(ci)).filter_map(|s| ends(&s)).collect();
+        let drawn =
+            |p: Vec2| straight.iter().any(|&(a, b)| cad_geom::polyline::point_segment_distance(p, a, b) <= solidcraft_sketch::ENDPOINT_JOIN_TOL);
+        if profile.region.loops().flat_map(|l| &l.segs).any(|s| ends(s).is_some() && !drawn(s.point_at(0.5))) {
+            sampled.extend(curves.into_iter().filter(|&ci| is_spline(ss, ci)));
+        }
+    }
+    curve_ids(ss, sampled)
 }
 
 /// That the outline `crossing` of `ss` crosses itself, and which of its curves do.

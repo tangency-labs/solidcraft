@@ -119,7 +119,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ProfilePropertiesResult>)
         .params(concat!(
         profile_doc!(),
-        "; or profile_sketch: a sketch (id or name) whose closed profile is the section, in place of profile, read as frame.member reads it with no path, member or body needed yet; profiles?: picks as solid.extrude takes them (default: its material, nested loops alternating, so two circles make a tube); exact_regions?: bool; density?: kg/m³ (adds mass_per_m, kg/m). Returns area (mm²), centroid [x,y] (mm, from the bounding box centre of a built-in profile or from the sketch's origin), ixx = ∫y² dA, iyy = ∫x² dA and ixy = ∫xy dA (mm⁴, about axes through the centroid parallel to the profile's or the sketch's x and y), width, height; for a built-in profile also profile (every default filled in); for a sketch profile_sketch, profiles (the indices of the profiles it is made of), axes {centroid, x_axis, y_axis} (those axes in world coordinates) and a warning when its outline crosses itself. A sketch whose material is several separate pieces is refused with the `profiles` that picks each"
+        "; or profile_sketch: a sketch (id or name) whose closed profile is the section, in place of profile, read as frame.member reads it with no path, member or body needed yet; profiles?: picks as solid.extrude takes them (default: its material, nested loops alternating, so two circles make a tube); exact_regions?: bool; density?: kg/m³ (adds mass_per_m, kg/m). Returns area (mm²), centroid [x,y] (mm, from the bounding box centre of a built-in profile or from the sketch's origin), ixx = ∫y² dA, iyy = ∫x² dA and ixy = ∫xy dA (mm⁴, about axes through the centroid parallel to the profile's or the sketch's x and y), width, height; for a built-in profile also profile (every default filled in); for a sketch profile_sketch, profiles (the indices of the profiles it is made of), axes {centroid, x_axis, y_axis} (those axes in world coordinates) and a warning when its outline crosses itself or follows a spline only closely. A sketch whose material is several separate pieces is refused with the `profiles` that picks each"
     )),
     CommandSpec::new("frame.profile.insert", "Insert Profile", crate::checked!("frame.profile.insert", insert))
         .icon("import")
@@ -350,7 +350,7 @@ fn sketch_section(s: &Session, cmd: &str, p: &Value, v: &Value, density: Option<
     if found.area <= 0.0 {
         return Err(bad(cmd, "the section has no area that can be worked out"));
     }
-    let warning = st.sketch(id).map(|ss| solidcraft_doc::crossing_section_notes(ss, &picked).join("; ")).filter(|w| !w.is_empty());
+    let warning = st.sketch(id).map(|ss| solidcraft_doc::crossing_section_notes(ss, &picked, &profiles).join("; ")).filter(|w| !w.is_empty());
     let world = s.world_state()?;
     let plane = world.sketch(id).or_else(|| st.sketch(id)).map(|ss| ss.plane).ok_or_else(|| bad(cmd, format!("no sketch `{id}`")))?;
     let axes = SectionAxes { centroid: plane.to_world(found.centroid.into()).into(), x_axis: plane.x.into(), y_axis: plane.y.into() };

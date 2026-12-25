@@ -3410,8 +3410,12 @@ fn separate_pieces(ss: &SolvedSketch, pieces: &[Region2]) -> DocError {
         0 => String::new(),
         n => format!(", or one of {n} more that sketch.inspect lists"),
     };
-    let crossing: Vec<String> =
-        solidcraft_sketch::crossing_loops(&ss.sketch).iter().map(|l| format!("{}: ", crate::profile_refs::crossing_outline(ss, l))).collect();
+    let all: Vec<usize> = pieces.iter().flat_map(|piece| profiles_of(ss, piece)).collect();
+    let crossing: Vec<String> = solidcraft_sketch::crossing_loops(&ss.sketch)
+        .iter()
+        .map(|l| format!("{}: ", crate::profile_refs::crossing_outline(ss, l)))
+        .chain(crate::profile_refs::own_crossings(ss, &all).iter().map(|id| format!("`{id}` crosses or touches itself: ")))
+        .collect();
     DocError::Invalid(format!(
         "{}the profile of `{}` is {} separate pieces, and a section is one; pick it with `profiles`: {}{more}",
         crossing.concat(),

@@ -899,7 +899,9 @@ given larger than the room for it.
     them.
   - A sketch of several separate pieces is refused with the `profiles` that picks each, its area and
     its centroid; one with no closed profile, with where it is open. An outline that crosses itself
-    is named, with the curves that cross.
+    is named, with the curves that cross. Where a spline crosses itself within one of its spans, or
+    has weights that no conic has, the outline follows it in short straight pieces, and `warning`
+    says so.
 - `frame.profile.insert` `{profile, at?, anchor?, angle?, fixed?, sketch?}`: draws the profile into
   the sketch being edited, its `anchor` point (`center`, `centroid`, or a corner or edge middle of
   the bounding box such as `bottom_left`) on `at`, turned by `angle` radians. The curves are locked

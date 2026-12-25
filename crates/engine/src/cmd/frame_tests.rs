@@ -276,6 +276,40 @@ fn a_sketch_section_of_several_pieces_names_the_picks() {
     assert!(member.contains("2 separate pieces") && member.contains("50 mm² around (42.5, 0)"), "{member}");
 }
 
+/// A spline that crosses itself. A figure eight has two lobes, each picked by what the refusal
+/// names and each exact: it crosses between two of its spans. The cubic x = 5 (s³ − 3s), y = 5 s²
+/// crosses within one span, at (0, 15) for s = ±√3, and closes the loop between: ∮ x dy = 50 ∫ (s⁴ −
+/// 3 s²) ds is 120√3 mm². The profile search follows that one in short straight pieces, which the
+/// answer says. A drop, a spline that ends at its own start, has nothing to say.
+#[test]
+fn a_spline_that_crosses_itself_is_named() {
+    let fit = |points: Value| ("sketch.spline.fit_point", json!({ "points": points }));
+    let control = |points: Value| ("sketch.spline.control_point", json!({ "points": points }));
+    let ask = json!({"profile_sketch": "Stock"});
+    let mut s = Session::default();
+    draw_section(&mut s, "Stock", &json!("XY"), &[fit(json!([[0, 0], [10, 8], [20, 0], [10, -8], [0, 0], [-10, 8], [-20, 0], [-10, -8], [0, 0]]))]);
+    let refused = s.execute("frame.profile.properties", &ask).unwrap_err().to_string();
+    assert!(refused.contains("`s1` crosses or touches itself: the profile of `Stock` is 2 separate pieces"), "{refused}");
+    let lobes = [0, 1].map(|i| run(&mut s, "frame.profile.properties", json!({"profile_sketch": "Stock", "profiles": [i]})));
+    assert!(rel(f(&lobes[0]["area"]), f(&lobes[1]["area"])) < 1e-9, "{lobes:?}");
+    for lobe in &lobes {
+        let warning = lobe["warning"].as_str().unwrap();
+        assert!(warning.contains("`s1` crosses or touches itself") && !warning.contains("straight pieces"), "{warning}");
+    }
+
+    let mut s = Session::default();
+    draw_section(&mut s, "Stock", &json!("XY"), &[control(json!([[-90, 45], [150, -15], [-150, -15], [90, 45]]))]);
+    let r = run(&mut s, "frame.profile.properties", ask.clone());
+    assert!(rel(f(&r["area"]), 120.0 * 3.0_f64.sqrt()) < 1e-3, "{r}");
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("`s1` crosses or touches itself") && warning.contains("follows `s1` in short straight pieces"), "{warning}");
+
+    let mut s = Session::default();
+    draw_section(&mut s, "Stock", &json!("XY"), &[control(json!([[0, 0], [20, 40], [-20, 40], [0, 0]]))]);
+    let r = run(&mut s, "frame.profile.properties", ask);
+    assert!(f(&r["area"]) > 0.0 && r.get("warning").is_none(), "{r}");
+}
+
 /// A sketch with no section says why: where it is open, or which of its curves cross.
 #[test]
 fn a_sketch_with_no_section_says_why() {

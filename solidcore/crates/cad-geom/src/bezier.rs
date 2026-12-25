@@ -11,7 +11,7 @@
 
 use std::ops::{Add, AddAssign, Mul, Sub};
 
-use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Vec3};
+use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Seg2, Vec2, Vec3};
 
 /// A homogeneous control point `(x·w, y·w, z·w, w)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -210,6 +210,51 @@ pub fn chain_meets_itself(chain: &[Vec<HPoint>], closed: bool) -> bool {
             .collect();
     }
     true
+}
+
+/// Whether the plane curve made of the pieces `segs`, end to end, crosses or touches itself, by
+/// [`chain_meets_itself`]. Where it ends at its own start it is closed, at whatever angle, and does
+/// not count as touching itself there. An arc has no Bézier of its own here, so a curve with one
+/// answers `true`, as one that cannot be shown to stay clear of itself does.
+#[must_use]
+pub fn curve_meets_itself(segs: &[Seg2]) -> bool {
+    /// How much of its first piece a closed curve is asked again without: its two ends are then
+    /// apart, so a sharp corner between them is not taken for a meeting.
+    const SEAM: f64 = 0.01;
+    let flat = |p: Vec2, w: f64| HPoint {
+        x: p.x * w,
+        y: p.y * w,
+        z: 0.0,
+        w,
+    };
+    let mut chain: Vec<Vec<HPoint>> = segs
+        .iter()
+        .map(|s| match *s {
+            Seg2::Line { a, b } => vec![flat(a, 1.0), flat(b, 1.0)],
+            Seg2::Arc { .. } => Vec::new(),
+            Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].map(|p| flat(p, 1.0)).to_vec(),
+            Seg2::Conic { a, apex, b, w } => vec![flat(a, 1.0), flat(apex, w), flat(b, 1.0)],
+            Seg2::Bezier { n, ref p } => {
+                let count = usize::from(n) + 1;
+                p.iter().take(count).map(|q| flat(*q, 1.0)).collect()
+            }
+        })
+        .collect();
+    let ends = |chain: &[Vec<HPoint>]| Some((*chain.first()?.first()?, *chain.last()?.last()?));
+    let closed = ends(&chain).is_some_and(|(a, b)| {
+        let size = 1.0 + a.x.abs().max(a.y.abs());
+        (a.x - b.x).abs().max((a.y - b.y).abs()) <= 1e-6 * size
+    });
+    if !chain_meets_itself(&chain, closed) {
+        return false;
+    }
+    match chain.first_mut() {
+        Some(first) if closed => {
+            *first = split(first, SEAM).1;
+            chain_meets_itself(&chain, false)
+        }
+        _ => true,
+    }
 }
 
 /// What [`chain_meets_itself`] asks of one piece.
@@ -563,6 +608,48 @@ mod tests {
         };
         assert!(!chain_meets_itself(&sides([0, 1, 2, 3, 0]), true));
         assert!(chain_meets_itself(&sides([0, 2, 1, 3, 0]), true));
+    }
+
+    /// The looped cubic of the test above and a figure eight of two cubics cross themselves. A
+    /// drop, one cubic that ends at its own start with a corner of 53° there, only closes, and so
+    /// does an ellipse.
+    #[test]
+    fn a_curve_that_ends_at_its_own_start_does_not_meet_itself_there() {
+        let cubic = |p: [(f64, f64); 4]| {
+            let [p0, p1, p2, p3] = p.map(|(x, y)| Vec2::new(x, y));
+            Seg2::Cubic { p0, p1, p2, p3 }
+        };
+        assert!(curve_meets_itself(&[cubic([
+            (-90.0, 45.0),
+            (150.0, -15.0),
+            (-150.0, -15.0),
+            (90.0, 45.0)
+        ])]));
+        assert!(curve_meets_itself(&[
+            cubic([(-10.0, 0.0), (-10.0, 20.0), (10.0, -20.0), (10.0, 0.0)]),
+            cubic([(10.0, 0.0), (10.0, 20.0), (-10.0, -20.0), (-10.0, 0.0)]),
+        ]));
+        assert!(!curve_meets_itself(&[cubic([
+            (0.0, 0.0),
+            (20.0, 40.0),
+            (-20.0, 40.0),
+            (0.0, 0.0)
+        ])]));
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let quarter = |a: Vec2, b: Vec2| Seg2::Conic {
+            a,
+            apex: a + b,
+            b,
+            w,
+        };
+        let (x, y) = (Vec2::new(7.0, 0.0), Vec2::new(0.0, 3.0));
+        let ellipse = [
+            quarter(x, y),
+            quarter(y, -x),
+            quarter(-x, -y),
+            quarter(-y, x),
+        ];
+        assert!(!curve_meets_itself(&ellipse));
     }
 
     fn spans() -> Vec<SpaceBezier> {

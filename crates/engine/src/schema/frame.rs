@@ -465,7 +465,9 @@ pub struct SketchSection {
     pub axes: SectionAxes,
     #[serde(flatten)]
     pub figures: SectionFigures,
-    /// What to check: an outline that crosses itself, whose every region was taken.
+    /// What to check: an outline that crosses itself, whose every region was taken; a spline that
+    /// crosses itself; or an outline that follows a spline in short straight pieces, so that the
+    /// figures are close and not exact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
