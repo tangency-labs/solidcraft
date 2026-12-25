@@ -2184,6 +2184,7 @@ mod tests {
             copy_overwrite: false,
             separate: true,
             app: AppMode::default(),
+            flat_faces: 0,
         };
         let mut input = SelInput::new("Bodies", BODIES, true);
         input.items = vec![Sel::Body { name: "Housing".into() }, Sel::Body { name: "Lid".into() }];
