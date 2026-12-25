@@ -48,6 +48,12 @@ pub enum StudyProcessInput {
         #[serde(default)]
         #[schemars(schema_with = "super::tolerance_stack::sigma_schema")]
         sigma_level: Option<f64>,
+        /// The mean may drift over time by this share of half the limits' width to each side, 0 to 1.
+        /// The rest of that width is left to the spread; a given `sigma` stays. Default: 0. A
+        /// drifting mean is evaluated at its worst and cannot be simulated.
+        #[serde(default)]
+        #[schemars(range(min = 0.0, max = 1.0))]
+        shift_share: Option<f64>,
     },
     /// Never outside two ends, as after sorting.
     Bounded {
@@ -148,6 +154,11 @@ pub struct ToleranceStudyParams {
     /// variables are independent.
     #[serde(default)]
     pub shared_effects: Vec<StudySharedEffectInput>,
+    /// Adds a `planning` range to each closing dimension with a spread: `range_sigmas` standard
+    /// deviations times this factor. It changes no failure rate. Default: none.
+    #[serde(default)]
+    #[schemars(range(min = 1.0, max = 10.0))]
+    pub planning_factor: Option<f64>,
 }
 
 /// One of a dimension's two limits.
@@ -236,6 +247,9 @@ pub struct StudyProcessReport {
     pub kind: StudyProcessKind,
     /// Mean size in mm.
     pub mean: f64,
+    /// How far the mean may drift from there to each side, in mm. Absent when it does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift: Option<f64>,
     /// Standard deviation in mm.
     pub sigma: f64,
     /// Smallest size made, in mm. Absent for a normal process, which has no ends.
@@ -274,11 +288,14 @@ pub struct StudyFailures {
 /// How a closing dimension spreads, its variables independent of each other but for `shared_effects`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudySpreadReport {
-    /// Lowest mean in mm. Below `mean_max` only when `limits_only` names variables: each may sit
-    /// anywhere in its limits.
+    /// Lowest mean in mm. Below `mean_max` only when `limits_only` names variables, which may sit
+    /// anywhere in their limits, or means drift.
     pub mean_min: f64,
     /// Highest mean in mm.
     pub mean_max: f64,
+    /// How much of the mean's range comes from drift, in mm to each side. Absent when no mean drifts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift: Option<f64>,
     /// Standard deviation in mm of the variables with a process.
     pub sigma: f64,
     /// How many standard deviations `min` and `max` are beyond the mean.
@@ -294,10 +311,24 @@ pub struct StudySpreadReport {
     pub limits_only: Vec<String>,
     /// What each variable with a process adds to the variance, in the equation's order.
     pub variance_shares: Vec<StudyVarianceShare>,
-    /// Expected failures; with `limits_only` variables the most there can be. Absent without a
+    /// Expected failures; with `limits_only` variables or drift the most there can be. Absent without a
     /// requirement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failures: Option<StudyFailures>,
+}
+
+/// A range to plan with: the statistical range widened by a factor from experience. It says nothing
+/// about how often anything happens.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyPlanningReport {
+    /// The factor used.
+    pub factor: f64,
+    /// `factor` times `range_sigmas` standard deviations, in mm to each side.
+    pub allowance: f64,
+    /// `mean_min` less the allowance, in mm.
+    pub min: f64,
+    /// `mean_max` plus the allowance, in mm.
+    pub max: f64,
 }
 
 /// One evaluated closing dimension.
@@ -324,6 +355,9 @@ pub struct StudyClosingReport {
     /// How it spreads in production. Absent when none of its variables has a process.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spread: Option<StudySpreadReport>,
+    /// Absent without `planning_factor` or `spread`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planning: Option<StudyPlanningReport>,
 }
 
 /// `tolerance.study.evaluate`'s reply.

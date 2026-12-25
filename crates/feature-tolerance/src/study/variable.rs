@@ -14,12 +14,16 @@ pub struct Variable {
     pub limits: Limits,
     /// How its production spreads. [`Variable::new`] leaves it at [`Process::LimitsOnly`].
     pub process: Process,
+    /// The share of the limits' half width, 0 to 1, by which the mean of a normal process may drift
+    /// to each side. The rest is left to the spread around it, unless that was measured.
+    /// [`Variable::new`] leaves it at 0.
+    pub shift_share: f64,
 }
 
 impl Variable {
     #[must_use]
     pub fn new(name: impl Into<String>, nominal: f64, limits: Limits) -> Self {
-        Self { name: name.into(), nominal, limits, process: Process::LimitsOnly }
+        Self { name: name.into(), nominal, limits, process: Process::LimitsOnly, shift_share: 0.0 }
     }
 
     /// The dimension's size at one of its limits.

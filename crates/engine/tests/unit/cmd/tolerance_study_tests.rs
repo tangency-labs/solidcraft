@@ -235,3 +235,54 @@ fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
     p["shared_effects"] = json!([{"variables": ["Housing", "Insert"], "corelation": 0.5}]);
     assert!(refusal(&p).contains("corelation"));
 }
+
+/// Half widths of 0.3 and 0.4 at three sigma (#36609): 0.5, 0.6 and 0.7 mm to each side of 0.4 for shift
+/// shares of 0, 0.5 and 1.
+#[test]
+fn a_shift_share_moves_the_range_towards_the_worst_case() {
+    for (share, half) in [(0.0, 0.5), (0.5, 0.6), (1.0, 0.7)] {
+        let mut p = gap(0.3, 0.4, json!({"min": 0, "max": 1}));
+        for i in 0..2 {
+            p["variables"][i]["process"] = json!({"kind": "normal", "shift_share": share});
+        }
+        let r = run(&p);
+        let d = &r["closing_dimensions"][0];
+        near(&d["spread"]["min"], 0.4 - half);
+        near(&d["spread"]["max"], 0.4 + half);
+        near(&d["min"], -0.3);
+        if share == 0.0 {
+            assert!(d["spread"].get("drift").is_none() && r["processes"][0].get("drift").is_none(), "{r:#}");
+        } else {
+            near(&d["spread"]["drift"], 0.7 * share);
+            near(&r["processes"][0]["drift"], 0.3 * share);
+        }
+        p["variables"][1]["process"]["shift_share"] = json!(1.5);
+        assert_eq!(refusal(&p), "variables[1] (`Insert`): `process`: `shift_share` must be from 0 to 1");
+    }
+    let mut p = gap(0.3, 0.4, json!({"min": 0}));
+    p["variables"][0]["process"] = json!({"kind": "bounded", "shift_share": 0.5});
+    assert!(refusal(&p).contains("shift_share"));
+}
+
+/// 0.5 mm widened by 1.5 is 0.75 mm. Nothing else in the reply changes.
+#[test]
+fn a_planning_factor_adds_an_allowance_and_changes_no_failure_rate() {
+    let mut p = gap(0.3, 0.4, json!({"min": 0, "max": 1}));
+    p["planning_factor"] = json!(1.5);
+    assert!(run(&p)["closing_dimensions"][0].get("planning").is_none(), "nothing says how the parts spread");
+    for i in 0..2 {
+        p["variables"][i]["process"] = json!({"kind": "normal"});
+    }
+    let mut planned = run(&p);
+    let planning = planned["closing_dimensions"][0].as_object_mut().unwrap().remove("planning").unwrap();
+    near(&planning["factor"], 1.5);
+    near(&planning["allowance"], 0.75);
+    near(&planning["min"], -0.35);
+    near(&planning["max"], 1.15);
+    p.as_object_mut().unwrap().remove("planning_factor");
+    assert_eq!(planned, run(&p));
+    for factor in [0.5, 11.0] {
+        p["planning_factor"] = json!(factor);
+        assert_eq!(refusal(&p), "`planning_factor` must be from 1 to 10");
+    }
+}

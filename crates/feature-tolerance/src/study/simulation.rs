@@ -63,6 +63,8 @@ pub enum SimulationRefusal {
     NothingToJudge,
     #[error("{}: only its limits are known, so no parts can be drawn: give it a `process`", row("variables", *.index, .name))]
     NoProcess { index: usize, name: String },
+    #[error("{}: nobody knows how often its mean is where in its drift, so no parts can be drawn: leave `shift_share` out and give the `mean` to try", row("variables", *.index, .name))]
+    Drifts { index: usize, name: String },
 }
 
 /// What a run says about the accepted failure rate.
@@ -168,7 +170,11 @@ fn drawn(study: &Study, closings: &[Closing]) -> Result<Vec<(usize, Spread)>, Si
         .map(|(index, variable)| {
             let refused = |why| StudyRefusal::Variable { index, name: variable.name.clone(), why: super::VariableRefusal::Process(why) };
             let spread = variable.spread().map_err(refused)?;
-            Ok((index, spread.ok_or_else(|| SimulationRefusal::NoProcess { index, name: variable.name.clone() })?))
+            let spread = spread.ok_or_else(|| SimulationRefusal::NoProcess { index, name: variable.name.clone() })?;
+            if spread.drift > 0.0 {
+                return Err(SimulationRefusal::Drifts { index, name: variable.name.clone() });
+            }
+            Ok((index, spread))
         })
         .collect()
 }

@@ -107,6 +107,18 @@ pub fn correlated_spread_sum(
 }
 
 impl SpreadSum {
+    /// The same sum when its mean may also move by `by` (0 or more) to each side: every end moves
+    /// out by it and the standard deviation stays. `None` when the result is not finite.
+    #[must_use]
+    pub fn drifting(mut self, by: f64) -> Option<Self> {
+        self.mean_min -= by;
+        self.mean_max += by;
+        self.min -= by;
+        self.max += by;
+        self.reach = self.reach.map(|(low, high)| (low - by, high + by));
+        (by >= 0.0 && self.min.is_finite() && self.max.is_finite()).then_some(self)
+    }
+
     /// The probability of a sum below `limit`, at most, whatever the parts known only by their
     /// limits do. NaN for a NaN limit.
     #[must_use]
@@ -229,6 +241,24 @@ mod tests {
         // A normal value beside it has no end, so neither has the sum.
         let s = spread_sum(1.0, &[part, normal(0.0, 0.01)], 3.0).unwrap();
         assert!(s.min < 0.7 && s.below(0.7) > 0.0);
+    }
+
+    /// A gap of 0.4 with sigma 1/12 whose mean moves by 0.35: 0.05 to 0.75. Below 0 is 0.6 sigma from
+    /// the lower end, above 1 three from the upper.
+    #[test]
+    fn a_moving_mean_counts_at_its_worse_end() {
+        let s = spread_sum(0.4, &[normal(0.0, 1.0 / 12.0)], 3.0).unwrap();
+        let s = s.drifting(0.35).unwrap();
+        close(s.mean_min, 0.05);
+        close(s.mean_max, 0.75);
+        close(s.min, -0.2);
+        close(s.max, 1.0);
+        close(s.sigma, 1.0 / 12.0);
+        assert!((s.below(0.0) - 0.274_253_117_750).abs() < 1e-9);
+        assert!((s.above(1.0) - 0.001_349_898_032).abs() < 1e-9);
+        for by in [-0.1, f64::NAN, f64::INFINITY] {
+            assert_eq!(s.clone().drifting(by), None);
+        }
     }
 
     #[test]

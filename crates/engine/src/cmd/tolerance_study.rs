@@ -7,7 +7,8 @@
 //!
 //! A variable may also say how its production spreads (#36588). That adds a `spread` to the reply and
 //! changes nothing about the worst case or `satisfied`. Neither do `shared_effects` (#36592), which say
-//! which variables vary together.
+//! which variables vary together, a `shift_share`, by which a mean drifts, and the `planning_factor`
+//! (#36609), which adds a `planning` range beside the spread.
 
 use std::collections::BTreeMap;
 
@@ -22,9 +23,9 @@ use solidcraft_feature_tolerance::study::{
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
-    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyFailures, StudyProcessInput, StudyProcessKind,
-    StudyProcessReport, StudyProcessShape, StudyRequirement, StudyRequirementLimit, StudySharedEffectInput, StudySpreadReport, StudyVariableInput,
-    StudyVariableLimit, StudyVarianceShare, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
+    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyFailures, StudyPlanningReport, StudyProcessInput,
+    StudyProcessKind, StudyProcessReport, StudyProcessShape, StudyRequirement, StudyRequirementLimit, StudySharedEffectInput, StudySpreadReport,
+    StudyVariableInput, StudyVariableLimit, StudyVarianceShare, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -51,8 +52,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "variables: [{name, nominal: mm, tolerance?: ±mm | plus?/minus?: mm with sign (default 0), process?: {kind: normal, mean?: mm, sigma?: mm | sigma_level?: number (default 3)} | {kind: bounded, shape?: uniform|triangular, min?: mm, max?: mm} | {kind: limits_only} (default)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64), shared_effects?: [{variables: [name, name, ...], correlation: -1..=1}], for variables with a normal process that vary together; the worst case stays. Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
-     → satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}], spread?: {mean_min, mean_max, sigma, range_sigmas, min, max, all_normal, limits_only, variance_shares: [{variable, share}], failures?: {below_ppm, above_ppm, outside_ppm}}}], processes: [{variable, kind, mean, sigma, min?, max?, from_limits}]",
+    "variables: [{name, nominal: mm, tolerance?: ±mm | plus?/minus?: mm with sign (default 0), process?: {kind: normal, mean?: mm, sigma?: mm | sigma_level?: number (default 3), shift_share?: 0..=1 (default 0)} | {kind: bounded, shape?: uniform|triangular, min?: mm, max?: mm} | {kind: limits_only} (default)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64), shared_effects?: [{variables: [name, name, ...], correlation: -1..=1}], for variables with a normal process that vary together; the worst case stays, planning_factor?: 1..=10. Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
+     → satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}], spread?: {mean_min, mean_max, drift?, sigma, range_sigmas, min, max, all_normal, limits_only, variance_shares: [{variable, share}], failures?: {below_ppm, above_ppm, outside_ppm}}, planning?: {factor, allowance, min, max}}], processes: [{variable, kind, mean, drift?, sigma, min?, max?, from_limits}]",
 )];
 
 pub(super) fn refused(why: StudyRefusal) -> EngineError {
@@ -71,6 +72,9 @@ fn variable(index: usize, input: &StudyVariableInput) -> Result<Variable> {
     let mut variable = Variable::new(name, input.nominal, limits);
     if let Some(input) = &input.process {
         variable.process = process(input).map_err(|why| refused(&format!("`process`: {why}")))?;
+        if let StudyProcessInput::Normal { shift_share: Some(share), .. } = *input {
+            variable.shift_share = share;
+        }
     }
     Ok(variable)
 }
@@ -78,7 +82,7 @@ fn variable(index: usize, input: &StudyVariableInput) -> Result<Variable> {
 fn process(input: &StudyProcessInput) -> std::result::Result<Process, &'static str> {
     Ok(match *input {
         StudyProcessInput::LimitsOnly {} => Process::LimitsOnly,
-        StudyProcessInput::Normal { mean, sigma, sigma_level } => Process::Normal {
+        StudyProcessInput::Normal { mean, sigma, sigma_level, .. } => Process::Normal {
             mean,
             spread: match (sigma, sigma_level) {
                 (Some(_), Some(_)) => return Err("give `sigma` or `sigma_level`, not both"),
@@ -110,6 +114,7 @@ pub(super) fn process_report(variable: &Variable) -> Option<StudyProcessReport> 
             ProcessKind::Triangular => StudyProcessKind::Triangular,
         },
         mean: spread.mean,
+        drift: (spread.drift > 0.0).then_some(spread.drift),
         sigma: spread.sigma,
         min: spread.ends.map(|e| e.min),
         max: spread.ends.map(|e| e.max),
@@ -178,6 +183,7 @@ fn spread_report(spread: &ClosingSpread, variables: &[Variable]) -> StudySpreadR
     StudySpreadReport {
         mean_min: spread.mean.min,
         mean_max: spread.mean.max,
+        drift: (spread.drift > 0.0).then_some(spread.drift),
         sigma: spread.sigma,
         range_sigmas: RANGE_SIGMAS,
         min: spread.range.min,
@@ -190,7 +196,7 @@ fn spread_report(spread: &ClosingSpread, variables: &[Variable]) -> StudySpreadR
 }
 
 fn report(dimension: &ClosingDimension, result: &ClosingResult, variables: &[Variable]) -> StudyClosingReport {
-    let ClosingResult { closing, violations, spread } = result;
+    let ClosingResult { closing, violations, spread, planning } = result;
     StudyClosingReport {
         name: dimension.name.clone(),
         nominal: closing.nominal,
@@ -212,6 +218,7 @@ fn report(dimension: &ClosingDimension, result: &ClosingResult, variables: &[Var
             })
             .collect(),
         spread: spread.as_ref().map(|s| spread_report(s, variables)),
+        planning: planning.map(|p| StudyPlanningReport { factor: p.factor, allowance: p.allowance, min: p.range.min, max: p.range.max }),
     }
 }
 
@@ -263,6 +270,7 @@ fn evaluate(_: &mut Session, p: &Value) -> Result<Value> {
     let params: ToleranceStudyParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
     let mut study = read_study(&params.variables, &params.closing_dimensions)?;
     study.shared_effects = read_shared_effects(&params.shared_effects, &study.variables)?;
+    study.planning_factor = params.planning_factor;
     let results = study::evaluate(&study).map_err(refused)?;
     let reply = ToleranceStudyReply {
         satisfied: results.iter().all(|r| r.violations.is_empty()),

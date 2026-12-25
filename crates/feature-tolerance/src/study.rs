@@ -33,6 +33,7 @@ use std::collections::BTreeMap;
 mod closing;
 pub mod equation;
 mod limits;
+mod planning;
 mod process;
 mod refusal;
 mod requirement;
@@ -44,6 +45,7 @@ mod variable;
 pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};
 pub use equation::{Equation, EquationKind, Linear, Term, Unbuilt};
 pub use limits::{Limit, Limits, Range};
+pub use planning::{MAX_PLANNING_FACTOR, Planning};
 pub use process::{NormalSpread, Process, ProcessRefusal, Shape, Spread};
 pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, row, shown};
 pub use requirement::{Cause, Requirement, RequirementRefusal, Violation};
@@ -65,11 +67,17 @@ pub struct Study {
     pub closing_dimensions: Vec<ClosingDimension>,
     /// Which variables vary together. None: all are independent of each other.
     pub shared_effects: Vec<SharedEffect>,
+    /// Widens each closing dimension's statistical range for its [`Planning`], from 1 to
+    /// [`MAX_PLANNING_FACTOR`].
+    pub planning_factor: Option<f64>,
 }
 
 /// Checks a study and evaluates every closing dimension, in the order given.
 pub fn evaluate(study: &Study) -> Result<Vec<ClosingResult>, StudyRefusal> {
     check(study)?;
+    if study.planning_factor.is_some_and(|factor| !(1.0..=MAX_PLANNING_FACTOR).contains(&factor)) {
+        return Err(StudyRefusal::PlanningFactor);
+    }
     let pairs = shared_effect::pairs(study)?;
     let all: Vec<usize> = (0..study.variables.len()).collect();
     let correlation = if pairs.is_empty() { None } else { Some(shared_effect::matrix(study, &pairs, &all)?) };
@@ -78,7 +86,7 @@ pub fn evaluate(study: &Study) -> Result<Vec<ClosingResult>, StudyRefusal> {
         .iter()
         .enumerate()
         .map(|(index, dimension)| {
-            dimension.evaluate(&study.variables, correlation.as_ref()).map_err(|why| StudyRefusal::Closing {
+            dimension.evaluate(&study.variables, correlation.as_ref(), study.planning_factor).map_err(|why| StudyRefusal::Closing {
                 index,
                 name: dimension.name.clone(),
                 why,

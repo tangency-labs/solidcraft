@@ -5,7 +5,9 @@ use cad_geom::correlation::CorrelationRefused;
 use thiserror::Error;
 
 use super::equation::MAX_TERMS;
-use super::{MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_SHARED_EFFECTS, MAX_VARIABLES, ProcessRefusal, RequirementRefusal, SharedEffectRefusal};
+use super::{
+    MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_PLANNING_FACTOR, MAX_SHARED_EFFECTS, MAX_VARIABLES, ProcessRefusal, RequirementRefusal, SharedEffectRefusal,
+};
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum StudyRefusal {
@@ -28,6 +30,8 @@ pub enum StudyRefusal {
     /// Each correlation is possible, but not all of them at once.
     #[error("`shared_effects`: no parts can vary like this: the correlations of {} contradict the others", row("variables", *.index, .name))]
     ImpossibleTogether { index: usize, name: String },
+    #[error("`planning_factor` must be from 1 to {MAX_PLANNING_FACTOR}")]
+    PlanningFactor,
     #[error("`shared_effects`: {0}")]
     SharedEffects(CorrelationRefused),
 }

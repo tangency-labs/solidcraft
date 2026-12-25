@@ -251,3 +251,12 @@ fn many_shared_effects_shorten_a_run() {
     let said = simulate(&study, &Plan { trials: MAX_TRIALS, ..Plan::new(1) }, NEVER).unwrap_err().to_string();
     assert_eq!(said, "`trials`: a study of this size takes at most 28305");
 }
+
+/// Drawing at the middle of a drift would hide it.
+#[test]
+fn a_drifting_mean_is_not_simulated() {
+    let mut study = gap(ZERO_TO_ONE);
+    study.variables[1].shift_share = 0.5;
+    let said = simulate(&study, &Plan::new(1), NEVER).unwrap_err().to_string();
+    assert!(said.starts_with("variables[1] (`Insert`): nobody knows how often its mean is where in its drift"), "{said}");
+}

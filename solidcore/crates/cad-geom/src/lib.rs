@@ -12,7 +12,7 @@
 //! sphere that best stands in for a closed mesh ([`simple_shape`], a robot export's collisions).
 //!
 //! The statistics of parts that vary are here too, on plain numbers: normal probabilities
-//! ([`normal_tail`]), processes and their repeatable draws ([`process_spread`]), values that vary
+//! ([`normal_tail`]), processes and their repeatable draws ([`process_spread`]), means that move ([`process_drift`]), values that vary
 //! together ([`correlation`]) and what a count of failures proves ([`failure_limit`]).
 #![forbid(unsafe_code)]
 
@@ -89,6 +89,7 @@ pub mod plane_geom;
 pub mod plate_layout;
 pub mod plate_samples;
 pub mod polyline;
+pub mod process_drift;
 pub mod process_spread;
 pub mod profile;
 pub mod random_shapes;

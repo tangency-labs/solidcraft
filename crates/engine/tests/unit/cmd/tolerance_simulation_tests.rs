@@ -123,3 +123,11 @@ fn shared_effects_are_drawn_together() {
     let e = crate::session().execute(CMD, &p).unwrap_err().to_string();
     assert!(e.ends_with("`tolerance.study.simulate`: shared_effects[0]: `correlation` must be from -1 to 1"), "{e}");
 }
+
+#[test]
+fn a_drifting_mean_is_refused_with_its_row() {
+    let mut p = gap(json!({"min": 0}));
+    p["variables"][1]["process"]["shift_share"] = json!(0.5);
+    let e = crate::session().execute(CMD, &p).unwrap_err().to_string();
+    assert!(e.contains("`tolerance.study.simulate`: variables[1] (`Insert`): nobody knows how often its mean is where"), "{e}");
+}

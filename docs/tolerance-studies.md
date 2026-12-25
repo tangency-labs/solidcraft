@@ -90,6 +90,31 @@ equal spreads with a correlation of 1 cancel completely in a difference and doub
 
 `tolerance.study.simulate` takes `shared_effects` too and draws these parts together.
 
+## Means that drift, and a planning factor
+
+A tool wears and a machine is set up again, so the mean of a long run is not where a sample put it.
+`shift_share` on a normal process gives the mean a share of half the limits' width, 0 to 1: it may be
+anywhere within that share to each side of the middle, or of the given `mean`. The rest of the width is
+left to the spread around it. A measured `sigma` stays as given.
+
+Drifts add up as in a worst case and spreads statistically. For the housing of ±0.3 mm and the insert of
+±0.4 mm at 3σ, the gap's range reaches this far to each side of 0.4 mm:
+
+| `shift_share` of both | drift | 3σ | range |
+|---|---|---|---|
+| 0 (default) | 0 | 0.5 mm | 0.5 mm |
+| 0.5 | 0.35 mm | 0.25 mm | 0.6 mm |
+| 1 | 0.7 mm | 0 | 0.7 mm, the worst case |
+
+`drift` in the reply is this part of `mean_min` and `mean_max`. The failure rate on each side is the one
+with every mean at the worse end. `tolerance.study.simulate` refuses a drifting mean, because nobody knows
+how often it is where; give the shifted `mean` to try one.
+
+`planning_factor` (1 to 10) is something else: a margin from experience. It adds a `planning` range to
+each dimension with a spread, `factor` times 3σ beyond the mean. Without drift, a factor of 1.5 turns the
+0.5 mm above into an `allowance` of 0.75 mm. The factor widens neither the drift nor `spread`, and no failure
+rate reads it.
+
 ## Simulating assemblies
 
 `tolerance.study.simulate` takes the same study, draws parts from their processes, builds each closing

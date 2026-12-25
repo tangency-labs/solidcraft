@@ -3,7 +3,7 @@
 use cad_geom::correlation::Correlation;
 
 use super::refusal::name_refusal;
-use super::{ClosingRefusal, ClosingSpread, Equation, EquationKind, Limit, Range, Requirement, Variable, Violation};
+use super::{ClosingRefusal, ClosingSpread, Equation, EquationKind, Limit, Planning, Range, Requirement, Variable, Violation};
 
 /// A dimension that results from others, such as a gap.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +52,8 @@ pub struct ClosingResult {
     pub violations: Vec<Violation>,
     /// How it spreads in production, when at least one of its variables has a known process.
     pub spread: Option<ClosingSpread>,
+    /// The range to plan with, when the study has a planning factor and this dimension a spread.
+    pub planning: Option<Planning>,
 }
 
 impl ClosingDimension {
@@ -63,10 +65,16 @@ impl ClosingDimension {
     }
 
     /// `correlation` has one value for each of `variables`; without one they are independent.
-    pub(super) fn evaluate(&self, variables: &[Variable], correlation: Option<&Correlation>) -> Result<ClosingResult, ClosingRefusal> {
+    pub(super) fn evaluate(
+        &self,
+        variables: &[Variable],
+        correlation: Option<&Correlation>,
+        planning_factor: Option<f64>,
+    ) -> Result<ClosingResult, ClosingRefusal> {
         let closing = self.equation.closing(variables)?;
         let violations = self.requirement.map_or_else(Vec::new, |r| r.violations(&closing));
         let spread = ClosingSpread::of(&closing, self.requirement, variables, correlation)?;
-        Ok(ClosingResult { closing, violations, spread })
+        let planning = spread.as_ref().zip(planning_factor).map(|(spread, factor)| Planning::of(spread, factor)).transpose()?;
+        Ok(ClosingResult { closing, violations, spread, planning })
     }
 }

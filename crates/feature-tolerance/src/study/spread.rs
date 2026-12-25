@@ -14,9 +14,11 @@ pub const RANGE_SIGMAS: f64 = 3.0;
 /// shared effects. An equation that is not a sum is taken as straight near nominal, by its sensitivities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosingSpread {
-    /// The mean. A range, as each variable known only by its limits may sit anywhere in them; both
-    /// ends are equal when there is none.
+    /// The mean. A range, as each variable known only by its limits may sit anywhere in them, and
+    /// a drifting mean anywhere in its drift; both ends are equal when there is neither.
     pub mean: Range,
+    /// The part of `mean` that comes from drift, to each side: all means drifting the same way.
+    pub drift: f64,
     /// The standard deviation of the variables with a process.
     pub sigma: f64,
     /// [`RANGE_SIGMAS`] standard deviations beyond the mean, and no further than bounded processes
@@ -45,7 +47,7 @@ pub struct VarianceShare {
 }
 
 /// The expected shares of assemblies outside the requirement, 0 to 1. With variables known only by
-/// their limits each is the rate at their worst.
+/// their limits, or drifting means, each is the rate at their worst.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FailureRates {
     /// Below the requirement's minimum; 0 without one.
@@ -69,6 +71,7 @@ impl ClosingSpread {
         let mut varying = Vec::new();
         let mut limits_only = Vec::new();
         let mut all_normal = true;
+        let mut drift = 0.0;
         for (at, influence) in closing.influences.iter().enumerate() {
             let at = if correlation.is_some() { influence.variable } else { at };
             let (Some(variable), Some(part)) = (variables.get(influence.variable), parts.get_mut(at)) else { continue };
@@ -79,6 +82,7 @@ impl ClosingSpread {
                 continue;
             };
             let moved = |size: f64| influence.sensitivity * (size - variable.nominal);
+            drift += (influence.sensitivity * spread.drift).abs();
             all_normal &= spread.kind == ProcessKind::Normal;
             varying.push((at, influence.variable));
             *part = Part::Varying {
@@ -97,6 +101,7 @@ impl ClosingSpread {
             Some(correlation) => correlated_spread_sum(closing.nominal, &parts, correlation, RANGE_SIGMAS),
             None => spread_sum(closing.nominal, &parts, RANGE_SIGMAS),
         }
+        .and_then(|sum| sum.drifting(drift))
         .ok_or(ClosingRefusal::Overflow)?;
         let failures = requirement.map(|requirement| {
             // Reaching a limit meets it, as in the worst case.
@@ -107,6 +112,7 @@ impl ClosingSpread {
         });
         Ok(Some(Self {
             mean: Range { min: sum.mean_min, max: sum.mean_max },
+            drift,
             sigma: sum.sigma,
             range: Range { min: sum.min, max: sum.max },
             all_normal,
