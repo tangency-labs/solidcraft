@@ -116,6 +116,25 @@ impl<'a> Side<'a> {
         (holds_with(self.body.scale, face, own, ed), ed)
     }
 
+    /// Whether every point within `r` of `x` (first part's frame) has its nearest point of face `f`'s
+    /// surface near the apex of a cone the face is cut off short of, off the face. The nearest point
+    /// of a cone jumps from side to side where its axis is crossed, but how far it is from the apex
+    /// changes no faster than the point moves: all of them are in a cap that no edge comes into.
+    fn cut_off(&self, f: usize, x: Vec3, r: f64) -> bool {
+        let (Some(surf), Some(face)) = (self.surfs.get(f), self.body.faces.get(f)) else {
+            return false;
+        };
+        let Kind::Cone { half } = surf.kind else {
+            return false;
+        };
+        if face.apex {
+            return false;
+        }
+        let ((sn, cs), (z, rho, _)) = (half.det_sin_cos(), surf.f.cyl(x));
+        let cap = (rho * sn + z * cs).max(0.0) + r + self.near();
+        edge_distance(&self.body.edges, face, face.surf.f.o) > cap
+    }
+
     /// Whether `p`, a point of edge `e`'s line or circle, is on the edge, and how far it is from
     /// the edge's ends.
     fn on_edge(&self, e: usize, p: Vec3) -> (Option<bool>, f64) {
@@ -753,6 +772,9 @@ impl<'a> Pair<'a> {
         let nr = syf.near(p);
         let g = nr.g.abs();
         let hb = syf.hess_bound(&nr, r);
+        if hb.is_none() && other.cut_off(y, p, r) {
+            return None;
+        }
         if let Some(foot) = nr.foot {
             let (on_y, ey) = other.on_face(y, foot);
             if let Some(hb) = hb
@@ -832,6 +854,12 @@ impl<'a> Pair<'a> {
         let nr = surf.near(x);
         let g = nr.g.abs();
         let hb = surf.hess_bound(&nr, r);
+        if let On::Face(f) = against
+            && hb.is_none()
+            && other.cut_off(f, x, r)
+        {
+            return None;
+        }
         if let Some(foot) = nr.foot {
             let (on, away, there) = match against {
                 On::Face(f) => {

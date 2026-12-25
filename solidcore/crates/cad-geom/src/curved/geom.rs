@@ -205,7 +205,11 @@ impl Surf {
                 let tf = rho * sn + z * cs;
                 if tf >= 0.0 {
                     let n = e.map(|e| (e * cs - f.a * sn) * s);
-                    let foot = e.map(|e| f.o + (e * sn + f.a * cs) * tf);
+                    // On the axis at the apex, that is the nearest point: no circle is as near.
+                    let foot = match e {
+                        Some(e) => Some(f.o + (e * sn + f.a * cs) * tf),
+                        None => (z <= 0.0).then_some(f.o),
+                    };
                     Near {
                         g: s * (rho * cs - z * sn),
                         n,

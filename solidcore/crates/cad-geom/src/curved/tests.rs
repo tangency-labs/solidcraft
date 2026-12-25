@@ -1,6 +1,7 @@
 //! Parts described in plain numbers, against gaps worked out by hand. The parts a kernel makes, and
 //! placements against its solids, are in the application's `feature-contact` tests.
 use super::*;
+use crate::det::DetMath;
 
 pub(super) const TOUCH: f64 = 2e-5;
 type Mat = [[f64; 4]; 4];
@@ -240,6 +241,56 @@ fn a_large_part_is_read_no_more_loosely_than_the_touch_band_allows() {
         };
         assert!((found - gap).abs() < 1e-8, "{found}, true {gap}");
     }
+}
+
+/// A cone cut off short of its apex, and a cube with a corner exactly where the apex would be: that
+/// point is on the cone's whole surface but not on the part, whose nearest point is on the disc that
+/// ends it.
+#[test]
+fn the_apex_a_cone_is_cut_off_from_is_not_part_of_it() {
+    let half_angle = std::f64::consts::FRAC_PI_4;
+    let cone = Analytic::Cone {
+        axis: [0.0, 0.0, 1.0],
+        apex: [0.0; 3],
+        half_angle,
+    };
+    // From 1 to 2 along its lines.
+    let (near, far) = (0.5f64.sqrt(), 2f64.sqrt());
+    let frustum = turned(cone, [[near, near], [far, far]]);
+    let h = 1.5;
+    clear(&frustum, &cube(h), [-h; 3], near);
+    let away = frustum.signed_distance(Vec3::ZERO).unwrap();
+    assert!((away - near).abs() < 1e-12, "{away}");
+    // A large ring through that point, tilted: the same gap whichever of the two is searched over.
+    let (sn, cs) = 1.2f64.det_sin_cos();
+    let ring = whole(
+        Analytic::Torus {
+            axis: [sn, 0.0, cs],
+            center: [11.0 * cs, 0.0, -11.0 * sn],
+            major: 10.0,
+            minor: 1.0,
+        },
+        22.0,
+    );
+    let stay = shift(0.0, 0.0, 0.0);
+    let ways = [
+        frustum.contact(&stay, &ring, &stay, TOUCH),
+        ring.contact(&stay, &frustum, &stay, TOUCH),
+    ];
+    let [
+        CurvedContact::Clear {
+            gap: one,
+            exact: true,
+        },
+        CurvedContact::Clear {
+            gap: other,
+            exact: true,
+        },
+    ] = ways
+    else {
+        panic!("{ways:?}")
+    };
+    assert!(one > 0.6 && (one - other).abs() <= GAP_EPS, "{ways:?}");
 }
 
 /// A pin and a ring round it, tilted by 45 degrees, whose core circle's distance from the pin's axis
