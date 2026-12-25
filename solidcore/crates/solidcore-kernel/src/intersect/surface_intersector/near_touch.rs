@@ -1,7 +1,7 @@
 //! Not upstream (solidcraft#38717): how two surfaces pass each other where they are parallel
 //! and touch, or miss touching by a hair.
 
-use super::p1::{SrfIndex, SurfaceIntersector, TsectId, TsectPnt};
+use super::p1::{SrfIndex, SurfaceIntersector, TsectId};
 use super::singular_splits::{branch_lines, form_difference};
 use super::tangent_tracer::{TangentTracer, CONTACT_GAP};
 use crate::curve::curve::p6::DropPointCaches;
@@ -183,9 +183,6 @@ impl SurfaceIntersector<'_> {
         if passing == Passing::Clear {
             return Ok(false);
         }
-        if ends_along(k, curves, start, tol)? {
-            return Ok(true);
-        }
         let tracer = TangentTracer::new(s, self.uv_domains, tol, 1.0);
         let Some(Turn { away, axis, .. }) = turn_at(k, &tracer, s, uvs)? else {
             return Ok(false);
@@ -334,24 +331,6 @@ impl SurfaceIntersector<'_> {
         let b = ignored(self.surface(SrfIndex::Second).evaluate_point(k, to[1]))?;
         Ok(a.zip(b).map(|(a, b)| (a + b) / 2.0))
     }
-}
-
-/// Whether one of `curves` ends at `start` and leaves it the way a trace from there would.
-fn ends_along(k: &Kernel, curves: &[Curve], start: &TsectPnt, tol: f64) -> Result<bool> {
-    for curve in curves {
-        let ivl = curve.natural_interval();
-        for (end, sense) in [(ivl.min(), 1.0), (ivl.max(), -1.0)] {
-            let at = curve.evaluate_point(k, end)?;
-            if at.distance(start.crv_pos()) > tol {
-                continue;
-            }
-            let on = curve.evaluate_point(k, end + sense * 1.0e-3 * ivl.length())? - at;
-            if on.dot(start.crv_deriv()) > 0.0 {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 /// Whether one of `curves` passes within `reach` of `at`.

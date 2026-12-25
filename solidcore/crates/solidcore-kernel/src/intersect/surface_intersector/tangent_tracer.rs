@@ -62,8 +62,9 @@ use crate::surface::surface::Surface;
 
 const OP: &str = "intersect::surface_intersector::tangent_tracer";
 
-/// The widest gap at which two surfaces touch, as a fraction of the intersection's tolerance.
-pub(super) const CONTACT_GAP: f64 = 0.1;
+/// The largest gap between the two surfaces at a contact ([`TangentTracer::solve`]), as a
+/// share of the approximation tolerance: farther apart, parallel surfaces do not meet there.
+pub(crate) const CONTACT_GAP: f64 = 0.1;
 
 /// The furthest a point solved in a plane ([`SolveMode::Plane`]) may lie off it, as a fraction
 /// of the intersection's tolerance.

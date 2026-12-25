@@ -627,6 +627,28 @@ fn results_still_save_and_export_the_script_once() {
     }
 }
 
+/// #33370: `run --out part.usdz --purpose distribution` writes the package a phone's viewer opens,
+/// meshes alone with Y up; without `--purpose` the file is the one for CAD, as before. Beside it, a
+/// `--out` in another format is written as before.
+#[test]
+fn run_writes_a_usdz_for_viewers() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    let export = |name: &str, extra: &[&str]| {
+        let (usdz, stl) = (dir.0.join(name), dir.0.join(format!("{name}.stl")));
+        let output = cli().arg("run").arg(&script).args(["--quiet", "--out"]).arg(&usdz).arg("--out").arg(&stl).args(extra).output().unwrap();
+        assert!(output.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(stl_triangles(&stl) > 0);
+        assert_eq!(body_count(&usdz), 1);
+        // The package's layer is text, stored uncompressed.
+        String::from_utf8_lossy(&std::fs::read(&usdz).unwrap()).to_string()
+    };
+    let viewer = export("viewer.usdz", &["--purpose", "distribution"]);
+    assert!(viewer.contains("upAxis = \"Y\"") && viewer.contains("def Mesh") && !viewer.contains("BrepArray"), "{viewer}");
+    let cad = export("cad.usdz", &[]);
+    assert!(cad.contains("upAxis = \"Z\"") && cad.contains("BrepArray"), "{cad}");
+}
+
 /// The triangles of a binary STL: the count after its 80-byte header.
 fn stl_triangles(path: &Path) -> u32 {
     let bytes = std::fs::read(path).unwrap();

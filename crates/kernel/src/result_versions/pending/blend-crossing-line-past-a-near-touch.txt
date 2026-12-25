@@ -1,1 +1,1 @@
-blend: where two faces inside the operation touch to within about 0.00001 mm, their crossing line stays on its own branch past the near touch, where it could go on along the other (#38717)
+blend: where two faces inside the operation touch, or nearly (to within about 0.00002 mm), their crossing line stays on its own branch there, where it could go on along the other; a result that was already right can get other points along that line, or another number of edges and vertices beside it (#38717)

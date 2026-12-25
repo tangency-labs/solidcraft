@@ -5258,6 +5258,46 @@ fn a_round_hole_is_one_circle_on_a_flat_view() {
     assert_eq!(solid.iter().copied().filter(circle).count(), 1, "{solid:?}");
 }
 
+/// What is cut to a depth is on the flat view (#36780). Engraved text and a counterbore in the top face
+/// are visible lines, and a pocket in the bottom face, behind the sheet, is a hidden line. Each loop is
+/// drawn once, along its exact shape: the counterbore is a circle around its hole's.
+#[test]
+fn engraved_text_and_pockets_draw_on_a_flat_view() {
+    let mut s = sheet_plate();
+    with_the_model(&mut s, |s| {
+        let mut cut = |on: Value, tool: &str, shape: Value, depth: f64| {
+            run(s, "sketch.create", json!({"plane": {"face": on}, "name": format!("Tool {depth}")}));
+            run(s, tool, shape);
+            run(s, "sketch.finish", json!({}));
+            let sketch = json!({"sketch": format!("Tool {depth}"), "distance": depth, "direction": "negative", "operation": "cut"});
+            run(s, "solid.extrude", sketch);
+        };
+        cut(json!([80, 10, 2]), "sketch.text", json!({"text": "AB", "at": [10, 10], "height": 8}), 0.25);
+        // A sketch on the bottom face is seen from below, its y turned over.
+        cut(json!([80, 10, 0]), "sketch.circle.center", json!({"center": [80, -30], "radius": 4}), 0.5);
+        run(s, "solid.hole", json!({"position": [50, 30, 2], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 1}));
+    });
+    let flat = flat_pattern(&mut s);
+    let sides: Vec<&Value> = flat["pockets"].as_array().unwrap().iter().map(|p| &p["side"]).collect();
+    assert_eq!((sides.len(), sides.iter().filter(|side| **side == "bottom").count()), (4, 1), "{sides:?}");
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!(status.name(), "drawn", "{status:?}");
+    let radius = |path: &[cad_values::Seg2]| match path {
+        [cad_values::Seg2::Arc { radius, .. }, cad_values::Seg2::Arc { .. }] => Some(*radius),
+        _ => None,
+    };
+    let of = |dashes: Option<Vec<f64>>| strokes.iter().filter(|(_, d)| *d == dashes).map(|(path, _)| path.as_slice()).collect::<Vec<_>>();
+    // The outline, the hole, its counterbore, the A and its one eye, the B and its two.
+    let visible = of(None);
+    assert_eq!(visible.len(), 8, "{visible:?}");
+    let mut circles: Vec<f64> = visible.iter().filter_map(|path| radius(path)).collect();
+    circles.sort_by(f64::total_cmp);
+    assert!(matches!(circles[..], [hole, rim] if (hole - 2.5).abs() < 1e-9 && (rim - 4.5).abs() < 1e-9), "{circles:?}");
+    let hidden = of(LineKind::Hidden.dashes_mm(LineGroup::DEFAULT).map(|d| d.to_vec()));
+    assert!(matches!(hidden[..], [path] if radius(path).is_some_and(|r| (r - 4.0).abs() < 1e-9)), "{hidden:?}");
+}
+
 /// A flat pattern view draws one body's flat, so it is never exploded or posed, it doesn't follow the
 /// browser's eyes (#22107), and it doesn't draw a configuration of its own yet. Edit refuses each and
 /// changes nothing. In a drawing saved so by hand, the edit rule refuses it too, and the sheet draws no
@@ -6058,6 +6098,123 @@ fn a_flat_view_is_the_same_after_saving_and_opening() {
     let ((lines, status), (was, before)) = (flat_strokes(&opened, id), flat_strokes(&s, id));
     assert_eq!(status.name(), "drawn", "{status:?}");
     assert_eq!((lines, status.name()), (was, before.name()));
+}
+
+/// A flat sheet of `size`, 1.5 mm thick, with a hole 16 mm across in its middle when `hole`, perforated
+/// as `field` says, and an open drawing of it.
+fn perforated_sheet(size: [f64; 2], hole: bool, field: Option<Value>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S", "thickness": 1.5, "bend_radius": 2, "k_factor": 0.44, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": size}));
+    if hole {
+        run(&mut s, "sketch.circle.center", json!({"center": [size[0] / 2.0, size[1] / 2.0], "radius": 8}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "P", "profiles": [0], "body_name": "Plate"}));
+    if let Some(field) = field {
+        run(&mut s, "sheet.perforate", field);
+    }
+    run(&mut s, "drawing.create", json!({}));
+    s
+}
+
+/// A perforation's holes are on the flat view (#38911), cut into the solid or not: each a circle of its
+/// diameter where the flat has it, after all that the view draws without them. The field is the issue's:
+/// holes of 5 mm, 10 mm apart in rows 5 √3 mm apart, every other row half a pitch along, the first
+/// 7.5 mm (the radius and the 5 mm margin) from the lower left corner and none nearer the edges, or
+/// nearer the middle than 8 + 7.5 mm: 6 rows of 7, less the 1 + 3 + 3 + 2 round the hole, are 33.
+#[test]
+fn a_perforations_holes_are_circles_on_a_flat_view() {
+    let row = 5.0 * 3f64.sqrt();
+    let grid =
+        (0..6i32).flat_map(|k| (0..7i32).map(move |i| Vec2::new(7.5 + 5.0 * f64::from(k % 2) + 10.0 * f64::from(i), 7.5 + row * f64::from(k))));
+    let holes: Vec<Vec2> = grid.filter(|c| c.dist(Vec2::new(40.0, 30.0)) > 15.5).collect();
+    assert_eq!(holes.len(), 33);
+    let mut plain = perforated_sheet([80.0, 60.0], true, None);
+    for cut in ["model", "annotate"] {
+        let mut s = perforated_sheet([80.0, 60.0], true, Some(json!({"diameter": 5, "pitch": 10, "cut": cut})));
+        for (scale, times, turn) in [("1:2", 0.5, 0), ("1:2", 0.5, 90), ("2:1", 2.0, 0)] {
+            let view = json!({"sheet": "Sheet 1", "scale": scale, "position_mm": [200, 150], "turn": turn});
+            let (id, _) = flat_view(&mut plain, view.clone());
+            let without = flat_strokes(&plain, id).0;
+            let (id, reply) = flat_view(&mut s, view);
+            assert!(reply.get("warnings").is_none(), "{reply}");
+            let (strokes, status) = flat_strokes(&s, id);
+            assert_eq!(status.name(), "drawn", "{status:?}");
+            assert_eq!(strokes.len(), without.len() + 33, "{cut}, {scale}, {turn} degrees");
+            let (first, last) = strokes.split_at(without.len());
+            assert_eq!(first, without, "{cut}, {scale}, {turn} degrees");
+            let circles: Vec<Vec2> = last
+                .iter()
+                .map(|(path, dashes)| match path.as_slice() {
+                    [cad_values::Seg2::Arc { center, radius, sweep, .. }, cad_values::Seg2::Arc { center: other, radius: too, sweep: rest, .. }]
+                        if dashes.is_none() && (radius - 2.5 * times).abs() < 1e-9 && radius == too && center == other =>
+                    {
+                        assert!((sweep + rest - std::f64::consts::TAU).abs() < 1e-9);
+                        *center
+                    }
+                    other => panic!("not a circle: {other:?}"),
+                })
+                .collect();
+            for hole in &holes {
+                // From the flat's middle, at the view's scale, a quarter turn anticlockwise at 90 degrees.
+                let from = (*hole - Vec2::new(40.0, 30.0)) * times;
+                let at = Vec2::new(200.0, 150.0) + if turn == 90 { Vec2::new(-from.y, from.x) } else { from };
+                assert_eq!(circles.iter().filter(|c| c.dist(at) < 1e-6).count(), 1, "{cut}, {scale}, {turn} degrees: {hole:?}");
+            }
+        }
+    }
+}
+
+/// A field with more holes than any sheet draws leaves them all out, and the view is drawn without them:
+/// the reply that makes it, the exported sheet and Check Drawing say how many. 0.5 mm holes 1 mm apart on
+/// a square grid, 0.75 mm from the edges of a 201.5 mm square, are 201 rows of 201 (0.75 to 200.75 mm).
+#[test]
+fn a_perforation_too_large_for_a_sheet_is_left_out_and_said() {
+    let field = json!({"diameter": 0.5, "pitch": 1, "margin": 0.5, "pattern": "square"});
+    let mut s = perforated_sheet([201.5, 201.5], false, Some(field));
+    let (id, reply) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let said = |why: &Value| why.as_str().is_some_and(|why| why.starts_with("40401 perforation holes are left out"));
+    assert!(said(&reply["warnings"][0]), "{reply}");
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!((strokes.len(), status.name()), (1, "drawn"), "the outline alone");
+    let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1", "format": "dxf"}));
+    let state = exported["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(id))).unwrap();
+    assert!(state["status"] == "drawn" && said(&state["reason"]), "{state}");
+    let checked = run(&mut s, "drawing.check", json!({}));
+    // The view is larger than the paper too, which is a finding of its own.
+    let failed = |f: &&Value| f["object"]["id"] == json!(ids::encode(id)) && f["kind"] == "failed";
+    let finding = checked["findings"].as_array().unwrap().iter().find(failed).unwrap();
+    assert!(said(&finding["why"]), "{finding}");
+}
+
+/// The holes join the sheet after everything else on it (#38911): a sheet sketch that fits without them is
+/// drawn and the sheet still exports, with the holes left out and said. 178 rows of 178 holes (0.75 to
+/// 177.75 mm) are 95,052 of the sheet's 100,000 records; the sketch's 4,000 lines are at least 4,000, and
+/// the border and title block more than the 948 left.
+#[test]
+fn a_sheet_sketch_goes_before_a_perforations_holes() {
+    let field = json!({"diameter": 0.5, "pitch": 1, "margin": 0.5, "pattern": "square"});
+    let mut s = perforated_sheet([178.5, 178.5], false, Some(field));
+    let (id, reply) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    let exported = |s: &mut Session| run(s, "drawing.export", json!({"sheet": "Sheet 1", "format": "dxf"}));
+    let before = exported(&mut s);
+    assert!(before["views"][0]["status"] == "drawn" && before["views"][0].get("reason").is_none(), "{}", before["views"]);
+    assert_eq!(flat_strokes(&s, id).0.len(), 1 + 178 * 178);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.sketch.create", json!({"owner": sheet}));
+    for row in 0..4i32 {
+        let points: Vec<[f64; 2]> = (0..=1000i32).map(|i| [20.0 + 0.3 * f64::from(i), 262.0 + 2.0 * f64::from(row) + f64::from(i % 2)]).collect();
+        run(&mut s, "sketch.line", json!({"points": points}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let after = exported(&mut s);
+    assert_eq!(after["sketches"][0]["status"], "drawn", "{}", after["sketches"]);
+    let reason = after["views"][0]["reason"].as_str().unwrap_or_default();
+    assert!(after["views"][0]["status"] == "drawn" && reason.starts_with("31684 perforation holes are left out"), "{}", after["views"]);
+    assert_eq!(flat_strokes(&s, id).0.len(), 1, "the outline alone");
 }
 
 /// A drawn full section keeps a centre line on its drawn parent.

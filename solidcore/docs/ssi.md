@@ -400,6 +400,14 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
+- **Two branches that nearly cross.** Where a step's normals come within 3 degrees of parallel, the
+  trace looks for a point with parallel normals nearby and steps onto it (`compute_point_values_on`,
+  `p2.rs`). It is a branch point only where the surfaces meet there. Where they are apart by more than
+  a contact's gap (`CONTACT_GAP`, a tenth of the tolerance, the same limit up to which the
+  singular-point splits accept a contact), the two branches pass each other like the arms of a
+  hyperbola, and a step onto the point leads through onto the other arm, on a curve that is then not
+  split. Such a step is refused even where its span keeps within the tolerance (`check_next_span`,
+  `p3.rs`), and the trace goes round on its own arm in shorter steps.
 - **A corner on a knot line.** Across a `C0` knot line where a first derivative jumps (a
   degree-1 profile's corner, a degree-1 surface's crease) the curve's direction in that surface's
   parameters jumps, and every step past the line is solved from the wrong side: the trace stalls a
@@ -455,6 +463,12 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   (locally increasing in `s` near `s = 0`), solves for `s` with safeguarded Newton-bisection,
   computes the exact 3D tangent all the way to `x = 0` (`P*`), inverts onto each surface
   separately, and ends the half-branch cleanly once `P*` is reached (`terminal_contact`).
+- **At a corner with parallel derivatives.** Where a ruling is tangent to one of a ruled patch's
+  curves (the ends of an oloid's patches), `S_u` and `S_v` are parallel. A
+  curve that crosses them there leaves along the one direction in the parameters that holds the
+  point to first order, at a speed without bound: a length `s` takes `sqrt(s)`. The point takes
+  its normal from the second derivatives along that direction, and its UV derivative from the
+  first step's length (`surface_intersector/folded_corner.rs`).
 - **Grazing a domain boundary.** When a curve approaches a domain edge at a higher-order
   tangency (for example, a plane cutting a torus along a boundary tangent to its top circle,
   approaching the edge quartically), `Extent2d::clip_line` can clip the step to zero as soon as
@@ -511,7 +525,7 @@ point. The fork's fixes, all always on:
 | tangential contact points (WR-74, #394) | Newton on a 4 × 4 system (the gap along S2's tangents, S1's tangents against n2) from the leaf pairs the interior search skips, plus the poles; a root is a touch point when the gap is below 1e-7 of the tolerance and the normals agree to 1e-4 rad | `adv_surface_intersector/tangent_contacts.rs` |
 | tangent curves traced once (WR-76, #392) | one start point per cluster of tangent boundary start points, so an open tangent curve is traced once | `surface_intersector/p5.rs` |
 | pole point keeps its tangent (WR-550) | a point at a pole keeps its exact limit tangent when stepping back | `surface_intersector/p1.rs` |
-| no step across a near touch (solidcraft#38717) | near a point with n1 ∥ n2 where the surfaces pass 0.1 to 2 tolerances apart, two branches lie closer than the span test can tell. The difference of the second fundamental forms and the gap give each branch's turn there: how far off, and how sharp. Turns an edge can follow: the trace no longer steps onto that point, takes steps of at most half the distance to it, and so turns with its own branch. Sharper turns (radius under 1e-4 mm, or 1e-3 of the distance), up to one tolerance apart: the point is a node, solved like a touch, and the trace goes on along the line it came by; where the two lines lie within a third of a degree of each other nothing is done. A start point beside either, with both turns and all four ways on already found, is not traced again | `surface_intersector/near_touch.rs`, `p2.rs`, `p3.rs`, `singular_splits.rs` |
+| no step across a near touch (solidcraft#38717) | near a point with n1 ∥ n2 where the surfaces pass 0.1 to 2 tolerances apart, two branches lie closer than the span test can tell. The difference of the second fundamental forms and the gap give each branch's turn there: how far off, and how sharp. Turns an edge can follow: a step onto that point is refused (#37154), and so is one longer than half the distance to it: the trace turns with its own branch. Sharper turns (radius under 1e-4 mm, or 1e-3 of the distance), up to one tolerance apart: the point is a node, solved like a touch, and the trace goes on along the line it came by; where the two lines lie within a third of a degree of each other nothing is done. A start point beside either, with both turns and all four ways on already found, is not traced again | `surface_intersector/near_touch.rs`, `p2.rs`, `p3.rs`, `singular_splits.rs` |
 
 **`ssi`, the field path** (`ssi/src/trace2d.rs`, `field.rs`). Where one patch lies on a surface with
 an implicit equation f (an analytic surface, or a B-spline patch whose exact implicit form

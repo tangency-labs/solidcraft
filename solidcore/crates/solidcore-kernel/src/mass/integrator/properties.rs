@@ -2440,6 +2440,8 @@ fn nearest_on_edge(
 /// foot on the leg before it too, or at the turn, and the march stays there while the trim runs
 /// on: the strip then spans the leg's whole distance, not the edge's tolerance. The other feet
 /// are solved from `share`, the point's share of the edge's interval, and from the edge's knots.
+/// One more than half the interval from `share` is no foot of the march: a closed edge is as near
+/// at its other end.
 ///
 /// # Errors
 ///
@@ -2463,6 +2465,9 @@ fn nearer_on_edge(
         .map_or_else(|_| Vec::new(), |(knots, _)| knots);
     for seed in core::iter::once(share).chain(knots) {
         if let Some(t) = nearest_on_edge(k, curve, t0, t1, p, seed)? {
+            if (t - share).abs() > 0.5 * (t1 - t0) {
+                continue;
+            }
             let away = off(t)?;
             if away < best.0 {
                 best = (away, t);

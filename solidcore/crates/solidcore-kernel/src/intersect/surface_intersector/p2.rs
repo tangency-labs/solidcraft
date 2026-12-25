@@ -75,10 +75,11 @@
 //! - **Where the surfaces nearly touch (not upstream, solidcraft#38717).** Upstream moves a
 //!   trace point with normals within 3 degrees onto the parallel point near it without asking
 //!   whether the surfaces meet there. Between two branches that pass each other at a near
-//!   touch they do not, and the trace went on along the other branch. Here such a point is
-//!   left alone, a touching one is also sought with the solve that finds touches, and a step
-//!   that could reach across the gap is refused
-//!   (`SurfaceIntersector::steps_over_near_contact`).
+//!   touch they do not, and the trace went on along the other branch. A step onto such a point
+//!   is refused (`check_next_span`, #37154). Here the point is not moved there at all, a step
+//!   that could reach across the gap is refused too
+//!   (`SurfaceIntersector::steps_over_near_contact`), and a touching point is also sought with
+//!   the solve that finds touches.
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks (graphics, dumps) and the
 //!   `SM_ASSERT`s (no-ops in release builds).
 
@@ -110,6 +111,7 @@ use crate::surface::surface::p2::{drop_vectors, TsectCurveType, B_SPLINE_SURFACE
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 
+use super::folded_corner::{folded_corner, FoldedCorner};
 use super::near_touch::{passing, Passing, NEAR_CONTACT_GAP};
 use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p4::IntersectorVirtuals;
@@ -564,10 +566,12 @@ impl SurfaceIntersector<'_> {
     ) -> Result<()> {
         // 1. For each surface, store UVPoint values and compute and save surface
         //    values (pos, 1st & 2nd derivs, and unitized normal).
-        for ((s, uv), (u_side, v_side)) in [SrfIndex::First, SrfIndex::Second]
+        let mut folded = [None; 2];
+        for (((s, uv), (u_side, v_side)), slot) in [SrfIndex::First, SrfIndex::Second]
             .into_iter()
             .zip(uv_values)
             .zip(sides)
+            .zip(&mut folded)
         {
             *point.uv_pos_mut(s) = uv;
             let flags = EvaluateFlags {
@@ -629,6 +633,14 @@ impl SurfaceIntersector<'_> {
 
             // save the unitized normal (status ignored)
             point.srf_eval_matrix_mut(s)[2][2] = norm.unitize_or_z();
+
+            // Not upstream (#37321): at a corner where the first derivatives are parallel, the
+            // normal the curves that cross them meet there
+            let folded = folded_corner(point.srf_eval_matrix(s), uv, self.domain(s));
+            if let Some(corner) = &folded {
+                point.srf_eval_matrix_mut(s)[2][2] = corner.normal;
+            }
+            *slot = folded;
         }
 
         // Classify the UVPoint Params
@@ -665,7 +677,7 @@ impl SurfaceIntersector<'_> {
             match previous {
                 None => {
                     // 3.a ensure the starter direction points into the surfaces
-                    drop_crv_deriv(point)?;
+                    self.drop_crv_deriv_at(&folded, point)?;
                     if leaves_domain(point) {
                         // negate the xsect starter direction
                         point.uv_curve_pv[0][1] = -point.uv_curve_pv[0][1];
@@ -785,7 +797,7 @@ impl SurfaceIntersector<'_> {
         }
 
         // 5. set IntersectCurve UV Tangents
-        drop_crv_deriv(point)?;
+        self.drop_crv_deriv_at(&folded, point)?;
 
         // 6. Compute/Store angle between normal vectors
         normal_angle(point)?;
@@ -826,10 +838,11 @@ impl SurfaceIntersector<'_> {
                         uv_domain2.evaluate(0.5, 0.5),
                     )?;
 
-                    // Not upstream (solidcraft#38717): only where the surfaces touch
+                    // Not upstream (solidcraft#38717): only where the surfaces touch, and a touch is
+                    // also sought the way touches are found
                     if let Some([a, b, c, d]) = found {
                         let uvs = [Point2::new(a, b), Point2::new(c, d)];
-                        if self.near_contact(k, uvs)?.is_some() {
+                        if self.passing_at(k, uvs)? == Passing::Apart {
                             found = None;
                         }
                     }
@@ -850,7 +863,7 @@ impl SurfaceIntersector<'_> {
                     // opposite tangents: invert and recompute the UV tangents
                     if prev.crv_deriv().dot(point.crv_deriv()) < 0.0 {
                         point.curve_pv[1] = -point.curve_pv[1];
-                        drop_crv_deriv(point)?;
+                        self.drop_crv_deriv_at(&folded, point)?;
                     }
                     // Not upstream (solidcraft#38717): on along the branch the trace came by
                     if touches {
@@ -858,7 +871,7 @@ impl SurfaceIntersector<'_> {
                         if let Some(on) = self.branch_along(k, uvs_found, came)? {
                             point.point_type = IntersectionPointType::Singularity;
                             point.curve_pv[1] = on;
-                            drop_crv_deriv(point)?;
+                            self.drop_crv_deriv_at(&folded, point)?;
                         }
                     }
                 } else if point.point_type == IntersectionPointType::Crossing
@@ -867,7 +880,7 @@ impl SurfaceIntersector<'_> {
                     // the surfaces are tangent: take the previous curve tangent
                     // (unitized, status ignored) and recompute the UV tangents
                     point.curve_pv[1] = prev.crv_deriv().unitize_or_z();
-                    drop_crv_deriv(point)?;
+                    self.drop_crv_deriv_at(&folded, point)?;
                     return Ok(());
                 }
             }
@@ -934,23 +947,16 @@ impl SurfaceIntersector<'_> {
             let Some((uvs, _)) = self.parallel_near(k, &near, from)? else {
                 continue;
             };
-            if let Some(contact) = self.near_contact(k, uvs)? {
+            if self.passing_at(k, uvs)? == Passing::Apart {
+                let contact = self.surface(SrfIndex::First).evaluate_point(k, uvs[0])?;
                 return Ok(step > 0.5 * contact.distance(prev.crv_pos()));
             }
         }
         Ok(false)
     }
 
-    /// The point midway between the surfaces at `uvs`, where they are too far apart to touch
-    /// and near enough for a trace to take that for a touch.
-    fn near_contact(&self, k: &Kernel, uvs: [Point2; 2]) -> Result<Option<Point3>> {
-        let a = self.surface(SrfIndex::First).evaluate_point(k, uvs[0])?;
-        let b = self.surface(SrfIndex::Second).evaluate_point(k, uvs[1])?;
-        Ok((self.passing_at(k, uvs)? == Passing::Apart).then(|| (a + b) / 2.0))
-    }
-
     /// [`passing`] of the surfaces at their parallel point `uvs`.
-    fn passing_at(&self, k: &Kernel, uvs: [Point2; 2]) -> Result<Passing> {
+    pub(super) fn passing_at(&self, k: &Kernel, uvs: [Point2; 2]) -> Result<Passing> {
         let s = [
             self.surface(SrfIndex::First),
             self.surface(SrfIndex::Second),
@@ -1001,6 +1007,26 @@ impl SurfaceIntersector<'_> {
             around(SrfIndex::First, &self.uv_domains[0]),
             around(SrfIndex::Second, &self.uv_domains[1]),
         ]
+    }
+
+    /// [`drop_crv_deriv`], with the derivative at a corner of `folded` from the corner
+    /// ([`FoldedCorner::uv_deriv`]) over a trace's first step.
+    fn drop_crv_deriv_at(
+        &self,
+        folded: &[Option<FoldedCorner>; 2],
+        p: &mut TsectPnt,
+    ) -> Result<()> {
+        let step = self.compute_step_size(0.0);
+        for (s, corner) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(folded) {
+            *p.uv_deriv_mut(s) = match corner.and_then(|c| c.uv_deriv(p.crv_deriv(), step)) {
+                Some(d) => d,
+                None => drop_vectors(p.srf_du(s), p.srf_dv(s), &[p.crv_deriv()])?
+                    .first()
+                    .copied()
+                    .unwrap_or(Vec2::new(0.0, 0.0)),
+            };
+        }
+        Ok(())
     }
 
     /// Not upstream: places `point`, singular on surface `s` (collapsing along
@@ -1775,6 +1801,15 @@ impl SurfaceIntersector<'_> {
             scaled_zero: EFF_ZERO * (1.0 + point.crv_pos().max_dimension()),
         };
 
+        // Not upstream (#35332): where the surfaces cross at more than the angle a boundary is
+        // read along the other surface by, a tangent end of a domain runs along the curve, and
+        // the samples are read against it ([`SurfaceIntersector::is_gap_open`]). Where they
+        // cross at less, every boundary is tangent and the curve may cross it square on (wr579,
+        // wr580); across a seam the surface goes on, and there is nothing behind it (#19692,
+        // #22813): there the samples are read against themselves, as upstream
+        let crossing = !point
+            .srf_norm(SrfIndex::First)
+            .is_parallel_to(point.srf_norm(SrfIndex::Second), deg2rad(2.0));
         let mut beside_seam = false;
         for (s, b) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(&bounds) {
             if !b.tangent_u() && !b.tangent_v() {
@@ -1818,6 +1853,7 @@ impl SurfaceIntersector<'_> {
                     k,
                     point,
                     s,
+                    (crossing && !seam).then_some(b.tangent_u()),
                     bi_norm,
                     tangent,
                     delta,
@@ -1946,13 +1982,17 @@ impl SurfaceIntersector<'_> {
     /// steps `delta, 5 delta, 25 delta, ..` until one side of the point is
     /// classified (the sampling loop of `ClassifyBoundaryStartPointIntersection`):
     /// whether that side is degenerate, and (not upstream, for a `seam`) whether the seam
-    /// passes the other surface on it ([`GapSide::passes`]).
+    /// passes the other surface on it ([`GapSide::passes`]). `foot_on` names the tangent
+    /// boundary the gap's openness is read against ([`SurfaceIntersector::is_gap_open`]):
+    /// `Some(true)` the u boundary (`u` constant), `Some(false)` the v boundary, `None` each
+    /// sample itself, as upstream.
     #[allow(clippy::too_many_arguments)]
     fn walk_gap_side(
         &self,
         k: &Kernel,
         point: &TsectPnt,
         s: SrfIndex,
+        foot_on: Option<bool>,
         bi_norm: Vec3,
         tangent: Vec3,
         delta: f64,
@@ -2068,9 +2108,24 @@ impl SurfaceIntersector<'_> {
                     zero = false;
                 }
 
+                // the point the gap's openness is read against: the boundary point beside
+                // the sample, on the boundary the point is on, or the sample
+                let foot = match foot_on {
+                    Some(u_boundary) => {
+                        let on = point.uv_pos(s);
+                        let foot_uv = if u_boundary {
+                            Point2::new(on.x, uv0.y)
+                        } else {
+                            Point2::new(uv0.x, on.y)
+                        };
+                        self.surface(s).evaluate_point(k, foot_uv)?
+                    }
+                    None => cp,
+                };
+
                 // 2nd: is the gap function open: the first order intersection of the
                 // planes (C, biNorm, tangent) and (S, Su, Sv) must be off a surface
-                let open = self.is_gap_open(o, bi_norm, tangent, cp, uv_drop, o_surf_pv)?;
+                let open = self.is_gap_open(o, bi_norm, tangent, cp, foot, uv_drop, o_surf_pv)?;
 
                 // monotonic and diverging are only tested for a nonzero gap
                 if !zero {
@@ -2117,12 +2172,26 @@ impl SurfaceIntersector<'_> {
     /// `P = S + du Su + dv Sv` nearest to `C` on the plane `(C, biNorm, tangent)` is
     /// outside the other surface's domain or behind the boundary; a singular system
     /// (parallel planes) is open.
+    ///
+    /// Not upstream (#35332): behind the boundary is read from `foot`, the boundary point
+    /// beside `C`, where the surfaces cross ([`SurfaceIntersector::walk_gap_side`]'s
+    /// `foot_on`; else `foot` is `C`, as upstream). A boundary tangent to the other surface
+    /// there runs along the curve within the angle tolerance (2e-2 degrees), and the samples,
+    /// which step along the curve, put `C` inside the boundary by the angle between the two
+    /// times the step. Upstream read `P` behind `C` as behind the boundary, so a curve that
+    /// leaves the boundary and bends back toward it, as every curve that comes back to it
+    /// does, was open at once. A drafted plane cutting 2e-5 mm into a cylinder of radius 5000
+    /// meets it in an arc 0.9 mm long and 1e-4 mm deep that leaves the cylinder's end circle
+    /// at 4.5e-4 rad: both ends were taken for touching points and the arc was lost. Where the
+    /// curve runs exactly along the boundary, `C` is on it and the two readings agree.
+    #[allow(clippy::too_many_arguments)]
     fn is_gap_open(
         &self,
         o: SrfIndex,
         bi_norm: Vec3,
         tangent: Vec3,
         cp: Point3,
+        foot: Point3,
         uv_drop: Point2,
         o_surf_pv: &[[Vec3; 2]; 2],
     ) -> Result<bool> {
@@ -2157,7 +2226,7 @@ impl SurfaceIntersector<'_> {
                 let x0 = sol.x.first().copied().unwrap_or(0.0);
                 let x1 = sol.x.get(1).copied().unwrap_or(0.0);
                 let p_uv = Point2::new(uv_drop.x + x0, uv_drop.y + x1);
-                let pc = o_surf_pv[0][0] + su * x0 + sv * x1 - cp;
+                let pc = o_surf_pv[0][0] + su * x0 + sv * x1 - foot;
                 let pc_dot_bi_norm = pc.dot(bi_norm);
                 Ok(!self.domain(o).contains_point(p_uv, EFF_ZERO) || pc_dot_bi_norm < -EFF_ZERO)
             }

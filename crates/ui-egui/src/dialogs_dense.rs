@@ -638,7 +638,10 @@ fn pattern_restore<T>(host: &mut impl ToolBody, id: &str, choices: impl Iterator
         return None;
     }
     let buttons = choices.iter_mut().map(|((_, target, label, enabled), clicked)| (target.as_str(), label.as_str(), *enabled, clicked)).collect();
-    render(host, [Field::control(id, crate::tool_form::Control::Actions { buttons })]);
+    let buttons = Field::control(id, crate::tool_form::Control::Actions { buttons });
+    // Many of them scroll, so the rows below and the footer stay in reach.
+    let list = format!("{id}_list");
+    render(host, [Field::accessory(&list, crate::tool_form::Accessory::Scroll { visible_rows: 4, children: vec![buttons] })]);
     choices.into_iter().find_map(|((value, _, _, _), clicked)| clicked.then_some(value))
 }
 
@@ -1059,7 +1062,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
-        Kind::StepExport { named_selections, pmi } => {
+        Kind::StepExport { named_selections, pmi, edition } => {
             let mut fields = Vec::new();
             if app.session.named_face_selections().next().is_some() {
                 fields.push(
@@ -1079,6 +1082,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             };
             fields.push(Field::toggle("pmi", tr!(app, "step_export.pmi"), pmi).enabled(has).target("dialog:step:pmi"));
             fields.push(Field::content("step_pmi_help", crate::tool_form::Content::Note(help)));
+            let editions = ["step_export.edition_1", "step_export.edition_3", "step_export.edition_4"];
+            fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
+            fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));
             enter |= render(host, fields)
         }
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
@@ -1870,17 +1876,25 @@ pub(crate) fn primitive_label(key: &str) -> &str {
     }
 }
 
-/// Cylinder and Sphere take their size as a diameter or a radius (#6609). Switching converts the
-/// size, so the part stays as it is, and OK sends the one shown.
+/// Cylinder, Sphere and Cone take their size as a diameter or a radius (#6609), a Cone both of its
+/// sizes (#37527). Switching converts the size, so the part stays as it is, and OK sends the one shown.
 fn round_size_row(host: &mut impl ToolBody, fields: &mut [(&'static str, String)]) {
-    let Some(field) = fields.iter_mut().find(|(k, _)| matches!(*k, "diameter" | "radius")) else { return };
-    let current = usize::from(field.0 == "radius");
+    let Some((key, _)) = fields.iter().find(|(k, _)| matches!(*k, "diameter" | "radius")) else { return };
+    let current = usize::from(*key == "radius");
     let mut selected = current;
     render(host, [Field::segments("size", "Size", &mut selected, &["Diameter", "Radius"], &[])]);
     if selected != current {
         let diameter = selected == 0;
-        field.1 = crate::length_input::scaled(&field.1, diameter);
-        field.0 = if diameter { "diameter" } else { "radius" };
+        for (key, size) in fields.iter_mut() {
+            *key = match (*key, diameter) {
+                ("radius", true) => "diameter",
+                ("diameter", false) => "radius",
+                ("top_radius", true) => "top_diameter",
+                ("top_diameter", false) => "top_radius",
+                _ => continue,
+            };
+            *size = crate::length_input::scaled(size, diameter);
+        }
     }
 }
 
@@ -2055,6 +2069,31 @@ fn degrees(text: &str) -> Option<f64> {
     matches!(kind, solidcraft_engine::doc::expr::Kind::Angle).then(|| value * per_unit * 180.0 / std::f64::consts::PI)
 }
 
+/// Each compact menu covers all eight subsets of the three source axes.
+/// Keep only the command's six booleans with the dialog, even on tool repeat.
+fn align_frame_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    use crate::dialogs_align::frames;
+    let mut on = frames::enabled(d);
+    render(host, [Field::toggle("align_match", tr!("align.match"), &mut on).target("dialog:align:match").with_help(tr!("align.match_tip"))]);
+    frames::configure(d, on);
+    if on {
+        picks_range(host, d, &app.session, 3..5, PickLayout::Inline);
+        let mut enabled = frames::axes(d);
+        let directions = ["U V W", "U", "V", "W", "U V", "U W", "V W", tr!("None")];
+        let masks = [7u8, 1, 2, 4, 3, 5, 6, 0];
+        for (start, id, label) in [(0, "align_travel", tr!("align.travel")), (3, "align_turn", tr!("align.turn"))] {
+            let bits = |m: u8| [m & 1 != 0, m & 2 != 0, m & 4 != 0];
+            let mut selected = masks.iter().position(|m| bits(*m) == enabled[start..start + 3]).unwrap_or(0);
+            render(host, [Field::choice(id, label, &mut selected, &directions).with_help(tr!("align.axes_tip"))]);
+            if let Some(&m) = masks.get(selected) {
+                enabled[start..start + 3].copy_from_slice(&bits(m));
+            }
+        }
+        d.extra.insert("match_axes".into(), json!(enabled));
+    }
+    on
+}
+
 /// Align (#21331): From, To, Flip and Angle on top; the axes, Object Type and the bodies or
 /// components that move besides the From pick's under Options; the snaps under Advanced.
 fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
@@ -2072,13 +2111,16 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
             None => flip_field,
         }],
     );
+    let matching = align_frame_rows(app, d, host);
     // A turn about the target's direction after the move (#6257).
-    let enter = !components && render(host, [Field::expr("angle", "Angle", &mut turn, solidcraft_ui_text::tr_label("none"))]);
+    let may_turn = !matching || crate::dialogs_align::frames::axes(d)[3..].contains(&true);
+    let enter =
+        (!components || matching) && render(host, [Field::expr("angle", "Angle", &mut turn, solidcraft_ui_text::tr_label("none")).enabled(may_turn)]);
     if let Kind::Align { flip, angle, .. } = &mut d.kind {
         (*flip, *angle) = (on, turn);
     }
     if host.expanded("align_options", "Options", false) {
-        if !components {
+        if !components && !matching {
             let [x, y, z] = &mut xyz;
             render(host, [Field::toggle("x", "X", x), Field::toggle("y", "Y", y), Field::toggle("z", "Z", z)]);
         }
@@ -2088,7 +2130,7 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     // Auto takes what each pick is: a face its plane, a round edge or face its circle, a point
     // itself. The snaps only change that for a face (its centre, or a joint origin).
     let snaps = &crate::dialogs_align::SNAPS[..if components { 2 } else { 3 }];
-    if host.expanded("align_advanced", "Advanced", false) {
+    if !matching && host.expanded("align_advanced", "Advanced", false) {
         for (label, key) in [("From Snap", "from_snap"), ("To Snap", "to_snap")] {
             extra_choice(host, &mut d.extra, label, key, key, snaps);
         }
@@ -2531,7 +2573,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Primitive { cmd, fields, operation, at, .. } => {
             let from_sketch =
                 *cmd == "solid.coil" && d.inputs.first().is_some_and(|i| i.items.iter().any(|item| matches!(item, Sel::Profile { .. })));
-            if matches!(*cmd, "solid.cylinder" | "solid.sphere") {
+            if matches!(*cmd, "solid.cylinder" | "solid.sphere" | "solid.cone") {
                 round_size_row(host, fields);
             }
             let coil_by = if *cmd == "solid.coil" { coil_size_by(&d.extra) } else { 0 };
@@ -4319,9 +4361,10 @@ mod tests {
         h.frames(3);
     }
 
-    /// #35866: a Chamfer whose picks stand for more edges than one feature takes (two faces of a
-    /// plate with many slots, 1368 edges) says so before OK, the count and the limit in the words,
-    /// and OK waits; 1001 points along one edge reach the same refusal cheaply.
+    /// #35866: a Chamfer whose picks stand for more edges than one feature takes (the faces of a
+    /// plate with very many slots) says so before OK, the count and the limit in the words, and OK
+    /// waits; one point more than the limit (4096 since #35335) along one edge reaches the same
+    /// refusal cheaply.
     #[test]
     fn a_chamfer_of_more_edges_than_one_feature_takes_says_how_many_before_ok() {
         let mut h = Harness::new();
@@ -4345,7 +4388,7 @@ mod tests {
         }
         h.frames(2);
         let shown = h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone()).unwrap_or_default();
-        assert!(shown.contains("1001 edges") && shown.contains("at most 1000"), "the count and the limit before OK: {shown:?}");
+        assert!(shown.contains("4097 edges") && shown.contains("at most 4096"), "the count and the limit before OK: {shown:?}");
         assert!(!h.app.viewport.corner_ok, "OK waits for fewer edges");
     }
 
