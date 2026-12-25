@@ -1,0 +1,1 @@
+make: a Ruled, Blend, Boundary or lofted surface, or a sweep, pipe or pattern along a body's edges, picked at the point where a tube's seam meets its rim takes the rim, not the seam (#38869)

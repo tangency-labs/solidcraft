@@ -31,6 +31,7 @@ use crate::body::Body;
 use crate::bridge::Continuity;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
+use crate::surfaces::rim_at_seam_end;
 use crate::{KernelError, Result};
 use solidcore_nurbs::loop_dome::dome_loop;
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
@@ -831,7 +832,8 @@ fn closed_chain(record: &b::Brep, mut picked: Vec<usize>) -> Result<Vec<(usize, 
     Ok(chain)
 }
 
-/// The record edge whose curve comes nearest `p` (by samples along each), within `reach`.
+/// The record edge whose curve comes nearest `p` (by samples along each), within `reach` (a
+/// twentieth of the body's size); where a seam ends on a rim, the rim ([`rim_at_seam_end`]).
 fn nearest_edge(record: &b::Brep, p: Vec3, reach: f64) -> Option<usize> {
     let mut best: Option<(f64, usize)> = None;
     for (i, e) in record.edges.iter().enumerate() {
@@ -845,7 +847,9 @@ fn nearest_edge(record: &b::Brep, p: Vec3, reach: f64) -> Option<usize> {
             }
         }
     }
-    best.filter(|(d, _)| *d <= reach).map(|(_, e)| e)
+    let (_, e) = best.filter(|(d, _)| *d <= reach)?;
+    // At the seam's end: within a billionth of the body's size.
+    Some(rim_at_seam_end(record, reach * 2e-8 + 1e-9, p, e).unwrap_or(e))
 }
 
 /// One edge of the loop as the fill samples it: `t` from 0 at the loop's start of the edge to 1 at
