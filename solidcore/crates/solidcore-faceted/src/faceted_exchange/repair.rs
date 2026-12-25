@@ -67,6 +67,7 @@ use super::difference;
 use super::mesh::{weld_mapped, Mesh, Refusal};
 use crate::math::{det, Vec3};
 use crate::mesh_reduce::volume::solid_angle_terms;
+use cad_geom::disjoint::root;
 
 type V3 = [f64; 3];
 type Tri = [u32; 3];
@@ -1796,22 +1797,6 @@ fn by_ears(
     Ok(fill)
 }
 
-/// The group `i` is in: the index its chain of parents ends at (union–find).
-fn root(group: &mut [usize], mut i: usize) -> usize {
-    loop {
-        let up = group.get(i).copied().unwrap_or(i);
-        if up == i {
-            return i;
-        }
-        // Point past the parent, halving the path.
-        let above = group.get(up).copied().unwrap_or(up);
-        if let Some(slot) = group.get_mut(i) {
-            *slot = above;
-        }
-        i = up;
-    }
-}
-
 /// The edge-connected piece of each triangle, as the index of one triangle of it.
 fn pieces(tris: &[Tri]) -> Vec<usize> {
     pieces_joining(tris, |_| true)
@@ -2008,7 +1993,7 @@ fn pinched_edges(
     }
     // One surface, not shells meeting along edges: its facets are all joined across edges of
     // two facets (union-find, by facet).
-    let mut root: Vec<usize> = (0..welded.len()).collect();
+    let mut parent: Vec<usize> = (0..welded.len()).collect();
     let mut across = HashMap::<(u32, u32), usize>::new();
     across
         .try_reserve(welded.len().saturating_mul(2))
@@ -2023,17 +2008,17 @@ fn pinched_edges(
                 continue;
             }
             if let Some(j) = across.remove(&k) {
-                let (ri, rj) = (find_root(&mut root, i), find_root(&mut root, j));
-                if let Some(r) = root.get_mut(ri) {
-                    *r = rj;
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                if let Some(slot) = parent.get_mut(ri) {
+                    *slot = rj;
                 }
             } else {
                 across.insert(k, i);
             }
         }
     }
-    let one = find_root(&mut root, 0);
-    if (1..welded.len()).any(|i| find_root(&mut root, i) != one) {
+    let one = root(&mut parent, 0);
+    if (1..welded.len()).any(|i| root(&mut parent, i) != one) {
         return Ok(None);
     }
     let at = |c: u32| positions.get(c as usize).copied();
@@ -2049,21 +2034,6 @@ fn pinched_edges(
         })
         .min_by(|x, y| cmp_point(&x[0], &y[0]).then_with(|| cmp_point(&x[1], &y[1])));
     Ok(first.map(|first| (pinched.len(), first)))
-}
-
-/// The root of facet `i` in a union-find, halving the path on the way.
-fn find_root(root: &mut [usize], mut i: usize) -> usize {
-    while let Some(&up) = root.get(i) {
-        if up == i {
-            break;
-        }
-        let above = root.get(up).copied().unwrap_or(up);
-        if let Some(r) = root.get_mut(i) {
-            *r = above;
-        }
-        i = up;
-    }
-    i
 }
 
 /// Why the repair refuses when the weld does: a limit stays a limit (the weld could not reserve

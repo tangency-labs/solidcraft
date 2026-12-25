@@ -33,6 +33,7 @@ use super::geometry::Bounds;
 use super::mesh::Mesh;
 use crate::geom::certified::next_up;
 use crate::math::det;
+use cad_geom::disjoint::{join_least, root};
 
 type V3 = [f64; 3];
 
@@ -474,7 +475,7 @@ fn sheets(triangles: &[[u32; 3]], at_edge: &[FacesAt]) -> Vec<usize> {
     let mut sheet: Vec<usize> = (0..triangles.len()).collect();
     for (_, faces) in at_edge {
         if let &[(first, _), (second, _)] = faces.as_slice() {
-            unite(&mut sheet, first, second);
+            join_least(&mut sheet, first, second);
         }
     }
     (0..triangles.len())
@@ -547,7 +548,7 @@ fn apart(points: &[V3], triangles: &[[u32; 3]], of: impl Fn(usize) -> u32) -> Me
     let mut group: Vec<usize> = (0..triangles.len() * 3).collect();
     let tie = |group: &mut [usize], first: usize, second: usize, (a, b): (u32, u32)| {
         for corner in [a, b] {
-            unite(group, slot(first, corner), slot(second, corner));
+            join_least(group, slot(first, corner), slot(second, corner));
         }
     };
     for (edge, faces) in &at_edge {
@@ -589,30 +590,6 @@ fn apart(points: &[V3], triangles: &[[u32; 3]], of: impl Fn(usize) -> u32) -> Me
         out.triangles.push(corners);
     }
     out
-}
-
-fn root(group: &mut [usize], mut i: usize) -> usize {
-    loop {
-        let Some(&parent) = group.get(i) else {
-            return i;
-        };
-        if parent == i {
-            return i;
-        }
-        let grand = group.get(parent).copied().unwrap_or(parent);
-        if let Some(slot) = group.get_mut(i) {
-            *slot = grand;
-        }
-        i = grand;
-    }
-}
-
-/// The groups of `a` and `b` made one, named by the lesser of their roots.
-fn unite(group: &mut [usize], a: usize, b: usize) {
-    let (a, b) = (root(group, a), root(group, b));
-    if let Some(slot) = group.get_mut(a.max(b)) {
-        *slot = a.min(b);
-    }
 }
 
 /// Split the triangles whose open edge another open corner lies on, so that faces meeting
@@ -1077,7 +1054,7 @@ fn flatten(points: &mut Vec<V3>, triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u
             .get(&(*facing, level.saturating_add(1)))
             .and_then(|above| above.first());
         for other in members.iter().skip(1).chain(next) {
-            unite(&mut group, head, *other);
+            join_least(&mut group, head, *other);
         }
     }
     let mut in_plane: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -1409,7 +1386,7 @@ fn shells(mesh: &Mesh) -> Vec<Mesh> {
     let within = |t: &[u32; 3]| t.iter().all(|c| (*c as usize) < mesh.positions.len());
     for t in mesh.triangles.iter().filter(|t| within(t)) {
         for (a, b) in [(t[0], t[1]), (t[1], t[2])] {
-            unite(&mut group, a as usize, b as usize);
+            join_least(&mut group, a as usize, b as usize);
         }
     }
     let mut pieces: BTreeMap<usize, Vec<[u32; 3]>> = BTreeMap::new();
@@ -1521,7 +1498,7 @@ pub fn join(parts: &[Mesh]) -> Mesh {
             });
         for (a, b) in met {
             if let (Some(&a), Some(&b)) = (joined.part.get(a), joined.part.get(b)) {
-                unite(&mut one, a as usize, b as usize);
+                join_least(&mut one, a as usize, b as usize);
             }
         }
         if kept.len() < joined.triangles.len() {
@@ -1638,7 +1615,7 @@ pub fn islands(mesh: &Mesh) -> Vec<Mesh> {
     let of = |i: u32| corner.get(i as usize).copied().unwrap_or(0);
     for t in &mesh.triangles {
         for (a, b) in [(t[0], t[1]), (t[1], t[2])] {
-            unite(&mut group, of(a), of(b));
+            join_least(&mut group, of(a), of(b));
         }
     }
     let mut pieces: BTreeMap<usize, Mesh> = BTreeMap::new();
@@ -1682,7 +1659,7 @@ pub fn solids(mesh: &Mesh) -> Vec<Mesh> {
                 && root(&mut group, first) != root(&mut group, second)
                 && lie_against(first_faces, second_faces)
             {
-                unite(&mut group, first, second);
+                join_least(&mut group, first, second);
             }
         }
     }

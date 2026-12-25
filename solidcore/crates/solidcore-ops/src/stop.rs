@@ -20,6 +20,7 @@
 
 use std::collections::BTreeSet;
 
+use cad_geom::disjoint::{join_least, root};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::{
     edgeuse_binormal_away_from, unit_direction, vertex_match_tolerance,
@@ -584,14 +585,6 @@ fn taken(cur: Body, rorder: &Order, kept: &[bool]) -> Result<Stopped> {
     Ok(Stopped { record, from })
 }
 
-/// The region face `i` belongs to: the root of its chain in `parent` (union-find).
-fn root(parent: &[usize], mut i: usize) -> usize {
-    while let Some(&p) = parent.get(i).filter(|p| **p != i) {
-        i = p;
-    }
-    i
-}
-
 /// Which record faces of the imprinted walls `cur` (record `record`, the edges a body cut
 /// `cut`) are kept: the regions, faces joined across edges no body cut, that hold a vertex at
 /// one of `starts`.
@@ -601,7 +594,7 @@ fn kept_regions(
     cut: &[bool],
     starts: &[[f64; 3]],
 ) -> Result<Vec<bool>> {
-    let parent = joined(record, cut);
+    let mut parent = joined(record, cut);
     let (lo, hi) = cur.bounds()?;
     let size = box_max_distance_to_point(lo, hi, lo)?;
     let accept = vertex_match_tolerance(largest_tolerance(record), size);
@@ -623,7 +616,7 @@ fn kept_regions(
             .iter()
             .any(|v| at_start.get(*v as usize).copied().unwrap_or(false))
         {
-            wanted.extend(edge.uses.iter().map(|u| root(&parent, u.face as usize)));
+            wanted.extend(edge.uses.iter().map(|u| root(&mut parent, u.face as usize)));
         }
     }
     if wanted.is_empty() {
@@ -632,7 +625,7 @@ fn kept_regions(
         ));
     }
     Ok((0..parent.len())
-        .map(|f| wanted.contains(&root(&parent, f)))
+        .map(|f| wanted.contains(&root(&mut parent, f)))
         .collect())
 }
 
@@ -649,10 +642,7 @@ fn joined(record: &Record, cut: &[bool]) -> Vec<usize> {
             let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
                 continue;
             };
-            let (a, b) = (root(&parent, a), root(&parent, b));
-            if let Some(slot) = parent.get_mut(a.max(b)) {
-                *slot = a.min(b);
-            }
+            join_least(&mut parent, a, b);
         }
     }
     parent
@@ -678,7 +668,7 @@ fn regions_at(
         ),
     })?;
     let native = cur.lock().face_list().to_vec();
-    let parent = joined(record, cut);
+    let mut parent = joined(record, cut);
     let mut wanted = BTreeSet::new();
     for i in picked {
         let at = native
@@ -687,10 +677,10 @@ fn regions_at(
             .ok_or_else(|| {
                 Error::Internal("stop_extension: a picked piece is not in the record".into())
             })?;
-        wanted.insert(root(&parent, at));
+        wanted.insert(root(&mut parent, at));
     }
     Ok((0..parent.len())
-        .map(|f| wanted.contains(&root(&parent, f)))
+        .map(|f| wanted.contains(&root(&mut parent, f)))
         .collect())
 }
 

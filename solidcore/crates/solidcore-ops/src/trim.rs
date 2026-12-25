@@ -43,6 +43,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use cad_geom::disjoint::root;
 use solidcore::blend::feature_executive::{EndCap, FeatureExecutive, RebuildBrepType};
 use solidcore::blend::fillet_removal::ring::bands_left_without_area;
 use solidcore::boolean::api_brep::boolean_with_curves;
@@ -374,16 +375,6 @@ fn sheet_regions(
     closed: bool,
     cutter: Cutter,
 ) -> Result<(Body, Order, Vec<usize>, f64)> {
-    fn root(region: &[usize], mut i: usize) -> Result<usize> {
-        for _ in 0..=region.len() {
-            let next = *region.get(i).ok_or(Error::Exception)?;
-            if next == i {
-                return Ok(i);
-            }
-            i = next;
-        }
-        Err(Error::Exception)
-    }
     if std::ptr::eq(body, sheet) {
         return Err(Error::Argument);
     }
@@ -427,14 +418,12 @@ fn sheet_regions(
             continue;
         };
         for other in edge.uses.iter().skip(1) {
-            let a = root(&region, first.face as usize)?;
-            let b = root(&region, other.face as usize)?;
+            let a = root(&mut region, first.face as usize);
+            let b = root(&mut region, other.face as usize);
             *region.get_mut(a.max(b)).ok_or(Error::Exception)? = a.min(b);
         }
     }
-    let region = (0..region.len())
-        .map(|i| root(&region, i))
-        .collect::<Result<Vec<_>>>()?;
+    let region: Vec<usize> = (0..region.len()).map(|i| root(&mut region, i)).collect();
     let mut separated = false;
     for (edge, id) in record.edges.iter().zip(&order.edges) {
         if !common.contains(id) {

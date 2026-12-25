@@ -552,6 +552,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface::BSplineSurfaceForm;
 use crate::surface::implicit::{side_bounds, Revolution, SideBound};
 use crate::surface::surface::Surface;
+use cad_geom::disjoint::{join_least, root};
 
 const OP: &str = "surface::surface::certified_line::isolate";
 
@@ -2360,31 +2361,6 @@ fn meeting_pairs(rects: &[[Ivl; 2]], mut found: impl FnMut(usize, usize)) -> boo
     true
 }
 
-/// The least member of `i`'s set (every member points to a smaller one or itself, so the
-/// walk ends), halving the path on the way.
-fn root_of(parent: &mut [usize], mut i: usize) -> usize {
-    while let Some(&p) = parent.get(i) {
-        if p >= i {
-            break;
-        }
-        let up = parent.get(p).copied().unwrap_or(p);
-        if let Some(slot) = parent.get_mut(i) {
-            *slot = up;
-        }
-        i = p;
-    }
-    i
-}
-
-/// Joins the sets of `i` and `j`, named by the lesser of their least members.
-fn join(parent: &mut [usize], i: usize, j: usize) {
-    let (a, b) = (root_of(parent, i), root_of(parent, j));
-    let (keep, gone) = if a <= b { (a, b) } else { (b, a) };
-    if let Some(slot) = parent.get_mut(gone) {
-        *slot = keep;
-    }
-}
-
 /// One searched leaf of a solve as the components read it (module docs, "Components").
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SearchedLeaf {
@@ -2561,11 +2537,11 @@ pub(crate) fn drop_fenced(
         for (i, list) in near.iter().enumerate() {
             for &j in list {
                 if member(i) && member(j) {
-                    join(&mut parent, i, j);
+                    join_least(&mut parent, i, j);
                 }
             }
         }
-        let set: Vec<usize> = (0..n).map(|i| root_of(&mut parent, i)).collect();
+        let set: Vec<usize> = (0..n).map(|i| root(&mut parent, i)).collect();
         let readable = |l: usize| view.get(l).is_some_and(SearchedLeaf::reads_absence);
         // what keeps each set (conditions 2 and 3 as far as the records tell them), whether
         // it reads across a leaf's border, and the sides it must show farther (1 and 2)
@@ -2989,7 +2965,7 @@ pub(crate) fn components(
             _ => false,
         };
         if overlap {
-            join(&mut parent, i, j);
+            join_least(&mut parent, i, j);
         }
     });
     if !within {
@@ -3034,7 +3010,7 @@ pub(crate) fn components(
                 if !((direct || corner) && overlap) {
                     continue;
                 }
-                join(&mut parent, i, j);
+                join_least(&mut parent, i, j);
                 let mut mark = |k: usize| {
                     for x in [i, j] {
                         if let Some(slot) = glued.get_mut(k).and_then(|g| g.get_mut(x)) {
@@ -3058,7 +3034,7 @@ pub(crate) fn components(
         let Some(&b) = out.boxes.get(i) else {
             continue;
         };
-        let first = root_of(&mut parent, i);
+        let first = root(&mut parent, i);
         let c = if let Some(c) = named.get(first).copied().flatten() {
             c
         } else {
@@ -4546,7 +4522,7 @@ fn root_classes(boxes: &[PlacedBox]) -> Option<Vec<Vec<[Ivl; 2]>>> {
     for (i, (ui, ei)) in roots.iter().enumerate() {
         for (j, (uj, ej)) in roots.iter().enumerate().skip(i + 1) {
             if in_unique(ei, *uj) || in_unique(ej, *ui) {
-                join(&mut parent, i, j);
+                join_least(&mut parent, i, j);
             } else if !apart(ei, ej) {
                 return None;
             }
@@ -4555,7 +4531,7 @@ fn root_classes(boxes: &[PlacedBox]) -> Option<Vec<Vec<[Ivl; 2]>>> {
     let mut classes: Vec<Vec<[Ivl; 2]>> = Vec::new();
     let mut slot_of: Vec<Option<usize>> = vec![None; roots.len()];
     for (i, (unique, _)) in roots.iter().enumerate() {
-        let first = root_of(&mut parent, i);
+        let first = root(&mut parent, i);
         let k = if let Some(k) = slot_of.get(first).copied().flatten() {
             k
         } else {

@@ -141,6 +141,7 @@ use super::{
 use crate::spline::NurbsSurface;
 use crate::MAX_SPLINE_DEGREE;
 use cad_geom::bezier::HPoint;
+use cad_geom::disjoint::{join_least, root};
 use cad_geom::interval::gamma;
 use cad_geom::prelude::*;
 use cad_values::Vec3;
@@ -745,38 +746,6 @@ fn check_connected(partners: &[Sides]) -> SplineResult<()> {
     Ok(())
 }
 
-/// Union–find over dense indices.
-struct Dsu(Vec<usize>);
-
-impl Dsu {
-    fn new(n: usize) -> Dsu {
-        Dsu((0..n).collect())
-    }
-
-    fn find(&mut self, x: usize) -> usize {
-        let mut x = x;
-        for _ in 0..self.0.len() {
-            let up = self.0.get(x).copied().unwrap_or(x);
-            if up == x {
-                break;
-            }
-            let above = self.0.get(up).copied().unwrap_or(up);
-            if let Some(slot) = self.0.get_mut(x) {
-                *slot = above;
-            }
-            x = above;
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let (ra, rb) = (self.find(a), self.find(b));
-        if let Some(slot) = self.0.get_mut(ra.max(rb)) {
-            *slot = ra.min(rb);
-        }
-    }
-}
-
 /// The sheet-wide point of every chart vertex, and their number (module notes).
 fn point_classes(charts: &[TMesh], pairs: &[Pairs]) -> SplineResult<(Vec<Vec<usize>>, usize)> {
     let mut offset = Vec::with_capacity(charts.len());
@@ -785,7 +754,7 @@ fn point_classes(charts: &[TMesh], pairs: &[Pairs]) -> SplineResult<(Vec<Vec<usi
         offset.push(total);
         total += m.vertices().len();
     }
-    let mut dsu = Dsu::new(total);
+    let mut dsu: Vec<usize> = (0..total).collect();
     for p in pairs {
         let (Some(ma), Some(mb), Some(&oa), Some(&ob)) = (
             charts.get(p.a.0),
@@ -801,7 +770,7 @@ fn point_classes(charts: &[TMesh], pairs: &[Pairs]) -> SplineResult<(Vec<Vec<usi
             let (Some(va), Some(vb)) = (ma.vertex_at(ia, ja), mb.vertex_at(ib, jb)) else {
                 return invalid("a line across a join has no point on it");
             };
-            dsu.union(oa + va, ob + vb);
+            join_least(&mut dsu, oa + va, ob + vb);
         }
     }
     let mut class: Vec<Option<usize>> = vec![None; total];
@@ -810,7 +779,7 @@ fn point_classes(charts: &[TMesh], pairs: &[Pairs]) -> SplineResult<(Vec<Vec<usi
     for (m, &o) in charts.iter().zip(&offset) {
         let mut list = Vec::with_capacity(m.vertices().len());
         for v in 0..m.vertices().len() {
-            let root = dsu.find(o + v);
+            let root = root(&mut dsu, o + v);
             let slot = class
                 .get_mut(root)
                 .ok_or_else(|| SplineError::Invalid("a point class out of range".into()))?;
@@ -870,15 +839,16 @@ fn line_classes(
                     .unwrap_or(false)
         })
     };
-    let (mut keys, mut values) = (Dsu::new(total), Dsu::new(total));
+    let mut keys: Vec<usize> = (0..total).collect();
+    let mut values = keys.clone();
     for p in pairs {
         let (da, db) = (p.a.1.along(), p.b.1.along());
         for &(x, y) in &p.lines {
             if let (Some(u), Some(w)) = (slot(p.a.0, da, x), slot(p.b.0, db, y)) {
                 if !at_star(p.a.0, p.a.1, x) {
-                    keys.union(u, w);
+                    join_least(&mut keys, u, w);
                 }
-                values.union(u, w);
+                join_least(&mut values, u, w);
             }
         }
         let (Some(ma), Some(mb)) = (charts.get(p.a.0), charts.get(p.b.0)) else {
@@ -886,7 +856,7 @@ fn line_classes(
         };
         let ((dsa, xa), (dsb, xb)) = (side_line(&ma.grid, p.a.1), side_line(&mb.grid, p.b.1));
         if let (Some(u), Some(w)) = (slot(p.a.0, dsa, xa), slot(p.b.0, dsb, xb)) {
-            keys.union(u, w);
+            join_least(&mut keys, u, w);
         }
     }
     let mut key_id: Vec<Option<u32>> = vec![None; total];
@@ -906,7 +876,7 @@ fn line_classes(
             for x in 0..d.pick(m.grid.ns(), m.grid.nt()) {
                 let u = slot(k, d, x)
                     .ok_or_else(|| SplineError::Invalid("a line class out of range".into()))?;
-                let r = keys.find(u);
+                let r = root(&mut keys, u);
                 let id = if let Some(id) = key_id.get(r).copied().flatten() {
                     id
                 } else {
@@ -919,7 +889,7 @@ fn line_classes(
                     }
                     id
                 };
-                let vr = values.find(u);
+                let vr = root(&mut values, u);
                 match member.entry((vr, k)) {
                     Entry::Vacant(e) => {
                         e.insert(u);

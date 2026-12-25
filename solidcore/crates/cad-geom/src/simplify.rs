@@ -15,6 +15,7 @@
 //! triangles lie from the original surface, and how far the original's lie from it, at most. The
 //! second way counts what a level leaves out, as where a thin plate keeps part of a face (#32627).
 
+use crate::disjoint::root;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -906,21 +907,6 @@ impl Collapser {
 /// curved surface: [`Level::smoothed`] keeps that edge sharp. A display mesh's neighbouring
 /// facets turn by 20° at most, so a curved face stays smooth.
 const CREASE_COS: f64 = 0.819_152_044_288_991_8;
-
-/// The representative of `x`'s set in the union-find `parent` (halving the path as it goes).
-fn root(parent: &mut [usize], mut x: usize) -> usize {
-    while let Some(&p) = parent.get(x) {
-        if p == x {
-            break;
-        }
-        let up = parent.get(p).copied().unwrap_or(p);
-        if let Some(slot) = parent.get_mut(x) {
-            *slot = up;
-        }
-        x = up;
-    }
-    x
-}
 
 impl Level {
     /// This level as a mesh with a normal at each corner, for a level of a smooth mesh. At each
