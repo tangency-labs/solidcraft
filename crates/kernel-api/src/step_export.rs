@@ -2,9 +2,11 @@
 //! to write ([`ExportBody`], [`ExportProduct`]), the file's header ([`StepHeader`]), the text and
 //! the written identity of each body's faces, edges and vertices ([`StepExport`]), and the AP242
 //! semantic PMI written on them ([`StepPmi`] and its parts), with the like round features a
-//! pattern size counts ([`RoundFeature`]). The kernel writes the entities; which
+//! pattern size counts ([`RoundFeature`]), and the curves written beside the bodies or without any
+//! ([`CurveSet`]: a sketch's). The kernel writes the entities; which
 //! annotation becomes which record is decided above it.
 
+pub use solidcore_record::curve_set::{CurveSet, SetCurve};
 pub use solidcore_record::step::protocol::Ap242Edition;
 
 /// A whole round hole or boss of a body, as a PMI size of several like features (`4X Ø6`) counts

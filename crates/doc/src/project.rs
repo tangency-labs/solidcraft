@@ -2225,7 +2225,7 @@ pub(crate) fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<Wi
 /// The exact record curves of a 3D sketch wire, in order, where the wire has an exact form:
 /// an arc, a control point spline, a fit spline (joined into one C1 cubic B-spline), a line,
 /// or a linked curve's own exact pieces. Empty for a point or a polyline-only wire.
-fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
+pub(crate) fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
     use solidcraft_kernel::api::record::brep::Curve;
     if let Some(arc) = &wire.arc {
         let sweep = solidcraft_sketch::arc_sweep(arc);
@@ -2235,24 +2235,10 @@ fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
     if let Some(c) = wire.control_curve() {
         return Ok(vec![c]);
     }
-    if wire.fit.len() >= 3 {
-        let spans = solidcraft_geom::catmull_rom::beziers(&wire.fit).ok_or_else(|| DocError::Invalid("the 3D sketch spline is not finite".into()))?;
-        if let Some(first) = spans.first() {
-            let mut points = Vec::with_capacity(spans.len() * 3 + 1);
-            let mut knots = Vec::with_capacity(spans.len() * 3 + 5);
-            points.push([first[0].x, first[0].y, first[0].z]);
-            let mut u = 0.0;
-            knots.extend([u; 4]);
-            for (i, span) in spans.iter().enumerate() {
-                for p in &span[1..] {
-                    points.push([p.x, p.y, p.z]);
-                }
-                u += span[0].dist(span[3]).sqrt().max(1e-9);
-                let mult = if i + 1 == spans.len() { 4 } else { 3 };
-                knots.extend(std::iter::repeat_n(u, mult));
-            }
-            return Ok(vec![WireCurve { curve: Curve::Spline { knots, points }, interval: [0.0, u] }]);
-        }
+    if wire.fit.len() >= 3
+        && let Some(spline) = through_points(&wire.fit)?
+    {
+        return Ok(vec![spline]);
     }
     if let [a, b] = wire.fit.as_slice()
         && a.dist(*b) > 1e-9
@@ -2260,6 +2246,28 @@ fn wire_exact_curves(wire: &solidcraft_sketch::Wire) -> Result<Vec<WireCurve>> {
         return Ok(vec![WireCurve { curve: Curve::Line { start: (*a).into(), end: (*b).into() }, interval: [0.0, 1.0] }]);
     }
     Ok(wire.exact.clone())
+}
+
+/// The centripetal Catmull–Rom spline through three or more points as one C1 cubic B-spline, a span
+/// between each two of them; `None` for fewer points.
+pub(crate) fn through_points(fit: &[Vec3]) -> Result<Option<WireCurve>> {
+    use solidcraft_kernel::api::record::brep::Curve;
+    let spans = solidcraft_geom::catmull_rom::beziers(fit).ok_or_else(|| DocError::Invalid("the 3D sketch spline is not finite".into()))?;
+    let Some(first) = spans.first() else { return Ok(None) };
+    let mut points = Vec::with_capacity(spans.len() * 3 + 1);
+    let mut knots = Vec::with_capacity(spans.len() * 3 + 5);
+    points.push([first[0].x, first[0].y, first[0].z]);
+    let mut u = 0.0;
+    knots.extend([u; 4]);
+    for (i, span) in spans.iter().enumerate() {
+        for p in &span[1..] {
+            points.push([p.x, p.y, p.z]);
+        }
+        u += span[0].dist(span[3]).sqrt().max(1e-9);
+        let mult = if i + 1 == spans.len() { 4 } else { 3 };
+        knots.extend(std::iter::repeat_n(u, mult));
+    }
+    Ok(Some(WireCurve { curve: Curve::Spline { knots, points }, interval: [0.0, u] }))
 }
 
 /// Project a 3D sketch wire onto `plane`, keeping its exact analytic or spline image when the

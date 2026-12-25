@@ -1,11 +1,11 @@
 //! Plain reads and builds of record values that need no kernel: the record curve a sketch
-//! segment is on its plane, the edges a face uses, and the analytic surface a face lies on with
+//! segment, ellipse or control point spline is on its plane, the edges a face uses, and the analytic surface a face lies on with
 //! its outward side ([`Surf`]), and the heap bytes a record curve holds
 //! ([`record_curve_heap_bytes`]). Every kernel's adapter and the features
 //! that build faces themselves share them.
 
 use solidcore_record::brep::{self, Brep, Frame, Loop, Shell, Surface};
-use solidcore_record::{Plane, Vec3};
+use solidcore_record::{Plane, Vec2, Vec3};
 
 /// A sketch segment on `plane` as the record curve that is it, on its interval, running the
 /// segment's way: a line, a circle (an arc's; clockwise ones on the frame turned over), a cubic
@@ -49,6 +49,46 @@ pub fn sketch_record_curve(plane: &Plane, s: &solidcore_record::Seg2) -> Option<
         _ => false,
     };
     (ok && out.1.iter().all(|t| t.is_finite())).then_some(out)
+}
+
+/// A whole ellipse drawn on `plane` as the record curve that is it, on its interval: its centre,
+/// the end of its major axis and its minor radius. `None` where it is none: numbers that are not
+/// finite, or an axis with no length.
+pub fn sketch_record_ellipse(plane: &Plane, center: Vec2, major: Vec2, minor: f64) -> Option<(brep::Curve, [f64; 2])> {
+    let v = |v: Vec3| [v.x, v.y, v.z];
+    let axis = cad_geom::sketch::line_direction(center, major)?;
+    let reach = cad_geom::sketch::along(major - center, axis);
+    let frame = Frame {
+        origin: v(cad_geom::sketch::plane_to_world(plane, center)),
+        x_axis: v(cad_geom::sketch::plane_dir_to_world(plane, axis)),
+        y_axis: v(cad_geom::sketch::plane_dir_to_world(plane, Vec2::new(-axis.y, axis.x))),
+    };
+    let finite = frame.origin.iter().chain(&frame.x_axis).chain(&frame.y_axis).all(|x| x.is_finite());
+    let sized = [reach, minor].iter().all(|r| r.is_finite() && *r > 0.0);
+    (finite && sized).then_some((brep::Curve::Ellipse { frame, radii: [reach, minor] }, [0.0, std::f64::consts::TAU]))
+}
+
+/// A control point spline drawn on `plane` as the record curve that is it, on its domain: its
+/// degree, its full `knots`, a weight for each point and its control points. All weights alike make a plain
+/// B-spline. `None` where the counts do not fit, a weight is not positive or a number is not
+/// finite.
+pub fn sketch_record_spline(plane: &Plane, degree: usize, knots: &[f64], weights: &[f64], points: &[Vec2]) -> Option<(brep::Curve, [f64; 2])> {
+    let n = points.len();
+    let counts = degree >= 1 && n > degree && weights.len() == n && Some(knots.len()) == n.checked_add(degree)?.checked_add(1);
+    let finite = knots.iter().chain(weights).all(|x| x.is_finite()) && points.iter().all(|p| p.x.is_finite() && p.y.is_finite());
+    if !counts || !finite || weights.iter().any(|w| *w <= 0.0) {
+        return None;
+    }
+    let interval = [*knots.get(degree)?, *knots.get(n)?];
+    let knots = knots.to_vec();
+    let curve = if weights.windows(2).any(|w| matches!(w, [a, b] if a != b)) {
+        let homogeneous = points.iter().zip(weights).map(|(p, w)| cad_geom::sketch::plane_to_world_weighted(plane, *p, *w)).collect();
+        brep::Curve::RationalSpline { knots, homogeneous }
+    } else {
+        let on = |p: &Vec2| cad_geom::sketch::plane_to_world(plane, *p);
+        brep::Curve::Spline { knots, points: points.iter().map(on).map(|q| [q.x, q.y, q.z]).collect() }
+    };
+    (interval[0] < interval[1]).then_some((curve, interval))
 }
 
 /// The record edges each face of `b` uses.

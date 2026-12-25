@@ -3,6 +3,7 @@
 //! a kind says what it is called, which export parameters it takes, and what writes it.
 
 use solidcraft_doc::{Metadata, ModelBody, ModelState};
+use solidcraft_kernel::CurveSet;
 
 use crate::{IoError, MeshOptions, PartsAs, Result};
 
@@ -20,6 +21,9 @@ pub struct WriteRequest<'a> {
     pub state: &'a ModelState,
     /// The bodies to write, by name: all when empty.
     pub bodies: &'a [String],
+    /// The curves of sketches to write beside the bodies, in the coordinates of the bodies. Only a
+    /// format that takes `sketch_curves` is given any.
+    pub curves: &'a [CurveSet],
     /// Objects of several bodies: a name, and the names of its bodies.
     pub parts: &'a [(String, Vec<String>)],
     pub parts_as: PartsAs,
@@ -35,9 +39,9 @@ impl<'a> WriteRequest<'a> {
     /// The bodies asked for, in the model's order.
     ///
     /// # Errors
-    /// There are none.
+    /// There are none, and no curves to write instead.
     pub fn selected(&self) -> Result<Vec<&'a ModelBody>> {
-        crate::selected(self.state, self.bodies)
+        crate::selected_beside(self.state, self.bodies, self.curves)
     }
 
     /// Refuses mesh options for a file of exact shapes, rather than dropping them (#24520, #25950).

@@ -121,6 +121,7 @@ mod edit;
 pub use edit::convert_blend_refusal;
 mod edit_face;
 mod envelopes;
+mod export_curves;
 mod export_stamp;
 mod extrude_component;
 mod face;

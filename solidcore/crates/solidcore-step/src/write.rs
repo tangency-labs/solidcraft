@@ -14,6 +14,7 @@ use crate::geom::{
 };
 use crate::p21::Param;
 
+pub mod curves;
 pub mod product;
 pub mod topology;
 
@@ -530,33 +531,43 @@ impl<'w> GeomWriter<'w> {
         self.curve_in(c, 3)
     }
 
+    /// A 3D curve whose own entity has a name; the entities it refers to have none.
+    pub fn named_curve(&mut self, name: &str, c: &Curve) -> u64 {
+        self.named_curve_in(name, c, 3)
+    }
+
     fn curve_in(&mut self, c: &Curve, dim: usize) -> u64 {
+        self.named_curve_in("", c, dim)
+    }
+
+    fn named_curve_in(&mut self, name: &str, c: &Curve, dim: usize) -> u64 {
+        let n = || Param::Str(name.to_string());
         match c {
             Curve::Line { origin, direction, magnitude } => {
                 let p = self.point_in(*origin, dim);
                 let v = self.vector_in(*direction, *magnitude, dim);
-                self.w.add("LINE", &[s(), r(p), r(v)])
+                self.w.add("LINE", &[n(), r(p), r(v)])
             }
             Curve::Circle { position, radius } => {
                 let p = self.placement_in(position, dim);
-                self.w.add("CIRCLE", &[s(), r(p), f(*radius)])
+                self.w.add("CIRCLE", &[n(), r(p), f(*radius)])
             }
             Curve::Ellipse { position, semi_axis_1, semi_axis_2 } => {
                 let p = self.placement_in(position, dim);
-                self.w.add("ELLIPSE", &[s(), r(p), f(*semi_axis_1), f(*semi_axis_2)])
+                self.w.add("ELLIPSE", &[n(), r(p), f(*semi_axis_1), f(*semi_axis_2)])
             }
             Curve::Hyperbola { position, semi_axis, semi_imag_axis } => {
                 let p = self.placement_in(position, dim);
-                self.w.add("HYPERBOLA", &[s(), r(p), f(*semi_axis), f(*semi_imag_axis)])
+                self.w.add("HYPERBOLA", &[n(), r(p), f(*semi_axis), f(*semi_imag_axis)])
             }
             Curve::Parabola { position, focal_dist } => {
                 let p = self.placement_in(position, dim);
-                self.w.add("PARABOLA", &[s(), r(p), f(*focal_dist)])
+                self.w.add("PARABOLA", &[n(), r(p), f(*focal_dist)])
             }
-            Curve::BSpline(b) => self.bspline_curve(b, dim),
+            Curve::BSpline(b) => self.bspline_curve(name, b, dim),
             Curve::Polyline(pts) => {
                 let ids = pts.iter().map(|p| r(self.point_in(*p, dim))).collect();
-                self.w.add("POLYLINE", &[s(), list(ids)])
+                self.w.add("POLYLINE", &[n(), list(ids)])
             }
             Curve::Trimmed { basis, trim_1, trim_2, sense, preference } => {
                 let b = self.curve_in(basis, dim);
@@ -567,7 +578,7 @@ impl<'w> GeomWriter<'w> {
                     TrimPreference::Parameter => "PARAMETER",
                     TrimPreference::Unspecified => "UNSPECIFIED",
                 });
-                self.w.add("TRIMMED_CURVE", &[s(), r(b), t1, t2, boolean(*sense), pref])
+                self.w.add("TRIMMED_CURVE", &[n(), r(b), t1, t2, boolean(*sense), pref])
             }
             Curve::SurfaceCurve { kind, curve_3d, associated, master } => {
                 let c3 = self.curve_in(curve_3d, 3);
@@ -581,19 +592,19 @@ impl<'w> GeomWriter<'w> {
                         Associated::Surface(sf) => r(self.surface(sf)),
                     })
                     .collect();
-                self.surface_curve(*kind, c3, items, *master)
+                self.surface_curve(name, *kind, c3, items, *master)
             }
             Curve::Replica { parent, transform } => {
                 let c = self.curve_in(parent, 3);
                 let (x, y, z) = (self.direction(transform.x), self.direction(transform.y), self.direction(transform.z));
                 let o = self.point(transform.origin);
                 let t = self.w.add("CARTESIAN_TRANSFORMATION_OPERATOR_3D", &[s(), s(), r(x), r(y), r(o), f(transform.scale), r(z)]);
-                self.w.add("CURVE_REPLICA", &[s(), r(c), r(t)])
+                self.w.add("CURVE_REPLICA", &[n(), r(c), r(t)])
             }
             Curve::OffsetCurve3d { basis, distance, self_intersect, ref_direction } => {
                 let b = self.curve_in(basis, 3);
                 let d = self.direction(*ref_direction);
-                self.w.add("OFFSET_CURVE_3D", &[s(), r(b), f(*distance), logical(*self_intersect), r(d)])
+                self.w.add("OFFSET_CURVE_3D", &[n(), r(b), f(*distance), logical(*self_intersect), r(d)])
             }
         }
     }
@@ -608,8 +619,8 @@ impl<'w> GeomWriter<'w> {
 
     /// The curve on surfaces made of entities written already: the 3D curve and what is
     /// associated with it.
-    fn surface_curve(&mut self, kind: SurfaceCurveKind, curve_3d: u64, associated: Vec<Param>, master: PreferredRep) -> u64 {
-        let name = match kind {
+    fn surface_curve(&mut self, name: &str, kind: SurfaceCurveKind, curve_3d: u64, associated: Vec<Param>, master: PreferredRep) -> u64 {
+        let entity = match kind {
             SurfaceCurveKind::Surface => "SURFACE_CURVE",
             SurfaceCurveKind::Seam => "SEAM_CURVE",
             SurfaceCurveKind::Intersection => "INTERSECTION_CURVE",
@@ -620,7 +631,7 @@ impl<'w> GeomWriter<'w> {
             PreferredRep::PcurveS1 => "PCURVE_S1",
             PreferredRep::PcurveS2 => "PCURVE_S2",
         });
-        self.w.add(name, &[s(), r(curve_3d), list(associated), m])
+        self.w.add(entity, &[Param::Str(name.to_string()), r(curve_3d), list(associated), m])
     }
 
     fn pcurve_context(&mut self) -> u64 {
@@ -647,13 +658,13 @@ impl<'w> GeomWriter<'w> {
         )
     }
 
-    fn bspline_curve(&mut self, b: &BSplineCurve, dim: usize) -> u64 {
+    fn bspline_curve(&mut self, name: &str, b: &BSplineCurve, dim: usize) -> u64 {
         let ctrl = list(b.points.iter().map(|p| r(self.point_in(*p, dim))).collect());
         let common = vec![Param::Int(b.degree as i64), ctrl, curve_form(b.form), logical(b.closed), logical(b.self_intersect)];
         let knots = vec![ints(&b.multiplicities), reals(&b.knots), knot_spec(b.knot_spec)];
         match &b.weights {
             None => {
-                let mut p = vec![s()];
+                let mut p = vec![Param::Str(name.to_string())];
                 p.extend(common);
                 p.extend(knots);
                 self.w.add("B_SPLINE_CURVE_WITH_KNOTS", &p)
@@ -665,7 +676,7 @@ impl<'w> GeomWriter<'w> {
                 ("CURVE", vec![]),
                 ("GEOMETRIC_REPRESENTATION_ITEM", vec![]),
                 ("RATIONAL_B_SPLINE_CURVE", vec![reals(w)]),
-                ("REPRESENTATION_ITEM", vec![s()]),
+                ("REPRESENTATION_ITEM", vec![Param::Str(name.to_string())]),
             ]),
         }
     }
