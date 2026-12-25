@@ -3866,6 +3866,8 @@ fn a_section_of_a_drilled_block_is_measured_exactly() {
 /// whose plane is the section's keeps it whole, one that hides the plane, y <= 15, nothing.
 #[test]
 fn a_section_is_kept_to_half_spaces() {
+    /// A point of its plane and the plane's normal.
+    type HalfSpace = (Vec3, Vec3);
     all_fixes();
     let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
     let drill = make_cylinder([30.0, 20.0, -5.0], 8.0, 40.0).unwrap();
@@ -3880,7 +3882,7 @@ fn a_section_is_kept_to_half_spaces() {
     let x10 = (Vec3::new(10.0, 0.0, 0.0), Vec3::X);
     let z12 = (Vec3::new(0.0, 0.0, 12.0), Vec3::Z);
     let y = |y: f64| (Vec3::new(0.0, y, 0.0), Vec3::Y);
-    let cases: [(&[(Vec3, Vec3)], &[f64]); 6] = [
+    let cases: [(&[HalfSpace], &[f64]); 6] = [
         (&[], &[550.0, 550.0]),
         (&[y(20.0)], &[550.0, 550.0]),
         (&[y(15.0)], &[]),
