@@ -453,6 +453,20 @@ fn cap_loop(
     (!segments.is_empty() && closed && joined).then_some(CapLoop { segments, area })
 }
 
+/// The common circle of a planar loop in `frame`. The cap reader checks the native spans
+/// (including rational arcs) and their joins. `circle` checks one turn in one direction.
+pub(crate) fn loop_circle(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[(EdgeId, bool)],
+    frame: &Frame,
+    tol: f64,
+) -> Option<(Point2, f64)> {
+    let mut work = super::sheet::READ_WORK;
+    let lp = cap_loop(k, b, edges, frame, tol, &mut work)?;
+    circle(&lp.segments, tol)
+}
+
 /// Does the wall `surface` carry the cap boundary `cap` (read in the frame at level `level`)
 /// between the cap levels `levels`, its own heights `wall_levels`? An extrusion is read where
 /// `extruded` ([`section_extruded`]).
