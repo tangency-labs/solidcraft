@@ -80,8 +80,10 @@ pub(crate) fn turned_operands(k: &mut Kernel, a: &Brep, b: &Brep) -> Result<Opti
     if in_a.is_empty() && in_b.is_empty() {
         return Ok(None);
     }
-    let mut first = a.clone_standing_for_self_keeping_definitions()?;
-    let mut second = b.clone_standing_for_self_keeping_definitions()?;
+    // (trial copies: the operands are used again where the boolean of the copies fails, so no
+    // cache built on a turned copy may reach the operands' faces)
+    let mut first = a.clone_for_trial_keeping_definitions()?;
+    let mut second = b.clone_for_trial_keeping_definitions()?;
     for (body, turned) in [(&mut first, in_a), (&mut second, in_b)] {
         for (f, surface) in turned {
             k.check_cancelled(OP)?;
@@ -392,7 +394,7 @@ mod tests {
     /// The least distance of a vertex of `body` on z = 0 from the flat at x = `flat`.
     fn nearest_vertex(body: &Brep, flat: f64) -> f64 {
         let mut nearest = f64::INFINITY;
-        for v in body.vertices().ids() {
+        for &v in body.vertex_list() {
             let p = vertex::point(body, v).unwrap();
             if p.z.abs() < 1e-9 {
                 nearest = nearest.min((flat - p.x).abs());
@@ -434,6 +436,12 @@ mod tests {
                 let flat = 3.25 + gap;
                 assert!(nearest_vertex(&cone, flat) < 1e-4);
                 assert!(nearest_vertex(&now, flat) > 0.1, "gap {gap:e}");
+                // turned about the cone's axis: its rims' starts are still on the rims
+                for v in now.vertex_list() {
+                    let p = vertex::point(&now, *v).unwrap();
+                    let radius = 3.25 + p.z * det::tan(crate::math::PI / 3.0);
+                    assert!((det::hypot(p.x, p.y) - radius).abs() < 1e-7, "{p:?}");
+                }
             }
         }
     }
