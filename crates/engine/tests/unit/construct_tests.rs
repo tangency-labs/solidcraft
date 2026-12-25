@@ -192,6 +192,28 @@ fn shared_attachment_redefine_keeps_the_facing_of_the_rotated_sketch() {
     assert!(near(s.model.state().sketch(id).unwrap().plane.normal(), Vec3::Z));
 }
 
+/// A plane made from only an axis starts from the world XY of when it was made. About world X that
+/// is (0, -sin, cos) of the angle, in a part turned 90 degrees about X as well: started from the
+/// part's own XY, 60 degrees would face (0, -cos, -sin) instead.
+#[test]
+fn shared_attachment_redefine_keeps_the_start_of_a_plane_from_only_an_axis() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","axis":[1,0,0],"angle":"90 deg","translate":[0,0,0]}));
+    run(&mut s, "construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[20,0,0]},"name":"Hinge"}));
+    let params = json!({"axis":"Hinge","angle":"30 deg","name":"Mount","attachment":{"offset":[1,2,3]}});
+    let id = run(&mut s, "construct.plane.at_angle", params)["feature"].clone();
+    let (sin, cos) = (0.5, 0.75_f64.sqrt());
+    let made = plane(&s, "Mount");
+    assert!(near(made.normal(), Vec3::new(0., -sin, cos)), "{made:?}");
+    for (angle, normal) in [("60 deg", Vec3::new(0., -cos, sin)), ("30 deg", Vec3::new(0., -sin, cos))] {
+        let params = json!({"axis":"Hinge","angle":angle});
+        run(&mut s, "timeline.redefine", json!({"feature":id,"command":"construct.plane.at_angle","params":params}));
+        assert!(near(plane(&s, "Mount").normal(), normal), "{angle}: {:?}", plane(&s, "Mount"));
+    }
+    assert!(near(plane(&s, "Mount").origin, made.origin), "the attachment stays: {:?}, not {made:?}", plane(&s, "Mount"));
+}
+
 #[test]
 fn shared_attachment_translates_before_intrinsic_rotations_and_rebuilds() {
     let mut s = crate::session();

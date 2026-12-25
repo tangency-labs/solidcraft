@@ -7896,7 +7896,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
             solidcraft_doc::PlaneRef::Custom { plane: cad_values::Plane::XY }
         } else if let Some(solidcraft_doc::PlaneRef::AtAngle { base, auto_base: true, .. }) =
             s.redefining.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
-                FeatureKind::ConstructionPlane { plane } => Some(plane.unreversed().0),
+                FeatureKind::ConstructionPlane { plane } => Some(plane.support().unreversed().0),
                 _ => None,
             })
         {

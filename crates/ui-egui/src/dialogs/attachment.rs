@@ -126,7 +126,7 @@ pub(crate) fn enabled(host: &mut impl ToolBody, was: bool) -> bool {
 }
 
 pub(super) fn support(plane: &PlaneRef) -> &PlaneRef {
-    if let PlaneRef::Attached { base, .. } = plane { base } else { plane }
+    plane.support()
 }
 
 impl Dialog {

@@ -2674,9 +2674,7 @@ impl PlaneRef {
     /// The way round a plane turned about the sketch line `about` keeps ([`PlaneRef::turning_along`]);
     /// `None` for one that keeps none, turns about something else, or is no such plane.
     pub fn along_line(&self, about: &GeoRef) -> Option<bool> {
-        // An attachment moves the plane it holds, which keeps its own way round.
-        let support = if let PlaneRef::Attached { base, .. } = self { base.as_ref() } else { self };
-        match support.unreversed().0 {
+        match self.support().unreversed().0 {
             PlaneRef::AtAngle { line: Some(line), along_line, .. } if line.as_ref() == about => *along_line,
             _ => None,
         }
@@ -2687,6 +2685,12 @@ impl PlaneRef {
     /// plane) turns over with it.
     pub fn reversed(self) -> PlaneRef {
         PlaneRef::Flipped { base: Box::new(self), about_y: false }
+    }
+
+    /// The plane an attachment moves, which keeps how it was made; any other plane as it is. An
+    /// attachment is always the outermost part, around a reversed plane too.
+    pub fn support(&self) -> &PlaneRef {
+        if let PlaneRef::Attached { base, .. } = self { base } else { self }
     }
 
     /// A construction plane's own definition and whether it is reversed ([`PlaneRef::reversed`]):
