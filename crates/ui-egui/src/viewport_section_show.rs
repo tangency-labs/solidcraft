@@ -71,13 +71,7 @@ pub(crate) fn own_plane(app: &SolveApp, wall: SectionPlane) -> SectionPlane {
 
 /// A closed body's triangles, for its cut face alone.
 pub(super) fn cut_face(sc: &mut GpuScene, mesh: &solidcraft_engine::geom::Mesh, color: crate::gpu::PaletteIndex) {
-    for t in &mesh.triangles {
-        let Some([a, b, c]) = mesh.tri(t) else { continue };
-        let n = (b - a).cross(c - a).normalized().unwrap_or(Vec3::Z).to_f32();
-        for p in [a, b, c] {
-            sc.cut_tri(p.to_f32(), n, color);
-        }
-    }
+    super::mesh_faces(mesh, |_| true, |p, n| sc.cut_tri(p, n, color));
 }
 
 /// The dialog's own choice, once one is made there.
