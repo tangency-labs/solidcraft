@@ -14,7 +14,7 @@ use cad_geom::rigid::Rigid3;
 use cad_geom::vector::scaled;
 use serde_json::Value;
 use solidcraft_doc::joints::placement_moved;
-use solidcraft_doc::{IDENTITY, MAX_PLACEMENTS, Mat};
+use solidcraft_doc::{IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat};
 use solidcraft_io::step_xml::{self, File, Frame, Named, Placement, Structure};
 use solidcraft_io::{StepFeature, vfs};
 
@@ -324,9 +324,30 @@ fn holding_bodies(plan: &Plan, contents: &[(Option<usize>, Vec<String>)]) -> Has
     holding
 }
 
-/// How many placements `plan` makes in the import's component, each repetition of an assembly counted
-/// with all that is in it. `more` are those each slot has besides (`None`: the component itself).
-fn placements(plan: &Plan, more: HashMap<Option<usize>, usize>) -> usize {
+/// What is placed in a component.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Inside {
+    /// How many placements, each repetition of an assembly counted with all that is in it.
+    count: usize,
+    /// How many levels of them, one in the other.
+    levels: usize,
+}
+
+impl Inside {
+    /// This and `other` in one component.
+    fn with(self, other: Self) -> Self {
+        Self { count: self.count.saturating_add(other.count), levels: self.levels.max(other.levels) }
+    }
+
+    /// One component with this in it.
+    fn placed(self) -> Self {
+        Self { count: self.count.saturating_add(1), levels: self.levels.saturating_add(1) }
+    }
+}
+
+/// What `plan` places in the import's component. `more` is what each slot has in it besides (`None`:
+/// the component itself).
+fn placements(plan: &Plan, more: HashMap<Option<usize>, Inside>) -> Inside {
     let mut above: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
     // The placements in each slot that are not counted yet: a slot is counted when it has none.
     let mut open_in: HashMap<Option<usize>, usize> = HashMap::new();
@@ -334,13 +355,13 @@ fn placements(plan: &Plan, more: HashMap<Option<usize>, usize>) -> usize {
         above.entry(place.slot).or_default().push(place.parent);
         *open_in.entry(place.parent).or_default() += 1;
     }
-    let mut inside = more;
+    let mut all = more;
     let mut whole: Vec<usize> = (0..plan.slots.len()).filter(|slot| !open_in.contains_key(&Some(*slot))).collect();
     while let Some(slot) = whole.pop() {
-        let each = inside.get(&Some(slot)).copied().unwrap_or(0).saturating_add(1);
+        let each = all.get(&Some(slot)).copied().unwrap_or_default().placed();
         for parent in above.remove(&slot).into_iter().flatten() {
-            let sum = inside.entry(parent).or_default();
-            *sum = sum.saturating_add(each);
+            let sum = all.entry(parent).or_default();
+            *sum = sum.with(each);
             let Some(left) = open_in.get_mut(&parent) else { continue };
             *left = left.saturating_sub(1);
             if *left == 0 {
@@ -348,15 +369,42 @@ fn placements(plan: &Plan, more: HashMap<Option<usize>, usize>) -> usize {
             }
         }
     }
-    inside.get(&None).copied().unwrap_or(0)
+    all.get(&None).copied().unwrap_or_default()
 }
 
-/// Whether the design still shows whole with `inside` placements in a new component of the active one:
-/// past [`MAX_PLACEMENTS`] the rest would be missing without a word.
-fn fits(s: &Session, inside: usize) -> bool {
+/// Why the design can't take a new component in the active one with `inside` in it: past
+/// [`MAX_PLACEMENTS`] and [`MAX_PLACEMENT_DEPTH`] the rest would be missing without a word. `None` when
+/// it can, also in a design that is past the depth somewhere else already: that is not the import's.
+///
+/// The walk of the design shows one level more than [`MAX_PLACEMENT_DEPTH`], but what is there can't be
+/// picked ([`Session::occurrence_placement`]), and `component.create` makes none there either.
+fn too_much(s: &Session, inside: Inside) -> Option<String> {
     let there = s.doc.placements();
-    let times = there.iter().filter(|(component, ..)| *component == s.active_component).count().max(1);
-    there.len().saturating_add(times.saturating_mul(inside.saturating_add(1))) <= MAX_PLACEMENTS
+    // The walk stops there, so nothing is known of the rest.
+    if there.len() > MAX_PLACEMENTS {
+        return Some(format!("the design has more than {MAX_PLACEMENTS} placements already, the most SolidCraft shows"));
+    }
+    let depths: Vec<usize> = there.iter().filter(|(component, ..)| *component == s.active_component).map(|(_, path, _)| path.len()).collect();
+    // Placed, but nowhere the walk comes to.
+    if depths.is_empty() && s.doc.component_placement_paths(s.active_component).is_none() {
+        return Some(format!(
+            "the active component is too deep in the design to be shown: a design can have {MAX_PLACEMENT_DEPTH} levels of components"
+        ));
+    }
+    let (new, depth) = (inside.placed(), depths.iter().copied().max().unwrap_or(0));
+    if depth.saturating_add(new.levels) > MAX_PLACEMENT_DEPTH {
+        return Some(format!(
+            "with what is in its part files, the assembly has {} of components and would start {} deep in the design, which can have {MAX_PLACEMENT_DEPTH}",
+            counted(new.levels, "level", "levels"),
+            counted(depth, "level", "levels")
+        ));
+    }
+    let count = there.len().saturating_add(depths.len().max(1).saturating_mul(new.count));
+    (count > MAX_PLACEMENTS).then(|| {
+        format!(
+            "with what is in its part files, the assembly would bring the design to more than {MAX_PLACEMENTS} placements, the most SolidCraft shows"
+        )
+    })
 }
 
 /// Add the assembly of the STEP XML file at `path`, read as `bytes`, in a new component named after
@@ -399,16 +447,14 @@ pub(super) fn add(
     // A file read to see whether a shape is whole there is in no part when another shape was taken.
     let used: HashSet<&String> = contents.iter().flat_map(|(_, keys)| keys).collect();
     files.read.retain(|key, _| used.contains(key));
-    // The reader counted what the XML places. A part file can be an assembly too, and is there as often
-    // as its part.
+    // The reader counted what the XML places, and its levels. A part file can be an assembly too, and
+    // is there as often as its part.
     let in_file = |sf: &StepFeature| placements(&Plan::of(&sf.import, false), HashMap::new());
-    let in_files: HashMap<&String, usize> = files.read.iter().filter_map(|(key, sf)| Some((key, in_file(sf.as_ref().ok()?)))).collect();
-    let of_part = |keys: &[String]| keys.iter().filter_map(|key| in_files.get(key)).fold(0usize, |sum, n| sum.saturating_add(*n));
+    let in_files: HashMap<&String, Inside> = files.read.iter().filter_map(|(key, sf)| Some((key, in_file(sf.as_ref().ok()?)))).collect();
+    let of_part = |keys: &[String]| keys.iter().filter_map(|key| in_files.get(key)).fold(Inside::default(), |all, file| all.with(*file));
     let more = contents.iter().map(|(slot, keys)| (*slot, of_part(keys))).collect();
-    if !fits(s, placements(&layout.plan, more)) {
-        return Err(failed(format!(
-            "with what is in its part files, the assembly would bring the design to more than {MAX_PLACEMENTS} placements, the most SolidCraft shows"
-        )));
+    if let Some(why) = too_much(s, placements(&layout.plan, more)) {
+        return Err(failed(why));
     }
     let mut said = warnings;
     if layout.refused.count > 0 {
@@ -648,21 +694,60 @@ mod tests {
         }
     }
 
-    /// By hand: a pair (slot 1) holds two bolts (slot 0), each with 5 placements in its file, so
-    /// 2 × 6 = 12, and the import a bolt of its own beside the pair, 6 + 13 = 19. A bolt comes first.
+    /// By hand: a pair (slot 1) holds two bolts (slot 0), each with 5 placements in 3 levels in its
+    /// file, so 2 × 6 = 12, and the import a bolt of its own beside the pair, 6 + 13 = 19. Its levels
+    /// are the pair, a bolt and the 3 in that. A bolt comes first.
     #[test]
     fn placements_in_part_files_count_as_often_as_the_part() {
         let place = |slot, parent| Place { slot, parent, transform: IDENTITY, name: None };
         let mut plan = Plan::default();
         plan.slots.extend([Slot::default(), Slot::default()]);
         plan.places.extend([place(0, None), place(1, None), place(0, Some(1)), place(0, Some(1))]);
-        assert_eq!(placements(&plan, HashMap::new()), 4);
-        assert_eq!(placements(&plan, HashMap::from([(Some(0), 5)])), 19);
-        assert_eq!(placements(&plan, HashMap::from([(Some(0), 5), (None, 3)])), 22, "a file of the assembly itself");
-        assert_eq!(placements(&plan, HashMap::from([(Some(0), usize::MAX)])), usize::MAX);
+        let has = |count, levels| Inside { count, levels };
+        assert_eq!(placements(&plan, HashMap::new()), has(4, 2));
+        assert_eq!(placements(&plan, HashMap::from([(Some(0), has(5, 3))])), has(19, 5));
+        assert_eq!(placements(&plan, HashMap::from([(Some(0), has(5, 3)), (None, has(3, 1))])), has(22, 5), "a file of the assembly itself");
+        assert_eq!(placements(&plan, HashMap::from([(None, has(9, 9))])), has(13, 9), "and a deeper one");
+        assert_eq!(placements(&plan, HashMap::from([(Some(0), has(usize::MAX, usize::MAX))])), has(usize::MAX, usize::MAX));
         let s = Session::default();
-        // The design itself and the import's component are two of them.
-        assert_eq!([MAX_PLACEMENTS - 2, MAX_PLACEMENTS - 1, usize::MAX].map(|inside| fits(&s, inside)), [true, false, false]);
+        let goes_in = |inside| too_much(&s, inside).is_none();
+        // The design itself and the import's component are two of the placements, and the component is a
+        // level of its own.
+        assert_eq!([MAX_PLACEMENTS - 2, MAX_PLACEMENTS - 1, usize::MAX].map(|count| goes_in(has(count, 1))), [true, false, false]);
+        assert_eq!([MAX_PLACEMENT_DEPTH - 1, MAX_PLACEMENT_DEPTH, usize::MAX].map(|levels| goes_in(has(1, levels))), [true, false, false]);
+    }
+
+    /// A design can be past a limit before anything is imported, and the message says so. By hand: of 66
+    /// components, one in the other, the walk shows 65. A part in a component is two levels, so it goes
+    /// into the design and into the component 62 levels deep, and not into the next. 16 components, each
+    /// twice in the one before, are 2 + 4 + … + 65,536 = 131,070 placements.
+    #[test]
+    fn a_design_past_a_limit_is_no_fault_of_the_import() {
+        let part = Inside { count: 1, levels: 1 };
+        let mut s = Session::default();
+        let mut chain = vec![0];
+        for _ in 0..66 {
+            let parent = chain[chain.len() - 1];
+            chain.push(s.doc_mut().add_component(None, parent).unwrap());
+        }
+        assert!(!s.doc.placements_complete());
+        let mut why = |level: usize| {
+            s.active_component = chain[level];
+            too_much(&s, part).unwrap_or_default()
+        };
+        assert_eq!([why(0), why(62)], ["", ""]);
+        assert!(why(63).contains("has 2 levels of components and would start 63 levels deep"), "{}", why(63));
+        assert!(why(66).contains("the active component is too deep in the design"), "{}", why(66));
+
+        let mut s = Session::default();
+        let mut parent = 0;
+        for _ in 0..16 {
+            let made = s.doc_mut().add_component(None, parent).unwrap();
+            s.doc_mut().add_occurrence(made, parent, IDENTITY).unwrap();
+            parent = made;
+        }
+        let why = too_much(&s, part).unwrap_or_default();
+        assert!(why.contains("the design has more than 100000 placements already"), "{why}");
     }
 
     /// A file two parts name is read once: the second finds it though it is gone by then.

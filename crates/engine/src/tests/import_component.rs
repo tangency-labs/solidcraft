@@ -1020,6 +1020,56 @@ fn a_step_xml_assembly_with_too_much_in_its_part_files_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The levels of the XML file, those in its part files and those above the active component add up, and
+/// a design can have 64. By hand: in the import's component a rack holds a shelf and that a tray, and
+/// in the tray's file a row holds a cube, so with the component itself 1 + 3 + 2 = 6 levels. Below a
+/// component 58 levels deep the cube is on the 64th level, below one 59 deep it would be on the 65th.
+#[test]
+fn a_step_xml_assembly_that_goes_too_deep_is_refused() {
+    let dir = temp_dir("stpx-deep");
+    let cube = box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+    let product = |name: &str, bodies, child: Option<usize>| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: name.into(),
+        bodies,
+        children: child.into_iter().map(|c| (c, at(0.0, 0.0, 0.0), format!("{name}-1"))).collect(),
+    };
+    let products = [
+        product("Tray", Vec::new(), Some(1)),
+        product("Row", Vec::new(), Some(2)),
+        product("Cube", vec![ExportBody { name: "Cube".into(), body: &cube, color: None }], None),
+    ];
+    std::fs::write(dir.join("tray.stp"), step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    let one = |part: &'static str, occurrence: &'static str| [(part, occurrence, cartesian(NO_TURN, "0 0 0"))];
+    let (rack, shelf, tray) = (one("Rack", "rack.1"), one("Shelf", "shelf.1"), one("Tray", "tray.1"));
+    let parts: [(&str, &str, &[(&str, &str, String)]); 4] =
+        [("Hall", "", &rack), ("Rack", "", &shelf), ("Shelf", "", &tray), ("Tray", "tray.stp", &[])];
+    let path = written(&dir, "hall.stpx", &step_xml("milli metre", &parts, ""));
+    // The component made last is the active one, and the next goes into it.
+    let nested = |levels: usize| {
+        let mut s = Session::default();
+        for level in 1..=levels {
+            run(&mut s, "component.create", json!({"name": format!("L{level}")}));
+        }
+        s
+    };
+    let deepest = |s: &Session| s.doc.placements().iter().map(|(_, path, _)| path.len()).max();
+
+    let mut s = nested(58);
+    assert_eq!(deepest(&s), Some(58));
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!((deepest(&s), s.doc.placements_complete()), (Some(64), true));
+    assert_eq!(shown_boxes(&s), boxes(&[[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]));
+
+    let mut s = nested(59);
+    let before = s.doc.to_json();
+    let e = s.execute("file.insert_step", &json!({"path": path})).unwrap_err().to_string();
+    assert!(e.contains("has 6 levels of components and would start 59 levels deep in the design, which can have 64"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Deleting an import deletes the component it made, unless the STEP XML file put more in it: another
 /// file of the part, or the parts of an assembly with a file of its own. By hand: cubes of 1 to 4 mm,
 /// the pair of files moved by 100 and the part of one file by 200.
