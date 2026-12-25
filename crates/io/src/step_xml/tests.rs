@@ -386,8 +386,9 @@ const SAME: &str = "GeometricRepresentationRelationshipWithSameCoordinateSpace";
 const MOVED: &str = "GeometricRepresentationRelationshipWithCartesianTransformation";
 const BY_FRAMES: &str = "GeometricRepresentationRelationshipWithPlacementTransformation";
 
-/// A piece of a shape with a position of its own there, or a mirrored one, is left out, and told
-/// once for the whole import, also where two shapes have the same model.
+/// A piece of a shape with a position of its own there, or a mirrored one, is left out, and told once
+/// for each part it is missing in, also where two shapes of a part have the same model. By hand: `a`
+/// names the model twice and `b` once, so each piece is missing in two parts.
 #[test]
 fn a_piece_of_a_shape_in_another_place_is_told() {
     let of = |parts: &[(&str, &str, &str)]| {
@@ -402,11 +403,12 @@ fn a_piece_of_a_shape_in_another_place_is_told() {
     let unused = |files: &str| format!("{files} in the shape of no part: not read: ");
     let (files, warnings) = of(&[("m-a.stp", SAME, ""), ("m-b.stp", MOVED, ""), ("m-c.stp", SAME, ""), ("m-d.stp", SAME, "")]);
     assert_eq!(files, ["a.stp", "c.stp", "d.stp"]);
-    assert_eq!(warnings, ["1 model in the shape of a part was left out because it has a position of its own there or is mirrored: `b.stp` of `a`"]);
+    let left_out = "models in the shapes of parts were left out because they have a position of their own there or are mirrored";
+    assert_eq!(warnings, [format!("2 {left_out}: `b.stp` of `a`, `b.stp` of `b`")]);
     let (files, warnings) = of(&[("m-a.stp", SAME, ""), ("m-b.stp", BY_FRAMES, ""), ("m-c.stp", SAME, mirrored)]);
     assert_eq!(files, ["a.stp"]);
-    let left_out = "2 models in the shapes of parts were left out because they have a position of their own there or are mirrored: `b.stp` of `a`, `c.stp` of `a`";
-    assert_eq!(warnings, [left_out.to_string(), unused("1 file of a geometric model is") + "`d.stp`"]);
+    let left_out = format!("4 {left_out}: `b.stp` of `a`, `c.stp` of `a`, `b.stp` of `b`, `c.stp` of `b`");
+    assert_eq!(warnings, [left_out, unused("1 file of a geometric model is") + "`d.stp`"]);
     let (_, warnings) = of(&[("m-a.stp", SAME, "")]);
     assert_eq!(warnings, [unused("3 files of geometric models are") + "`b.stp`, `c.stp`, `d.stp`"]);
 }
@@ -463,6 +465,39 @@ fn the_shape_of_an_assembly_is_without_those_of_its_parts() {
     }
 }
 
+/// The same with the positions in the relationships of the model, which the uses name. They are no
+/// piece of the shape of the assembly they place parts in, here one of its own use and one of a use in
+/// its subassembly, also where the part placed does not name the model. The other part has them all,
+/// and is told of the one it has in another place.
+#[test]
+fn a_relationship_that_places_a_part_is_left_out_of_that_assembly_only() {
+    let own = r#"<DefiningGeometry uidRef="m"/>"#;
+    let by = |model: &str| format!(r#"<RepresentationRelationship uidRef="r-m-{model}"/>"#);
+    let turn = format!("<Transformation><RotationMatrix>{NO_TURN}</RotationMatrix><TranslationVector>1 2 3</TranslationVector></Transformation>");
+    let left_out = "1 model in the shape of a part was left out because it has a position of its own there or is mirrored: `bolt.stp` of `twin`";
+    let cases: [(&str, &str, &[&str], &[&str]); 2] =
+        [(SAME, "", &["weld.stp", "bolt.stp", "nut.stp"], &[]), (MOVED, &turn, &["weld.stp", "nut.stp"], &[left_out])];
+    for (kind, more, of_twin, warnings) in cases {
+        let model = composed("m", &[("m-weld.stp", SAME, ""), ("m-bolt.stp", kind, more), ("m-nut.stp", SAME, "")]);
+        let top = part("top", &(own.to_string() + &usage("bolt.1", &by("m-bolt.stp")) + &usage("sub.1", &matrix(NO_TURN, "0 0 0"))));
+        let sub = part("sub", &(occurrence("sub.1") + &usage("nut.1", &by("m-nut.stp"))));
+        let stored = ["weld.stp", "bolt.stp", "nut.stp"].map(stored).concat();
+        for named in [true, false] {
+            let screw = |id: &str| {
+                let geometry = if named { shape(&format!("{id}.stp")) } else { String::new() };
+                part(id, &(geometry + &occurrence(&format!("{id}.1"))))
+            };
+            let read = read_ok(&file(&[MM, &top, &screw("bolt"), &sub, &screw("nut"), &part("twin", own), &model, &stored].concat()));
+            let s = &read.structure;
+            let of = |label: &str| s.parts.iter().find(|p| p.label() == label).unwrap();
+            let files = |label: &str| of(label).geometry.iter().map(|f| s.files[*f].path.as_str()).collect::<Vec<_>>();
+            assert_eq!((of("top").children.len(), of("sub").children.len()), (2, 1), "{kind} {named}");
+            assert_eq!((files("top"), files("twin")), (vec!["weld.stp"], of_twin.to_vec()), "{kind} {named}");
+            assert_eq!(read.warnings, warnings, "{kind} {named}");
+        }
+    }
+}
+
 /// 7.8.2: a flexible part has another shape in one of its uses.
 #[test]
 fn a_shape_of_one_use_only_is_told() {
@@ -478,6 +513,14 @@ fn a_shape_of_one_use_only_is_told() {
     assert_eq!(of(&shape("bent.stp"), &["hose.stp", "bent.stp"]), [told]);
     assert_eq!(of(&shape("bent.stp"), &["hose.stp"]), [told], "its model is not in the file");
     assert_eq!(of(&shape("hose.stp"), &["hose.stp"]), [""; 0]);
+
+    // The other shape is one with a position of its own in the model the use names.
+    let top = part("top", &(usage("hose.1", &matrix(NO_TURN, "0 0 0")) + &usage("hose.2", &matrix(NO_TURN, "0 0 9"))));
+    let hose = part("hose", &(shape("hose.stp") + &occurrence("hose.1") + &bent(r#"<DefiningGeometry uidRef="m"/>"#)));
+    let turn = format!("<Transformation><RotationMatrix>{NO_TURN}</RotationMatrix><TranslationVector>1 2 3</TranslationVector></Transformation>");
+    let model = composed("m", &[("m-bent.stp", MOVED, &turn)]);
+    let read = read_ok(&file(&[MM, &top, &hose, &model, &stored("hose.stp"), &stored("bent.stp")].concat()));
+    assert_eq!(read.warnings, [told]);
 }
 
 /// A reference to a model or a file that is not there leaves a shape without a piece.
