@@ -314,15 +314,20 @@ fn a_fillet_of_a_post_foot_on_the_middle_of_a_bar_builds_at_every_turn() {
 /// every blend was refused, with and without the tangent chain.
 #[test]
 fn a_blend_beside_a_post_whose_seam_ends_a_hair_past_the_rim_ignores_it() {
-    for (op, size, second) in
-        [("solid.chamfer", 1.0, None), ("solid.chamfer", 1.0, Some(0.5)), ("solid.chamfer", 2.0, None), ("solid.fillet", 1.0, None), ("solid.fillet", 2.0, None)]
-    {
+    for (op, size, second) in [
+        ("solid.chamfer", 1.0, None),
+        ("solid.chamfer", 1.0, Some(0.5)),
+        ("solid.chamfer", 2.0, None),
+        ("solid.fillet", 1.0, None),
+        ("solid.fillet", 2.0, None),
+    ] {
         for (s, turns) in [(1.0, [54.9, 55.0, 234.8]), (1.0 / 50.0, [54.9, 55.4, 234.5])] {
             let mut params = if op == "solid.fillet" { json!({"radius": size * s}) } else { json!({"distance": size * s}) };
             if let Some(d) = second {
                 params["distance2"] = json!(d * s);
             }
-            let unturned = post_joined_second(s, 0.0, op, params.clone(), false).unwrap_or_else(|e| panic!("{op} {params} at scale {s}, unturned: {e}"));
+            let unturned =
+                post_joined_second(s, 0.0, op, params.clone(), false).unwrap_or_else(|e| panic!("{op} {params} at scale {s}, unturned: {e}"));
             for turn in turns {
                 for chain in [false, true] {
                     let got = post_joined_second(s, turn, op, params.clone(), chain);

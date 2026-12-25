@@ -122,14 +122,12 @@ pub fn find_closed_tip(
         return Ok(None);
     }
     let p = vertex::point(b, end)?;
-    if std::env::var("TD").is_ok() { eprintln!("TD candidate {side:?} to {end:?} {p:?} kinds {:?} {:?}", edge::curve(b, e)?.map(|c| std::mem::discriminant(c.kind())), edge::curve(b, n)?.map(|c| std::mem::discriminant(c.kind()))); } // DIAG
     let (Some(ce), Some(cn)) = (
         carried_on(k, b, e, at, p, vertex::tolerance(b, end)?)?,
         carried_on(k, b, n, at, p, vertex::tolerance(b, end)?)?,
     ) else {
         return Ok(None);
     };
-    if std::env::var("TD").is_ok() { eprintln!("TD carried on, backs {:?} {:?} tol side {:?} at {:?} end {:?}", ce.back, cn.back, edge::tolerance(b, side)?, vertex::tolerance(b, at)?, vertex::tolerance(b, end)?); } // DIAG
     if ce.back.dot(cn.back) < det::cos(k.tolerances.ang_tol_deg.to_radians()) {
         return Ok(None);
     }
@@ -174,10 +172,7 @@ pub fn open_closed_tip(k: &mut Kernel, b: &mut Brep, tip: ClosedTip) -> Result<(
         faces,
     } = tip;
     let left = vertex::edges(b, at, None)?;
-    if left.len() != 3
-        || !left.contains(&side)
-        || !edges.iter().all(|(e, _)| left.contains(e))
-    {
+    if left.len() != 3 || !left.contains(&side) || !edges.iter().all(|(e, _)| left.contains(e)) {
         return Err(SolidError::invalid_input(
             OP,
             "the tip's vertex has other edges than the tip's three",
