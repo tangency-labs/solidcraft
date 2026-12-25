@@ -232,17 +232,13 @@
       }
     },
     {
-      "code": {
-        "call": "SmApiShellBrepFull",
-        "kind": 5,
-        "operation": "offset::offset_executive::p2::shell_brep"
-      },
-      "continued": true,
-      "error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
       "inputs": [
         "b15"
       ],
       "op": "shell",
+      "outputs": [
+        "b16"
+      ],
       "params": {
         "open_faces": {
           "kind": "face",
@@ -251,93 +247,6 @@
           "tolerance": 0.157798338380595
         },
         "thickness": -5.0
-      }
-    },
-    {
-      "inputs": [
-        "b13"
-      ],
-      "op": "copy",
-      "outputs": [
-        "b16"
-      ],
-      "params": {}
-    },
-    {
-      "inputs": [
-        "b16"
-      ],
-      "op": "tagged",
-      "outputs": [
-        "b17"
-      ],
-      "params": {
-        "operand": 0
-      }
-    },
-    {
-      "code": {
-        "call": "SmApiShellBrepFull",
-        "kind": 5,
-        "operation": "offset::offset_executive::p2::shell_brep"
-      },
-      "continued": true,
-      "error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
-      "inputs": [
-        "b17"
-      ],
-      "op": "shell",
-      "params": {
-        "open_faces": {
-          "kind": "face",
-          "picked": [],
-          "points": [],
-          "tolerance": 0.157798338380595
-        },
-        "thickness": -2.5
-      }
-    },
-    {
-      "inputs": [
-        "b13"
-      ],
-      "op": "copy",
-      "outputs": [
-        "b18"
-      ],
-      "params": {}
-    },
-    {
-      "inputs": [
-        "b18"
-      ],
-      "op": "tagged",
-      "outputs": [
-        "b19"
-      ],
-      "params": {
-        "operand": 0
-      }
-    },
-    {
-      "code": {
-        "call": "SmApiShellBrepFull",
-        "kind": 5,
-        "operation": "offset::offset_executive::p2::shell_brep"
-      },
-      "error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
-      "inputs": [
-        "b19"
-      ],
-      "op": "shell",
-      "params": {
-        "open_faces": {
-          "kind": "face",
-          "picked": [],
-          "points": [],
-          "tolerance": 0.157798338380595
-        },
-        "thickness": -1.25
       }
     }
   ],
@@ -351,44 +260,21 @@
       "tangency-labs/solidcraft#18284"
     ],
     "volume_mm3": 185189.874333259,
-    "what": "a closed shell (no face removed, 5 mm wall) of a 100x100x50 block with two r 10 h 20 bosses on top whose centres stand 18 mm apart, so their sides cross: refused as not a manifold solid, because the extended insets of the reflex edges where the boss sides cross (cylinders r 5 with axes 18 apart) do not meet"
+    "what": "a closed shell (no face removed, 5 mm wall) of a 100x100x50 block with two r 10 h 20 bosses on top whose centres stand 18 mm apart, so their sides cross. The extended insets of the reflex edges where the boss sides cross (cylinders r 5 with axes 18 apart) do not meet, so each boss gets a hollow of its own. It was refused as not a manifold solid"
   },
   "expressible": true,
   "operation_expressible": true,
-  "outcome": {
-    "engine_error": "step 4 (solid.shell): SMLib shell: operation: the offset is refused: the body built is not a manifold solid, as its input was: ",
-    "kernel_error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
-    "ran": false
-  },
   "records": "18284-closed-shell-two-overlapping-bosses.bodies.json.gz",
-  "result": [],
-  "rig": {
-    "error": "step 4 (solid.shell): SMLib shell: operation: the offset is refused: the body built is not a manifold solid, as its input was: ",
-    "known_failing": null,
-    "measured": null,
-    "refused_with": null,
-    "status": "fail"
-  },
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b16"
+    }
+  ],
   "sources": [
     "tangency-labs/solidcraft#18284"
   ],
-  "traced_ops": [
-    "extrude",
-    "extrude",
-    "boolean_tagged",
-    "extrude",
-    "boolean_tagged",
-    "copy",
-    "tagged",
-    "shell",
-    "copy",
-    "tagged",
-    "shell",
-    "copy",
-    "tagged",
-    "shell"
-  ],
   "ungraded": [],
-  "what": "a closed shell (no face removed, 5 mm wall) of a 100x100x50 block with two r 10 h 20 bosses on top whose centres stand 18 mm apart, so their sides cross: refused as not a manifold solid, because the extended insets of the reflex edges where the boss sides cross (cylinders r 5 with axes 18 apart) do not meet",
+  "what": "a closed shell (no face removed, 5 mm wall) of a 100x100x50 block with two r 10 h 20 bosses on top whose centres stand 18 mm apart, so their sides cross. The extended insets of the reflex edges where the boss sides cross (cylinders r 5 with axes 18 apart) do not meet, so each boss gets a hollow of its own. It was refused as not a manifold solid",
   "why_not": []
 }
