@@ -1,0 +1,62 @@
+{
+  "area": "booleans",
+  "case": "40737-through-cut-keeps-three-corners",
+  "sources": ["tangency-labs/solidcraft#40737"],
+  "what": "Cut an 8 mm triangular prism through with a 10 mm one. Each directed tool edge leaves one stock corner outside. Intersect its line with both incident stock edges. The three resulting triangles are disjoint because each lies inside the other two tool half-planes. Their shoelace areas times 8 give 0.000003903439318798105, 0.0001460039283708314 and 0.004094340342646822 mm³. One Boolean output holds three separate triangular prisms, each with 5 faces, 9 edges and 6 vertices.",
+  "bodies": {},
+  "calls": [
+    {
+      "op": "extrude",
+      "inputs": [],
+      "outputs": ["b1"],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [0, 0, 1],
+        "distance": 8,
+        "draft": 0,
+        "profile": [
+          {"line": {"start": [-0.98817, -0.15339, -4], "end": [-0.89516, -0.44574, -4]}},
+          {"line": {"start": [-0.89516, -0.44574, -4], "end": [0.41796, -0.90847, -4]}},
+          {"line": {"start": [0.41796, -0.90847, -4], "end": [-0.98817, -0.15339, -4]}}
+        ]
+      }
+    },
+    {
+      "op": "extrude",
+      "inputs": [],
+      "outputs": ["b2"],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [0, 0, 1],
+        "distance": 10,
+        "draft": 0,
+        "profile": [
+          {"line": {"start": [-0.98818, -0.15332, -5], "end": [-0.89525, -0.44556, -5]}},
+          {"line": {"start": [-0.89525, -0.44556, -5], "end": [0.41716, -0.90883, -5]}},
+          {"line": {"start": [0.41716, -0.90883, -5], "end": [-0.98818, -0.15332, -5]}}
+        ]
+      }
+    },
+    {
+      "op": "boolean",
+      "inputs": ["b1", "b2"],
+      "outputs": ["b3"],
+      "params": {"op": "subtract"}
+    }
+  ],
+  "result": [{"body": "t1", "made": "b3"}],
+  "expected": {
+    "source": "analytic",
+    "outcome": "solid",
+    "body_count": 1,
+    "faces": 15,
+    "edges": 27,
+    "vertices": 18,
+    "volume_mm3": 0.004244247710336451,
+    "tolerance": {"abs_mm": 1e-10}
+  },
+  "operation_expressible": true,
+  "expressible": true
+}
