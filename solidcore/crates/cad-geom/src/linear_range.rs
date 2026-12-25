@@ -64,7 +64,9 @@ pub struct LinearRange {
 /// `|c| (|nominal| + |deviation|)` over all terms and of `|constant|`, to first order. The constant
 /// is stored within `u` and adds one more addition, so `(3 m + 6) u`. `(2 m + 8) 2^-52 W` is
 /// `(4 m + 16) u W`: the `10 u` left over covers inputs that took a few more roundings to make (a
-/// unit's factor, a deviation taken from two sizes), the higher orders and `W`'s own rounding.
+/// unit's factor, a deviation taken from two sizes), the higher orders and `W`'s own rounding. A
+/// product too small for a normal double is off by up to `2^-1075` instead, whatever its size; the
+/// smallest normal double for each term covers that.
 #[must_use]
 pub fn linear_range(constant: f64, inputs: &[Input], terms: &[Term]) -> Option<LinearRange> {
     let mut place: Vec<Option<usize>> = vec![None; inputs.len()];
@@ -108,7 +110,8 @@ pub fn linear_range(constant: f64, inputs: &[Input], terms: &[Term]) -> Option<L
         nominal,
         min: nominal + to_min,
         max: nominal + to_max,
-        rounding: (2.0 * terms.len() as f64 + 8.0) * f64::EPSILON * weight,
+        rounding: (2.0 * terms.len() as f64 + 8.0) * f64::EPSILON * weight
+            + terms.len() as f64 * f64::MIN_POSITIVE,
         shares,
     };
     [range.nominal, range.min, range.max, range.rounding]
@@ -166,6 +169,13 @@ mod tests {
         let r = linear_range(0.0, &inputs, &[term(0, 1.0), term(1, 1.0), term(0, -1.0)]).unwrap();
         assert_eq!((r.nominal, r.min, r.max), (2.0, 1.5, 2.5));
         assert_eq!(r.shares.len(), 2);
+    }
+
+    /// 1e-200 times 1e-124 is above 0 and no double: the bound says that the end may be off.
+    #[test]
+    fn a_product_that_vanishes_is_within_the_bound() {
+        let r = linear_range(0.0, &[input(1e-200, 0.0, 0.0)], &[term(0, 1e-124)]).unwrap();
+        assert!(r.min == 0.0 && r.rounding > 0.0, "{r:?}");
     }
 
     #[test]
