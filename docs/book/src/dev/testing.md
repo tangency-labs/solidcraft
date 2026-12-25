@@ -22,7 +22,7 @@ committed, uncommitted and untracked files, and:
 
 - formats the code;
 - runs the quick checks of `cargo xtask ci` (assets, lists, skills, layers, ui-containers,
-  mesh-decisions, and `shared`, `licences --check` and `icons` for what the change can affect);
+  mesh-decisions, step-records, and `shared`, `licences --check` and `icons` for what the change can affect);
 - runs `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, the same build as
   `cargo xtask ci`, so a change that breaks another crate still fails;
 - tests only the packages whose files changed, as `scripts/ci/affected.py --owners` maps them,
