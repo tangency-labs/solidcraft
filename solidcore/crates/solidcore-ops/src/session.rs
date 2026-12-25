@@ -476,6 +476,25 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
     first
 }
 
+/// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,
+/// the same operation made another way, where that one does. Where neither stands it is `first`,
+/// with its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) -> bool) -> T {
+    if stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = second();
+    if stands(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
@@ -843,6 +862,7 @@ where
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
         let mate_parted = k.mate_parted_tangent_edges;
+        let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
@@ -892,6 +912,7 @@ where
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
                     wk.mate_parted_tangent_edges = mate_parted;
+                    wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
@@ -1442,6 +1463,7 @@ fn run_work(
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
     k.mate_parted_tangent_edges = MATE_PARTED.with(Cell::get);
+    k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.

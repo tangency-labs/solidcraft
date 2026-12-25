@@ -185,7 +185,7 @@ pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
-pub(crate) use edit::pick_mode;
+pub(crate) use edit::{built_to, pick_mode};
 pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
 pub(crate) use face::transform_face_owner;
@@ -279,7 +279,7 @@ pub use joints::reach_preview;
 #[doc(hidden)]
 pub use motion::drives_solved;
 pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
-pub use parts::part_length_label;
+pub use parts::{part_diameter_mm, part_length_label};
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
 pub use shaft_spline::SplineMaster;
@@ -447,6 +447,7 @@ pub(crate) use sheet::flange_edge_list;
 pub(crate) use sheet::flange_position;
 pub(crate) use sheet::flange_type;
 pub(crate) use sheet::flat_hardware;
+pub(crate) use sheet::flat_perforation;
 pub(crate) use sheet::flat_reply;
 #[cfg(test)]
 pub(crate) use sheet::flats_worked_out;

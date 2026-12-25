@@ -49,6 +49,7 @@ pub mod offset_wall;
 pub mod one_branch;
 pub mod path_plane;
 mod planar_disjoint;
+pub mod plane_touch;
 pub mod point_identity;
 pub mod poly;
 pub mod poly_properties;

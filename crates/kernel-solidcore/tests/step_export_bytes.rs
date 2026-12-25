@@ -15,6 +15,9 @@
 //! The written file is then read again: the same bodies, each with the same face count and its
 //! volume within 1e-6 (relative) of the first read.
 //!
+//! The merge queue runs this test, and so does a pull request that touches STEP code or one of
+//! these files (`step_export_paths` in `.github/workflows/ci.yml`).
+//!
 //! `STEP_EXPORT_BYTES_PRINT=1` prints the table instead of checking it.
 
 // The adapter's own tests and examples, written against the router's name for it.
@@ -257,6 +260,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "be6493ef95ec5150"),
     ("tests/step-regressions/rod_doubled_edge.step", "60b3649d19a379df"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "7a43b7a79cff260e"),
+    ("tests/step-regressions/shell_ruled_loft_circle_to_slot.step", "b6765a1ca6ff11a5"),
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
     ("tests/step-regressions/stepped_block_plain.step", "444a346a276a2a3d"),
     ("tests/step-regressions/stepped_block_wide_lens.step", "f9629621b8dd20cc"),
@@ -271,6 +275,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/tube_fitted_edge_seam_vertex.step", "7849cb9448066ed5"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "755d089ebdf2a70c"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1316f683b5c0bd50"),
+    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "75791aa3e10d3b28"),
     ("(assembly)", "86173d4e44182a16"),
 ];
 
@@ -419,6 +424,7 @@ fn step_export_keeps_its_bytes_and_reads_back() {
         author: "a".into(),
         organization: "o".into(),
         description: "d".into(),
+        ..Default::default()
     };
     let out = step_export_products(&products, 0, &header).unwrap();
     table.push(("(assembly)".into(), digest(&out)));

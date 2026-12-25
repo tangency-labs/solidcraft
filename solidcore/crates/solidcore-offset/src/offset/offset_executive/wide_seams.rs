@@ -36,7 +36,9 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::query::api_queries::surface_closest_point;
-use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
+use crate::query::curve_surface_gap::{
+    curve_surface_gap_bound_within, trim_same_parameter_gap_bound_within,
+};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::edge;
@@ -364,6 +366,12 @@ fn mate_seam(
 /// ([`crate::query::curve_surface_gap::trim_image_gap_bound_within`]); `false` where the trim is
 /// missing or the bound is not enclosed.
 ///
+/// The trims are fitted to the edge's own parameter, so the gap at equal parameters is asked for
+/// first. It is never less than the gap of the two as sets, so where it is within `tol` the trim
+/// fits, without the map between the parameters that the general bound works out. That map was
+/// nearly all the time of this step: a small box whose twelve edges are wide took 1.1 s in place
+/// of 18 ms. A trim whose parameter runs otherwise still takes the general bound.
+///
 /// # Errors
 ///
 /// Those of the bound.
@@ -380,6 +388,19 @@ fn trim_fits(
         return Ok(false);
     };
     let uv = uv.clone();
+    let same_parameter = trim_same_parameter_gap_bound_within(
+        k,
+        surface,
+        space,
+        &uv,
+        span,
+        0.0,
+        [tol, tol],
+        Some(1),
+    )?;
+    if same_parameter.is_some_and(|g| g <= tol) {
+        return Ok(true);
+    }
     Ok(
         crate::query::curve_surface_gap::trim_image_gap_bound_within(
             k,
@@ -851,6 +872,112 @@ mod tests {
             };
             let moved = recentre_vertex(&mut k, &mut b, corner, 1.0, &mut notifications);
             assert_eq!(moved.unwrap(), moves, "{high} {lifted}");
+        }
+    }
+
+    /// (#34749) Every edge of a box is made wider than the body allows, as the stitch leaves the
+    /// edges of some small boxes. The step brings each edge and corner back under the limit, with the
+    /// corners where they were, and proves every new trim at equal parameters: no trim is bisected
+    /// over a fitted map of the parameters, which cost 0.1 s an edge before.
+    #[test]
+    fn a_wide_box_is_mated_without_fitting_a_map_of_the_parameters() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::object::ObjectRef;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::RegionId;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
+        let edges = bp1::edges(&b, None).unwrap();
+        for &e in &edges {
+            b.edge_mut(e).unwrap().tolerance = 1.5 * limit;
+        }
+        let any = ObjectRef {
+            key: ObjectKey(1),
+            type_code: 0,
+        };
+        let key_of = |_: EntityRef| any;
+        let curve_ref = |_: EdgeId, _: i64| any;
+        let source_lists = |_: bool, _: RegionId| [any, any];
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut notifications = OffsetNotifications {
+            records: &mut records,
+            attributes: &mut attributes,
+            original_key_of: &key_of,
+            result_key_of: &key_of,
+            original_curve_ref: &curve_ref,
+            result_curve_ref: &curve_ref,
+            boolean_source_lists: &source_lists,
+            result_brep: any,
+            merge_identities: None,
+        };
+        mate_wide_seams(&mut k, &mut b, true, &mut notifications).unwrap();
+        assert_eq!(edges.len(), 12);
+        for &e in &edges {
+            let tolerance = b.edge(e).unwrap().tolerance;
+            assert!(tolerance < limit, "{e:?} is left at {tolerance:e}");
+        }
+        for v in bp1::vertices(&b, None).unwrap() {
+            let (p, tolerance) = (
+                vertex::point(&b, v).unwrap(),
+                b.vertex(v).unwrap().tolerance,
+            );
+            let near = |x: f64, side: f64| x.abs().min((x - side).abs()) < 1.0e-9;
+            assert!(
+                near(p.x, 10.0) && near(p.y, 20.0) && near(p.z, 30.0),
+                "{p:?}"
+            );
+            assert!(tolerance < limit, "{v:?} is left at {tolerance:e}");
+        }
+        assert_eq!(k.work_counters.fitted_trim_bisections(), 0);
+    }
+
+    /// (#34749) A trim is proved at equal parameters first, and by the general bound where that does
+    /// not hold: a trim along the curve that runs at another pace fits by the general bound alone
+    /// (at equal parameters it is up to 0.05 mm off), and one 0.1 mm beside the curve fits by neither.
+    #[test]
+    fn a_trim_at_another_pace_still_fits_by_the_general_bound() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::crv_basic::Curve as NetCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Net;
+        use crate::primitive::api_primitives::create_box;
+
+        let row = |x: f64| [0.0, 10.0].map(|y| CPoint::new(x, y, 0.0, 1.0)).to_vec();
+        let knots = || vec![0.0, 0.0, 10.0, 10.0];
+        let net = Net::new(vec![row(0.0), row(10.0)], 1, 1, knots(), knots()).unwrap();
+        let flat = Surface::from(BSplineSurface::from_nurb(net, false));
+        // from (1, 5) to (9, 5), through as many points as a seam's mid curve
+        let params: Vec<f64> = (0..SAMPLES).map(|i| i as f64 / 32.0).collect();
+        let points: Vec<Point3> = params
+            .iter()
+            .map(|t| Point3::new(1.0 + 8.0 * t, 5.0, 0.0))
+            .collect();
+        let way = ParamMethod::ChordLength;
+        let space =
+            BSplineCurve::interpolate_points(&points, Some(&params), 3, None, None, false, way);
+        let space = Curve::from(space.unwrap());
+        let trim = |middle: f64, y: f64| {
+            let points = [1.0, middle, 9.0].map(|x| CPoint::new(x, y, 0.0, 1.0));
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let net = NetCurve::new(points.to_vec(), 2, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(net, 2, false))
+        };
+        for (uv, fits, by_the_general_bound) in [
+            (trim(5.0, 5.0), true, false),
+            (trim(4.9, 5.0), true, true),
+            (trim(5.0, 5.1), false, true),
+        ] {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            let e = bp1::edges(&b, None).unwrap()[0];
+            let u = b.edge(e).unwrap().edgeuses[0];
+            b.edgeuse_mut(u).unwrap().uv_trim_curve = Some(uv);
+            let got = trim_fits(&k, &b, u, &flat, &space, [0.0, 1.0], 1.0e-6).unwrap();
+            let general = k.work_counters.fitted_trim_bisections() > 0;
+            assert_eq!((got, general), (fits, by_the_general_bound));
         }
     }
 }

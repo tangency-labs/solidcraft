@@ -260,7 +260,7 @@ fn inset_passes(
     if eu2::is_convex_radial_sector(k, b, used, 5, false, TANGENT_DEG)? {
         return Ok(false);
     }
-    let Some(inset) = inset_surface(k, b, n2, wall)? else {
+    let Some(inset) = inset_surface(k, b, n2, wall, b.tolerance())? else {
         return Ok(false);
     };
     let (Some(v), Some(outer)) = (edge::start_vertex(b, e)?, face2::outer_faceuse(b, n2)?) else {
@@ -398,7 +398,8 @@ fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Opti
         Err(_) => return Ok(None),
     }
     declined(as_it_came(k, |k| {
-        isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())
+        let gaps = LoopGaps::default();
+        isolated::private_cavity(k, &mut part, options, &open, false, gaps, &mut false)
     }))
 }
 
