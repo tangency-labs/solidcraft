@@ -327,6 +327,11 @@ pub(crate) mod tolerance_study {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod tolerance_study_saved {
+    #[path = "tolerance_study_saved_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod vertex_chamfer {
     #[path = "vertex_chamfer_tests.rs"]
     mod tests;
