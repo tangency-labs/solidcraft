@@ -690,6 +690,22 @@ pub fn stitch(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
+/// [`stitch`], the faces numbered by the rank of the body each came from.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_ranked(_bodies: &[&Body], _tol: f64, _rank: &[usize]) -> Result<Body> {
+    refused("stitch")
+}
+
+/// The body each face of `bodies`, sewn, comes from.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_order(_bodies: &[&Body], _tol: f64) -> Result<Option<Vec<usize>>> {
+    refused("stitch")
+}
+
 /// Sew for the explicit Sew command.
 ///
 /// # Errors
