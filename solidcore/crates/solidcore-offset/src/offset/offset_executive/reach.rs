@@ -2266,6 +2266,9 @@ struct Trace {
     rises: Option<bool>,
 }
 
+/// Reads a face's surface as it stands before a move, where it is told.
+type StandingOf<'a> = dyn FnMut(&Brep, Option<FaceId>) -> Result<Option<Implicit>> + 'a;
+
 /// A face's surface before a move, where it is told, and whether it stays there.
 type Stood = (Option<Implicit>, bool);
 
@@ -6551,7 +6554,7 @@ fn corner(
     at: &Corner,
     is_moved: &dyn Fn(Option<FaceId>) -> bool,
     class_of: &mut dyn FnMut(&Brep, Option<FaceId>) -> Result<Exact>,
-    standing: &mut dyn FnMut(&Brep, Option<FaceId>) -> Result<Option<Implicit>>,
+    standing: &mut StandingOf<'_>,
     refuse: &dyn Fn() -> SolidError,
     found: &mut LocalReach,
     horizons: &mut Vec<Horizon>,
