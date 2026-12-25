@@ -1259,7 +1259,11 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
 pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     let GeoRef::Edge { at, name: None } = g else { return model_axis_in(Some(doc), st, g, 0) };
     let (body, edge) = bodies(st)
-        .filter_map(|b| b.body.nearest_edge(*at, crate::name_lookup::pick_reach(b)).ok().flatten().map(|(edge, d)| (b, edge, d)))
+        .flat_map(|b| {
+            let reach = crate::name_lookup::pick_reach(b);
+            (0..b.body.topology().edge_count())
+                .filter_map(move |edge| Some((b, edge, kernel::edge_distance(&b.body, edge, *at).ok().flatten().filter(|d| *d <= reach)?)))
+        })
         .min_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(body, edge, _)| (body, edge))
         .ok_or_else(|| bad(format!("no edge at {at}")))?;

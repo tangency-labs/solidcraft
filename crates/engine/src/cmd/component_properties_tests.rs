@@ -1737,6 +1737,8 @@ fn a_moved_and_turned_part_keeps_its_moment_about_its_own_edge() {
     };
     run(&mut s, "occurrence.move", json!({"occurrence": block, "translate": [300, -70, 25], "capture": false}));
     assert_eq!(edge(&mut s, [320.0, -70.0, 25.0]), json!([1.0, 0.0, 0.0]));
+    // A view is shown once the moves are captured.
+    run(&mut s, "component.capture_position", json!({}));
     let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": block, "translate": [0, 0, 60]}]}))["view"].clone();
     run(&mut s, "explode.show", json!({"view": view}));
     assert_eq!(edge(&mut s, [320.0, -70.0, 25.0]), json!([1.0, 0.0, 0.0]));
