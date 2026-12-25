@@ -1,4 +1,4 @@
-//! The range of a sum `c1 x1 + c2 x2 + ...` whose inputs each lie between two limits, with what
+//! The range of a sum `c + c1 x1 + c2 x2 + ...` whose inputs each lie between two limits, with what
 //! each input adds to either end and a bound on what rounding may have moved.
 //!
 //! An input named by several terms is one quantity: its coefficients are added first, so
@@ -54,20 +54,22 @@ pub struct LinearRange {
     pub shares: Vec<Share>,
 }
 
-/// The range of the sum of `terms` over `inputs`. `None` when a term names an input there is not,
+/// The range of `constant` plus the sum of `terms` over `inputs`. `None` when a term names an input there is not,
 /// or a number is not finite or grows past a double.
 ///
 /// The bound `rounding`, with `u = 2^-53` and `m` terms: a coefficient, a nominal value and a
 /// deviation are each stored within `u` of their decimal; adding up an input's coefficients, the
 /// product, and the two sums over at most `m` inputs with their last addition round at most
 /// `3 m + 2` more times. So an end is off by at most `(3 m + 5) u` times `W`, the sum of
-/// `|c| (|nominal| + |deviation|)` over all terms, to first order. `(2 m + 4) 2^-52 W` is
-/// `(4 m + 8) u W`, which leaves the higher orders and `W`'s own rounding room.
+/// `|c| (|nominal| + |deviation|)` over all terms and of `|constant|`, to first order. The constant
+/// is stored within `u` and adds one more addition, so `(3 m + 6) u`. `(2 m + 8) 2^-52 W` is
+/// `(4 m + 16) u W`: the `10 u` left over covers inputs that took a few more roundings to make (a
+/// unit's factor, a deviation taken from two sizes), the higher orders and `W`'s own rounding.
 #[must_use]
-pub fn linear_range(inputs: &[Input], terms: &[Term]) -> Option<LinearRange> {
+pub fn linear_range(constant: f64, inputs: &[Input], terms: &[Term]) -> Option<LinearRange> {
     let mut place: Vec<Option<usize>> = vec![None; inputs.len()];
     let mut shares: Vec<Share> = Vec::new();
-    let mut weight = 0.0;
+    let mut weight = constant.abs();
     for term in terms {
         let input = inputs.get(term.input)?;
         let deviation = input.lower.abs().max(input.upper.abs());
@@ -86,7 +88,7 @@ pub fn linear_range(inputs: &[Input], terms: &[Term]) -> Option<LinearRange> {
         }
     }
 
-    let (mut nominal, mut to_min, mut to_max) = (0.0, 0.0, 0.0);
+    let (mut nominal, mut to_min, mut to_max) = (constant, 0.0, 0.0);
     for share in &mut shares {
         let input = inputs.get(share.input)?;
         let c = share.coefficient;
@@ -106,7 +108,7 @@ pub fn linear_range(inputs: &[Input], terms: &[Term]) -> Option<LinearRange> {
         nominal,
         min: nominal + to_min,
         max: nominal + to_max,
-        rounding: (2.0 * terms.len() as f64 + 4.0) * f64::EPSILON * weight,
+        rounding: (2.0 * terms.len() as f64 + 8.0) * f64::EPSILON * weight,
         shares,
     };
     [range.nominal, range.min, range.max, range.rounding]
@@ -136,7 +138,7 @@ mod tests {
     #[test]
     fn a_range_adds_up_by_hand() {
         let inputs = [input(20.5, -0.125, 0.375), input(0.125, -0.0625, 0.0625)];
-        let r = linear_range(&inputs, &[term(0, 1.0), term(1, -2.0)]).unwrap();
+        let r = linear_range(0.0, &inputs, &[term(0, 1.0), term(1, -2.0)]).unwrap();
         assert_eq!((r.nominal, r.min, r.max), (20.25, 20.0, 20.75));
         let shares: Vec<_> = r
             .shares
@@ -146,11 +148,22 @@ mod tests {
         assert_eq!(shares, [(0, 1.0, -0.125, 0.375), (1, -2.0, -0.125, 0.125)]);
     }
 
+    /// A fixed 11 less 10 (-0.125, +0.25): the larger part leaves the lower gap.
+    #[test]
+    fn a_constant_moves_the_range() {
+        let r = linear_range(11.0, &[input(10.0, -0.125, 0.25)], &[term(0, -1.0)]).unwrap();
+        assert_eq!((r.nominal, r.min, r.max), (1.0, 0.75, 1.125));
+        assert_eq!(
+            linear_range(f64::INFINITY, &[input(1.0, 0.0, 0.0)], &[term(0, 1.0)]),
+            None
+        );
+    }
+
     /// One input in two terms is one quantity, so it cancels itself.
     #[test]
     fn a_repeated_input_is_one_quantity() {
         let inputs = [input(5.0, -1.0, 1.0), input(2.0, -0.5, 0.5)];
-        let r = linear_range(&inputs, &[term(0, 1.0), term(1, 1.0), term(0, -1.0)]).unwrap();
+        let r = linear_range(0.0, &inputs, &[term(0, 1.0), term(1, 1.0), term(0, -1.0)]).unwrap();
         assert_eq!((r.nominal, r.min, r.max), (2.0, 1.5, 2.5));
         assert_eq!(r.shares.len(), 2);
     }
@@ -158,9 +171,9 @@ mod tests {
     #[test]
     fn what_cannot_be_added_up_is_refused() {
         let inputs = [input(1e308, 0.0, 0.0)];
-        assert_eq!(linear_range(&inputs, &[term(1, 1.0)]), None);
-        assert_eq!(linear_range(&inputs, &[term(0, 10.0)]), None);
-        assert_eq!(linear_range(&inputs, &[term(0, f64::NAN)]), None);
+        assert_eq!(linear_range(0.0, &inputs, &[term(1, 1.0)]), None);
+        assert_eq!(linear_range(0.0, &inputs, &[term(0, 10.0)]), None);
+        assert_eq!(linear_range(0.0, &inputs, &[term(0, f64::NAN)]), None);
     }
 
     /// Random decimal chains against the same sums in whole numbers: every end is within the bound,
@@ -188,7 +201,7 @@ mod tests {
                 .iter()
                 .map(|&(i, c)| term(i, c as f64 / 10.0))
                 .collect();
-            let r = linear_range(&inputs, &terms).unwrap();
+            let r = linear_range(0.0, &inputs, &terms).unwrap();
             let (mut low, mut high) = (0_i64, 0_i64);
             for (i, w) in whole.iter().enumerate() {
                 let c: i64 = picks.iter().filter(|p| p.0 == i).map(|p| p.1).sum();

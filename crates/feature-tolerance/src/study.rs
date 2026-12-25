@@ -33,8 +33,8 @@ mod variable;
 pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};
 pub use equation::{Equation, EquationKind, Linear, Term};
 pub use limits::{Limit, Limits, Range};
-pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, row, shown};
-pub use requirement::{Cause, Requirement, RequirementRefusal, Violation};
+pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, measure, row, shown};
+pub use requirement::{Cause, Check, Requirement, RequirementRefusal, Status, Violation};
 pub use variable::Variable;
 
 /// Most variables of one study.

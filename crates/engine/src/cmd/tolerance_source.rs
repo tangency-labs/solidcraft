@@ -10,7 +10,7 @@ use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_doc::drawing_view::Pose;
 use solidcraft_doc::expr::{self, Kind, Value as ParameterValue};
-use solidcraft_doc::tolerance_study::{DrawingDimensionSource, NominalSource};
+use solidcraft_doc::tolerance_study::{DrawingDimensionSource, MAX_EXPRESSION, NominalSource};
 
 use crate::Session;
 use crate::drawing_view::ViewSessions;
@@ -23,6 +23,12 @@ use crate::schema::tolerance_study_saved::StudyLinkState;
 pub(super) struct SourceError {
     pub(super) state: StudyLinkState,
     pub(super) why: String,
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
 }
 
 type Read<T> = std::result::Result<T, SourceError>;
@@ -57,18 +63,45 @@ impl<'a> Sources<'a> {
         Self { s, row: "contributor", repair, one_state: None, parameters: OnceCell::new(), views: ViewSessions::new(s) }
     }
 
-    /// The variables of a tolerance study on `s`, whose joints are in `pose`. All are read in that one
-    /// state: a drawing view fixed to another configuration, position or exploded view is refused, as
-    /// a sum over it would mix two assemblies.
+    /// The rows of a tolerance study on `s`, whose joints are in `pose`. All are read in that one state:
+    /// a drawing view fixed to another configuration, position or exploded view is refused, as a sum over
+    /// it would mix two assemblies.
     pub(super) fn of_study(s: &'a Session, pose: Pose) -> Self {
-        let repair = "choose another source or enter a value with `tolerance.study.edit`";
-        Self { s, row: "variable", repair, one_state: Some(pose), parameters: OnceCell::new(), views: ViewSessions::new(s) }
+        let repair = "choose another source or enter a value (`tolerance.study.edit` changes a saved study)";
+        Self { s, row: "row", repair, one_state: Some(pose), parameters: OnceCell::new(), views: ViewSessions::new(s) }
     }
 
-    /// The value in mm.
+    /// The length in mm that expression `text` stands for: a value, a parameter or a formula. A number
+    /// without a unit is in mm, whatever unit the design is in.
+    pub(super) fn read(&self, text: &str) -> Read<f64> {
+        let text = text.trim();
+        if text.is_empty() || text.len() > MAX_EXPRESSION {
+            return unreadable(format!("must be a length such as \"30 mm\", at most {MAX_EXPRESSION} bytes long"));
+        }
+        for name in expr::references(text) {
+            let (values, errors) = self.parameters();
+            if let Some(why) = errors.get(&name) {
+                return unreadable(format!("parameter `{name}` cannot be evaluated: {why}"));
+            }
+            if !values.contains_key(&name) {
+                return no(StudyLinkState::Lost, format!("unknown parameter `{name}`; {}", self.repair));
+            }
+        }
+        let value = expr::eval_with(text, &|name| {
+            let unknown = || DocError::Expr(format!("unknown parameter `{name}`"));
+            self.parameters.get().and_then(|(values, _)| values.get(name)).copied().ok_or_else(unknown)
+        });
+        match value.and_then(|v| v.to_kind(Kind::Length)) {
+            Ok(length) if length.is_finite() => Ok(length),
+            Ok(_) => unreadable("must be finite"),
+            Err(why) => unreadable(why.to_string()),
+        }
+    }
+
+    /// The nominal size in mm.
     pub(super) fn nominal(&mut self, source: &NominalSource) -> Read<f64> {
         match source {
-            NominalSource::Expression(text) => self.expression(text),
+            NominalSource::Expression(text) => self.read(text),
             NominalSource::DrawingDimension(at) => self.drawing_dimension(at),
         }
     }
@@ -80,49 +113,20 @@ impl<'a> Sources<'a> {
         })
     }
 
-    /// A length: a typed value, a parameter or a formula. Every number in it needs its unit, so that it
-    /// means the same whatever unit the design is in.
-    fn expression(&self, text: &str) -> Read<f64> {
-        let names = expr::references(text);
-        if let [name] = names.as_slice()
-            && name == text.trim()
-        {
-            return self.parameter(name);
-        }
-        let (values, _) = self.parameters();
-        for name in &names {
-            self.known(name)?;
-        }
-        let lookup = |name: &str| values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")));
-        let shown = solidcraft_feature_tolerance::study::shown(text);
-        if let Err(why) = expr::eval_with(text, &lookup) {
-            return unreadable(format!("`{shown}` cannot be evaluated: {why}"));
-        }
-        let Some(value) = expr::eval_with_units_given(text, &lookup).filter(|v| !v.unitless()) else {
-            return unreadable(format!("`{shown}` must be a length, with a unit on every length in it, such as `30 mm`"));
-        };
-        match value.to_kind(Kind::Length) {
-            Ok(v) if v.is_finite() => Ok(v),
-            Ok(_) => unreadable(format!("`{shown}` does not have a finite value")),
-            Err(why) => unreadable(format!("`{shown}` must be a length: {why}")),
-        }
-    }
-
     fn parameters(&self) -> &Parameters {
         self.parameters.get_or_init(|| self.s.doc.param_values_with(Some(&self.s.model.state().driven_params())))
     }
 
-    /// The parameter's value, or why it has none.
-    fn known(&self, name: &str) -> Read<ParameterValue> {
+    /// A contributor's parameter, by name.
+    pub(super) fn parameter(&self, name: &str) -> Read<f64> {
         let (values, errors) = self.parameters();
         if let Some(why) = errors.get(name) {
             return unreadable(format!("parameter `{name}` cannot be evaluated: {why}"));
         }
-        values.get(name).copied().map_or_else(|| no(StudyLinkState::Lost, format!("parameter `{name}` not found in design; {}", self.repair)), Ok)
-    }
-
-    pub(super) fn parameter(&self, name: &str) -> Read<f64> {
-        match self.known(name)?.to_kind(Kind::Length) {
+        let Some(value) = values.get(name) else {
+            return no(StudyLinkState::Lost, format!("parameter `{name}` not found in design; {}", self.repair));
+        };
+        match value.to_kind(Kind::Length) {
             Ok(v) if v.is_finite() => Ok(v),
             Ok(_) => unreadable(format!("parameter `{name}` does not have a finite numeric value")),
             Err(why) => unreadable(format!("parameter `{name}` must be a length: {why}")),

@@ -703,8 +703,7 @@ fn a_refused_stack_names_the_row_and_the_reason() {
     }
 }
 
-/// What the command says about a request as a whole. These name no row, also where a single row holds
-/// the number that cannot be read.
+/// What the command says about a request as a whole, and about a value of the wrong type.
 #[test]
 fn a_refused_stack_request_gives_the_reason() {
     let mut s = crate::session();
@@ -720,14 +719,13 @@ fn a_refused_stack_request_gives_the_reason() {
         let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
         assert_eq!(error, format!("invalid parameters for `inspect.tolerance_stack`: {why}"), "{request}");
     }
-    // The rest of these two sentences is the JSON reader's wording.
+    // The JSON reader's refusals, in the engine's words for every command (`schema::check::reword_raw_serde`).
     for (request, why) in [
-        (json!({"contributors": [{"nominal": 1}, {"nominal": "ten"}]}), "invalid type: string \"ten\""),
-        (json!({"contributors": rows(1), "seed": -1}), "invalid value: integer `-1`"),
+        (json!({"contributors": [{"nominal": 1}, {"nominal": "ten"}]}), "`contributors[1].nominal` must be a number"),
+        (json!({"contributors": rows(1), "seed": -1}), "`seed` must be a whole number, 0 or more (got -1)"),
     ] {
         let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
-        assert!(error.starts_with(&format!("invalid parameters for `inspect.tolerance_stack`: invalid parameters: {why}")), "{error}");
-        assert!(!error.contains("contributors["), "{error}");
+        assert_eq!(error, format!("invalid parameters for `inspect.tolerance_stack`: {why}"), "{request}");
     }
     // 256 rows are not too many.
     let full = run(&mut s, "inspect.tolerance_stack", json!({"contributors": rows(256), "trials": 1}));

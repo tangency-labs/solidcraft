@@ -1,15 +1,13 @@
 //! Saved tolerance studies (#36587): variables with their limits, the measures (closing dimensions)
 //! they add up to and what those must keep to.
 //!
-//! - **Ids.** Every row has an id that is permanent: equations refer to it, so a row is renamed or
-//!   moved without touching them. Row ids are the study's own, a study's id is the design's.
-//! - **Values.** A length is saved as text with its unit (`-0.3 mm`), so a change of the design's units
-//!   changes no study. A nominal size is an expression, which may read parameters, or a drawing
-//!   dimension ([`NominalSource`]). What a source gives is never saved: a study never answers with an
-//!   old value.
+//! A record is the definition `tolerance.study.evaluate` takes (#36586), as its author gave it. Every
+//! length is an expression: a value with its unit (`-0.3 mm`), a design parameter or a formula. A
+//! number without a unit is in mm, whatever unit the design is in. What an expression or a drawing
+//! dimension comes to is never saved, and no result is: a study never answers with an old value.
 //!
-//! The calculation is [`solidcraft_feature_tolerance::study`]'s; [`ToleranceStudy::study`] turns a
-//! record into its types, in mm.
+//! Rows have ids that are permanent and the study's own: equations name variables by them, so a row is
+//! renamed or moved without touching an equation. The study's id is the design's.
 //!
 //! A file is untrusted: [`deserialize`] refuses a list that breaks [`ToleranceStudy::validate`].
 //! In a file a newer build saved that leaves the whole list out, and saving puts it back as it was
@@ -19,22 +17,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use solidcraft_feature_tolerance::study::equation::MAX_TERMS;
-use solidcraft_feature_tolerance::study::{
-    self, ClosingDimension, Equation, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_VARIABLES, Requirement, Study, Term, Variable,
-};
+use solidcraft_feature_tolerance::study::{MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_VARIABLES, StudyRefusal, measure, row, shown};
 
-use crate::expr::{self, Kind};
 use crate::ids::ObjectId;
-use crate::{DocError, Document, Result};
+use crate::{DocError, Document, Result, expr};
 
 /// Most studies a design holds.
 pub const MAX_STUDIES: usize = 200;
-/// Every saved length and factor is below this, as command parameters are.
-pub const MAX_VALUE: f64 = 1e9;
-/// Longest saved expression, in bytes.
+/// Longest expression, in bytes.
 pub const MAX_EXPRESSION: usize = 4096;
-/// Longest row id, in characters.
-pub const MAX_ID: usize = 64;
 
 /// One saved study.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,8 +40,9 @@ pub struct ToleranceStudy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StudyVariable {
     pub id: String,
-    /// Unique in its study.
-    pub name: String,
+    /// Unique in its study. None: the id is its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub nominal: NominalSource,
     pub limits: StudyLimits,
 }
@@ -59,8 +51,7 @@ pub struct StudyVariable {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NominalSource {
-    /// A length: a typed value with its unit, a parameter, or a formula. A rename of a parameter is
-    /// followed.
+    /// A length expression.
     Expression(String),
     DrawingDimension(DrawingDimensionSource),
 }
@@ -77,33 +68,47 @@ pub struct DrawingDimensionSource {
     pub member: Option<usize>,
 }
 
+/// Two length expressions, the lower one first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LengthPair {
+    pub lower: String,
+    pub upper: String,
+}
+
 /// What the drawing allows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StudyLimits {
-    /// A size that does not vary.
+    /// Deviations from the nominal size, each with its sign.
+    Deviations(LengthPair),
+    /// The smallest and the largest size.
+    Sizes(LengthPair),
+    /// The size does not vary.
     Exact,
-    /// Deviations from the nominal size, each with its sign and unit.
-    Deviations { lower: String, upper: String },
 }
 
 /// A dimension that results from the variables.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StudyMeasure {
     pub id: String,
-    /// Unique among its study's measures.
-    pub name: String,
+    /// Unique among its study's measures. None: the id is its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub equation: StudyEquation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirement: Option<StudyRequirement>,
+    /// A label for a round fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<StudyReading>,
 }
 
-/// How variables make up a measure.
+/// `constant` plus the sum of the `linear` rows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StudyEquation {
-    /// The sum of the terms.
-    Linear(Vec<StudyTerm>),
+pub struct StudyEquation {
+    pub linear: Vec<StudyTerm>,
+    /// A length expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constant: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -113,209 +118,215 @@ pub struct StudyTerm {
     pub factor: f64,
 }
 
-/// The values a measure may take, each a length with its unit. A side left out is open.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The values a measure may take and the one aimed at, each a length expression. A side left out is
+/// open.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StudyRequirement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lower: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upper: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Whether a round fit is read across its diameter or its radius.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyReading {
+    Diametral,
+    Radial,
 }
 
 fn invalid(why: impl Into<String>) -> DocError {
     DocError::Invalid(why.into())
 }
 
-fn in_range(value: f64) -> bool {
-    value.is_finite() && value.abs() < MAX_VALUE
+/// `result` with the row it is about.
+fn at<T>(result: Result<T>, place: &str) -> Result<T> {
+    result.map_err(|e| invalid(format!("{place}: {}", if let DocError::Invalid(why) = e { why } else { e.to_string() })))
 }
 
-/// A length in mm as a study saves it. The same number is read back.
-#[must_use]
-pub fn length_text(mm: f64) -> String {
-    // `+ 0.0`: never `-0 mm`.
-    format!("{} mm", mm + 0.0)
-}
-
-/// The mm of a saved length: a number with its unit, which reads no parameter.
-pub fn length_mm(text: &str) -> Result<f64> {
-    let shown = || study::shown(text);
-    if text.len() > MAX_EXPRESSION {
-        return Err(invalid(format!("a length has at most {MAX_EXPRESSION} bytes")));
+fn check_text(text: &str) -> Result<()> {
+    if text.trim().is_empty() || text.len() > MAX_EXPRESSION {
+        return Err(invalid(format!("a length is an expression of 1 to {MAX_EXPRESSION} bytes, such as `30 mm`")));
     }
-    let value = expr::eval_with_units_given(text, &|name| Err(DocError::Expr(format!("`{name}` is not a number"))))
-        .filter(|v| v.kind() == Some(Kind::Length))
-        .ok_or_else(|| invalid(format!("`{}` must be a length with its unit, such as `0.3 mm`", shown())))?;
-    if in_range(value.v) { Ok(value.v) } else { Err(invalid(format!("`{}` must be finite and below 1e9 mm", shown()))) }
+    Ok(())
+}
+
+/// An id or a name: 1 to [`MAX_NAME`] characters, not all blank.
+fn check_word(what: &str, text: &str) -> Result<()> {
+    if text.trim().is_empty() || text.chars().nth(MAX_NAME).is_some() {
+        return Err(invalid(format!("`{what}` must have 1 to {MAX_NAME} characters")));
+    }
+    Ok(())
+}
+
+/// The ids and names a list has so far.
+#[derive(Default)]
+struct Taken<'a> {
+    ids: BTreeSet<&'a str>,
+    names: BTreeSet<&'a str>,
+}
+
+impl<'a> Taken<'a> {
+    fn take(&mut self, id: &'a str, name: &'a str) -> Result<()> {
+        check_word("id", id)?;
+        check_word("name", name)?;
+        if !self.ids.insert(id) {
+            return Err(invalid(format!("another one has the id `{id}`")));
+        }
+        if self.names.insert(name) { Ok(()) } else { Err(invalid("another one has the same name")) }
+    }
+}
+
+impl StudyVariable {
+    /// What messages and replies call it.
+    #[must_use]
+    pub fn shown_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id).trim()
+    }
+}
+
+impl StudyMeasure {
+    /// What messages and replies call it.
+    #[must_use]
+    pub fn shown_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.id).trim()
+    }
+
+    /// Its length expressions.
+    #[must_use]
+    pub fn texts(&self) -> Vec<&str> {
+        let r = self.requirement.as_ref();
+        [&self.equation.constant]
+            .into_iter()
+            .chain(r.into_iter().flat_map(|r| [&r.lower, &r.upper, &r.target]))
+            .flatten()
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn check(&self, variables: &BTreeSet<&str>) -> Result<()> {
+        match self.equation.linear.len() {
+            0 => return Err(invalid("the equation must have at least 1 row")),
+            1..=MAX_TERMS => {}
+            _ => return Err(invalid(format!("the equation accepts at most {MAX_TERMS} rows"))),
+        }
+        for (i, term) in self.equation.linear.iter().enumerate() {
+            let place = format!("row {}", i.saturating_add(1));
+            if !variables.contains(term.variable.as_str()) {
+                return Err(invalid(format!("{place}: variable `{}` is not defined in this study", shown(&term.variable))));
+            }
+            if !term.factor.is_finite() || term.factor == 0.0 {
+                return Err(invalid(format!("{place}: the factor must be finite and non-zero")));
+            }
+        }
+        if self.requirement.as_ref().is_some_and(|r| *r == StudyRequirement::default()) {
+            return Err(invalid("`requirement`: give a lower limit, an upper limit or both"));
+        }
+        self.texts().into_iter().try_for_each(check_text)
+    }
 }
 
 impl NominalSource {
-    /// The names of the parameters it reads.
+    /// Its length expression, if it is one.
     #[must_use]
-    pub fn parameters(&self) -> Vec<String> {
+    pub fn text(&self) -> Option<&str> {
         match self {
-            Self::Expression(text) => expr::references(text),
-            Self::DrawingDimension(_) => Vec::new(),
-        }
-    }
-
-    /// Whether it is a typed value: it reads nothing of the design.
-    #[must_use]
-    pub fn is_typed(&self) -> bool {
-        matches!(self, Self::Expression(_)) && self.parameters().is_empty()
-    }
-
-    fn check(&self) -> Result<()> {
-        match self {
-            Self::Expression(text) if text.trim().is_empty() => Err(invalid("`nominal` must not be empty")),
-            Self::Expression(text) if text.len() > MAX_EXPRESSION => Err(invalid(format!("an expression has at most {MAX_EXPRESSION} bytes"))),
-            Self::Expression(_) | Self::DrawingDimension(_) => Ok(()),
+            Self::Expression(text) => Some(text),
+            Self::DrawingDimension(_) => None,
         }
     }
 }
 
 impl StudyLimits {
-    /// Limits given in mm.
+    /// Its length expressions.
     #[must_use]
-    pub fn from_mm(limits: Limits) -> Self {
-        if limits.lower == 0.0 && limits.upper == 0.0 {
-            return Self::Exact;
-        }
-        Self::Deviations { lower: length_text(limits.lower), upper: length_text(limits.upper) }
-    }
-
-    pub fn mm(&self) -> Result<Limits> {
+    pub fn texts(&self) -> Vec<&str> {
         match self {
-            Self::Exact => Ok(Limits::default()),
-            Self::Deviations { lower, upper } => Ok(Limits { lower: length_mm(lower)?, upper: length_mm(upper)? }),
+            Self::Deviations(pair) | Self::Sizes(pair) => vec![&pair.lower, &pair.upper],
+            Self::Exact => Vec::new(),
         }
     }
-}
 
-impl StudyRequirement {
-    #[must_use]
-    pub fn from_mm(requirement: Requirement) -> Self {
-        Self { lower: requirement.min.map(length_text), upper: requirement.max.map(length_text) }
+    fn texts_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::Deviations(pair) | Self::Sizes(pair) => vec![&mut pair.lower, &mut pair.upper],
+            Self::Exact => Vec::new(),
+        }
     }
-
-    pub fn mm(&self) -> Result<Requirement> {
-        let read = |side: &Option<String>| side.as_deref().map(length_mm).transpose();
-        Ok(Requirement { min: read(&self.lower)?, max: read(&self.upper)? })
-    }
-}
-
-/// `result` with the row it is about.
-fn in_row<T>(result: Result<T>, list: &str, index: usize, name: &str) -> Result<T> {
-    result.map_err(|e| {
-        let why = if let DocError::Invalid(why) = e { why } else { e.to_string() };
-        invalid(format!("{}: {why}", study::row(list, index, name)))
-    })
 }
 
 impl ToleranceStudy {
-    /// The study to evaluate, with `nominals` (mm) as its variables' sizes, in their order. A
-    /// refusal names the row, counted from 0, and its name.
-    pub fn study(&self, nominals: &[f64]) -> Result<Study> {
-        if self.variables.len() > MAX_VARIABLES {
-            return Err(invalid(study::StudyRefusal::TooManyVariables.to_string()));
-        }
-        if self.measures.len() > MAX_CLOSING_DIMENSIONS {
-            return Err(invalid(study::StudyRefusal::TooManyClosingDimensions.to_string()));
-        }
-        if nominals.len() != self.variables.len() {
-            return Err(invalid("a study needs one nominal size a variable"));
-        }
-        let variables = self
-            .variables
-            .iter()
-            .zip(nominals)
-            .enumerate()
-            .map(|(i, (v, nominal))| Ok(Variable::new(v.name.as_str(), *nominal, in_row(v.limits.mm(), "variables", i, &v.name)?)))
-            .collect::<Result<Vec<_>>>()?;
-        study::check_variables(&variables).map_err(|why| invalid(why.to_string()))?;
-        let by_id: BTreeMap<&str, usize> = self.variables.iter().enumerate().map(|(i, v)| (v.id.as_str(), i)).collect();
-        let closing_dimensions = self
-            .measures
-            .iter()
-            .enumerate()
-            .map(|(i, m)| in_row(m.dimension(&by_id), "closing_dimensions", i, &m.name))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Study { variables, closing_dimensions })
-    }
-
-    /// The rules every saved study keeps: a name, counts and numbers within limits, unique ids and
-    /// names, and equations over the study's own variables. Whether its sources still exist is not
-    /// among them: a study with a lost source stays, and says so when it is read.
+    /// The rules every saved study keeps: counts and text lengths within limits, ids and names once,
+    /// and equations over the study's own variables. What its expressions and drawing dimensions come
+    /// to is not among them: a study with a lost source stays, and says so when it is read.
     pub fn validate(&self) -> Result<()> {
         check_name(&self.name)?;
-        let mut ids = BTreeSet::new();
-        for (i, v) in self.variables.iter().take(MAX_VARIABLES).enumerate() {
-            in_row(check_id(&v.id, &mut ids).and_then(|()| v.nominal.check()), "variables", i, &v.name)?;
+        match self.variables.len() {
+            0 => return Err(invalid(StudyRefusal::NoVariables.to_string())),
+            1..=MAX_VARIABLES => {}
+            _ => return Err(invalid(StudyRefusal::TooManyVariables.to_string())),
         }
-        for (i, m) in self.measures.iter().take(MAX_CLOSING_DIMENSIONS).enumerate() {
-            in_row(check_id(&m.id, &mut ids), "closing_dimensions", i, &m.name)?;
+        match self.measures.len() {
+            0 => return Err(invalid(StudyRefusal::NoClosingDimensions.to_string())),
+            1..=MAX_CLOSING_DIMENSIONS => {}
+            _ => return Err(invalid(StudyRefusal::TooManyClosingDimensions.to_string())),
         }
-        // Evaluated with 0 for every nominal size: the remaining rules do not depend on them, and the
-        // caps on numbers keep every sum finite.
-        study::evaluate(&self.study(&vec![0.0; self.variables.len()])?).map(|_| ()).map_err(|why| invalid(why.to_string()))
+        let mut taken = Taken::default();
+        for (i, v) in self.variables.iter().enumerate() {
+            let texts = || v.nominal.text().into_iter().chain(v.limits.texts());
+            at(taken.take(&v.id, v.shown_name()).and_then(|()| texts().try_for_each(check_text)), &row(i, v.shown_name()))?;
+        }
+        let (variables, mut taken) = (taken.ids, Taken::default());
+        for (i, m) in self.measures.iter().enumerate() {
+            at(taken.take(&m.id, m.shown_name()).and_then(|()| m.check(&variables)), &measure(i, m.shown_name()))?;
+        }
+        Ok(())
     }
 
-    /// The ids its rows have.
-    pub fn row_ids(&self) -> impl Iterator<Item = &str> {
-        self.variables.iter().map(|v| v.id.as_str()).chain(self.measures.iter().map(|m| m.id.as_str()))
-    }
-}
-
-impl StudyMeasure {
-    fn dimension(&self, by_id: &BTreeMap<&str, usize>) -> Result<ClosingDimension> {
-        let StudyEquation::Linear(terms) = &self.equation;
-        if terms.len() > MAX_TERMS {
-            return Err(invalid(format!("`terms` accepts at most {MAX_TERMS} items")));
+    /// Its length expressions, each with the name of the row that holds it.
+    #[must_use]
+    pub fn texts(&self) -> Vec<(String, &str)> {
+        let mut texts = Vec::new();
+        for v in &self.variables {
+            texts.extend(v.nominal.text().into_iter().chain(v.limits.texts()).map(|text| (v.shown_name().to_owned(), text)));
         }
-        let mut found = Vec::with_capacity(terms.len());
-        for (i, term) in terms.iter().enumerate() {
-            let &variable = by_id
-                .get(term.variable.as_str())
-                .ok_or_else(|| invalid(format!("terms[{i}]: the study has no variable `{}`", study::shown(&term.variable))))?;
-            if !in_range(term.factor) {
-                return Err(invalid(format!("terms[{i}]: `coefficient` must be finite and below 1e9")));
+        for m in &self.measures {
+            texts.extend(m.texts().into_iter().map(|text| (m.shown_name().to_owned(), text)));
+        }
+        texts
+    }
+
+    /// The same expressions, to rewrite.
+    pub(crate) fn texts_mut(&mut self) -> Vec<&mut String> {
+        let mut texts = Vec::new();
+        for v in &mut self.variables {
+            if let NominalSource::Expression(text) = &mut v.nominal {
+                texts.push(text);
             }
-            found.push(Term { variable, coefficient: term.factor });
+            texts.extend(v.limits.texts_mut());
         }
-        Ok(ClosingDimension {
-            name: self.name.clone(),
-            equation: Equation::Linear(Linear { terms: found }),
-            requirement: match &self.requirement {
-                Some(r) => Some(
-                    r.mm().map_err(|e| invalid(format!("`requirement`: {}", if let DocError::Invalid(why) = e { why } else { e.to_string() })))?,
-                ),
-                None => None,
-            },
-        })
+        for m in &mut self.measures {
+            texts.extend(&mut m.equation.constant);
+            if let Some(StudyRequirement { lower, upper, target }) = &mut m.requirement {
+                texts.extend([lower, upper, target].into_iter().flatten());
+            }
+        }
+        texts
     }
-}
 
-/// A row's id: 1 to [`MAX_ID`] letters, digits, `_` and `-`, once in its study.
-fn check_id<'a>(id: &'a str, ids: &mut BTreeSet<&'a str>) -> Result<()> {
-    if id.is_empty() || id.len() > MAX_ID || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err(invalid(format!("`id` must have 1 to {MAX_ID} letters, digits, `_` or `-`")));
+    /// The rows whose expressions read parameter `name`, each once.
+    pub(crate) fn readers(&self, name: &str) -> Vec<String> {
+        let mut rows: Vec<String> = Vec::new();
+        for (row, text) in self.texts() {
+            if !rows.contains(&row) && expr::references(text).iter().any(|r| r == name) {
+                rows.push(row);
+            }
+        }
+        rows
     }
-    if ids.insert(id) { Ok(()) } else { Err(invalid(format!("the id `{id}` is used twice in the study"))) }
-}
-
-/// An id for a new row called `name`, readable where the name allows it, that `taken` does not hold.
-#[must_use]
-pub fn row_id(name: &str, taken: &BTreeSet<String>) -> String {
-    let words: Vec<String> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).collect();
-    let mut base: String = words.join("_").chars().take(MAX_ID / 2).collect();
-    if base.is_empty() {
-        base = "row".into();
-    }
-    if !taken.contains(&base) {
-        return base;
-    }
-    // One candidate more than there are ids, so one of them is free.
-    (2..taken.len() + 3).map(|n| format!("{base}_{n}")).find(|id| !taken.contains(id)).unwrap_or(base)
 }
 
 /// A study's name: 1 to [`MAX_NAME`] characters, without control characters.
@@ -334,10 +345,10 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Resul
     if studies.len() > MAX_STUDIES {
         return Err(D::Error::custom(format!("a design holds at most {MAX_STUDIES} tolerance studies")));
     }
-    let mut ids = BTreeSet::new();
+    let mut ids = BTreeMap::new();
     for (i, study) in studies.iter().enumerate() {
         study.validate().map_err(|e| D::Error::custom(format!("tolerance_studies[{i}]: {e}")))?;
-        if study.id == ObjectId::NIL || !ids.insert(study.id) {
+        if study.id == ObjectId::NIL || ids.insert(study.id, i).is_some() {
             return Err(D::Error::custom(format!("tolerance_studies[{i}]: its id is used twice or is 0")));
         }
     }
@@ -356,7 +367,7 @@ impl Document {
     /// when its parameter is gone with its feature: a new dimension that took the name `d5` would
     /// otherwise become the study's without anybody saying so.
     pub(crate) fn tolerance_study_parameters(&self) -> impl Iterator<Item = String> + '_ {
-        self.tolerance_studies.iter().flat_map(|t| &t.variables).flat_map(|v| v.nominal.parameters())
+        self.tolerance_studies.iter().flat_map(ToleranceStudy::texts).flat_map(|(_, text)| expr::references(text))
     }
 }
 

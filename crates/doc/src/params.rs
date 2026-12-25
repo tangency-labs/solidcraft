@@ -2028,8 +2028,8 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
-    /// A variable of a saved tolerance study whose nominal size reads it.
-    ToleranceStudy { study: crate::ids::ObjectId, name: String, variable: String },
+    /// A row (a variable or a measure) of a saved tolerance study that reads it.
+    ToleranceStudy { study: crate::ids::ObjectId, name: String, row: String },
 }
 
 impl ParamUser {
@@ -2050,7 +2050,7 @@ impl ParamUser {
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
-            ParamUser::ToleranceStudy { name, variable, .. } => format!("tolerance study {name} ({variable})"),
+            ParamUser::ToleranceStudy { name, row, .. } => format!("tolerance study {name} ({row})"),
         }
     }
 }
@@ -2567,9 +2567,7 @@ impl Document {
             });
         }
         for t in &self.tolerance_studies {
-            for v in t.variables.iter().filter(|v| v.nominal.parameters().iter().any(|p| p == name)) {
-                out.push(ParamUser::ToleranceStudy { study: t.id, name: t.name.clone(), variable: v.name.clone() });
-            }
+            out.extend(t.readers(name).into_iter().map(|row| ParamUser::ToleranceStudy { study: t.id, name: t.name.clone(), row }));
         }
         out
     }
@@ -2962,13 +2960,15 @@ impl Document {
                 return Err(err);
             }
         }
-        for (study, v) in next.tolerance_studies.iter_mut().flat_map(|t| t.variables.iter_mut().map(|v| (&t.name, v))) {
-            let crate::tolerance_study::NominalSource::Expression(e) = &mut v.nominal else { continue };
-            let r = numeric(e);
-            check_rewritten_len(old, new, e, &r, &format!("tolerance study `{study}`, variable `{}`", v.name))?;
-            if r != *e {
-                *e = r;
-                n += 1;
+        for t in &mut next.tolerance_studies {
+            let place = format!("tolerance study `{}`", t.name);
+            for e in t.texts_mut() {
+                let r = numeric(e);
+                check_rewritten_len(old, new, e, &r, &place)?;
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
             }
         }
         next.param_comments =
