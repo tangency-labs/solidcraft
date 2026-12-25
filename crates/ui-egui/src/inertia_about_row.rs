@@ -5,11 +5,13 @@
 //! (`about` in `component.properties` and `occurrence.properties`), highlighted in the view, and
 //! kept while the window is open: nothing of it is saved in the design.
 
+use std::sync::Arc;
+
 use cad_values::Vec3;
 use egui::Stroke;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::construct::GeoRef;
-use solidcraft_engine::doc::{ModelState, naming};
+use solidcraft_engine::doc::{Document, ModelState, naming};
 use solidcraft_engine::geom::Vec3Geom as _;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_ui_intent::form::{GeometryPick, PickOutcome};
@@ -39,7 +41,8 @@ impl About {
 enum Pick {
     /// An edge, face or vertex of one placement of a body, in the body's own coordinates: it
     /// goes where that placement goes, and other placements of the part are never taken for it.
-    Body { geometry: GeoRef, source: String, path: Vec<u64>, body: String },
+    /// `source` is the body's own name in the design `named_in`.
+    Body { geometry: GeoRef, source: String, named_in: Arc<Document>, path: Vec<u64>, body: String },
     /// An origin axis or point, construction geometry or a sketch line, as the commands take it.
     Named { about: Value, feature: Option<u64>, name: String },
 }
@@ -86,7 +89,7 @@ impl Pick {
             }
             _ => return None,
         };
-        Some(Pick::Body { geometry, source, path, body })
+        Some(Pick::Body { geometry, source, named_in: s.doc.clone(), path, body })
     }
 
     /// The commands' `about` for the design as it is now; `None` once the placement or the
@@ -94,7 +97,12 @@ impl Pick {
     fn about(&mut self, s: &Session) -> Option<Value> {
         match self {
             Pick::Named { about, feature, .. } => feature.is_none_or(|id| s.doc.feature(id).is_some()).then(|| about.clone()),
-            Pick::Body { geometry, source, path, body } => {
+            Pick::Body { geometry, source, named_in, path, body } => {
+                // The body renamed since, or that undone: it is the same body.
+                if let Some(name) = named_in.body_renames_to(&s.doc).remove(source.as_str()) {
+                    *source = name;
+                }
+                *named_in = s.doc.clone();
                 let state = s.model.state();
                 let placed = s.design_document().body_frames_with_source(&state);
                 let (now, .., frame) = placed.into_iter().find(|(_, of, _, at, _)| of == source && at == path)?;
@@ -548,6 +556,20 @@ mod tests {
         h.frames(3);
         assert!(h.widget("The picked geometry is no longer there: pick it again").is_some() && about(&h).is_null());
         assert!(!shows_centre(&h) && h.widget("About this axis").is_none());
+    }
+
+    /// #10998: the pick stays when its body is renamed, and when that is undone.
+    #[test]
+    fn a_pick_stays_on_its_body_when_the_body_is_renamed() {
+        let (mut h, ..) = block();
+        let sel = edge(&h, "Block", [20.0, 0.0, 0.0]);
+        pick(&mut h, sel);
+        for (command, params, name) in [("body.rename", json!({"body": "Block", "name": "Lid"}), "Lid"), ("edit.undo", json!({}), "Block")] {
+            h.app.run(command, params).unwrap();
+            h.frames(3);
+            assert!(h.widget(&format!("Picked: Edge of {name}")).is_some(), "{command}: {:?}", h.app.menu.props_about.refused);
+            near(&about(&h)["moment_g_mm2"], 1720.0);
+        }
     }
 
     /// #10998: a pick that is gone after an edit, or that has no axis, says so in the row, which
