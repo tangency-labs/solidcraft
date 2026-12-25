@@ -435,7 +435,7 @@ const SWITCHES_DESIGN: [&str; 6] =
     ["component.edit_in_place", "component.finish_edit", "view.next_tab", "view.previous_tab", "document.activate", "document.close"];
 
 /// Commands that open a design in a tab of its own, and show it, when `new_tab` is true.
-const OPENS_A_TAB: [&str; 2] = ["file.new", "doc.open"];
+const OPENS_A_TAB: [&str; 3] = ["file.new", "doc.open", "doc.recover"];
 
 /// Commands that put another design in the shown one's place, in the same tab.
 const REPLACES_DESIGN: [&str; 2] = ["file.new", "doc.recover"];
@@ -448,10 +448,16 @@ const OPENED_BESIDE: &str = "The design that was open stays open in its own tab,
 /// in the place of one with unsaved changes, the shown design's (`unsaved`) or those an earlier
 /// step made. Sent by itself, that step opens a tab of its own.
 fn batch_replaces_unsaved(steps: &[Value], unsaved: bool) -> Option<String> {
+    // A step that only reads leaves nothing unsaved.
+    let reads = |step: &Value| {
+        command(step).and_then(solidcraft_engine::find_command).is_some_and(|spec| spec.effect == solidcraft_engine::plugin::Effect::Read)
+    };
+    let changed = if unsaved { 0 } else { steps.iter().position(|step| !reads(step))? + 1 };
     let (i, c) = steps
         .iter()
         .enumerate()
-        .filter(|(i, step)| (unsaved || *i > 0) && switches_design(step).is_none())
+        .skip(changed)
+        .filter(|(_, step)| switches_design(step).is_none())
         .find_map(|(i, step)| REPLACES_DESIGN.into_iter().find(|id| is_command(command(step), id)).map(|c| (i, c)))?;
     // The call to make next, whole: the command with its own parameters.
     let params = steps[i].get("params").filter(|p| !p.is_null()).cloned().unwrap_or_else(|| json!({}));
@@ -531,6 +537,13 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if app.services.persist_design.is_some() && steps.iter().any(|step| save_command(step).is_some()) {
         return err("send file.save or file.save_as as a standalone command to wait for browser storage");
     }
+    // Before the panel steps, which can run one by one: the steps after a new tab would run in the
+    // design that is shown, not in the new one.
+    if crate::agent_chat::dispatching_turn(app).is_some()
+        && let Some(why) = batch_replaces_unsaved(steps, crate::documents::assistant_leaves_shown_design(app))
+    {
+        return err(why);
+    }
     let panels = steps.iter().filter(|step| command(step).is_some_and(solidcraft_engine::panels::commands::is_command)).count();
     if panels > 0 {
         if let Some(why) = batch_refusal(steps) {
@@ -561,11 +574,6 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
             }
         }
         return ok(failing_before.add_to(&app.session, json!({"completed":results.len(),"results":results,"undone":0})));
-    }
-    if crate::agent_chat::dispatching_turn(app).is_some()
-        && let Some(why) = batch_replaces_unsaved(steps, crate::documents::assistant_leaves_shown_design(app))
-    {
-        return err(why);
     }
     // (With the agent cursor shown, the pointer has already acted out a short summary of the
     // batch: `agent_cursor::intercept`.)

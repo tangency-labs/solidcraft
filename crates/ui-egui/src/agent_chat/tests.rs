@@ -3317,8 +3317,16 @@ fn an_agents_new_design_leaves_unsaved_changes_in_their_own_tab() {
 #[test]
 fn an_agents_batch_never_replaces_unsaved_changes() {
     let new_design = json!({"command": "file.new", "params": {"name": "Other"}});
-    for (dirty, steps) in [(true, json!([new_design, boxed(0.0)])), (false, json!([boxed(0.0), new_design]))] {
+    let panel = json!({"command": "layout.get"});
+    // With a panel step and no rollback the steps would run one by one, those after the new tab in
+    // the design that is shown.
+    for (dirty, rollback, steps) in [
+        (true, true, json!([new_design, boxed(0.0)])),
+        (false, true, json!([boxed(0.0), new_design])),
+        (true, false, json!([panel, new_design, boxed(0.0)])),
+    ] {
         let (mut app, _script, ctx) = app_with_script();
+        app.preferences.agent_follow_opened_tabs = rollback;
         let (tx, rx) = channel();
         app.agent_chat.tools_rx = Some(rx);
         app.preferences.ai_permissions = agents::Mode::All;
@@ -3328,7 +3336,7 @@ fn an_agents_batch_never_replaces_unsaved_changes() {
         }
         let before = app.session.doc.clone();
         send(&mut app, &ctx, "start another design".into());
-        let reply = chat_tool(&mut app, &tx, &ctx, "engine.batch", json!({"commands": steps}));
+        let reply = chat_tool(&mut app, &tx, &ctx, "engine.batch", json!({"commands": steps, "rollback": rollback}));
         assert_eq!(reply["ok"], false, "{reply}");
         let error = reply["error"].as_str().unwrap();
         // The exact next call, and the end the MCP server knows a change of design by.
@@ -3336,6 +3344,18 @@ fn an_agents_batch_never_replaces_unsaved_changes() {
         assert!(error.starts_with("engine.batch unavailable:") && error.ends_with("switches to another design"), "{error}");
         assert!(Arc::ptr_eq(&app.session.doc, &before) && app.docs.count() == 1);
     }
+    // A step that only reads leaves a saved design saved: the batch runs in its tab.
+    let (mut app, _script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.run("solid.box", boxed(60.0)["params"].clone()).unwrap();
+    app.session.mark_saved();
+    send(&mut app, &ctx, "start another design".into());
+    let steps = json!([{"command": "inspect.measure"}, new_design, boxed(0.0)]);
+    let reply = chat_tool(&mut app, &tx, &ctx, "engine.batch", json!({"commands": steps}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!((app.docs.count(), app.session.doc.features.len()), (1, 1));
 }
 
 /// Recovering an autosaved design opens it beside unsaved changes too.
