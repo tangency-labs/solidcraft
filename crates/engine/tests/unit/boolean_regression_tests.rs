@@ -8321,6 +8321,73 @@ fn a_spline_side_combines_whichever_way_its_contact_reads() {
     }
 }
 
+/// The volume left of a cylinder of radius 304.8 along X from x = 0 to 260 after cutting a prism
+/// on `plane` with the corners `quad`, its extrusion `extrude`.
+fn cut_cylinder_volume(plane: Value, quad: [[f64; 2]; 4], extrude: Value) -> f64 {
+    let mut s = crate::session();
+    s.execute("solid.cylinder", &json!({"base": [0, 0, 0], "axis": "X", "radius": 304.8, "height": 260, "body_name": "Rod"})).unwrap();
+    s.execute("sketch.create", &plane).unwrap();
+    for i in 0..4 {
+        s.execute("sketch.line", &json!({"points": [quad[i], quad[(i + 1) % 4]]})).unwrap();
+    }
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &extrude).unwrap();
+    volume(&s, "Rod")
+}
+
+/// The area under the circle of radius 304.8 and above the height `h`, from y = 0 to `y`:
+/// the integral of √(R² − y²) − h, which is (y √(R² − y²) + R² asin(y / R)) / 2 − h y.
+fn under_the_circle(y: f64, h: f64) -> f64 {
+    let r = 304.8_f64;
+    0.5 * (y * (r * r - y * y).sqrt() + r * r * (y / r).det_asin()) - h * y
+}
+
+/// #36448: flat walls leaning `d` over their 110 mm along the cylinder's axis cut it in ellipses
+/// about 33528 / d mm long, past 10⁹ mm for d below 3.3·10⁻⁵, and the cut was refused.
+///
+/// The prism runs from z = 250 to 350 over x = 75..185 and y from −130 to −100, both walls moved
+/// by −s with s = d (x − 75) / 110. With f(y) = √(R² − y²) − 250 and G its integral from 0, the
+/// section at x removes A(s) = G(130 + s) − G(100 + s), and A'(0) = f(130) − f(100). The mean of
+/// A over s from 0 to d is A(0) + A'(0) d / 2 to within d² / 40, so what is left is
+/// π R² · 260 − 110 A(0) + 55 d (√(R² − 100²) − √(R² − 130²)).
+#[test]
+fn a_cut_by_walls_leaning_a_hair_against_a_cylinder_s_axis_builds() {
+    let r = 304.8_f64;
+    let straight = std::f64::consts::PI * r * r * 260.0 - 110.0 * (under_the_circle(130.0, 250.0) - under_the_circle(100.0, 250.0));
+    let slope = (r * r - 100.0 * 100.0).sqrt() - (r * r - 130.0 * 130.0).sqrt();
+    for d in [0.0, 0.000_002, 0.000_024, 0.001] {
+        let got = cut_cylinder_volume(
+            json!({"plane": "XY", "offset": 350}),
+            [[75.0, -130.0], [185.0, -130.0 - d], [185.0, -100.0 - d], [75.0, -100.0]],
+            json!({"distance": "-100", "operation": "cut"}),
+        );
+        let want = straight + 55.0 * d * slope;
+        assert!((got - want).abs() < 0.005, "d = {d}: {got} expected {want}");
+    }
+}
+
+/// #36448 in the other plane: the prism's floor leans, z = 250 + t with t = d (x − 75) / 110, and
+/// its walls at y = −150 and −200 run along the axis. The floor at height h meets the cylinder at
+/// |y| = Y = √(R² − h²), so the section removes B(h) = G(Y) − G(150) with G the integral of
+/// √(R² − y²) − h from 0, and dB/dh = −(Y − 150). What is left is
+/// π R² · 260 − 110 B(250) + 55 d (Y − 150), Y at h = 250.
+#[test]
+fn a_cut_by_a_floor_leaning_a_hair_against_a_cylinder_s_axis_builds() {
+    let r = 304.8_f64;
+    let edge = (r * r - 250.0 * 250.0).sqrt();
+    let straight = std::f64::consts::PI * r * r * 260.0 - 110.0 * (under_the_circle(edge, 250.0) - under_the_circle(150.0, 250.0));
+    for d in [0.0, 0.000_024, 0.001] {
+        // the sketch's x is X and its y is Z, and it extrudes toward −Y
+        let got = cut_cylinder_volume(
+            json!({"plane": {"origin": [0, -150, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}),
+            [[75.0, 250.0], [185.0, 250.0 + d], [185.0, 350.0], [75.0, 350.0]],
+            json!({"distance": 50, "operation": "cut"}),
+        );
+        let want = straight + 55.0 * d * (edge - 150.0);
+        assert!((got - want).abs() < 0.005, "d = {d}: {got} expected {want}");
+    }
+}
+
 /// #37283: two balls of radius 6 at the origin, A turned about Z, Y and Z again, each with the
 /// quarter a tall box takes beyond its corner on the Z axis cut away, then joined. A box turned
 /// `q` degrees takes the longitudes `q..q + 90`, so the join lacks only the longitudes both
