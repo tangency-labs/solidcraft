@@ -945,9 +945,9 @@ fn a_kept_measurement_from_a_newer_or_a_broken_file_is_listed_without_a_number()
 /// hole (`--nocapture` prints the times). A design keeps at most 1,000.
 #[test]
 fn fifty_kept_measurements_are_measured_when_asked_and_only_what_changed() {
-    use super::super::measurements::MEASURED;
+    use super::super::measurements::TIMES_MEASURED;
     let mut s = plate_pin_and_stop();
-    let measured = || MEASURED.with(std::cell::Cell::take);
+    let measured = || TIMES_MEASURED.with(std::cell::Cell::take);
     let timed = |s: &mut Session, id: &str, p: Value| {
         let t = std::time::Instant::now();
         let r = run(s, id, p);

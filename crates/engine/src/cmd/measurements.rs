@@ -297,10 +297,10 @@ fn measure_changed(s: &Session, scene: &Scene, kept: &KeptMeasurement, items: &[
     Ok(number)
 }
 
-/// How many numbers this thread measured, for the tests: those the cache gave are not among them.
 #[cfg(test)]
 thread_local! {
-    pub(super) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many numbers this thread measured: those the cache gave are not among them.
+    pub(super) static TIMES_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A number measured, whether it was read off the exact shape, and for a distance its two ends.
@@ -318,7 +318,7 @@ fn measure(s: &Session, scene: &Scene, value: &str, picks: Vec<Value>) -> Result
     let measure: Measure =
         serde_json::from_value(Value::from(value)).map_err(|_| bad(cmd, format!("this version can't measure `{value}`: update SolidCraft")))?;
     #[cfg(test)]
-    MEASURED.with(|c| c.set(c.get() + 1));
+    TIMES_MEASURED.with(|c| c.set(c.get() + 1));
     let (out, on_mesh) = measure_items(s, &scene.world, &Value::Array(picks))?;
     let found = figure(measure, &out, on_mesh).filter(|n| n.value.is_finite());
     found.ok_or_else(|| {
