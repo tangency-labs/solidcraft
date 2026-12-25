@@ -12332,6 +12332,15 @@ fn reference_edges_sent_again_keep_the_edges_they_were_on() {
             assert!(was.iter().zip(now).all(|(a, b)| (a - b).abs() < 1e-6), "{cmd} {}: {was:?} {now:?}", references.len());
         }
     }
+    // Two saved points closer together than that, at a corner: each keeps its own edge.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20}));
+    let corner = json!([{"edge": [99.9999999996, 80, 20], "distance": 10}, {"edge": [100, 79.9999999996, 20], "distance": 15}]);
+    let id =
+        run(&mut s, "solid.hole", json!({"position": [60, 70, 20], "diameter": 8, "depth": 5, "references": corner}))["feature"].as_u64().unwrap();
+    let names = s.doc.feature(id).map(|f| f.edge_names.clone());
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"references": corner}}));
+    assert_eq!(s.doc.feature(id).map(|f| f.edge_names.clone()), names);
     // A point the edit moved is its own pick: the left edge, 10 in from it.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20}));

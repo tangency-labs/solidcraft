@@ -247,7 +247,9 @@ pub fn resent_reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3], sa
     let Ok(Some(b)) = body_for(st, at, edges) else { return out };
     out.resize(edges.len(), String::new());
     for (slot, p) in out.iter_mut().zip(edges) {
-        let kept = saved.iter().position(|q| q.dist(*p) < 1e-9).and_then(|k| names.get(k));
+        // The nearest of them: two edges may be picked closer together than the reading of a number.
+        let near = saved.iter().enumerate().map(|(k, q)| (k, q.dist(*p))).filter(|(_, d)| *d < 1e-9);
+        let kept = near.min_by(|a, b| a.1.total_cmp(&b.1)).and_then(|(k, _)| names.get(k));
         if let Some(n) = kept.filter(|n| !n.is_empty() && crate::naming::locate_edge(b, n, *p).is_ok()) {
             slot.clone_from(n);
         }
