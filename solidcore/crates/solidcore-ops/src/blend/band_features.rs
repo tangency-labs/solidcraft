@@ -92,7 +92,9 @@ pub fn with_losses_unread<T>(f: impl FnOnce() -> T) -> T {
 /// The hole or boss of `body` beside its edge `edge` (an index in `order.edges`) that `made`,
 /// `body` with that edge blended, lost, or lost a piece of: its kind and the middle of its rim.
 /// Watched are those within `reach` of the edge, read as [`round_over`] reads them for a chamfer
-/// or a round. `None` where none is lost, or none can be read.
+/// or a round. A chamfer by another size on its second face has that as `second`, and `reach` as its
+/// first distance: which face is the first is not told, so each is read as wide as either.
+/// `None` where none is lost, or none can be read.
 ///
 /// # Errors
 /// A cancellation, and running out of fuel.
@@ -101,6 +103,7 @@ pub fn lost_beside(
     order: &Order,
     edge: usize,
     reach: f64,
+    second: Option<super::ChamferSecond>,
     chamfer: bool,
     made: &Body,
 ) -> Result<Option<(BandFeatureKind, [f64; 3])>> {
@@ -115,6 +118,12 @@ pub fn lost_beside(
         for kind in [super::Blend::Round, super::Blend::Chamfer] {
             let bands = round_bands(k, b, kind, &[e], &[reach])?;
             picked.extend(bands.into_iter().map(|band| (e, band)));
+        }
+        if let Some(second) = second {
+            let size = super::side_sizes(reach, second);
+            for first in edge::faces(b, e, None)? {
+                picked.push((e, BandSize::Setbacks(size, first)));
+            }
         }
         islands_in_band(k, b, &picked).map(Some)
     });

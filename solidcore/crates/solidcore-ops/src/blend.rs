@@ -4740,7 +4740,8 @@ fn note_carried_past(size: Option<(f64, Option<Vec3>)>) {
 /// `run`; where it fails without naming a size, though a session of it built a blend with a
 /// round carried on behind a notch (its result was then found unusable, or a hole lost), the
 /// refusal for its size that round would have had without that: too large, with the kernel's
-/// estimate.
+/// estimate. A chamfer refused for the pin or hole it would remove keeps that refusal: a caller
+/// that tries another way has to know of it (solidcraft#36808).
 fn or_size_carried_past(run: impl FnOnce() -> Result<Blended>) -> Result<Blended> {
     let was = CARRIED_PAST.with(|c| c.replace(None));
     let made = run();
@@ -4751,7 +4752,10 @@ fn or_size_carried_past(run: impl FnOnce() -> Result<Blended>) -> Result<Blended
             if !sized
                 && !matches!(
                     e,
-                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                    Error::Cancelled
+                        | Error::OutOfFuel { .. }
+                        | Error::ChangedMeanwhile
+                        | Error::ChamferFeatureLost { .. }
                 ) =>
         {
             Err(Error::TooLarge {

@@ -732,15 +732,29 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
 /// still beat. Its steps are checked as they are built whatever the evaluation checks, also
 /// under `Validation::Off`.
 fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    concave_overflow(body, pick, reach, false, blend)
+    concave_overflow(body, pick, reach, None, blend)
 }
 
-/// [`concave_overflow_round`] for a chamfer: its refusals say so.
-fn concave_overflow_chamfer(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    concave_overflow(body, pick, reach, true, blend)
+/// [`concave_overflow_round`] for a chamfer of `size`: its refusals say so.
+fn concave_overflow_chamfer(body: &Body, pick: Vec3, size: ChamferReach, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    concave_overflow(body, pick, size.distance, Some(size), blend)
 }
 
-fn concave_overflow(body: &Body, pick: Vec3, reach: f64, chamfer: bool, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+/// How far a chamfer reaches from its edge: `distance` on both faces, or, with `angle`, on one of
+/// them, and on the other as far as the chamfer at that angle to the first goes.
+#[derive(Clone, Copy)]
+struct ChamferReach {
+    distance: f64,
+    angle: Option<f64>,
+}
+
+fn concave_overflow(
+    body: &Body,
+    pick: Vec3,
+    reach: f64,
+    chamfer: Option<ChamferReach>,
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
     crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, chamfer, blend)).0
@@ -825,7 +839,13 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 /// open again in the finished body, which is read for them instead. A round there is. Where no
 /// face builds and one lost a pin or a hole, the refusal names it: what is in the way, which the
 /// blend's own first failure may not say.
-fn carried_on_round(body: &Body, pick: Vec3, reach: f64, chamfer: bool, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+fn carried_on_round(
+    body: &Body,
+    pick: Vec3,
+    reach: f64,
+    chamfer: Option<ChamferReach>,
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
     let [e] = picked.as_slice() else { return Ok(None) };
@@ -838,10 +858,10 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, chamfer: bool, blend: i
     }
     let rec = Faces::of(body)?;
     let lost = std::cell::Cell::new(None);
-    let steps = CarryOn { body, faces: Some((&rec, e)), beside: chamfer.then_some((e, reach, &lost)) };
+    let steps = CarryOn { body, faces: Some((&rec, e)), beside: chamfer.map(|size| (e, size, &lost)) };
     let refused = std::cell::RefCell::new(None);
     let blend = |carried: &Body| {
-        if chamfer {
+        if chamfer.is_some() {
             return solidcore_ops::with_losses_unread(|| blend(carried));
         }
         blend(carried).inspect_err(|e| {
@@ -914,7 +934,7 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
 struct CarryOn<'a> {
     body: &'a Body,
     faces: Option<(&'a Faces, usize)>,
-    beside: Option<(usize, f64, &'a std::cell::Cell<Option<LostFeature>>)>,
+    beside: Option<(usize, ChamferReach, &'a std::cell::Cell<Option<LostFeature>>)>,
 }
 
 /// A pin or a hole a blend lost, and the middle of its rim.
@@ -1017,8 +1037,9 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     }
 
     fn keeps_features(&self, joined: &Body) -> Result<bool> {
-        let (Some((e, reach, first)), Some(before), Some(after)) = (self.beside, self.body.ops_body(), joined.ops_body()) else { return Ok(true) };
-        let lost = solidcore_ops::lost_beside(&before.0, &before.1, e, reach, true, &after.0)
+        let (Some((e, size, first)), Some(before), Some(after)) = (self.beside, self.body.ops_body(), joined.ops_body()) else { return Ok(true) };
+        let second = size.angle.map(solidcore_ops::ChamferSecond::Angle);
+        let lost = solidcore_ops::lost_beside(&before.0, &before.1, e, size.distance, second, true, &after.0)
             .map_err(|err| crate::body::ops_failure("checking the pins and holes beside the edge", err))?;
         if first.get().is_none() {
             first.set(lost);
@@ -2098,7 +2119,7 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e.clone(), || {
             if let [pick] = edges
                 && let Some(b) = attempts::run_opt("app.chamfer.concave_overflow_round", || {
-                    concave_overflow_chamfer(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))
+                    concave_overflow_chamfer(body, *pick, ChamferReach { distance, angle: None }, |carried| chamfer(carried, &[*pick], distance))
                 })?
             {
                 return Ok(Some(b));
@@ -2156,16 +2177,17 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
             // contact may lie further than any multiple of the first distance: where it lies past
             // the slab, the chamfer runs off the slab's square end as it ran off the face, SMLib
             // refuses it on the carried body too, and its refusal stands.
-            let reach = match side {
-                ChamferSide::Distance(d2) => d1.max(d2),
-                ChamferSide::Angle(_) => d1,
+            // The pins and holes beside the edge are looked for as far as the angle reaches.
+            let (reach, angle) = match side {
+                ChamferSide::Distance(d2) => (d1.max(d2), None),
+                ChamferSide::Angle(angle) => (d1, Some(angle)),
             };
             or_refused(e.clone(), || {
                 if let [pick] = edges {
                     // Deliberate: where the first face cannot be told, SMLib's refusal stands.
                     let Some(normal) = first_face_normal(body, *pick, first) else { return Ok(None) };
                     if let Some(b) = attempts::run_opt("app.chamfer_sides.concave_overflow_round", || {
-                        concave_overflow_chamfer(body, *pick, reach, |carried| {
+                        concave_overflow_chamfer(body, *pick, ChamferReach { distance: reach, angle }, |carried| {
                             crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, normal)
                         })
                     })? {
