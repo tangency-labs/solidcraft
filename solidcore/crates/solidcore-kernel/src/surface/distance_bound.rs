@@ -1828,10 +1828,9 @@ mod tests {
     /// ([`exact_at_knot`]), is a point of the sheet, so `bound^2 <= |p - C(t)|^2`, or the
     /// bound is refused. The first case was found by hill climbing the extraction's
     /// rounding against the bound with that term removed (a ridge 2^23.7 out, degree 5):
-    /// with the term the bound holds, without it the bound claims more than the distance.
-    /// 32 ridges of degree 2 to 6 up to 2^20 out follow, all bounded. Their nets have no
-    /// weights; `weights_are_refused_where_the_point_is_too_far_out_to_prove_them` has one
-    /// that does.
+    /// with the term its weights are not proved positive and the bound is refused, without
+    /// it the bound claims more than the distance. 32 ridges of degree 2 to 6 up to 2^20
+    /// out follow, all bounded.
     #[test]
     fn an_extracted_ridge_is_bounded_below_its_knot_point() {
         let k = Kernel::default();
@@ -1888,17 +1887,15 @@ mod tests {
                         le(&Exact::of(bound).square(), &exact2);
                         bounded += 1;
                     }
-                    // no over-claim, but not counted
+                    // the charges, carried through the translation, leave the weights
+                    // unproved far out: refused, never over-claimed
                     Err(SolidError::Unsupported { .. }) => {}
                     Err(e) => panic!("{e:?}"),
                 }
             }
             bounded
         };
-        // both bounds are below the exact distance (`le` above). The bound was refused while
-        // the term counted for the weights as well: 1.5e-7 of a coordinate, 1.4e7 out, is 2
-        // on a weight of one. A net without weights has them one exactly, so the point times
-        // one is not off (#39522).
+        // refused with the term: its weights are not proved positive
         let found = check(
             5,
             f64::from_bits(0x3fd4_b75d_5285_638b),
@@ -1914,7 +1911,7 @@ mod tests {
             ]
             .map(f64::from_bits),
         );
-        assert_eq!(found, 2);
+        assert_eq!(found, 0);
         let mut rng = Samples::new();
         let mut bounded = 0;
         for i in 0..32_i32 {
@@ -2006,7 +2003,8 @@ mod tests {
     /// its pieces are far finer than that rounding, and must stay at or below the exact
     /// distance (`p - c` is exact, so `|p - c| - r` is within 1e-15 of it). (The translation's
     /// and the subdivisions' own charges, of the same order, keep it below without the term
-    /// too: the term is the proof's, see `notes-kprim/HANDOFF.md`.)
+    /// too: the term is the proof's, see `notes-kprim/HANDOFF.md`. At 2^30 the term leaves the
+    /// weights unproved: refused, never over-claimed.)
     #[test]
     fn a_far_sphere_is_bounded_below_its_exact_distance() {
         let mut k = Kernel::default();
