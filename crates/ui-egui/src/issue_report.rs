@@ -2169,6 +2169,7 @@ mod tests {
         newer["format"] = json!(solidcraft_engine::doc::format::format_string(solidcraft_engine::doc::format::FORMAT + 1));
         newer["design_notes"] = json!({"entries": [{"id": "later", "request": NOTE_WORDS}]});
         let newer = newer.to_string();
+        let twice = format!(r#"{{"features":[7],"extra":{{"design_notes":{{"entries":[{{"request":"{NOTE_WORDS}"}}]}}}},"extra":{{}}}}"#);
         let kept = solidcraft_engine::io::read_design(newer.as_bytes()).unwrap();
         assert!(kept.design_notes.entries.is_empty() && kept.to_json().contains(NOTE_WORDS), "kept unread, for the next save");
         for (what, file, sent) in [
@@ -2177,6 +2178,7 @@ mod tests {
             ("damaged, with notes", damaged(&text), false),
             // The same key to every JSON reader, but not to a search of the text.
             ("damaged, with notes under an escaped key", damaged(&text.replace("\"design_notes\"", "\"design\\u005fnotes\"")), false),
+            ("damaged, with notes a later property of the same name replaces", twice.into_bytes(), false),
             ("damaged container, with notes", damaged_container(&damaged(&text)), false),
             ("damaged, without", damaged(&plain), true),
             ("damaged container, without", damaged_container(&damaged(&plain)), true),

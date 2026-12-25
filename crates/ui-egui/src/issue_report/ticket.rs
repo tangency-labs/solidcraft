@@ -480,8 +480,9 @@ fn attached(doc: &solidcraft_engine::doc::Document) -> Option<Vec<u8>> {
     solidcraft_engine::io::write_design_container_as_is(&doc).ok()
 }
 
-/// The design file `bytes` without its saved notes: as it is when its JSON has no section for them,
-/// damaged or not. `None` when it doesn't read as a design and it can't be told that it has none.
+/// The design file `bytes` without its saved notes: as it is when no property in it, not even one a
+/// reader passes over, is named as theirs, damaged or not. `None` when that can't be told for certain
+/// and it doesn't read as a design either, to be written anew without them.
 fn file_without_notes(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if solidcraft_engine::io::design_names_property(&bytes, solidcraft_engine::doc::design_notes::SECTION) == Some(false) {
         return Some(bytes);
