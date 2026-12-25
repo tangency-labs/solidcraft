@@ -1604,12 +1604,11 @@ fn draw_both_sheets_of_brackets(s: &mut Session) {
 /// its ends on the turned blocks and the bases, on every view, with the pointer on either side or on the
 /// text (its drag, alone), and placed by default.
 fn dimension_steps_over_brackets(a: &TiltedBrackets) -> Vec<(Value, Option<Value>)> {
-    let angle = 25f64.to_radians();
-    let (cos, sin) = (angle.det_cos(), angle.det_sin());
+    let turn = cad_geom::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 25f64.to_radians()).unwrap();
     // A point of a block where the design places it, picked through its frame's placement.
-    let block = |[x, y, z]: [f64; 3], frame: usize| {
-        let along_y = y + 20.0 + 150.0 * frame as f64;
-        json!({"point": [x * cos + z * sin + 40.0, along_y, z * cos - x * sin + 30.0 + a.raised], "path": [a.frames[frame], a.bracket]})
+    let block = |p: [f64; 3], frame: usize| {
+        let [x, y, z] = cad_geom::affine::apply_point(&turn, p);
+        json!({"point": [x + 40.0, y + 20.0 + 150.0 * frame as f64, z + 30.0 + a.raised], "path": [a.frames[frame], a.bracket]})
     };
     let base = |p: [f64; 3]| json!({"point": p, "path": [a.frames[0]]});
     let (near, far) = (block([0.0; 3], 0), block([30.0, 0.0, 0.0], 0));

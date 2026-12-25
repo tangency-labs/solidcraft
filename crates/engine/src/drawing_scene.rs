@@ -2562,7 +2562,10 @@ struct SheetText {
 /// previews while the note follows the pointer.
 pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Scene> {
     const ADD: &str = "drawing.note.add";
-    let mut copy = s.scratch_for_preview();
+    // A note on a sheet reads no view, so the page's are not looked at for it: telling whether they are
+    // still current places the whole design when nothing has placed it yet.
+    let on_sheet = params.get("anchor").and_then(|anchor| anchor.get("sheet")).is_some();
+    let mut copy = if on_sheet { s.scratch() } else { s.scratch_for_preview() };
     let reply = copy.execute(ADD, params)?;
     let id = reply["note"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the note wasn't added"))?;
     let d = copy.drawing(ADD)?.clone();

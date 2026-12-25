@@ -1121,6 +1121,24 @@ fn a_notes_preview_measures_no_view_its_page_has_drawn() {
     assert_eq!((WORLDS_PLACED.take(), VIEWS_MEASURED.take()), (0, 0), "worlds placed, views measured");
 }
 
+/// A note on a sheet reads no view, so its preview places no body, not even the first one after the
+/// design's bodies were let go (#36757 review: finding out which of the page's views are current placed
+/// the whole assembly). It is what a session with nothing kept previews.
+#[test]
+fn a_sheet_notes_preview_places_no_body() {
+    use crate::tests::WORLDS_PLACED;
+    let (mut s, ..) = placed();
+    let draft = json!({"anchor": {"sheet": "Sheet 1"}, "at": [20, 20], "content": "Deburr"});
+    let preview = |s: &Session| format!("{:?}", crate::drawing_scene::note_preview_scene(s, &draft).unwrap().groups);
+    let anew = preview(&s.scratch());
+    run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    *s.world_cache.lock().unwrap() = None;
+    WORLDS_PLACED.take();
+    let now = preview(&s);
+    assert_eq!(WORLDS_PLACED.take(), 0, "worlds placed");
+    assert_eq!(now, anew);
+}
+
 /// A note on a view of another configuration row lays out as that row draws it, where the sheet draws
 /// it. The front view at 1:2 centres the block's outline: its far top corner (L, 0, 20) is 25 mm right
 /// of the view's centre at L = 100 mm, and 30 mm at Long's 120, so the arrow's tip moves 5 mm right,
