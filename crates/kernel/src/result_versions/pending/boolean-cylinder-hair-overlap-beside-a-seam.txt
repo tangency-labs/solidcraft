@@ -1,0 +1,1 @@
+boolean: two parallel cylinders that overlap by a hair beside a seam are joined and intersected without the slivers between the crossing and the seam, two faces fewer where the join was built before, and built where it was refused (#37662)
