@@ -1,0 +1,545 @@
+//! What a design keeps of the reviews of its clashes (#39281): the decision on each pair (`to_fix`
+//! or `open`; an accepted pair is an intended contact, [`crate::motion::IntendedContact`]), and the
+//! last saved check, so that a new check can say what is new, changed and fixed since.
+//!
+//! [`SavedFinding::change`] and [`review`] compare one finding with the saved one. They take plain
+//! values and need no model. Which saved finding belongs to which bodies of the model is the
+//! engine's part (`cmd/clash_review.rs`).
+
+use cad_geom::prelude::*;
+use cad_geom::rigid::Rigid3;
+use cad_values::Vec3;
+use serde::{Deserialize, Serialize};
+
+use crate::motion::ContactSide;
+
+/// Most decisions, and most findings of the saved check, a design keeps.
+pub const MAX_CLASHES: usize = 10_000;
+
+/// A shared volume or a gap counts as another one when it differs by more than this share of the
+/// saved one (and by more than the check's own tolerance).
+pub const VALUE_SHARE: f64 = 0.01;
+
+/// A finding counts as moved when it or one of its bodies moved by more than this, as seen from
+/// the other body (mm).
+pub const PLACE_TOLERANCE: f64 = 0.1;
+
+/// Two volumes of a body within this share of each other are taken for the same shape: far below
+/// any edit, and above what the measuring of one shape at two places differs by.
+const SAME_SHAPE: f64 = 1e-6;
+
+/// The x and y axis of the world.
+const WORLD_AXES: [[f64; 3]; 2] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+
+/// The decisions on clashes and the last saved check of a design.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClashReview {
+    /// The pairs decided `to_fix` or `open`. The accepted ones are the intended contacts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<ClashDecision>,
+    /// The settings of the last saved check; `None`: none was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<ClashCheck>,
+    /// The findings to compare a new check with: those of the saved check, a decided pair as it was
+    /// when it was decided.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<SavedFinding>,
+}
+
+impl ClashReview {
+    pub fn is_empty(&self) -> bool {
+        self.decisions.is_empty() && self.check.is_none() && self.findings.is_empty()
+    }
+}
+
+/// A pair of parts whose clash is still to be dealt with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClashDecision {
+    pub a: ContactSide,
+    pub b: ContactSide,
+    pub state: Undone,
+    /// What the user wrote about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ClashDecision {
+    /// Whether this is the pair `a`, `b`, in either order.
+    pub fn is_pair(&self, a: &ContactSide, b: &ContactSide) -> bool {
+        (&self.a == a && &self.b == b) || (&self.a == b && &self.b == a)
+    }
+}
+
+/// A decision that leaves something to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Undone {
+    ToFix,
+    Open,
+}
+
+/// The settings of a check, as `inspect.clearance` takes them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClashCheck {
+    /// Gaps below this were findings (mm).
+    pub clearance: f64,
+    /// Shared volumes from this on were findings (mm³).
+    pub min_volume: f64,
+    /// A gap below this was contact (mm).
+    pub tolerance: f64,
+    /// Pairs left out: `occurrence` or `component`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_within: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub envelopes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_thread_engagement: bool,
+    /// The configuration that was active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<String>,
+}
+
+/// A clash or a gap as a check found it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedFinding {
+    pub a: SeenBody,
+    pub b: SeenBody,
+    pub value: Found,
+    /// The settings it was found with: another check answers it only if it looks as closely.
+    pub clearance: f64,
+    pub min_volume: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<String>,
+    /// A later saved check found the pair clear. Kept for a decided pair, so that the clash is
+    /// compared with the one decided on if it comes back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleared: bool,
+}
+
+/// How two bodies meet.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Found {
+    /// They share `volume` (mm³) around `center`.
+    Overlap { volume: f64, center: [f64; 3] },
+    /// They are this far apart (mm; 0 in contact).
+    Gap(f64),
+}
+
+/// One body of a finding: what finds it again in the model, and where it stood.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeenBody {
+    /// Its name in the design, as the check listed it.
+    pub body: String,
+    /// The name of the component's own body, when it is another one (`KB` for `KB (K:2)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The feature that made it (0: none known).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub feature: u64,
+    /// The occurrences it is placed through, outermost first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<u64>,
+    /// Another body was later given its name: it is gone and matches no body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stands: Option<Stands>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Where a body stood, and its volume, which tells the same body moved from another shape.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stands {
+    /// Its volume (mm³).
+    pub volume: f64,
+    /// Its centre of mass, in the world.
+    pub center: [f64; 3],
+    /// The origin of its own frame, in the world.
+    pub origin: [f64; 3],
+    /// The x and y axis of that frame; `None` for the world's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axes: Option<[[f64; 3]; 2]>,
+}
+
+impl Stands {
+    /// A body of `volume` with its centre of mass at `center`, whose own frame is at `frame`.
+    /// `None` when that is no frame.
+    pub fn new(volume: f64, center: [f64; 3], frame: &crate::Mat) -> Option<Self> {
+        let [x, y, _, o] = frame.map(|[x, y, z, _]| [x, y, z]);
+        // Placements read from other files are square only to their own digits.
+        let [x, y, _] = cad_geom::frame::frame(x, y)?;
+        let axes = [x, y];
+        (volume.is_finite() && Vec3::from(center).is_finite() && Vec3::from(o).is_finite()).then_some(Stands {
+            volume,
+            center,
+            origin: o,
+            axes: (axes != WORLD_AXES).then_some(axes),
+        })
+    }
+
+    fn same_shape(&self, other: &Stands) -> bool {
+        (self.volume - other.volume).abs() <= SAME_SHAPE * self.volume.abs().max(other.volume.abs())
+    }
+
+    fn frame_at(&self, at: [f64; 3]) -> Option<Rigid3> {
+        let [x, y] = self.axes.unwrap_or(WORLD_AXES);
+        Rigid3::frame(at.into(), x.into(), y.into())
+    }
+}
+
+/// How a finding differs from the saved one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Change {
+    /// The shared volume or the gap is another one.
+    pub value: bool,
+    /// How far it moved (mm), when it did.
+    pub moved: Option<f64>,
+}
+
+impl SavedFinding {
+    /// The same finding with its bodies the other way round.
+    pub fn swapped(self) -> Self {
+        SavedFinding { a: self.b, b: self.a, ..self }
+    }
+
+    /// How `now`, the same pair of bodies in the same order, differs from this finding; `None`: it
+    /// does not. `check` holds the settings `now` was found with.
+    pub fn change(&self, now: &SavedFinding, check: &ClashCheck) -> Option<Change> {
+        let differs = |was: f64, is: f64, tolerance: f64| {
+            let by = (is - was).abs();
+            !(by <= tolerance || by <= VALUE_SHARE * was.abs())
+        };
+        let value = match (self.value, now.value) {
+            (Found::Overlap { volume: was, .. }, Found::Overlap { volume: is, .. }) => differs(was, is, check.min_volume),
+            (Found::Gap(was), Found::Gap(is)) => differs(was, is, check.tolerance),
+            _ => true,
+        };
+        let moved = self.moved(now).filter(|by| *by > PLACE_TOLERANCE);
+        (value || moved.is_some()).then_some(Change { value, moved })
+    }
+
+    /// The farthest the shared volume's centre or one of the two bodies moved, as seen from the
+    /// other body: 0 when the two moved together, and what a shaft turning in its bearing gives.
+    /// `None` when that is not known.
+    ///
+    /// A body is where its centre of mass is, so a body moved by its dimensions counts as much as
+    /// one moved by a Move or a joint. That says nothing about a body that got another shape: there
+    /// it is its frame that counts.
+    fn moved(&self, now: &SavedFinding) -> Option<f64> {
+        let centers = match (self.value, now.value) {
+            (Found::Overlap { center: was, .. }, Found::Overlap { center: is, .. }) => Some((Vec3::from(was), Vec3::from(is))),
+            _ => None,
+        };
+        // Each body's frame then and now, standing at the point that says where the body is.
+        let side = |was: &SeenBody, is: &SeenBody| -> Option<(Rigid3, Rigid3)> {
+            let (was, is) = (was.stands?, is.stands?);
+            let at = |s: &Stands, same: bool| s.frame_at(if same { s.center } else { s.origin });
+            let same = was.same_shape(&is);
+            Some((at(&was, same)?, at(&is, same)?))
+        };
+        let (Some(a), Some(b)) = (side(&self.a, &now.a), side(&self.b, &now.b)) else {
+            return centers.map(|(was, is)| was.distance(is)).filter(|d| d.is_finite());
+        };
+        let seen = |from: &(Rigid3, Rigid3), other: &(Rigid3, Rigid3)| {
+            let body = from.0.seen_apart(other.0.shift, &from.1, other.1.shift);
+            centers.map_or(body, |(was, is)| body.max(from.0.seen_apart(was, &from.1, is)))
+        };
+        Some(seen(&a, &b).max(seen(&b, &a))).filter(|d| d.is_finite())
+    }
+
+    /// Why a check with the settings `check` that finds the pair clear says nothing about this
+    /// finding; `None`: it does.
+    pub fn unanswered_by(&self, check: &ClashCheck) -> Option<Unanswered> {
+        if self.configuration != check.configuration {
+            Some(Unanswered::Configuration)
+        } else if check.clearance < self.clearance {
+            Some(Unanswered::Clearance)
+        } else if check.min_volume > self.min_volume {
+            Some(Unanswered::MinVolume)
+        } else {
+            None
+        }
+    }
+}
+
+/// Why a clear pair is not proof that a finding is fixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unanswered {
+    /// It was found in another configuration.
+    Configuration,
+    /// It was found with a larger clearance.
+    Clearance,
+    /// It was found with a smaller least volume.
+    MinVolume,
+}
+
+/// What a person decided about a pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Accepted,
+    ToFix,
+    Open,
+}
+
+impl From<Undone> for Decision {
+    fn from(state: Undone) -> Self {
+        match state {
+            Undone::ToFix => Decision::ToFix,
+            Undone::Open => Decision::Open,
+        }
+    }
+}
+
+/// What a check says about a pair.
+#[derive(Clone, Copy, Debug)]
+pub enum Answer<'a> {
+    /// They clash or are too close, the bodies in the saved finding's order.
+    Found(&'a SavedFinding),
+    /// Measured, and neither.
+    Clear,
+    /// Not measured, not part of the check, or stopped before its turn.
+    NotMeasured,
+}
+
+/// A finding's state, seen from the saved check.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum State {
+    /// Neither decided on nor in the saved check.
+    New,
+    /// Not as it was when it was decided on, or in the saved check when nobody did.
+    Changed(Change),
+    /// As it was, with nothing decided or `open`.
+    Open,
+    /// As it was, to be fixed.
+    ToFix,
+    /// As it was, accepted.
+    Accepted,
+    /// In the saved check, and measured clear now.
+    Fixed,
+    /// In the saved check, and not answered by this one.
+    NotChecked,
+}
+
+/// The state of a pair from what was decided about it, what was saved of it and what the check with
+/// the settings `check` says now. `None`: there is nothing to show, the pair is clear and was.
+///
+/// Only a pair measured clear, by a check that looks at least as closely, is fixed.
+pub fn review(decision: Option<Decision>, saved: Option<&SavedFinding>, now: Answer<'_>, check: &ClashCheck) -> Option<State> {
+    match (now, saved) {
+        (Answer::Found(now), saved) => Some(match (saved.and_then(|was| was.change(now, check)), decision) {
+            (Some(change), _) => State::Changed(change),
+            (None, Some(Decision::Accepted)) => State::Accepted,
+            (None, Some(Decision::ToFix)) => State::ToFix,
+            (None, Some(Decision::Open)) => State::Open,
+            (None, None) if saved.is_some() => State::Open,
+            (None, None) => State::New,
+        }),
+        (_, None) => None,
+        (_, Some(was)) if was.cleared => None,
+        (Answer::Clear, Some(was)) if was.unanswered_by(check).is_none() => Some(State::Fixed),
+        (Answer::Clear | Answer::NotMeasured, Some(_)) => Some(State::NotChecked),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORLD: crate::Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+    fn shifted(by: [f64; 3]) -> crate::Mat {
+        [WORLD[0], WORLD[1], WORLD[2], [by[0], by[1], by[2], 1.0]]
+    }
+
+    fn body(name: &str, volume: f64, center: [f64; 3], frame: &crate::Mat) -> SeenBody {
+        SeenBody { body: name.into(), source: None, feature: 1, path: Vec::new(), gone: false, stands: Stands::new(volume, center, frame) }
+    }
+
+    /// The issue's plate, 60 × 40 × 10 with a corner at the origin.
+    fn plate() -> SeenBody {
+        body("Plate", 24_000.0, [30.0, 20.0, 5.0], &WORLD)
+    }
+
+    fn finding(a: SeenBody, b: SeenBody, value: Found) -> SavedFinding {
+        SavedFinding { a, b, value, clearance: 0.5, min_volume: 0.01, configuration: None, cleared: false }
+    }
+
+    /// The 10 mm cube with its corner at `x`, 5 mm deep in the plate, moved there from x = 50.
+    fn clash(x: f64) -> SavedFinding {
+        let cube = body("Clash", 1_000.0, [x + 5.0, 35.0, 10.0], &shifted([x - 50.0, 0.0, 0.0]));
+        finding(cube, plate(), Found::Overlap { volume: 500.0, center: [x + 5.0, 35.0, 7.5] })
+    }
+
+    fn check() -> ClashCheck {
+        ClashCheck { clearance: 0.5, min_volume: 0.01, tolerance: 1e-6, ..ClashCheck::default() }
+    }
+
+    fn with_volume(mut f: SavedFinding, to: f64) -> SavedFinding {
+        if let Found::Overlap { volume, .. } = &mut f.value {
+            *volume = to;
+        }
+        f
+    }
+
+    /// The issue's example: the cube slides 5 mm along the plate and still shares 500 mm³.
+    #[test]
+    fn a_clash_that_slid_along_is_changed_though_its_volume_is_the_same() {
+        let moved = clash(50.0).change(&clash(45.0), &check());
+        assert_eq!(moved, Some(Change { value: false, moved: Some(5.0) }));
+        assert_eq!(clash(50.0).change(&clash(50.0), &check()), None);
+        // The order of the bodies says nothing, and a tenth of a millimetre is no move.
+        assert_eq!(clash(50.0).swapped().change(&clash(45.0).swapped(), &check()), moved);
+        assert_eq!(clash(50.0).change(&clash(50.09), &check()), None);
+        assert!(clash(50.0).change(&clash(50.2), &check()).is_some());
+    }
+
+    /// The same move made by the cube's own dimensions leaves its frame where it was.
+    #[test]
+    fn a_body_moved_by_its_dimensions_moved_as_far() {
+        let by_size = |x: f64| {
+            let cube = body("Clash", 1_000.0, [x + 5.0, 35.0, 10.0], &WORLD);
+            finding(cube, plate(), Found::Overlap { volume: 500.0, center: [x + 5.0, 35.0, 7.5] })
+        };
+        assert_eq!(by_size(50.0).change(&by_size(45.0), &check()), Some(Change { value: false, moved: Some(5.0) }));
+        // A rod pushed 5 mm through the plate: neither the shared volume nor its centre moves.
+        let rod = |z: f64| {
+            let rod = body("Rod", 300.0, [30.0, 20.0, z], &WORLD);
+            finding(rod, plate(), Found::Overlap { volume: 100.0, center: [30.0, 20.0, 5.0] })
+        };
+        assert_eq!(rod(5.0).change(&rod(10.0), &check()), Some(Change { value: false, moved: Some(5.0) }));
+    }
+
+    /// Both bodies moved and turned together clash as before; so does a shaft turned in its bore.
+    #[test]
+    fn what_moves_with_its_partner_did_not_move() {
+        // A quarter turn about z, then 100 along x: (x, y, z) goes to (100 - y, x, z).
+        let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], WORLD[2], [100.0, 0.0, 0.0, 1.0]];
+        let cube = body("Clash", 1_000.0, [65.0, 55.0, 10.0], &quarter);
+        let turned = finding(cube, body("Plate", 24_000.0, [80.0, 30.0, 5.0], &quarter), Found::Overlap { volume: 500.0, center: [65.0, 55.0, 7.5] });
+        assert_eq!(clash(50.0).change(&turned, &check()), None);
+
+        let shaft = |frame: &crate::Mat| {
+            let shaft = body("Shaft", 300.0, [0.0, 0.0, 5.0], frame);
+            finding(shaft, plate(), Found::Overlap { volume: 100.0, center: [0.0, 0.0, 5.0] })
+        };
+        let spun = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], WORLD[2], WORLD[3]];
+        assert_eq!(shaft(&WORLD).change(&shaft(&spun), &check()), None);
+    }
+
+    /// A plate made longer at its far end leaves the clash as it was, though its centre moved.
+    #[test]
+    fn a_new_shape_elsewhere_changes_nothing() {
+        let mut longer = clash(50.0);
+        longer.b = body("Plate", 32_000.0, [40.0, 20.0, 5.0], &WORLD);
+        assert_eq!(clash(50.0).change(&longer, &check()), None);
+        // Moved as well, it is where the shared volume is that tells.
+        let mut both = clash(45.0);
+        both.b = longer.b;
+        assert_eq!(clash(50.0).change(&both, &check()), Some(Change { value: false, moved: Some(5.0) }));
+    }
+
+    #[test]
+    fn a_volume_or_a_gap_differs_from_one_per_cent_and_the_tolerance_on() {
+        let value = Some(Change { value: true, moved: None });
+        assert_eq!(clash(50.0).change(&with_volume(clash(50.0), 504.9), &check()), None);
+        assert_eq!(clash(50.0).change(&with_volume(clash(50.0), 505.1), &check()), value);
+        assert_eq!(clash(50.0).change(&with_volume(clash(50.0), 494.9), &check()), value);
+        // Half of a tiny volume, but less than the check tells apart.
+        let tiny = |v: f64| with_volume(clash(50.0), v);
+        assert_eq!(tiny(0.012).change(&tiny(0.018), &check()), None);
+
+        let gap = |d: f64| finding(plate(), plate(), Found::Gap(d));
+        assert_eq!(gap(0.3).change(&gap(0.302), &check()), None);
+        assert_eq!(gap(0.3).change(&gap(0.31), &check()), value);
+        assert_eq!(gap(0.0).change(&gap(1e-7), &check()), None);
+        assert_eq!(gap(0.0).change(&gap(0.01), &check()), value);
+        // A gap that became a clash.
+        assert!(finding(clash(50.0).a, plate(), Found::Gap(0.0)).change(&clash(50.0), &check()).is_some_and(|c| c.value));
+    }
+
+    /// Without the bodies' places it is the shared volume's own that is compared, and numbers that
+    /// are none are never "as before".
+    #[test]
+    fn places_missing_or_out_of_range_are_no_match() {
+        let bare = |x: f64| {
+            let mut f = clash(x);
+            (f.a.stands, f.b.stands) = (None, None);
+            f
+        };
+        assert_eq!(bare(50.0).change(&bare(45.0), &check()), Some(Change { value: false, moved: Some(5.0) }));
+        assert_eq!(with_volume(clash(50.0), f64::NAN).change(&clash(50.0), &check()), Some(Change { value: true, moved: None }));
+        assert_eq!(Stands::new(1.0, [0.0; 3], &[[0.0; 4]; 4]), None);
+        assert_eq!(Stands::new(f64::INFINITY, [0.0; 3], &WORLD), None);
+        let mut skewed = clash(50.0);
+        skewed.a.stands = Some(Stands { volume: 1.0, center: [f64::MAX; 3], origin: [f64::MAX; 3], axes: Some([[9.0; 3]; 2]) });
+        assert_eq!(skewed.change(&clash(50.0), &check()), None, "the shared volume is where it was");
+    }
+
+    #[test]
+    fn each_state_has_its_case() {
+        let (was, moved) = (clash(50.0), clash(45.0));
+        let say = |decision, saved, now| review(decision, saved, now, &check());
+        assert_eq!(say(None, None, Answer::Found(&was)), Some(State::New));
+        assert_eq!(say(None, Some(&was), Answer::Found(&was)), Some(State::Open));
+        for (decision, state) in [(Decision::Open, State::Open), (Decision::ToFix, State::ToFix), (Decision::Accepted, State::Accepted)] {
+            assert_eq!(say(Some(decision), Some(&was), Answer::Found(&was)), Some(state));
+            // A design of today: decided, and nothing saved to compare with.
+            assert_eq!(say(Some(decision), None, Answer::Found(&was)), Some(state));
+            assert!(matches!(say(Some(decision), Some(&was), Answer::Found(&moved)), Some(State::Changed(_))));
+            assert_eq!(say(Some(decision), Some(&was), Answer::Clear), Some(State::Fixed));
+            assert_eq!(say(Some(decision), Some(&was), Answer::NotMeasured), Some(State::NotChecked));
+            assert_eq!(say(Some(decision), None, Answer::Clear), None);
+        }
+        assert!(matches!(say(None, Some(&was), Answer::Found(&moved)), Some(State::Changed(_))));
+
+        // Seen clear before, it is not fixed again; back as it was, the decision still holds.
+        let cleared = SavedFinding { cleared: true, ..clash(50.0) };
+        assert_eq!(say(Some(Decision::Accepted), Some(&cleared), Answer::Clear), None);
+        assert_eq!(say(Some(Decision::Accepted), Some(&cleared), Answer::NotMeasured), None);
+        assert_eq!(say(Some(Decision::Accepted), Some(&cleared), Answer::Found(&was)), Some(State::Accepted));
+        assert!(matches!(say(Some(Decision::Accepted), Some(&cleared), Answer::Found(&moved)), Some(State::Changed(_))));
+    }
+
+    /// Clear by a check that looks less closely, or in another configuration, is not fixed.
+    #[test]
+    fn a_check_that_looks_less_closely_fixes_nothing() {
+        let was = clash(50.0);
+        for (check, why) in [
+            (ClashCheck { clearance: 0.4, ..check() }, Unanswered::Clearance),
+            (ClashCheck { min_volume: 1.0, ..check() }, Unanswered::MinVolume),
+            (ClashCheck { configuration: Some("Long".into()), ..check() }, Unanswered::Configuration),
+        ] {
+            assert_eq!(was.unanswered_by(&check), Some(why));
+            assert_eq!(review(None, Some(&was), Answer::Clear, &check), Some(State::NotChecked));
+        }
+        let closer = ClashCheck { clearance: 2.0, min_volume: 0.001, ..check() };
+        assert_eq!(review(None, Some(&was), Answer::Clear, &closer), Some(State::Fixed));
+    }
+
+    /// What is saved reads back to the last digit, and leaves out what says nothing.
+    #[test]
+    fn a_review_reads_back_as_it_was_written() {
+        let turned = [[0.6, 0.8, 0.0, 0.0], [-0.8, 0.6, 0.0, 0.0], WORLD[2], [1.0 / 3.0, 0.0, 0.0, 1.0]];
+        let mut second = finding(body("KB (K:2)", 1.0, [0.1; 3], &turned), plate(), Found::Gap(0.1));
+        second.a.source = Some("KB".into());
+        second.a.path = vec![2, 7];
+        let review = ClashReview {
+            decisions: vec![ClashDecision {
+                a: ContactSide::Body("Clash".into()),
+                b: ContactSide::Occurrence(2),
+                state: Undone::ToFix,
+                reason: Some("too tight".into()),
+            }],
+            check: Some(check()),
+            findings: vec![clash(50.0), second],
+        };
+        let text = serde_json::to_string(&review).unwrap();
+        assert_eq!(serde_json::from_str::<ClashReview>(&text).unwrap(), review, "{text}");
+        assert!(!text.contains("cleared") && !text.contains("gone") && !text.contains("configuration"), "{text}");
+        assert_eq!(serde_json::to_string(&ClashReview::default()).unwrap(), "{}");
+    }
+}

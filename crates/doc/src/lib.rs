@@ -21,6 +21,7 @@ pub use body_transfer::carried_between;
 pub use body_transfer::valid_transfer_matrix;
 pub use body_transfer::validate_body_transfer;
 pub mod canvas;
+pub mod clash_review;
 mod clipboard;
 pub use clipboard::ClonePlacements;
 pub use clipboard::FaceMap;
