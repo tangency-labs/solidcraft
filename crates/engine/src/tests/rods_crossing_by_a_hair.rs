@@ -57,3 +57,26 @@ fn a_rod_cut_by_a_hair_in_0_71_0_rebuilds_as_saved() {
     holds(&mut s, "after the recheck");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// #39679: a cylinder of radius 2 that just touches two sides of a block 3 thick and tilted by
+/// about 0.005 degrees. All of its section lies in the block, so what they share is 2^2 pi 3, but
+/// for the tilt. 0.71.0 built it; after #34616 it was refused like the rods above.
+#[test]
+fn a_cylinder_that_just_touches_two_sides_of_a_tilted_block_is_intersected() {
+    let mut s = Session::default();
+    let plane = json!({"origin": [0, 0, 0], "x_dir": [0.9999999963020001, 0.0, 8.599999968197201e-05], "y_dir": [6.363999935507225e-09, 0.9999999972620001, -7.399999925008401e-05]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-9, -9], [3, -9], [3, 3], [-9, 3], [-9, -9]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 3, "operation": "new", "body_name": "BL"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0.999826, 1.000174, -1], "radius": 2, "height": 5, "axis": [0, 0, 1], "operation": "new", "body_name": "CY"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "CY", "tools": ["BL"], "operation": "intersect"}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let (got, want) = (measured["total"]["volume_mm3"].as_f64().unwrap(), 12.0 * std::f64::consts::PI);
+    assert!(rel(got, want) < 1e-6, "{got} not {want}");
+    assert!(measured["bodies"][0]["closed"].as_bool().unwrap(), "{measured:?}");
+}
