@@ -623,6 +623,8 @@ impl InsetCrossings {
 pub struct ShortWalls {
     left_alone: Cell<bool>,
     met: Cell<bool>,
+    stayed: Cell<bool>,
+    none_stay: Cell<bool>,
 }
 
 impl ShortWalls {
@@ -635,6 +637,27 @@ impl ShortWalls {
     /// Notes that one was taken out.
     pub fn note(&self) {
         self.met.set(true);
+    }
+
+    /// Notes that one stayed because a wall beside it goes first (solidcraft#38534).
+    pub fn note_stayed(&self) {
+        self.stayed.set(true);
+    }
+
+    /// Whether one stayed so since this was last asked.
+    pub fn take_stayed(&self) -> bool {
+        self.stayed.replace(false)
+    }
+
+    /// Whether such a wall is taken out although a wall beside it goes first.
+    #[must_use]
+    pub fn none_stay(&self) -> bool {
+        self.none_stay.get()
+    }
+
+    /// Takes them out whatever goes first beside them from here on, or not.
+    pub fn set_none_stay(&self, none: bool) {
+        self.none_stay.set(none);
     }
 
     /// Leaves them alone from here on, or not. Whether one was taken out since this was last

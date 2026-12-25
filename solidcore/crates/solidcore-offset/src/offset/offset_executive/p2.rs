@@ -6005,6 +6005,12 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#38534) An inward shell that kept such a wall because a wall beside
+/// it goes first is held to the thin wall check and to
+/// [`crate::offset::wall_room::opening_partly_lost`]. Where it is refused or fails one, the shell
+/// is made again with that wall taken out all the same, as it was made before, and held to the
+/// same two checks. Where that is refused too its refusal stands.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6018,17 +6024,80 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
-    kernel.short_walls.leave_alone(false);
-    let first = shell_cutting_again(kernel, original, options, faces);
-    let met = kernel.short_walls.leave_alone(false);
-    let refused = match first {
-        Err(e) if met && !e.is_cancelled() => e,
-        r => return r,
+    let wall = -options.offset.distance;
+    kernel.short_walls.take_stayed();
+    let (first, met) = shell_taking_short_walls(kernel, original, options, faces);
+    if !kernel.short_walls.take_stayed() {
+        return match first {
+            Err(e) if met && !e.is_cancelled() => {
+                shell_leaving_short_walls(kernel, original, options, faces, e)
+            }
+            r => r,
+        };
+    }
+    match first {
+        Ok(made) => {
+            let shell = &made.shell;
+            if !wall_room::opening_partly_lost(kernel, original, shell, faces, wall)?
+                && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+            {
+                return Ok(made);
+            }
+        }
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => {}
+    }
+    kernel.short_walls.set_none_stay(true);
+    let (before, met) = shell_taking_short_walls(kernel, original, options, faces);
+    let before = match before {
+        Err(e) if met && !e.is_cancelled() => {
+            shell_leaving_short_walls(kernel, original, options, faces, e)
+        }
+        r => r,
     };
+    kernel.short_walls.set_none_stay(false);
+    let made = before?;
+    let shell = &made.shell;
+    if !wall_room::opening_partly_lost(kernel, original, shell, faces, wall)?
+        && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+    {
+        return Ok(made);
+    }
+    // not a refusal for a thin feature: nothing is taken off the part to try again
+    Err(SolidError::offset(
+        OP_EXTENDED,
+        OffsetFailure::ShellHollowNotKept {
+            distance: options.offset.distance,
+        },
+    ))
+}
+
+/// [`shell_cutting_again`] with the short walls of the inset taken out, and whether one was.
+fn shell_taking_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> (Result<SimpleShell>, bool) {
+    kernel.short_walls.leave_alone(false);
+    let made = shell_cutting_again(kernel, original, options, faces);
+    (made, kernel.short_walls.leave_alone(false))
+}
+
+/// The shell made again with the short walls left to the merge, after `refused`: kept only where
+/// it lost no hollow and keeps the wall, else `refused` stands.
+fn shell_leaving_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    refused: SolidError,
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
+    let wall = -options.offset.distance;
     kernel.short_walls.leave_alone(true);
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.short_walls.leave_alone(false);
-    let wall = -options.offset.distance;
     let kept = again.and_then(|made| {
         let shell = &made.shell;
         let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
