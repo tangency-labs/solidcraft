@@ -300,7 +300,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             return Err(KernelError::Failed(format!("SMLib refuses faces the repair cannot rebuild: {}", list.join("; "))));
         }
         let r = current.record();
-        report.holes = holes(&current, &loops_of(r, &free_edges(r)?));
+        report.holes = holes(&current, &loops_of(r, &free_edges(r)?))?;
         report.faces[1] = r.faces.len();
         report.largest_edge_tolerance[1] = largest_tolerance(r);
         report.closed = false;
@@ -328,7 +328,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     // unpaired free edges that lie within its stitch tolerance.
     let remaining = if pairs.is_empty() { free } else { free_edges(current.record())? };
     let loops = loops_of(current.record(), &remaining);
-    report.holes = holes(&current, &loops);
+    report.holes = holes(&current, &loops)?;
     if opts.patch_holes && !report.holes.is_empty() {
         let (patched, post_gap) = patch_holes(current, &loops, &mut report.holes, opts.gap, &source)?;
         current = patched;
@@ -859,16 +859,16 @@ fn loops_of(r: &Brep, rest: &[u32]) -> Vec<Vec<u32>> {
 }
 
 /// Patch's planarity tolerance depends on all the body's vertices. Compute it once for the rims.
-fn holes(body: &Body, loops: &[Vec<u32>]) -> Vec<Hole> {
+fn holes(body: &Body, loops: &[Vec<u32>]) -> Result<Vec<Hole>> {
     if loops.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let patch_tol = crate::fill::planarity_tolerance(body);
     loops.iter().map(|l| hole(body.record(), l, patch_tol)).collect()
 }
 
 /// The hole a loop of free edges bounds and how its patch would meet the neighbouring faces.
-fn hole(r: &Brep, edges: &[u32], patch_tol: f64) -> Hole {
+fn hole(r: &Brep, edges: &[u32], patch_tol: f64) -> Result<Hole> {
     let mut faces: Vec<usize> = edges.iter().filter_map(|&e| r.edges.get(e as usize)?.uses.first().map(|u| u.face as usize)).collect();
     faces.sort_unstable();
     faces.dedup();
@@ -877,15 +877,19 @@ fn hole(r: &Brep, edges: &[u32], patch_tol: f64) -> Hole {
     let flat = if faces.iter().all(plane) {
         let tol = edges.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
         crate::fill::planar_boundary(r, edges, tol).is_some()
-    } else {
+    } else if faces.iter().any(plane)
+        && let Some((p, n)) = crate::fill::planar_boundary(r, edges, patch_tol).and_then(|s| plane_of(&s))
+    {
         // A straight end wall and a cylinder can bound a sharp ramp. Require the plane
         // Patch itself will build, even on an import with much looser edge tolerances.
-        faces.iter().any(plane)
-            && crate::fill::planar_boundary(r, edges, patch_tol).and_then(|s| plane_of(&s)).is_some_and(|(p, n)| {
-                solidcore_ops::cylinder_circle::sharp_segment(r, edges, p.into(), n.into(), patch_tol, crate::PATCH_ANGLE_TOL_DEG)
-            })
+        crate::watch::under_stop(|| {
+            solidcore_ops::cylinder_circle::sharp_segment(r, edges, p.into(), n.into(), patch_tol, crate::PATCH_ANGLE_TOL_DEG)
+        })
+        .map_err(|e| crate::body::ops_failure("classify repair hole", e))?
+    } else {
+        false
     };
-    Hole { faces, edges: at, continuity: if flat { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None }
+    Ok(Hole { faces, edges: at, continuity: if flat { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None })
 }
 
 /// A plane surface's point and unit normal.
@@ -1169,7 +1173,7 @@ mod tests {
         let record = open.record();
         let edges = free_edges(record).unwrap();
         assert!(!edges.is_empty());
-        assert_eq!(hole(record, &edges, crate::fill::planarity_tolerance(&open)).continuity, Continuity::G1);
+        assert_eq!(hole(record, &edges, crate::fill::planarity_tolerance(&open)).unwrap().continuity, Continuity::G1);
     }
 
     /// #40315: the plane z = 1.2y − 4.28 ends a cylindrical groove. A tangent fill folds
@@ -1243,8 +1247,15 @@ mod tests {
         };
         rim.faces = vec![end([0.0, 0.0, 1.0]), wall([0.0; 3], [0.0, FRAC_PI_2], [0.0, 1.0]), wall([0.0, 0.0, 2.0], [FRAC_PI_2, PI], [-2.0, -1.0])];
         let edges = [1, 0, 2];
-        let continuity = |r: &Brep| hole(r, &edges, 1e-6).continuity;
+        let continuity = |r: &Brep| hole(r, &edges, 1e-6).unwrap().continuity;
         assert_eq!(continuity(&rim), Continuity::G0);
+
+        // Start with the straight chord. The plane session polls on entry and exit,
+        // so poll 3 stops the trim session. Neither stop should offer a G1 patch.
+        for polls in [1, 3] {
+            let (result, stopped) = crate::within_polls(polls, || hole(&rim, &[0, 1, 2], 1e-6));
+            assert!(stopped && matches!(result, Err(KernelError::Stopped(_))), "poll {polls}: {result:?}");
+        }
 
         // The continuation beyond t = 1 belongs to neither trim. It leaves the
         // cylinder on the arc and the end plane on the chord.
