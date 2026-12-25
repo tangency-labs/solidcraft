@@ -76,14 +76,14 @@ fn record_label(row: &ContinuityDetail) -> String {
 /// A row of the Continuity list: a seam, or a part of an edge with no partner.
 enum Record {
     Seam(Box<ContinuityDetail>),
-    Open(ContinuityOpenDetail),
+    Open(Box<ContinuityOpenDetail>),
 }
 
 impl Record {
     /// Everything shown: the seams, then the open pieces.
     fn all(app: &SolveApp) -> Vec<Record> {
         let seams = app.session.continuity_details().into_iter().map(|row| Record::Seam(Box::new(row)));
-        seams.chain(app.session.continuity_open_details().into_iter().map(Record::Open)).collect()
+        seams.chain(app.session.continuity_open_details().into_iter().map(|row| Record::Open(Box::new(row)))).collect()
     }
 
     fn id(&self) -> String {
@@ -542,7 +542,7 @@ fn target_points<'s>(session: &'s solidcraft_engine::Session, id: &str) -> Optio
         return Some(&seam.points);
     }
     let open = session.continuity_open.iter().zip(session.continuity_open_details());
-    open.into_iter().find(|(_, row)| row.current && Record::Open(row.clone()).id() == id).map(|(piece, _)| piece.points.as_slice())
+    open.into_iter().find(|(_, row)| row.current && Record::Open(Box::new(row.clone())).id() == id).map(|(piece, _)| piece.points.as_slice())
 }
 
 pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, event: DetailEvent) {
