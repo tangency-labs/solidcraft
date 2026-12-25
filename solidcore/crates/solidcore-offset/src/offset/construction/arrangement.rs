@@ -3998,7 +3998,7 @@ fn finalize_arrangement_from_complex(
         }
     }
 
-    let arr = Arrangement {
+    let mut arr = Arrangement {
         complex,
         unbounded_cell,
         cells,
@@ -4009,6 +4009,123 @@ fn finalize_arrangement_from_complex(
         return Err(failed(OffsetFailure::Defect {
             why: "arrangement of closed offset surface produced no bounded cell",
         }));
+    }
+    if arr.verify_winding_consistency().is_err() {
+        // Every face of `complex` is a subset of at least one face of `∂B ∪ Σ`. When winding
+        // consistency fails and a cell-separating periodic analytic piece matched neither `∂B`
+        // nor `Σ` (e.g. a periodic seam UV wrap on a turned-seam cylinder/sphere), attribute it
+        // to the unique reference face sharing the exact same analytic surface at its interior
+        // point, then re-verify winding consistency.
+        let mut repaired = false;
+        for piece in &mut arr.pieces {
+            if !piece.sources_b.is_empty()
+                || !piece.sources_sigma.is_empty()
+                || piece.pos_cell == piece.neg_cell
+            {
+                continue;
+            }
+            let Some(p_surf) = arr.complex.face(piece.face)?.surface.clone() else {
+                continue;
+            };
+            if !matches!(
+                p_surf.kind(),
+                SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)
+            ) {
+                continue;
+            }
+            let mut p_box = face_bounding_box(k, &arr.complex, piece.face, true)?;
+            let x_p =
+                face_internal_point(k, &mut arr.complex, piece.face, &p_surf, &p_box, coin_tol)?;
+            let n_p = surface_natural_normal_at(k, &p_surf, x_p, None, coin_tol)?;
+            p_box.expand_absolute(coin_tol * 4.0);
+
+            let mut b_hits: Vec<(FaceId, i8)> = Vec::new();
+            for meta in b_metas {
+                let Some(orig_f) = meta.orig_face else {
+                    continue;
+                };
+                if p_box.are_disjoint(&meta.bbox, coin_tol * 2.0)
+                    || Extent3d::from_point(x_p).are_disjoint(&meta.bbox, coin_tol * 2.0)
+                {
+                    continue;
+                }
+                let union_box = p_box.union(&meta.bbox);
+                if p_surf.same_analytic_surface(&meta.surface, coin_tol, &union_box) == Some(true) {
+                    if let Ok(n_ref_nat) =
+                        surface_natural_normal_at(k, &meta.surface, x_p, None, coin_tol)
+                    {
+                        if n_ref_nat.dot(n_p).abs() >= cos_angle_tol {
+                            let n_ref_out = if meta.outward_reversed {
+                                -n_ref_nat
+                            } else {
+                                n_ref_nat
+                            };
+                            let sign: i8 = if n_ref_out.dot(n_p) >= 0.0 { 1 } else { -1 };
+                            b_hits.push((orig_f, sign));
+                        }
+                    }
+                }
+            }
+            let mut s_hits: Vec<(SheetId, i8, bool, bool)> = Vec::new();
+            for (_, metas) in sigma_ref_groups.iter() {
+                for meta in metas {
+                    let Some(sid) = meta.sheet_id else {
+                        continue;
+                    };
+                    if p_box.are_disjoint(&meta.bbox, coin_tol * 2.0)
+                        || Extent3d::from_point(x_p).are_disjoint(&meta.bbox, coin_tol * 2.0)
+                    {
+                        continue;
+                    }
+                    let union_box = p_box.union(&meta.bbox);
+                    if p_surf.same_analytic_surface(&meta.surface, coin_tol, &union_box)
+                        == Some(true)
+                    {
+                        if let Ok(n_ref_nat) =
+                            surface_natural_normal_at(k, &meta.surface, x_p, None, coin_tol)
+                        {
+                            if n_ref_nat.dot(n_p).abs() >= cos_angle_tol {
+                                let n_ref_out = if meta.outward_reversed {
+                                    -n_ref_nat
+                                } else {
+                                    n_ref_nat
+                                };
+                                let sign: i8 = if n_ref_out.dot(n_p) >= 0.0 { 1 } else { -1 };
+                                s_hits.push((
+                                    sid,
+                                    sign,
+                                    meta.from_hole_loop,
+                                    meta.outward_reversed,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if b_hits.len() + s_hits.len() == 1 {
+                if let Some(&(orig_f, sign)) = b_hits.first() {
+                    piece.sources_b.push((orig_f, sign));
+                    piece.mult_b += i32::from(sign);
+                    repaired = true;
+                } else if let Some(&(sid, sign, from_hole, meta_out_rev)) = s_hits.first() {
+                    piece.sources_sigma.push((sid, sign));
+                    piece.mult_sigma += i32::from(sign);
+                    if from_hole {
+                        piece.hole_sigma_sheets.insert(sid);
+                    }
+                    let own = raw
+                        .sheets
+                        .get(sid.0)
+                        .is_none_or(|sheet| sheet.outward_reversed == meta_out_rev);
+                    let step: i8 = if own { 1 } else { -1 };
+                    piece.sigma_winding.push((sid, step));
+                    repaired = true;
+                }
+            }
+        }
+        if !repaired {
+            arr.verify_winding_consistency()?;
+        }
     }
     arr.verify_winding_consistency()?;
     Ok(arr)
