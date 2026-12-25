@@ -59,7 +59,8 @@
 //! the model as it is now instead (`drawing.auto_center_mark.inspect`'s `reason`).
 //!
 //! [`hit`] says which of a scene's objects is under a point of the sheet, the one rule for picking
-//! there: the sheet page's hover and `drawing.scene.hit`.
+//! there: the sheet page's hover and `drawing.scene.hit`. The page's hover and click also pick the
+//! automatic centre marks, which are no objects ([`hit_with_auto_marks`]).
 //!
 //! The provider's work comes in one order (`Next`): a view out of date, then dimensions, then the
 //! sheet's fills and sketches, then a picture's setup, then its bands. The long kinds can also be
@@ -349,7 +350,11 @@ pub fn hit_with_auto_marks(
         return (found, None);
     }
     let Some((mark, distance)) = nearest_auto_mark(marks, point_mm, band_mm) else { return (found, None) };
-    let mut dimensions = scene.groups.iter().filter(|group| group.kind == ObjectKind::Dimension).flat_map(|group| &group.items);
+    // Only a dimension whose box reaches the point can be as near: on a big sheet the others' texts aren't outlined each hover.
+    let reaches = |object: &&SheetObject| object.kind == ObjectKind::Dimension && object.bounds_mm.inflated(band_mm).contains(point_mm);
+    let near: Vec<u64> = objects.iter().filter(reaches).map(|object| object.object).collect();
+    let drawn = scene.groups.iter().filter(|group| group.kind == ObjectKind::Dimension && near.contains(&group.object));
+    let mut dimensions = drawn.flat_map(|group| &group.items);
     if dimensions.any(|item| item_distance(item, &scene.fonts, point_mm, band_mm) <= distance + MARK_NEARER_MM) {
         return (found, None);
     }
