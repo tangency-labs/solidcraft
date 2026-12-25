@@ -2827,7 +2827,12 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, kind) in rewritten {
         s.doc_mut().feature_mut(id).ok_or_else(|| bad(cmd, "missing feature"))?.kind = kind;
     }
-    s.doc_mut().preserve_configuration_units(&old, &kept);
+    let scale = match solidcraft_doc::expr::unit_info(&old) {
+        Some((solidcraft_doc::expr::Kind::Length, scale)) => Some(scale),
+        _ => None,
+    };
+    let with_unit = |cell: &str| scale.and_then(|scale| super::clipboard_foreign::length_with_unit(cell, &old, scale, &values));
+    s.doc_mut().preserve_configuration_units(&old, &kept, &with_unit);
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
     }

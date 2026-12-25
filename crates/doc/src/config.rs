@@ -334,9 +334,10 @@ impl Document {
         Ok((name != DEFAULT_MATERIAL).then_some(name))
     }
 
-    /// Freeze design-unit-sensitive configuration literals when changing display units.
-    /// Explicit units and nonliteral expressions retain their source text.
-    pub fn preserve_configuration_units(&mut self, previous_unit: &str, kept_parameters: &[String]) {
+    /// Freeze design-unit-sensitive configuration lengths when changing display units: a bare
+    /// number names `previous_unit`, and `with_unit` writes it into a sum (`100/2`, `w + 1`), or
+    /// gives `None` where the text reads the same in every unit and stays as it is.
+    pub fn preserve_configuration_units(&mut self, previous_unit: &str, kept_parameters: &[String], with_unit: &dyn Fn(&str) -> Option<String>) {
         let feature_lengths: std::collections::BTreeSet<String> = self
             .features
             .iter()
@@ -354,8 +355,13 @@ impl Document {
         for row in &mut self.configs.rows {
             let row = std::sync::Arc::make_mut(row);
             for (column, cell) in self.configs.columns.iter().zip(&mut row.cells) {
-                if matches!(column,Column::Param(name) if lengths.contains(name)) && crate::expr::is_bare_number(cell) {
+                if !matches!(column,Column::Param(name) if lengths.contains(name)) {
+                    continue;
+                }
+                if crate::expr::is_bare_number(cell) {
                     *cell = format!("{} {previous_unit}", cell.trim());
+                } else if let Some(written) = with_unit(cell) {
+                    *cell = written;
                 }
             }
         }
