@@ -13,7 +13,6 @@ use solidcraft_engine::cut_face::CutFace;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{SectionPlane, Sel, Session};
-use solidcraft_kernel::Mesh;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};

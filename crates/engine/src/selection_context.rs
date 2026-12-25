@@ -101,7 +101,8 @@ pub struct Entry {
     /// The pill in the message it was picked for (`«n: …»`), 0 for what is not placed in the text
     /// (Attach selection).
     pub group: u32,
-    /// Which way the section's plane faced at a cut face, its edge or its corner, which stands for no other plane's cut.
+    /// Which way the section's plane faced at a cut face, its edge or its corner, which stands for
+    /// no other plane's cut.
     pub facing: Option<Vec3>,
     /// Also attached with Attach selection while it was a pill: listed once, under the pill, and
     /// kept as not placed if the pill is taken out of a queued message.
@@ -375,9 +376,10 @@ pub fn is_gone(session: &Session, entry: &Entry, names: &mut NameCache) -> bool 
     }
 }
 
-/// Whether `entry` stands for a cut face, or an edge or corner of one, the section doesn't show any more: another plane is at the
-/// picked point, or none, or the body isn't cut there. The last is known once somebody looked for
-/// it in the design as it is ([`Session::cut_face_work`]), as finding it can take a while.
+/// Whether `entry` stands for a cut face, or an edge or corner of one, the section doesn't show any
+/// more: another plane is at the picked point, or none, or the body isn't cut there. The last is
+/// known once somebody looked for it in the design as it is ([`Session::cut_face_work`]), as finding
+/// it can take a while.
 pub fn cut_is_gone(session: &Session, entry: &Entry) -> bool {
     let Some((sel, (_, plane, point))) = entry.sels.first().and_then(|sel| Some((sel, sel.cut()?))) else { return false };
     session.cut_plane_at(plane, point).map(|at| at.normal) != entry.facing || matches!(session.cut_face_ready(sel), Some(Err(_)))
