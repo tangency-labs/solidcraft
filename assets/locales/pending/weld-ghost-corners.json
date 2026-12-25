@@ -1,0 +1,51 @@
+{
+  "en": {
+    "ui.weld.wrap_all_corners": "Wrap all corners",
+    "ui.weld.corner.to_mitred": "Click to mitre this corner",
+    "ui.weld.corner.to_rounded": "Click to round this corner",
+    "ui.weld.corner.to_wrapped": "Click to wrap this corner round",
+    "ui.weld.corner.only_wrapped": "Only wrapped here: a mitre needs both beads the same size, on walls square to the floor, along straight joints between flat faces"
+  },
+  "de": {
+    "ui.weld.wrap_all_corners": "Alle Ecken umrunden",
+    "ui.weld.corner.to_mitred": "Klicken, um diese Ecke auf Gehrung zu schweißen",
+    "ui.weld.corner.to_rounded": "Klicken, um diese Ecke zu runden",
+    "ui.weld.corner.to_wrapped": "Klicken, um diese Ecke zu umrunden",
+    "ui.weld.corner.only_wrapped": "Hier nur umrundet: Eine Gehrung braucht zwei gleich große Nähte an Wänden rechtwinklig zum Boden, entlang gerader Stöße zwischen ebenen Flächen"
+  },
+  "ar": {
+    "ui.weld.wrap_all_corners": "الالتفاف حول كل الزوايا",
+    "ui.weld.corner.to_mitred": "انقر لجعل هذه الزاوية وصلة مائلة",
+    "ui.weld.corner.to_rounded": "انقر لتدوير هذه الزاوية",
+    "ui.weld.corner.to_wrapped": "انقر للالتفاف حول هذه الزاوية",
+    "ui.weld.corner.only_wrapped": "الالتفاف فقط هنا: تحتاج الوصلة المائلة إلى درزتين بالمقاس نفسه، على جدران عمودية على الأرضية، على امتداد وصلات مستقيمة بين أوجه مستوية"
+  },
+  "he": {
+    "ui.weld.wrap_all_corners": "עטיפת כל הפינות",
+    "ui.weld.corner.to_mitred": "לחצו כדי לחבר את הפינה הזו בחיתוך אלכסוני",
+    "ui.weld.corner.to_rounded": "לחצו כדי לעגל את הפינה הזו",
+    "ui.weld.corner.to_wrapped": "לחצו כדי לעטוף סביב הפינה הזו",
+    "ui.weld.corner.only_wrapped": "רק עטיפה כאן: חיבור אלכסוני דורש שני תפרים באותו גודל, על קירות ניצבים לרצפה, לאורך חיבורים ישרים בין פאות שטוחות"
+  },
+  "ja": {
+    "ui.weld.wrap_all_corners": "すべての角を巻き込む",
+    "ui.weld.corner.to_mitred": "クリックしてこの角を留め継ぎにする",
+    "ui.weld.corner.to_rounded": "クリックしてこの角を丸める",
+    "ui.weld.corner.to_wrapped": "クリックしてこの角を回り込ませる",
+    "ui.weld.corner.only_wrapped": "ここでは回り込みのみ：留め継ぎには、床に直角な壁の上で、平らな面どうしの直線の継手に沿った同じ大きさの2本のビードが必要です"
+  },
+  "vi": {
+    "ui.weld.wrap_all_corners": "Bao quanh mọi góc",
+    "ui.weld.corner.to_mitred": "Bấm để vát chéo góc này",
+    "ui.weld.corner.to_rounded": "Bấm để bo tròn góc này",
+    "ui.weld.corner.to_wrapped": "Bấm để bao vòng quanh góc này",
+    "ui.weld.corner.only_wrapped": "Chỉ bao quanh được ở đây: vát chéo cần hai đường hàn cùng cỡ, trên các thành vuông góc với sàn, dọc các mối nối thẳng giữa các mặt phẳng"
+  },
+  "zh": {
+    "ui.weld.wrap_all_corners": "所有拐角均环绕",
+    "ui.weld.corner.to_mitred": "单击使此拐角斜接",
+    "ui.weld.corner.to_rounded": "单击使此拐角倒圆",
+    "ui.weld.corner.to_wrapped": "单击使焊缝环绕此拐角",
+    "ui.weld.corner.only_wrapped": "此处只能环绕：斜接需要两条尺寸相同的焊道，位于与底面垂直的壁上，并沿平面之间的直线接头"
+  }
+}
