@@ -3167,3 +3167,117 @@ fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
 }
+
+/// A flat sheet `size` and `t` thick, as each feature is checked in the app, with a rectangle cut
+/// from it by `First` from `p0` to `p1`.
+fn sheet_with_a_first_cut(size: [f64; 2], t: f64, p0: [f64; 2], p1: [f64; 2]) -> Session {
+    let mut s = Session::default();
+    rule(&mut s, "Test", t, 0.44, t, 1.0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": size}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", through("A", "First"));
+    s
+}
+
+fn through(sketch: &str, name: &str) -> Value {
+    json!({"sketch": sketch, "profiles": "all", "distance": 40, "direction": "symmetric", "operation": "cut", "name": name})
+}
+
+/// #39593: a second cut nearer the first than the model's tolerance (10⁻⁶ of the part's size),
+/// or overlapping it by less, leaves a body the kernel's check refuses. It is refused naming the
+/// first cut, and the sheet stays as it was; the distance the refusal names, either way, builds.
+/// Volumes are worked out from the outlines.
+#[test]
+fn a_cut_that_all_but_touches_another_is_refused_naming_it() {
+    let named = |e: &str| e.contains("all but touches the cut `First`") && e.contains("model's tolerance");
+    // Side by side: the second rectangle's left side lies `gap` from the first's right side.
+    let reach = 1e-6 * (4000f64 * 4000.0 + 2000.0 * 2000.0 + 4.0).sqrt();
+    for (gap, builds) in [(1e-4, false), (1e-3, false), (1.1 * reach, true), (-1.1 * reach, true)] {
+        let mut s = sheet_with_a_first_cut([4000.0, 2000.0], 2.0, [800.0, 400.0], [1600.0, 1200.0]);
+        let before = 2.0 * (8e6 - 800.0 * 800.0);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [1600.0 + gap, 600], "p1": [2400, 1000]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let made = s.execute("solid.extrude", &through("B", "Second")).map_err(|e| e.to_string());
+        assert_eq!(made.is_ok(), builds, "gap {gap:e}: {made:?}");
+        assert!(made.as_ref().err().is_none_or(|e| named(e)), "gap {gap:e}: {made:?}");
+        let want = if builds { before - 2.0 * 400.0 * (800.0 - gap.max(0.0)) } else { before };
+        assert!((exact_volume(&s) - want).abs() < 0.01, "gap {gap:e}: {} vs {want}", exact_volume(&s));
+    }
+    // A circle beside a straight side: `gap` off it, or past it by as much.
+    for (gap, builds) in [(5e-6, false), (-2e-6, false), (0.0, true), (1.2e-5, true), (-1.2e-5, true)] {
+        let mut s = sheet_with_a_first_cut([10.0, 5.0], 0.5, [3.0, 2.0], [4.0, 3.5]);
+        let before = 0.5 * (50.0 - 1.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [4.7 + gap, 2.75], "radius": 0.7}));
+        run(&mut s, "sketch.finish", json!({}));
+        let made = s.execute("solid.extrude", &through("B", "Second")).map_err(|e| e.to_string());
+        assert_eq!(made.is_ok(), builds, "circle, gap {gap:e}: {made:?}");
+        assert!(made.as_ref().err().is_none_or(|e| named(e)), "circle, gap {gap:e}: {made:?}");
+        let want = if builds { before - 0.5 * PI * 0.49 } else { before };
+        assert!((exact_volume(&s) - want).abs() < 1e-6, "circle, gap {gap:e}: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// #39593: a cut that touches one cut exactly, which builds by itself, and stops a hair short of
+/// another names the other: `Far`, 0.001 mm off, in one profile or with one profile at each. So
+/// does a cut that ends a hair inside the sheet's edge.
+#[test]
+fn a_refused_cut_names_what_it_all_but_touches_not_what_it_touches() {
+    let rects = |s: &mut Session, name: &str, of: &[([f64; 2], [f64; 2])]| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        for (p0, p1) in of {
+            run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        }
+        run(s, "sketch.finish", json!({}));
+    };
+    let short = 2600.0 - 1e-3;
+    let bridge = [([1600.0, 600.0], [short, 1000.0])];
+    let two = [([1600.0, 600.0], [2000.0, 1000.0]), ([2200.0, 600.0], [short, 1000.0])];
+    let edge = [([1600.0, 1e-3], [2000.0, 1000.0])];
+    for (profiles, named) in [(&bridge[..], "the cut `Far`"), (&two[..], "the cut `Far`"), (&edge[..], "the edge of `Plate`")] {
+        let mut s = sheet_with_a_first_cut([4000.0, 2000.0], 2.0, [800.0, 400.0], [1600.0, 1200.0]);
+        rects(&mut s, "F", &[([2600.0, 400.0], [3200.0, 1200.0])]);
+        run(&mut s, "solid.extrude", through("F", "Far"));
+        rects(&mut s, "B", profiles);
+        let e = s.execute("solid.extrude", &through("B", "Second")).unwrap_err().to_string();
+        assert!(e.contains(&format!("all but touches {named}:")), "{named}: {e}");
+    }
+}
+
+/// The distance a refusal names is one that builds: 1.118·10⁻⁴ mm, the tolerance of a sheet
+/// 100 x 50 x 2, is named as 1.2e-4, beside a side as beside a corner (a circle ends at a point
+/// there), and a cut that far off builds.
+#[test]
+fn the_distance_a_refused_cut_is_told_to_keep_builds() {
+    let circle = |x: f64| json!({"center": [x, 25], "radius": 10});
+    for round in [false, true] {
+        for (gap, builds) in [(3e-5, false), (1.2e-4, true)] {
+            let mut s = if round {
+                let mut s = sheet_with_a_first_cut([100.0, 50.0], 2.0, [80.0, 5.0], [90.0, 10.0]);
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
+                run(&mut s, "sketch.circle.center", circle(30.0));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", through("C", "Round"));
+                s
+            } else {
+                sheet_with_a_first_cut([100.0, 50.0], 2.0, [20.0, 10.0], [40.0, 30.0])
+            };
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}));
+            if round {
+                run(&mut s, "sketch.circle.center", circle(50.0 + gap));
+            } else {
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40.0 + gap, 15], "p1": [60, 25]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let made = s.execute("solid.extrude", &through("B", "Second")).map_err(|e| e.to_string());
+            assert_eq!(made.is_ok(), builds, "{round} {gap:e}: {made:?}");
+            assert!(made.as_ref().err().is_none_or(|e| e.contains("at least 1.2e-4 mm")), "{round} {gap:e}: {made:?}");
+        }
+    }
+}
