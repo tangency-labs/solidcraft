@@ -545,3 +545,153 @@ fn a_patch_of_the_first_loop_stays_on_the_plate_beside_an_arc_hole() {
     assert!((area - (1600.0 - 25.0 * std::f64::consts::PI)).abs() < 1e-9, "{area}");
     assert_eq!(edges, 6, "four lines and two arcs");
 }
+
+/// A 3D sketch `A` with a closed square of each side in `sides`, 100 mm apart along X, and the wires each is made of.
+fn squares(sides: &[f64]) -> (Session, Vec<Value>) {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    let wires = sides
+        .iter()
+        .enumerate()
+        .map(|(k, side)| {
+            let x = 100.0 * k as f64;
+            let made = run(&mut s, "sketch.line3d", json!({ "points": [[x, 0, 0], [x + side, 0, 0], [x + side, side, 0], [x, side, 0], [x, 0, 0]] }));
+            made["created"]["wires"].clone()
+        })
+        .collect();
+    run(&mut s, "sketch.finish", json!({}));
+    (s, wires)
+}
+
+fn delete(s: &mut Session, entities: &Value) {
+    run(s, "sketch.edit", json!({ "sketch": "A" }));
+    run(s, "sketch.delete", json!({ "entities": entities }));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The error on the last feature, the patch.
+fn patch_error(s: &Session) -> Option<String> {
+    s.model.results.last().unwrap().error.as_ref().map(|e| e.to_string())
+}
+
+/// A patch stays on the loop it was made on when a loop listed before it is deleted, also after it
+/// is edited, and when the deletion is undone (#36913).
+#[test]
+fn a_patch_stays_on_its_3d_loop_when_another_is_deleted() {
+    let (mut s, wires) = squares(&[40.0, 10.0, 20.0]);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [1], "body_name": "P", "name": "Patch1" }));
+    let holds = |s: &mut Session, when: &str| {
+        assert_eq!(patch_error(s), None, "{when}");
+        let (area, _) = patched(s);
+        assert!((area - 100.0).abs() < 1e-9, "{when}: {area}");
+    };
+    holds(&mut s, "made");
+    delete(&mut s, &wires[0]);
+    holds(&mut s, "the 40 mm square deleted");
+    run(&mut s, "timeline.edit", json!({ "feature": "Patch1", "set": { "crown": 0.5 } }));
+    holds(&mut s, "another field edited");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, "undone");
+    // An index given in an edit means the loop listed there now.
+    run(&mut s, "timeline.edit", json!({ "feature": "Patch1", "set": { "profiles_3d": [2] } }));
+    delete(&mut s, &wires[0]);
+    let (area, _) = patched(&mut s);
+    assert!((area - 400.0).abs() < 1e-9, "picked anew: {area}");
+}
+
+/// A patch whose own loop is deleted says so, and does not take the loop that is left (#36913).
+#[test]
+fn a_patch_whose_3d_loop_is_deleted_asks_for_its_boundary() {
+    let (mut s, wires) = squares(&[40.0, 10.0]);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "body_name": "P" }));
+    delete(&mut s, &wires[0]);
+    let said = patch_error(&s).expect("the patch has lost its loop");
+    assert!(said.contains("no longer in sketch `A`") && said.contains("pick its boundary again"), "{said}");
+}
+
+/// With the history marker before the sketch its loops can't be read: another loop is refused, and
+/// the same one sent again keeps the curves saved for it (#36913).
+#[test]
+fn a_patch_keeps_its_3d_loop_when_edited_with_its_sketch_rolled_back() {
+    let (mut s, wires) = squares(&[40.0, 10.0, 20.0]);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [1], "body_name": "P", "name": "Patch1" }));
+    run(&mut s, "timeline.rollback", json!({ "position": 0 }));
+    let refused = s.execute("timeline.edit", &json!({ "feature": "Patch1", "set": { "profiles_3d": [2] } })).unwrap_err().to_string();
+    assert!(refused.contains("past the history marker") && refused.contains("3D loops"), "{refused}");
+    run(&mut s, "timeline.edit", json!({ "feature": "Patch1", "set": { "profiles_3d": [1] } }));
+    run(&mut s, "timeline.rollback", json!({}));
+    delete(&mut s, &wires[0]);
+    assert_eq!(patch_error(&s), None);
+    let (area, _) = patched(&mut s);
+    assert!((area - 100.0).abs() < 1e-9, "{area}");
+}
+
+/// A side deleted and drawn again, as a line or as an arc, leaves the patch on its loop, also in a
+/// row of cells that share sides (#36913).
+#[test]
+fn a_patch_keeps_its_3d_loop_when_a_side_is_drawn_again() {
+    let side = json!([[0, 0, 0], [40, 0, 0]]);
+    for (sides, cmd, redrawn, want) in [
+        (&[40.0][..], "sketch.line3d", json!({ "points": side }), 1600.0),
+        (&[40.0, 10.0][..], "sketch.line3d", json!({ "points": side }), 1600.0),
+        (&[40.0][..], "sketch.arc3d", json!({ "start": [0, 0, 0], "through": [20, -10, 0], "end": [40, 0, 0] }), 1879.56),
+    ] {
+        let (mut s, wires) = squares(sides);
+        run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "body_name": "P" }));
+        run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+        run(&mut s, "sketch.delete", json!({ "entities": [wires[0][0]] }));
+        run(&mut s, cmd, redrawn);
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(patch_error(&s), None, "{sides:?} {cmd}");
+        let (area, _) = patched(&mut s);
+        assert!((area - want).abs() < 0.01, "{sides:?} {cmd}: {area}");
+    }
+
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    let line = |s: &mut Session, points: Value| run(s, "sketch.line3d", json!({ "points": points }))["created"]["wires"].clone();
+    let mut middle_sides = Value::Null;
+    for k in 0..3 {
+        let (x, end) = (10 * k, 10 * k + 10);
+        let sides = line(&mut s, json!([[x, 10, 0], [x, 0, 0], [end, 0, 0]]));
+        line(&mut s, json!([[x, 10, 0], [end, 10, 0]]));
+        if k == 1 {
+            middle_sides = sides;
+        }
+    }
+    line(&mut s, json!([[30, 0, 0], [30, 10, 0]]));
+    run(&mut s, "sketch.finish", json!({}));
+    let loops = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }))["profiles_3d"].clone();
+    // The middle cell is the one with this bottom side; its left side is the first cell's too.
+    let has = |l: &Value| l["curves"].as_array().unwrap().contains(&middle_sides[1]);
+    let middle = loops.as_array().unwrap().iter().position(has).unwrap();
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [middle], "body_name": "P" }));
+    let covers = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+    let before = covers(&mut s);
+    assert!(before.is_object() || before.is_array(), "{before}");
+    run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+    run(&mut s, "sketch.delete", json!({ "entities": [middle_sides[0]] }));
+    line(&mut s, json!([[10, 0, 0], [10, 10, 0]]));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(patch_error(&s), None);
+    assert_eq!(covers(&mut s), before, "still the middle cell");
+}
+
+/// The sides of a pyramid share their legs: with one leg gone, a patch on a side that had it does
+/// not move to a neighbour, and the patch on a side that did not stays (#36913).
+#[test]
+fn a_patch_does_not_move_to_a_neighbour_that_shares_a_side() {
+    let curves = |p: &Value| -> Vec<String> { serde_json::from_value(p["curves"].clone()).unwrap() };
+    for side in 0..4 {
+        let mut s = pyramid(&legs_to_apex());
+        let before = run(&mut s, "sketch.inspect", json!({ "sketch": "S" }))["profiles_3d"].clone();
+        let own = curves(&before[side]);
+        run(&mut s, "surface.patch", json!({ "sketch": "S", "profiles_3d": [side] }));
+        let leg = before.as_array().unwrap().iter().flat_map(curves).find(|id| id.starts_with('w')).unwrap();
+        run(&mut s, "sketch.edit", json!({ "sketch": "S" }));
+        run(&mut s, "sketch.delete", json!({ "entities": [leg] }));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(patch_error(&s).is_some(), own.contains(&leg), "side {side} of {own:?} without {leg}");
+    }
+}

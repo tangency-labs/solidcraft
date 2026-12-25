@@ -778,6 +778,11 @@ mod tests {
         assert_eq!(dims(1, &clearance, false), vec![TopDiameter, CbDepth, Depth, TipAngle]);
         assert_eq!(TopDiameter.label(1), "Counterbore Ø");
         assert_eq!(TopDiameter.label(2), "Countersink Ø");
+        // Stable dialog handles keep their old IDs while the captions use the diameter sign.
+        crate::i18n::install();
+        let english = solidcraft_ui_text::Locale::for_language("en");
+        assert_eq!(english.label(TopDiameter.label(1)), "Counterbore ⌀");
+        assert_eq!(english.label(TopDiameter.label(2)), "Countersink ⌀");
     }
 
     #[test]
