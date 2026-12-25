@@ -4713,6 +4713,47 @@ fn turned_letters_0_71_0_refused_build_when_the_design_is_opened() {
     assert!((volume - want).abs() < 1e-3 * want, "{volume} (want {want})");
 }
 
+/// `text-corner-stops-a-cut-0.71.0.sc` was saved by SolidCraft 0.71.0: the j of
+/// `text-corner-stops-a-cut.otf`, 19.05 mm high and 3 mm deep. It was built as drawn, and a block can't
+/// be cut with it that way (#39440), so it gets its corner now. The design opens as it was saved and
+/// says that it comes out differently; Undo shows the letter with its corner.
+/// The font folder is named in a process of its own, so no other test sees the variable.
+#[test]
+fn a_letter_saved_by_0_71_0_opens_as_saved_and_says_its_corner_is_new() {
+    const CHILD: &str = "SOLIDCRAFT_TEST_LETTER_CORNER";
+    let font = tight_font().with_file_name("text-corner-stops-a-cut.otf");
+    if std::env::var_os(CHILD).is_none() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-letter-corner-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::copy(font, folder.join("text-corner-stops-a-cut.otf")).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_letter_saved_by_0_71_0_opens_as_saved_and_says_its_corner_is_new", "--test-threads=1"])
+            .env("SOLIDCRAFT_FONT_DIRS", &folder)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    // Green's theorem over the letter's four lines and three cubics in the font, whose capitals are 700 high
+    let want = 131_031.415_320_68 * (19.05_f64 / 700.0).det_powi(2) * 3.0;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": font.with_file_name("text-corner-stops-a-cut-0.71.0.sc")}));
+    let is = |s: &Session, faces: usize, when: &str| {
+        let got = faces_and_volumes(s);
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [faces], "{when}");
+        assert!((got[0].1 - want).abs() < 1e-6 * want, "{when}: {} (want {want})", got[0].1);
+    };
+    is(&opened, 8, "opened");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    is(&opened, 8, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    is(&opened, 11, "made again");
+}
+
 #[test]
 fn text_makes_profiles_that_extrude_and_edit() {
     let mut s = new_sketch();
