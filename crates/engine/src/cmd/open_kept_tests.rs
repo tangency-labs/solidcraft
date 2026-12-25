@@ -1603,6 +1603,52 @@ fn a_folder_with_two_copies_of_an_older_version_leaves_both_out() {
     crate::wait_for_kept_designs();
 }
 
+/// Two copies in one folder, the second in a folder inside it with a box after it: moved to the start
+/// of the outer one, the inner folder would put its box between the first copy and that copy's Remove
+/// feature, and switching to the rebuilt bodies would take the first body away for good.
+#[test]
+fn a_copy_in_an_inner_folder_does_not_part_another_copy_from_its_remove_feature() {
+    for bare_active in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = Session::default();
+        made.execute("sketch.create", &json!({"plane": "XY", "name": "Two"})).unwrap();
+        for x in [0, 60] {
+            made.execute("sketch.circle.center", &json!({"center": [x, 0], "radius": 10})).unwrap();
+        }
+        made.execute("sketch.finish", &json!({})).unwrap();
+        made.execute("solid.extrude", &json!({"sketch": "Two", "distance": 20, "operation": "new_body"})).unwrap();
+        let again = made.doc.features.last().unwrap().kind.clone();
+        let mut all = shown(&made);
+        all.extend(["Other".into(), "Stays".into()]);
+        let first = std::cell::RefCell::new(Value::Null);
+        let path = saved_without_reading_the_last_feature(dir.path(), &made, again, |s| {
+            let copies: Vec<u64> = s.doc.features.iter().filter(|f| f.name.ends_with(" Saved Model")).map(|f| f.id).collect();
+            assert_eq!(copies.len(), 2, "a copy of each");
+            let mut boxed = |name: &str, x: i32| {
+                let new = json!({"body_name": name, "corner": [x, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"});
+                s.execute("solid.box", &new).unwrap();
+                s.doc.features.last().unwrap().id
+            };
+            let other = boxed("Other", 200);
+            boxed("Stays", 300);
+            let inner = s.execute("timeline.group", &json!({"name": "Inner", "features": [copies[1], other]})).unwrap();
+            s.execute("timeline.group", &json!({"name": "Outer", "features": [copies[0]], "groups": [inner["group"]]})).unwrap();
+            *first.borrow_mut() = with_a_bare_row(s, &json!({"folders": ["Outer"]}), bare_active);
+        });
+        for (mut s, said) in opened_both_ways(&path) {
+            s.execute("config.activate", &json!({"row": *first.borrow()})).unwrap();
+            assert_eq!(shown(&s), all, "{said}");
+            let kept = s.kept_as_saved();
+            assert!(kept.len() == 2 && kept.iter().all(|k| k.remove.is_some() && k.rebuilt == k.body), "{kept:?}: {said}");
+            let used = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+            assert!(used.get("no_longer_built").is_none_or(Value::is_null), "{used}");
+            assert_eq!(shown(&s), all, "switched: {said}");
+            assert!(s.kept_as_saved().is_empty(), "{said}");
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// The copy's folder does not move ahead of a feature that something in it uses: a pattern beside the
 /// copy stays after the box it repeats, which is in the folder around the two.
 #[test]

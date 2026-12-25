@@ -357,18 +357,23 @@ impl Session {
     /// Give each saved body (its base feature, and the name of the rebuilt body in its place) a
     /// Remove feature for the rebuilt one, as [`super::open_saved_model`] adds it. It goes outside a
     /// timeline folder the saved body is in: suppressed with that folder, it would leave the rebuilt
-    /// body there. For that the base feature becomes the folder's first, where that changes no body.
+    /// body there. For that the base feature becomes the folder's first, where that changes no body
+    /// and every saved body is still found with its Remove feature ([`find_kept`]): one found without
+    /// it would be deleted by `timeline.use_rebuilt` as no longer built, its rebuilt body still hidden.
     fn hide_rebuilt(&mut self, built: Vec<(u64, String)>) {
         if built.is_empty() {
             return;
         }
+        let pairs = |doc: &Document| -> Vec<(u64, u64)> { find_kept(doc, true).iter().filter_map(|k| Some((k.base, k.remove?))).collect() };
         let mut doc = (*self.doc).clone();
         for (base, name) in built {
             let first = self.first_in_folder(&doc, base, &name);
             remove_rebuilt(&mut doc, base, &name);
             if let Some((mut first, folder)) = first {
                 remove_rebuilt(&mut first, base, &name);
-                if self.builds_the_same(&doc, &first, &folder) {
+                // The same feature in both, so with the same id.
+                let found = pairs(&first);
+                if pairs(&doc).iter().all(|pair| found.contains(pair)) && self.builds_the_same(&doc, &first, &folder) {
                     doc = first;
                 }
             }
