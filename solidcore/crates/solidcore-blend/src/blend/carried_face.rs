@@ -29,9 +29,10 @@ use crate::prism::profile::{Loop2, Region2, Seg2};
 use crate::prism::section::plane_section_regions;
 use crate::query::api_queries::{face_get_boundary_loops, face_internal_point};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::surface::implicit::Implicit;
+use crate::surface::recognise::analytic_of;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::faces as faces_of;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2::outer_faceuse;
@@ -624,25 +625,32 @@ pub fn bore_span(steep: f64, width: f64, room: f64) -> [f64; 2] {
 /// a flatter one runs along under the face rather than into it.
 const LEAST_STEEP: f64 = 0.1;
 
-/// The point and the unit direction of the axis, and the radius, of a face that is a cylinder.
-fn cylinder(b: &Brep, face: FaceId) -> Result<Option<(Point3, Vec3, f64)>> {
+/// The point and the unit direction of the axis, and the radius, of a face that is a cylinder, also
+/// one written as a spline (a hole's wall can come out of a boolean so), where that is proved.
+///
+/// # Errors
+/// A cancellation; any other failure to tell leaves the face as no cylinder.
+fn cylinder(k: &Kernel, b: &Brep, face: FaceId) -> Result<Option<(Point3, Vec3, f64)>> {
     let Some(surface) = b.face(face)?.surface.as_ref() else {
         return Ok(None);
     };
-    let SurfaceKind::Cone(cone) = surface.kind() else {
+    let known = match analytic_of(k, surface, 0.0) {
+        Ok(known) => known,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => None,
+    };
+    let Some(Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    }) = known.map(|r| r.implicit)
+    else {
         return Ok(None);
     };
-    if !cone.is_cylinder() {
-        return Ok(None);
-    }
-    let place = cone.rev().position();
-    let radius = cone.radius(0.0);
-    let axis = place.z_axis();
     let len = axis.length();
-    Ok(
-        (len > 0.0 && len.is_finite() && radius > 0.0 && radius.is_finite())
-            .then(|| (place.origin(), axis * (1.0 / len), radius)),
-    )
+    let sound = len > 0.0 && len.is_finite() && radius > 0.0 && radius.is_finite();
+    Ok((tan_angle == 0.0 && sound).then(|| (origin, axis * (1.0 / len), radius)))
 }
 
 /// The unit directions of a frame square to the way `d` of a hole in the face of `c`.
@@ -660,9 +668,13 @@ fn across_way(c: &CarriedFace, d: Vec3) -> Option<(Vec3, Vec3)> {
     })
 }
 
-/// How far aside, over the way it runs, a hole may move and still run square to the face.
+/// How far aside, over the way it runs, a hole may move and still run square to the face, and two
+/// walls may part and still run one way: more than the axis read off a spline is out by.
+const ONE_WAY: f64 = 1e-7;
+
+/// Whether a hole that runs along `d` runs square to the face of normal `up`.
 fn is_square(d: Vec3, up: Vec3) -> bool {
-    d.cross(up).length() <= SQUARE
+    d.cross(up).length() <= ONE_WAY
 }
 
 /// A [`Bore`] along `d` of the outline `segs` in the frame (`origin`, `x`, `y`), its mouth reaching
@@ -718,7 +730,7 @@ fn hole_way(
         let (Some(wall), None) = (walls.next(), walls.next()) else {
             return Ok(None);
         };
-        let axis = cylinder(b, wall)?;
+        let axis = cylinder(k, b, wall)?;
         if axis.is_none() {
             let Some(n) = plane_normal(k, b, wall, tol)? else {
                 return Ok(None);
@@ -738,8 +750,8 @@ fn hole_way(
         return Ok(None);
     };
     let d = if way.dot(up) < 0.0 { -way } else { way };
-    let along = |axis: Vec3| axis.cross(d).length() <= SQUARE;
-    if !(flat.iter().all(|n| n.dot(d).abs() <= SQUARE)
+    let along = |axis: Vec3| axis.cross(d).length() <= ONE_WAY;
+    if !(flat.iter().all(|n| n.dot(d).abs() <= ONE_WAY)
         && round.iter().flatten().all(|&(_, axis, _)| along(axis)))
     {
         return Ok(None);
@@ -847,6 +859,7 @@ fn turned_about(center: Point2, points: &[Point2]) -> f64 {
 /// face, is cut by: the cylinder of the body that every point of the section lies on, and the way
 /// out of the face it runs. `None` where no cylinder holds them.
 fn round_bore(
+    k: &Kernel,
     b: &Brep,
     c: &CarriedFace,
     hole: &Loop2,
@@ -861,7 +874,7 @@ fn round_bore(
         .map(|p| c.origin - up * depth + c.along * p.x + c.across * p.y)
         .collect();
     for face in faces_of(b, None)? {
-        let Some((on, axis, radius)) = cylinder(b, face)? else {
+        let Some((on, axis, radius)) = cylinder(k, b, face)? else {
             continue;
         };
         let off = |p: &Vec3| ((*p - on).cross(axis).length() - radius).abs();
@@ -1084,7 +1097,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     let square = |hole: &Loop2| half.iter().any(|o| still(hole, o));
     for hole in deep {
         if let Some(foot) = foot_of(&hole) {
-            let way = round_bore(b, c, &hole, depth, tol)?;
+            let way = round_bore(k, b, c, &hole, depth, tol)?;
             let is_slanted = match way {
                 Some((d, _)) => !is_square(d, up),
                 None => !square(&hole),
