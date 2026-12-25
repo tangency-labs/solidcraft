@@ -730,3 +730,44 @@ fn a_cut_leaves_out_a_circle_deleted_from_its_sketch() {
     let error = error.unwrap_or_default();
     assert!(error.contains("no profile of S2 is bounded by exactly the curves [\"c1\"]"), "{error}");
 }
+
+/// #35262: an extrude stored with `whole_boundaries` keeps its body and emits a profile fallback
+/// warning when a sketch edit adds a corner line and trims two sides of the loop, matching
+/// `ProfileSel::Curves` instead of failing with "unknown complete source profile".
+#[test]
+fn whole_boundaries_extrude_follows_sketch_trim_with_warning() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sketch1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 10, "name": "E1", "body_name": "A"}));
+    run(
+        &mut s,
+        "timeline.edit",
+        json!({
+            "feature": "E1",
+            "set": {
+                "profiles": {
+                    "type": "whole_boundaries",
+                    "profiles": [{"outer": ["l1", "l2", "l3", "l4"], "holes": []}]
+                }
+            }
+        }),
+    );
+    assert_eq!(result(&s, "E1"), (None, None));
+    assert!((volume(&s) - 60_000.0).abs() < 1.0, "initial volume: {}", volume(&s));
+
+    // Add diagonal corner line and trim the two corner stubs.
+    run(&mut s, "sketch.edit", json!({"sketch": "Sketch1"}));
+    run(&mut s, "sketch.line", json!({"points": [[70, 0], [100, 30]]}));
+    run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [90, 0]}));
+    run(&mut s, "sketch.trim", json!({"curve": "l2", "at": [100, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let (error, warning) = result(&s, "E1");
+    assert_eq!(error, None, "E1 must keep body A after sketch trim");
+    let warning = warning.unwrap_or_default();
+    assert!(warning.contains("shares 4 of its 4 curves"), "expected fallback warning: {warning}");
+    // (100*60 - 0.5*30*30) * 10 = 55_500 mm^3
+    assert!((volume(&s) - 55_500.0).abs() < 1.0, "trimmed volume: {}", volume(&s));
+}

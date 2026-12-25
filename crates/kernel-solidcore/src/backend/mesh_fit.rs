@@ -5,7 +5,9 @@ use solidcore_ops::Error;
 use solidcore_ops::mesh_fit;
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::MeshFit;
-use solidcraft_kernel_api::mesh_fit::{MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, ReconstructionKind};
+use solidcraft_kernel_api::mesh_fit::{
+    ConvertedMesh, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps, ReconstructionKind, SourceMesh,
+};
 
 use super::Solidcore;
 
@@ -20,14 +22,47 @@ fn failed(error: Error) -> MeshFitError {
     }
 }
 
+/// kernel-api's choice for parts that run through each other as solidcore's.
+fn shared(overlaps: Overlaps) -> mesh_fit::Overlaps {
+    match overlaps {
+        Overlaps::Unite => mesh_fit::Overlaps::Unite,
+        Overlaps::Keep => mesh_fit::Overlaps::Keep,
+    }
+}
+
+/// solidcore's fitted mesh as kernel-api's.
+fn fitted(solid: mesh_fit::MeshReconstruction) -> MeshReconstruction {
+    let kind = match solid.kind {
+        mesh_fit::ReconstructionKind::Analytic => ReconstructionKind::Analytic,
+        mesh_fit::ReconstructionKind::Faceted => ReconstructionKind::Faceted,
+    };
+    MeshReconstruction { body: solid.body, kind, overlapping: solid.overlapping }
+}
+
 impl MeshFit for Solidcore {
-    fn reconstruct_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshReconstruction, MeshFitError> {
-        let fitted = mesh_fit::reconstruct_mesh(positions, triangles, tolerance).map_err(failed)?;
-        let kind = match fitted.kind {
-            mesh_fit::ReconstructionKind::Analytic => ReconstructionKind::Analytic,
-            mesh_fit::ReconstructionKind::Faceted => ReconstructionKind::Faceted,
+    fn reconstruct_mesh(
+        &self,
+        positions: &[Vec3],
+        triangles: &[[u32; 3]],
+        tolerance: f64,
+        overlaps: Overlaps,
+    ) -> Result<MeshReconstruction, MeshFitError> {
+        mesh_fit::reconstruct_mesh_with(positions, triangles, tolerance, shared(overlaps)).map(fitted).map_err(failed)
+    }
+
+    fn reconstruct_repaired_mesh(
+        &self,
+        repaired: SourceMesh<'_>,
+        given: SourceMesh<'_>,
+        tolerance: f64,
+        overlaps: Overlaps,
+    ) -> Result<(MeshReconstruction, ConvertedMesh), MeshFitError> {
+        let (solid, converted) = mesh_fit::reconstruct_repaired_mesh_with(repaired, given, tolerance, shared(overlaps)).map_err(failed)?;
+        let converted = match converted {
+            mesh_fit::ConvertedMesh::Repaired => ConvertedMesh::Repaired,
+            mesh_fit::ConvertedMesh::Given => ConvertedMesh::Given,
         };
-        Ok(MeshReconstruction { body: fitted.body, kind, overlapping: fitted.overlapping })
+        Ok((fitted(solid), converted))
     }
 
     fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<MeshRepair, MeshFitError> {
