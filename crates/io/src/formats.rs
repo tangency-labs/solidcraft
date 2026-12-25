@@ -219,8 +219,11 @@ const SPLIT_STRUCTURE: OptionSpec = OptionSpec { param: "structure", label: "Kee
 
 const BREP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES];
 
+/// The file's semantic PMI (datums and geometric tolerances) as model annotations.
+const STEP_PMI: OptionSpec = OptionSpec { param: "pmi", label: "Include GD&T and dimensions", kind: OptionKind::Bool { default: false } };
+
 /// STEP Open / Insert options, including split-to-files (IGES, FreeCAD and Rhino stay on [`BREP_IMPORT`]).
-const STEP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, SPLIT_TO_FILES, SPLIT_FOLDER, SPLIT_STRUCTURE];
+const STEP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, STEP_PMI, SPLIT_TO_FILES, SPLIT_FOLDER, SPLIT_STRUCTURE];
 
 /// What a FreeCAD file brings: its feature history rebuilt as features (sketches, Pad, Pocket,
 /// Revolution, Groove, Fillet, Chamfer, primitives), or only its solids (see `doc.open`).
@@ -258,6 +261,11 @@ const KICAD_IMPORT: &[OptionSpec] = &[
             choices: &[("none", "None"), ("mounting", "Mounting holes"), ("pads", "Mounting and pad holes"), ("all", "All, with vias")],
             default: 1,
         },
+    },
+    OptionSpec {
+        param: "stackup",
+        label: "Stackup dimensions",
+        kind: OptionKind::Choice { choices: &[("off", "General thickness"), ("exact", "Exact stackup")], default: 0 },
     },
     OptionSpec { param: "color", label: "Board color", kind: OptionKind::Color { default: [13, 84, 46] } },
     OptionSpec {
@@ -306,7 +314,19 @@ const URDF_OPTIONS: &[OptionSpec] = &[
 
 const SDF_OPTIONS: &[OptionSpec] = &[
     OptionSpec { param: "static", label: "Static model", kind: OptionKind::Bool { default: true } },
-    OptionSpec { param: "model_uris", label: "Name files as model://", kind: OptionKind::Bool { default: false } },
+    OptionSpec {
+        param: "mesh_uris",
+        label: "Mesh paths",
+        kind: OptionKind::Choice {
+            choices: &[
+                ("relative", "Relative to model.sdf"),
+                ("model", "model:// (Gazebo)"),
+                ("file", "file:// (RViz)"),
+                ("both", "model:// and file://"),
+            ],
+            default: 0,
+        },
+    },
 ];
 
 const VIEW_DXF_OPTIONS: &[OptionSpec] = &[

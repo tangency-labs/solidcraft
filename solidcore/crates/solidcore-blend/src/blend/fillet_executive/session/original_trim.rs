@@ -8,6 +8,7 @@ use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_geom::p6::{
     TrimOriginalBody, TrimOriginalSurfacesEnv, TrimOriginalSurfacesMarks,
 };
+use crate::blend::fillet_solver::p5::edge_bounds_material;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::context::{MarkLock, MarkType, ALL_MARKS};
@@ -301,6 +302,7 @@ impl FilletSession<'_> {
         output: &mut OriginalSurfaceDeletion,
     ) -> Result<()> {
         self.mark_multi_face_trim_edges(k, locks, serial)?;
+        self.mark_foot_trim_edges(k, locks, serial)?;
         let mut selection = OriginalSurfaceSelection::default();
         let selected = self.executive.select_original_surfaces(
             k,
@@ -348,6 +350,18 @@ impl FilletSession<'_> {
                 }
             }
         }
+        if self.takes_the_whole_body(&output.deleted)? {
+            self.executive.error.note_error(
+                FilletErrorType::BadMerge,
+                Some(
+                    "Fillet Error: the faces a fillet's rails enclose on the body are every face of it (the trim leaks)",
+                ),
+            );
+            return Err(SolidError::blend(
+                OP_TRIM_LEAK,
+                BlendFailure::TrimLoopDoesNotSeparate,
+            ));
+        }
         self.executive.delete_original_surface_faces(
             k,
             &mut DeleteAccess(&mut self.objects),
@@ -355,6 +369,51 @@ impl FilletSession<'_> {
             &output.kept,
             &mut output.deleted,
         )
+    }
+
+    /// Whether `deleted` holds every face of a surface body, faces no rail rolls on among
+    /// them. A blend takes off only what lies past its rails, so such a selection has walked
+    /// round the end of a rail: on a sheet's round that cuts into a hole, through the hole's
+    /// wall and out by its far rim (#37602). Blends wide enough to use up every face they
+    /// roll on, with no other face in the body, are not caught.
+    ///
+    /// A solid is not asked: a round can rightly use up all of it, with a small blind hole
+    /// that lies wholly in what comes off (a bar's two rims rounded to a ball).
+    fn takes_the_whole_body(&self, deleted: &[FilletObject]) -> Result<bool> {
+        let faces = p1::faces(self.objects.target, None)?;
+        let all_go = faces.iter().all(|&face| {
+            deleted.contains(&FilletObject::Topology(
+                FilletBody::Target,
+                EntityRef::Face(face),
+            ))
+        });
+        if !all_go {
+            return Ok(false);
+        }
+        for edge in p1::edges(self.objects.target, None)? {
+            if edge_bounds_material(self.objects.target, edge)? {
+                return Ok(false);
+            }
+        }
+        let mut rolled_on = Vec::new();
+        for &solver in &self.executive.solvers {
+            let FilletObject::Solver(id) = solver else {
+                return Err(invalid("trim solver is not an actual solver"));
+            };
+            for geom in self.objects.solver(id)?.base().fillet_geoms() {
+                let geom = self.objects.pseudo.geom(geom)?;
+                let rails = (0..2)
+                    .filter_map(|side| geom.rail(side))
+                    .chain(geom.other_rails1.iter().copied())
+                    .chain(geom.other_rails2.iter().copied());
+                for rail in rails {
+                    let rail = self.objects.pseudo.fillet_edge(rail)?;
+                    rolled_on.extend(rail.original_face());
+                    rolled_on.extend_from_slice(rail.split_faces());
+                }
+            }
+        }
+        Ok(faces.iter().any(|face| !rolled_on.contains(face)))
     }
 
     /// `DoSurfaceFilleting`'s trimming (`SmFilletExecutive.cpp` 3875-3960): under the
@@ -460,6 +519,47 @@ impl FilletSession<'_> {
         for edge in p1::edges(self.objects.target, None)? {
             if crate::topology::edge::faces(self.objects.target, edge, None)?.len() > 2 {
                 marks.mark(k, TrimOriginalBody::Target, Entity::Edge(edge), mark);
+            }
+        }
+        Ok(())
+    }
+
+    /// Not upstream (#33644): where an end face stops at a vertex W of the body and the round
+    /// meets the face beyond the rail's from there to the rail's end R
+    /// ([`FilletCorner::foot_ends`]), the body's edge from W to R bounds what the blend takes
+    /// off, so it is marked with the common edges. The blend's edge there bounds the round alone
+    /// and is joined to this one only by the last stitch, so the two are no mates yet: unmarked,
+    /// the trim went across it into the face beyond and from there round the whole body.
+    ///
+    /// It is the edge at W whose other end lies at R within the tolerances of that vertex and
+    /// the edge. Where the body has none, nothing is marked, and the trim says so as before.
+    ///
+    /// [`FilletCorner::foot_ends`]: crate::blend::fillet_corner::p3::FilletCorner
+    fn mark_foot_trim_edges(&mut self, k: &Kernel, locks: &[MarkLock], serial: u64) -> Result<()> {
+        let mark = locks
+            .first()
+            .ok_or_else(|| invalid("no mark lock for the trim"))?
+            .mark_type();
+        let mut marks = TrimMarks {
+            records: &mut self.objects.notification_records,
+            fillet_serial: serial,
+            target_serial: self.objects.target_serial,
+        };
+        let target: &crate::topology::Brep = self.objects.target;
+        for &(far, rail_end) in self.objects.corners.iter().flat_map(|c| &c.foot_ends) {
+            if target.vertex(far).is_err() {
+                continue;
+            }
+            for edge in crate::topology::vertex::edges(target, far, None)? {
+                let Some(other) = crate::topology::edge::other_vertex(target, edge, Some(far))?
+                else {
+                    continue;
+                };
+                let reach = target.vertex(other)?.tolerance + target.edge(edge)?.tolerance;
+                let point = crate::topology::vertex::point(target, other)?;
+                if other != far && point.distance(rail_end) <= reach {
+                    marks.mark(k, TrimOriginalBody::Target, Entity::Edge(edge), mark);
+                }
             }
         }
         Ok(())
