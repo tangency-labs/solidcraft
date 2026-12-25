@@ -57,8 +57,8 @@
 //! **Ellipses.** A full ellipse is paired as any smooth section is. In a loft of an outline of
 //! corners and an ellipse alone, in parallel planes and without rails, the walls are judged as a
 //! circle's are: where they fold or two of them are proved to cross, and no connector is given, the
-//! pairing by the outline's hull is taken if its walls are proved apart ([`ellipse`]), and
-//! otherwise the loft is refused.
+//! pairing by the outline's hull is taken if its walls are proved apart ([`ellipse`]). Otherwise
+//! the pairing stays, as for a circle.
 //!
 //! **Runs of one curve.** A loft's result depends on the curves as they were drawn, not on how a
 //! curve is stored: the segments of one drawn curve (a spline's spans) are one curve for the
@@ -4555,12 +4555,14 @@ fn match_runs(
                     .map(|d| ew.frame.undir(ow.frame.dir(d)));
                 Some(on.matched(&o.1, axes, &e.1, &joins))
             };
-            let found = if folds::walls_fold(&first.1, &pa, &second.1, &pb, &joins) {
-                crossing::Walls::Cross
-            } else {
-                crosses().unwrap_or(crossing::Walls::Unsure)
+            let folded = folds::walls_fold(&first.1, &pa, &second.1, &pb, &joins);
+            let crossed = || {
+                matches!(
+                    crosses(),
+                    Some(crossing::Walls::Cross | crossing::Walls::Near)
+                )
             };
-            if matches!(found, crossing::Walls::Cross | crossing::Walls::Near) {
+            if folded || crossed() {
                 // The pairing by the hull, made as connectors make one. (With connectors given,
                 // theirs is the pairing asked for.)
                 let by_hull = || -> Option<LoftMatch> {
@@ -4593,7 +4595,7 @@ fn match_runs(
                 if let Some(m) = by_hull() {
                     return Ok(m);
                 }
-                if found == crossing::Walls::Cross {
+                if folded {
                     return Err(SolidError::sweep(
                         OP,
                         SweepFailure::LoftWallsFold {
@@ -6232,12 +6234,12 @@ mod tests {
         sound(&m.sections);
     }
 
-    /// A T-slot's walls to an ellipse cross however it is paired: refused, where it was built. A
-    /// rectangle to a long ellipse, whose walls stay apart, keeps the pairing it had: its corners
-    /// at their shares of the length round from the first, 40 : 10 : 40 : 10, so opposite corners
-    /// run to opposite points.
+    /// A T-slot's walls to an ellipse cross however it is paired: it is made as it was (no wall
+    /// folds), its corners on the ellipse at their shares of the 172 round it. A rectangle to a long
+    /// ellipse, whose walls stay apart, keeps the pairing it had: its corners at their shares of the
+    /// length round from the first, 40 : 10 : 40 : 10, so opposite corners run to opposite points.
     #[test]
-    fn an_ellipse_refuses_a_t_slot_and_keeps_a_rectangle() {
+    fn a_t_slot_and_a_rectangle_keep_their_pairing_with_an_ellipse() {
         let round = ellipse_quarters(p(20.0, 9.0), p(12.0, 0.0), p(0.0, 5.0));
         let t_slot = poly(&[
             (0.0, 0.0),
@@ -6256,10 +6258,20 @@ mod tests {
         let of_one = vec![true; 4];
         let given = [at(0.0, t_slot), at(40.0, round.clone())];
         let joins = [vec![false; 12], of_one.clone()];
-        let said = match_loft_section_runs(&given, &joins, &[], &[], 100)
-            .unwrap_err()
-            .to_string();
-        assert!(said.contains("fold through themselves"), "{said}");
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 100).unwrap();
+        sound(&m.sections);
+        // The ellipse's length from the first corner's point to another's, as a share of all.
+        let vertex = |q: (f64, f64)| starts(&m.sections[0]).iter().position(|v| near(*v, q));
+        let first = vertex((0.0, 0.0)).unwrap();
+        let cut = &m.sections[1].segs;
+        let whole: f64 = cut.iter().map(length).sum();
+        for (q, share) in [((40.0, 0.0), 40.0 / 172.0), ((0.0, 20.0), 152.0 / 172.0)] {
+            let count = (vertex(q).unwrap() + cut.len() - first) % cut.len();
+            let to: f64 = (0..count)
+                .map(|k| length(&cut[(first + k) % cut.len()]))
+                .sum();
+            assert!((to / whole - share).abs() < 1e-6, "{q:?}: {}", to / whole);
+        }
         let rectangle = poly(&[(0.0, 4.0), (40.0, 4.0), (40.0, 14.0), (0.0, 14.0)]);
         let given = [at(0.0, rectangle), at(40.0, round)];
         let joins = [vec![false; 4], of_one];
