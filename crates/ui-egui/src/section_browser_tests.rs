@@ -401,6 +401,38 @@ fn a_click_picks_what_the_show_choice_shows() {
     assert!(labels.iter().any(|l| l == "Section View") && !labels.contains(&off), "the front face: {labels:?}");
 }
 
+/// While only the cut faces show, the hidden body does not come back in lines and faces because
+/// its row is hovered, or because it or an edge of it is selected (#40154).
+#[test]
+fn a_hidden_model_is_not_lit_beside_its_cut_face() {
+    use solidcraft_engine::Sel;
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}})).unwrap();
+    let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    let edge = Sel::Edge { body: body.clone(), index: 0, point: h.app.session.world_state().unwrap().bodies[0].mesh().edges[0][0] };
+    let lit = |h: &Harness| {
+        let sc = crate::viewport::build_highlight(&h.app);
+        let drawn = [&sc.tris, &sc.open_tris, &sc.glass, &sc.lines, &sc.hidden, &sc.overlay, &sc.hover_faces].map(|x| x.len());
+        (drawn, [sc.hover_blocks.len(), sc.selected_blocks.len(), sc.hover_instanced.len(), sc.selected_instanced.len(), sc.lit_edges.len()])
+    };
+    let feedback = |h: &mut Harness, show: &str| {
+        h.app.run("inspect.section", json!({"show_as": show})).unwrap();
+        h.app.session.selection.clear();
+        h.app.viewport.hover_bodies.clear();
+        let nothing = lit(h);
+        h.app.viewport.hover_bodies = vec![body.clone()];
+        let mut found = vec![lit(h) != nothing];
+        h.app.viewport.hover_bodies.clear();
+        for sel in [Sel::Body { name: body.clone() }, edge.clone()] {
+            h.app.session.selection = vec![sel];
+            found.push(lit(h) != nothing);
+        }
+        found
+    };
+    assert_eq!(feedback(&mut h, "model"), [true; 3]);
+    assert_eq!(feedback(&mut h, "face"), [false; 3]);
+}
+
 /// One section per dialog: Save keeps a new one beside the sections on show, as a saved section
 /// of the design; Done throws it away. Save waits for a plane (#2410).
 #[test]

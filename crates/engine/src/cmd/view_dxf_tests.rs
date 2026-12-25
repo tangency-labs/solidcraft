@@ -1043,6 +1043,15 @@ fn view_dxf_exports_the_view_as_the_section_cuts_it() {
     let cut = export(&mut s, top, "omit");
     assert!((width(&cut) - 20.).abs() < 1e-3, "{}", width(&cut));
     assert!((width(&run(&mut s, CMD, json!({"camera":top,"section":[]}))) - 40.).abs() < 1e-3);
+    // What the section shows of the model goes for the export too (#40154): the outlines lie on
+    // the whole model, and the cut face alone is the sliver at the plane. A slice leaves its slab.
+    for (show, left) in [("outline", 40.), ("face", crate::SLICE_MIN_MM), ("model", 20.)] {
+        run(&mut s, "inspect.section", json!({"show_as":show}));
+        let v = export(&mut s, top, "omit");
+        assert!((width(&v) - left).abs() < 1e-3, "{show}: {}", width(&v));
+    }
+    run(&mut s, "inspect.section", json!({"plane":"YZ","at":20,"slice":10}));
+    assert!((width(&export(&mut s, top, "omit")) - 10.).abs() < 1e-3);
     run(&mut s, "inspect.section", json!({"clear":true}));
     // Cut across y at 12, the side toward -y left out: from above, 40 by 18 of the plate is left.
     let height = |v: &Value| {

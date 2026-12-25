@@ -11752,6 +11752,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let previewing_joint = app.preview.active && !app.preview.rolled_back && app.preview.interaction.is_some();
     // While a section shows only its cut faces, no body is there to light.
     let model_hidden = section_show::faces_only(app);
+    let body_there = |name: &str| !model_hidden && body_shown(app, name);
     let replaced =
         |name: &str| model_hidden || moving(name) || (!previewing_joint && effective_replaced.contains(name) && carry_name(name).is_none());
     // A moved body the preview draws as a layer moved on the GPU is drawn by that layer, in its
@@ -12058,7 +12059,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // A face a refused-faces list rings is tinted through the body (below), not over it as well.
     let listed = app.preview.refused.is_some() && app.ui.visual_style != 2;
     for (body, face, from_list) in &app.viewport.refused_ring {
-        let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) else { continue };
+        let Some(b) = st.body(body).filter(|_| body_there(body)) else { continue };
         ring(&mut sc, &shown(b), &drawn_mesh(app, b), *face, t.error, 1.0, 3.0, !(listed && *from_list));
     }
     // The member ends an open Endplate Connector editor would fit: the same ring in the
@@ -12066,7 +12067,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // design: on a body the preview stands in for (its member's other end has a plate now) the
     // face is found again by its point, on the body as the model has it.
     for (body, face, at) in crate::dialogs_end_plate::lit_ends(app) {
-        let Some(b) = st.body(&body).filter(|_| crate::viewport::body_shown(app, &body)) else { continue };
+        let Some(b) = st.body(&body).filter(|_| body_there(&body)) else { continue };
         let face = if app.preview.effective_replaced().contains(&body) {
             (0..b.body.face_count()).find(|i| {
                 b.body
@@ -12095,7 +12096,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // whose only edges are its end circles (seen edge-on from some views), still reads as one.
     // Only for that list's rings (Repair Part's ring is as it was), and not in wireframe.
     for (body, face, _) in app.viewport.refused_ring.iter().filter(|(_, _, from_list)| listed && *from_list) {
-        if let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) {
+        if let Some(b) = st.body(body).filter(|_| body_there(body)) {
             let fill = sc.color(c4(t.error.gamma_multiply(0.35)));
             mesh_faces(&shown(b), |index| index as usize == *face, |p, n| sc.xray_tri(p, n, fill));
         }
@@ -12107,7 +12108,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         for item in &input.items {
             if let Sel::Face { body, index, .. } = item
                 && through_face != Some((body.as_str(), *index))
-                && body_shown(app, body)
+                && body_there(body)
             {
                 faces.entry(body).or_default().insert(*index);
             }
@@ -12212,7 +12213,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let k = (strength * 2.25).min(1.0);
         let rim = Color32::from_rgb(blend(edge.r(), cap.r(), k), blend(edge.g(), cap.g(), k), blend(edge.b(), cap.b(), k));
         let outline = EdgeColours::new(&mut feedback, rim, rim);
-        for b in st.bodies.iter().filter(|b| crate::viewport::body_shown(app, &b.name) && !app.preview.effective_replaced().contains(&b.name)) {
+        for b in st.bodies.iter().filter(|b| body_there(&b.name) && !app.preview.effective_replaced().contains(&b.name)) {
             let Some(Ok(face)) = s.doc.print_face(&st, b) else { continue };
             let (r, g, bl) = body_rgb(app, &b.name);
             face_tris(&mut feedback, &shown(b), face.index, [mix(r, cap.r()), mix(g, cap.g()), mix(bl, cap.b()), 255], true);
@@ -12264,7 +12265,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 // A live preview stands in for the body: its old faces would fight with it.
                 // Lit, not flat: an imported mesh (STL, OBJ) is one face, and a flat fill would
                 // paint the whole part as a single silhouette.
-                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {
+                if let Some(b) = by_name.get(body).filter(|_| body_there(body) && !replaced(body)) {
                     if let Some(colour) = weld_colour(x) {
                         face_tris(&mut feedback, &shown(b), *index, c4(colour), true);
                         hidden_face_outline(&mut feedback, &drawn(b), *index, colour);
@@ -12327,7 +12328,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 // As a face: lit over a live preview, the old body fought with it in slivers. A body
                 // Move/Copy moves is outlined by its preview while one draws it.
                 if let Some(b) = by_name.get(name)
-                    && crate::viewport::body_shown(app, name)
+                    && body_there(name)
                     && !replaced(name)
                     && !(moved && effective_replaced.contains(name.as_str()))
                 {
@@ -12373,7 +12374,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             Sel::Edge { body, index, point } => {
                 if let Some(b) = by_name.get(body)
-                    && crate::viewport::body_shown(app, body)
+                    && body_there(body)
                     && !moving(body)
                 {
                     let m = drawn(b);
@@ -12470,7 +12471,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // selection on the body the preview stands in for, whose faces would fight with it), and after
     // the selection, so a whole selected body's fill doesn't cover it.
     for (body, index) in &kept_faces {
-        if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body)) {
+        if let Some(b) = by_name.get(body).filter(|_| body_there(body)) {
             face_tris(&mut feedback, &shown(b), *index, c4(t.sel_face_kept), true);
             hidden_face_outline(&mut feedback, &drawn(b), *index, t.sel_face_kept);
         }
@@ -12479,13 +12480,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     for (x, colour) in align_lit {
         match x {
             Sel::Face { body, index, .. } => {
-                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {
+                if let Some(b) = by_name.get(body).filter(|_| body_there(body) && !replaced(body)) {
                     face_tris(&mut feedback, &shown(b), *index, c4(*colour), true);
                     hidden_face_outline(&mut feedback, &drawn(b), *index, *colour);
                 }
             }
             Sel::Edge { body, index, point } => {
-                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !moving(body)) {
+                if let Some(b) = by_name.get(body).filter(|_| body_there(body) && !moving(body)) {
                     let m = drawn(b);
                     edge_normals_of(&m);
                     if let Some(e) = edge_of(&m, *index, *point) {
@@ -12631,7 +12632,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             selected_faces.entry(body.as_str()).or_default().insert(*index);
         }
     }
-    for b in st.bodies.iter().filter(|b| crate::viewport::body_shown(app, &b.name) || dragged.contains(&b.name)) {
+    for b in st.bodies.iter().filter(|b| body_there(&b.name) || !model_hidden && dragged.contains(&b.name)) {
         let hover_edge = brush_outline.filter(|(name, _)| *name == b.name).map_or(hover_edge, |(_, edge)| edge);
         // A body the preview stands in for is not lit, its old faces fighting with the preview,
         // but outlined by what the preview draws for it where it says (a combine's result, or a
@@ -12740,7 +12741,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let edge_width = crate::prefs::hover_edge_width(&app.preferences);
     for x in &hovered {
         if let Sel::Edge { body, index, .. } = x
-            && crate::viewport::body_shown(app, body)
+            && body_there(body)
             && !moving(body)
             && let Some(b) = st.body(body)
         {

@@ -196,12 +196,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
-/// The planes the view is cut with (#22913): `section`'s, else the session's Section Analysis.
+/// The planes the view is cut with (#22913): `section`'s, else the session's Section Analysis as
+/// it cuts the view on screen: a slice with both its walls, and not at all while it shows only
+/// outlines on the whole model (#40154).
 /// Each is turned to face the side that stays, which [`ModelBody::section`] keeps: what lies on a
 /// section plane's normal side is hidden, as in the viewport.
 fn section_planes(s: &Session, p: &Value) -> Result<Vec<Plane>> {
     let given: Vec<(Vec3, Vec3)> = match p.get("section") {
-        None => s.section.iter().map(|plane| (plane.origin, plane.normal)).collect(),
+        None => s.section_cuts().iter().map(|plane| (plane.origin, plane.normal)).collect(),
         Some(v) => {
             let planes: Vec<DxfSectionPlane> =
                 serde_json::from_value(v.clone()).map_err(|_| bad(CMD, "section must be a list of planes, each with an origin and a normal"))?;
