@@ -1903,7 +1903,8 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
             sharp: summary.sharp,
             gap: summary.gap,
             open: open.len(),
-            open_length_mm: open.iter().map(|piece| piece.length_mm).sum(),
+            // From 0: a sum of no floats is -0.
+            open_length_mm: open.iter().fold(0.0, |length, piece| length + piece.length_mm),
             skipped: summary.skipped,
             unmeasured: summary.unmeasured,
             orders: summary.orders(),
@@ -2831,9 +2832,10 @@ mod tests {
     fn sheet(s: &mut Session, name: &str, curve: (&str, Value), height: f64) {
         let sketch = format!("{name} path");
         s.execute("sketch.create", &json!({"plane": "XY", "name": sketch})).unwrap();
-        s.execute(curve.0, &curve.1).unwrap();
+        let drawn = s.execute(curve.0, &curve.1).unwrap();
         s.execute("sketch.finish", &json!({})).unwrap();
-        s.execute("surface.extrude", &json!({"sketch": sketch, "distance": height, "body_name": name})).unwrap();
+        let params = json!({"sketch": sketch, "curves": drawn["created"]["curves"], "distance": height, "body_name": name});
+        s.execute("surface.extrude", &params).unwrap();
     }
 
     fn line(from: [f64; 2], to: [f64; 2]) -> (&'static str, Value) {
@@ -2906,6 +2908,7 @@ mod tests {
                 assert_eq!((v["summary"]["smooth"].clone(), v["summary"]["open"].clone()), (json!(1), json!(1)), "{v}");
             } else {
                 assert!(open.is_empty(), "{v}");
+                assert_eq!(v["summary"]["open_length_mm"].to_string(), "0.0", "{v}");
             }
             // The worst spot is a point of the seam.
             let at: [f64; 3] = serde_json::from_value(seam["normal_angle_deg"]["at"].clone()).unwrap();
@@ -2957,7 +2960,7 @@ mod tests {
         assert_eq!((v["seams"].clone(), v["summary"]["open"].clone()), (json!([]), json!(1)), "{v}");
         assert!(near(v["summary"]["open_length_mm"].as_f64().unwrap(), 20.0, 1e-9), "{v}");
         assert_eq!((s.continuity.len(), s.continuity_open.len()), (0, 1), "shaded as open");
-        assert!(status(&mut s).iter().any(|item| item.id == crate::status_items::StatusId::Continuity), "an open piece alone is on show");
+        assert!(status(&mut s).iter().any(|item| item.command == "inspect.continuity"), "an open piece alone is on show");
         s.execute("inspect.continuity", &json!({"clear": true})).unwrap();
         assert!(!s.continuity_shown() && s.active_analysis().is_none());
     }
@@ -2990,7 +2993,7 @@ mod tests {
     #[test]
     fn continuity_between_joins_the_seams_shown_and_follows_both_bodies() {
         let mut s = side_and_top(line([20.0, 0.0], [32.0, 0.0]), 5.0);
-        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "origin": [0, 40, 0], "body_name": "Block"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [0, 40, 0], "body_name": "Block"})).unwrap();
         s.execute("inspect.continuity", &json!({"body": "Block"})).unwrap();
         for between in [["Side", "Top"], ["Top", "Side"]] {
             s.execute("inspect.continuity", &json!({"between": between, "add": true})).unwrap();

@@ -95,9 +95,10 @@ fn only_edges_light_up_under_the_tool() {
 fn sheet(h: &mut crate::scenario::Harness, name: &str, from: [f64; 2], to: [f64; 2], height: f64) {
     let sketch = format!("{name} path");
     h.app.run("sketch.create", json!({"plane": "XY", "name": sketch})).unwrap();
-    h.app.run("sketch.line", json!({"points": [from, to]})).unwrap();
+    let drawn = h.app.run("sketch.line", json!({"points": [from, to]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
-    h.app.run("surface.extrude", json!({"sketch": sketch, "distance": height, "body_name": name})).unwrap();
+    let params = json!({"sketch": sketch, "curves": drawn["created"]["curves"], "distance": height, "body_name": name});
+    h.app.run("surface.extrude", params).unwrap();
 }
 
 /// A click in the middle of what the Continuity tool's card published as `id`.

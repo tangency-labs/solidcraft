@@ -75,14 +75,14 @@ fn record_label(row: &ContinuityDetail) -> String {
 
 /// A row of the Continuity list: a seam, or a part of an edge with no partner.
 enum Record {
-    Seam(ContinuityDetail),
+    Seam(Box<ContinuityDetail>),
     Open(ContinuityOpenDetail),
 }
 
 impl Record {
     /// Everything shown: the seams, then the open pieces.
     fn all(app: &SolveApp) -> Vec<Record> {
-        let seams = app.session.continuity_details().into_iter().map(Record::Seam);
+        let seams = app.session.continuity_details().into_iter().map(|row| Record::Seam(Box::new(row)));
         seams.chain(app.session.continuity_open_details().into_iter().map(Record::Open)).collect()
     }
 
