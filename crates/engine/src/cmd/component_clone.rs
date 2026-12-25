@@ -288,6 +288,15 @@ impl SourceModel<'_> {
         Some(names)
     }
 
+    /// The pieces join `id` split off its targets, in the order its `split_names` name them.
+    fn split_off(&self, id: u64) -> Vec<String> {
+        match self {
+            SourceModel::Live(model) => model.result(id).map(|r| r.state.split_off(id).to_vec()),
+            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| r.split_bodies.clone()),
+        }
+        .unwrap_or_default()
+    }
+
     fn result_state(&self, id: u64) -> Option<std::sync::Arc<solidcraft_doc::ModelState>> {
         match self {
             SourceModel::Live(model) => model.result(id).map(|r| r.state.clone()),
@@ -1005,6 +1014,8 @@ fn build_to(
     let mut shown: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     // The material a cut that keeps what it removes kept, named apart from the bodies it makes.
     let mut kept: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    // The pieces a join split off, which count as made by the feature that made its target.
+    let mut split: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for f in &feats {
         // Its names as the material has them, and the names stored past them for more pieces.
         let made = origin.model.created_body_names(f.id, true).unwrap_or_default();
@@ -1023,6 +1034,13 @@ fn build_to(
                 shown.insert(f.id, created.clone());
             }
             outputs.insert(f.id, created);
+        }
+        let pieces = origin.model.split_off(f.id);
+        for name in &pieces {
+            bodies.entry(name.clone()).or_insert_with(|| unique(name, &mut used_bodies, origin.other_design));
+        }
+        if !pieces.is_empty() {
+            split.insert(f.id, pieces);
         }
         // Later features name a body as the model shows it. Where that differs from the stored name,
         // the stored name is only a label (the first body of another import may be called so).
@@ -1043,7 +1061,10 @@ fn build_to(
     let mut live_in_scratch: BTreeSet<String> = BTreeSet::new();
     let mut externally_removed: BTreeSet<String> = BTreeSet::new();
     let mut initial_entry_feature: BTreeMap<String, u64> = BTreeMap::new();
-    for body in state.bodies.iter().filter(|b| selected.contains(&source_body_comp(b)) && !owned_features.contains(&b.feature)) {
+    // A piece a copied join splits off a body from outside is made again by the join's copy.
+    let split_here: BTreeSet<&str> = split.values().flatten().map(String::as_str).collect();
+    let from_outside = |b: &solidcraft_doc::ModelBody| !owned_features.contains(&b.feature) && !split_here.contains(b.name.as_str());
+    for body in state.bodies.iter().filter(|b| selected.contains(&source_body_comp(b)) && from_outside(b)) {
         // An external transfer establishes the local baseline in this graph.
         // Freeze AFTER that boundary, then replay it as an identity ownership event.
         let entry = feats.iter().find(|f| is_external_entry(f, &selected, &body.name, origin, source));
@@ -1450,6 +1471,10 @@ fn build_to(
         // The copy's kept material takes the names the copied features after it use (#29393).
         if let Some(names) = kept.get(&old.id) {
             f.kept_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
+        }
+        // So do the pieces its join splits off.
+        if let Some(names) = split.get(&old.id) {
+            f.split_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
         }
         // The copy asks for its own bodies' names: asking for its source's, it took them from the
         // source wherever a configuration suppresses the source and not the copy.

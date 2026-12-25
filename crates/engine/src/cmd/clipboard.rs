@@ -447,6 +447,26 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 name
             })
             .collect();
+        // Nor are the pieces a join split off its targets among them: they count as made by the
+        // feature that made the target, and are named in the join's `split_names`.
+        let split_names: Vec<String> = s
+            .model
+            .result(f.id)
+            .map(|result| result.state.split_off(f.id).to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|shown| {
+                // A later join can split off the same piece again.
+                bodies
+                    .entry(shown)
+                    .or_insert_with_key(|shown| {
+                        let name = solidcraft_doc::copy_name(shown, |n| used.contains(n));
+                        used.insert(name.clone());
+                        name
+                    })
+                    .clone()
+            })
+            .collect();
         let outputs = if f.body_names.is_empty() { built.clone() } else { f.body_names.clone() };
         // A later feature names a body as the model shows it, and that is not always the name stored
         // on the feature: solids that share a label are stored as `X`, `X`, `X` and shown as `X`,
@@ -552,6 +572,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // design and Paste New keep them.
             nf.keep_removed = f.keep_removed;
             nf.kept_names = kept_names;
+            nf.split_names = split_names;
             nf.touching = f.touching;
             nf.suppressed = f.suppressed;
             for (old, new) in f.param_names.iter().zip(&nf.param_names).filter(|(old, new)| !old.is_empty() && !new.is_empty()) {

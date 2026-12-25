@@ -648,6 +648,9 @@ pub struct CopiedFeatureResult {
     pub created_bodies: Vec<String>,
     /// The material this cut kept of what it removed (`Feature::keep_removed`), by name.
     pub kept_bodies: Vec<String>,
+    /// The pieces this join split off its targets, by name (`ModelState::split_off`). Each counts
+    /// as made by the feature that made its target, so it is not in `created_bodies`.
+    pub split_bodies: Vec<String>,
     /// The single body changed by this feature on the full source model, if uniquely identified.
     pub edited_body: Option<String>,
     /// Slim state just after this feature, keeping only externally-transferred bodies needed when
@@ -838,6 +841,7 @@ impl CopiedModel {
                             has_error: r.error.is_some(),
                             created_bodies,
                             kept_bodies,
+                            split_bodies: r.state.split_off(f.id).to_vec(),
                             edited_body,
                             external_after,
                             external_before,
@@ -860,6 +864,7 @@ impl CopiedModel {
                             has_error: false,
                             created_bodies: Vec::new(),
                             kept_bodies: Vec::new(),
+                            split_bodies: Vec::new(),
                             edited_body: None,
                             external_after,
                             external_before,
@@ -894,6 +899,7 @@ impl CopiedModel {
                             has_error: r.error.is_some(),
                             created_bodies: Vec::new(),
                             kept_bodies: Vec::new(),
+                            split_bodies: Vec::new(),
                             edited_body: None,
                             external_after: None,
                             external_before,
