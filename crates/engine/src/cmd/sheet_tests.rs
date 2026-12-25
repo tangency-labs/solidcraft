@@ -3605,7 +3605,15 @@ fn a_flange_sketch_saved_by_0_71_0_is_saved_as_it_was_until_the_design_is_edited
     let finish = ("sketch.finish", json!({}));
     let suppress = |on: bool| ("timeline.suppress", json!({"feature": "K", "suppressed": on}));
     let ways = [
-        ("a dimension in the plate's sketch", vec![edit.clone(), ("sketch.dimension", json!({"entities": ["l1"], "value": 120})), finish.clone()]),
+        (
+            "a dimension in the plate's sketch",
+            vec![
+                edit.clone(),
+                ("sketch.delete", json!({"entities": ["k6"]})),
+                ("sketch.dimension", json!({"entities": ["l1"], "value": 120})),
+                finish.clone(),
+            ],
+        ),
         ("the length in the plate's sketch", vec![edit, length(120.0), finish]),
         ("rolled back", vec![("timeline.rollback", json!({"feature": "P"})), length(120.0), ("timeline.roll_to_end", json!({}))]),
         ("suppressed", vec![suppress(true), length(120.0), suppress(false)]),
