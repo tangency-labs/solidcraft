@@ -3533,6 +3533,23 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
     ));
 }
 
+/// Draft's Angle says that it adds to the slope a wall already has (#29743), and the command's own
+/// help says so in the same words. With Tangent on it does not, so there is no tip.
+#[test]
+fn drafts_angle_says_it_adds_to_the_walls_own_slope() {
+    let h = Harness::new();
+    let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
+    let fields = super::tool_definitions::fields(&mut d).unwrap();
+    let tip = fields.iter().find(|field| field.id == "angle").and_then(|field| field.help).unwrap();
+    assert_eq!(tip, "Added to the wall's own slope.");
+    let schema = solidcraft_engine::find_command("solid.draft").unwrap().contract.unwrap().input_schema().to_value();
+    assert!(schema["properties"]["angle"].to_string().contains(tip), "{schema}");
+    let Kind::Draft { tangent, .. } = &mut d.kind else { panic!("expected Draft") };
+    *tangent = true;
+    let fields = super::tool_definitions::fields(&mut d).unwrap();
+    assert_eq!(fields.iter().find(|field| field.id == "angle").unwrap().help, None);
+}
+
 #[test]
 fn tangent_draft_is_optional_in_preview_and_when_editing() {
     let mut h = Harness::new();
