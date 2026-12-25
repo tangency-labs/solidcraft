@@ -916,7 +916,8 @@ fn a_move_that_gives_back_one_piece_of_three_is_not_the_body() {
 
     let lost = |space: &solidcraft_geom::Aabb3, r: &Body| crate::swept_face::loses_a_piece(&b, &[top], Some(space), r).unwrap();
     let swept = solidcraft_geom::Aabb3 { min: Vec3::new(10.0, 10.0, 18.5), max: Vec3::new(22.0, 11.3, 28.5) };
-    let all = solidcraft_geom::Aabb3 { min: Vec3::ZERO, max: Vec3::new(40.0, 30.0, 32.5) };
+    // Clear of the slab all round: a face's box is a little larger than the face.
+    let all = solidcraft_geom::Aabb3 { min: Vec3::new(-1.0, -1.0, -1.0), max: Vec3::new(41.0, 31.0, 33.5) };
     assert!(lost(&swept, &alone) && !lost(&all, &alone) && !lost(&swept, &whole));
     let right = crate::offset_faces(&b, &[at], 10.0).unwrap();
     assert!((volume(&right) - was - 156.0).abs() < 1e-6 && !lost(&swept, &right));
