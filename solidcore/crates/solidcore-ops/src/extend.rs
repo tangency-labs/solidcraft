@@ -19,7 +19,7 @@
 //! A face on a surface that goes on past its trims (a plane: [`Surface::reaches_past_trims`])
 //! that is its surface's whole box grows its surface as any face does: the plane widened. Any
 //! other such face (one with holes, or trimmed within its plane, by however little: a STEP
-//! reader's box is a hair wider than the face, [`on_side`]), or one whose widening is
+//! reader's box is a hair wider than the face), or one whose widening is
 //! refused (but for a distance below the side's resolution, which no route extends), is
 //! extended by growing its trim within the surface instead, as the kernel's
 //! [`extend_trim`] makes it: the edge moved outward by the distance, its neighbours carried
