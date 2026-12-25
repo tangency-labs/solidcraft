@@ -1782,11 +1782,10 @@ fn a_foot_round_that_just_reaches_the_far_side_of_the_boss_beside_it_builds() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// Four square spherical caps joined at their sides. The valleys meet at one vertex.
-/// Each arm is split at a meridian, so all eight edge pieces are picked.
-#[test]
-fn a_round_builds_at_the_crossing_of_spherical_valleys() {
-    all_fixes();
+/// Four square spherical caps of R30 spheres centred 20 below their 20 x 20 squares, at
+/// (0, 0), (20, 0), (0, 20) and (20, 20), joined at their sides. The valleys run along
+/// x = 10 and y = 10 and meet at one vertex.
+fn four_spherical_caps() -> Body {
     let cap = |x, y| {
         let sphere = make_sphere([x, y, -20.0], 30.0).unwrap();
         let box_ = make_box([x - 10.0, y - 10.0, 0.0], [20.0; 3]).unwrap();
@@ -1803,23 +1802,35 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
         .unwrap()
         .unwrap();
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    body
+}
 
+/// The valley edges of [`four_spherical_caps`] picked at these stations: the x = 10 arm
+/// at y = -5, 5, 15 and 25, then the y = 10 arm at x = -5, 5, 15 and 25. Each arm is
+/// split at a meridian, so the eight stations are eight distinct edge pieces.
+fn valley_edges(body: &Body, x_arm: &[f64], y_arm: &[f64]) -> Vec<usize> {
     // At these stations, the perpendicular distance to either sphere centre is sqrt(125)
     // in the XY plane. The shared edge lies on the upper hemisphere of both spheres.
     let z = det::sqrt(30.0 * 30.0 - 125.0) - 20.0;
-    let mut edges = [
-        [10.0, -5.0, z],
-        [10.0, 5.0, z],
-        [10.0, 15.0, z],
-        [10.0, 25.0, z],
-        [-5.0, 10.0, z],
-        [5.0, 10.0, z],
-        [15.0, 10.0, z],
-        [25.0, 10.0, z],
-    ]
-    .map(|point| edge_at(&body, point));
+    let mut edges: Vec<usize> = x_arm
+        .iter()
+        .map(|&y| edge_at(body, [10.0, y, z]))
+        .chain(y_arm.iter().map(|&x| edge_at(body, [x, 10.0, z])))
+        .collect();
     edges.sort_unstable();
     assert!(edges.windows(2).all(|pair| pair[0] != pair[1]));
+    edges
+}
+
+const ARM: [f64; 4] = [-5.0, 5.0, 15.0, 25.0];
+
+/// Four square spherical caps joined at their sides. The valleys meet at one vertex.
+/// Each arm is split at a meridian, so all eight edge pieces are picked.
+#[test]
+fn a_round_builds_at_the_crossing_of_spherical_valleys() {
+    all_fixes();
+    let body = four_spherical_caps();
+    let edges = valley_edges(&body, &ARM, &ARM);
 
     let made = blend(&body, Blend::Round, &edges, &[1.0], &[], Corners::Filled)
         .unwrap_or_else(|error| panic!("{error:?}: {:?}", session::take_failure_detail()));
@@ -1854,6 +1865,77 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
         corner_faces += 1;
     }
     assert_eq!(corner_faces, 2);
+}
+
+/// The radii and picks of #33159 that #33593 left out, on the caps of
+/// [`a_round_builds_at_the_crossing_of_spherical_valleys`]: all eight pieces at r 0.5 and
+/// r 4 meet in one ball on the shared offset centre, the issue's partial pick builds (the
+/// whole x = 10 arm and the y = 10 arm's half at x < 10: five edges on the issue's design,
+/// six pieces here, where each arm is split at a meridian), and each arm alone builds, the
+/// two arms adding the same volume by symmetry.
+#[test]
+fn rounds_at_the_crossing_of_spherical_valleys_build_at_other_radii_and_picks() {
+    all_fixes();
+    let base = volume(&four_spherical_caps());
+    // The round fills the valley, so it adds volume. The arguments are stations on the arms.
+    let added = |x_arm: &[f64], y_arm: &[f64], r: f64| {
+        let body = four_spherical_caps();
+        let edges = valley_edges(&body, x_arm, y_arm);
+        let made = blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap_or_else(
+            |error| panic!("r {r}: {error:?}: {:?}", session::take_failure_detail()),
+        );
+        assert_eq!(made.dropped, vec![false; edges.len()], "r {r}");
+        assert_eq!(body.solid_count().unwrap(), 1, "r {r}");
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let grown = volume(&body) - base;
+        (body, grown)
+    };
+
+    let mut grown_by_radius = Vec::new();
+    for r in [0.5, 4.0] {
+        let (body, grown) = added(&ARM, &ARM, r);
+        assert!(grown > 0.0, "r {r}: {grown}");
+        // The four caps' R(30 + r) offsets meet above the crossing.
+        let centre = Vec3::new(
+            10.0,
+            10.0,
+            det::sqrt((30.0 + r) * (30.0 + r) - 200.0) - 20.0,
+        );
+        let brep = body.kernel();
+        let mut balls = 0;
+        for &face in brep.face_list() {
+            let surface = brep.face(face).unwrap().surface.as_ref().unwrap();
+            let Some(BlendRef::Corner { corner, .. }) = surface.procedural_blend() else {
+                continue;
+            };
+            let Some(patch) = corner.as_ball() else {
+                continue;
+            };
+            assert_eq!(patch.radius(), r);
+            let actual = patch.centre();
+            assert!((actual.x - centre.x).abs() < 1e-8, "r {r}: {actual:?}");
+            assert!((actual.y - centre.y).abs() < 1e-8, "r {r}: {actual:?}");
+            assert!((actual.z - centre.z).abs() < 1e-8, "r {r}: {actual:?}");
+            balls += 1;
+        }
+        assert_eq!(balls, 2, "r {r}");
+        grown_by_radius.push(grown);
+    }
+
+    let (_, x_arm_and_left_half) = added(&ARM, &ARM[..2], 1.0);
+    let (_, x_arm) = added(&ARM, &[], 1.0);
+    let (_, y_arm) = added(&[], &ARM, 1.0);
+    let (_, all) = added(&ARM, &ARM, 1.0);
+    assert!(rel(x_arm, y_arm) < 1e-9, "{x_arm} against {y_arm}");
+    assert!(
+        x_arm < x_arm_and_left_half && x_arm_and_left_half < all,
+        "{x_arm} < {x_arm_and_left_half} < {all}"
+    );
+    // A larger ball fills more of the valley.
+    assert!(
+        grown_by_radius[0] < all && all < grown_by_radius[1],
+        "{grown_by_radius:?} around {all}"
+    );
 }
 
 /// Two rounds that meet where the edge turns by a fraction of a degree, just where the flat top runs
@@ -2064,6 +2146,49 @@ fn near_ring_foot_and_bar_round_alone_keep_their_volumes() {
             let out = part.copy().unwrap();
             blend(&out, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
             assert!(rel(volume(&out), want) < 1e-7);
+        }
+    }
+}
+
+/// The ring's foot and the bar's edge again, with a 3 mm hole through the bar at (10, 4). A round
+/// of the edge wider than 2.5 runs across it, and the two were refused together (a contact line
+/// leaves the face it rolls on) where one after the other built. The hole takes pi*1.5^2*10, less
+/// what the round has already taken there: chord 2*sqrt(1.5^2-(y-4)^2) times the height
+/// r-sqrt(r^2-(r-y)^2) over y = 2.5..r.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn near_ring_foot_and_bar_round_across_a_hole_in_both_pick_orders() {
+    all_fixes();
+    let hole = built(|k| create_cylinder(k, Vec3::new(10.0, 4.0, -8.0), 1.5, 16.0));
+    let part = boolean(bar_with_near_ring_foot(), hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let a = (25.0_f64 * 25.0 - 25.0).sqrt() - 23.5;
+    let picks = [
+        edge_at(&part, [25.0, 0.0, 5.0]),
+        edge_at(&part, [56.0, a, 5.0]),
+    ];
+    for r in [2.4, 2.6, 3.0, 3.5] {
+        let (base, cove, removed) = near_ring_round_volumes(r);
+        // y = 2.5 + t^2 takes the square root's end out of the integral; Simpson's rule in t
+        let (n, end) = (4096, (r - 2.5).max(0.0).sqrt());
+        let step = end / f64::from(n);
+        let shared = |t: f64| {
+            let u = t * t;
+            let left = r - 2.5 - u;
+            4.0 * u * (3.0 - u).sqrt() * (r - (r * r - left * left).sqrt())
+        };
+        let inner: f64 = (1..n)
+            .map(|i| if i % 2 == 0 { 2.0 } else { 4.0 } * shared(f64::from(i) * step))
+            .sum();
+        let shared = (shared(0.0) + inner + shared(end)) * step / 3.0;
+        let want = base + cove - removed - std::f64::consts::PI * 22.5 + shared;
+        for edges in [picks, [picks[1], picks[0]]] {
+            let out = part.copy().unwrap();
+            blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            assert!(out.check(CheckLevel::All).unwrap().is_valid(), "r={r}");
+            let got = volume(&out);
+            assert!(rel(got, want) < 1e-7, "r={r}: {got} (want {want})");
         }
     }
 }
