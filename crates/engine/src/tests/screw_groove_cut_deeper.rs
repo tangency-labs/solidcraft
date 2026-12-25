@@ -85,7 +85,7 @@ fn cut_deeper_here(g: &Groove) -> Result<()> {
 /// The one that came back uncut and is cut right now.
 #[test]
 fn a_disc_along_a_groove_s_roof_never_leaves_it_uncut() {
-    for g in [Groove {
+    cuts_deeper(&Groove {
         angle: 60.0,
         ring: [2.627256331036781, 7.691342293051532, 3.5616657775709664],
         groove: [4.69, 1.2652446634292605, 0.4622739178567368],
@@ -95,9 +95,7 @@ fn a_disc_along_a_groove_s_roof_never_leaves_it_uncut() {
         dir: [-0.5896932880676813, -0.807627281614438],
         wall: Wall::Roof,
         over: 0.0,
-    }] {
-        cuts_deeper(&g);
-    }
+    });
 }
 
 /// Two whose cut misses the disc's whole wall, in 0.71.0 too: cut right, or refused with a message
