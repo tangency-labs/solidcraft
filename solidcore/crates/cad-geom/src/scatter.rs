@@ -86,6 +86,9 @@ fn erfc_approx(x: f64) -> f64 {
 }
 
 /// Standard normal probability `P(Z <= z)`, to within 7.5e-8. 0 for a NaN.
+///
+/// Kept for [`crate::tolerance_stack`], whose published replies hold this approximation to the last
+/// bit. Anything new takes [`crate::normal_tail`], which is accurate far out in the tails as well.
 #[must_use]
 pub fn normal_cdf(z: f64) -> f64 {
     if z.is_nan() {
