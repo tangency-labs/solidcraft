@@ -473,6 +473,45 @@ fn a_sketch_on_a_merged_side_no_line_runs_exactly_along_is_refused_unless_fixed(
     assert!(s.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.contains("no longer exists"))), "{:?}", s.model.results);
 }
 
+/// #35622: that side drawn as three lines, the right one exactly along it, the others 4e-8 mm off it where they meet at
+/// x = -15. A sketch on it is accepted, as before. Its left corner moves up by 3, which parts the side there and leaves
+/// two lines that meet a hair off straight, none exactly along what is left. A sketch picked on the left line goes with
+/// that line's piece. One picked on the right line is lost, as before, and so is one on the left line where a box or the
+/// mirrored copy runs on in the side: the line picked is not known there, and the sketch is not put on what is left.
+#[test]
+fn a_sketch_on_a_side_whose_lines_a_change_leaves_off_straight_is_not_put_on_another_piece() {
+    let on_the_box = ("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [45, -44, 0], "operation": "join"}));
+    let mirrored = ("solid.mirror", json!({"bodies": ["Body1"], "plane": {"origin": [-45, 0, 0], "normal": [1, 0, 0]}, "combine": true}));
+    for (joined, x, kept) in [(None, -30.0, true), (None, 30.0, false), (Some(on_the_box), -30.0, false), (Some(mirrored), -30.0, false)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let left = -43.99999996;
+        let outline = json!([[45, -44], [10, -44], [-15, left], [-45, -44], [-45, 24], [-15, 24], [10, 24], [45, 24]]);
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[10, -44], [10, 24]]}));
+        run(&mut s, "sketch.line", json!({"points": [[-15, left], [-15, 24]]}));
+        run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
+        if let Some((command, params)) = &joined {
+            run(&mut s, command, params.clone());
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"face": [x, -44, 3]}, "name": "T"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "T", "profiles": "all", "distance": 2, "operation": "new"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{joined:?}, picked at {x}: {:?}", s.model.results);
+        run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": "l3.end", "to": [-45, -41]}));
+        let lost = s.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.contains("history is not exact")));
+        assert_eq!(lost, !kept, "{joined:?}, picked at {x}: {:?}", s.model.results);
+        if kept {
+            let pin = run(&mut s, "inspect.measure", json!({}))["bodies"][1]["center_of_mass"].clone();
+            let (x, y) = (pin[0].as_f64().unwrap(), pin[1].as_f64().unwrap());
+            // One out from the line from (-15, -44) to (-45, -41): y + 44 = -(x + 15) / 10.
+            let out = -((y + 44.0) + (x + 15.0) / 10.0) / 1.01_f64.sqrt();
+            assert!((out - 1.0).abs() < 1e-6, "{pin}");
+        }
+    }
+}
+
 /// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 0, 3.8e-8 mm off straight. A slot
 /// from x = -22 to -18, 10 deep, splits that side, and then its right corner moves up by 3, which parts it at x = 0:
 /// `6 * (90 * 68 - 4 * 10 - 45 * 3 / 2)` = 36075. A pick left of the slot is on the second line only, and one between
