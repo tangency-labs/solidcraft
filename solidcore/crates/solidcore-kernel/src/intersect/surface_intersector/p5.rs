@@ -1029,6 +1029,14 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
             // Remove Last StartPoint from m_vStartPoint array
             self.base.start_points.pop();
 
+            // Not upstream (solidcraft#38717): beside a near touch, on curves already found
+            if self
+                .base
+                .starts_beside_found_node(k, start, &out.curves_3d)?
+            {
+                continue;
+            }
+
             // Trace an intersection curve onto m_vCurvePoints.
             let input_trace_direction = self.base.curve_trace_direction;
             self.base.boundary_start = Some(start);

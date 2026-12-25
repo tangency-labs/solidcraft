@@ -110,10 +110,10 @@ use crate::surface::surface::p2::{drop_vectors, TsectCurveType, B_SPLINE_SURFACE
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 
+use super::near_touch::{passing, Passing, NEAR_CONTACT_GAP};
 use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
-use super::tangent_tracer::CONTACT_GAP;
 
 const OP_CPV: &str = "intersect::surface_intersector::p2::SurfaceIntersector::compute_point_values";
 const OP_SING: &str =
@@ -132,10 +132,6 @@ const PB_SAMPLE_COUNT: usize = crate::surface::surface_cache::p1::PB_SAMPLE_COUN
 /// [`SurfaceIntersector::classify_boundary_start_point_intersection`] before it gives
 /// up with `SM_ERR` (upstream has no bound; it needs a handful).
 pub const MAX_GAP_SAMPLES: usize = 2000;
-
-/// The widest gap a trace could take for a touch, as a multiple of the tolerance: its points
-/// lie halfway across, and each is then within the tolerance of both surfaces.
-const NEAR_CONTACT_GAP: f64 = 2.0;
 
 /// `SM_DEG2RAD(deg)`.
 fn deg2rad(deg: f64) -> f64 {
@@ -800,6 +796,7 @@ impl SurfaceIntersector<'_> {
                 && point.tangent_plane_angle_rad < deg2rad(3.0)
             {
                 let mut found: Option<[f64; 4]> = None;
+                let mut touches = false;
 
                 // skip Previous Points of unknown or singular type
                 if prev.point_type != IntersectionPointType::Unknown
@@ -836,7 +833,9 @@ impl SurfaceIntersector<'_> {
                             found = None;
                         }
                     }
-                    if let Some([uv1, uv2]) = self.contact_ahead(k, prev, point)? {
+                    let contact = self.contact_ahead(k, prev, point)?;
+                    touches = contact.is_some();
+                    if let Some([uv1, uv2]) = contact {
                         found = Some([uv1.x, uv1.y, uv2.x, uv2.y]);
                     }
                 }
@@ -852,6 +851,15 @@ impl SurfaceIntersector<'_> {
                     if prev.crv_deriv().dot(point.crv_deriv()) < 0.0 {
                         point.curve_pv[1] = -point.curve_pv[1];
                         drop_crv_deriv(point)?;
+                    }
+                    // Not upstream (solidcraft#38717): on along the branch the trace came by
+                    if touches {
+                        let came = point.crv_pos() - prev.crv_pos();
+                        if let Some(on) = self.branch_along(k, uvs_found, came)? {
+                            point.point_type = IntersectionPointType::Singularity;
+                            point.curve_pv[1] = on;
+                            drop_crv_deriv(point)?;
+                        }
                     }
                 } else if point.point_type == IntersectionPointType::Crossing
                     && point.tangent_plane_angle_rad < self.start_parallel_tol_radians
@@ -883,7 +891,8 @@ impl SurfaceIntersector<'_> {
             };
             let to = self.surface(SrfIndex::First).evaluate_point(k, uvs[0])? - prev.crv_pos();
             let along = prev.crv_deriv();
-            if gap <= CONTACT_GAP * self.this_approx_tol_3d
+            if gap <= NEAR_CONTACT_GAP * self.this_approx_tol_3d
+                && self.passing_at(k, uvs)? == Passing::Touch
                 && to.length() <= 2.0 * step
                 && to.dot(along) > 0.5 * to.length() * along.length()
             {
@@ -937,13 +946,21 @@ impl SurfaceIntersector<'_> {
     fn near_contact(&self, k: &Kernel, uvs: [Point2; 2]) -> Result<Option<Point3>> {
         let a = self.surface(SrfIndex::First).evaluate_point(k, uvs[0])?;
         let b = self.surface(SrfIndex::Second).evaluate_point(k, uvs[1])?;
-        let gap = a.distance(b) / self.this_approx_tol_3d;
-        Ok((gap > CONTACT_GAP && gap <= NEAR_CONTACT_GAP).then(|| (a + b) / 2.0))
+        Ok((self.passing_at(k, uvs)? == Passing::Apart).then(|| (a + b) / 2.0))
+    }
+
+    /// [`passing`] of the surfaces at their parallel point `uvs`.
+    fn passing_at(&self, k: &Kernel, uvs: [Point2; 2]) -> Result<Passing> {
+        let s = [
+            self.surface(SrfIndex::First),
+            self.surface(SrfIndex::Second),
+        ];
+        passing(k, s, self.uv_domains, self.this_approx_tol_3d, uvs)
     }
 
     /// The parallel point of the surfaces in `near`, sought from the UV points of `from`, and
     /// the gap between them there.
-    fn parallel_near(
+    pub(super) fn parallel_near(
         &self,
         k: &Kernel,
         near: &[Extent2d; 2],

@@ -828,6 +828,14 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
                 Ok(()) => {}
             }
 
+            // Not upstream (solidcraft#38717): beside a near touch, on curves already found
+            if self
+                .base
+                .starts_beside_found_node(k, start_tsp, &out.curves_3d)?
+            {
+                continue;
+            }
+
             // init trace params
             self.base.start_point = Some(start_tsp);
 

@@ -19148,42 +19148,42 @@ fn a_bar_nearly_touching_a_cylinder_from_inside_keeps_both_ends() {
 }
 
 /// tangency-labs/solidcraft#38717: a cylinder of radius r about a line `d` from the middle of a
-/// unit ball, whose side passes the inside of the ball by a hair, either way (`d + r` about 1),
-/// its ends inside the ball. What the two share was given as more than the cylinder (4.059 mm³
-/// for 2.940).
+/// ball of radius R, whose side passes the inside of the ball by a hair, either way (`d + r`
+/// about R). What the two share was given as more than the cylinder (4.059 mm³ for 2.940).
 ///
 /// Over the circles of radius ρ about the ball's axis, the part of the circle in the cylinder's
-/// section is `2 ρ acos((ρ² + d² - r²) / (2 ρ d))` (all of it to `ρ = r - d`), and the height
-/// there runs between the cylinder's ends and `±s`, `s = sqrt(1 - ρ²)`:
+/// section is `2 ρ acos((ρ² + d² - r²) / (2 ρ d))` (all or none of it to `ρ = |r - d|`), and the
+/// height there runs between the cylinder's ends and `±s`, `s = sqrt(R² - ρ²)`:
 /// `V = ∫ 2 ρ acos(…) (min(z1, s) - max(z0, -s)) dρ`, in pieces between its kinks.
-#[test]
 #[allow(clippy::disallowed_methods)] // the test's quadrature, not ops computing geometry
+fn shared_by_ball_and_cylinder(ball: f64, d: f64, r: f64, [z0, z1]: [f64; 2]) -> f64 {
+    let mut kinks = [
+        0.0,
+        (r - d).abs(),
+        (ball * ball - z0 * z0).max(0.0).sqrt(),
+        (ball * ball - z1 * z1).max(0.0).sqrt(),
+        (r + d).min(ball),
+    ];
+    kinks.sort_by(f64::total_cmp);
+    kinks
+        .windows(2)
+        .map(|w| {
+            end_graded_integral(w[0], w[1], |rho| {
+                let s = (ball * ball - rho * rho).max(0.0).sqrt();
+                let part = (rho * rho + d * d - r * r) / (2.0 * rho * d);
+                2.0 * rho * det::acos(part.clamp(-1.0, 1.0)) * (z1.min(s) - z0.max(-s))
+            })
+        })
+        .sum()
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's arithmetic, not ops computing geometry
 fn a_cylinder_nearly_touching_a_ball_from_inside_shares_less_than_itself() {
     all_fixes();
     let (x, y): (f64, f64) = (0.17607062934221385, -0.11420037784701646);
     let (z0, height) = (-0.8916602586594872_f64, 1.712941099398323);
-    let z1 = z0 + height;
     let d = (x * x + y * y).sqrt();
-    let common = |r: f64| {
-        let mut kinks = [
-            0.0,
-            r - d,
-            (1.0 - z0 * z0).sqrt(),
-            (1.0 - z1 * z1).sqrt(),
-            (r + d).min(1.0),
-        ];
-        kinks.sort_by(f64::total_cmp);
-        kinks
-            .windows(2)
-            .map(|w| {
-                end_graded_integral(w[0], w[1], |rho| {
-                    let s = (1.0 - rho * rho).max(0.0).sqrt();
-                    let part = (rho * rho + d * d - r * r) / (2.0 * rho * d);
-                    2.0 * rho * det::acos(part.clamp(-1.0, 1.0)) * (z1.min(s) - z0.max(-s))
-                })
-            })
-            .sum::<f64>()
-    };
     let issue = 0.7901357282791851;
     let gaps = [-3e-6, -1e-6, -2e-7, 0.0, 1e-7, 1e-6, 1.5e-6, 3e-6, 1e-5];
     for r in gaps.map(|gap| 1.0 + gap - d).into_iter().chain([issue]) {
@@ -19191,8 +19191,177 @@ fn a_cylinder_nearly_touching_a_ball_from_inside_shares_less_than_itself() {
             || app_cylinder([x, y, z0], [0.0, 0.0, 1.0], r, height),
             || make_sphere([0.0; 3], 1.0).unwrap(),
             PI * r * r * height,
-            common(r),
+            shared_by_ball_and_cylinder(1.0, d, r, [z0, z0 + height]),
             &format!("radius {r}"),
+        );
+    }
+
+    // One of the crossing curves starts within the near touch, or a step takes in the start of
+    // the other across it.
+    for (ball, [x, y, z0], r, height) in [
+        (
+            10.739498132422458,
+            [7.290235401480154, 5.7289791406446255, -5.3065210620696],
+            1.4675706382101676,
+            12.430709882946285,
+        ),
+        (
+            1.0,
+            [
+                0.06907693938459557,
+                0.06896880734097402,
+                -0.4234542038534527,
+            ],
+            0.902387365275775,
+            1.6117705393052153,
+        ),
+    ] {
+        let d = f64::sqrt(x * x + y * y);
+        assert_cut_and_common(
+            || app_cylinder([x, y, z0], [0.0, 0.0, 1.0], r, height),
+            || make_sphere([0.0; 3], ball).unwrap(),
+            PI * r * r * height,
+            shared_by_ball_and_cylinder(ball, d, r, [z0, z0 + height]),
+            &format!("ball {ball}, radius {r}"),
+        );
+    }
+
+    // The crossing curve turns back beside the near touch, within a step of the grid the
+    // volume measures the strips between trims and edges on: the strip ran on along the wrong
+    // leg, and the volume was up to 1 % off (14245.8 for 14226.4), by where the grid fell.
+    let (ball, r): (f64, f64) = (17.172628860611766, 13.889822400879147);
+    let (x, y): (f64, f64) = (1.507705280587431, -2.9161042544428666);
+    let (z0, height) = (-10.552761037385146, 29.909261561619356);
+    let d = (x * x + y * y).sqrt();
+    for gap in [d + r - ball, 1e-6, 2e-6, 5e-6, 1e-5] {
+        let away = (ball + gap - r) / d;
+        assert_cut_and_common(
+            || make_sphere([0.0; 3], ball).unwrap(),
+            || app_cylinder([x * away, y * away, z0], [0.0, 0.0, 1.0], r, height),
+            4.0 / 3.0 * PI * ball * ball * ball,
+            shared_by_ball_and_cylinder(ball, d * away, r, [z0, z0 + height]),
+            &format!("gap {gap:e}"),
+        );
+    }
+}
+
+/// The area of the convex `polygon` within `|x| <= x` and `|z| <= z`.
+fn area_in_rectangle(mut polygon: Vec<[f64; 2]>, [x, z]: [f64; 2]) -> f64 {
+    for (axis, sign, limit) in [(0, 1.0, x), (0, -1.0, x), (1, 1.0, z), (1, -1.0, z)] {
+        let over = |p: [f64; 2]| sign * p[axis] - limit;
+        let mut kept = Vec::new();
+        for (i, &q) in polygon.iter().enumerate() {
+            let p = polygon[(i + polygon.len() - 1) % polygon.len()];
+            if (over(p) > 0.0) != (over(q) > 0.0) {
+                let t = over(p) / (over(p) - over(q));
+                kept.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+            }
+            if over(q) <= 0.0 {
+                kept.push(q);
+            }
+        }
+        polygon = kept;
+    }
+    let cross = |i: usize| {
+        let (p, q) = (polygon[i], polygon[(i + 1) % polygon.len()]);
+        p[0] * q[1] - q[0] * p[1]
+    };
+    (0..polygon.len()).map(cross).sum::<f64>().abs() / 2.0
+}
+
+/// tangency-labs/solidcraft#38717: the same near touch where the bar (radius r, length l, its
+/// middle at `y = c`) leans `lean` degrees from the cylinder's own direction, z. At a small lean
+/// the two crossing curves turn back within a thousandth of the tolerance at the near touch, too
+/// sharply for an edge, and meet at a point as at a touch; on a metre-sized bar they lie
+/// hundredths of a millimetre from the touch.
+///
+/// What the two share, over the planes `y = c + r sin t`: the bar's section there is a strip
+/// `2 r cos t` wide and l long, leaning by `lean` in x and z, and the cylinder's the rectangle
+/// `±sqrt(R² - y²)` by `±h/2`; the volume is the integral of the area both cover, with
+/// `dy = r cos t dt`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's quadrature, not ops computing geometry
+fn a_leaning_bar_nearly_touching_a_cylinder_from_inside_keeps_both_ends() {
+    all_fixes();
+    for (big, height, r, length, lean, gap) in [
+        (10.0, 30.0, 4.0, 80.0, 0.2_f64, 4e-7),
+        (10.0, 30.0, 4.0, 80.0, 0.5, -1e-6),
+        (20.0, 60.0, 8.0, 160.0, 0.5, -1e-6),
+        (10.0, 30.0, 4.0, 80.0, 30.0, -1e-6),
+        (10.0, 30.0, 4.0, 80.0, 30.0, 1e-6),
+        (1000.0, 3000.0, 400.0, 8000.0, 30.0, 4e-7),
+        (2000.0, 6000.0, 1000.0, 20000.0, 30.0, 4e-7),
+    ] {
+        let (sin, cos) = det::sin_cos(lean * PI / 180.0);
+        let c = big - r + gap;
+        let end = if gap <= 0.0 {
+            PI / 2.0
+        } else {
+            det::asin((big - c) / r)
+        };
+        let common = end_graded_integral(-PI / 2.0, end, |t| {
+            let (s, half) = (det::sin_cos(t).0, r * det::sin_cos(t).1);
+            let y = c + r * s;
+            let x = (big * big - y * y).max(0.0).sqrt();
+            let strip = [(-0.5, -1.0), (0.5, -1.0), (0.5, 1.0), (-0.5, 1.0)].map(|(u, v)| {
+                let (u, v) = (u * length, v * half);
+                [u * sin + v * cos, u * cos - v * sin]
+            });
+            area_in_rectangle(strip.to_vec(), [x, height / 2.0]) * half
+        });
+        let base = [-length / 2.0 * sin, c, -length / 2.0 * cos];
+        assert_cut_and_common(
+            || app_cylinder(base, [sin, 0.0, cos], r, length),
+            || app_cylinder([0.0, 0.0, -height / 2.0], [0.0, 0.0, 1.0], big, height),
+            PI * r * r * length,
+            common,
+            &format!("radii {big} and {r}, {lean} degrees, gap {gap:e}"),
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#38717: a plate's round along a curved top edge, cut a hair below
+/// the plane it is tangent to. The cut takes the layer of thickness `d` off the plate: `d` times
+/// an area under the plate's 20 by 12 box.
+#[test]
+fn a_round_on_a_spline_edge_is_cut_a_hair_below_its_tangent_plane() {
+    all_fixes();
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let plate = || {
+        let sides = [
+            line([0.0; 3], [20.0, 0.0, 0.0]),
+            line([20.0, 0.0, 0.0], [20.0, 10.0, 0.0]),
+            Curve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [20.0, 10.0, 0.0, 1.0],
+                    [14.0, 12.0, 0.0, 1.0],
+                    [7.0, 7.0, 0.0, 1.0],
+                    [0.0, 9.0, 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            },
+            line([0.0, 9.0, 0.0], [0.0; 3]),
+        ];
+        let up = [0.0, 0.0, 1.0];
+        let plate = extrude(&sides, up, 5.0, 0.0, DraftCorner::default(), true).unwrap();
+        // the curve's middle: (20 + 3·14 + 3·7) / 8 and (10 + 3·12 + 3·7 + 9) / 8
+        let edge = common::edge_at(&plate, [10.375, 9.5, 5.0]);
+        blend(&plate, Blend::Round, &[edge], &[1.0], &[], Corners::Filled).unwrap();
+        plate
+    };
+    let whole = volume(&plate());
+    for d in [5e-7, 1e-6, 2e-6] {
+        let above = make_box([-5.0, -5.0, 5.0 - d], [30.0, 30.0, 5.0]).unwrap();
+        let out = boolean(plate(), above, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{d:e} below: {e}"))
+            .unwrap_or_else(|| panic!("{d:e} below: empty"));
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d:e} below: {}", report.text);
+        let taken = whole - volume(&out);
+        assert!(
+            taken > -1e-6 && taken < d * 20.0 * 12.0 + 1e-6,
+            "{d:e} below: {taken} taken"
         );
     }
 }

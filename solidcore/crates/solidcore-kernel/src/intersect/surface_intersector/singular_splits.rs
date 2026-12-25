@@ -64,8 +64,9 @@ use crate::nurbs::nurbs_crv::{is_clamped, nonempty_spans};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
+use super::near_touch::{passing, Passing, NEAR_CONTACT_GAP};
 use super::tangent_curves::node_reach;
-use super::tangent_tracer::{SolveMode, TangentTracer, TcPt};
+use super::tangent_tracer::{SolveMode, TangentTracer, TcPt, CONTACT_GAP};
 
 const OP: &str = "intersect::surface_intersector::split_curves_at_singular_points";
 
@@ -179,7 +180,7 @@ fn singular_point(
     uv1: &Curve,
     uv2: &Curve,
     t: f64,
-    reach: f64,
+    (domains, tol, reach): ([Extent2d; 2], f64, f64),
 ) -> Result<Option<TcPt>> {
     let a = uv1.evaluate_point(k, t)?;
     let b = uv2.evaluate_point(k, t)?;
@@ -189,17 +190,27 @@ fn singular_point(
     let seed = (srf1.evaluate_point(k, a)? + srf2.evaluate_point(k, b)?) * 0.5;
     tracer.sign = if n1.dot(n2) < 0.0 { -1.0 } else { 1.0 };
     tracer.tangent = true;
-    let mut x = [a.x, a.y, b.x, b.y];
-    let Some(node) = tracer.solve(
-        k,
-        &mut x,
-        SolveMode::Free,
-        Vec3::ZERO,
-        Vec3::ZERO,
-        None,
-        0.0,
-    )?
-    else {
+    let mut solve = |gap: f64| {
+        let mut x = [a.x, a.y, b.x, b.y];
+        tracer.contact_gap = gap;
+        let zero = Vec3::ZERO;
+        let node = tracer.solve(k, &mut x, SolveMode::Free, zero, zero, None, 0.0);
+        tracer.contact_gap = CONTACT_GAP;
+        node
+    };
+    let mut node = solve(CONTACT_GAP)?;
+    if node.is_none() {
+        // Not the fork's (solidcraft#38717): a near touch the branches turn back at too sharply
+        // to be told from one
+        if let Some(near) = solve(NEAR_CONTACT_GAP)? {
+            let [u1, v1, u2, v2] = near.x;
+            let uvs = [Point2::new(u1, v1), Point2::new(u2, v2)];
+            if passing(k, [srf1, srf2], domains, tol, uvs)? == Passing::Touch {
+                node = Some(near);
+            }
+        }
+    }
+    let Some(node) = node else {
         return Ok(None);
     };
     Ok((node.p.distance(seed) <= reach).then_some(node))
@@ -366,7 +377,38 @@ fn null_lines(ca: f64, cb: f64, cc: f64) -> Option<[(f64, f64); 2]> {
 /// parameters. With `Q = A c² + 2 B c s + C s²` on an orthonormal basis `(a, b)` of the
 /// tangent plane, the lines are the real roots of that quadratic, which exist apart when
 /// `B² > A C`; each is taken in the numerically stable form.
-fn branch_lines(k: &Kernel, tracer: &TangentTracer<'_>, x: &[f64; 4]) -> Result<Option<[Vec3; 2]>> {
+pub(super) fn branch_lines(
+    k: &Kernel,
+    tracer: &TangentTracer<'_>,
+    x: &[f64; 4],
+) -> Result<Option<[Vec3; 2]>> {
+    let Some(([a, b], [ca, cb, cc])) = form_difference(k, tracer, x)? else {
+        return Ok(None);
+    };
+    let Some(pairs) = null_lines(ca, cb, cc) else {
+        return Ok(None);
+    };
+    let mut lines = [Vec3::ZERO; 2];
+    for (line, (c, s)) in lines.iter_mut().zip(pairs) {
+        let Some((_, d)) = (a * c + b * s).length_and_unit() else {
+            return Ok(None);
+        };
+        *line = d;
+    }
+    Ok(Some(lines))
+}
+
+/// The difference `II1 - II2` of the two surfaces' second fundamental forms at the point `x`
+/// (`u1 v1 u2 v2`) where their normals are parallel, both along the first one's normal: an
+/// orthonormal basis `(a, b)` of the tangent plane, and `[A, B, C]` of
+/// `Q(a c + b s) = A c² + 2 B c s + C s²` ([`branch_lines`]). `None` where a surface cannot be
+/// evaluated or has no tangent plane.
+#[allow(clippy::type_complexity)] // the basis and the three coefficients
+pub(super) fn form_difference(
+    k: &Kernel,
+    tracer: &TangentTracer<'_>,
+    x: &[f64; 4],
+) -> Result<Option<([Vec3; 2], [f64; 3])>> {
     let [u1, v1, u2, v2] = *x;
     let (Some(e1), Some(e2)) = (tracer.eval(k, 0, u1, v1)?, tracer.eval(k, 1, u2, v2)?) else {
         return Ok(None);
@@ -396,17 +438,7 @@ fn branch_lines(k: &Kernel, tracer: &TangentTracer<'_>, x: &[f64; 4]) -> Result<
     let (Some(qa), Some(qb), Some(qab)) = (q(a)?, q(b)?, q(a + b)?) else {
         return Ok(None);
     };
-    let Some(pairs) = null_lines(qa, 0.5 * (qab - qa - qb), qb) else {
-        return Ok(None);
-    };
-    let mut lines = [Vec3::ZERO; 2];
-    for (line, (c, s)) in lines.iter_mut().zip(pairs) {
-        let Some((_, d)) = (a * c + b * s).length_and_unit() else {
-            return Ok(None);
-        };
-        *line = d;
-    }
-    Ok(Some(lines))
+    Ok(Some(([a, b], [qa, 0.5 * (qab - qa - qb), qb])))
 }
 
 /// Not the fork's (#25966): the control point next to the start (`start`) or the end of the
@@ -1016,8 +1048,9 @@ pub(crate) fn split_curves_at_singular_points(
                 && p.distance(start) > 10.0 * tol_3d
                 && p.distance(end) > 10.0 * tol_3d
             {
+                let within = (uv_domains, tol_3d, reach);
                 let Some(node) =
-                    singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, reach)?
+                    singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, within)?
                 else {
                     continue;
                 };
@@ -1307,7 +1340,9 @@ pub(crate) fn end_curves_at_singular_points(
             if !(inside(a, enlarged[0]) && inside(b, enlarged[1])) {
                 continue;
             }
-            let Some(node) = singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t, reach)? else {
+            let within = (uv_domains, tol_3d, reach);
+            let Some(node) = singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t, within)?
+            else {
                 continue;
             };
             if node.p == c3.evaluate_point(k, t)?

@@ -2558,6 +2558,15 @@ impl Line {
 
         // Set Nurb Parameterization
         let parameter_status = self.base.edit_parameterization(trim_interval);
+        // Not upstream (solidcraft#38717): that leaves ends the same within the scaled zero as
+        // they are, and at a parameter in the thousands of millimetres an edge over
+        // `trim_interval` was then not within its curve's interval by `AssertValid`'s reading
+        if rebuilt
+            && parameter_status.is_ok()
+            && !trim_interval.is_contained_by(&self.natural_interval(), EFF_ZERO)
+        {
+            self.base.reparam_to(trim_interval)?;
+        }
         if collect_source
             && domain_status.is_ok()
             && rebuilt

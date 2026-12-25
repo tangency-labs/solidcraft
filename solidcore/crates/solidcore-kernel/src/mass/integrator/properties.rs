@@ -2432,6 +2432,49 @@ fn nearest_on_edge(
     Ok(Some(t))
 }
 
+/// Not upstream (solidcraft#38717): `found`, the foot of `p` on `curve` over `[t0, t1]` that a
+/// march along the edge gave, or a nearer one where that lies further off than `tolerance`.
+///
+/// The march solves from the foot before. Where the edge turns back within a step of the grid
+/// (its two legs beside a place where the faces nearly touch), the points past the turn have a
+/// foot on the leg before it too, or at the turn, and the march stays there while the trim runs
+/// on: the strip then spans the leg's whole distance, not the edge's tolerance. The other feet
+/// are solved from `share`, the point's share of the edge's interval, and from the edge's knots.
+///
+/// # Errors
+///
+/// Those of the evaluations, as [`nearest_on_edge`].
+fn nearer_on_edge(
+    k: &Kernel,
+    curve: &Curve,
+    (t0, t1): (f64, f64),
+    p: Vec3,
+    found: f64,
+    share: f64,
+    tolerance: f64,
+) -> Result<f64> {
+    let off = |t: f64| -> Result<f64> { Ok(curve.evaluate_point(k, t)?.distance(p)) };
+    let mut best = (off(found)?, found);
+    if best.0 <= tolerance {
+        return Ok(found);
+    }
+    let knots = curve
+        .knots(k, Some(&Extent1d::from_min_max(t0, t1)))
+        .map_or_else(|_| Vec::new(), |(knots, _)| knots);
+    for seed in core::iter::once(share).chain(knots) {
+        if let Some(t) = nearest_on_edge(k, curve, t0, t1, p, seed)? {
+            let away = off(t)?;
+            if away < best.0 {
+                best = (away, t);
+            }
+            if away <= tolerance {
+                break;
+            }
+        }
+    }
+    Ok(best.1)
+}
+
 /// The grid of nearest points along each strip (see [`gap_closure`]).
 const CLOSURE_GRID: u32 = 64;
 
@@ -2525,6 +2568,7 @@ fn correspondence_bends(table: &[(f64, f64)], span: f64) -> Vec<(f64, f64)> {
 struct ClosureSide {
     trim: Curve,
     edge: Option<(Curve, f64, f64)>,
+    tolerance: f64,
     vertex: Vec3,
     same: bool,
     trim_ends: [Vec3; 2],
@@ -2537,6 +2581,7 @@ fn gap_side(trim: Curve, vertex: Vec3) -> ClosureSide {
     ClosureSide {
         trim,
         edge: None,
+        tolerance: 0.0,
         vertex,
         same: true,
         trim_ends: [vertex; 2],
@@ -2674,13 +2719,14 @@ fn gap_closure(
             let vertex = b.vertex(v)?.point;
             let e = eu1::edge(b, eu)?
                 .ok_or_else(|| SolidError::mass(OP, MassFailure::EdgeuseWithoutEdge))?;
-            let ivl = b.edge(e)?.interval;
+            let (ivl, tolerance) = (b.edge(e)?.interval, b.edge(e)?.tolerance);
             let edge = edge::curve(b, e)?.map(|c| (c.clone(), ivl.min(), ivl.max()));
             sides.push((
                 eu,
                 Some(ClosureSide {
                     trim,
                     edge,
+                    tolerance,
                     vertex,
                     same,
                     trim_ends: [vertex; 2],
@@ -2897,6 +2943,9 @@ fn gap_closure(
                     None => nearest_on_edge(k, curve, e0, e1, p, share)?
                         .ok_or_else(|| SolidError::mass(OP, MassFailure::EdgeCurveSingular))?,
                 };
+                if side.tolerance.is_finite() {
+                    last = nearer_on_edge(k, curve, (e0, e1), p, last, share, side.tolerance)?;
+                }
                 table.push((tau, last));
             }
             table.push((c1, e1));

@@ -65,6 +65,10 @@ const OP: &str = "intersect::surface_intersector::tangent_tracer";
 /// The widest gap at which two surfaces touch, as a fraction of the intersection's tolerance.
 pub(super) const CONTACT_GAP: f64 = 0.1;
 
+/// The furthest a point solved in a plane ([`SolveMode::Plane`]) may lie off it, as a fraction
+/// of the intersection's tolerance.
+const PLANE_GAP: f64 = 0.1;
+
 /// The directions `Probe` tries on its circle.
 const PROBE_DIRS: i32 = 24;
 
@@ -244,6 +248,9 @@ pub(crate) struct TangentTracer<'a> {
     pub sign: f64,
     /// `m_bTangent`: tangential curves (normals parallel), else crossing curves.
     pub tangent: bool,
+    /// The widest gap a contact may have, as a fraction of `tol`: [`CONTACT_GAP`], or more
+    /// where the caller takes a near touch for one ([`super::near_touch`]).
+    pub contact_gap: f64,
     /// `m_iFix2` / `m_dFix2`: a second parameter held on a domain boundary.
     fix2: Cell<Option<(usize, f64)>>,
     /// Not the fork's (#33606): [`Self::probe`] found a contact of higher order on the pair, so
@@ -280,6 +287,7 @@ impl<'a> TangentTracer<'a> {
             l: 0.05 * size,
             sign: 1.0,
             tangent: true,
+            contact_gap: CONTACT_GAP,
             fix2: Cell::new(None),
             higher_order: Cell::new(false),
             evals: Rc::new(RefCell::new(HashMap::new())),
@@ -714,13 +722,13 @@ impl<'a> TangentTracer<'a> {
         let [e0, e1] = cur.e;
         let gap = len(e0.p - e1.p);
         let dn = e0.n - e1.n * self.sign;
-        if gap > CONTACT_GAP * self.tol {
+        if gap > self.contact_gap * self.tol {
             return Ok(None);
         }
         if self.tangent && len(dn) > 1e-8 {
             return Ok(None);
         }
-        if mode.plane() && (e0.p - q).dot(t).abs() > 0.1 * self.tol {
+        if mode.plane() && (e0.p - q).dot(t).abs() > PLANE_GAP * self.tol {
             return Ok(None);
         }
         if mode.fix() {
@@ -760,14 +768,15 @@ impl<'a> TangentTracer<'a> {
         i_fix: Option<usize>,
         d_fix: f64,
     ) -> Result<f64> {
-        let gap = CONTACT_GAP * self.tol;
+        let gap = self.contact_gap * self.tol;
         let mut c = gap * gap;
         if self.tangent {
             let dn = self.l * 1e-8;
             c += dn * dn;
         }
         if mode.plane() {
-            c += gap * gap + (2.0 * gap) * (2.0 * gap);
+            let off = PLANE_GAP * self.tol;
+            c += off * off + (off + gap) * (off + gap);
         }
         let mut fix_cost = |i: usize, d: f64| {
             let r = smax(len(Self::fix_partial(e, i)), 1e-12) * 1e-9 * (1.0 + d.abs());

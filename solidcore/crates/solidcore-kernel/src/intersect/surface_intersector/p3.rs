@@ -4470,7 +4470,8 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             v.intersector().point(p1)?,
             v.intersector().point(next)?,
             tol,
-        )? && snap_trace_point(v, k, p1, next, start, None)?
+        )? && !v.intersector().is_across_near_touch(k, [p1, next, start])?
+            && snap_trace_point(v, k, p1, next, start, None)?
         {
             // Remove the start point we just crossed (not singular or tangent ones)
             let next_type = v.intersector().point(next)?.point_type;
