@@ -228,7 +228,7 @@ fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused
 /// second, asking both pieces whether they pass the corner, was carried on past it by strips that lie
 /// on one another. Whether the merge got through those was a matter of the last digit of a
 /// coordinate: 0.72.0 refuses each outline here, drawn as a sketch or made as a box, and builds the
-/// first with 0.9056939 in it.
+/// first with 1.3275957 in it.
 #[test]
 fn a_block_with_a_slot_across_its_corner_shells_to_its_closed_form() {
     let outlines = [
