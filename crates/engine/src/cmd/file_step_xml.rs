@@ -427,6 +427,9 @@ impl Build<'_> {
                 )
                 .map_err(|e| EngineError::Other(format!("{key}: {e}")))?;
                 placed.components += below.components;
+                if component == placed.component && below.rigid_group.is_some() {
+                    placed.rigid_group = below.rigid_group;
+                }
                 features.push(id);
             }
         }

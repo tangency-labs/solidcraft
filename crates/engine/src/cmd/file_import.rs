@@ -740,7 +740,7 @@ fn make_components(s: &mut Session, top: u64, plan: &Plan, seed_metadata: bool) 
 pub(super) fn add_components(s: &mut Session, name: &str, plan: &Plan) -> Result<Placed> {
     let (top, occurrence) = new_component(s, name)?;
     let (slot_components, made) = make_components(s, top, plan, false)?;
-    let rigid_group = if made.is_empty() { None } else { Some(add_rigid_group(s, top, made)?) };
+    let rigid_group = if made.is_empty() { None } else { Some(add_to_rigid_group(s, top, made)?) };
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     Ok(Placed { component: top, occurrence, name, components: slot_components.len(), slot_components, rigid_group })
 }
@@ -802,7 +802,7 @@ pub(crate) fn add_into_component(
     let earlier: Vec<(String, Option<u64>, Option<Mat>)> =
         names.iter().flatten().map(|n| (n.clone(), s.doc.body_components.get(n).copied(), s.doc.body_offsets.get(n).copied())).collect();
     put_bodies(s, &names, &moves);
-    let rigid_group = if plan.places.is_empty() { None } else { Some(add_rigid_group(s, top, made)?) };
+    let rigid_group = if plan.places.is_empty() { None } else { Some(add_to_rigid_group(s, top, made)?) };
     s.active_sketch = None;
     if let Some(prepared) = prepared {
         s.model.prime_mesh_import(id, prepared);
@@ -1259,15 +1259,27 @@ fn avoid_stale_body_names(s: &Session, kind: &FeatureKind, imp: Option<&StepImpo
     }
 }
 
-/// One rigid group holding the contents of `component` (an imported assembly's parts) where
-/// they are. Returns its id and how many occurrences it holds.
-fn add_rigid_group(s: &mut Session, component: u64, members: Vec<u64>) -> Result<(u64, usize)> {
-    let id = s.doc_mut().allocate_id()?;
-    let name = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
-    let group = RigidGroup { id, name, component, members };
-    let members = s.doc.rigid_group_members(&group).len();
-    s.doc_mut().assembly.rigid_groups.push(group);
-    Ok((id, members))
+/// Hold `members`, contents of `component` (an imported assembly's parts), where they are: in the
+/// rigid group `component` has, or in a new one. A component has one, which `component.unlock`
+/// releases, however many files its contents came from. Returns its id and how many occurrences it
+/// holds.
+fn add_to_rigid_group(s: &mut Session, component: u64, members: Vec<u64>) -> Result<(u64, usize)> {
+    let mut group = match s.doc.rigid_group_of(component) {
+        Some(group) => group.clone(),
+        None => {
+            let id = s.doc_mut().allocate_id()?;
+            let name = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
+            RigidGroup { id, name, component, members: Vec::new() }
+        }
+    };
+    group.members.extend(members);
+    let held = (group.id, s.doc.rigid_group_members(&group).len());
+    let groups = &mut s.doc_mut().assembly.rigid_groups;
+    match groups.iter_mut().find(|g| g.id == group.id) {
+        Some(had) => *had = group,
+        None => groups.push(group),
+    }
+    Ok(held)
 }
 
 impl Session {

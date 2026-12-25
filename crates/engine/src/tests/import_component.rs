@@ -845,6 +845,90 @@ fn a_step_xml_shape_split_into_files_stands_in_whole_or_what_is_missing_is_told(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two boxes as the assembly in the STEP file `file` in `dir`: each a product with its name, its size
+/// and the x it is placed at, as the occurrence `<name>-1`.
+fn pair_file(dir: &std::path::Path, file: &str, boxes: [(&str, [f64; 3], f64); 2]) {
+    let bodies = boxes.map(|(_, size, _)| box_solid(Vec3::ZERO, Vec3::new(size[0], size[1], size[2])).unwrap());
+    let mut products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: file.into(),
+        bodies: Vec::new(),
+        children: boxes.iter().zip(1..).map(|((name, _, x), i)| (i, at(*x, 0.0, 0.0), format!("{name}-1"))).collect(),
+    }];
+    products.extend(boxes.iter().zip(&bodies).map(|((name, ..), body)| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: (*name).into(),
+        bodies: vec![ExportBody { name: (*name).into(), body, color: None }],
+        children: Vec::new(),
+    }));
+    std::fs::write(dir.join(file), step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+}
+
+/// The products of all files of one part are held by one rigid group, so `component.unlock` frees
+/// them. By hand: `left.stp` holds a pin and a cap, `right.stp` a foot and a ring, four boxes at x 0,
+/// 10, 20 and 30 of the part, and the block stands at the origin.
+#[test]
+fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
+    let dir = temp_dir("stpx-groups");
+    pair_file(&dir, "left.stp", [("Pin", [1.0, 1.0, 10.0], 0.0), ("Cap", [2.0, 2.0, 2.0], 10.0)]);
+    pair_file(&dir, "right.stp", [("Foot", [3.0, 3.0, 1.0], 20.0), ("Ring", [4.0, 4.0, 1.0], 30.0)]);
+    box_file(&dir, "block.stp", [5.0, 6.0, 7.0]);
+    let (defining, objects) = split_shapes(&[&["left.stp", "right.stp"]]);
+    let import = |parts: &[(&str, &str, &[(&str, &str, String)])], split: &str| {
+        let xml = step_xml("milli metre", parts, &objects);
+        let path = written(&dir, "top.stpx", &xml.replace(&format!("<DefiningGeometry uidRef=\"{split}\"/>"), &defining));
+        let mut s = Session::default();
+        let r = run(&mut s, "file.insert_step", json!({"path": path}));
+        (s, r)
+    };
+    // The members of each rigid group, by the name of its component.
+    let groups = |s: &Session| {
+        let mut out: Vec<(String, usize)> = s.doc.assembly.rigid_groups.iter().map(|g| (g.name.clone(), g.members.len())).collect();
+        out.sort();
+        out
+    };
+    let four = |x: f64| {
+        [
+            [x, 0.0, 0.0, x + 1.0, 1.0, 10.0],
+            [x + 10.0, 0.0, 0.0, x + 12.0, 2.0, 2.0],
+            [x + 20.0, 0.0, 0.0, x + 23.0, 3.0, 1.0],
+            [x + 30.0, 0.0, 0.0, x + 34.0, 4.0, 1.0],
+        ]
+    };
+    let block = [0.0, 0.0, 0.0, 5.0, 6.0, 7.0];
+
+    // A part of the assembly with the four, moved by 100. The group of the import holds its one place.
+    let placed = [("Part", "part.1", cartesian(NO_TURN, "100 0 0"))];
+    let (mut s, r) = import(&[("Top", "", &placed), ("Part", "unused.stp", &[])], "m1");
+    assert_eq!(shown_boxes(&s), boxes(&four(100.0)));
+    assert_eq!((groups(&s), &r["rigid_members"], &r["subcomponents"]), (vec![("Part".into(), 4), ("top".into(), 1)], &json!(1), &json!(5)), "{r}");
+    run(&mut s, "component.unlock", json!({"component": "Part"}));
+    assert_eq!(groups(&s), [("top".to_string(), 1)]);
+    run(&mut s, "component.unlock", json!({"component": "top"}));
+    assert!(groups(&s).is_empty());
+    run(&mut s, "occurrence.move", json!({"occurrence": "Ring-1", "translate": [0, 50, 0]}));
+    let [pin, cap, foot, _] = four(100.0);
+    assert_eq!(shown_boxes(&s), boxes(&[pin, cap, foot, [130.0, 50.0, 0.0, 134.0, 54.0, 1.0]]), "a part of the second file moves alone");
+
+    // The one assembly at the top is the import's component: its files' four join the block it places.
+    let placed = [("Block", "block.1", cartesian(NO_TURN, "0 0 0"))];
+    let (mut s, r) = import(&[("Top", "unused.stp", &placed), ("Block", "block.stp", &[])], "m0");
+    let [pin, cap, foot, ring] = four(0.0);
+    assert_eq!(shown_boxes(&s), boxes(&[block, pin, cap, foot, ring]));
+    assert_eq!((groups(&s), &r["rigid_members"], &r["subcomponents"]), (vec![("top".into(), 5)], &json!(5), &json!(5)), "{r}");
+    run(&mut s, "component.unlock", json!({"component": "top"}));
+    assert!(groups(&s).is_empty());
+
+    // A part on its own, with no assembly around it.
+    let (mut s, r) = import(&[("Part", "unused.stp", &[])], "m0");
+    assert_eq!((groups(&s), &r["rigid_members"], warnings(&r).len()), (vec![("top".into(), 4)], &json!(4), 0), "{r}");
+    run(&mut s, "component.unlock", json!({"component": "top"}));
+    assert!(groups(&s).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A link in the folder that leads out of it is as good as `..`.
 #[cfg(unix)]
 #[test]
