@@ -1,3 +1,7 @@
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
 //! Convert to Sheet Metal (#6748): a body's faces as a sheet of panels, rolls
 //! among them, laid out flat by `solidcraft-feature-sheet-metal`. No face is fixed: every face of the sheet
 //! is a panel like any other, and the flat is drawn in the largest one's plane.
@@ -4374,9 +4378,10 @@ pub struct ConvertedRip {
     pub source: ConvertedEdge,
 }
 
-/// A sheet metal body made from surfaces (#6748), as the model keeps it: its sheet of panels and
-/// joints, the master every later feature changes; where each panel lies in space, for the panels
-/// that the body's faces placed; and its flat pattern as last laid out, which
+/// A sheet metal body as the model keeps it. Despite the name it holds no surface body: its sheet is
+/// the panels' 2D outlines and the joints between them, which every later feature changes, and the
+/// solid is folded from their flat (#6748 replaces this). Beside it: where each panel lies in space, for
+/// the panels that the body's faces placed; and its flat pattern as last laid out, which
 /// `sheet.flat_pattern` shows. The body itself is the folded sheet, or its flat while unfolded.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SurfaceSheet {
@@ -4601,7 +4606,7 @@ pub struct SheetFace {
 /// A built face's part, its place along the part, and its sketch frame where it has one.
 type BuiltSheetFace = (Option<(SheetPart, Option<f64>)>, Option<Plane>);
 
-/// What made a panel of a sheet made from surfaces: the feature, and what it made the panel from
+/// What made a panel of a `SurfaceSheet`: the feature, and what it made the panel from
 /// or on. Its faces are named by it (see `lineage::sheet_lineage`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum PanelMade {

@@ -1,10 +1,10 @@
-//! The sheet metal bodies made from surfaces a model state holds ([`crate::ModelState::surface_sheets`]).
+//! The sheet metal bodies a model state holds ([`crate::ModelState::surface_sheets`]).
 
 use std::sync::Arc;
 
 use crate::SurfaceSheet;
 
-/// A model state's sheets made from surfaces, in order, each behind an `Arc` as the state's
+/// A model state's `SurfaceSheet`s, in order, each behind an `Arc` as the state's
 /// sketches are. Every feature starts from a clone of the state before it, and the timeline keeps
 /// each feature's state: a sheet held by value was copied whole into every one of them. Here a
 /// clone shares the sheets, and a sheet is copied only when a feature changes it

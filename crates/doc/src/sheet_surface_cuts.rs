@@ -1,6 +1,10 @@
-//! Cuts on a sheet made from surfaces (#6748). What a feature that is not sheet metal cuts from a
-//! sheet's body, folded or unfolded, is read back onto the sheet's flat panels, so that the sheet
-//! stays the master and the folded part, its flat and its DXF are all built from it alike:
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
+//! Cuts on a sheet (#6748). What a feature that is not sheet metal cuts from a sheet's body, folded
+//! or unfolded, is read back onto the panels' 2D outlines, so that the flat, the DXF and the solid
+//! folded from the flat all have it:
 //!
 //! - where the cut goes through, the panel's outline loses it, as if the panel had been drawn so:
 //!   no record of the cut is kept. Where it reaches an edge a rip cut the panel back to (the gap
@@ -64,7 +68,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
     Err(DocError::Invalid(msg.into()))
 }
 
-/// A recess in a flat panel of a sheet made from surfaces: the panel's material within `region`
+/// A recess in a flat panel of a `SurfaceSheet`: the panel's material within `region`
 /// (in the panel's chart) taken out from its own face (the sheet's surface), or from its other
 /// face when `far`, to `depth`, short of the thickness.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -79,7 +83,7 @@ fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
 }
 
-/// A conical countersink cut into a flat panel of a sheet made from surfaces: centred at `center`
+/// A conical countersink cut into a flat panel of a `SurfaceSheet`: centred at `center`
 /// (in the panel's chart), opening at `outer_radius` on the panel's own face (the sheet's surface)
 /// or on its other face when `far`, optionally recessed by a cylindrical pocket `head_clearance` deep
 /// from that face, tapering at half angle `half_angle` (radians) to `depth` into the thickness
@@ -1899,7 +1903,7 @@ pub(crate) fn lift(base: &Rigid3, r: &Rigid2) -> Rigid3 {
     Rigid3 { x, y, z: base.z, shift: base.shift + base.x * shift.x + base.y * shift.y }
 }
 
-/// What feature `f` cut from each sheet made from surfaces whose body it changed, read back onto
+/// What feature `f` cut from each `SurfaceSheet` whose body it changed, read back onto
 /// the sheet (see the module docs): the sheet's index, the sheet, and its body built again.
 /// Features that are sheet metal build their sheets themselves, and moves leave a sheet as it is.
 /// Checking each step (`weigh`), each body built again is weighed against the body cut.

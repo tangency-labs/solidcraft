@@ -1,3 +1,7 @@
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
 //! Formed beads (`sheet.bead`) on a sheet (#6748): a stiffening bead pressed into one planar
 //! panel along a straight centreline, kept on the panel as a form: its centreline in the panel's
 //! chart, its section, and the face it stands out of. Across, it is a trapezoid with filleted

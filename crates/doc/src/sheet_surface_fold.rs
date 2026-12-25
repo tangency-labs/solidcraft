@@ -1,6 +1,11 @@
-//! The folded sheet of a surface model (#6748): its solid, sewn from the pieces of its flat
-//! pattern, each carried into space through the sheet's thickness by the model's fold. The flat and the solid
-//! are made of the same pieces, so they can't disagree.
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
+//! The folded sheet: its solid, sewn from the pieces of its flat pattern, each carried into space
+//! through the sheet's thickness by the model's fold. So a part with no flat has no solid here.
+//! #6748 asks for the solid and the flat each made from the sheet's surfaces, and neither from the
+//! other.
 //!
 //! Each piece gives a face on either side of the sheet (its surface, and the face its thickness
 //! away) and a wall along each of its edges that no other piece shares. A flat edge folds to a

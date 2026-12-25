@@ -1,3 +1,7 @@
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
 //! An edge flange shaped by a profile sketch (#3516). The sketch is drawn on the flange's own
 //! plane with its bottom line on the edge: on the bend's outer virtual sharp, from which a
 //! flange's height is measured. Read into the chart of the flange's panel (projected along the

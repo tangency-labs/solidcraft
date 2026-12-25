@@ -2176,10 +2176,10 @@ fn a_sheet_with_press_in_hardware_exports_only_the_sheet_and_its_holes() {
     assert_eq!(with_step, plain_step);
 }
 
-// FR-13: the relief a segment asks for at the junction after it (`segments[].relief`). The sheet's
-// surfaces are the definition: the relief is a cut of the sheet across the junction (a notch) or
-// the junction's own slit (a tear), and the flat pattern, the bend table, the folded body and the
-// DXF are all derived from it. Every test below is a closed form: the 2 mm rule of `sheet_of_2mm`
+// FR-13: the relief a segment asks for at the junction after it (`segments[].relief`). The
+// relief is a cut of the sheet across the junction (a notch) or the junction's own slit (a tear),
+// and the flat pattern, the bend table, the folded body and the DXF all have it.
+// Every test below is a closed form: the 2 mm rule of `sheet_of_2mm`
 // (R 1, K 0.5, relief 2 wide and 1 deep) on the 100 x 60 plate bends 90 degrees with a setback of
 // R + T = 3 mm and an allowance of pi, so a 20 mm flange has a leg of 17 mm and the flat has its
 // bend lines at y = 3 and its far edge at y = 3 - (pi + 17), seen as the flat pattern is read.

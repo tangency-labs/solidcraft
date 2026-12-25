@@ -1,17 +1,19 @@
 # Sheet metal names: sheets report history, the engine names
 
-Applies to the surface-first sheet model on `fix-6748-develop` (#6748, #9245). The plan of record
-for names is [`persistent-naming-proposal.md`](persistent-naming-proposal.md) (#7990); read the two
-together. Status: this is how the branch names a sheet's faces now. A sheet build reports what
-each face was made for (`sheet_face_names.rs`: `FaceNamer::part` gives a `SheetPart`, `ranked`
-its place among the faces made for that part), and `lineage::sheet_lineage` with
-`history_names.rs` names the face from that; edges are the engine's (`sheet::sheet_edge_names`),
-and panels are keyed by their recipes (`tag_panels`: `F15/F12/side.l2`, never
-`F<feature>.<k>`). The `sheet:<body>:<panel>:<side>` face names designs saved before keep are
-still read (`sheet::split_sheet_face_name`), but no sheet names a face so now, so such a name
-finds no face and a sketch attached by one reports a lost attachment. One thing does not follow
-this document yet: a relief wall is `F<f>:relief`, with nothing after it that tells one corner's
-relief from another's (`lineage::sheet_role`), not the row in the table below.
+This page is only about names, in main's sheet code as #9245 left it. What a sheet is, and that its
+solid is never made from its flat, is #6748: see the [engine
+guide](../../.agents/skills/solidcraft-sheet-engine/SKILL.md). The plan of record for names is
+[`persistent-naming-proposal.md`](persistent-naming-proposal.md) (#7990); read the two together.
+Status: this is how main names a sheet's faces now. A sheet build reports what each face was
+made for (`sheet_face_names.rs`: `FaceNamer::part` gives a `SheetPart`, `ranked` its place among the
+faces made for that part), and `lineage::sheet_lineage` with `history_names.rs` names the face from
+that; edges are the engine's (`sheet::sheet_edge_names`), and panels are keyed by their recipes
+(`tag_panels`: `F15/F12/side.l2`, never `F<feature>.<k>`). The `sheet:<body>:<panel>:<side>` face
+names designs saved before keep are still read (`sheet::split_sheet_face_name`), but no sheet names
+a face so now, so such a name finds no face and a sketch attached by one reports a lost attachment.
+One thing does not follow this document yet: a relief wall is `F<f>:relief`, with nothing after it
+that tells one corner's relief from another's (`lineage::sheet_role`), not the row in the table
+below.
 
 ## The rule
 

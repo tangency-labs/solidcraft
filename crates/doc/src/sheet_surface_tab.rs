@@ -1,4 +1,8 @@
-//! Tab on a sheet made from surfaces (#8325, #6748): the closed profiles of a sketch on a flat
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
+//! Tab on a sheet (#8325, #6748): the closed profiles of a sketch on a flat
 //! panel's face join that panel's outline, in the panel's chart, through the thickness. It is a
 //! change of the panel's outline, and of the sheet's cuts across joints where the tab fills what
 //! they took (#22259): the panel lays flat with it, the flat pattern and the DXF follow, and no

@@ -1,4 +1,8 @@
-//! A sheet metal part's surfaces as data: its panels, each drawn in its own chart, the joints
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
+//! A sheet metal part as 2D outlines: its panels, each drawn in its own chart, the joints
 //! where they meet and the reliefs cut where bends meet ([`Sheet`]), the rigid motions that place
 //! them ([`Rigid2`], [`Rigid3`]), and what laying the sheet out flat gives ([`Development`]).
 //!
@@ -13,7 +17,7 @@ use cad_values::{Region2, Seg2, Vec2, Vec3};
 
 pub use solidcraft_math::{Rigid2, Rigid3};
 
-/// A sheet metal part's surfaces: the panels and the joints between them. The material lies on
+/// A sheet metal part as 2D outlines: the panels and the joints between them. The material lies on
 /// the side of the sheet that a chart's `u × v` points to, `thickness` deep.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sheet {

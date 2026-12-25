@@ -1,4 +1,8 @@
-//! What a perforation field's holes take out of a sheet made from surfaces (#6748, #732). The
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
+//! What a perforation field's holes take out of a sheet (#6748, #732). The
 //! holes are not cut into the body: the sheet's physical properties take them off its measure,
 //! but those of a field cut into the solid (`cut: model`) that go through a flat panel, which the
 //! body has ([`modelled_holes`]).
