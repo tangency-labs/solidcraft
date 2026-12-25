@@ -933,6 +933,8 @@ jobs:
         run: python3 -I scripts/ci/test_warm_target.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
+      - name: SolidCore result check self-test
+        run: python3 -I scripts/ci/test_solidcore_result.py
       - name: Early start of the tests
         run: python3 -I scripts/ci/test_early_tests.py
       - name: Release version PR detection self-test
@@ -1057,10 +1059,12 @@ jobs:
       # cargo pass in this job, on the same warm target/ disk (main's run seals the stub build's
       # artifacts
       # with the rest). About 2 minutes warm; about 9 more on a cold disk, which the job's timeout
-      # (40, was 30) allows for.
+      # (40, was 30) allows for. A pull request runs only the last pass, which compiles both roots and
+      # every test: `cargo xtask kernel-stub` runs in the batch that lands it (every batch that reaches
+      # code runs this job), on main and in the nightly.
       - name: Stub kernel build
         run: |
-          cargo xtask kernel-stub
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then cargo xtask kernel-stub; fi
           cargo check -p solidcraft-kernel -p solidcraft-exchange -p solidcraft-cli -p solidcraft -p solidcraft-engine \
             -p solidcraft-doc -p solidcraft-io -p solidcraft-ui-egui \
             --no-default-features --features solidcraft-cli/kernel-stub,solidcraft/kernel-stub --tests --locked
