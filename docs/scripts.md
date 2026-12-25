@@ -98,6 +98,10 @@ Press-in hardware in a sheet metal body that came out the same has a line of its
 changed, such as a stud's or a standoff's. That line gives both lengths instead of volumes, and ends with
 "it is shown as rebuilt".
 
+A body the saved model does not have, which this build makes from the same steps, has a line too: its
+volume, and that it is used. (Opened in the app, or by a `doc.open` step, it is left out where its step
+built when the design was saved, and the app says how to bring it in.)
+
 The JSON report of `run` and `eval` has the same lines in `rebuilt_differently`, a list that is there
 only when something differs. When `run --results` prints a plain list of results (without `--timings` or
 `--profile`, and with no failed step), the list has no room for it: read stderr there. The exit status

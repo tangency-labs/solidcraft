@@ -1,0 +1,1 @@
+sketch: the default profile pick keeps the piece of a plate between holes that touch or cross all the way round (#37589)
