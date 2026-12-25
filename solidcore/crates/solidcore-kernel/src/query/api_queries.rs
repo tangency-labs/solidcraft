@@ -967,6 +967,61 @@ pub fn whole_face_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d>
     })
 }
 
+/// Whether `point` lies in the material (`Some(true)`) or in a void or outside (`Some(false)`),
+/// classified within `tolerance`; `None` for a point on a face, an edge or a vertex, or a
+/// classification that fails (not upstream).
+pub fn classified_material(
+    k: &Kernel,
+    classifier: &mut BrepClassifier<'_, '_>,
+    point: Point3,
+    tolerance: f64,
+) -> Option<bool> {
+    let pc = classifier
+        .point_3d_classify(k, point, tolerance, true)
+        .ok()?;
+    let Some(EntityRef::Region(region)) = pc.object() else {
+        return None;
+    };
+    crate::mass::integrator::properties::region_material(classifier.brep(), region).ok()
+}
+
+/// [`classified_material`] of each of `points` within the B-rep's own zone tolerance (not
+/// upstream), neighbours one after the other. `clear` holds for each a distance no face is nearer
+/// than: where two points are nearer to each other than their clear distances together, the balls
+/// of those round them overlap and hold no face, so the points are on the same side, and the
+/// second is not classified.
+///
+/// # Errors
+///
+/// A cancellation.
+pub fn material_at_points(
+    k: &Kernel,
+    brep: &Brep,
+    points: &[Point3],
+    clear: &[f64],
+) -> Result<Vec<Option<bool>>> {
+    let tolerance = brep_zone_tol_3d(k, brep, SmallTopoType::NormalSize);
+    let mut classifier = BrepClassifier::of_brep(brep);
+    // The last point whose side is known, its clear distance and its side.
+    let mut last: Option<(Point3, f64, bool)> = None;
+    let mut out = Vec::new();
+    for (&at, &clear) in points.iter().zip(clear) {
+        k.check_cancelled(OP)?;
+        let near = last.filter(|(q, d, _)| at.distance(*q) < d + clear);
+        let side = match near {
+            Some((_, _, side)) => Some(side),
+            None => classified_material(k, &mut classifier, at, tolerance),
+        };
+        if let Some(side) = side {
+            last = Some((at, clear, side));
+        }
+        out.push(side);
+    }
+    // (a stop inside the last classification reads as no answer about its point)
+    k.check_cancelled(OP)?;
+    Ok(out)
+}
+
 /// A cylinder band from the built surface, enclosing its boundary witnesses too.
 /// Unproved curves or nonanalytic surfaces supply no bound.
 ///

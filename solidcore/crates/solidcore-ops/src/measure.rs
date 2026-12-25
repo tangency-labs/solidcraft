@@ -71,7 +71,7 @@ impl Answer for [f64; 3] {}
 impl Answer for Vec<[f64; 3]> {}
 impl Answer for Vec<Option<f64>> {}
 impl Answer for Vec<Option<bool>> {}
-impl Answer for Vec<Option<(f64, Option<bool>)>> {}
+impl Answer for Vec<Option<DistanceAndSide>> {}
 impl Answer for Vec<Option<Result<FaceCentroid>>> {}
 impl Answer for Vec<Vec<Option<f64>>> {}
 impl Answer for Vec<Result<PointClass>> {}
@@ -2256,7 +2256,7 @@ impl Body {
         order: &Order,
         points: &[[f64; 3]],
         slack: f64,
-    ) -> Result<Vec<Option<(f64, Option<bool>)>>> {
+    ) -> Result<Vec<Option<DistanceAndSide>>> {
         if !(slack.is_finite() && slack >= 0.0) {
             return Err(Error::Argument);
         }
@@ -3890,6 +3890,10 @@ impl Body {
         })
     }
 }
+
+/// A point's distance to the nearest face, and whether it lies in the material where that face
+/// tells it ([`Body::surface_distances`]).
+pub type DistanceAndSide = (f64, Option<bool>);
 
 /// A point of a face with the area of the face it stands for ([`Body::area_samples`]).
 #[derive(Clone, Copy, Debug, PartialEq)]

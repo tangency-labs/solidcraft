@@ -13,7 +13,6 @@ use solidcore::geom::tol::{brep_zone_tol_3d, size_estimate_to_zone_tol_3d, Small
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::line_layers;
-use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::{face_hits_kept, BrepClassifier, KeptRays, Ray};
 use solidcore::query::face::p1 as face_p1;
 use solidcore::surface::surface::SurfaceKind;
@@ -237,14 +236,7 @@ impl Classifier<'_> {
     /// (`Some(false)`), classified within `tolerance`; `None` for a point on a face, an edge or
     /// a vertex, or a classification that fails.
     pub fn material_at(&mut self, p: [f64; 3], tolerance: f64) -> Option<bool> {
-        let pc = self
-            .c
-            .point_3d_classify(self.k, p3(p), tolerance, true)
-            .ok()?;
-        let Some(solidcore::error::EntityRef::Region(region)) = pc.object() else {
-            return None;
-        };
-        region_material(self.c.brep(), region).ok()
+        solidcore::query::api_queries::classified_material(self.k, &mut self.c, p3(p), tolerance)
     }
 }
 
@@ -299,31 +291,9 @@ impl Body {
         if !(finite && distances) {
             return Err(crate::Error::Argument);
         }
+        let points: Vec<Point3> = points.iter().map(|p| p3(*p)).collect();
         with_body("material_at_points", self, |k, b| {
-            let tolerance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
-            let mut classifier = Classifier {
-                k,
-                c: BrepClassifier::of_brep(b),
-            };
-            // The last point whose side is known, its clear distance and its side.
-            let mut last: Option<(Point3, f64, bool)> = None;
-            let mut out = Vec::new();
-            for (p, clear) in points.iter().zip(clear) {
-                k.check_cancelled("material_at_points")?;
-                let at = p3(*p);
-                let near = last.filter(|(q, d, _)| at.distance(*q) < d + clear);
-                let side = match near {
-                    Some((_, _, side)) => Some(side),
-                    None => classifier.material_at(*p, tolerance),
-                };
-                if let Some(side) = side {
-                    last = Some((at, *clear, side));
-                }
-                out.push(side);
-            }
-            // (a stop inside the last classification reads as no answer about its point)
-            k.check_cancelled("material_at_points")?;
-            Ok(out)
+            solidcore::query::api_queries::material_at_points(k, b, &points, clear)
         })
     }
 }
