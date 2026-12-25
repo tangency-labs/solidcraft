@@ -1313,6 +1313,40 @@ fn annotation_compare_proposes_one_counterpart_and_leaves_several_open() {
     }
 }
 
+/// Two copies of a design edited apart can give one id to two requirements: an id alone pairs only
+/// what has something in common.
+#[test]
+fn annotation_compare_does_not_trust_an_id_on_two_things_that_have_nothing_in_common() {
+    let (mut s, _, _, [_, profile, flat]) = annotated_plate();
+    let saved = SavedVersion::of(&s, "apart");
+    // The profile and the flatness swap their ids: each is found by its type and face instead.
+    let annotations = &mut s.doc_mut().annotations.planes[0];
+    for frame in &mut annotations.frames {
+        frame.id = if frame.id == profile {
+            flat
+        } else if frame.id == flat {
+            profile
+        } else {
+            frame.id
+        };
+    }
+    // Datum A's id is on the top now, lettered E: another letter and another face.
+    let top = annotations.frames.iter().find(|f| f.id == profile).unwrap().controls.clone();
+    let datum = annotations.datums[0].id;
+    (annotations.datums[0].letters, annotations.datums[0].controls) = ("E".into(), top);
+    let reply = run(&mut s, "annotation.compare", json!({"path": saved.path}));
+    let flatness = compared(&reply, "frame", profile);
+    assert_eq!((flatness["change"].as_str(), flatness["matched_by"].as_str()), (Some("unchanged"), Some("type_and_faces")), "{flatness}");
+    assert_eq!((flatness["before"]["id"].as_u64(), flatness["after"]["id"].as_u64()), (Some(flat), Some(profile)), "{flatness}");
+    let row = compared(&reply, "datum", datum);
+    assert_eq!((row["change"].as_str(), row["matched_by"].is_null()), (Some("unresolved"), true), "{row}");
+    assert_eq!((row["before"]["text"].as_str(), row["after"]["text"].as_str()), (Some("A"), Some("E")), "{row}");
+    assert!(row["why"].as_str().unwrap().contains("one id"), "{row}");
+    // The profile names datum A, which the open design doesn't have any more: open, not unchanged.
+    let wall = compared(&reply, "frame", flat);
+    assert_eq!((wall["change"].as_str(), reasons(&wall)), (Some("unresolved"), vec![reason("datum_feature", "unresolved")]), "{wall}");
+}
+
 /// A pattern's copies are numbered along its second direction first: another quantity there gives a
 /// copy's name to another hole, so a frame on one stays open; along the first it doesn't.
 #[test]

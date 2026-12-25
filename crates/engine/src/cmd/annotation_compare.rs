@@ -536,17 +536,13 @@ fn pairs(old: &[Item], new: &[Item]) -> Pairs {
     }
     // An id on other faces: it moved there, unless what is left has a better counterpart. Two copies
     // of a design edited apart, or an undo, can give one id to two requirements.
-    let count = |items: &[Item], among: &BTreeSet<usize>| {
-        let mut n: HashMap<Trait, usize> = HashMap::new();
-        for t in among.iter().filter_map(|i| items.get(*i)?.trait_at(MatchedBy::TypeAndFaces)) {
-            *n.entry(t).or_default() += 1;
-        }
-        n
+    let traits = |items: &[Item], among: &BTreeSet<usize>| -> HashSet<Trait> {
+        among.iter().filter_map(|i| items.get(*i)?.trait_at(MatchedBy::TypeAndFaces)).collect()
     };
-    let (olds, news) = (count(old, &left), count(new, &free));
+    let (olds, news) = (traits(old, &left), traits(new, &free));
     for (i, j) in doubted {
         let (Some(a), Some(b)) = (old.get(i), new.get(j)) else { continue };
-        let known = |item: &Item, others: &HashMap<Trait, usize>| item.trait_at(MatchedBy::TypeAndFaces).is_some_and(|t| others.contains_key(&t));
+        let known = |item: &Item, others: &HashSet<Trait>| item.trait_at(MatchedBy::TypeAndFaces).is_some_and(|t| others.contains(&t));
         if a.type_name().is_some() && a.type_name() == b.type_name() && !known(a, &news) && !known(b, &olds) {
             out.matched.push((i, j, MatchedBy::Id));
             left.remove(&i);
