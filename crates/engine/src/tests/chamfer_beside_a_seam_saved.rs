@@ -143,3 +143,31 @@ fn a_chamfer_0_69_0_made_too_narrow_past_a_seam_gets_its_size() {
     let got = hole_drilled() - volume(&mut s);
     assert!((got - TAKEN_1_444).abs() < 2e-3, "rebuilt: took {got}");
 }
+
+/// #39965: `chamfer-two-cylinders-beside-a-seam-0.72.0.sc`, saved by SolidCraft 0.72.0: an upright
+/// cylinder of radius 20 and one of radius 10 leaning 1 in 20 through its side, cut to a height of
+/// 10, and a chamfer of 4 on the edge between them at y = 7.3. The upright one's seam lies beside
+/// that edge, and 0.72.0's chamfer added 38.308 there, where it added 94.637 on the edge at
+/// y = -7.3. 94.637 is also the volume integrated without the kernel, from the balls that touch
+/// both walls with their contacts 4 from the line where the tangent planes meet.
+///
+/// The design opens as saved, the note says P came out differently, and Undo shows the chamfer
+/// of its set size.
+#[test]
+fn a_chamfer_0_72_0_made_too_small_between_two_cylinders_gets_its_size() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-two-cylinders-beside-a-seam-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let bare = 15_225.257_310_8;
+    let shows = |s: &mut Session, when: &str, adds: f64| {
+        let got = volume(s) - bare;
+        assert!((got - adds).abs() < 2e-3, "{when}: added {got}, not {adds}");
+    };
+    shows(&mut s, "shown as saved", 38.308);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    shows(&mut s, "kept as saved", 38.308);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    shows(&mut s, "rebuilt", 94.637);
+}

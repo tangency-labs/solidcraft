@@ -95,7 +95,11 @@
 //! picked pieces that a cylinder's or cone's seam alone splits are joined whatever their length,
 //! and a face whose seam lies where a chamfer's end can run over it is turned too
 //! ([`seams_under_end`]): a hole's rim on a slanted flat face, picked up to the face's edge, with
-//! the hole's seam on the rim of the face past it. How far the end runs there is not asked: past
+//! the hole's seam on the rim of the face past it. A seam that splits the wall into two faces
+//! there is joined: a cylinder of radius 20 with a leaning one of radius 10 through its side,
+//! its seam 4.46 along its rim from the edge between the two, is a strip that wide beside the
+//! edge, and a chamfer of 4 there has its contact line 4.85 from the edge, past the strip
+//! (solidcraft#39965). How far the end runs there is not asked: past
 //! a slanted face's edge it runs on along the hole's wall until it leaves the face beside, many
 //! times its setback, and the refusal has told already that the chamfer does not hold with the
 //! seam where it is. A chamfer that builds as it stands is not touched.
@@ -705,14 +709,16 @@ fn pieces(
         let (start, end) = edge::start_end_vertices(b, e)?;
         for at in [start, end].into_iter().flatten() {
             if let Some(r) = reach_of(i) {
+                let (mut splits, points) = splits_beside(k, b, e, at, edges, r)?;
                 if cleared {
-                    for f in seams_under_end(k, b, e, at, edges)? {
+                    let (seams, under) = seams_under_end(k, b, e, at, edges)?;
+                    for f in seams {
                         if !out.faces.contains(&f) {
                             out.faces.push(f);
                         }
                     }
+                    splits.extend(under);
                 }
-                let (splits, points) = splits_beside(k, b, e, at, edges, r)?;
                 for v in points {
                     if !out.points.iter().any(|&(p, _)| p == v) {
                         out.points.push((v, None));
@@ -911,23 +917,25 @@ fn pieces(
     Ok(out)
 }
 
-/// The cylinders and cones of chain edge `e` whose seam a chamfer's end at `e`'s end `at` can run
-/// over: `at` is an end of the chain `edges`, and a side edge there lies on the face and ends
-/// where the face's seam (both its sides on the face) begins.
+/// The seams a chamfer's end at `e`'s end `at` can run over, on the cylinders and cones of chain
+/// edge `e`: `at` is an end of the chain `edges`, and a side edge there lies on the face and ends
+/// where the face's seam begins. The faces whose seam it is (both its sides on the face), and the
+/// seam splits ([`split_of`]) between such a face and the rest of its wall.
 ///
 /// # Errors
-/// Those of the topology walks and the seam test.
+/// Those of the topology walks and the seam test; a cancellation of reading a split.
 fn seams_under_end(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
     at: VertexId,
     edges: &[EdgeId],
-) -> Result<Vec<FaceId>> {
+) -> Result<(Vec<FaceId>, Vec<SeamSplit>)> {
     let mut found = Vec::new();
+    let mut splits: Vec<SeamSplit> = Vec::new();
     let through = vertex::edges(b, at, None)?;
     if edge::is_closed(b, e)? || through.iter().any(|&x| x != e && edges.contains(&x)) {
-        return Ok(found);
+        return Ok((found, splits));
     }
     let on_e = edge::faces(b, e, None)?;
     for side in through {
@@ -939,22 +947,33 @@ fn seams_under_end(
         };
         let on_side = edge::faces(b, side, None)?;
         for x in vertex::edges(b, far, None)? {
-            let [f] = *edge::faces(b, x, None)?.as_slice() else {
+            if x == side {
+                continue;
+            }
+            let on_x = edge::faces(b, x, None)?;
+            let mut beside = None;
+            for &f in &on_x {
+                let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+                if on_e.contains(&f)
+                    && on_side.contains(&f)
+                    && matches!(kind, Some(SurfaceKind::Cone(_)))
+                {
+                    beside = Some(f);
+                }
+            }
+            let Some(f) = beside else {
                 continue;
             };
-            let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
-            if x != side
-                && !found.contains(&f)
-                && on_e.contains(&f)
-                && on_side.contains(&f)
-                && matches!(kind, Some(SurfaceKind::Cone(_)))
-                && edge::is_seam(k, b, x)?
-            {
-                found.push(f);
+            if on_x.len() == 1 {
+                if !found.contains(&f) && edge::is_seam(k, b, x)? {
+                    found.push(f);
+                }
+            } else if !edges.contains(&x) && !splits.iter().any(|s| s.edge == x) {
+                splits.extend(split_of(k, b, x)?);
             }
         }
     }
-    Ok(found)
+    Ok((found, splits))
 }
 
 /// Whether the chain `edges` at each end of seam split `split` are asked at one size (`reach`:
