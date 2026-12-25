@@ -878,12 +878,17 @@ fn crease_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
 }
 
 /// Whether `surface`, linear in `param`, has a crease in that direction inside `range`: a knot
-/// there that cannot be taken out, the control points at it off the straight lines between their
-/// neighbours' (a knot inserted in a straight stretch leaves them on those lines). A row that runs
-/// on straight but at another pace past the knot counts as creased too: its box is only looser. A
-/// rational net is held to its own weights, whose common scale does not move the surface: a STEP
-/// file may give them all as 1e-10. A surface with no control net to read, or whose knots do not
-/// pair with its control points, is creased at every knot.
+/// there that cannot be taken out, the control points at it off the straight lines from the last
+/// ones before `range` to the first ones past it (knots inserted in a straight stretch leave them on
+/// those lines). A row that runs on straight but at another pace past the knot counts as creased
+/// too: its box is only looser.
+///
+/// The lines run over the whole of `range`, not from knot to knot, so that what a face of many
+/// creases can bulge without one being found does not add up: 1e-12 of its coordinates, 1e-7 mm at
+/// 100 m from the origin, far below the tolerance the box is grown by. A rational net is held to its
+/// own weights, whose common scale does not move the surface (a STEP file may give them all as
+/// 1e-10), and more strictly where they differ along a row. A surface with no control net to read,
+/// or whose knots do not pair with its control points, is creased at every knot.
 ///
 /// # Errors
 ///
@@ -920,21 +925,24 @@ fn creased_inside(
         };
         rows.get(u)?.get(v)
     };
-    for (i, at) in knots.windows(3).enumerate() {
-        let &[before, knot, after] = at else {
-            continue;
-        };
+    // the knots that `range` lies between
+    let from = knots.iter().rposition(|&t| t <= range.min()).unwrap_or(0);
+    let to = knots.iter().position(|&t| range.max() <= t);
+    let to = to.unwrap_or(knots.len().saturating_sub(1));
+    let (Some(&before), Some(&after)) = (knots.get(from), knots.get(to)) else {
+        return Ok(true);
+    };
+    for (i, &knot) in knots.iter().enumerate() {
         if !inside(knot) {
             continue;
         }
         let share = (knot - before) / (after - before);
         for j in 0..across {
-            let (Some(p), Some(q), Some(r)) = (point(i, j), point(i + 1, j), point(i + 2, j))
-            else {
+            let (Some(p), Some(q), Some(r)) = (point(from, j), point(i, j), point(to, j)) else {
                 return Ok(true);
             };
             let weight = |w: f64| if w == NOW { 1.0 } else { w.abs() };
-            let weight = weight(p.w).max(weight(r.w));
+            let (least, most) = (weight(p.w).min(weight(r.w)), weight(p.w).max(weight(r.w)));
             let straight = [
                 (p.x, q.x, r.x),
                 (p.y, q.y, r.y),
@@ -943,7 +951,7 @@ fn creased_inside(
             ]
             .into_iter()
             .all(|(p, q, r)| {
-                let size = weight + p.abs().max(r.abs());
+                let size = (most + p.abs().max(r.abs())) * (least / most);
                 (q - (p + (r - p) * share)).abs() <= EFF_ZERO * size
             });
             if !straight {
@@ -2423,6 +2431,41 @@ mod tests {
             assert!(creased(&bulging, CREASED_1, w), "bulging, weights {w}");
             let split = [0.0, 0.0, 0.25, 1.0, 1.0];
             assert!(!creased(&straight, split, w), "straight, weights {w}");
+        }
+    }
+
+    /// #40383 review: a crease is found in a part of 0.01 mm and in one of 100 m, and creases too
+    /// slight to tell one by one still add up: 100 m from the origin, a row bent by 5e-8 mm at each of
+    /// 99 knots rises by 6e-5 mm, where up to 1e-7 mm was let by at each knot. The same rows left
+    /// straight have no crease.
+    #[test]
+    fn a_crease_is_found_whatever_the_size_of_the_part() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let k = Kernel::default();
+        // `bend` is the row's second difference: its height at the middle is 50 * 50 / 2 of it
+        let creased = |size: f64, off: f64, bend: f64| {
+            let row = |i: u32| {
+                let share = if i == 1 { 1.0 } else { 0.0 };
+                let point = |j: u32| {
+                    let y = f64::from(j) / 100.0;
+                    let z = share * bend * f64::from(j * (100 - j)) / 2.0;
+                    CPoint::new(off + size * f64::from(i) / 2.0, size * y, off + z, NOW)
+                };
+                (0..=100).map(point).collect()
+            };
+            let mut knots = vec![0.0];
+            knots.extend((0..=100u32).map(|j| f64::from(j) / 100.0));
+            knots.push(1.0);
+            let rows = (0..3).map(row).collect();
+            let net = NlSurface::new(rows, 2, 1, BEZIER_2.to_vec(), knots).unwrap();
+            let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+            let whole = Extent1d::from_raw(0.0, 1.0);
+            creased_inside(&k, &surface, SurfParamType::V, &whole).unwrap()
+        };
+        for (size, off, bend) in [(0.01, 0.0, 1e-8), (1e5, 0.0, 1e-3), (100.0, 1e5, 5e-8)] {
+            assert!(creased(size, off, bend), "{size} mm at {off}, bent {bend}");
+            assert!(!creased(size, off, 0.0), "{size} mm at {off}, straight");
         }
     }
 
