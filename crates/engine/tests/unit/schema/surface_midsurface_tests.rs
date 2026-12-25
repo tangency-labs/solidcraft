@@ -1556,3 +1556,23 @@ fn a_plate_rounded_at_its_corners_and_then_along_its_top_edge_builds_by_default(
     let built = s.execute("surface.midsurface", &json!({"body": "Plate", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
     assert!(s.model.state().body("Mid").is_some(), "{built}");
 }
+
+/// #38546: `midsurface-rounded-rib-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI from
+/// the issue's script: a plate 100 x 60 x 4 and a rib 3 thick and 30 tall across it, the rib's two
+/// far corners rounded by 5. 0.72.0 left the rib's sheet 2 mm short of the plate's: 6000 + 100 x 30
+/// less the two rounds. It opens so; the rebuild says that the midsurface came out differently and
+/// keeps it, and Undo shows the two joined, 100 x 2 more.
+#[test]
+fn a_rib_with_rounded_corners_saved_by_0_72_0_says_its_midsurface_came_out_differently() {
+    let want = 9200.0 - 50.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    let mut opened = open_saved("midsurface-rounded-rib-0.72.0.sc");
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - (want - 200.0)).abs() < 1e-6 && warning.contains("curved outlines"), "shown as saved: {area}, {warning}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - (want - 200.0)).abs() < 1e-6, "kept as saved: {area}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - want).abs() < 1e-6 && warning.is_empty(), "rebuilt: {area}, {warning}");
+}
