@@ -4,6 +4,7 @@
 //! their stored points, so the hole follows them when the part changes.
 
 use cad_values::Vec3;
+use solidcraft_display_units::typed;
 use solidcraft_geom::prelude::*;
 
 use crate::kernel::KernelError;
@@ -242,7 +243,7 @@ pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3]) -> Vec<St
 /// The persistent names of a cylinder's (#6380) or a cone's (#24230) reference edges, on the body
 /// it stands on at `base` (its coordinates are numbers when it has reference edges).
 pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references: &[crate::HoleReference]) -> Vec<String> {
-    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().unwrap_or(0.0));
+    let [x, y, z] = base.clone().map(|c| typed(&c).parse::<f64>().unwrap_or(0.0));
     let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
     reference_edge_names(st, Vec3::new(x, y, z), &edges)
 }

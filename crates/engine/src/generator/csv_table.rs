@@ -83,18 +83,19 @@ fn typed(raw: &str) -> Json {
     if t.is_empty() {
         return Json::Null;
     }
-    let plain_int = t.strip_prefix('-').unwrap_or(t);
+    let read = solidcraft_display_units::typed(t);
+    let plain_int = read.strip_prefix('-').unwrap_or(&read);
     if !plain_int.is_empty() && plain_int.chars().all(|c| c.is_ascii_digit()) {
         // Leading zeros (a part number such as 007) stay text.
         if (plain_int == "0" || !plain_int.starts_with('0'))
-            && let Ok(n) = t.parse::<i64>()
+            && let Ok(n) = read.parse::<i64>()
         {
             return Json::from(n);
         }
-    } else if t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+'))
-        && t.chars().any(|c| c.is_ascii_digit())
-        && !t.starts_with('+')
-        && let Ok(x) = t.parse::<f64>()
+    } else if read.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+'))
+        && read.chars().any(|c| c.is_ascii_digit())
+        && !read.starts_with('+')
+        && let Ok(x) = read.parse::<f64>()
         && x.is_finite()
     {
         return Json::from(x);

@@ -9,6 +9,7 @@
 //! Trigonometric functions take an angle; a unit-less argument is read as degrees.
 
 use cad_geom::det::DetMath;
+use solidcraft_display_units::{is_dash, is_minus};
 use std::collections::BTreeMap;
 
 use crate::DocError;
@@ -565,7 +566,7 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             }
             // Exponent: 1e-3 (but not `2em`).
             if cs.get(i).is_some_and(|(_, c)| *c == 'e' || *c == 'E') {
-                let sign = cs.get(i + 1).is_some_and(|(_, c)| *c == '-' || *c == '+');
+                let sign = cs.get(i + 1).is_some_and(|(_, c)| matches!(c, '-' | '+') || is_dash(*c));
                 let digit_at = if sign { i + 2 } else { i + 1 };
                 if cs.get(digit_at).is_some_and(|(_, c)| c.is_ascii_digit()) {
                     i = digit_at;
@@ -635,9 +636,6 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
         } else if c == '÷' {
             out.push((Tok::Op('/'), at(i), at(i + 1)));
             i += 1;
-        } else if c == '−' {
-            out.push((Tok::Op('-'), at(i), at(i + 1)));
-            i += 1;
         } else if c == ';' {
             // Some CAD tools separate function arguments with `;` in some locales.
             out.push((Tok::Op(','), at(i), at(i + 1)));
@@ -651,6 +649,14 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
                 _ => {}
             }
             out.push((Tok::Op(c), at(i), at(i + 1)));
+            i += 1;
+        } else if is_dash(c) {
+            // A dash is a minus as a sign (`–5`). After a value it may as well mean a range, and
+            // `10–20 mm` read as -10 mm would be a wrong size without a word.
+            if !operand_expected(out.last()) {
+                return Err(DocError::Expr(format!("unexpected `{c}`{DASH_HINT}")));
+            }
+            out.push((Tok::Op('-'), at(i), at(i + 1)));
             i += 1;
         } else {
             // Comparisons are functions here, not operators: name them, or `if(n > 0, …)` reads
@@ -668,12 +674,17 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
 const COMPARE_HINT: &str =
     ": compare with functions, gt(a, b), lt, ge, le, eq or ne (1 when true, else 0), and choose with if(condition, then, else)";
 
+/// Follows the refusal of a dash after a value.
+const DASH_HINT: &str = ": this dash after a value can mean a range; to subtract, type `-`";
+
 /// The ASCII character a full-width form stands for, as Japanese, Chinese and Korean input
 /// methods type them (#25525): the digits, `.` and `,`, the operators `+ - * / ^ %`, the
-/// parentheses, and the ideographic space. Any other character, letters included, stays as it
-/// is, so names and units keep their rules (`５ ｍｍ` is no unit).
+/// parentheses, and the ideographic space. Every minus sign (`−`) is `-` too. Any other
+/// character, letters included, stays as it is, so names and units keep their rules (`５ ｍｍ` is
+/// no unit).
 fn ascii_form(c: char) -> char {
     match c {
+        _ if is_minus(c) => '-',
         // The full-width block mirrors ASCII 0xFEE0 higher.
         '\u{FF05}' | '\u{FF08}'..='\u{FF19}' | '\u{FF3E}' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
         '\u{3000}' => ' ',
@@ -695,11 +706,18 @@ fn leading_decimal_comma(cs: &[(usize, char)], i: usize, in_call: bool, prev: Op
     !in_call
         && cs.get(i).is_some_and(|(_, c)| *c == ',')
         && cs.get(i + 1).is_some_and(|(_, c)| c.is_ascii_digit())
-        && match prev {
-            None => true,
-            Some((Tok::Op(op), _, _)) => "(+-*/^".contains(*op),
-            Some(_) => false,
-        }
+        && operand_expected(prev)
+        && !matches!(prev, Some((Tok::Op(','), _, _)))
+}
+
+/// Whether a value comes after the token `prev`: at the start, and after an operator, an opening
+/// parenthesis or a comma between arguments.
+fn operand_expected(prev: Option<&(Tok, usize, usize)>) -> bool {
+    match prev {
+        None => true,
+        Some((Tok::Op(op), _, _)) => "(,+-*/^".contains(*op),
+        Some(_) => false,
+    }
 }
 
 /// The proper fraction of a mixed number whose whole part ends at `i`: spaces, digits, `/`,
@@ -721,7 +739,7 @@ fn mixed_fraction(cs: &[(usize, char)], mut i: usize, in_call: bool) -> Option<(
     let next = |k: usize| cs.get(end + k).map(|(_, c)| *c);
     let continues = matches!(next(0), Some('.'))
         || (!in_call && matches!(next(0), Some(',')) && next(1).is_some_and(|c| c.is_ascii_digit()))
-        || (matches!(next(0), Some('e' | 'E')) && next(1).is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '+'));
+        || (matches!(next(0), Some('e' | 'E')) && next(1).is_some_and(|c| c.is_ascii_digit() || matches!(c, '-' | '+') || is_dash(c)));
     if denominator == 0 || continues {
         return None;
     }

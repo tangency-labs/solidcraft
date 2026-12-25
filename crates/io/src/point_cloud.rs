@@ -5,6 +5,7 @@
 //! evenly (every n-th point). The points are kept relative to the first one, in single precision.
 
 use cad_values::Vec3;
+use solidcraft_display_units::typed;
 use solidcraft_doc::point_cloud::{MAX_COORD, MAX_POINTS};
 
 use crate::{IoError, Result};
@@ -146,7 +147,7 @@ fn numbers(line: &str, out: &mut Vec<f64>) -> bool {
         return false;
     }
     for tok in line.split([' ', '\t', ',', ';']).filter(|t| !t.is_empty()) {
-        match tok.parse::<f64>() {
+        match tok.parse::<f64>().or_else(|_| typed(tok).parse()) {
             Ok(v) if out.len() < 16 => out.push(v),
             Ok(_) => {}
             Err(_) => return false,
