@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cad_values::Vec3;
 use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
+use solidcraft_geom::Vec3Geom;
 
 use crate::Result;
 use crate::urdf::{
@@ -208,7 +209,7 @@ fn encloses_nothing(stl: &[u8]) -> bool {
         let normal = (b - a).cross(c - a) * 0.5;
         let size = normal.len();
         area += size;
-        centre = centre + (a + b + c) * (size / 3.0);
+        centre += (a + b + c) * (size / 3.0);
         reach = [a, b, c].iter().fold(reach, |r, p| r.max(p.len()));
         faces.push((a, normal));
     }
