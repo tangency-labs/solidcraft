@@ -6370,6 +6370,8 @@ mod tests {
                 fraction: 0.0
             }
         );
+        let nowhere = points::section_point_within(&square, Vec3::new(4.0, 0.0, 5.0), f64::NAN);
+        assert!(nowhere.is_err(), "{nowhere:?}");
     }
 
     /// A 60 x 30 rectangle on z = 0 and a closed spline of five smooth cubic spans (one drawn

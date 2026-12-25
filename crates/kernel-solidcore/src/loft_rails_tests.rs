@@ -1384,6 +1384,38 @@ fn a_small_loft_follows_a_rail_that_hardly_bends() {
     }
 }
 
+/// A rail's curve that needs three chords to stay within 0.01 mm of it is drawn in more, and no
+/// chord of those is farther off (#17241): four chords of one length were 0.01025 off this curve,
+/// more than its rail is then taken to be off. An S-shaped curve and one that is a straight line
+/// have their four chords too.
+#[test]
+fn a_rails_curve_drawn_in_more_chords_stays_within_them() {
+    use crate::{PathSeg, PointPath, PointPiece, SpaceBezier, guide_rail_points};
+    use solidcraft_geom::bspline::HPoint;
+
+    let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let bent = [v(0.0, 0.0), v(0.23, 0.0), v(0.14, 0.14)].map(|p| HPoint::weighted(p, 1.0));
+    let bent = SpaceBezier::new(&bent).unwrap();
+    assert_eq!(bent.polyline(0.01).len(), 3);
+    let s = SpaceBezier::cubic([v(0.0, 0.0), v(1.0, 0.045), v(2.0, -0.045), v(3.0, 0.0)]).unwrap();
+    let straight = SpaceBezier::cubic([v(0.0, 0.0), v(1.0, 0.0), v(2.0, 0.0), v(3.0, 0.0)]).unwrap();
+    for (what, curve) in [("bent", bent), ("S", s), ("straight", straight)] {
+        let seg = PathSeg::Bezier(curve);
+        let points = guide_rail_points(&PointPath { pieces: vec![PointPiece::Spans(vec![seg])] });
+        assert!(points.len() > 4 && points[0].dist(seg.start()) < 1e-12 && points[points.len() - 1].dist(seg.end()) < 1e-12, "{what}: {points:?}");
+        // The curve's own points, each measured to the nearest chord.
+        let off = |p: Vec3| {
+            let to = |w: &[Vec3]| {
+                let d = w[1] - w[0];
+                p.dist(w[0] + d * ((p - w[0]).dot(d) / d.dot(d)).clamp(0.0, 1.0))
+            };
+            points.windows(2).map(to).fold(f64::INFINITY, f64::min)
+        };
+        let most = (0..=2000).filter_map(|i| curve.point(f64::from(i) / 2000.0)).map(off).fold(0.0, f64::max);
+        assert!(most <= 0.01, "{what}: {most} off its chords");
+    }
+}
+
 /// Two cubics meeting tangent at the origin of a section plane, along the direction `ang` in it,
 /// `la` and `lb` long, bending by `bend` (the design study's shapes).
 fn tangent_cubics(ang: f64, la: f64, lb: f64, bend: f64) -> Vec<Seg2> {

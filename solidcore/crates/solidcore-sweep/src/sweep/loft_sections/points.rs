@@ -77,12 +77,15 @@ pub fn section_point_nearest(
 /// `a_point_within_the_reach_of_a_vertex_is_that_vertex`.
 ///
 /// # Errors
-/// `InvalidInput` for a point that is not finite.
+/// `InvalidInput` for a point that is not finite or a `reach` that is not a number.
 pub fn section_point_within(
     section: &LoftSection,
     point: Vec3,
     reach: f64,
 ) -> Result<Option<(SectionPoint, f64)>> {
+    if reach.is_nan() {
+        return Err(not_finite());
+    }
     let Some((found, gap)) = section_point_nearest(section, point)? else {
         return Ok(None);
     };

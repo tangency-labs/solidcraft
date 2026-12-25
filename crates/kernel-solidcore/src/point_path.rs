@@ -81,17 +81,19 @@ pub fn guide_rail_points(path: &PointPath) -> Vec<Vec3> {
     rail
 }
 
-/// A segment's points: a line's two ends, a curve in at least [`RAIL_CHORDS`] chords.
+/// A segment's points: a line's two ends, a curve in at least [`RAIL_CHORDS`] chords, each within
+/// [`PATH_CHORD`] of it. A curve that takes fewer is drawn finer until it has them (pinned by
+/// `a_rails_curve_drawn_in_more_chords_stays_within_them`); one that never does is straight to
+/// within a few nanometres, where any points of it do.
 fn rail_curve(s: &PathSeg) -> Vec<Vec3> {
-    let after = s.points_after_start(PATH_CHORD);
-    let mut pts = vec![s.start()];
-    if after.len() >= RAIL_CHORDS || is_line(s) {
-        pts.extend(after);
-    } else {
-        pts.extend((1..RAIL_CHORDS).filter_map(|i| s.along(i as f64 / RAIL_CHORDS as f64)).map(|(p, _)| p));
-        pts.push(s.end());
-    }
-    pts
+    // A quarter of the distance takes about twice the chords.
+    let finer = std::iter::successors(Some(PATH_CHORD), |tol| Some(tol / 4.0)).take(12);
+    let drawn = finer.map(|tol| s.points_after_start(tol)).find(|after| after.len() >= RAIL_CHORDS || is_line(s));
+    let after = drawn.unwrap_or_else(|| {
+        let inside = (1..RAIL_CHORDS).filter_map(|i| s.along(i as f64 / RAIL_CHORDS as f64)).map(|(p, _)| p);
+        inside.chain(std::iter::once(s.end())).collect()
+    });
+    std::iter::once(s.start()).chain(after).collect()
 }
 
 /// Whether the segment is a line (a sketch line on its plane too).

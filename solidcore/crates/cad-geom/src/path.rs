@@ -657,8 +657,10 @@ pub fn chord_bulges(points: &[Vec3], within: f64) -> Vec<f64> {
 /// How far from where a curve crosses a plane its polyline may cross it, along the plane: the
 /// polyline's chord `a`..`b` crosses there and lies within `tol` of the curve
 /// ([`chord_bulges`]), so it is `tol` over the sine of the angle between the chord
-/// and the plane of normal `normal` (within the curve's own bend over that length). A chord that
-/// all but runs along the plane is taken at ten times `tol`, and so is one with no direction.
+/// and the plane of normal `normal` (within the curve's own bend over that length). It stops at
+/// ten times `tol`, for a chord within 6 degrees of the plane and for one with no direction: the
+/// curve may then cross farther off, and is not found to, rather than any point of the plane being
+/// taken for the crossing.
 #[must_use]
 pub fn crossing_reach(tol: f64, a: Vec3, b: Vec3, normal: Vec3) -> f64 {
     let square = unit3(b - a)
