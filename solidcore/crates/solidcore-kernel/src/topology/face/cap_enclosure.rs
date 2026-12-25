@@ -41,7 +41,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::bezier::MAX_SHORT_DEGREE;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, NOW};
-use crate::nurbs::srf_basic::Direction;
+use crate::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use crate::nurbs::srf_tool::p1::decompose_to_bez;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -440,13 +440,15 @@ impl<'a> SupportedSurface<'a> {
 /// Proved `#2412` cap-enclosure classification for one intersection curve between two faces.
 ///
 /// Propagates [`SolidError::Unported`](crate::error::SolidError::Unported) and cancellation;
-/// non-fatal geometric query failures return [`CapVerdict::Undecided`].
+/// non-fatal geometric query failures return [`CapVerdict::Undecided`]. `patches` is the pair's
+/// own, the same for all its curves.
 pub(crate) fn enclose_cap(
     k: &Kernel,
     breps: &mut CapBreps<'_>,
     faces: [FaceId; 2],
     surfaces: [&Surface; 2],
     uv_curves: [Option<&Curve>; 2],
+    patches: &mut PairPatches,
     approx_tol_3d: f64,
 ) -> Result<CapVerdict> {
     if !approx_tol_3d.is_finite() || approx_tol_3d <= 0.0 {
@@ -489,6 +491,7 @@ pub(crate) fn enclose_cap(
                 pln,
                 bsp,
                 uv_curves[1],
+                patches,
                 approx_tol_3d,
             )
         }
@@ -501,6 +504,7 @@ pub(crate) fn enclose_cap(
                 pln,
                 bsp,
                 uv_curves[0],
+                patches,
                 approx_tol_3d,
             )
         }
@@ -1920,6 +1924,117 @@ fn max_dist_to_box_hi(b: Ivl3, p: Point3) -> f64 {
         .hi
 }
 
+/// A B-spline surface taken apart into its Bézier patches, with what the enclosure reads off
+/// its whole net.
+struct SplinePatches {
+    grid: Vec<Vec<NurbSurface>>,
+    /// Rounding slack of a patch's control points and weights.
+    slack_xyz: f64,
+    slack_w: f64,
+    /// The knot extent in u and v.
+    dom_u: Ivl,
+    dom_v: Ivl,
+    /// Whether the surface closes on itself in u and v.
+    closed: [bool; 2],
+}
+
+impl SplinePatches {
+    /// `None` where the surface has no patches the enclosure can use.
+    fn new(k: &Kernel, srf: &NurbSurface) -> Result<Option<Self>> {
+        let (p_deg, q_deg) = srf.degrees();
+        if p_deg > MAX_SHORT_DEGREE || q_deg > MAX_SHORT_DEGREE {
+            return Ok(None);
+        }
+
+        // Higham decomposition rounding slack matching `surface::implicit::off_surface_bound`.
+        let mut max_xyz = 0.0_f64;
+        let mut max_w = 0.0_f64;
+        for row in srf.rows() {
+            for c in row {
+                let w = if c.w == NOW { 1.0 } else { c.w };
+                if !c.x.is_finite()
+                    || !c.y.is_finite()
+                    || !c.z.is_finite()
+                    || !w.is_finite()
+                    || w <= 0.0
+                {
+                    return Ok(None);
+                }
+                max_xyz = max_xyz.max(c.x.abs()).max(c.y.abs()).max(c.z.abs());
+                max_w = max_w.max(w.abs());
+            }
+        }
+        let levels = 2usize
+            .saturating_mul(p_deg)
+            .saturating_add(p_deg.saturating_mul(p_deg.saturating_sub(1)) / 2)
+            .saturating_add(2usize.saturating_mul(q_deg))
+            .saturating_add(q_deg.saturating_mul(q_deg.saturating_sub(1)) / 2);
+        let g = gamma(8usize.saturating_mul(levels).saturating_add(16));
+        let slack_xyz = round_up(g * max_xyz);
+        let slack_w = round_up(g * max_w);
+
+        k.check_cancelled(OP)?;
+        let bez_grid = match decompose_to_bez(srf) {
+            Ok(grid) => grid,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(_) => return Ok(None),
+        };
+
+        // The full UV knot extent of the patches.
+        let mut dom_u_lo = f64::INFINITY;
+        let mut dom_u_hi = f64::NEG_INFINITY;
+        let mut dom_v_lo = f64::INFINITY;
+        let mut dom_v_hi = f64::NEG_INFINITY;
+        for strip in &bez_grid {
+            for patch in strip {
+                let (Some(&u_lo), Some(&u_hi)) = (patch.u_knots().first(), patch.u_knots().last())
+                else {
+                    return Ok(None);
+                };
+                let (Some(&v_lo), Some(&v_hi)) = (patch.v_knots().first(), patch.v_knots().last())
+                else {
+                    return Ok(None);
+                };
+                dom_u_lo = dom_u_lo.min(u_lo);
+                dom_u_hi = dom_u_hi.max(u_hi);
+                dom_v_lo = dom_v_lo.min(v_lo);
+                dom_v_hi = dom_v_hi.max(v_hi);
+            }
+        }
+        if !(dom_u_lo.is_finite()
+            && dom_u_hi.is_finite()
+            && dom_v_lo.is_finite()
+            && dom_v_hi.is_finite()
+            && dom_u_lo < dom_u_hi
+            && dom_v_lo < dom_v_hi)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            grid: bez_grid,
+            slack_xyz,
+            slack_w,
+            dom_u: Ivl::checked(dom_u_lo, dom_u_hi),
+            dom_v: Ivl::checked(dom_v_lo, dom_v_hi),
+            closed: [srf.is_closed(Direction::U), srf.is_closed(Direction::V)],
+        }))
+    }
+}
+
+/// The patches of the one B-spline surface of a pair of faces, taken apart for the first curve
+/// that needs them and kept for the pair's other curves. Use a new one for every pair.
+#[derive(Default)]
+pub(crate) struct PairPatches(Option<Option<SplinePatches>>);
+
+impl PairPatches {
+    fn of(&mut self, k: &Kernel, srf: &NurbSurface) -> Result<Option<&SplinePatches>> {
+        if self.0.is_none() {
+            self.0 = Some(SplinePatches::new(k, srf)?);
+        }
+        Ok(self.0.as_ref().and_then(Option::as_ref))
+    }
+}
+
 /// Proved `#2412` enclosure for Plane vs. B-spline / `ProceduralBlend`.
 ///
 /// On a closed skin a cap can lie across the seam. Its UV curve is then no closed loop, or the
@@ -1934,6 +2049,7 @@ fn enclose_plane_bspline(
     pln: PlaneData,
     bsp_data: BSplineData<'_>,
     uv_bsp: Option<&Curve>,
+    patches: &mut PairPatches,
     tol: f64,
 ) -> Result<CapVerdict> {
     let mut cut_at_seam = false;
@@ -1945,6 +2061,7 @@ fn enclose_plane_bspline(
         pln,
         bsp_data,
         uv_bsp,
+        patches,
         tol,
         &mut cut_at_seam,
     )?;
@@ -1966,6 +2083,7 @@ fn enclose_plane_bspline_in_box(
     pln: PlaneData,
     bsp_data: BSplineData<'_>,
     uv_bsp: Option<&Curve>,
+    patches: &mut PairPatches,
     tol: f64,
     cut_at_seam: &mut bool,
 ) -> Result<CapVerdict> {
@@ -1996,88 +2114,32 @@ fn enclose_plane_bspline_in_box(
     let Some(srf_nurb) = bsp_data.bsp.gw_nurb() else {
         return Ok(CapVerdict::Undecided);
     };
-    let (p_deg, q_deg) = srf_nurb.degrees();
-    if p_deg > MAX_SHORT_DEGREE || q_deg > MAX_SHORT_DEGREE {
+    let Some(SplinePatches {
+        grid: bez_grid,
+        slack_xyz,
+        slack_w,
+        dom_u,
+        dom_v,
+        closed,
+    }) = patches.of(k, srf_nurb)?
+    else {
         return Ok(CapVerdict::Undecided);
-    }
-
-    // Higham decomposition rounding slack matching `surface::implicit::off_surface_bound`.
-    let mut max_xyz = 0.0_f64;
-    let mut max_w = 0.0_f64;
-    for row in srf_nurb.rows() {
-        for c in row {
-            let w = if c.w == NOW { 1.0 } else { c.w };
-            if !c.x.is_finite()
-                || !c.y.is_finite()
-                || !c.z.is_finite()
-                || !w.is_finite()
-                || w <= 0.0
-            {
-                return Ok(CapVerdict::Undecided);
-            }
-            max_xyz = max_xyz.max(c.x.abs()).max(c.y.abs()).max(c.z.abs());
-            max_w = max_w.max(w.abs());
-        }
-    }
-    let levels = 2usize
-        .saturating_mul(p_deg)
-        .saturating_add(p_deg.saturating_mul(p_deg.saturating_sub(1)) / 2)
-        .saturating_add(2usize.saturating_mul(q_deg))
-        .saturating_add(q_deg.saturating_mul(q_deg.saturating_sub(1)) / 2);
-    let g = gamma(8usize.saturating_mul(levels).saturating_add(16));
-    let slack_xyz = round_up(g * max_xyz);
-    let slack_w = round_up(g * max_w);
-
-    k.check_cancelled(OP)?;
-    let bez_grid = match decompose_to_bez(srf_nurb) {
-        Ok(grid) => grid,
-        Err(err) if err.is_unported_or_cancelled() => return Err(err),
-        Err(_) => return Ok(CapVerdict::Undecided),
     };
+    let (slack_xyz, slack_w) = (*slack_xyz, *slack_w);
 
-    // Determine the full UV knot extent of `bez_grid` and expand `loop_u x loop_v` into a
-    // surrounding search box `search_u x search_v`. Never clip tightly to the fitted pcurve's
-    // box before proving an outer opposite-sign barrier (`cap_sign * F < 0` on all of `∂B`),
-    // so an inward-bowed fitted rim cannot hide a tall outer lobe (Doot Round 6 `bd482c7d`).
-    let mut dom_u_lo = f64::INFINITY;
-    let mut dom_u_hi = f64::NEG_INFINITY;
-    let mut dom_v_lo = f64::INFINITY;
-    let mut dom_v_hi = f64::NEG_INFINITY;
-    for strip in &bez_grid {
-        for patch in strip {
-            let (Some(&u_lo), Some(&u_hi)) = (patch.u_knots().first(), patch.u_knots().last())
-            else {
-                return Ok(CapVerdict::Undecided);
-            };
-            let (Some(&v_lo), Some(&v_hi)) = (patch.v_knots().first(), patch.v_knots().last())
-            else {
-                return Ok(CapVerdict::Undecided);
-            };
-            dom_u_lo = dom_u_lo.min(u_lo);
-            dom_u_hi = dom_u_hi.max(u_hi);
-            dom_v_lo = dom_v_lo.min(v_lo);
-            dom_v_hi = dom_v_hi.max(v_hi);
-        }
-    }
-    if !(dom_u_lo.is_finite()
-        && dom_u_hi.is_finite()
-        && dom_v_lo.is_finite()
-        && dom_v_hi.is_finite()
-        && dom_u_lo < dom_u_hi
-        && dom_v_lo < dom_v_hi)
-    {
-        return Ok(CapVerdict::Undecided);
-    }
-
+    // Expand `loop_u x loop_v` into a surrounding search box `search_u x search_v`. Never clip
+    // tightly to the fitted pcurve's box before proving an outer opposite-sign barrier
+    // (`cap_sign * F < 0` on all of `∂B`), so an inward-bowed fitted rim cannot hide a tall
+    // outer lobe (Doot Round 6 `bd482c7d`).
     let pad_u = 0.5 * (loop_u.hi - loop_u.lo);
     let pad_v = 0.5 * (loop_v.hi - loop_v.lo);
     let search_u = Ivl::checked(
-        (loop_u.lo - pad_u).max(dom_u_lo),
-        (loop_u.hi + pad_u).min(dom_u_hi),
+        (loop_u.lo - pad_u).max(dom_u.lo),
+        (loop_u.hi + pad_u).min(dom_u.hi),
     );
     let search_v = Ivl::checked(
-        (loop_v.lo - pad_v).max(dom_v_lo),
-        (loop_v.hi + pad_v).min(dom_v_hi),
+        (loop_v.lo - pad_v).max(dom_v.lo),
+        (loop_v.hi + pad_v).min(dom_v.hi),
     );
     if !(search_u.is_finite()
         && search_v.is_finite()
@@ -2087,15 +2149,13 @@ fn enclose_plane_bspline_in_box(
         return Ok(CapVerdict::Undecided);
     }
 
-    *cut_at_seam = ((loop_u.lo - pad_u <= dom_u_lo || loop_u.hi + pad_u >= dom_u_hi)
-        && srf_nurb.is_closed(Direction::U))
-        || ((loop_v.lo - pad_v <= dom_v_lo || loop_v.hi + pad_v >= dom_v_hi)
-            && srf_nurb.is_closed(Direction::V));
+    *cut_at_seam = ((loop_u.lo - pad_u <= dom_u.lo || loop_u.hi + pad_u >= dom_u.hi) && closed[0])
+        || ((loop_v.lo - pad_v <= dom_v.lo || loop_v.hi + pad_v >= dom_v.hi) && closed[1]);
 
     // Build initial clipped Bézier patches tiling `search_u x search_v`.
     let mut queue: VecDeque<IvlBezierPatch> = VecDeque::new();
     let mut clipped_patches: Vec<IvlBezierPatch> = Vec::new();
-    for strip in &bez_grid {
+    for strip in bez_grid {
         k.check_cancelled(OP)?;
         for patch in strip {
             let (Some(&u_lo), Some(&u_hi)) = (patch.u_knots().first(), patch.u_knots().last())
@@ -2706,6 +2766,7 @@ mod tests {
                 [pf, sf],
                 [&p_surf, &surf],
                 [None, Some(&uv_crv)],
+                &mut PairPatches::default(),
                 tol,
             )
             .unwrap();
@@ -2732,6 +2793,7 @@ mod tests {
                 [pf, sf],
                 [&p_surf, &surf],
                 [None, None],
+                &mut PairPatches::default(),
                 tol,
             )
             .unwrap();
@@ -3020,6 +3082,7 @@ mod tests {
             [pf, sf],
             [&p_surf, &surf],
             [None, Some(&uv_crv)],
+            &mut PairPatches::default(),
             tol,
         )
         .unwrap();

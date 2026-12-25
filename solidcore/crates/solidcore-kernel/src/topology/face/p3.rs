@@ -156,7 +156,7 @@ use crate::topology::edge::{self, NotifyEnv};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::edgeuse::p3 as eu3;
-use crate::topology::face::cap_enclosure::{enclose_cap, CapBreps, CapVerdict};
+use crate::topology::face::cap_enclosure::{enclose_cap, CapBreps, CapVerdict, PairPatches};
 use crate::topology::face::p2 as face2;
 use crate::topology::loopuse as lu1;
 use crate::topology::topology as topo;
@@ -3772,6 +3772,7 @@ pub fn face_intersect_breps_cached(
             // enclosure (`cap_enclosure::enclose_cap`); pair kinds without an enclosure yet
             // (such as B-spline/B-spline) and caps across a B-spline's seam fall through explicitly to the legacy sampled check.
             let mut caps: Vec<Point3> = Vec::new();
+            let mut patches = PairPatches::default();
             let mut ii = 0;
             while ii < curves_3d.len() {
                 let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
@@ -3779,13 +3780,14 @@ pub fn face_intersect_breps_cached(
                     Some(curve) if !touching => {
                         let uv1 = uv_curves1.get(ii).and_then(Option::as_ref);
                         let uv2 = uv_curves2.get(ii).and_then(Option::as_ref);
-                        let enclose = |breps: &mut CapBreps<'_>| {
+                        let mut enclose = |breps: &mut CapBreps<'_>| {
                             enclose_cap(
                                 k,
                                 breps,
                                 [f, other],
                                 [&surface, other_surface],
                                 [uv1, uv2],
+                                &mut patches,
                                 approx_tol_3d,
                             )
                         };
