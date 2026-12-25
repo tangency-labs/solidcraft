@@ -172,13 +172,7 @@ impl ThermalLengths {
     /// other group kept where it is at that end. `None` when the group does not move the value, or
     /// the law has lost its meaning there.
     #[must_use]
-    pub fn crossing(
-        &self,
-        end: &ThermalEnd,
-        value: f64,
-        group: usize,
-        target: f64,
-    ) -> Option<f64> {
+    pub fn crossing(&self, end: &ThermalEnd, value: f64, group: usize, target: f64) -> Option<f64> {
         let slope = end.slopes.get(group).copied().flatten()?;
         let at = end.temperatures.get(group)? + (target - value) / slope;
         let lawful = self
@@ -260,10 +254,8 @@ mod tests {
             reference: 20.0,
             groups: vec![span(-40.0, 90.0), span(0.0, 50.0)],
         };
-        let terms = [(0, 1.0), (1, -1.0), (2, -1.0)].map(|(input, coefficient)| Term {
-            input,
-            coefficient,
-        });
+        let terms = [(0, 1.0), (1, -1.0), (2, -1.0)]
+            .map(|(input, coefficient)| Term { input, coefficient });
         let r = all.range(&terms).unwrap();
         assert_eq!(r.low.slopes, [None, None]);
         assert_eq!(all.crossing(&r.low, r.low.sum.min, 0, 1.0), None);
@@ -293,14 +285,7 @@ mod tests {
         for _ in 0..300 {
             let all = ThermalLengths {
                 inputs: (0..4)
-                    .map(|i| {
-                        length(
-                            draw(-50.0, 100.0),
-                            draw(0.0, 0.5),
-                            draw(-1e-4, 3e-4),
-                            i % 2,
-                        )
-                    })
+                    .map(|i| length(draw(-50.0, 100.0), draw(0.0, 0.5), draw(-1e-4, 3e-4), i % 2))
                     .collect(),
                 reference: 20.0,
                 groups: vec![
@@ -330,10 +315,7 @@ mod tests {
             let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
             for corner in 0_u32..64 {
                 let bit = |i: u32| f64::from((corner >> i) & 1);
-                let v = at(
-                    [bit(0), bit(1)],
-                    [2, 3, 4, 5].map(|i| 2.0 * bit(i) - 1.0),
-                );
+                let v = at([bit(0), bit(1)], [2, 3, 4, 5].map(|i| 2.0 * bit(i) - 1.0));
                 low = low.min(v);
                 high = high.max(v);
             }
