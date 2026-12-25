@@ -4942,3 +4942,27 @@ fn constraints_project_preselected_external_edges_and_vertices() {
         panic!("expected spline");
     }
 }
+
+/// At the limit of solves a group's count is not handed to a half that nobody judged: it would
+/// keep both sizes of one circle and report the other's freedom as gone (#40053).
+#[test]
+fn dimensions_left_unjudged_at_the_limit_of_solves_are_not_kept() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 20], "radius": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 20], "radius": 7}));
+    let sk = sketch(&s);
+    let circles: Vec<usize> = (0..sk.curves.len()).filter(|i| matches!(sk.curves[*i].kind, CurveKind::Circle { .. })).collect();
+    let group = [
+        (0, ConstraintKind::Diameter { c: circles[1], value: 14.0 }),
+        (1, ConstraintKind::Diameter { c: circles[0], value: 10.0 }),
+        (2, ConstraintKind::Radius { c: circles[0], value: 5.0 }),
+    ];
+    let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
+    let kept = |trials: usize| {
+        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
+        dims.keep(&group, None);
+        (dims.kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), dims.dof)
+    };
+    assert_eq!(kept(0), (vec![0, 1], dof - 2));
+    assert_eq!(kept(super::MAX_TRIALS - 1), (vec![], dof));
+}

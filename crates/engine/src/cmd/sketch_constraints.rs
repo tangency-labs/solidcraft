@@ -258,7 +258,10 @@ impl MeasuredDims {
         let before = self.dof;
         self.keep(first, None);
         let taken = before.saturating_sub(self.dof);
-        self.keep(second, removes.and_then(|r| r.checked_sub(taken)).filter(|r| *r <= second.len()));
+        // With no solves left the first half may be unjudged, so what is left of the count could
+        // be its own: the second half is not judged by it either.
+        let left = removes.filter(|_| self.trials < MAX_TRIALS).and_then(|r| r.checked_sub(taken));
+        self.keep(second, left.filter(|r| *r <= second.len()));
     }
 }
 
