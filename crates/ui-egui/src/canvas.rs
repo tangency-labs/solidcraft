@@ -251,8 +251,9 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::Plastic(_) => (at, normal),
         // A surface extrude's walls begin at its Start offset, as a solid extrude does.
         Kind::Surface(crate::dialogs_surface::Surf::Extrude { start, offset_start: true, .. }) if !start.trim().is_empty() => {
-            let n = normal?;
-            (at + n * crate::length_input::eval(&app.session.doc, start, ValueKind::Length).ok()?, Some(n))
+            let plane = cad_values::Plane::from_normal(at, normal?)?;
+            let from = plane.offset(crate::length_input::eval(&app.session.doc, start, ValueKind::Length).ok()?);
+            (from.origin, Some(from.normal()))
         }
         // A surface extrude's profiles stand square to their sketch, as a solid extrude's do.
         Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => (at, normal),
@@ -1418,10 +1419,20 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Where Distance 2's arrow is on screen, which the first arrow gives way to along it.
     let mut second_line = None;
     // Distance 2 stays on the side Direction gives it, whatever the sign of Distance 1. With
-    // All the first side is the through-all reach, and the model sends the second side the
-    // other way from it. (To Object's side is already in `sign`, and All is off with it.)
-    let second_dir =
-        dir.map(|n| n * solidcraft_engine::doc::second_side(all_span.map_or(sign, |reach| sign * reach), sign < 0.0, all_span.is_some()));
+    // All the first side is the through-all reach, and To Object's ends at the object moved past
+    // it by the offset, which can carry that end back across the start: the model sends the
+    // second side the other way from where the first one ends.
+    let to_end = to_span.map(|span| {
+        let offset = match &d.kind {
+            Kind::Extrude { to_offset, .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { to_offset, .. }) => {
+                crate::length_input::eval(&app.session.doc, to_offset, ValueKind::Length).unwrap_or(0.0)
+            }
+            _ => 0.0,
+        };
+        span + sign * offset
+    });
+    let first_end = to_end.or(all_span.map(|reach| sign * reach));
+    let second_dir = dir.map(|n| n * solidcraft_engine::doc::second_side(first_end.unwrap_or(sign), sign < 0.0, first_end.is_some()));
     if let (
         Kind::Extrude { direction: crate::dialogs::TWO_SIDES | crate::dialogs::TWO_SIDES_REVERSED, distance2, .. }
         | Kind::Surface(crate::dialogs_surface::Surf::Extrude {
@@ -2080,6 +2091,10 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         *direction = reversed;
         smart.manual_dir = true;
         *auto_op = false;
+    }
+    // Surface Extrude's too, but not To Object's: that goes toward its object, whatever the direction.
+    if reverse && let Kind::Surface(crate::dialogs_surface::Surf::Extrude { direction, to_object: false, .. }) = &mut d.kind {
+        *direction = crate::dialogs_surface::reversed_side(*direction);
     }
     // A double-click that just reversed the direction leaves Distance 2's side to the next frame.
     if dot_drawn

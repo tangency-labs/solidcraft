@@ -146,7 +146,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// `to_next`: the extent is To Next (each wall runs on until it meets a body).
             /// `taper`: the angle the walls lean by, as typed, sent while it is not zero or the
             /// feature has one (`taper_present`: an authored zero taper is still a parameter).
-            /// `taper_kept`: the edited feature has a zero one beside an extent that takes no other.
+            /// `taper_saved`: the edited feature has one. `taper_kept`: its zero one stays beside an
+            /// extent that takes no other.
             /// `distance2`: Two Sides' second distance. `corner`: how the taper closes a sharp
             /// corner (none: the command chooses); `corner_saved`: the edited feature has a rule,
             /// which the command can change but not take off. `start`: how far from the sketch
@@ -161,6 +162,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 to_offset: String,
                 taper: String,
                 taper_present: bool,
+                taper_saved: bool,
                 taper_kept: bool,
                 corner: Option<DraftCorner>,
                 corner_saved: bool,
@@ -643,6 +645,29 @@ fn side_label(direction: usize) -> &'static str {
     EXTRUDE_SIDES.get(direction).map_or("", |(label, _)| *label)
 }
 
+/// The side `direction` (an index into [`EXTRUDE_SIDES`]) turned the other way: One Side and
+/// Flipped swap, as Two Sides' two forms do; Symmetric stays.
+pub(crate) fn reversed_side(direction: usize) -> usize {
+    match direction {
+        0 => 2,
+        2 => 0,
+        TWO_SIDES => TWO_SIDES_REVERSED,
+        TWO_SIDES_REVERSED => TWO_SIDES,
+        other => other,
+    }
+}
+
+/// Whether the To Object of a surface extrude's picks is a face that takes no second side: a
+/// curved one, or a flat one not square to the profiles (`face_square_level`, which the build
+/// asks too). Not while either is still to pick; a point always takes one.
+pub(crate) fn object_takes_one_side(s: &solidcraft_engine::Session, inputs: &[SelInput]) -> bool {
+    let object = inputs.iter().find(|input| input.label == crate::dialogs::TO_OBJECT).and_then(|input| input.items.first());
+    let Some(Sel::Face { body, index, .. }) = object else { return false };
+    let Some(plane) = items(inputs, 0).first().and_then(|first| crate::dialogs::profile_plane(s, first)) else { return false };
+    let state = crate::open_meshing::session_world(s);
+    state.body(body).is_some_and(|b| matches!(b.body.face_square_level(*index, plane.normal(), plane.origin), Ok(None)))
+}
+
 /// Whether a surface extrude to the side `direction` (an index into [`EXTRUDE_SIDES`]) takes a
 /// taper: One Side and Flipped do, Symmetric and Two Sides do not yet.
 fn extrude_tapers(direction: usize) -> bool {
@@ -752,6 +777,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             to_offset: String::new(),
             taper: "0 deg".into(),
             taper_present: false,
+            taper_saved: false,
             taper_kept: false,
             corner: None,
             corner_saved: false,
@@ -936,6 +962,7 @@ pub(crate) fn rows(
             to_offset,
             taper,
             taper_present,
+            taper_saved,
             taper_kept,
             corner,
             corner_saved,
@@ -943,6 +970,7 @@ pub(crate) fn rows(
             offset_start,
             show_advanced,
         } => {
+            let tapered = !*to_object && !*to_next && extrude_tapers(*direction);
             let mut extent = if *to_object {
                 1
             } else if *to_next {
@@ -971,7 +999,10 @@ pub(crate) fn rows(
                 // The first side goes toward the object; Two Sides adds a distance the other way.
                 let before = usize::from(two_sided(*direction));
                 let mut sides = before;
-                render(host, [Field::segments("object_direction", "Direction", &mut sides, &[side_label(0), side_label(TWO_SIDES)], &[])]);
+                // A curved or slanted face takes no second side; Two Sides already chosen can be taken off.
+                if before == 1 || !drafts.one_way_object {
+                    render(host, [Field::segments("object_direction", "Direction", &mut sides, &[side_label(0), side_label(TWO_SIDES)], &[])]);
+                }
                 if sides != before {
                     *direction = match *direction {
                         TWO_SIDES => 0,
@@ -1011,8 +1042,11 @@ pub(crate) fn rows(
                 }
             }
             // A taper leans the walls of one side, as Extrude's does. A zero one the feature was
-            // saved with beside another extent shows there too.
+            // saved with shows beside another extent too.
             let tapers = !*to_object && !*to_next && extrude_tapers(*direction);
+            if tapered && !tapers {
+                *taper_kept = *taper_saved && *taper_present && !taper_leans(taper);
+            }
             if tapers || *taper_kept {
                 let before = taper.clone();
                 enter |= render(
@@ -2507,6 +2541,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 to_offset: extent.to_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0 deg".into()),
                 taper_present: extent.taper.is_some(),
+                taper_saved: extent.taper.is_some(),
                 taper_kept: extent.taper.is_some() && (extent.to.is_some() || *to_next || !extrude_tapers(direction)),
                 corner: extent.corner,
                 corner_saved: extent.corner.is_some(),

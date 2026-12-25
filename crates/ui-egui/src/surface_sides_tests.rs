@@ -380,21 +380,132 @@ fn surface_extrude_taper_corners_show_with_a_taper() {
     assert_eq!(extent(&h).corner, None);
 }
 
+/// The arrow `handle` of profiles about (5, 5) ends at the height `z`.
+fn assert_tip(h: &mut Harness, handle: &str, z: f64) {
+    let tip = h.at(&json!({"world":[5,5,z]})).unwrap();
+    let at = h.at(&json!({"handle":handle})).unwrap_or_else(|_| panic!("{handle} is shown"));
+    assert!((at[0] - tip[0]).abs() < 1.0 && (at[1] - tip[1]).abs() < 1.0, "{handle}: {at:?} expected {tip:?}");
+}
+
 /// The second distance has its own drag arrow, the other way from the first, and both begin at
 /// the Start offset. A short arrow is drawn longer than its distance, so both are 10 mm or more.
 #[test]
 fn surface_extrude_two_sides_has_a_second_arrow_from_the_start() {
     let mut h = walls(json!({"distance":"10 mm","distance2":"14 mm","start_offset":"3 mm"}));
     open(&mut h);
-    let near = |h: &mut Harness, handle: &str, z: f64| {
-        let tip = h.at(&json!({"world":[5,5,z]})).unwrap();
-        let at = h.at(&json!({"handle":handle})).unwrap_or_else(|_| panic!("{handle} is shown"));
-        assert!((at[0] - tip[0]).abs() < 1.0 && (at[1] - tip[1]).abs() < 1.0, "{handle}: {at:?} expected {tip:?}");
-    };
-    near(&mut h, "arrow", 13.0);
-    near(&mut h, "arrow2", -11.0);
+    assert_tip(&mut h, "arrow", 13.0);
+    assert_tip(&mut h, "arrow2", -11.0);
     ok(&mut h);
     assert_heights(&h, -11.0, 13.0);
+}
+
+/// A To Offset that carries the first side back across the sketch turns the second side round too:
+/// its arrow points where the model puts that side, in the solid Extrude's window as well.
+#[test]
+fn to_object_carried_back_past_the_sketch_turns_the_second_arrow_round() {
+    let back = json!({"to":[5,5,20],"to_offset":"-32 mm","distance2":"14 mm"});
+    let mut h = walls(back.clone());
+    assert_heights(&h, -12.0, 14.0);
+    open(&mut h);
+    assert_tip(&mut h, "arrow", -12.0);
+    assert_tip(&mut h, "arrow2", 14.0);
+    ok(&mut h);
+    assert_heights(&h, -12.0, 14.0);
+
+    let mut h = walls(json!({"distance":"1 mm"}));
+    let mut solid = json!({"sketch":"Base","operation":"new","name":"Block","body_name":"Block"});
+    solid.as_object_mut().unwrap().extend(back.as_object().unwrap().clone());
+    h.app.run("solid.extrude", solid).unwrap();
+    h.frames(4);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":"Block"}})).unwrap();
+    h.frames(8);
+    assert_tip(&mut h, "arrow2", 14.0);
+}
+
+/// Double-clicking the arrow in the view turns the direction round and keeps the distances, as in
+/// Extrude: One Side and Flipped swap, and Two Sides' sides do. Symmetric and To Object stay.
+#[test]
+fn surface_extrude_arrow_double_click_reverses_the_direction() {
+    let turn_round = |h: &mut Harness| {
+        open(h);
+        h.step(&json!({"click":{"handle":"arrow"},"double":true})).unwrap();
+        h.frames(2);
+        ok(h);
+    };
+    let mut h = walls(json!({"distance":"10 mm"}));
+    turn_round(&mut h);
+    assert_heights(&h, -10.0, 0.0);
+    turn_round(&mut h);
+    assert_heights(&h, 0.0, 10.0);
+
+    let mut h = walls(json!({"distance":"10 mm","distance2":"4 mm"}));
+    turn_round(&mut h);
+    assert_eq!(extent(&h).direction, Direction::Negative);
+    assert_heights(&h, -10.0, 4.0);
+    turn_round(&mut h);
+    assert_heights(&h, -4.0, 10.0);
+
+    for stays in [json!({"distance":"10 mm","direction":"symmetric"}), json!({"to":[5,5,20]})] {
+        let mut h = walls(stays.clone());
+        let before = heights(&h);
+        open(&mut h);
+        let side = direction(&h);
+        h.step(&json!({"click":{"handle":"arrow"},"double":true})).unwrap();
+        h.frames(2);
+        assert_eq!(direction(&h), side, "{stays}");
+        ok(&mut h);
+        assert_heights(&h, before.0, before.1);
+    }
+}
+
+/// A zero taper the feature was saved with stays when another extent is chosen, and its row with
+/// it; one that leans the walls is hidden there and not sent.
+#[test]
+fn surface_extrude_saved_zero_taper_stays_when_the_direction_changes() {
+    for side in ["Two Sides", "Symmetric"] {
+        let mut h = walls(json!({"distance":"10 mm","taper":"0 deg"}));
+        open(&mut h);
+        choose(&mut h, "Direction", side);
+        assert!(shown(&mut h, "Taper Angle"), "{side}");
+        ok(&mut h);
+        assert_eq!(extent(&h).taper.as_deref(), Some("0 deg"), "{side}");
+        // Leaning walls take one side: that taper goes, and comes back with One Side.
+        open(&mut h);
+        choose(&mut h, "Direction", "One Side");
+        h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
+        h.frames(3);
+        choose(&mut h, "Direction", side);
+        assert!(!shown(&mut h, "Taper Angle"), "{side}");
+        ok(&mut h);
+        assert_eq!(extent(&h).taper, None, "{side}");
+    }
+}
+
+/// A curved face takes no second side, so To Object offers none there. Two Sides chosen before the
+/// face stays in view, to be taken off.
+#[test]
+fn surface_extrude_to_a_curved_face_offers_no_second_side() {
+    let mut h = walls(json!({"to":[5,5,20]}));
+    open(&mut h);
+    assert!(shown(&mut h, "Direction:Two Sides"), "a flat face square to the sketch takes one");
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    h.frames(4);
+
+    h.app.run("solid.sphere", json!({"center":[5,5,-30],"radius":15,"body_name":"Ball"})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch":"Base","to":[-2.2,-0.4,-18],"name":"Skirt","body_name":"Skirt"})).unwrap();
+    h.frames(4);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":"Skirt"}})).unwrap();
+    h.frames(8);
+    assert!(!shown(&mut h, "Direction:Two Sides"));
+    choose(&mut h, "Extent Type", "Distance");
+    choose(&mut h, "Direction", "Two Sides");
+    choose(&mut h, "Extent Type", "To Object");
+    assert!(shown(&mut h, "Direction:Two Sides") && shown(&mut h, "Distance 2"), "what is chosen stays in view");
+    pick(&mut h, "Direction", "One Side");
+    assert!(!shown(&mut h, "Direction:Two Sides") && !shown(&mut h, "Distance 2"));
+    ok(&mut h);
+    let FeatureKind::SurfaceExtrude { extent, .. } = &h.app.session.doc.find_feature("Skirt").unwrap().kind else { panic!("surface extrude") };
+    assert!(extent.to.is_some() && extent.distance2.is_none());
 }
 
 /// In an inch design the new lengths start in inches and what is typed is saved in them.

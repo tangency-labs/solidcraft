@@ -9543,8 +9543,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         ) => *axis = fresh.clone(),
         // The corner rule and the taper come back; what the edited feature was saved with does not.
         // A start that comes back opens the section it is in.
-        (Kind::Surface(crate::dialogs_surface::Surf::Extrude { corner_saved, taper_kept, offset_start, show_advanced, .. }), _) => {
-            (*corner_saved, *taper_kept, *show_advanced) = (false, false, *offset_start);
+        (Kind::Surface(crate::dialogs_surface::Surf::Extrude { corner_saved, taper_saved, taper_kept, offset_start, show_advanced, .. }), _) => {
+            (*corner_saved, *taper_saved, *taper_kept, *show_advanced) = (false, false, false, *offset_start);
         }
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;
@@ -9847,6 +9847,8 @@ pub(crate) struct ModeDrafts {
     /// Coil: the height of the measure not shown (centre line or overall).
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
+    /// Surface Extrude: the object picked takes no second side ([`crate::dialogs_surface::object_takes_one_side`]).
+    pub(crate) one_way_object: bool,
     fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
 }
 

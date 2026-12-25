@@ -2217,6 +2217,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     // Picked components moved earlier and not captured: Revert Position puts just them back.
     let revertible = if placing { crate::dialogs_move::revertible(app, d) } else { Vec::new() };
     let unresolved_axis = unresolved_coil_axis(d, &app.session);
+    d.mode_drafts.one_way_object = matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Extrude { to_object: true, .. }))
+        && crate::dialogs_surface::object_takes_one_side(&app.session, &d.inputs);
     match &mut d.kind {
         Kind::Revolve { angle, operation, .. } => {
             let cur = usize::from(to_object_on(&d.inputs));
