@@ -129,6 +129,7 @@ fn paste_components(
     let origin = crate::cmd::component_clone::Source::copied(copy);
     let mut computed: Option<Session> = None;
     let mut made = Vec::new();
+    let mut notices: Vec<String> = Vec::new();
     for (component, occurrence, world) in &copy.placed {
         let source_occurrence = copy.doc.occurrences.iter().find(|o| o.id == *occurrence).cloned();
         let transform = solidcraft_doc::mat_mul(&into_target, world);
@@ -137,6 +138,7 @@ fn paste_components(
         }
         let target = computed.as_ref().unwrap_or(s);
         let (next, out) = crate::cmd::component_clone::build(target, &origin, *component, source_occurrence, transform, to, Some(path.clone()), p)?;
+        notices.extend(out.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
         if let Some(id) = out.get("occurrence").and_then(Value::as_u64) {
             made.push(path.iter().copied().chain([id]).collect::<Vec<u64>>());
         }
@@ -145,5 +147,9 @@ fn paste_components(
     let Some(mut scratch) = computed else { return Err(bad("component.paste_from_design", "the copied components are gone")) };
     scratch.selection = made.iter().map(|path| crate::Sel::Occurrence { path: path.clone() }).collect();
     s.accept_computed(scratch)?;
-    Ok(json!({"paths": made, "component": to}))
+    // What could not come across is said, not dropped.
+    if notices.is_empty() {
+        return Ok(json!({"paths": made, "component": to}));
+    }
+    Ok(json!({"paths": made, "component": to, "notices": notices}))
 }

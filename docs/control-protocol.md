@@ -405,9 +405,8 @@ native menu and activate its footer. These specimens are not persistent engine
 results; actual production sources currently supply at most three Mode items.
 
 For tests of a lost graphics device, `ui.gpu_fixture {"action":"lose_device"}` reports the
-window's graphics device lost on the next frame, as a driver reset is reported. On SolidCraft's own
-window runner the app makes a new device and keeps the designs as they are; on eframe's runner it
-closes and starts again. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
+window's graphics device lost on the next frame, as a driver reset is reported. The app makes a
+new device and keeps the designs as they are. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
 devices replaced this session), `software` (the session now draws on the software renderer),
 `preparing` (the 3D view's pipelines are still being built) and `drawing` (the view built its model
 scene and the pipelines took it).
@@ -472,15 +471,23 @@ channel changes neither for a normal launch.
 
 ### Finding the port
 
-Each app that opens its channel writes the port to a discovery file beside the token files,
-`control/current.port` (same folders and permissions as below), and removes it at exit if no later
-app has replaced it: it names another port, or another app now holds that port's token file (two
-Flatpak windows, each with its own loopback, can listen on the same port number). It holds only
-the port, never the token. `solidcraft-cli mcp` with no
-arguments reads it, checks that something listens there and bridges to that app; with no app
-running, or with `--headless`, it runs a session of its own. `--connect 127.0.0.1:PORT` (only an address on this machine: loopback or `localhost`) and the
-other arguments still decide first. With several windows open, the most recently started one is
-the one found; use `--connect` for another.
+Each app's own files decide which app a program finds. Each app that opens its channel writes
+`<port>.token` and `<port>.pid` ([Token](#token)), and its `<port>.pid` ends with the word
+`control`. `solidcraft-cli mcp` with no arguments reads these files. It keeps the apps whose
+process still runs and whose port listens, and bridges to the one whose token file is newest: the
+app started last. Files that end without `control` (the agent chat's own endpoint) are never
+taken. With no app running, or with `--headless`, it runs a session of its own.
+`--connect HOST:PORT` (only an address on this machine: loopback or `localhost`) and the other
+arguments still decide first. With several windows open, use `--connect` for another one than the
+one started last.
+
+Each app also writes its port to a discovery file beside the token files,
+`control/current.port` (same folders and permissions as below), for programs that read it. It
+removes the file at exit if no later app has replaced it: the file names another port, or another
+app now holds that port's token file (two Flatpak windows, each with its own loopback, can listen
+on the same port number). It holds only the port, never the token. `solidcraft-cli mcp` reads it
+only when it finds no running app from the files that end with `control`, as with an app from
+before that word was written. It then checks that something listens on that port.
 
 Requests are one line `{"id": …, "method": "…", "params": {…}}`; replies are described below. Each request is one line `{"id": …, "method": "…", "params": {…}}`; each reply is one
 line `{"id": …, "ok": true, "result": …}` or `{"id": …, "ok": false, "error": "…"}`. Requests are
@@ -508,7 +515,8 @@ keeps it, but a custom folder gets no token file, and clients then need
 removed when the app exits, unless another launch has written its own token there since, and the
 next launch writes a new token. The token file's path is
 printed to stderr at start-up. Beside it, `<port>.pid` holds the app's process id (and, on Linux,
-its start time).
+its start time). For the app's control channel the line ends with the word `control`; a reader
+ignores fields it does not know.
 
 An app that is force-quit can't remove its files, so a later client may send that launch's token.
 When the app refuses it, `solidcraft-cli mcp` names the token file it read and when it was
@@ -612,6 +620,8 @@ an absent or false flag means there are no plugin tools to list or call.
 label metadata. The bridged MCP server checks it before requesting a labelled screenshot.
 `screenshot_shown: ["isolate", "hide", "opacity"]` advertises that `ui.render` takes those keys
 for one picture; the bridged MCP server refuses them for an app that does not advertise it.
+`screenshot_transparent: true` advertises that `ui.render` takes `transparent`; the bridged MCP
+server refuses it for an app that does not advertise it.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
@@ -1282,7 +1292,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.key` | `key` (egui key name, `Enter`, `Escape`…), `cmd?`, `ctrl?`, `shift?`, `alt?`, `pressed?` | By default, press and release, then release modifiers. With `pressed: true` or `false`, send only that edge; modifiers remain as given. `cmd` retains the legacy primary-modifier alias unless `ctrl` is explicit: `cmd:true, ctrl:false` sends physical Command, and both true sends Control+Command. `ui.move` can change modifiers between edges. |
 | `ui.text` | `text` | typed text |
 | `ui.screenshot` | `path?` | PNG of the window (needs a presented frame: a minimised or fully covered window answers at once with `hidden: true` and an error; use `ui.render`) |
-| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?`, `labels?`, `supersample?`, `isolate?`, `hide?`, `opacity?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter) with the device's best anti-aliasing (on a hardware GPU up to 8x multisampling and 2x supersampling, whatever the window's Anti-aliasing setting; on a software adapter 4x multisampling; `supersample` 1 or 2 says how many times larger each way the GPU draws it before filtering it down, by default 2 on a hardware GPU and 1 on a software one), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render. With `labels: "bodies"`, the PNG includes callouts and the reply includes the same label information as the [MCP screenshot](mcp.md#body-labels-in-screenshots). `isolate`, `hide` and `opacity` show bodies differently in this picture only, drawn from a copy of the design ([MCP screenshot](mcp.md#showing-bodies-for-one-screenshot)). |
+| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?`, `labels?`, `transparent?`, `supersample?`, `isolate?`, `hide?`, `opacity?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter) with the device's best anti-aliasing (on a hardware GPU up to 8x multisampling and 2x supersampling, whatever the window's Anti-aliasing setting; on a software adapter 4x multisampling; `supersample` 1 or 2 says how many times larger each way the GPU draws it before filtering it down, by default 2 on a hardware GPU and 1 on a software one), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render. With `labels: "bodies"`, the PNG includes callouts and the reply includes the same label information as the [MCP screenshot](mcp.md#body-labels-in-screenshots). With `transparent: true` the background is left out: clear pixels around the model, as `solidcraft-cli snapshot --transparent` (not together with `labels`). `isolate`, `hide` and `opacity` show bodies differently in this picture only, drawn from a copy of the design ([MCP screenshot](mcp.md#showing-bodies-for-one-screenshot)). |
 | `ui.confirm` | `accept?`: bool | answers the Delete confirmation (shown when a delete takes other features with it or makes some fail); without `accept`, what it lists |
 | `ui.messages` | `clear?`: `true` (empty the list), `open?`: bool (show or hide the Messages window) | every status message of this run, oldest first (the last 200; a message repeated in a row is one entry with a `count`): `messages` `[{text, error, at, count}]` (`at` in ms since the Unix epoch), and whether the window is `open` (#2763) |
 | `ui.documents` | `action?`: `new`, `switch`, `close`, `close_all`, `close_others`, `duplicate` (opens a copy of tab `index`, or the shown one, right after it: "<name> copy", unsaved, same view; the tab menu's Duplicate, handle `tab_menu:ui.duplicateTab`), `move`, `quit`; `index?`; `from?`, `to?` (move); `save_indices?`: array of tab indices to tick in the grouped save prompt; `save_row?`, `discard_row?`: tab index to save or discard and close in that prompt; `force?` (close without asking); `ask?` (default true; `false` refuses a dirty `close` without opening a prompt); `answer?`: `save`, `dont_save`, `cancel` (answers "save changes?"); `open_elsewhere?`: `read_only`, `anyway`, `cancel` (answers "open elsewhere" for the first Open waiting); `changed_on_disk?`: `save_copy`, `overwrite`, `cancel` (answers "changed on disk" before a Save) | the open designs (tabs): names, unsaved flags, the drawing each has open (`drawing`: `{id, name}` or null), the active one, a pending "save changes?" prompt, `save_prompt` (null or rows with `index`, `name`, `path` (null if never saved), `selected`), whether a quit is asking, whether the active design is `read_only`, the Opens waiting for "open elsewhere" (`open_elsewhere`) and a waiting "changed on disk" (`changed_on_disk`) |
@@ -1311,6 +1321,9 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 For an active Form, `ui.inspect.forms_prototype.vertices` contains each visible editing
 handle's logical `index`, evaluated `world: [x, y, z]` in millimetres, and `screen: [x, y]`.
 The world and screen positions are captured together during the last viewport paint.
+`edits` is `surface`, or `cage` while the Form's control cage is edited (`ui.set`
+`formsCage: true`, the panel's Edit: Cage): `vertices` and `edges` then give the control
+points and cage lines, whether or not the Form hides them.
 Commands can complete before that paint; poll until the released extrusion is inactive
 and the CAD display and context are settled before measuring a finished gesture. These
 positions describe the evaluated editing handles; CAD fitting has its own tolerance checks.
@@ -1598,7 +1611,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `space_mouse_sketch_orbit` (default false: the 3D mouse and navigation bridge pan and zoom a sketch seen square on and turn it only after the view is tilted; true lets them turn it too, as the mouse can)
 - `stand_up_unknown` (`note` (default: a file whose header names no program known to save Y up and whose bodies seem to lie on their back (their flat area across Y outweighs their flat area facing down Z) gets a small note over the view, "Did this part open the wrong way up?", with Stand it up and Don't ask again as the handles `stand_up:stand` and `stand_up:never`, and its close (×) as `toast:stand_up:close` (also `stand_up:dismiss`); it goes by itself after 10 seconds and never blocks input), `ask` (the "Stand this part up?" dialog for every file from another program, SolidWorks too, without looking at how it rests, as before #7717), `off` (no offer); otherwise a SolidWorks file gets the dialog, or the note when its bodies clearly stand on Z already)
 - `status_bar` (default false: a thin bar along the window's bottom edge, below History, handle `status:bar`: what is being edited (`status:editing`), the open sketch's state in its colour (`status:sketch`) and the design's units (`status:units`, a click opens the Units menu, whose rows run `document.units`); the sketch's state then leaves the view's top-left corner, #7243)
-- `step_values` (default false: Up/Down step a focused plain-number value field, and the wheel steps a focused or hovered plain-number value field)
+- `step_values` (default false: Up/Down step a focused plain-number value field, and the wheel steps the number under the pointer subject to `wheel_focused_only`)
 - `tab_double_click_renames` (default true: a double-click on the selected design's tab edits its name in the tab, handle `tab:rename`; Enter or a click elsewhere keeps the name through `component.rename` with `component: 0`, Esc cancels, and a name left as it was or blank changes nothing. A double-click on a view's sub-tab (`tab:view:<n>`) shows the view and edits its name in the sub-tab the same way, as the view's Rename row and F2 do, kept through `tab.view.rename`; false: a double-click on a tab maximizes the window, as the bar's empty space does, and one on a sub-tab only shows the view, as before; either way a tab's right-click menu offers Rename, handle `tab_menu:ui.renameTab`, which shows that design and edits its name the same way)
 - `theme` (`dark`, `light`, `system` or a theme file's id: a built-in one such as `gruvbox-dark`, or an imported one; the reply's `theme_ids` lists them)
 - `theme_export: true` (the reply's `theme_file` is the active theme, including a followed file; themes with options retain their authored definitions, defaults and overlays, while older themes keep the complete snapshot shape; saved option values are excluded; see [colour themes](book/src/guide/window-reference.md#colour-themes))
@@ -1622,6 +1635,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `verify_opened_designs` (default false: opening a design verifies its signature and reports it, `doc.open {verify: true}`; off: opening does not read every payload again, and `file.verify` checks on request)
 - `view_confirm_corner` (default false: while a dialog or a sketch is open, a check and a cross at the view's top right, handles `view:confirm:ok` and `view:confirm:cancel`, do what the dialog's OK and Cancel do, or Finish Sketch and Cancel Sketch; the axis view or cube moves down below them, #6709)
 - `viewport_theme` (`theme` (default: the theme's own), `light`, `dark`: the 3D view in the Light or Dark theme's colours whatever the window uses, #4146)
+- `wheel_focused_only` (default false). With `step_values` enabled, set this to true to require keyboard focus and the pointer over the same field.
 - `wheel_zoom_speed` (0.25 to 4, default 1: how far each wheel step zooms; the 3D mouse keeps its own speed)
 - `window_system` (Linux: `auto` (default: XWayland whenever there is an X display, native Wayland on niri and Hyprland), `wayland`, `x11`; saved in `graphics.json`, applies at the next start; `SOLIDCRAFT_WAYLAND` overrides it)
 - `windows_smooth_window_drag` (Windows only, default false: true draws nothing while the window is dragged by its title bar, so the window follows the pointer smoothly; animations and progress pause and the picture catches up when the drag ends; false keeps drawing during the drag, every move step rendering a frame, as the window moved before; applies at once; on other systems it is not listed and setting it is an error)
