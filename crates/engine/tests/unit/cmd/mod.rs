@@ -38,6 +38,11 @@ pub(crate) mod living_hinge {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod solid_sweep {
+    #[path = "solid_sweep_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod component {
     #[path = "."]
     pub(crate) mod drag {
@@ -92,10 +97,13 @@ pub(crate) mod fastener_rationalize {
 }
 #[path = "."]
 pub(crate) mod features {
+    mod chamfered_notch_round_tests;
     mod finger_joint_tests;
     mod lineage_face_tests;
     mod loft_centerline_tests;
     mod loft_rails_tests;
+    mod loft_shell_tests;
+    mod loft_spacing_tests;
     mod model_axis_tests;
     mod offset_chain_tangent_tests;
     mod offset_edit_guard_tests;
@@ -112,6 +120,7 @@ pub(crate) mod features {
     mod stacked_face_tests;
     mod sweep_options_tests;
     mod sweep_rails_tests;
+    mod thickened_loft_round_tests;
     mod thin_extrude_tests;
 }
 #[path = "."]
@@ -180,6 +189,8 @@ pub(crate) mod parameter_sweep {
 pub(crate) mod parts {
     #[path = "countersunk_insert_tests.rs"]
     mod countersunk_insert_tests;
+    #[path = "parts_library_tests.rs"]
+    mod library_tests;
 }
 pub(crate) mod render {
     mod light_union_tests;

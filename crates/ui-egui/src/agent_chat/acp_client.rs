@@ -43,13 +43,20 @@ impl Restart {
     fn stop(self, wait: bool) {
         self.cancelled.store(true, Ordering::Release);
         if wait {
-            let _ = self.worker.join();
-            if let Ok(Ok(mut proc)) = self.result.try_recv() {
-                proc.shutdown(true);
-            }
+            self.finish();
+        } else if let Some(cleanup) = crate::worker::spawn_or_run("agent restart cleanup", move || self.finish()) {
+            // Off the window thread, and quit waits for it: the worker may still be ending the old
+            // agent, or be about to hand over a new one.
+            super::process::keep_cleanup(cleanup);
         }
-        // Otherwise dropping the receiver disposes of a replacement already queued or sent
-        // later. AgentProcess::drop ends its process tree off the window thread.
+    }
+
+    /// Wait for the worker, which ends the old agent, and end the new one if it was started.
+    fn finish(self) {
+        let _ = self.worker.join();
+        if let Ok(Ok(mut proc)) = self.result.try_recv() {
+            proc.shutdown(true);
+        }
     }
 }
 
@@ -570,15 +577,7 @@ pub fn test_agent(argv: &[String], cwd: &std::path::Path) -> Result<String, Test
 mod tests {
     use super::*;
     use crate::agent_chat::backend::StartContext;
-
-    fn alive(pid: u32) -> bool {
-        #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return !stat.rsplit(')').next().is_some_and(|s| s.trim_start().starts_with('Z'));
-        }
-        let Ok(pid) = i32::try_from(pid) else { return false };
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
-    }
+    use crate::agent_chat::process::{alive, finish_cleanups};
 
     #[test]
     fn a_new_chat_releases_the_previous_agents_helpers() {
@@ -737,14 +736,34 @@ done
                 backend.shutdown(wait);
                 assert!(backend.restart.is_none() && backend.pid().is_none());
                 if !wait {
-                    let deadline = Instant::now() + Duration::from_secs(8);
-                    while pids.iter().copied().any(alive) && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
+                    finish_cleanups();
                 }
-                assert!(pids.iter().copied().all(|pid| !alive(pid)), "disconnect left a process alive: {pids:?}");
+                assert!(pids.iter().copied().all(|pid| !alive(pid)), "disconnect left a process alive: {pids:?}; queued={queued}, wait={wait}");
             }
         }
+    }
+
+    /// Disconnecting while the old agent is still being ended leaves that to a thread. Quitting right
+    /// after waits for it: an agent that ignores its closed input and the request to stop would
+    /// otherwise outlive the app.
+    #[test]
+    fn quitting_after_a_disconnect_during_a_restart_waits_for_the_old_agent() {
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let script = "trap '' TERM; echo ready; while :; do sleep 1; done";
+        let mut backend = AcpBackend::start(&["sh".into(), "-c".into(), script.into()], ctx).unwrap();
+        let old = backend.pid().unwrap();
+        // It ignores the request to stop only from here on.
+        let proc = backend.proc.as_ref().unwrap();
+        assert!(matches!(proc.from_agent.recv_timeout(Duration::from_secs(20)), Ok(FromAgent::Line(_))));
+        // The restart can't begin to end the old agent while its handle is held, however long that takes.
+        let handle = proc.handle();
+        let held = handle.hold();
+        ChatBackend::new_session(&mut backend);
+        backend.shutdown(false);
+        assert!(alive(old), "nothing has ended the old agent yet");
+        drop(held);
+        finish_cleanups();
+        assert!(!alive(old), "the old agent outlived the app");
     }
 
     #[test]

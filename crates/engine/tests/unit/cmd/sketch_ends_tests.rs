@@ -136,3 +136,27 @@ fn outside_a_sketch_they_are_refused() {
     assert!(s.execute("sketch.loose_ends", &json!({})).is_err());
     assert!(s.execute("sketch.loose_ends.tie", &json!({})).is_err());
 }
+
+/// A surface can be built from open curves, but only where they are picked. A surface command
+/// given a sketch of open curves alone is refused with the open ends and the way out: list the
+/// curves. The way out is then taken, and builds. A solid extrude, which cannot use open curves,
+/// does not offer them.
+#[test]
+fn a_surface_refused_for_having_no_profile_says_its_open_curves_can_be_listed() {
+    let hint = "; to build the surface from the sketch's open curves, list their ids in `curves`";
+    let mut s = crate::session();
+    for (name, plane, y) in [("A", "XY", 0), ("B", "XZ", 30)] {
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[0, y], [20, y]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let e = s.execute("surface.loft", &json!({"sections": [{"sketch": "A"}, {"sketch": "B"}]})).unwrap_err().to_string();
+    assert!(e.contains("A has no closed profiles: 2 ends of its curves touch no other curve"), "{e}");
+    assert!(e.contains(hint), "{e}");
+    let e = s.execute("surface.extrude", &json!({"sketch": "A", "distance": 5})).unwrap_err().to_string();
+    assert!(e.contains(hint), "{e}");
+    let e = s.execute("solid.extrude", &json!({"sketch": "A", "distance": 5})).unwrap_err().to_string();
+    assert!(e.contains("A has no closed profiles") && !e.contains(hint), "{e}");
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "A", "curves": ["l1"]}, {"sketch": "B", "curves": ["l1"]}]}));
+    run(&mut s, "surface.extrude", json!({"sketch": "A", "curves": ["l1"], "distance": 5}));
+}

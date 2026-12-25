@@ -13,7 +13,7 @@ use serde_json::Value;
 use solidcraft_doc::Document;
 use solidcraft_doc::joints::{Joint, JointKind};
 
-use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place};
+use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place, set_aside_intended};
 use super::contact_sweep::{ContactGeometry, Gap, MAX_INTERSECTIONS, MemberKey, member_pair, out_of_intersections, ran_out};
 use super::{drive_with_contact, joint_id, value};
 use crate::cmd::joints::coupling_words;
@@ -26,9 +26,9 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      or expressions); index? (which value, default 0); step? (between samples, in the joint's unit; default: fine enough that \
      no part passes through another between two); refine?: mm (the first contact is bisected until no part moves more than \
      this between the last clear value and the touching one; default 0.01); occurrences?: [ids or names] (checked against \
-     each other; default every occurrence), with against?: [ids or names] (the parts that stay: each of `occurrences` only \
-     against these), or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (occurrences by id or name: \
-     pairs of bodies under a and b are not checked, such as a pin in its hole); budget_s?: seconds (at most 86400; past them \
+     each other; default every occurrence), with against?: [ids or names] (check only against these) or \"*\" (against the rest \
+     of the design), or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (skip pairs \
+     by occurrence id or name, including descendants, or placed body name; occurrences take precedence); budget_s?: seconds (at most 86400; past them \
      the sweep stops with what it found; its work is then not capped. Without it the work caps, 4096 samples, 64 bisection \
      steps and 500 million triangle tests, stop it the same way); report_gaps?: bool (the nearest gap at \
      every sample, default false); apply?: bool (leave the design where the sweep stopped; default false: the design is not \
@@ -41,7 +41,9 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      on its frame: these stop it only once they pass into each other deeper than they start), touching_parts (where their \
      bodies sit), turning_in_place: [[a, b]] (pairs of touching_at_start with bodies that only turned about their own axis of \
      revolution, such as a shaft in its bearing: those bodies were not measured, as such a turn cannot take them further into \
-     each other), budget_s, budget_exceeded, budget_ran_out: \"time\" | \"samples\" | \"bisections\" (a contact reported \
+     each other), intended?: [{a, b, reason}] (pairs of bodies declared intended, for the session with inspect.interference's \
+     exclude_pairs [a, b, reason] or saved in the design with assembly.intended_contact.add: not checked, so they never stop it), \
+     budget_s, budget_exceeded, budget_ran_out: \"time\" | \"samples\" | \"bisections\" (a contact reported \
      less refined than `refine`) | \"intersections\" | \"work\" | null (with any stop, time, samples, intersections or work can also \
      mean a pair touching at the start was not checked exactly and may go in before it), applied. The parts are tested at the samples and through the bisection; the motion is on a copy (closed loops \
      follow, contact sets do not stop it)";
@@ -54,7 +56,7 @@ pub const FIND_LIMITS_DOC: &str = "joint: id|name; index? (one value; default ev
      now when nothing is met at all) | \"range\" (a distance with no contact within the parts' reach: min/max null); \
      touching_at_start, overlapping_at_start: [{a, b, depth_mm}] (already passing into each other: they stop it only going \
      deeper; depth_mm is the certified lower bound, 0 for a part with no depth bound, such as an offset face, that is not stopped \
-     by sharing more volume), refine_mm, gap_method, gap_tolerance_mm, pairs (0: no two parts to check, so nothing is swept). The design is \
+     by sharing more volume), intended?: [{a, b, reason}] (pairs declared intended, as joint.sweep: not checked), refine_mm, gap_method, gap_tolerance_mm, pairs (0: no two parts to check, so nothing is swept). The design is \
      not changed";
 
 /// Most samples a sweep takes before its bisection: each is a solve.
@@ -229,7 +231,10 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     // bisection step, as `motion.interference` does (#7855).
     let deadline = budget_s.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
     let budget = if deadline.is_some() { usize::MAX } else { MAX_WORK };
-    let geometry = pairs_to_check(s, p, cmd)?;
+    let mut geometry = pairs_to_check(s, p, cmd)?;
+    // Pairs declared intended, for the session or saved in the design (#32248), never stop it:
+    // listed apart, with why.
+    let intended = set_aside_intended(s, &mut geometry);
     let sweep = Sweep { id, index, from, to, step, refine, report_gaps, budget, deadline, free: false };
     let r = run(s, geometry, sweep, cmd)?;
 
@@ -289,6 +294,7 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         touching_at_start: r.touching,
         touching_parts: r.touching_parts,
         turning_in_place: r.turning,
+        intended,
         budget_s,
         budget_exceeded: r.ran_out.is_some(),
         budget_ran_out: r.ran_out,
@@ -322,8 +328,13 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
     // nothing to search over. Parts the call names that make no pair are refused, as
     // `joint.sweep` refuses them.
     let named = p.get("occurrences").is_some_and(|v| !v.is_null()) || bool_(p, "contact_sets").unwrap_or(false);
-    let geometry = if named { pairs_to_check(s, p, cmd)? } else { checked_pairs(s, p, cmd)? };
+    let mut geometry = if named { pairs_to_check(s, p, cmd)? } else { checked_pairs(s, p, cmd)? };
+    // Whether there are parts to search over is decided before pairs declared intended are set
+    // aside: with only those, a distance is still searched over the parts' reach, so a loop or
+    // limit can stop it.
     let paired = geometry.has_pairs();
+    // Pairs declared intended, for the session or saved in the design (#32248), never stop it.
+    let intended = set_aside_intended(s, &mut geometry);
     let now = s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.values.clone()).unwrap_or_default();
     // A distance is searched as far as the parts reach: past it, a straight move meets nothing new.
     let reach = if paired { geometry.reach(s)? } else { 0.0 };
@@ -399,6 +410,7 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
             .into_iter()
             .map(|(a, b, depth_mm)| Overlap { a, b, depth_mm })
             .collect(),
+        intended,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
@@ -532,7 +544,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         None => {
             let mut end = t.scratch();
             drive_to(&mut end, to)?;
-            let (n, allowed) = geometry.samples_within(&t, &end).map_err(|e| match e {
+            let (n, allowed) = geometry.samples_within(&t, &end.doc).map_err(|e| match e {
                 EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} (or give a `step`)")),
                 e => e,
             })?;

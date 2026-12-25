@@ -1100,8 +1100,8 @@ fn a_page_lists_no_layer_for_a_kind_it_only_has_pictures_of() {
 #[test]
 fn text_is_its_outlines_filled_nonzero() {
     use solidcraft_sketch::{TextStyle, paper_text};
-    let (runs, fonts) = paper_text("Ø12 ±0.1", None, "", p(20.0, 30.0), 3.5, 0.0, &TextStyle::default()).unwrap().unwrap();
-    let loops: usize = runs.iter().map(|r| r.outlines(&fonts[0]).count()).sum();
+    let (runs, fonts) = paper_text("⌀12 ±0.1", None, "", p(20.0, 30.0), 3.5, 0.0, &TextStyle::default()).unwrap().unwrap();
+    let loops: usize = runs.iter().map(|r| r.outlines(fonts.iter().find(|f| f.id == r.font).unwrap()).count()).sum();
     let count = runs.len();
     let sheet = Scene {
         fonts,
@@ -1141,7 +1141,7 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     let prepared = [sheet.prepare().unwrap()];
     let provider = Provider::default();
     let pages: [&dyn Pictures; 1] = [&provider];
-    let (bytes, _) = paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: 254.0 })).unwrap();
+    let (bytes, _) = paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: &[254.0] })).unwrap();
     let file = text(&bytes);
     let page = content(&bytes);
     assert_eq!(page.matches(" Do").count(), 2, "{page}");
@@ -1170,8 +1170,9 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     assert!(!text(&plain).contains("/Subtype /Image"));
     // A source for each page, at a resolution a picture may have.
     let none: [&dyn Pictures; 0] = [];
-    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &none, dpi: 254.0 })).is_err());
-    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: 5000.0 })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &none, dpi: &[254.0] })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: &[] })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: &[5000.0] })).is_err());
 }
 
 /// Asked to, a sheet PDF asks a viewer to print it at its true size: `/PrintScaling /None` in the
@@ -1323,9 +1324,9 @@ fn text_is_real_text_in_an_embedded_font_that_extracts() {
     let mut fonts = Vec::new();
     let mut said = String::new();
     let mut origins = Vec::new();
-    for (row, words) in ["Ø12 ±0.1", "HOLE A, 4 PLACES"].into_iter().enumerate() {
+    for (row, words) in ["⌀12 ±0.1", "HOLE A, 4 PLACES"].into_iter().enumerate() {
         let (runs, more) = paper_text(words, None, "", p(20.0, 30.0 + 10.0 * row as f64), 3.5, 0.0, &TextStyle::default()).unwrap().unwrap();
-        said.push_str(&runs.iter().map(|r| r.text.as_str()).collect::<String>());
+        said.push_str(words);
         origins.extend(runs.iter().flat_map(|r| r.glyphs.iter().map(|g| r.origin.x + g.x)));
         items.extend(runs.into_iter().map(Item::Text));
         fonts.extend(more);

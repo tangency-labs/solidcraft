@@ -16,9 +16,9 @@ solidcore-ssi = { path = "../solidcore-ssi" }
 # mapper from one to the other.
 solidcore-record = { path = "../solidcore-record" }
 solidcore-step-export = { path = "../solidcore-step-export" }
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
 # float_roundtrip: parse decimals exactly (correctly rounded, as C strtod), not to within 1 ULP
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

@@ -16,7 +16,7 @@
         "count": 3
       }
     },
-    "field": ".axis<PatternAxis>.edge",
+    "field": ".axis<PatternAxis><AxisLine>.edge",
     "note": "a pick on the cylinder's circular edge; reading doesn't scale with it",
     "read": {
       "bbox": "z",
@@ -76,7 +76,7 @@
         "count": 3
       }
     },
-    "field": ".axis<PatternAxis>.face",
+    "field": ".axis<PatternAxis><AxisLine>.face",
     "note": "a pick on the cylinder face; reading doesn't scale with it",
     "read": {
       "bbox": "z",
@@ -142,7 +142,7 @@
         "count": 2
       }
     },
-    "field": ".axis<PatternAxis>.origin",
+    "field": ".axis<PatternAxis><AxisLine>.origin",
     "read": {
       "bbox": "x",
       "stat": "min"
@@ -197,7 +197,7 @@
         "count": 2
       }
     },
-    "field": ".axis<PatternAxis>.origin<PointExpr3>.x",
+    "field": ".axis<PatternAxis><AxisLine>.origin<PointExpr3>.x",
     "read": {
       "bbox": "x",
       "stat": "min"
@@ -252,7 +252,7 @@
         "count": 2
       }
     },
-    "field": ".axis<PatternAxis>.origin<PointExpr3>.y",
+    "field": ".axis<PatternAxis><AxisLine>.origin<PointExpr3>.y",
     "read": {
       "bbox": "y",
       "stat": "min"
@@ -307,7 +307,7 @@
         "count": 2
       }
     },
-    "field": ".axis<PatternAxis>.origin<PointExpr3>.z",
+    "field": ".axis<PatternAxis><AxisLine>.origin<PointExpr3>.z",
     "read": {
       "bbox": "z",
       "stat": "min"
@@ -362,7 +362,7 @@
         "count": 2
       }
     },
-    "field": ".axis<PatternAxis>.origin<PointExpr3>[]",
+    "field": ".axis<PatternAxis><AxisLine>.origin<PointExpr3>[]",
     "read": {
       "bbox": "x",
       "stat": "min"

@@ -44,6 +44,13 @@ fn changes_bodies(operation: usize) -> bool {
     matches!(operation, 1..=3)
 }
 
+/// Whether the window's command accepts dynamic `target_features` alongside static `targets`.
+/// Non-Coil primitives (`Box`, `Cylinder`, `Sphere`, `Torus`, `Cone`, `Wedge`) currently store
+/// targets in `Feature::participants` and do not accept `target_features` yet.
+pub(crate) fn accepts_target_features(kind: &Kind) -> bool {
+    !matches!(kind, Kind::Primitive { cmd, .. } if *cmd != "solid.coil")
+}
+
 /// Whether the window's feature makes its material from profiles or faces, its first input, so
 /// that the body they are on is the one it takes by default ([`profile_body`]), as the command
 /// does. A primitive, a coil, a pipe or a thickened surface has no such body.
@@ -158,9 +165,14 @@ fn profile_body(s: &Session, d: &Dialog) -> Option<String> {
     (inside || solidcraft_engine::joinable_body(s, &body)).then_some(body)
 }
 
-/// [`profile_body`] when it is in a component inside the active one.
-pub(crate) fn inside_body(s: &Session, d: &Dialog) -> Option<String> {
-    profile_body(s, d).filter(|body| !solidcraft_engine::joinable_body(s, body))
+/// The bodies Target Bodies fill in with when the operation is Join, or empty (All) when none
+/// apply or the user cleared Target Bodies: used by automatic operation checks so New Body, Join
+/// and Cut all probe the same target scope (#35310).
+pub(crate) fn join_default_targets(s: &Session, d: &Dialog) -> Vec<String> {
+    if d.auto_targets.cleared {
+        return Vec::new();
+    }
+    default_targets(s, d, crate::op_auto::JOIN).0
 }
 
 /// The bodies Target Bodies fill in with ([`sync`]), and among them each side's To body
@@ -210,17 +222,18 @@ fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, [
 /// says All until a body is picked into it.
 pub(crate) fn sync(s: &Session, d: &mut Dialog) {
     let Some(operation) = operation(&d.kind) else { return };
-    set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
+    set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation, accepts_target_features(&d.kind));
     let Some(at) = d.inputs.iter().position(|i| i.label == TARGETS).filter(|_| changes_bodies(operation)) else {
         // No Target Bodies (New Body): its picks went with it.
         d.auto_targets = AutoTargets::default();
         return;
     };
     let items = d.inputs.get(at).map(|i| i.items.body_names()).unwrap_or_default();
+    let has_features = d.inputs.get(at).is_some_and(|i| i.items.iter().any(|sel| matches!(sel, Sel::Feature { .. })));
     let picks = to_picks(d);
     let join = operation == crate::op_auto::JOIN;
     let auto = &mut d.auto_targets;
-    if items.is_empty() {
+    if items.is_empty() && !has_features {
         // Cleared (or stored empty): All, and the window puts nothing back in.
         if auto.by_hand || !auto.added.is_empty() {
             auto.cleared = true;
@@ -232,7 +245,7 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog) {
             auto.key = None;
             return;
         }
-    } else if !auto.by_hand && items != auto.added {
+    } else if !auto.by_hand && (has_features || items != auto.added) {
         auto.by_hand = true;
         auto.cleared = false;
         auto.to_key = picks.clone().map(|pick| Some((pick, join)));
@@ -321,6 +334,19 @@ pub(crate) fn empty_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
     (inp.label == TARGETS && operation(&d.kind).is_some()).then(|| tr!("dialog.targets_all"))
 }
 
+/// The hidden bodies the previewed Join takes in, said under Target Bodies: All joins them too, and
+/// nothing in the view tells which bodies were hidden (#28150). The Join is evaluated ahead of OK
+/// for a new feature ([`crate::op_auto`]); `None` until it is in, and for a preview that shows only
+/// the feature's own material (a Cut, an edit). Nor while the preview shown is of other inputs
+/// (one still computes, or failed): its bodies may not be the ones OK would join.
+pub(crate) fn hidden_joined_note(app: &crate::SolveApp, operation: usize) -> Option<String> {
+    if operation != crate::op_auto::JOIN || app.preview.answer() != Some(Ok(())) {
+        return None;
+    }
+    let hidden: Vec<&str> = app.preview.effective_replaced().iter().map(String::as_str).filter(|b| !app.session.body_visible(b)).collect();
+    (!hidden.is_empty()).then(|| tr!(app, "dialog.targets_hidden_joined", bodies = &hidden.join(", ")))
+}
+
 /// Whether Target Bodies hold bodies chosen by hand, not what the window put there by itself
 /// ([`sync`]): the window then stops choosing its operation.
 pub(crate) fn picked_by_hand(inputs: &[SelInput], auto: &AutoTargets) -> bool {
@@ -372,29 +398,37 @@ pub(crate) fn clear(d: &mut Dialog) {
 /// Showing it leaves the active input where it is, so the profiles stay the next pick. The
 /// Operation row reveals it, so it stands right under that row ([`crate::op_auto::op_row`]); a
 /// Hole's Target Bodies, which it always cuts, stay among its picks.
-pub(crate) fn set_input(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &mut serde_json::Map<String, Value>, operation: usize) {
+pub(crate) fn set_input(
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    extra: &mut serde_json::Map<String, Value>,
+    operation: usize,
+    allow_features: bool,
+) {
     let tip = match operation {
         1 => Some("dialog.targets_join_tip"),
         2 => Some("dialog.targets_cut_tip"),
         3 => Some("dialog.targets_intersect_tip"),
         _ => None,
     };
+    let accept = if allow_features { crate::selection::BODY_OR_FEATURE } else { crate::selection::BODIES };
     let at = inputs.iter().position(|i| i.label == TARGETS);
     match (at, tip) {
         (None, Some(tip)) => {
-            let mut input = SelInput::new(TARGETS, crate::selection::BODY_OR_FEATURE, true).tip(tip).follows_control();
+            let mut input = SelInput::new(TARGETS, accept, true).tip(tip).follows_control();
             // Stored targets kept aside while the operation had no Target Bodies move into the
             // input, which now owns the selection.
             if let Some(Value::Array(targets)) = extra.remove("targets") {
                 input.items.extend(targets.iter().filter_map(Value::as_str).map(|name| Sel::Body { name: name.into() }));
             }
-            if let Some(Value::Array(features)) = extra.remove("target_features") {
+            if allow_features && let Some(Value::Array(features)) = extra.remove("target_features") {
                 input.items.extend(features.iter().filter_map(Value::as_u64).map(|id| Sel::Feature { id }));
             }
             inputs.push(input);
         }
         (Some(at), Some(tip)) => {
             if let Some(input) = inputs.get_mut(at) {
+                input.accept = accept;
                 input.tip = Some(tip);
             }
         }
@@ -432,7 +466,7 @@ pub(crate) fn seed_edit(d: &mut Dialog, f: &Feature) {
         }
         return;
     }
-    set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
+    set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation, accepts_target_features(&d.kind));
     if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TARGETS) {
         let names = if targets.is_empty() && target_features.is_empty() && !scope { participants } else { &targets };
         input.items = names
@@ -482,10 +516,17 @@ pub(crate) fn put(d: &Dialog, params: &mut Value) {
         map.remove("targets");
         map.remove("target_features");
         map.insert("all_bodies_touched".into(), json!(true));
-    } else {
+    } else if accepts_target_features(&d.kind) {
         map.remove("targets");
         map.remove("target_features");
         super::put_bodies_and_features(params, &input.items, "targets", "target_features", None);
+    } else {
+        map.remove("targets");
+        map.remove("target_features");
+        let bodies = input.items.body_names();
+        if !bodies.is_empty() {
+            map.insert("targets".into(), json!(bodies));
+        }
     }
 }
 

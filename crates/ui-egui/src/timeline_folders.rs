@@ -229,23 +229,7 @@ fn folder_joints(doc: &Document) -> HashMap<ObjectId, Vec<u64>> {
 /// The innermost folder that holds every one of `features` (directly or in its folders): where
 /// a folder made of them goes, so grouping features inside a folder nests the new one there.
 pub(crate) fn group_parent(folders: &[TimelineGroup], features: &[u64]) -> Option<ObjectId> {
-    let parent: HashMap<ObjectId, Option<ObjectId>> = folders.iter().map(|g| (g.id, g.parent)).collect();
-    let chain = |feature: &u64| -> Vec<ObjectId> {
-        let mut out = Vec::new();
-        let mut at = folders.iter().find(|g| g.features.contains(feature)).map(|g| g.id);
-        while let Some(id) = at {
-            if out.contains(&id) || out.len() > DEPTH_MAX {
-                break;
-            }
-            out.push(id);
-            at = parent.get(&id).copied().flatten();
-        }
-        out
-    };
-    let mut chains = features.iter().map(chain);
-    let first = chains.next()?;
-    let rest: Vec<Vec<ObjectId>> = chains.collect();
-    first.into_iter().find(|id| rest.iter().all(|c| c.contains(id)))
+    solidcraft_engine::doc::common_timeline_group(folders, features, &[])
 }
 
 /// A new folder of `features` in `parent`, folded, with its name to type at `at` (Group Features
@@ -365,7 +349,7 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
                     .filter_map(|i| features.get(i))
                     .map(|f| json!({"type":"feature","id":f.id}))
                     .collect();
-                app.tree.picked_joints.clear();
+                crate::browser::let_go_of_picks(app);
                 app.tree.picked_timeline_groups.clear();
                 let _ = app.run("select.set", json!({"items":items}));
             }
