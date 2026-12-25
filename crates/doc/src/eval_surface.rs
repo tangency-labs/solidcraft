@@ -1123,10 +1123,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::Unstitch { body, faces } => {
+        FeatureKind::Unstitch { body, faces, edges } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let (pieces, rest) = kernel::unstitch(&mb.body, &crate::plain(faces))?;
+            let (pieces, rest) = match (faces.is_empty(), edges.is_empty()) {
+                (_, true) => kernel::unstitch(&mb.body, &crate::plain(faces))?,
+                (true, false) => kernel::unstitch_edges(&mb.body, &crate::plain(edges))?,
+                (false, false) => return Err(DocError::Invalid(crate::UNSTITCH_FACES_OR_EDGES.into())),
+            };
             let source = mb.traced();
             // The faces left keep the body's name; each face taken out is a new surface body.
             let insert_at = match rest {

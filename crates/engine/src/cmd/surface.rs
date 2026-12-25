@@ -153,7 +153,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_unstitch")
         .contract(&UNSTITCH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body; faces?: [[x,y,z]] (points on the faces to take out, each its own surface body; the rest stay together under the body's name; default: every face its own surface body). A solid comes apart into surfaces", feature_common_doc!())),
+        .params(concat!("body; faces?: [[x,y,z]] (points on the faces to take out, each its own surface body; the rest stay together under the body's name; default: every face its own surface body); edges?: [[x,y,z]] (instead of faces: points on edges that two or more faces share; the body is opened along them and stays one body unless the cuts separate it, then each part cut off is a surface body of its own). A solid comes apart into surfaces", feature_common_doc!())),
     CommandSpec::new("surface.reverse_normal", "Reverse Normal", crate::checked!("surface.reverse_normal", reverse_normal)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_reverse_normal")
@@ -423,9 +423,17 @@ fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_valu
 /// points are where the body is shown; they come back where the feature reads them on the body as
 /// modelled, so that a body in a moved part is read at the face picked.
 fn picked_body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_values::Vec3>)> {
-    let (body, mut faces) = body_faces(s, p, cmd)?;
+    let (body, faces) = body_faces(s, p, cmd)?;
+    let faces = picks_on_body(s, &body, faces, cmd, true)?;
+    Ok((body, faces))
+}
+
+/// Points picked where `body` is shown, back where the feature reads them on the body as
+/// modelled ([`picked_body_faces`]); with `on_faces`, each must lie on a face of the body within
+/// a pick's reach (edge picks are measured by the kernel, which refuses one near no edge).
+fn picks_on_body(s: &Session, body: &str, mut faces: Vec<cad_values::Vec3>, cmd: &str, on_faces: bool) -> Result<Vec<cad_values::Vec3>> {
     let state = s.model.state();
-    let Some(mb) = state.body(&body).filter(|b| !b.body.is_mesh()) else { return Ok((body, faces)) };
+    let Some(mb) = state.body(body).filter(|b| !b.body.is_mesh()) else { return Ok(faces) };
     // A caller that has mapped its picks has them in the body's frame already, and `add_feature`
     // leaves them there. Else it takes them from the world into the active component's frame.
     let (to_body, after) = if crate::frames::mapped() {
@@ -439,17 +447,30 @@ fn picked_body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<c
     let reach = solidcraft_doc::appearance::pick_tolerance(mb);
     for at in &mut faces {
         let on_body = solidcraft_doc::apply_point(&to_body, *at);
-        if mb.body.face_at(on_body, reach).is_none() {
+        if on_faces && mb.body.face_at(on_body, reach).is_none() {
             return Err(bad(cmd, format!("no face of `{body}` at {at}")));
         }
         *at = solidcraft_doc::apply_point(&after, on_body);
     }
-    Ok((body, faces))
+    Ok(faces)
 }
 
 fn unstitch(s: &mut Session, p: &Value) -> Result<Value> {
-    let (body, faces) = picked_body_faces(s, p, "surface.unstitch")?;
-    add_feature(s, p, FeatureKind::Unstitch { body: BodyName(body), faces: faces.into_iter().map(Position).collect() })
+    const CMD: &str = "surface.unstitch";
+    let (body, faces) = picked_body_faces(s, p, CMD)?;
+    let edges = match p.get("edges") {
+        None => Vec::new(),
+        Some(Value::Array(list)) if !list.is_empty() && list.len() <= 10_000 && list.iter().all(|v| vec3(v).is_some()) => {
+            list.iter().filter_map(vec3).collect()
+        }
+        Some(_) => return Err(bad(CMD, "`edges` must list points on the edges to open")),
+    };
+    if !faces.is_empty() && !edges.is_empty() {
+        return Err(bad(CMD, solidcraft_doc::UNSTITCH_FACES_OR_EDGES));
+    }
+    let edges = picks_on_body(s, &body, edges, CMD, false)?;
+    let (faces, edges) = (faces.into_iter().map(Position).collect(), edges.into_iter().map(Position).collect());
+    add_feature(s, p, FeatureKind::Unstitch { body: BodyName(body), faces, edges })
 }
 
 fn reverse_normal(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5593,6 +5614,115 @@ mod tests {
         assert_eq!(cold.world_state().unwrap().bodies.len(), 3);
         assert!(s.execute("surface.unstitch", &json!({"body": "Nope"})).is_err());
         assert!(s.execute("surface.unstitch", &json!({})).is_err());
+    }
+
+    /// The four walls of a 20 mm square tube (#34051), body `W`: one sheet of 4 faces, 1600 mm².
+    fn square_tube() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "W"}));
+        s
+    }
+
+    /// Each body's name, faces and open edges, and the area of all of them.
+    fn sheets(s: &Session) -> (Vec<(String, usize, usize)>, f64) {
+        let st = s.world_state().unwrap();
+        let shape = st.bodies.iter().map(|b| (b.name.clone(), b.body.face_count(), b.body.open_edge_count().unwrap())).collect();
+        (shape, st.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum())
+    }
+
+    /// The issue's tube opened along its edge at (0, 0) (#34051): still the one body `W` of 4 faces
+    /// and 4 × 20 × 20 = 1600 mm², with 2 open edges more (the 8 of its rims, and the cut on each
+    /// of its two walls). The edge is stored; undo takes it back to the closed tube, redo and
+    /// reopening build it again. Opened along the opposite edge at (20, 20) too, it is two Ls of
+    /// two walls, 2 × 400 = 800 mm² each with 6 open edges (4 of the rims, 2 cuts), `W` and one
+    /// more, as Unstitch names the faces it takes out.
+    #[test]
+    fn unstitch_opens_a_tube_along_a_picked_edge() {
+        let mut s = square_tube();
+        assert_eq!(sheets(&s).0, vec![("W".to_string(), 4, 8)]);
+        run(&mut s, "surface.unstitch", json!({"body": "W", "edges": [[0, 0, 10]]}));
+        let (shape, area) = sheets(&s);
+        assert_eq!(shape, vec![("W".to_string(), 4, 10)]);
+        assert!((area - 1600.0).abs() < 1e-9, "{area}");
+        let saved = s.doc.features.last().unwrap();
+        assert!(matches!(&saved.kind, FeatureKind::Unstitch { faces, edges, .. } if faces.is_empty() && edges.len() == 1));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(sheets(&s).0, vec![("W".to_string(), 4, 8)]);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(sheets(&s).0, vec![("W".to_string(), 4, 10)]);
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(sheets(&cold).0, vec![("W".to_string(), 4, 10)]);
+
+        let mut s = square_tube();
+        run(&mut s, "surface.unstitch", json!({"body": "W", "edges": [[0, 0, 10], [20, 20, 10]]}));
+        let st = s.world_state().unwrap();
+        assert_eq!(st.bodies.len(), 2);
+        assert_eq!(st.bodies.first().unwrap().name, "W");
+        for b in &st.bodies {
+            assert!(b.body.is_surface() && b.body.face_count() == 2 && b.body.open_edge_count().unwrap() == 6);
+            assert!((solidcraft_kernel::measure(&b.body).unwrap().area - 800.0).abs() < 1e-9);
+        }
+    }
+
+    /// Unstitch along edges refuses (#34051): an edge that bounds one face only (a rim of the tube,
+    /// open already), named by its point; faces and edges together; edges that are not points.
+    /// A box opened along an edge is one surface body of its 6 faces, 6 × 400 = 2400 mm², 2 open
+    /// edges; a box with a cavity (a 10 mm box cut out of its middle) is refused.
+    #[test]
+    fn unstitch_edges_refusals_and_a_solid() {
+        let mut s = square_tube();
+        let rim = s.execute("surface.unstitch", &json!({"body": "W", "edges": [[10, 0, 0]]})).unwrap_err();
+        assert!(rim.to_string().contains("the edge at (10.000, 0.000, 0.000) bounds one face only"), "{rim}");
+        let both = s.execute("surface.unstitch", &json!({"body": "W", "faces": [[10, 0, 10]], "edges": [[0, 0, 10]]})).unwrap_err();
+        assert!(both.to_string().contains(solidcraft_doc::UNSTITCH_FACES_OR_EDGES), "{both}");
+        assert!(s.execute("surface.unstitch", &json!({"body": "W", "edges": [1, 2]})).is_err());
+        assert!(s.execute("surface.unstitch", &json!({"body": "W", "edges": []})).is_err());
+        assert!(s.execute("surface.unstitch", &json!({"body": "W", "edges": null})).is_err());
+        assert_eq!(sheets(&s).0, vec![("W".to_string(), 4, 8)]);
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+        run(&mut s, "surface.unstitch", json!({"body": "Box", "edges": [[0, 0, 10]]}));
+        let (shape, area) = sheets(&s);
+        assert_eq!(shape, vec![("Box".to_string(), 6, 2)]);
+        assert!((area - 2400.0).abs() < 1e-9, "{area}");
+        assert!(s.world_state().unwrap().body("Box").unwrap().body.is_surface());
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [10, 10, 10], "operation": "cut"}));
+        let cavity = s.execute("surface.unstitch", &json!({"body": "Box", "edges": [[0, 0, 10]]})).unwrap_err();
+        assert!(cavity.to_string().contains("cavity"), "{cavity}");
+    }
+
+    /// An L sheet of two walls opened along the edge they share (#34051) is two bodies of one wall
+    /// each, 20 × 20 = 400 and 30 × 20 = 600 mm², as Unstitch taking either wall out leaves it.
+    #[test]
+    fn unstitch_an_l_along_its_shared_edge_as_along_its_faces() {
+        let l = || {
+            let mut s = Session::default();
+            polyline_wall(&mut s, "L", &[[0.0, 20.0], [0.0, 0.0], [30.0, 0.0]], 0.0, 20.0);
+            s
+        };
+        let areas = |s: &Session| {
+            let st = s.world_state().unwrap();
+            let mut a: Vec<f64> = st.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).collect();
+            a.sort_by(f64::total_cmp);
+            a
+        };
+        let mut by_edge = l();
+        assert_eq!(sheets(&by_edge).0, vec![("L".to_string(), 2, 6)]);
+        run(&mut by_edge, "surface.unstitch", json!({"body": "L", "edges": [[0, 0, 10]]}));
+        let mut by_face = l();
+        run(&mut by_face, "surface.unstitch", json!({"body": "L", "faces": [[15, 0, 10]]}));
+        let (a, b) = (areas(&by_edge), areas(&by_face));
+        assert_eq!((a.len(), b.len()), (2, 2));
+        for (k, want) in [400.0, 600.0].into_iter().enumerate() {
+            assert!((a[k] - want).abs() < 1e-9 && (b[k] - want).abs() < 1e-9, "{a:?} {b:?}");
+        }
     }
 
     #[cfg(feature = "solidcore")]

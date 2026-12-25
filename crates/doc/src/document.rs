@@ -1530,6 +1530,10 @@ impl FoldSide {
     }
 }
 
+/// Unstitch's refusal of both `faces` and `edges`: which comes first is not said (a face picked may
+/// lie in a set of faces an edge cuts off).
+pub const UNSTITCH_FACES_OR_EDGES: &str = "Unstitch takes faces to take out or edges to open, not both";
+
 /// Feature definitions.
 // A Shaft Spline keeps every number of its teeth as an expression (28 of them), so it is larger than the
 // other variants. Boxing them would cost an allocation each, and a design holds one value per feature.
@@ -4204,10 +4208,15 @@ pub enum FeatureKind {
     },
     /// A body taken apart: each face at `faces` (every face when empty) its own surface body,
     /// the faces left one surface body under the body's name. A solid comes apart into surfaces.
+    /// With `edges` (and no `faces`), the body is opened along the edges at those points instead:
+    /// each an open edge of every face it bounded, the faces one body unless the cuts separate
+    /// them (each set cut off a surface body of its own). Designs saved before have none.
     Unstitch {
         body: BodyName,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<Position>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        edges: Vec<Position>,
     },
     /// A surface body with the faces at `faces` (every face when empty) turned over.
     ReverseNormal {
