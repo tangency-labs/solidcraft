@@ -92,7 +92,7 @@ fn sign_of(k: &mut Kernel, body: &Brep) -> Result<Option<VolumeSign>> {
 /// A curve's failure to give its control points.
 fn may_cross_at_a_corner(profile: &[Curve]) -> Result<bool> {
     // each curve end, with the unit directions from it to the curve's other control points
-    let mut ends: Vec<(Point3, Vec<Vec3>)> = Vec::with_capacity(2 * profile.len());
+    let mut ends: Vec<(Point3, Vec<Vec3>)> = Vec::new();
     for c in profile {
         let points = match c.kind() {
             CurveKind::Line(l) => l.base_with_nurb()?.control_polygon()?.0,
