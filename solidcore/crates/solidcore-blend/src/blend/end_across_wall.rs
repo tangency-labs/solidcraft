@@ -409,8 +409,8 @@ pub fn open_ends(b: &Brep, picked: &[EdgeId]) -> Result<Vec<VertexId>> {
     for &e in picked {
         let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
         for v in ends.into_iter().flatten() {
-            if let Some(i) = open.iter().position(|x| *x == v) {
-                open.swap_remove(i);
+            if open.contains(&v) {
+                open.retain(|x| *x != v);
             } else {
                 open.push(v);
             }
@@ -433,7 +433,7 @@ pub fn runs_on(
     block: bool,
 ) -> Result<bool> {
     let left = open_ends(b, picked)?;
-    let mut at = Vec::with_capacity(left.len());
+    let mut at = Vec::new();
     for &v in &left {
         at.push(vertex::point(b, v)?);
     }
