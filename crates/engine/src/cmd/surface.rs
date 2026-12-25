@@ -926,7 +926,10 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     let min = min_given.as_ref().map_or(0.0, |(_, v)| *v);
     let min_aspect = match p.get("min_aspect") {
         None | Some(Value::Null) => 5.0,
-        Some(v) => v.as_f64().filter(|a| a.is_finite() && *a >= 0.0).ok_or_else(|| bad(cmd, "`min_aspect` must be a number, 0 or more"))?,
+        Some(v) => v
+            .as_f64()
+            .filter(|a| a.is_finite() && (0.0..1e9).contains(a))
+            .ok_or_else(|| bad(cmd, "`min_aspect` must be a number, 0 or more and below 1e9"))?,
     };
     let max = match &max_given {
         Some((_, v)) => *v,
@@ -8032,14 +8035,16 @@ mod tests {
             let near = |a: cad_values::Vec3, b: cad_values::Vec3| (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs()) < 1e-9;
             assert!(near(kept.min, made.min) && near(kept.max, made.max), "{name}: kept {kept:?}, fresh {made:?}");
         }
-        // Moved 10 mm more, the edges (now at x 13…23) leave both picks: the loft and the sweep
-        // look for them where the box is now shown and ask for them to be picked again.
+        // Moved 10 mm more, the edge (now at x 13…23) leaves both picks. The loft looks for its edge
+        // where the box is now shown and asks for it to be picked again. The sweep keeps the name of
+        // its edge beside the pick (#35212) and follows the edge: the tube is the same 2 π · 10.
         run(&mut s, "occurrence.move", json!({"occurrence": "BoxPart:1", "space": "world", "translate": [10, 0, 0]}));
-        for name in ["SurfaceLoft1", "SurfaceSweep1"] {
-            let id = s.doc.features.iter().find(|f| f.name == name).unwrap().id;
-            let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
-            assert!(error.contains("no edge near a picked point"), "{name} reads where the box is shown now: {error}");
-        }
+        let id = s.doc.features.iter().find(|f| f.name == "SurfaceLoft1").unwrap().id;
+        let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+        assert!(error.contains("no edge near a picked point"), "SurfaceLoft1 reads where the box is shown now: {error}");
+        let id = s.doc.features.iter().find(|f| f.name == "SurfaceSweep1").unwrap().id;
+        assert_eq!(s.model.result(id).unwrap().error, None, "SurfaceSweep1 follows its edge by name");
+        assert!((area(&s, "Tube") - tube).abs() < tube * 1e-3, "{} vs {tube}", area(&s, "Tube"));
     }
 
     /// `sweep-loft-moved-part-0.63.0.sc`: the sweep and the loft of
@@ -14376,6 +14381,40 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// A Surface Extrude past the reach every extrusion has (10 000 000 mm) says it is too long,
+    /// as Extrude does, whether the distance is plain, symmetric, tapered or a start offset moves
+    /// it; before, it said "extrude distance is not finite" of a finite number. A length inside
+    /// the reach still builds.
+    #[test]
+    fn a_surface_extrude_too_long_says_so() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = s.doc.features.len();
+        let mut wrong = Vec::new();
+        for p in [
+            json!({"distance": 5e8}),
+            json!({"distance": 5e8, "direction": "negative"}),
+            json!({"distance": 5e8, "direction": "symmetric"}),
+            json!({"distance": 1, "start_offset": 5e8}),
+            json!({"distance": 1, "distance2": 5e8}),
+            json!({"distance": 5e8, "taper": 5}),
+            json!({"distance": "1e9 mm"}),
+        ] {
+            match s.execute("surface.extrude", &p) {
+                Ok(_) => wrong.push(format!("{p}: accepted")),
+                Err(e) if !(e.to_string().contains("the extrusion is too long") && e.to_string().contains("10000000 mm")) => {
+                    wrong.push(format!("{p}: {e}"))
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(s.doc.features.len(), before);
+        run(&mut s, "surface.extrude", json!({"distance": 9.9e6}));
     }
 
     /// A bare thickness limit is in the design's unit, as the feature keeps it: in an inch design a

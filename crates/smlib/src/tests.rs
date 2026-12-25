@@ -169,6 +169,8 @@ const NO_KERNEL: &[&str] = &[
     "left_a_ride",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
+    // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
+    "from_profile",
     // what an error already in hand stands for, no kernel call
     "is_generic_kernel_failure",
     "is_axis_inside_face",
@@ -221,6 +223,7 @@ const ANSWERING: &[&str] = &[
     "shell",
     "shell_faces",
     "shell_faces_with_walls",
+    "curved_wall_at_four_face_corner",
     "offset_faces_by_index",
     "offset_faces",
     "transform_face",
@@ -285,6 +288,7 @@ const ANSWERING: &[&str] = &[
     "sweep",
     "sweep_placed",
     "project_curves",
+    "project_curves_with_turns",
     "project_curves_past_face",
     "face_section",
     "loft",
@@ -417,7 +421,8 @@ fn every_entry_point_answers() {
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
-    says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0).map(|(made, _)| made));
+    says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
+    says("curved_wall_at_four_face_corner", a.curved_wall_at_four_face_corner());
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
@@ -500,6 +505,7 @@ fn every_entry_point_answers() {
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
     says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+    says("project_curves_with_turns", a.project_curves_with_turns(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("project_curves_past_face", a.project_curves_past_face(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));
     let lifted: Vec<Curve> = (0..4)
