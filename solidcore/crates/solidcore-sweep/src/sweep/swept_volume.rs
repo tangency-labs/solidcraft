@@ -2989,7 +2989,7 @@ pub fn met_beyond(motion: &Motion, p: V, n: V, by: f64, from_end: bool) -> Vec<V
     const HALVINGS: usize = 30;
     let q = add(p, mul(n, by));
     let mut whole = 1.0;
-    let mut out = Vec::with_capacity(2 * HALVINGS);
+    let mut out = Vec::new();
     for _ in 0..HALVINGS {
         for t in [whole, whole * core::f64::consts::FRAC_1_SQRT_2] {
             out.push(motion.at(q, if from_end { t - 1.0 } else { -t }));
