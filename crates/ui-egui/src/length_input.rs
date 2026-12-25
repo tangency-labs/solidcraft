@@ -355,7 +355,12 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
         D::Surface(k) => match k {
             Surf::Extrude { distance, to_offset, .. } => vec![distance, to_offset],
-            Surf::Offset { distance, .. } | Surf::Ruled { distance, .. } | Surf::Extend { distance, .. } => vec![distance],
+            Surf::Offset { distance, .. } | Surf::Ruled { distance, .. } => vec![distance],
+            Surf::Extend { distance, own, saved, .. } => {
+                let mut values = vec![distance];
+                values.extend(crate::pick_values::lengths(own, saved));
+                values
+            }
             Surf::Thicken { thickness, .. } => vec![thickness],
             Surf::Stitch { tolerance } | Surf::Fair { tolerance, .. } => vec![tolerance],
             Surf::Fillet { radius, .. } => vec![radius],

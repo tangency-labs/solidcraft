@@ -1,0 +1,74 @@
+{
+  "en": {
+    "ui.distance_per_edge": "Distance per Edge",
+    "ui.edge_distance": "Edge distance",
+    "ui.edge_distance_tip": "This edge's own distance. Empty: the Distance above.",
+    "ui.size_at_end": "End",
+    "ui.size_at_start": "Start",
+    "ui.varies_along_edge": "Varies along the edge",
+    "ui.varies_along_edge_tip": "The distance changes evenly from one end of the edge to the other. The view marks which end is Start and which is End."
+  },
+  "ar": {
+    "ui.distance_per_edge": "المسافة لكل حافة",
+    "ui.edge_distance": "مسافة الحافة",
+    "ui.edge_distance_tip": "المسافة الخاصة بهذه الحافة. إذا كانت فارغة: المسافة أعلاه.",
+    "ui.size_at_end": "النهاية",
+    "ui.size_at_start": "البداية",
+    "ui.varies_along_edge": "تتغير على طول الحافة",
+    "ui.varies_along_edge_tip": "تتغير المسافة بانتظام من أحد طرفي الحافة إلى الآخر. يوضح العرض أي الطرفين هو البداية وأيهما النهاية."
+  },
+  "de": {
+    "ui.distance_per_edge": "Abstand je Kante",
+    "ui.edge_distance": "Kantenabstand",
+    "ui.edge_distance_tip": "Der eigene Abstand dieser Kante. Leer: der Abstand oben.",
+    "ui.size_at_end": "Ende",
+    "ui.size_at_start": "Anfang",
+    "ui.varies_along_edge": "Ändert sich entlang der Kante",
+    "ui.varies_along_edge_tip": "Der Abstand ändert sich gleichmäßig von einem Ende der Kante zum anderen. Die Ansicht zeigt, welches Ende Anfang und welches Ende ist."
+  },
+  "he": {
+    "ui.distance_per_edge": "מרחק לכל קצה",
+    "ui.edge_distance": "מרחק הקצה",
+    "ui.edge_distance_tip": "המרחק של הקצה הזה בלבד. ריק: המרחק שלמעלה.",
+    "ui.size_at_end": "סוף",
+    "ui.size_at_start": "התחלה",
+    "ui.varies_along_edge": "משתנה לאורך הקצה",
+    "ui.varies_along_edge_tip": "המרחק משתנה באופן אחיד מצד אחד של הקצה לצד השני. התצוגה מסמנת איזה צד הוא ההתחלה ואיזה הסוף."
+  },
+  "ja": {
+    "ui.distance_per_edge": "エッジごとの距離",
+    "ui.edge_distance": "エッジの距離",
+    "ui.edge_distance_tip": "このエッジだけの距離。空欄の場合は上の距離を使います。",
+    "ui.size_at_end": "終点",
+    "ui.size_at_start": "始点",
+    "ui.varies_along_edge": "エッジに沿って変化",
+    "ui.varies_along_edge_tip": "距離はエッジの一方の端からもう一方の端まで均等に変化します。どちらが始点でどちらが終点かはビューに表示されます。"
+  },
+  "ko": {
+    "ui.distance_per_edge": "모서리별 거리",
+    "ui.edge_distance": "모서리 거리",
+    "ui.edge_distance_tip": "이 모서리만의 거리입니다. 비워 두면 위의 거리를 따릅니다.",
+    "ui.size_at_end": "끝",
+    "ui.size_at_start": "시작",
+    "ui.varies_along_edge": "모서리를 따라 변화",
+    "ui.varies_along_edge_tip": "거리가 모서리의 한쪽 끝에서 다른 쪽 끝까지 고르게 변합니다. 어느 쪽이 시작이고 어느 쪽이 끝인지 뷰에 표시됩니다."
+  },
+  "vi": {
+    "ui.distance_per_edge": "Khoảng cách theo từng cạnh",
+    "ui.edge_distance": "Khoảng cách của cạnh",
+    "ui.edge_distance_tip": "Khoảng cách riêng của cạnh này. Để trống: dùng Khoảng cách ở trên.",
+    "ui.size_at_end": "Cuối",
+    "ui.size_at_start": "Đầu",
+    "ui.varies_along_edge": "Thay đổi dọc theo cạnh",
+    "ui.varies_along_edge_tip": "Khoảng cách thay đổi đều từ đầu này đến đầu kia của cạnh. Khung nhìn đánh dấu đâu là Đầu và đâu là Cuối."
+  },
+  "zh": {
+    "ui.distance_per_edge": "每条边的距离",
+    "ui.edge_distance": "边距离",
+    "ui.edge_distance_tip": "此边自己的距离。留空则使用上方的距离。",
+    "ui.size_at_end": "终点",
+    "ui.size_at_start": "起点",
+    "ui.varies_along_edge": "沿边变化",
+    "ui.varies_along_edge_tip": "距离从边的一端均匀变化到另一端。视图中会标出哪一端是起点，哪一端是终点。"
+  }
+}

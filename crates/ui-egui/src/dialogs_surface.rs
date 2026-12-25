@@ -21,6 +21,7 @@ use solidcraft_ui_intent::continuity::{self, Levels};
 use crate::SolveApp;
 use crate::dialogs::{Kind, OPS, op_index};
 use crate::loft_sections::SurfaceSection;
+use crate::pick_values::{PickValue, SavedValues};
 use crate::selection::{
     AXES, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, items,
     point_value as pt,
@@ -60,9 +61,14 @@ crate::dialog_descriptor::dialog_descriptors! {
         // neither row changes the other's: Each Other shows and sends it, and Continue takes it back.
         // `extend_target`: up to a whole surface body, that body grows to meet the extension too
         // (Extend the target too, [`extend_options`]); sent with a whole body only (`commands`).
+        // `own`: the picked edges with a distance of their own (Distance per Edge), and `saved` the
+        // distances an edited feature was opened with ([`crate::pick_values`]); both are filled in
+        // by `for_feature`, and `commands` sends the list they make.
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
             FeatureKind::SurfaceExtend { distance, up_to, mode, angle, extend_target, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
+            own: Vec<PickValue> = Vec::new() => Vec::new(),
+            saved: Option<Box<SavedValues>> = None => None,
             to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_))),
             each_other: bool = false => matches!(up_to, Some(ExtendTo::EachOther)),
             bounds: bool = false => matches!(up_to, Some(ExtendTo::Bounds)),
@@ -882,12 +888,16 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 
 /// The rows after the inputs; true when Enter was pressed in a field. A choice that adds or
 /// removes a pick input (To Object of Extend and Surface Extrude) changes `inputs` and `active`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rows(
+    s: &solidcraft_engine::Session,
     host: &mut impl ToolBody,
     k: &mut Surf,
     inputs: &mut Vec<SelInput>,
     active: &mut usize,
     drafts: &mut crate::dialogs::ModeDrafts,
+    neighbours: bool,
+    pointed: &mut crate::pick_values::Pointed,
 ) -> bool {
     let mut enter = false;
     match k {
@@ -958,7 +968,7 @@ pub(crate) fn rows(
                 [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
             );
         }
-        Surf::Extend { distance, to_object, each_other, bounds, mode, level, angle, flip, .. } => {
+        Surf::Extend { distance, own, to_object, each_other, bounds, mode, level, angle, flip, .. } => {
             let mut extent = if *bounds {
                 3
             } else if *each_other {
@@ -978,6 +988,21 @@ pub(crate) fn rows(
             // Back to Bounds: the face goes as far as its surface does.
             if extent == 0 {
                 enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+                let words = crate::pick_values::Words {
+                    id: "extend_edges",
+                    title: "ui.distance_per_edge",
+                    value: "ui.edge_distance",
+                    value_tip: tr!("ui.edge_distance_tip"),
+                    noun: ["edge", "Edge"],
+                    icon: "surface_extend",
+                };
+                // Only a sheet that goes on as it is, its neighbouring edges with it, takes a
+                // distance that varies along an edge.
+                let varies = *mode == 0 && neighbours;
+                let could = |x: &Sel| if varies { crate::pick_values::varying_ends(s, x) } else { None };
+                let (entered, on) = crate::pick_values::rows(host, &words, distance, own, items(inputs, 0), could);
+                enter |= entered;
+                *pointed = on;
             }
             // Back to Bounds is the surface itself: no Type or Continuity to choose.
             if *bounds {
@@ -2091,12 +2116,15 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs::put_bodies_and_features(&mut p, items(inputs, 0), "bodies", "body_features", None);
             ("surface.thicken", p)
         }
-        Surf::Extend { to_object, each_other, bounds, extend_target, .. } => {
+        Surf::Extend { distance, own, saved, to_object, each_other, bounds, extend_target, .. } => {
             need(0, "the edges to extend")?;
             let body =
                 items(inputs, 0).iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None }).unwrap_or_default();
             let edges: Vec<Value> = items(inputs, 0).edge_points().into_iter().map(pt).collect();
             let mut p = json!({"body": body, "edges": edges});
+            if !(*to_object || *each_other || *bounds) {
+                p["distance"] = crate::pick_values::sent(distance, own, saved.as_deref(), items(inputs, 0));
+            }
             let picked = inputs.iter().find(|i| i.label == EXTEND_TO).and_then(|i| i.items.first());
             // A plane or face kept from the feature (one the dialog can't pick); a null is one
             // Distance dropped. Distance drops a kept target, or a stored Each Other or Back to
@@ -2860,7 +2888,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { body, edges, up_to, neighbours, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceExtend { body, edges, distance, edge_distances, varying, up_to, neighbours, picks_on_bodies, .. } => {
             // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
@@ -2928,14 +2956,26 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 }
             }
             let mut ins = inputs(&k);
+            // Each edge on the sheet, in its frame: not an edge of another body that lies at that
+            // point in its own.
+            let picked: Vec<Option<Sel>> = if *picks_on_bodies {
+                edges.iter().map(|p| crate::dialogs::edge_sel_on(s, Some(body.as_ref()), p.0)).collect()
+            } else {
+                edges.iter().map(edge).collect()
+            };
+            if let Surf::Extend { distance: main, own, saved: opened, .. } = &mut k {
+                let frame = saved(body.as_ref());
+                let sizes = crate::pick_values::saved_extend(edges.len(), distance, edge_distances, varying, |at| {
+                    solidcraft_engine::doc::apply_point(&frame, at)
+                });
+                if let Some((shown, cards, as_saved)) = crate::pick_values::restored(&picked, &sizes) {
+                    *main = shown;
+                    *own = cards;
+                    *opened = Some(Box::new(as_saved));
+                }
+            }
             if let Some(inp) = ins.first_mut() {
-                // Each edge on the sheet, in its frame: not an edge of another body that lies at
-                // that point in its own.
-                inp.items = if *picks_on_bodies {
-                    edges.iter().filter_map(|p| crate::dialogs::edge_sel_on(s, Some(body.as_ref()), p.0)).collect()
-                } else {
-                    edges.iter().filter_map(edge).collect()
-                };
+                inp.items = picked.into_iter().flatten().collect();
             }
             if matches!(k, Surf::Extend { to_object: true, .. }) {
                 let mut active = 0;

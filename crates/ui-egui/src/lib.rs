@@ -382,6 +382,7 @@ pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
 pub(crate) mod pick_policy;
+pub mod pick_values;
 pub(crate) mod place_gizmo;
 mod plane_resize;
 mod plugin_events;

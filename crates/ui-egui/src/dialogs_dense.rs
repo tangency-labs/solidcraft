@@ -2756,7 +2756,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             render(host, [Field::toggle("inverted", "ui.finger_joint_inverted", inverted)]);
         }
         Kind::Surface(k) => {
-            enter |= crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts);
+            // Lengthen neighbouring edges, kept from the feature where it is off.
+            let neighbours = d.extra.get("neighbours").and_then(Value::as_bool).unwrap_or(true);
+            let mut pointed = crate::pick_values::Pointed::default();
+            enter |= crate::dialogs_surface::rows(&app.session, host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts, neighbours, &mut pointed);
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
             // going back to To Object needs a new pick, and a stored Each Other or Back to Bounds;
             // the null clears it from the feature.
@@ -2765,6 +2768,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             {
                 d.extra.insert("up_to".into(), Value::Null);
             }
+            crate::pick_values::apply(d, &app.session, host, pointed);
             if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. })) {
                 enter |= crate::dialogs_new_component::name_row(d, host);
             }
