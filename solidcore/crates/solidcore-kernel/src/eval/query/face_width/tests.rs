@@ -219,6 +219,40 @@ fn a_long_strip_as_wide_as_the_limit_but_for_a_hair_is_measured() {
     assert_eq!(wider.unwrap(), None);
 }
 
+/// A band between an S and the same S 0.01 higher is nowhere wider than that, and as wide where the
+/// S runs level, though both edges meet their chords in the middle, running as at their ends. Three
+/// of them in a row are one trim with knots.
+#[test]
+fn a_band_along_an_s_is_measured() {
+    for count in [1, 3] {
+        let far = 10.0 * f64::from(count);
+        let mut s = vec![[0., 0.]];
+        // The knot at each end of a cubic span three times, the first and the last once more.
+        let mut knots = vec![0.0; 4];
+        for i in 0..count {
+            let x = 10.0 * f64::from(i);
+            s.extend([[x + 10. / 3., 6.], [x + 20. / 3., -6.], [x + 10., 0.]]);
+            knots.extend([f64::from(i + 1); 3]);
+        }
+        knots.push(f64::from(count));
+        let back = s.iter().rev().map(|p| [p[0], p[1] + 0.01]).collect();
+        let band = vec![
+            Curve2::Spline {
+                knots: knots.clone(),
+                points: s,
+            },
+            line([far, 0.], [far, 0.01]),
+            Curve2::Spline {
+                knots,
+                points: back,
+            },
+            line([0., 0.01], [0., 0.]),
+        ];
+        let got = width(&face(plane(), vec![band], None), 0.05).width;
+        assert!((0.0095..=0.01 + 1e-9).contains(&got), "{got}");
+    }
+}
+
 /// A strip with a round place in it is as wide as that place: not narrow when it is wider than
 /// the limit, however little of the strip it takes.
 #[test]

@@ -2191,7 +2191,7 @@ fn check_body_never_calls_a_mesh_body_sound() {
 }
 
 /// A placed part is checked where it stands: the pad's edges and sides (the middles of two of them
-/// at x 12.5) of a copy 100 mm along X are listed there.
+/// at x 12.5) of a copy 100 mm along X are listed there (in tenths of a mm).
 #[test]
 fn check_body_places_the_findings_in_the_world() {
     let mut s = Session::default();
@@ -2201,9 +2201,9 @@ fn check_body_places_the_findings_in_the_world() {
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "occurrence.copy", json!({"component": part["component"], "translate": [100, 0, 0]}));
     let r = check_body(&mut s, json!({"bodies": ["Block (Part:2)"]}));
-    let mut x: Vec<i64> = r["bodies"][0]["findings"].as_array().unwrap().iter().map(|f| triple(&f["at"])[0].round() as i64).collect();
+    let mut x: Vec<i64> = r["bodies"][0]["findings"].as_array().unwrap().iter().map(|f| (10.0 * triple(&f["at"])[0]).round() as i64).collect();
     x.sort_unstable();
-    assert_eq!(x, [110, 110, 110, 113, 113, 115, 115, 115], "{r}");
+    assert_eq!(x, [1100, 1100, 1100, 1125, 1125, 1150, 1150, 1150], "{r}");
 }
 
 /// A prism on a circle's 100 points has 300 edges and 102 faces, all of them under a limit of a

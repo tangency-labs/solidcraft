@@ -254,7 +254,8 @@ impl Query {
             return Some(vec![(t0, at(t0)?), (t1, at(t1)?)]);
         }
         let tangent = |t: f64| curve.derivs(t).map(|(_, d)| d);
-        sampled(at, tangent, [t0, t1], sag, (MAX_DEPTH, MAX_EDGE_POINTS))
+        let most = (MAX_DEPTH, MAX_EDGE_POINTS);
+        sampled(at, tangent, &[t0, t1], &[0.5], sag, most)
     }
 
     /// How far `p` is from edge `e`: from its nearest point, found from the nearest of its
@@ -2004,33 +2005,44 @@ fn bezier_axial_extent(
     Some(within_tolerance)
 }
 
-/// Points of the curve `at` over `[t0, t1]`, each with its parameter: the ends, and between them
-/// as many as keep it within `sag` mm of the chord between two neighbours and its `tangent`
-/// (where it has one) turning less than a twentieth of a turn between them, halving at most
-/// `most.0` times and making at most `most.1` pieces. A sample, not a bound.
+/// Points of the curve `at`, each with its parameter: those at `stops`, and between them as many
+/// as keep it within `sag` mm of the chord between two neighbours, looked at the fractions `probes`
+/// of the way, and its `tangent` (where it has one) turning less than a twentieth of a turn between
+/// them, halving at most `most.0` times and making at most `most.1` pieces. A sample, not a bound.
 fn sampled(
     at: impl Fn(f64) -> Option<Vec3>,
     tangent: impl Fn(f64) -> Option<Vec3>,
-    [t0, t1]: [f64; 2],
+    stops: &[f64],
+    probes: &[f64],
     sag: f64,
     most: (u32, usize),
 ) -> Option<Vec<(f64, Vec3)>> {
-    let (p0, p1) = (at(t0)?, at(t1)?);
+    let stops: Vec<_> = stops
+        .iter()
+        .map(|&t| Some((t, at(t)?)))
+        .collect::<Option<_>>()?;
     let sag = sag.max(1e-12);
     let turn = det::cos(std::f64::consts::TAU / 20.0);
-    let mut out = vec![(t0, p0)];
+    let mut out = vec![*stops.first()?];
     // Pieces still to look at; the last pushed is looked at first, so pushing the right half
     // before the left keeps the output in order.
-    let mut todo = vec![(t0, p0, t1, p1, 0u32)];
+    let mut todo: Vec<_> = stops
+        .iter()
+        .zip(stops.iter().skip(1))
+        .map(|(a, b)| (a.0, a.1, b.0, b.1, 0u32))
+        .rev()
+        .collect();
     while let Some((a, pa, b, pb, depth)) = todo.pop() {
-        let m = 0.5 * (a + b);
-        let pm = at(m)?;
         let chord = pb - pa;
-        let off = if chord.len() > 0.0 {
-            (pm - pa).cross(chord).len() / chord.len()
-        } else {
-            pm.dist(pa)
-        };
+        let mut off = 0.0_f64;
+        for probe in probes {
+            let p = at(a + (b - a) * probe)?;
+            off = off.max(if chord.len() > 0.0 {
+                (p - pa).cross(chord).len() / chord.len()
+            } else {
+                p.dist(pa)
+            });
+        }
         let bent = match (tangent(a), tangent(b)) {
             (Some(da), Some(db)) => da
                 .normalized()
@@ -2042,6 +2054,8 @@ fn sampled(
             && depth < most.0
             && out.len() + todo.len() < most.1
         {
+            let m = 0.5 * (a + b);
+            let pm = at(m)?;
             todo.push((m, pm, b, pb, depth + 1));
             todo.push((a, pa, m, pm, depth + 1));
         } else {

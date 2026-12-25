@@ -112,6 +112,15 @@ impl Query {
         let Some(mut region) = Region::new(surface, &face.loops, reach)? else {
             return Ok(None);
         };
+        // Most faces are wide where the first circle is tried, and that needs no closer sampling
+        // than the face's size asks for.
+        if region
+            .place(0, 0.5, reach)
+            .is_some_and(|p| p.radius >= reach)
+        {
+            return Ok(None);
+        }
+        region.sample(reach.min(region.size) / 16.0)?;
         let mut best: Option<Found> = None;
         let met = region.search(reach, true, reach, &mut best)?;
         let Some(found) = best.filter(|_| met != Met::Reach) else {
@@ -332,7 +341,7 @@ impl<'q> Region<'q> {
             sag: 0.0,
             size,
         };
-        region.sample(reach.min(size) / 16.0)?;
+        region.sample((reach.min(size) / 16.0).max(size / 16384.0))?;
         Ok(Some(region))
     }
 
@@ -781,16 +790,29 @@ impl Start<'_> {
     /// Points along the edge within `sag` of it, each with its `s`; an infinite `sag` still
     /// follows its turns. Empty for a corner.
     fn points(&self, surface: &SurfaceEval, sag: f64) -> Option<Vec<(f64, Vec3)>> {
-        if matches!(self, Start::Corner { .. }) {
+        let Start::Edge {
+            pcurve,
+            ends: [a, b],
+        } = self
+        else {
             return Some(Vec::new());
-        }
+        };
+        // From knot to knot the trim is one polynomial: a cubic one that meets its chord in the
+        // middle too, as an S does, is off it a quarter of the way.
+        let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) = pcurve;
+        let mut stops = vec![0.0, 1.0];
+        stops.extend(knots.iter().map(|t| (t - a) / (b - a)));
+        stops.retain(|s| (0.0..=1.0).contains(s));
+        stops.sort_by(f64::total_cmp);
+        stops.dedup();
         sampled(
             |s| self.at(surface, s).map(|(p, _)| p),
             |s| {
                 let (_, d) = self.at(surface, s)?;
                 (d.len() > POINT).then_some(d)
             },
-            [0.0, 1.0],
+            &stops,
+            &[0.25, 0.5, 0.75],
             sag,
             MAX_PIECES,
         )
