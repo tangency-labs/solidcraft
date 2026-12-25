@@ -255,9 +255,9 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
 
 /// A box round each of `groups` (faces of `b`), for finding the groups that may touch, and
 /// whether two groups touch at a face of each. Two groups whose boxes are disjoint lie farther
-/// apart than `b`'s intersection tolerance where every face has a box ([`proved_face_box`]). A
-/// face that has none gives the box of its vertices, so there the box may be too small. `None`
-/// for a group that has neither.
+/// apart than `b`'s intersection tolerance. `None` for a group with a face that has no such box
+/// ([`proved_face_box`]): it may touch any other. To find faces that touch, such a face counts with
+/// the box of its vertices.
 ///
 /// Two faces touch where they are on one plane, facing each other, or on one cone, sphere or
 /// torus, and their boxes have more than a line in common. Faces on other surfaces are not
@@ -278,6 +278,7 @@ pub fn group_boxes(
     for faces in groups {
         let mut held = Extent3d::new();
         let mut own = Vec::new();
+        let mut proved = true;
         for &f in faces {
             k.check_cancelled(OP)?;
             if let Some(x) = proved_face_box(k, b, f, &mut scratch)? {
@@ -285,13 +286,13 @@ pub fn group_boxes(
                 own.push((f, x));
                 continue;
             }
+            proved = false;
             for x in vertex_boxes(b, &[vec![f]])?.unwrap_or_default() {
-                held = held.union(&x);
                 own.push((f, x));
             }
         }
         held.expand_absolute(margin);
-        boxes.push((!own.is_empty() && !held.has_negative_volume()).then_some(held));
+        boxes.push((proved && !own.is_empty() && !held.has_negative_volume()).then_some(held));
         boxed.push(own);
     }
     let near = |i: usize, j: usize| {
@@ -318,10 +319,13 @@ pub fn group_boxes(
     Ok((boxes, false))
 }
 
-/// Whether two boxes of [`group_boxes`] come together; not where one is missing.
+/// Whether two groups may touch by their boxes of [`group_boxes`]: one without a box may.
 #[must_use]
 pub fn boxes_meet(a: Option<&Extent3d>, b: Option<&Extent3d>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if !a.are_disjoint(b, 0.0))
+    match (a, b) {
+        (Some(a), Some(b)) => !a.are_disjoint(b, 0.0),
+        _ => true,
+    }
 }
 
 /// How far two volumes of one body, measured in two ways, may differ, relative to the larger.

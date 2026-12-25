@@ -106,8 +106,8 @@ open body, or missing material, by the order the solids were listed in. Such a b
 first, into as few bodies as greedy colouring finds with no two touching solids in one. The operation
 is done on each, and the results are put side by side; solids clear of the other operand are left as
 they are. A union joins only solids that meet a solid of the other operand
-(`solidcore-ops/src/boolean/touching.rs`, #39345). If a step is refused, the bodies go through the
-boolean as they are.
+(`solidcore-ops/src/boolean/touching.rs`). If a step is refused, or a solid is itself several joined
+at an edge, the bodies go through the boolean as they are.
 
 **Operands that touch themselves.** Before step 1, each operand that touches itself along a line
 has the copies of that line glued into one edge of four faces, the form the merge handles

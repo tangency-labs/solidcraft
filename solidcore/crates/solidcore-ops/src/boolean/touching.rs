@@ -172,13 +172,8 @@ impl Solids {
     /// Which of them come near a solid of `other`, and which don't. One without a box is near.
     fn beside(&self, other: &Self) -> (Vec<usize>, Vec<usize>) {
         (0..self.faces.len()).partition(|&i| {
-            let Some(Some(at)) = self.boxes.get(i) else {
-                return true;
-            };
-            other
-                .boxes
-                .iter()
-                .any(|b| b.as_ref().is_none_or(|b| boxes_meet(Some(at), Some(b))))
+            let at = self.boxes.get(i).and_then(Option::as_ref);
+            other.boxes.iter().any(|b| boxes_meet(at, b.as_ref()))
         })
     }
 
@@ -308,8 +303,8 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
             }
         }
     }
-    if left.len() < 2 {
-        return Ok(Some(Taken(left.pop())));
+    if left.is_empty() {
+        return Ok(Some(Taken(None)));
     }
     let apart = volumes(&left)?.iter().sum::<f64>();
     let done = run("touching_solids", |k| {
