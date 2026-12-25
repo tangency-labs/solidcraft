@@ -15907,6 +15907,75 @@ fn a_recess_just_past_an_unfolded_bends_edge_is_kept() {
     assert!((taken - (396.0 + 3.9)).abs() < 0.01, "both took {taken}");
 }
 
+/// A recess that reaches a little into the bend beside it is kept, and the cut says what Refold will
+/// lose of it (#39913). The outer face lies 6 - √(36 - x²) off the wall's at x past the bend's start,
+/// x² / 12 to within 1 %, so a 4 x 6 recess 0.5 deep reaching x past it loses x³ / 6 of its 12 mm³:
+/// from x 97 to 101, 0.167. Round R 10 the outer face lies x² / 24 off, and the same recess loses
+/// 0.083. From 96.3 to 100.3 it is 0.0045, less than the reading can tell, and unsaid, as beside the
+/// bend, where nothing is lost. Said once, by the cut: neither Refold says it again, nor a cut
+/// elsewhere.
+#[test]
+fn a_recess_refold_loses_a_little_of_says_how_much() {
+    let recess = |x: f64| json!({"corner": [x, 21, -20], "length": 4, "width": 6, "height": 20.5, "operation": "cut"});
+    let said = |name: &str, lost: &str| {
+        format!("the recess {name} made reaches into a bend: Refold will lose about {lost} of its 12 mm³, where the bend turns away")
+    };
+    for (radius, x, lost) in [(4.0, 97.0, Some(("0.17", 0.167))), (10.0, 97.0, Some(("0.084", 0.083))), (4.0, 96.3, None), (4.0, 90.0, None)] {
+        let (mut s, folded) = unfolded_beside_a_bend(2.0, radius, 150.0);
+        let out = run(&mut s, "solid.box", recess(x));
+        assert_eq!(out["warning"].as_str(), lost.map(|(l, _)| said("Box1", l)).as_deref(), "R {radius}, x {x}");
+        for step in ["sheet.refold", "sheet.unfold", "sheet.refold"] {
+            let out = run(&mut s, step, json!({}));
+            assert!(out["warning"].is_null(), "R {radius}, x {x}, {step}: {out}");
+        }
+        let gone = 12.0 - (folded - exact_volume(&s));
+        assert!((gone - lost.map_or(0.0, |(_, l)| l)).abs() < 0.005, "R {radius}, x {x}: folded it lost {gone}");
+    }
+
+    // A cut elsewhere on the same wall, and one that takes part of the recess, say nothing of it.
+    let (mut s, _) = unfolded_beside_a_bend(2.0, 4.0, 150.0);
+    run(&mut s, "solid.box", recess(97.0));
+    for cut in [recess(50.0), json!({"corner": [90, 15, -10], "length": 8, "width": 20, "height": 20, "operation": "cut"})] {
+        let out = run(&mut s, "solid.box", cut);
+        assert!(out["warning"].is_null(), "{out}");
+    }
+    // A wider bend, set in the rule afterwards: the cut is read again, and says the new amount.
+    let warning = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": "Box1"}))["warning"].as_str().map(str::to_string);
+    assert_eq!(warning(&mut s), Some(said("Box1", "0.17")));
+    run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": 2, "k_factor": 0.5, "bend_radius": 10, "active": true}));
+    assert_eq!(warning(&mut s), Some(said("Box1", "0.084")));
+
+    // Two recesses of one cut, 1 and 0.8 past the bend's start: 0.167 + 0.085 of their 24.
+    let (mut s, _) = unfolded_beside_a_bend(2.0, 4.0, 150.0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Two"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [97, 10], "p1": [101, 16]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [96.8, 30], "p1": [100.8, 36]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let out = run(&mut s, "solid.extrude", json!({"sketch": "Two", "distance": 0.5, "operation": "cut"}));
+    let two = format!(
+        "2 recesses {} made reach into a bend: Refold will lose about 0.25 of their 24 mm³, where the bend turns away",
+        out["name"].as_str().unwrap_or_default()
+    );
+    assert_eq!(out["warning"].as_str(), Some(two.as_str()));
+}
+
+/// `sheet-recess-just-past-bend-edge-0.72.0.sc` is the 100 x 60 x 2 flange (R 4, K = 0.5) with a 70
+/// high edge flange folded 150°, unfolded, a 4 x 6 recess 0.5 deep cut from below from x 97 to 101,
+/// folded again and saved with its model by the 0.72.0 release (#39913), which said nothing and
+/// measured 19271.887 mm³. It opens as it was saved, and once it is rebuilt beside the window its cut
+/// says what the recess lost.
+#[test]
+fn a_recess_just_past_a_bends_edge_saved_by_0_72_0_opens_the_same_and_says_what_it_lost() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-recess-just-past-bend-edge-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    assert!((exact_volume(&s) - 19271.887).abs() < 0.005, "as saved: {}", exact_volume(&s));
+    let warning = run(&mut s, "timeline.inspect", json!({"feature": "Box1"}))["warning"].clone();
+    assert!(warning.as_str().is_some_and(|w| w.contains("Refold will lose about 0.17 of its 12 mm³")), "{warning}");
+}
+
 /// `sheet-recess-across-bend-edge-0.72.0.sc` is the 100 x 60 x 2 flange (R 4, K = 0.5) with a 70
 /// high edge flange folded 150°, unfolded, a 4 x 6 recess 0.5 deep cut from below across the
 /// bend's start, folded again and saved with its model by the 0.72.0 release (#39913), which
