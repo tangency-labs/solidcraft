@@ -681,6 +681,14 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
     refused("stitch")
 }
 
+/// Surface bodies sewn into one that stays a surface where its shells close.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool) -> Result<Body> {
+    refused("stitch")
+}
+
 /// A body's faces taken apart: each picked face its own surface body, and the faces left, if
 /// any, one surface body.
 ///
@@ -688,6 +696,14 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
 /// Always, in the stub build.
 pub fn unstitch(_body: &Body, _at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     refused("unstitch")
+}
+
+/// A body opened along the picked edges, as solidcore's `surface_ops::unstitch_edges`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn unstitch_edges(_body: &Body, _at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    refused("unstitch edges")
 }
 
 /// The point halfway along the edge each of `picks` takes, as a blend takes it (`blend_edges`),
@@ -1213,6 +1229,41 @@ pub fn project_onto_face(
     refused("project onto face")
 }
 
+/// One piece of a projection onto a face and its continuation past the face's edges, as the
+/// solidcore build's `PastFace`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastFace {
+    /// The projection onto the face, cut at its edges.
+    pub on_face: Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>,
+    /// Its continuation past the face's edges, where there is one.
+    pub whole: Option<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>,
+    /// The continuation stops short of the curve's end.
+    pub cut: bool,
+}
+
+/// [`project_onto_face`] with each piece continued past the face's edges.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn project_past_face(_body: &Body, _face_at: Vec3, _plane: &Plane, _segs: &[Seg2], _direction: Vec3) -> Result<Vec<PastFace>> {
+    refused("project past face")
+}
+
+/// Whether the body hides the middle of a projected curve from the plane it was projected from.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn projection_hidden(
+    _body: &Body,
+    _face: usize,
+    _source: &Plane,
+    _piece: &(solidcraft_kernel_api::record::brep::Curve, [f64; 2]),
+    _direction: Vec3,
+    _on_source: f64,
+) -> Result<bool> {
+    refused("projection hidden")
+}
+
 /// The parameters inside `interval` where the record curve `curve` (a curve
 /// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
 /// the outline of the face it lies on, seen that way.
@@ -1644,6 +1695,7 @@ pub fn loft_sheet_square_ends(
     _continuity: [Continuity; 2],
     _crown: [f64; 2],
     _homogeneous_spacing: bool,
+    _control_point_ends: bool,
 ) -> Result<Body> {
     refused("loft sheet square ends")
 }
