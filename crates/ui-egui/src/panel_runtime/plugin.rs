@@ -491,13 +491,16 @@ struct Draft<T> {
     value: T,
     /// The source values that will acknowledge the edits not answered yet, oldest first.
     submitted: Vec<T>,
+    /// True while a `commit_only` field has an active edit in progress, so an unrelated host
+    /// update does not overwrite what the user is typing or dragging.
+    editing: bool,
 }
 
 impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
     /// The field's draft, brought up to date with the panel's `source` value.
     fn load(ui: &egui::Ui, id: egui::Id, source: T) -> Self {
         let Some(mut draft) = ui.ctx().data_mut(|data| data.get_temp::<Self>(id)) else {
-            return Self { observed_source: source.clone(), value: source, submitted: Vec::new() };
+            return Self { observed_source: source.clone(), value: source, submitted: Vec::new(), editing: false };
         };
         if draft.observed_source != source {
             // Only an observed acknowledgement of the latest edit ends its pending state: one of an
@@ -505,7 +508,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
             // the value as it was typed: one converted between units may differ in its last bit.
             if let Some(at) = draft.submitted.iter().position(|submitted| *submitted == source) {
                 draft.submitted.drain(..=at);
-            } else if draft.submitted.is_empty() {
+            } else if draft.submitted.is_empty() && !draft.editing {
                 draft.value.clone_from(&source);
             }
             draft.observed_source = source;
@@ -515,14 +518,20 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
 
     /// Keep the draft after its control drew. `submitted` is the source value that will
     /// acknowledge an edit made in this frame; a `finished` edit goes back to following the panel.
-    fn store(mut self, ui: &egui::Ui, id: egui::Id, submitted: Option<T>, finished: bool) {
+    fn store(self, ui: &egui::Ui, id: egui::Id, submitted: Option<T>, finished: bool) {
+        self.store_editing(ui, id, submitted, finished, false);
+    }
+
+    fn store_editing(mut self, ui: &egui::Ui, id: egui::Id, submitted: Option<T>, finished: bool, editing: bool) {
         self.submitted.extend(submitted);
         // The plugin may answer only some of the edits: the oldest are forgotten.
         let forgotten = self.submitted.len().saturating_sub(MAX_PENDING_EDITS);
         self.submitted.drain(..forgotten);
+        self.editing = editing;
         if finished {
             self.submitted.clear();
             self.value.clone_from(&self.observed_source);
+            self.editing = false;
         }
         ui.ctx().data_mut(|data| data.insert_temp(id, self));
     }
@@ -945,9 +954,24 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
                 let response = crate::ui_kit::row(ui, &field.label, |ui| {
                     crate::ui_kit::number_field(ui, &mut draft.value, f64::NEG_INFINITY..=f64::INFINITY, 0.1, &suffix)
                 });
-                let sent = response.changed().then(|| draft.value / scale);
-                changed = sent.map(model::UiValue::Number);
-                draft.store(ui, id, sent.map(|sent| sent * scale), !response.has_focus() && !response.dragged());
+                if field.commit_only {
+                    let escaped = (response.lost_focus() || response.drag_stopped()) && ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    if escaped {
+                        ui.ctx().request_repaint();
+                    }
+                    let active = response.has_focus() || response.dragged();
+                    let baseline = draft.submitted.last().copied().unwrap_or(draft.observed_source);
+                    let ended = (response.lost_focus() && !escaped) || (response.drag_stopped() && !escaped) || (response.changed() && !active);
+                    let commit = ended && draft.value != baseline;
+                    let sent = commit.then(|| draft.value / scale);
+                    changed = sent.map(model::UiValue::Number);
+                    let finished = !active && (escaped || (sent.is_none() && draft.submitted.is_empty()));
+                    draft.store_editing(ui, id, sent.map(|sent| sent * scale), finished, active);
+                } else {
+                    let sent = response.changed().then(|| draft.value / scale);
+                    changed = sent.map(model::UiValue::Number);
+                    draft.store(ui, id, sent.map(|sent| sent * scale), !response.has_focus() && !response.dragged());
+                }
             }
             model::FieldKind::Selection => {
                 let text = value_text(current, None, units);
@@ -965,9 +989,22 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
                 let source = value_text(current, None, units);
                 let mut draft = Draft::load(ui, id, source);
                 let (_, response) = crate::ui_kit::row(ui, &field.label, |ui| crate::ui_kit::text_field_reserving(ui, &mut draft.value, "", 0.0));
-                let sent = response.changed().then(|| draft.value.clone());
-                changed = sent.clone().map(model::UiValue::Text);
-                draft.store(ui, id, sent, response.lost_focus());
+                if field.commit_only {
+                    let escaped = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    if escaped {
+                        ui.ctx().request_repaint();
+                    }
+                    let baseline = draft.submitted.last().unwrap_or(&draft.observed_source);
+                    let commit = response.lost_focus() && !escaped && &draft.value != baseline;
+                    let sent = commit.then(|| draft.value.clone());
+                    changed = sent.clone().map(model::UiValue::Text);
+                    let finished = response.lost_focus() && (escaped || (sent.is_none() && draft.submitted.is_empty()));
+                    draft.store_editing(ui, id, sent, finished, response.has_focus());
+                } else {
+                    let sent = response.changed().then(|| draft.value.clone());
+                    changed = sent.clone().map(model::UiValue::Text);
+                    draft.store(ui, id, sent, response.lost_focus());
+                }
             }
         });
         if let (Some(value), Some(entry)) = (changed, &field.on_change) {
