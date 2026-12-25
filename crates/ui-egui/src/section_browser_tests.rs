@@ -273,8 +273,8 @@ fn the_hatch_option_carries_through_the_section() {
 
 /// Picks `option` of the open Section Analysis dialog's Show choice, as a person does.
 fn choose_show(h: &mut Harness, option: &str) {
-    h.step(&json!({"click": {"handle": "dialog:section_show"}})).unwrap();
-    h.step(&json!({"click": {"handle": format!("dialog:section_show:{option}")}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:section.show_as"}})).unwrap();
+    h.step(&json!({"click": {"handle": format!("dialog:section.show_as:{option}")}})).unwrap();
     h.frames(2);
 }
 
@@ -299,13 +299,13 @@ fn the_dialogs_show_choice_previews_and_is_saved() {
     let (model, over) = (bodies(&h), overlaid(&h));
     assert!(model > 0 && build_scene(&h.app).cut_glass.is_empty());
 
-    choose_show(&mut h, "Cut face");
+    choose_show(&mut h, "section.show_face");
     assert_eq!(section_show::show(&h.app), SectionShow::Face);
     assert_eq!(bodies(&h), 0, "the model is hidden");
     assert!(!build_scene(&h.app).cut_glass.is_empty(), "its cut face is not");
     assert_eq!(picture(&h).meshes[0].shown, 0.0, "nor in a picture");
 
-    choose_show(&mut h, "Outline");
+    choose_show(&mut h, "section.show_outline");
     assert!(section_planes(&h.app).is_empty() && section_show::drawn(&h.app).len() == 1, "nothing is cut away");
     assert_eq!(bodies(&h), model, "the whole model");
     assert!(overlaid(&h) > over, "with the outline over it");

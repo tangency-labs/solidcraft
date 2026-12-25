@@ -107,8 +107,8 @@ pub(crate) fn row(app: &SolveApp, extra: &mut serde_json::Map<String, serde_json
     let now = chosen(extra).unwrap_or(if none { SectionShow::Model } else { app.session.section_show });
     let before = SHOWS.iter().position(|s| *s == now).unwrap_or(0);
     let mut n = before;
-    let labels = [tr!("section.show_model"), tr!("section.show_face"), tr!("section.show_outline")];
-    render(host, [Field::choice("section_show", tr!("section.show_as"), &mut n, &labels).with_help(tr!("section.show_as_tip"))]);
+    let labels = ["section.show_model", "section.show_face", "section.show_outline"];
+    render(host, [Field::choice("section_show", "section.show_as", &mut n, &labels).with_help(tr!("section.show_as_tip"))]);
     if n != before
         && let Some(show) = SHOWS.get(n)
     {
