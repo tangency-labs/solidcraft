@@ -209,6 +209,15 @@ fn planes_at(cuts: &[SectionPlane], id: u64, point: Vec3) -> Result<(SectionPlan
     Ok((*plane, others))
 }
 
+/// Whether the picked cut face `sel` is let go as the section's half-spaces go from `before` to
+/// `now`: its plane moved, turned, was hidden or went, or another plane hides the place now. A
+/// pick never points at another cut.
+pub fn let_go(sel: &Sel, before: &[SectionPlane], now: &[SectionPlane]) -> bool {
+    let Sel::CutFace { plane, point, .. } = sel else { return false };
+    let walls = |cuts: &[SectionPlane]| cuts.iter().filter(|c| c.id == *plane).copied().collect::<Vec<_>>();
+    walls(before) != walls(now) || planes_at(now, *plane, *point).is_err()
+}
+
 impl Session {
     /// Cut where `of` does. A copy ([`Session::scratch`]) has no section, and what is picked of a
     /// cut is found by the section on show.
@@ -259,28 +268,18 @@ impl Session {
         a == b || matches!((self.cut_face_ready(a), self.cut_face_ready(b)), (Some(Ok(a)), Some(Ok(b))) if Arc::ptr_eq(&a, &b))
     }
 
-    /// Whether a cut face can be picked at `point` on plane `plane` of the section on show.
-    pub(crate) fn check_cut_face(&self, plane: u64, point: Vec3) -> Result<(), String> {
-        planes_at(&self.section_cuts(), plane, point).map(|_| ())
-    }
-
     /// The section's plane a cut face picked at `point` lies in: for a slice, its wall there.
     pub(crate) fn cut_plane_at(&self, plane: u64, point: Vec3) -> Option<SectionPlane> {
         planes_at(&self.section_cuts(), plane, point).ok().map(|(at, _)| at)
     }
 
-    /// Drop the picked cut faces whose plane moved, turned, was hidden or went since `before`,
-    /// and those another plane hides now: a pick never points at another cut.
+    /// Drop the picked cut faces the section let go of since `before` ([`let_go`]).
     pub(crate) fn drop_moved_cut_faces(&mut self, before: &SectionState) {
         if !self.selection.iter().any(|x| matches!(x, Sel::CutFace { .. })) {
             return;
         }
         let (old, new) = (section_cuts(&before.planes, &before.slices), self.section_cuts());
-        let same = |id: u64| old.iter().filter(|c| c.id == id).eq(new.iter().filter(|c| c.id == id));
-        self.selection.retain(|x| match x {
-            Sel::CutFace { plane, point, .. } => same(*plane) && planes_at(&new, *plane, *point).is_ok(),
-            _ => true,
-        });
+        self.selection.retain(|x| !let_go(x, &old, &new));
     }
 }
 

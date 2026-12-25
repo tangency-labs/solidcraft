@@ -3695,8 +3695,8 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        if let Sel::CutFace { plane, point, .. } = &one {
-            s.check_cut_face(*plane, *point).map_err(|e| bad("select.set", format!("no cut face there: {e}")))?;
+        if matches!(one, Sel::CutFace { .. }) {
+            s.cut_face(&one).map_err(|e| bad("select.set", format!("no cut face there: {e}")))?;
         }
         if let Sel::Drawing { drawing, object } = &one
             && !s.selectable_in_drawing(*drawing, *object)

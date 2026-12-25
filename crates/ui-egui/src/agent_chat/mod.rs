@@ -236,7 +236,7 @@ impl std::fmt::Debug for Picture {
 }
 
 /// Which chips point at things that are no longer in the design (shown struck through), worked out
-/// again when the design or the chips change.
+/// again when the design or the chips change, or a section's cut face they name is found missing.
 #[derive(Default)]
 pub struct Gone {
     /// The design (its session and address) and the chips' version the flags below are for.
@@ -245,6 +245,10 @@ pub struct Gone {
     pub sent: std::collections::HashMap<usize, Vec<bool>>,
     /// A flag per pill in the box (parallel to [`AgentChat::pills`]): one of its items has gone.
     pub pills: Vec<bool>,
+    /// The cut faces the chips name, which [`crate::cut_face`] looks for in the design as it is.
+    pub cuts: Vec<solidcraft_engine::Sel>,
+    /// Which of [`Gone::cuts`] the flags above count as gone.
+    missing: Vec<bool>,
 }
 
 /// A pick placed in the message being written: its marker `«n: label»` is in the box, this is what
@@ -2799,7 +2803,9 @@ fn switched_design_note(prev_name: &str, now_name: &str, now_path: Option<&str>)
 /// chips changed since last time.
 pub fn refresh_gone(app: &mut SolveApp) {
     let key = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize, app.agent_chat.chips_version);
-    if app.agent_chat.gone.key == Some(key) {
+    let missing = |cuts: &[solidcraft_engine::Sel]| cuts.iter().map(|x| crate::cut_face::missing(&app.session, x)).collect::<Vec<_>>();
+    let gone = &app.agent_chat.gone;
+    if gone.key == Some(key) && gone.missing == missing(&gone.cuts) {
         return;
     }
     let mut names = context::NameCache::new();
@@ -2812,7 +2818,11 @@ pub fn refresh_gone(app: &mut SolveApp) {
         }
     }
     let pills = app.agent_chat.pills.iter().map(|p| p.context.items.iter().any(|e| context::is_gone(&app.session, e, &mut names))).collect();
-    app.agent_chat.gone = Gone { key: Some(key), sent, pills };
+    let messages = app.agent_chat.items.iter().filter_map(|item| if let Item::User { context, .. } = item { Some(context) } else { None });
+    let entries = messages.chain(app.agent_chat.pills.iter().map(|p| &p.context)).flat_map(|c| &c.items);
+    let cuts: Vec<_> = entries.filter_map(|e| e.sels.first()).filter(|x| matches!(x, solidcraft_engine::Sel::CutFace { .. })).cloned().collect();
+    let missing = missing(&cuts);
+    app.agent_chat.gone = Gone { key: Some(key), sent, pills, cuts, missing };
 }
 
 /// What the chip under the pointer stands for, to light up in the model.
@@ -2877,6 +2887,7 @@ pub(crate) fn lit<'a>(
         // (an entry without persistent names lights its selection as it was picked). `Sel` holds
         // floats, so its text stands in for it.
         (&e.label, &e.detail, e.group, &e.names, format!("{:?}", e.sels)).hash(&mut hasher);
+        e.sels.first().is_some_and(|x| crate::cut_face::missing(session, x)).hash(&mut hasher);
     }
     let key = hasher.finish();
     if let Some((cached, sels)) = cache.as_ref()

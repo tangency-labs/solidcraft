@@ -5966,15 +5966,18 @@ fn a_cut_face_ends_at_the_sections_other_planes() {
     run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
     run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 10, "add": true}));
     let on_y = json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [5, 20, 5]});
-    near(cut_face_size(&s, on_y), 250.0, 70.0);
+    near(cut_face_size(&s, on_y.clone()), 250.0, 70.0);
     // The cut at X = 10 misses the hole and keeps what lies below Y = 20.
     let on_x = json!({"type": "cut_face", "body": "Block", "plane": 2, "point": [10, 5, 5]});
     near(cut_face_size(&s, on_x), 500.0, 90.0);
-    // What the second plane hides is no place to pick, and neither is a point off the plane, a
-    // plane that is not there, or a body that is not.
-    for (body, plane, point) in [("Block", 1, [50, 20, 5]), ("Block", 1, [5, 19, 5]), ("Block", 7, [5, 20, 5]), ("Nobody", 1, [5, 20, 5])] {
+    // What the second plane hides is no place to pick, and neither is a point off the plane, above
+    // the body on it, a plane that is not there, or a body that is not. What was picked stays.
+    run(&mut s, "select.set", json!({"items": [on_y]}));
+    let wrong = [("Block", 1, [50, 20, 5]), ("Block", 1, [5, 19, 5]), ("Block", 1, [5, 20, 40]), ("Block", 7, [5, 20, 5]), ("Nobody", 1, [5, 20, 5])];
+    for (body, plane, point) in wrong {
         let wrong = json!({"items": [{"type": "cut_face", "body": body, "plane": plane, "point": point}]});
         assert!(s.execute("select.set", &wrong).is_err(), "{wrong}");
+        assert_eq!(json!(s.selection), json!([on_y]), "{wrong}");
     }
 
     run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20, "slice": 10}));
@@ -6033,7 +6036,10 @@ fn a_picked_cut_face_goes_with_its_section() {
         run(&mut s, "inspect.section", gone.clone());
         assert!(s.selection.is_empty(), "{gone}: {:?}", s.selection);
     }
+    // A refused command puts the section back, and the pick stays.
     pick(&mut s);
+    assert!(s.execute("inspect.section", &json!({"hide": 1, "save": "Cut"})).is_err());
+    assert_eq!((s.section.len(), s.selection.len()), (1, 1));
     run(&mut s, "inspect.section", json!({"plane": "XY", "at": 12, "add": true}));
     assert_eq!(s.selection.len(), 1, "a plane that leaves the picked place keeps it");
     let e = s.execute("named_selection.save", &json!({"name": "Cut"})).unwrap_err().to_string();
