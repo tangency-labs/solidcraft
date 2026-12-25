@@ -302,6 +302,7 @@ impl FilletSession<'_> {
         output: &mut OriginalSurfaceDeletion,
     ) -> Result<()> {
         self.mark_multi_face_trim_edges(k, locks, serial)?;
+        self.mark_foot_trim_edges(k, locks, serial)?;
         let mut selection = OriginalSurfaceSelection::default();
         let selected = self.executive.select_original_surfaces(
             k,
@@ -518,6 +519,47 @@ impl FilletSession<'_> {
         for edge in p1::edges(self.objects.target, None)? {
             if crate::topology::edge::faces(self.objects.target, edge, None)?.len() > 2 {
                 marks.mark(k, TrimOriginalBody::Target, Entity::Edge(edge), mark);
+            }
+        }
+        Ok(())
+    }
+
+    /// Not upstream (#33644): where an end face stops at a vertex W of the body and the round
+    /// meets the face beyond the rail's from there to the rail's end R
+    /// ([`FilletCorner::foot_ends`]), the body's edge from W to R bounds what the blend takes
+    /// off, so it is marked with the common edges. The blend's edge there bounds the round alone
+    /// and is joined to this one only by the last stitch, so the two are no mates yet: unmarked,
+    /// the trim went across it into the face beyond and from there round the whole body.
+    ///
+    /// It is the edge at W whose other end lies at R within the tolerances of that vertex and
+    /// the edge. Where the body has none, nothing is marked, and the trim says so as before.
+    ///
+    /// [`FilletCorner::foot_ends`]: crate::blend::fillet_corner::p3::FilletCorner
+    fn mark_foot_trim_edges(&mut self, k: &Kernel, locks: &[MarkLock], serial: u64) -> Result<()> {
+        let mark = locks
+            .first()
+            .ok_or_else(|| invalid("no mark lock for the trim"))?
+            .mark_type();
+        let mut marks = TrimMarks {
+            records: &mut self.objects.notification_records,
+            fillet_serial: serial,
+            target_serial: self.objects.target_serial,
+        };
+        let target: &crate::topology::Brep = self.objects.target;
+        for &(far, rail_end) in self.objects.corners.iter().flat_map(|c| &c.foot_ends) {
+            if target.vertex(far).is_err() {
+                continue;
+            }
+            for edge in crate::topology::vertex::edges(target, far, None)? {
+                let Some(other) = crate::topology::edge::other_vertex(target, edge, Some(far))?
+                else {
+                    continue;
+                };
+                let reach = target.vertex(other)?.tolerance + target.edge(edge)?.tolerance;
+                let point = crate::topology::vertex::point(target, other)?;
+                if other != far && point.distance(rail_end) <= reach {
+                    marks.mark(k, TrimOriginalBody::Target, Entity::Edge(edge), mark);
+                }
             }
         }
         Ok(())

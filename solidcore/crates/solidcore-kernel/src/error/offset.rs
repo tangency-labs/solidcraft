@@ -295,6 +295,9 @@ pub enum OffsetFailure {
     /// changes. Also used for a planar shell opening whose opposing edge-tube rails
     /// meet: each rail advances by the wall thickness, so its largest wall is half
     /// their original separation. The same cylinder may border both rails.
+    /// Also a shell's flat strip between an open face and an inset one that runs backwards
+    /// past the largest wall, where the next inset does not meet the open face either
+    /// (solidcraft#37821).
     /// `largest` is how far the faces could move before the band closes: the
     /// fraction of the move at which its two edges meet, times the move (#19904).
     FaceCloses {
@@ -962,6 +965,17 @@ pub enum Unsoundness {
     /// The body is a manifold solid whose volume's enclosure still holds 0 after its
     /// budget: its sign is not proved.
     VolumeUndecided,
+    /// A face of the body has a parameter domain of no area (a point, or no width in u or
+    /// v): no record of the body is valid, its face's domain an empty interval
+    /// (`cad_values::brep::check_interval`). `surface` names the face's surface kind
+    /// ([`crate::topology::brep::validation::empty_parameters`], solidcraft#35746).
+    FaceWithoutArea {
+        /// The face's surface kind, in words ("cylinder", "plane", ...).
+        surface: &'static str,
+    },
+    /// An edge of the body has an empty parameter interval: no record of the body is valid
+    /// ([`crate::topology::brep::validation::empty_parameters`], solidcraft#35746).
+    EdgeWithoutInterval,
 }
 
 impl Unsoundness {
@@ -977,7 +991,9 @@ impl Unsoundness {
             | Self::VolumeNotPositive
             | Self::VolumeUndecided
             | Self::LoopOrientationUndecided
-            | Self::LoopGapNotClosable => None,
+            | Self::LoopGapNotClosable
+            | Self::FaceWithoutArea { .. }
+            | Self::EdgeWithoutInterval => None,
         }
     }
 }
@@ -1767,6 +1783,12 @@ impl core::fmt::Display for Unsoundness {
                 "a gap in a loop of the body built cannot be closed within the tolerances its \
                  certificates allow",
             ),
+            Unsoundness::FaceWithoutArea { surface } => {
+                write!(f, "the body built has a face of no area on a {surface}")
+            }
+            Unsoundness::EdgeWithoutInterval => {
+                f.write_str("the body built has an edge with an empty parameter interval")
+            }
             Unsoundness::ToleranceBeyondBound {
                 entity,
                 tolerance,

@@ -416,6 +416,7 @@ fn angled_attachment_tracks_source_plane_and_reopens() {
         pivot: None,
         through_axis: false,
         auto_base: false,
+        along_line: None,
     };
     s.refresh();
     let height = s.doc.find_feature("BaseFeature").unwrap().param_names[2].clone();
@@ -1143,7 +1144,8 @@ fn a_face_pick_off_every_face_says_where_it_is() {
 
 /// A face index names a face of the body where the sketch attaches: the index of another face of
 /// that body, with the point on this one, is refused, not followed to the point. Only Redefine
-/// Sketch Plane, which reads its pick off the finished design, retries by the point.
+/// Sketch Plane, which reads its pick off the finished design, retries by the point. The refusal
+/// names the face the point is on, not a face that "no longer exists" (#29787).
 #[test]
 fn a_valid_index_of_another_face_is_refused_not_followed_to_the_point() {
     let mut s = Session::default();
@@ -1152,8 +1154,10 @@ fn a_valid_index_of_another_face_is_refused_not_followed_to_the_point() {
     let other =
         s.world_state().unwrap().body("Base").unwrap().body.faces(0.01).unwrap().into_iter().find(|face| json!(face.index) != top["index"]).unwrap();
     let wrong = json!({"body":"Base","index":other.index,"face":top["face"]});
-    let error = s.execute("sketch.create", &json!({"plane":wrong})).unwrap_err();
-    assert!(error.to_string().contains("no longer exists"), "{error}");
+    let error = s.execute("sketch.create", &json!({"plane":wrong})).unwrap_err().to_string();
+    let named = format!("face index {} is not the face at", other.index);
+    assert!(error.contains(&named) && error.contains(&format!("which is on face {} of Base", top["index"])), "{error}");
+    assert!(!error.contains("no longer exists"), "{error}");
 }
 
 /// A point 0.3 mm from the edge two faces share, on a 100 mm block, is on its own face: the
@@ -1571,4 +1575,36 @@ fn a_sketch_on_an_extrudes_end_face_stays_when_the_extrude_gains_a_draft() {
         let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!(failing(&reopened).is_empty(), "reopened: {:?}", failing(&reopened));
     }
+}
+
+/// #3484: a rectangle swept along a path with a right-angle corner has flat side walls; a sketch
+/// can be created on them (they are exact planes, like those of a straight sweep).
+#[test]
+fn sketch_on_a_flat_wall_of_a_cornered_sweep() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Q"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [30, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+    // The XZ sketch's y runs down world Z: 100 up, then 100 along +X.
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -100], [100, -100]], "ids": ["up", "across"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", json!({"sketch": "Q", "path_sketch": "P", "path": ["up", "across"], "operation": "new", "body_name": "Tube"}));
+    // Walls of the first leg (normal -Y, +X) and of the second (underside, -Y), one point each.
+    for point in [[0.0, -15.0, 50.0], [30.0, 0.0, 50.0], [60.0, -15.0, 85.0]] {
+        let r = s.execute("sketch.create", &json!({"plane": {"face": point}})).unwrap_or_else(|e| panic!("{point:?}: {e}"));
+        assert_eq!(r["attachment"], "exact_face", "{point:?}: {r}");
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // A fixed plane on the same wall is accepted by index as well.
+    let world = s.world_state().unwrap();
+    let body = world.body("Tube").unwrap();
+    let wall = body.body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(-Vec3::Y) > 0.999)).unwrap();
+    let pick =
+        |fixed: bool| json!({"body": "Tube", "index": wall.index, "face": [wall.centroid.x, wall.centroid.y, wall.centroid.z], "fixed": fixed});
+    let (fixed, exact) = (pick(true), pick(false));
+    drop(world);
+    assert_eq!(run(&mut s, "sketch.create", json!({"plane": fixed}))["attachment"], "fixed");
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(run(&mut s, "sketch.create", json!({"plane": exact}))["attachment"], "exact_face");
 }
