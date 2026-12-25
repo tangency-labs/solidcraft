@@ -54,7 +54,7 @@ const OP: &str = "topology::brep::validation::crossing";
 pub const MIN_CROSSING_ANGLE_DEG: f64 = 2.0;
 
 /// The sine of [`MIN_CROSSING_ANGLE_DEG`].
-fn min_crossing_sin() -> f64 {
+pub(super) fn min_crossing_sin() -> f64 {
     crate::math::det::sin(MIN_CROSSING_ANGLE_DEG.to_radians())
 }
 
