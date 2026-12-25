@@ -17357,7 +17357,7 @@
    "Lid/F4:side:l6#[F10:+y,F11:+y,F4:side:l7]": "face.angle_plane face.extrude face.hole face.offset_plane face.press_pull face.shell face.sketch",
    "Lid/F4:side:l6#[F10:+y,F11:+y,F4:side:l7]|F4:side:l7#[F4:side:l6,F7:+x]": "edge.axis edge.chamfer edge.fillet edge.normal_plane edge.project",
    "Lid/F4:side:l6#[F10:+y,F11:+y,F4:side:l7]|F4:top": "edge.axis edge.chamfer edge.fillet edge.normal_plane edge.project",
-   "Lid/F4:side:l6#[F10:+y,F11:-y,F4:side:l7]": "face.angle_plane face.draft_neutral face.extrude face.hole face.midplane face.offset_plane face.press_pull face.shell face.sketch",
+   "Lid/F4:side:l6#[F10:+y,F11:-y,F4:side:l7]": "face.angle_plane face.draft_neutral face.extrude face.hole face.midplane face.offset_plane face.press_pull !face.shell face.sketch",
    "Lid/F4:side:l6#[F10:+y,F11:-y,F4:side:l7]|F4:top": "edge.axis edge.chamfer edge.fillet edge.normal_plane edge.project",
    "Lid/F4:side:l6#[F10:+y,F4:side:l7]#[F10:+y,F11:-y]": "face.angle_plane !face.draft_neutral face.extrude face.hole face.offset_plane face.press_pull face.shell face.sketch",
    "Lid/F4:side:l6#[F10:+y,F4:side:l7]#[F10:+y,F11:-y]|F4:top": "edge.axis edge.chamfer edge.fillet edge.normal_plane edge.project",
