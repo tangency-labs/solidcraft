@@ -76,6 +76,14 @@ fn analysis_commands_reply_with_their_schemas() {
     let r = run(&mut s, "inspect.minimum_radius", json!({"curves": circle, "sketch": "Curves"}));
     matches(&radii, &r, false);
     assert!(r["items"][0]["at"].is_array() && r["at"].is_array(), "{r}");
+    // Two 3D lines that meet: the replies list the join.
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let lines = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 9], [5, 0, 9]]}))["curves"].clone();
+    for (id, schema) in [("inspect.curvature_comb", &combs), ("inspect.minimum_radius", &radii)] {
+        let r = run(&mut s, id, json!({"curves": lines}));
+        matches(schema, &r, false);
+        assert_eq!(r["joins"][0]["curves"], lines, "{r}");
+    }
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 8, "height": 10, "body_name": "Can"}));
 
