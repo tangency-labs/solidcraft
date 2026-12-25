@@ -1326,6 +1326,33 @@ fn measured_points_are_checked_on_the_placement_they_were_measured_on() {
     }
 }
 
+/// The end of a tube, a rim 0.5 wide and 100 across. It runs through all the parts of its box but
+/// the middle one: the four at its sides, up to 19.5° each way, and the four at the corners.
+#[test]
+fn a_thin_rim_needs_measured_points_all_the_way_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 49.5, "height": 12, "base": [0, 0, -1], "operation": "cut", "targets": ["Tube"]}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [49.75, 0, 10]}), "flatness", 0.05, &[]);
+    let round: Vec<[f64; 3]> = (0..24)
+        .map(|i| f64::from(i) * 15.0_f64.to_radians())
+        .map(|turn| [49.75 * turn.cos(), 49.75 * turn.sin(), 10.0 + 0.01 * (2.0 * turn).cos()])
+        .collect();
+    let checked = check_points(&mut s, id, &round);
+    assert_width(&checked, "fits", 0.02);
+    assert_eq!(checked["coverage"], json!({"parts": 8, "measured": 8, "empty": []}));
+    // Without 30° to 60°, the one corner has none.
+    let gap: Vec<[f64; 3]> = round.iter().enumerate().filter(|(i, _)| !(2..=4).contains(i)).map(|(_, p)| *p).collect();
+    let checked = check_points(&mut s, id, &gap);
+    assert_eq!((checked["reason"].as_str(), &checked["coverage"]["measured"]), (Some("missing_sector"), &json!(7)), "{checked}");
+    let [x, y, z]: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
+    assert!(
+        x.hypot(y) > 49.6 && x.hypot(y) < 49.9 && x > 17.0 && y > 17.0 && (z - 10.0).abs() < 1e-9,
+        "on the rim there, clear of its edges: {checked}"
+    );
+}
+
 #[test]
 fn measured_points_that_decide_nothing_say_why() {
     let mut s = model_fixture();

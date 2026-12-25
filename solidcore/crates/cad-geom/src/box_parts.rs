@@ -36,6 +36,17 @@ impl BoxParts {
         step(at.y) * self.each + step(at.x)
     }
 
+    /// Whether `p` lies in part `part` and clear of the parts beside it, by a hundredth of a part. A
+    /// shape that ends where two parts meet reaches only one of them.
+    #[must_use]
+    pub fn well_inside(&self, part: usize, p: Vec2) -> bool {
+        let clear = self.bounds.size() * (0.01 / self.each as f64);
+        [-1.0, 1.0]
+            .into_iter()
+            .flat_map(|x| [-1.0, 1.0].map(|y| Vec2::new(p.x + x * clear.x, p.y + y * clear.y)))
+            .all(|p| self.part_at(p) == part)
+    }
+
     /// `each` by `each` points spread evenly inside part `part`, none on its sides.
     pub fn points_in(&self, part: usize, each: usize) -> impl Iterator<Item = Vec2> + use<> {
         let (size, whole) = (self.bounds.size(), (self.each * each) as f64);
@@ -102,6 +113,27 @@ mod tests {
                     .all(|p| parts().part_at(p) == part)
             );
         }
+    }
+
+    #[test]
+    fn a_place_where_two_parts_meet_is_well_inside_neither() {
+        // Part 0 is x 10 to 30 and y 20 to 30. The box's own sides are no other part's.
+        for (at, well) in [
+            ([10.0, 20.0], true),
+            ([29.0, 29.0], true),
+            ([29.9, 25.0], false),
+            ([20.0, 30.0], false),
+            ([30.1, 25.0], false),
+            ([31.0, 25.0], false),
+        ] {
+            assert_eq!(
+                parts().well_inside(0, Vec2::new(at[0], at[1])),
+                well,
+                "{at:?}"
+            );
+        }
+        assert!(!parts().well_inside(1, Vec2::new(30.0, 25.0)));
+        assert!(parts().well_inside(1, Vec2::new(31.0, 25.0)));
     }
 
     #[test]

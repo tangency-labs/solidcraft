@@ -50,8 +50,10 @@ const ACCURACY: f64 = 1e-10;
 const ROUNDING: f64 = 1e-9;
 /// How many of the worst points are listed.
 const WORST: usize = 10;
-/// The most threads the points are measured on.
+/// The most threads the points are measured on, and how many points one measures before it looks
+/// whether the check was stopped.
 const THREADS: usize = 16;
+const MEASURED_AT_ONCE: usize = 1000;
 
 /// Why a check ends without a verdict.
 enum NoVerdict {
@@ -149,18 +151,23 @@ fn judge(place: &Place, frame: &ModelFrame, points: &[Vec3], reply: &mut ZoneChe
 fn on_the_face(place: &Place, parts: &ZoneParts, points: &[Vec3], tolerance_mm: f64) -> std::result::Result<ZoneCoverage, NoVerdict> {
     let unmeasured = |what: String, why: &str| if cancelled() { NoVerdict::Cancelled } else { undecided("unmeasurable", format!("{what}: {why}")) };
     let face = MeasuredFace::new(place.model, &parts.own).map_err(|e| unmeasured("the frame's face".into(), &e.to_string()))?;
-    let nearest = solidcraft_kernel::map_on_threads(points, THREADS, |p| (!cancelled()).then(|| face.nearest(*p)));
+    let sets: Vec<&[Vec3]> = points.chunks(MEASURED_AT_ONCE).collect();
+    let nearest = solidcraft_kernel::map_on_threads(&sets, THREADS, |set| if cancelled() { Ok(Vec::new()) } else { face.nearest(set) });
+    if cancelled() {
+        return Err(NoVerdict::Cancelled);
+    }
+
+    let mut found = Vec::with_capacity(points.len());
+    for set in nearest {
+        let set = set.ok_or_else(|| unmeasured("the points".into(), "their distance to the face can't be told"))?;
+        found.extend(set.map_err(|e| unmeasured("the points".into(), &e.to_string()))?);
+    }
 
     let near = OFF_THE_FACE_MM.max(OFF_THE_FACE_TOLERANCES * tolerance_mm);
     let mut measured = vec![false; face.places().len()];
     let (mut off, mut farthest) = (0, (0, 0.0));
-    for (i, found) in nearest.into_iter().enumerate() {
-        let (distance, part) = match found {
-            Some(Some(Ok(found))) => found,
-            Some(Some(Err(e))) => return Err(unmeasured(format!("point {i}"), &e.to_string())),
-            Some(None) => return Err(NoVerdict::Cancelled),
-            None => return Err(unmeasured(format!("point {i}"), "its distance to the face can't be told")),
-        };
+    for (i, found) in found.into_iter().enumerate() {
+        let (distance, part) = found.ok_or_else(|| unmeasured(format!("point {i}"), "its distance to the face can't be told"))?;
         if distance > near {
             off += 1;
             if distance > farthest.1 {
