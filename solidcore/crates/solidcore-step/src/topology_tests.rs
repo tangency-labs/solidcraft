@@ -1337,6 +1337,21 @@ fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
     let r = read_solids(&solid_weighted(&[south], false, &apart));
     assert!(r.solids.is_empty(), "a surface whose ends' weights are in no common ratio is not closed");
     assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
+    // Ratios of 1e308 and 1.7e308: each is finite, their sum is not.
+    let far_apart = |i: usize, j: usize| match i {
+        0 => 1e-300,
+        8 => {
+            if j.is_multiple_of(2) {
+                1e8
+            } else {
+                1.7e8
+            }
+        }
+        _ => weight(i) * weight(j),
+    };
+    let r = read_solids(&solid_weighted(&[south], false, &far_apart));
+    assert!(r.solids.is_empty(), "ends' weights 1.7 times out of ratio");
+    assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
 }
 
 /// An ellipsoid of semiaxes `a`, `a` and `c` centred at `at`, one rational spline face bounded by

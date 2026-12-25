@@ -996,7 +996,11 @@ fn edge13_passes_on_trims(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
         let limit = tol::xsect_tol_3d_from_zones(k, edge_zone, face_zone);
         // (the gap test 13 measured and kept on the use)
         let measured = b.edgeuse(eu)?.max_edge_face_gap;
-        if measured.is_init() && measured.gap_3d <= limit {
+        if !measured.is_init() {
+            // its measurement failed: nothing here to hold the refusal against
+            return Ok(false);
+        }
+        if measured.gap_3d <= limit {
             continue;
         }
         let mate = eu1::mate(b, eu)?;

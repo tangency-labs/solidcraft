@@ -700,7 +700,8 @@ impl<'t> Assembly<'t> {
             let ratios = || a.iter().zip(b).map(|(x, y)| y[3] / x[3]);
             let (least, most) = ratios().fold((f64::INFINITY, 0.0_f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
             ratios().all(|r| r.is_finite() && r > 0.0)
-                && most - least <= 1e-9 * (most + least)
+                // (each term on its own: the sum of two finite ratios can overflow)
+                && most - least <= 1e-9 * most + 1e-9 * least
                 && a.iter().zip(b).all(|(x, y)| point(x).zip(point(y)).is_some_and(|(p, q)| p.dist(q) <= tol))
         };
         let pole = |line: &[[f64; 4]]| {
