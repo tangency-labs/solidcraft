@@ -54,7 +54,7 @@ pub use planning::{MAX_PLANNING_FACTOR, Planning};
 pub use process::{BoundedShape, NormalWidth, Process, ProcessRefusal, Shape, Spread};
 pub use refusal::{ClosingRefusal, NameRefusal, StudyRefusal, VariableRefusal, effect, measure, row, shown};
 pub use requirement::{Cause, Check, Requirement, RequirementRefusal, Status, Violation};
-pub use shared_effect::{ActsOn, SharedEffect, SharedEffectRefusal};
+pub use shared_effect::{ActsOn, MAX_SHARED_EFFECTS, SharedEffect, SharedEffectRefusal};
 pub use spread::{ClosingSpread, EffectShare, FailureRates, RANGE_SIGMAS, VarianceShare};
 pub use variable::Variable;
 
@@ -80,9 +80,6 @@ pub struct Study {
 /// Checks a study and evaluates every closing dimension, in the order given.
 pub fn evaluate(study: &Study) -> Result<Vec<ClosingResult>, StudyRefusal> {
     check(study)?;
-    if study.planning_factor.is_some_and(|factor| !(1.0..=MAX_PLANNING_FACTOR).contains(&factor)) {
-        return Err(StudyRefusal::PlanningFactor);
-    }
     let shared = Shared::of(study)?;
     study
         .closing_dimensions
@@ -105,6 +102,9 @@ fn check(study: &Study) -> Result<(), StudyRefusal> {
         0 => return Err(StudyRefusal::NoClosingDimensions),
         1..=MAX_CLOSING_DIMENSIONS => {}
         _ => return Err(StudyRefusal::TooManyClosingDimensions),
+    }
+    if study.planning_factor.is_some_and(|factor| !(1.0..=MAX_PLANNING_FACTOR).contains(&factor)) {
+        return Err(StudyRefusal::PlanningFactor);
     }
     let mut seen = BTreeMap::new();
     for (index, dimension) in study.closing_dimensions.iter().enumerate() {

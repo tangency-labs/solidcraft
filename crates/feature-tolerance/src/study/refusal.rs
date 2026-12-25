@@ -4,7 +4,9 @@
 use thiserror::Error;
 
 use super::equation::MAX_TERMS;
-use super::{MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_PLANNING_FACTOR, MAX_VARIABLES, ProcessRefusal, RequirementRefusal, SharedEffectRefusal};
+use super::{
+    MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_PLANNING_FACTOR, MAX_SHARED_EFFECTS, MAX_VARIABLES, ProcessRefusal, RequirementRefusal, SharedEffectRefusal,
+};
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum StudyRefusal {
@@ -22,8 +24,8 @@ pub enum StudyRefusal {
     Closing { index: usize, name: String, why: ClosingRefusal },
     #[error("{}: {why}", effect(*.index, .name))]
     SharedEffect { index: usize, name: String, why: SharedEffectRefusal },
-    #[error("`variables` and `shared_effects` accept at most {MAX_VARIABLES} items together")]
-    TooManySources,
+    #[error("`shared_effects` accepts at most {MAX_SHARED_EFFECTS} items")]
+    TooManySharedEffects,
     #[error("`planning_factor` must be from 1 to {MAX_PLANNING_FACTOR}")]
     PlanningFactor,
 }

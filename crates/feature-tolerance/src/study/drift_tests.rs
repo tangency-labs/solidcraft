@@ -45,7 +45,13 @@ fn a_drift_adds_up_in_full() {
     close(spread.range.max, 1.0);
     close(spread.drift, 0.1);
     close(spread.sigma, 1.0 / 6.0);
-    assert!((spread.failures.unwrap().below - 0.035_930_319_113).abs() < 1e-9);
+    let failures = spread.failures.unwrap();
+    assert!((failures.below - 0.035_930_319_113).abs() < 1e-9);
+    // The mean is at one end at a time: at 0.3 the other limit is 4.2 sigma away, 1.3346e-5 more. At
+    // 0.5 both are three away, 0.0027 together.
+    assert!((failures.above - 0.001_349_898_032).abs() < 1e-9);
+    assert!((failures.outside - 0.035_943_664_862).abs() < 1e-9, "{}", failures.outside);
+    assert!(!spread.all_normal && still.spread.as_ref().unwrap().all_normal, "an upper bound, not an exact rate");
     assert!((still.spread.unwrap().failures.unwrap().below - 0.008_197_535_925).abs() < 1e-9);
     assert_eq!((r.closing, r.violations), (still.closing, still.violations));
 }

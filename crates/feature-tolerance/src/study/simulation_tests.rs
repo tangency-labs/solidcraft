@@ -198,6 +198,18 @@ fn bounded_parts_never_pass_their_worst_case() {
     assert!((-0.3..0.0).contains(&min) && max > 0.8 && max <= 1.1, "{min} to {max}");
 }
 
+/// Values whose squares or whose sum pass a double have no spread or mean to report.
+#[test]
+fn sizes_too_large_to_average_are_refused() {
+    for (nominal, tolerance) in [(30.0, 1e200), (1e305, 0.3)] {
+        let mut study = gap(ZERO_TO_ONE);
+        study.variables[0] = made("Housing", nominal, tolerance, Process::default());
+        assert!(super::super::evaluate(&study).is_ok(), "the worst case still has numbers");
+        let said = simulate(&study, &Plan::new(1), NEVER).unwrap_err().to_string();
+        assert_eq!(said, "measure `Gap`: the values overflowed finite double precision", "{nominal} {tolerance}");
+    }
+}
+
 #[test]
 fn a_refused_run_says_what_to_change() {
     let study = gap(ZERO_TO_ONE);
@@ -206,8 +218,8 @@ fn a_refused_run_says_what_to_change() {
     for trials in [0, MAX_TRIALS + 1, u64::MAX] {
         assert_eq!(said(&study, Plan { trials, ..plan }), "`trials` must be 1 to 500000");
     }
-    for confidence in [0.0, 0.49, 1.0, f64::NAN] {
-        assert_eq!(said(&study, Plan { confidence, ..plan }), "`confidence` must be at least 0.5 and at most 0.999999");
+    for confidence in [0.0, 0.79, 1.0, f64::NAN] {
+        assert_eq!(said(&study, Plan { confidence, ..plan }), "`confidence` must be at least 0.8 and at most 0.999999");
     }
     // Only a variable the study uses needs a process.
     let mut unknown = study.clone();
@@ -275,6 +287,18 @@ fn a_shared_effect_keeps_a_run_repeatable() {
     for batch in [1, 999] {
         assert_eq!(simulate(&study, &Plan { batch, ..plan }, NEVER).unwrap(), together, "batches of {batch}");
     }
+}
+
+/// It changes no part, so a run has no use for it, but a wrong one is refused all the same.
+#[test]
+fn a_planning_factor_changes_no_run() {
+    let mut study = gap(ZERO_TO_ONE);
+    let plan = Plan { trials: 1_000, ..Plan::new(1) };
+    let plain = simulate(&study, &plan, NEVER).unwrap();
+    study.planning_factor = Some(1.5);
+    assert_eq!(simulate(&study, &plan, NEVER).unwrap(), plain);
+    study.planning_factor = Some(0.5);
+    assert_eq!(simulate(&study, &plan, NEVER).unwrap_err().to_string(), "`planning_factor` must be from 1 to 10");
 }
 
 /// Drawing at the middle of a drift would hide it.

@@ -98,6 +98,18 @@ fn the_worst_case_reads_no_shared_effect() {
     assert_eq!(alone.violations.len(), 1, "0 to -0.2 passes -0.05");
 }
 
+/// 256 plates of 0.002 of which 0.001 is shared, the most a study holds:
+/// `sqrt(256 (0.002^2 - 0.001^2) + 0.256^2)`.
+#[test]
+fn a_full_study_still_takes_a_shared_effect() {
+    let all: Vec<(usize, f64)> = (0..256).map(|i| (i, 1.0)).collect();
+    let mut study = seats(0.01, 1.0, vec![effect("Batch", 0.001, &all)]);
+    study.variables = (0..256).map(|i| seat(&format!("Plate {i}"), 0.002)).collect();
+    let terms = all.iter().map(|&(variable, coefficient)| Term { variable, coefficient }).collect();
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+    close(result(&study).spread.unwrap().sigma, (256.0 * 3e-6 + 0.256 * 0.256_f64).sqrt());
+}
+
 #[test]
 fn a_refused_effect_names_its_row() {
     let said = |study: &Study| evaluate(study).unwrap_err().to_string();
@@ -114,7 +126,7 @@ fn a_refused_effect_names_its_row() {
         (vec![effect("E", 0.01, &[(9, 1.0)])], "shared effect `E`: row 1: the variable is not defined in this study".into()),
         (vec![effect("E", 0.01, &[(0, 1.0), (0, 1.0)])], "shared effect `E`: row 2: `A` is named twice".into()),
         (vec![effect("E", 0.01, &[(0, 0.0)])], "shared effect `E`: row 1: `factor` must be finite and non-zero".into()),
-        (vec![clamping(0.0); 254], "`variables` and `shared_effects` accept at most 256 items together".into()),
+        (vec![clamping(0.0); 257], "`shared_effects` accepts at most 256 items".into()),
     ] {
         assert_eq!(said(&seats(0.01, -1.0, effects)), why);
     }

@@ -268,7 +268,7 @@ pub struct StudyDefinition {
     #[serde(default)]
     pub default_process: Option<StudyProcessInput>,
     /// What variables vary by together. Default: nothing; all are independent of each other. At most
-    /// 256 variables and shared effects together.
+    /// 256.
     #[serde(default)]
     pub shared_effects: Vec<StudySharedEffectInput>,
     /// Adds a `planning` range to each measure with a prediction: 3 standard deviations times this
@@ -473,7 +473,8 @@ pub struct StudyExpectedOutside {
     pub below_ppm: f64,
     /// Above the upper limit of the requirement. 0 without one.
     pub above_ppm: f64,
-    /// Either.
+    /// Either. With `limits_only` variables or drift less than the two added up, as the mean cannot
+    /// be at the worst for both sides at once.
     pub outside_ppm: f64,
 }
 
@@ -493,8 +494,9 @@ pub struct StudyPrediction {
     pub std_devs: f64,
     /// The statistical range, no wider than bounded processes allow.
     pub range: StudyRange,
-    /// Whether every process is normal. If not, `expected_outside` takes the sum as normal all the
-    /// same and is an estimate.
+    /// Whether every variable has a normal process with a fixed mean, which makes `expected_outside`
+    /// exact. If not, it is an estimate that takes other shapes as normal, or with `limits_only`
+    /// variables or drift an upper bound.
     pub all_normal: bool,
     /// The ids of the variables of which only the limits are known.
     pub limits_only: Vec<String>,
@@ -506,8 +508,8 @@ pub struct StudyPrediction {
     /// varies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_count: Option<f64>,
-    /// Expected failures; with `limits_only` variables or drift the most there can be. Absent when no limit is
-    /// given.
+    /// Expected failures. With `limits_only` variables or drift each number is the most there can be
+    /// on its own. Absent when no limit is given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_outside: Option<StudyExpectedOutside>,
 }

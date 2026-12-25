@@ -13,7 +13,8 @@
 //! Manufacturing Review 1(1):50-59, 1988; B. R. Fischer, *Mechanical Tolerance Stackup and
 //! Analysis*, 2nd ed., CRC Press, 2011, ch. 6-8.
 
-use cad_geom::scatter::{Distribution, SplitMix64, mean_and_std_dev, normal_cdf, quantile};
+use cad_geom::process_spread::ProcessKind;
+use cad_geom::scatter::{SplitMix64, mean_and_std_dev, normal_cdf, quantile};
 use thiserror::Error;
 
 /// Most rows of one stack.
@@ -42,7 +43,7 @@ pub enum CoatingEffect {
 }
 
 /// A row's numbers as requested, beside its nominal. Lengths in mm.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RowInput {
     /// Symmetric tolerance, instead of `plus` and `minus`.
     pub tolerance: Option<f64>,
@@ -55,7 +56,7 @@ pub struct RowInput {
     /// Default: 1 with a coating, else 0.
     pub coating_surfaces: Option<u32>,
     pub coating_effect: CoatingEffect,
-    pub distribution: Distribution,
+    pub distribution: ProcessKind,
     /// Default: [`DEFAULT_SIGMA`].
     pub sigma_level: Option<f64>,
 }
@@ -115,7 +116,7 @@ pub struct Row {
     coat_shift: f64,
     coat_half: f64,
     coat_sigma: f64,
-    distribution: Distribution,
+    distribution: ProcessKind,
 }
 
 impl Row {
@@ -171,7 +172,7 @@ impl Row {
 
         let dim_mid = nominal + 0.5 * (plus + minus);
         let dim_half = 0.5 * (plus - minus);
-        let dim_sigma = distribution.std_dev(dim_half, sigma_level);
+        let dim_sigma = std_dev(distribution, dim_half, sigma_level);
 
         let coat_mag = f64::from(surfaces) * thickness;
         // `+ 0.0` turns a negative zero (no coating, or a zero dimension times a negative sign) into a plain zero.
@@ -180,7 +181,7 @@ impl Row {
             CoatingEffect::AddToDimension => sign * coat_mag,
         } + 0.0;
         let coat_half = sign.abs() * f64::from(surfaces) * tolerance;
-        let coat_sigma = distribution.std_dev(coat_half, sigma_level);
+        let coat_sigma = std_dev(distribution, coat_half, sigma_level);
 
         Ok(Self { nominal, plus, minus, sign, dim_mid, dim_half, dim_sigma, coat_shift, coat_half, coat_sigma, distribution })
     }
@@ -197,6 +198,12 @@ impl Row {
         let s_dim = self.sign * self.dim_sigma;
         s_dim * s_dim + self.coat_sigma * self.coat_sigma
     }
+}
+
+/// A band's standard deviation, `sigma_level` checked. A band past the largest double has none; it
+/// counts as infinite here, so that [`evaluate`] refuses the stack once every row has been checked.
+fn std_dev(kind: ProcessKind, half_band: f64, sigma_level: f64) -> f64 {
+    kind.sigma(half_band, sigma_level).unwrap_or(f64::INFINITY)
 }
 
 /// Checks a stack's number of rows, before anyone resolves them.
@@ -287,7 +294,7 @@ pub struct RowShare {
     pub coating_shift: f64,
     pub std_dev: f64,
     pub variance_share_pct: f64,
-    pub distribution: Distribution,
+    pub distribution: ProcessKind,
 }
 
 /// A stack's results; `rows` in the order given.
@@ -387,8 +394,8 @@ fn simulate(rows: &[Row], settings: &Settings, mean: f64) -> MonteCarlo {
     for _ in 0..trials {
         let mut g = mean;
         for row in rows {
-            let d_dim = row.distribution.sample(&mut rng, row.dim_half, row.dim_sigma);
-            let d_coat = row.distribution.sample(&mut rng, row.coat_half, row.coat_sigma);
+            let d_dim = rng.sample(row.distribution, row.dim_half, row.dim_sigma);
+            let d_coat = rng.sample(row.distribution, row.coat_half, row.coat_sigma);
             g += row.sign * d_dim + d_coat;
         }
         if g < min_clearance {

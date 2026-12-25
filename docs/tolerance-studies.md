@@ -84,8 +84,11 @@ deviation is √(0.1² + 0.1333²) = 0.166667 mm, so 99.73 % of the gaps lie wit
 0.9 mm. The insert makes 64 % of the variance and the housing 36 %. About 8,198 of a million gaps are below
 0 and 159 above 1 mm.
 
-A `limits_only` variable moves the `mean` by its whole range, and the failure rate on each side is the one at
-the worse end. `all_normal: false` says that other shapes took part, so the failure rate is an estimate.
+A `limits_only` variable moves the `mean` by its whole range. Each number of `expected_outside` is then the
+most there can be on its own, so `outside_ppm` may be less than the two sides added up. `all_normal: false`
+says that the numbers are not exact: other shapes make them an estimate, `limits_only` variables or drift
+an upper bound.
+
 The variables are taken as independent of each other unless `shared_effects` says otherwise.
 
 ## Parts that vary together
@@ -121,8 +124,8 @@ difference and double in a sum.
 
 `tolerance.study.simulate` draws each effect once an attempt. The random values belong to its name.
 
-`effective_count` says how many sources of equal variance would spread the dimension as widely: 4 for
-four equal parts, 1 when a single one makes all of it. It shows how concentrated the variance is. A high
+`effective_count` says how many sources of equal variance would spread the measure as widely: 4 for four
+equal parts, 1 when a single one makes all of it. It shows how concentrated the variance is. A high
 count does not prove that the result is normal.
 
 ## Means that drift
@@ -133,8 +136,9 @@ side, in mm. Nobody knows how often it is where, so drifts add up in full, as in
 only the spreads add up statistically.
 
 A drift of ±0.1 mm on the insert widens the gap's 3σ range from -0.1…0.9 to -0.2…1.0 mm. The share below
-0 rises from 0.8 % to at most 3.6 %: each failure rate is the one with every mean at the worse end.
-`drift` in the reply is the drifts' part of the `mean`.
+0 rises from 0.8 % to at most 3.6 %: each side is counted with every mean at its worse end, and
+`outside_ppm` with the means at one end at a time. `drift` in the reply is the drifts' part of the
+`mean`.
 
 `shift_share` on `from_limits` is for a drift that is not known in mm. It gives the mean a share of half
 the limits' width, 0 to 1, and leaves only the rest to the spread. With the same share on both parts,
@@ -181,9 +185,12 @@ yield a range: of 100 attempts with 90 good, 5 outside, 3 not assembled and 2 un
 
 No failure among 10,000 attempts does not prove that none ever fails. `failed_ppm_at_least` and
 `failed_ppm_at_most` are the range of failure rates that the counts leave possible, with a `confidence` of
-0.95 by default. 81 failures in 10,000 mean 0.64 % to 1.01 %. With none, the rate can still be 299.5 in a
-million; the upper end then has the whole confidence (`one_sided`). The range covers chance only, not a
-wrong process. `min` and `max` are the values seen and no limits.
+0.95 by default and at least 0.8. 81 failures in 10,000 mean 0.64 % to 1.01 %. With none, the rate can still
+be 299.5 in a million. The upper end then has the whole confidence (`one_sided`); otherwise the two ends share
+the doubt. Because this is chosen after counting, the range holds the true rate a little less often than the
+confidence says: with a true rate of 300 in a million, 10,000 attempts and 0.95, in 93.8 % of runs.
+
+The range covers chance only, not a wrong process. `min` and `max` are the values seen and no limits.
 
 A cancelled run ends with an error and has no counts.
 

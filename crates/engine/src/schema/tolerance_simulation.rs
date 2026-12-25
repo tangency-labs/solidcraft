@@ -20,9 +20,9 @@ pub struct ToleranceSimulationParams {
     /// Picks the random parts. Default: 42. The same seed gives the same parts.
     #[serde(default)]
     pub seed: Option<u64>,
-    /// Confidence of `failed_ppm_at_least` and `failed_ppm_at_most`. Default: 0.95.
+    /// Confidence of `failed_ppm_at_least` and `failed_ppm_at_most`, 0.8 to 0.999999. Default: 0.95.
     #[serde(default)]
-    #[schemars(range(min = 0.5, max = 0.999_999))]
+    #[schemars(range(min = 0.8, max = 0.999_999))]
     pub confidence: Option<f64>,
 }
 
@@ -54,7 +54,9 @@ pub struct SimulationCounts {
     /// Upper end of the true failure rate in a million. Above 0 even when no attempt failed.
     pub failed_ppm_at_most: f64,
     /// Whether one end has the whole confidence, because the other is certain: with no failure the
-    /// lower end is 0. Otherwise each end has half of the doubt.
+    /// lower end is 0. Otherwise each end has half of the doubt. As this is chosen after counting,
+    /// the range holds the true rate a little less often than `confidence` says: at 300 in a million,
+    /// 10000 trials and 0.95 in 93.8 % of runs.
     pub one_sided: bool,
 }
 

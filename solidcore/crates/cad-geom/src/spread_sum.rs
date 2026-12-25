@@ -6,7 +6,6 @@
 //! its limits has no distribution: it moves the mean between two ends, and each side's probability
 //! is the one at the worse end.
 
-use crate::correlation::Correlation;
 use crate::normal_tail::Normal;
 
 /// What one value adds to the sum, already multiplied by its coefficient and measured from the
@@ -52,8 +51,7 @@ pub struct SpreadSum {
 }
 
 /// The spread of `nominal` plus independent `parts`, with a range of `level` standard deviations to
-/// each side. `None` for no parts, more than [`crate::correlation::MAX_CORRELATED`], or a result
-/// that is not finite.
+/// each side. `None` for no parts or a result that is not finite.
 #[must_use]
 pub fn spread_sum(nominal: f64, parts: &[Part], level: f64) -> Option<SpreadSum> {
     let (mut mean_min, mut mean_max) = (nominal, nominal);
@@ -71,9 +69,7 @@ pub fn spread_sum(nominal: f64, parts: &[Part], level: f64) -> Option<SpreadSum>
             .zip(ends)
             .map(|((min, max), (low, high))| (min + low, max + high));
     }
-    let sigma = Correlation::new(parts.len(), &[])
-        .and_then(|independent| independent.sum_sigma(&sigmas))
-        .ok()?;
+    let sigma = independent_sigma(&sigmas)?;
     let (mut min, mut max) = (mean_min - level * sigma, mean_max + level * sigma);
     if let Some((low, high)) = reach {
         min = min.max(low);
@@ -95,6 +91,21 @@ pub fn spread_sum(nominal: f64, parts: &[Part], level: f64) -> Option<SpreadSum>
             shares: sigmas.into_iter().map(share).collect(),
             reach,
         })
+}
+
+/// The standard deviation of a sum of independent values: the root of the sum of the squares, scaled
+/// by the largest so that no square overflows or vanishes. `None` for no values or one that is not
+/// finite.
+fn independent_sigma(sigmas: &[f64]) -> Option<f64> {
+    if sigmas.is_empty() || !sigmas.iter().all(|s| s.is_finite()) {
+        return None;
+    }
+    let largest = sigmas.iter().fold(0.0_f64, |m, s| m.max(s.abs()));
+    if largest == 0.0 {
+        return Some(0.0);
+    }
+    let squares: f64 = sigmas.iter().map(|s| (s / largest) * (s / largest)).sum();
+    Some(largest * squares.sqrt())
 }
 
 impl SpreadSum {
@@ -122,20 +133,42 @@ impl SpreadSum {
     /// limits do. NaN for a NaN limit.
     #[must_use]
     pub fn below(&self, limit: f64) -> f64 {
-        if self.reach.is_some_and(|(low, _)| limit <= low) {
-            return 0.0;
-        }
-        Normal::new(self.mean_min, self.sigma).map_or(f64::NAN, |n| n.below(limit))
+        self.below_at(self.mean_min, limit)
     }
 
     /// The probability of a sum above `limit`, at most, whatever the parts known only by their
     /// limits do. NaN for a NaN limit.
     #[must_use]
     pub fn above(&self, limit: f64) -> f64 {
+        self.above_at(self.mean_max, limit)
+    }
+
+    /// The probability of a sum below `lower` or above `upper`, at most; a side left out is open.
+    /// Less than [`below`](Self::below) and [`above`](Self::above) together when the mean can move:
+    /// it is not at both ends at once. With the mean `m` between the limits both tails are convex in
+    /// `m`, and beyond them the nearer one outweighs the other, so the worst `m` is one of the ends.
+    #[must_use]
+    pub fn outside(&self, lower: Option<f64>, upper: Option<f64>) -> f64 {
+        let at = |mean: f64| {
+            let below = lower.map_or(0.0, |limit| self.below_at(mean, limit));
+            let above = upper.map_or(0.0, |limit| self.above_at(mean, limit));
+            (below + above).min(1.0)
+        };
+        at(self.mean_min).max(at(self.mean_max))
+    }
+
+    fn below_at(&self, mean: f64, limit: f64) -> f64 {
+        if self.reach.is_some_and(|(low, _)| limit <= low) {
+            return 0.0;
+        }
+        Normal::new(mean, self.sigma).map_or(f64::NAN, |n| n.below(limit))
+    }
+
+    fn above_at(&self, mean: f64, limit: f64) -> f64 {
         if self.reach.is_some_and(|(_, high)| limit >= high) {
             return 0.0;
         }
-        Normal::new(self.mean_max, self.sigma).map_or(f64::NAN, |n| n.above(limit))
+        Normal::new(mean, self.sigma).map_or(f64::NAN, |n| n.above(limit))
     }
 }
 
@@ -222,6 +255,8 @@ mod tests {
         close(s.sigma, 1.0 / 12.0);
         assert!((s.below(0.0) - 0.274_253_117_750).abs() < 1e-9);
         assert!((s.above(1.0) - 0.001_349_898_032).abs() < 1e-9);
+        // Not at both ends at once: at the lower one the other limit is 11.4 sigma away.
+        assert_eq!(s.outside(Some(0.0), Some(1.0)), s.below(0.0));
         for by in [-0.1, f64::NAN, f64::INFINITY] {
             assert_eq!(s.clone().drifting(by), None);
         }
@@ -240,6 +275,34 @@ mod tests {
         assert_eq!(count(&[0.0, 0.0]), None);
     }
 
+    /// 0.4 with a sigma of 0.1 and a part of +-0.4 against 0 to 0.8: at either end of the mean half
+    /// of the sums are outside, never all of them.
+    #[test]
+    fn the_mean_is_not_at_both_ends_at_once() {
+        let parts = [
+            normal(0.0, 0.1),
+            Part::Between {
+                low: -0.4,
+                high: 0.4,
+            },
+        ];
+        let s = spread_sum(0.4, &parts, 3.0).unwrap();
+        close(s.below(0.0), 0.5);
+        close(s.above(0.8), 0.5);
+        // Eight sigma to the other limit add nothing.
+        close(s.outside(Some(0.0), Some(0.8)), 0.5);
+        close(s.outside(None, Some(0.8)), 0.5);
+        assert_eq!(s.outside(None, None), 0.0);
+        // No mean in between is worse, also where both tails count.
+        let s = spread_sum(0.4, &[normal(0.0, 0.5), parts[1]], 3.0).unwrap();
+        let worst = s.outside(Some(0.0), Some(0.8));
+        for step in 0..=80 {
+            let mean = f64::from(step) * 0.01;
+            let at = s.below_at(mean, 0.0) + s.above_at(mean, 0.8);
+            assert!(at <= worst + 1e-15, "{at} at {mean}, not {worst}");
+        }
+    }
+
     #[test]
     fn numbers_that_give_no_spread_are_refused() {
         assert_eq!(spread_sum(0.0, &[], 3.0), None);
@@ -250,11 +313,15 @@ mod tests {
         ] {
             assert_eq!(spread_sum(1e308, &[part], 3.0), None, "{part:?}");
         }
-        assert_eq!(
-            spread_sum(0.0, &[normal(0.0, 1.0); 257], 3.0),
-            None,
-            "too many"
-        );
+        // Neither squares past a double nor squares below one lose the sum: 3 and 4 give 5.
+        for scale in [1e200, 1e-200] {
+            let s = spread_sum(
+                0.0,
+                &[normal(0.0, 3.0 * scale), normal(0.0, -4.0 * scale)],
+                1.0,
+            );
+            assert!((s.unwrap().sigma / scale - 5.0).abs() < 1e-14);
+        }
         let still = spread_sum(2.0, &[normal(0.0, 0.0)], 3.0).unwrap();
         assert_eq!((still.min, still.max, still.shares[0]), (2.0, 2.0, 0.0));
         assert_eq!((still.below(2.0), still.above(1.9)), (0.0, 1.0));

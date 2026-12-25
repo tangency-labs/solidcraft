@@ -20,8 +20,8 @@ use solidcraft_doc::expr::{self, Kind, Value as ParameterValue};
 use solidcraft_feature_tolerance::study::simulation::draw_number;
 use solidcraft_feature_tolerance::study::{
     self, ActsOn, BoundedShape, Cause, Check, ClosingDimension, ClosingResult, ClosingSpread, Drift, Equation, Limit, Limits, Linear,
-    MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_VARIABLES, NormalWidth, Process, RANGE_SIGMAS, Requirement, Shape, SharedEffect, Status, Study,
-    StudyRefusal, Term, Variable, Violation, equation::MAX_TERMS,
+    MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_SHARED_EFFECTS, MAX_VARIABLES, NormalWidth, Process, RANGE_SIGMAS, Requirement, Shape, SharedEffect,
+    Status, Study, StudyRefusal, Term, Variable, Violation, equation::MAX_TERMS,
 };
 
 use super::CommandSpec;
@@ -249,8 +249,8 @@ pub(super) fn read(definition: &StudyDefinition, lengths: &mut Lengths) -> Resul
     if definition.measures.len() > MAX_CLOSING_DIMENSIONS {
         return Err(refused(StudyRefusal::TooManyClosingDimensions));
     }
-    if definition.shared_effects.len() > MAX_VARIABLES {
-        return Err(refused(StudyRefusal::TooManySources));
+    if definition.shared_effects.len() > MAX_SHARED_EFFECTS {
+        return Err(refused(StudyRefusal::TooManySharedEffects));
     }
     let mut ids = BTreeMap::new();
     let mut variables = Vec::with_capacity(definition.variables.len());

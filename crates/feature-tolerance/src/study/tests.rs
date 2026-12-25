@@ -221,6 +221,22 @@ fn a_process_is_not_its_limits() {
     assert_eq!((spread.limits_only, spread.failures), (vec![1], None));
 }
 
+/// The housing 0.1 around 30, the insert anywhere in 29.6 ±0.4: the gap's mean is 0 or 0.8 at worst.
+/// Against 0 to 0.8 half of the gaps are outside at either, and never all of them.
+#[test]
+fn limits_only_is_at_one_end_at_a_time() {
+    let mut variables = housing_and_insert(0.3, 0.4);
+    variables[0].process = Process::Normal { mean_offset: 0.0, width: NormalWidth::StdDev(0.1) };
+    variables[1].process = Process::LimitsOnly;
+    let requirement = Some(Requirement { min: Some(0.0), max: Some(0.8) });
+    let spread = only(&study(variables, &[1.0, -1.0], requirement)).spread.unwrap();
+    let failures = spread.failures.unwrap();
+    near(failures.below, 0.5);
+    near(failures.above, 0.5);
+    near(failures.outside, 0.5);
+    assert!(!spread.all_normal, "an upper bound, not an exact rate");
+}
+
 /// Sorted to 29.9..30.2: mean 30.05, half width 0.15. The gap's range cannot leave the ends, which
 /// three standard deviations of one uniform value would.
 #[test]

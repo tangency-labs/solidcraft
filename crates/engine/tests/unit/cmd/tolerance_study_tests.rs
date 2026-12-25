@@ -351,7 +351,7 @@ fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
         (on(json!([{"variable": "insrt", "factor": 1}])), "shared effect `Setup`, row 1: variable `insrt` is not defined in this study"),
         (on(json!([])), "shared effect `Setup`: `acts_on` must name at least 1 variable"),
         (on(json!(vec![json!({"variable": "insert", "factor": 1}); 257])), "shared effect `Setup`: `acts_on` accepts at most 256 rows"),
-        (json!(vec![json!({"name": "a", "std_dev": "0", "acts_on": []}); 257]), "`variables` and `shared_effects` accept at most 256 items together"),
+        (json!(vec![json!({"name": "a", "std_dev": "0", "acts_on": []}); 257]), "`shared_effects` accepts at most 256 items"),
     ] {
         p["definition"]["shared_effects"] = effects;
         let said = refusal(&p);
@@ -384,7 +384,10 @@ fn a_drift_widens_the_range_in_full() {
         near(&prediction["range"]["upper"], 1.0);
         near(&prediction["drift"], 0.1);
         near(&r["processes"][1]["drift"], 0.1);
-        assert_eq!(prediction["expected_outside"]["below_ppm"].as_f64().unwrap().round(), 35930.0);
+        let outside = |key: &str| prediction["expected_outside"][key].as_f64().unwrap().round();
+        // 13 above 1 with the mean where 35,930 are below 0, and not the 1,350 of its other end.
+        assert_eq!((outside("below_ppm"), outside("above_ppm"), outside("outside_ppm")), (35930.0, 1350.0, 35944.0));
+        assert_eq!(prediction["all_normal"], false);
         for key in ["worst_case", "margins", "violations", "status"] {
             assert_eq!(r["measures"][0][key], still["measures"][0][key], "{key}");
         }
