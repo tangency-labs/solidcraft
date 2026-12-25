@@ -2992,6 +2992,29 @@ fn a_copy_of_a_component_kept_out_of_the_history_bar_is_kept_out_too() {
 }
 
 #[test]
+fn swap_visibility_paste_new_maps_hidden_sketches_in_the_selected_assembly() {
+    let mut s = Session::default();
+    let assembly = component(&mut s, "Assembly");
+    let child = component(&mut s, "Part");
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Aux"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[3,3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    box2(&mut s);
+    run(&mut s, "component.activate", json!({"component":0}));
+    let path = s.doc.first_path(child);
+    s.visibility.hidden_sketch_copies.entry(sketch).or_default().insert(path.clone());
+    let copy = copy(&mut s, assembly)["occurrence"].as_u64().unwrap();
+    let hidden = &s.visibility.hidden_sketch_copies;
+    assert_eq!(hidden.len(), 2);
+    assert!(hidden[&sketch].contains(&path));
+    let (&id, paths) = hidden.iter().find(|(id, _)| **id != sketch).unwrap();
+    let copy_path = s.doc.first_path(s.doc.feature(id).unwrap().component);
+    assert_eq!(copy_path.first(), Some(&copy));
+    assert_ne!(copy_path.last(), path.last());
+    assert!(paths.contains(&copy_path));
+}
+
+#[test]
 fn a_copy_of_a_component_shows_its_sketches_and_planes_as_the_original_does() {
     let mut s = Session::default();
     let knob = component(&mut s, "Knob");
@@ -3133,4 +3156,104 @@ fn a_copied_import_that_needs_repair_is_the_same_body() {
     let component = target.doc.model_body_component(&pasted);
     check(&mut target, component);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_part_pasted_from_another_design_follows_the_parameters_its_move_was_typed_with() {
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let knob = component(&mut source, "Knob");
+    let kid = run(&mut source, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut source, "component.activate", json!({"component": knob}));
+    run(&mut source, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy", 0]}));
+    let occ = source.doc.occurrence_of(knob).unwrap().id;
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    run(&mut target, "parameters.add", json!({"name": "dy", "expression": "3 mm"}));
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    let notices = pasted.to_string();
+    let first = pasted["paths"][0][0].as_u64().unwrap();
+    let comp = target.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let placement = |s: &Session| s.doc.occurrences.iter().find(|o| o.parent == comp).unwrap().clone();
+    let made = placement(&target);
+    assert_eq!(made.expressed_moves.len(), 1, "the pasted part keeps its move: {notices}");
+    // The target's own `dy` is not the source's: the one that came is named apart, and holds the source's value.
+    let name = made.expressed_moves[0].translate[1].clone().unwrap();
+    assert_ne!(name, "dy", "{name}");
+    assert_eq!(target.doc.param("dy").unwrap().expr, "3 mm");
+    run(&mut target, "parameters.change", json!({"name": name, "expression": "25 mm"}));
+    let after = placement(&target);
+    let moved: Vec<f64> = after.transform.iter().flatten().zip(made.transform.iter().flatten()).map(|(a, b)| a - b).collect();
+    assert!(moved.iter().any(|d| (d.abs() - 15.0).abs() < 1e-6), "the pasted part follows the copied parameter by 15 mm: {moved:?}");
+}
+
+/// A source design with a part `Kid` in `Knob`, moved by the translation `translate` makes from the name of
+/// a generated parameter of the source that belongs to nothing in `Knob` (so it does not come), pasted into a
+/// target that has a generated parameter of that name of its own, or not. Gives the target and the reply.
+fn pasted_with_a_move(translate: impl Fn(&str) -> Value, target_has_one: bool) -> (Session, Value) {
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let generated = source.doc_mut().new_model_param("4 mm", "mm").unwrap();
+    let knob = component(&mut source, "Knob");
+    let kid = run(&mut source, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut source, "component.activate", json!({"component": knob}));
+    run(&mut source, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": translate(&generated)}));
+    let occ = source.doc.occurrence_of(knob).unwrap().id;
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    if target_has_one {
+        assert_eq!(target.doc_mut().new_model_param("9 mm", "mm").unwrap(), generated, "the target's own parameter has the source's name");
+    }
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    (target, pasted)
+}
+
+/// A move typed with a generated parameter that did not come does not follow the pasted design's own parameter
+/// of the same name: it is left out, and the reply says so.
+#[test]
+fn a_part_pasted_from_another_design_does_not_follow_a_parameter_of_the_same_name_that_did_not_come() {
+    let (target, pasted) = pasted_with_a_move(|g| json!(["0 mm", g, 0]), true);
+    let first = pasted["paths"][0][0].as_u64().unwrap();
+    let comp = target.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let made = target.doc.occurrences.iter().find(|o| o.parent == comp).unwrap();
+    assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
+    assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
+}
+
+/// The user parameters a move names are not brought for a move that is left out: `dy` comes only if
+/// something that stays uses it.
+#[test]
+fn a_parameter_only_a_left_out_move_names_is_not_brought_with_the_paste() {
+    let (target, pasted) = pasted_with_a_move(|g| json!(["0 mm", format!("dy + {g}"), 0]), false);
+    assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
+    assert!(target.doc.param("dy").is_none() && target.doc.param("dy_2").is_none(), "{:?}", target.doc.params);
+}
+
+#[test]
+fn a_part_pasted_from_a_design_in_other_units_says_its_move_was_left_out() {
+    let mut source = Session::default();
+    run(&mut source, "document.units", json!({"units": "in"}));
+    run(&mut source, "parameters.add", json!({"name": "dy", "expression": "1 in"}));
+    let knob = component(&mut source, "Knob");
+    let kid = run(&mut source, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut source, "component.activate", json!({"component": knob}));
+    run(&mut source, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy + 2", 0]}));
+    let occ = source.doc.occurrence_of(knob).unwrap().id;
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    let first = pasted["paths"][0][0].as_u64().unwrap();
+    let comp = target.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let made = target.doc.occurrences.iter().find(|o| o.parent == comp).unwrap();
+    assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
+    assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
 }
