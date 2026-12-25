@@ -109,8 +109,9 @@
 //!   [`PointClassification::set_src_on_seam`]) keeps a vertex it makes by splitting an edge
 //!   at that position and grows its tolerance over the gap to the split point, where
 //!   upstream puts the vertex between the two. A vertex the object already had is merged as
-//!   upstream merges it, and so is a split point whose own tolerance covers the seam
-//!   point's neighbourhood. An existing spline edge on a sphere that a second body shares
+//!   upstream merges it, and so is, where a boolean was refused without that, a split
+//!   point whose own tolerance covers the seam point's neighbourhood
+//!   (`ContactReadings::on_loose_edges`). An existing spline edge on a sphere that a second body shares
 //!   is split about 1e-8 from the seam point, and the vertex between them was up to that far
 //!   beside the seam: the face's seam test refused it as an edge near the seam (test 36). Where
 //!   the split point and the seam point are one point but for rounding
@@ -1954,7 +1955,8 @@ impl<O: ClassObject> PointClassification<O> {
         } else if self.src_on_seam
             && !matches!(target, EntityRef::Vertex(_))
             && !is_one_point_on_seam(point, src_point)
-            && !covers(v_tol, self.src_zone_tol_3d(), point.distance(src_point))
+            && !(covers(v_tol, self.src_zone_tol_3d(), point.distance(src_point))
+                && k.contact_readings().keeps_on_loose_edge())
         {
             // Not upstream: the source point is the vertex definition's position, which its
             // resolution put on a seam edge of the other object (`onto_seam`). A vertex this
@@ -1962,10 +1964,11 @@ impl<O: ClassObject> PointClassification<O> {
             // cover the neighbourhood of the split point. The neighbourhood midpoint would
             // leave the seam by half the gap's part across it, and the vertex of the result
             // would be a near miss of the seam (`SmFace::Test #36`) once that part reaches
-            // 1e-9. A split point whose own tolerance covers the source's neighbourhood stays
-            // where it is, as a vertex the object already had does: an edge read from a file
-            // up to 0.04 beside its face covers a seam point that far away, and a vertex moved
-            // there no longer lies on its edge. A vertex the object already had is merged as
+            // 1e-9. Where the split point's own tolerance covers the source's neighbourhood (an
+            // edge read from a file up to 0.04 beside its face), the vertex moved to the seam
+            // no longer lies on its edge. Neither place is right for every part, so a boolean
+            // refused with this one is done again with the vertex left on the edge, as one the
+            // object already had is (`ContactReadings::on_loose_edges`). A vertex the object already had is merged as
             // upstream merges it: it ends edges at its own point and keeps its place when its
             // tolerance covers the source point.
             let gap = point.distance(src_point);

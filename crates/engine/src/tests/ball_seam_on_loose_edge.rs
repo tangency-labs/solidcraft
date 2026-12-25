@@ -33,7 +33,8 @@ fn cap(r: f64, h: f64) -> f64 {
 /// An imported block whose edges bow up to 0.02 mm off their straight lines, and a ball centred in
 /// its face y = 28.3672, so that the ball's seam runs in that face and over two of its edges. Half
 /// the ball lies in the block, less the halves of the two caps past x = 0 and z = 56.7392. 0.71.0
-/// refused both: the vertex where the seam meets the edge was moved off the edge, onto the seam.
+/// refused both: the vertex where the seam meets the edge is moved off the edge, onto the seam. Now a
+/// refused one is tried again with the vertex left on the edge.
 #[test]
 fn a_ball_with_its_seam_over_a_bowed_edge_is_cut_and_intersected() {
     let ([x, y, z], centre, r) = ([52.1664, 28.3672, 56.7392], [18.249822003604955, 28.3672, 45.07997488788512], 18.8868);
