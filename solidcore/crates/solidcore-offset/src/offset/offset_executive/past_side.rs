@@ -30,8 +30,8 @@
 //!
 //! **Where it declines** (the shell is then refused, as `eliminated_strip::rails` says): other
 //! ends, such as a blind pocket's; a prism that is not made; a cavity that is no solid once the
-//! prism is taken out; one that leaves solid what every correct shell hollows, beside the prism's
-//! round face (`cavity::solid_at`: a sliver between it and another wall, which the inset had lost);
+//! prism is taken out; one that leaves solid what every correct shell hollows, beside the grown
+//! hole (`cavity::solid_at`: a sliver between it and other walls, which the inset had lost);
 //! or one that still reaches into the grown hole. The last happens where
 //! another wall the hole runs into closes to nothing in the same inset, and it is read off the
 //! cavity itself: no end, quarter or middle of its edges may lie inside the grown hole between
@@ -53,7 +53,7 @@ use crate::error::{EntityRef, Result};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{det, Point3, Vec3};
 use crate::primitive::api_primitives::{create_box, create_cylinder_on};
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::brep::{p1 as bp1, p5 as bp5};
@@ -61,6 +61,7 @@ use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::{p2 as face2, p4 as face4};
 use crate::topology::{Brep, FaceId};
+use std::f64::consts::TAU;
 
 const OP: &str = "offset::offset_executive::past_side";
 
@@ -78,31 +79,51 @@ struct Grown {
     v: Vec3,
     height: f64,
     r: f64,
-    /// From the axis to the two sides of the prism's round face.
-    arc: [Vec3; 2],
+    /// Two unit directions square to the axis and to each other.
+    across: [Vec3; 2],
 }
 
-/// How many places along the arc of a prism's round face [`Grown::beside`] gives points at.
-const ALONG_ARC: u32 = 64;
+/// How many places evenly round a grown hole [`Grown::beside`] gives points at.
+const ROUND: u32 = 64;
 
 impl Grown {
-    /// Points `off` outside the prism's round face, at [`ALONG_ARC`] places along its arc and a
-    /// quarter, half and three quarters of the way up.
-    fn beside(&self, off: f64) -> Vec<Point3> {
-        let [a, b] = self.arc;
-        let mut points = Vec::new();
-        for i in 0..ALONG_ARC {
-            let part = (f64::from(i) + 0.5) / f64::from(ALONG_ARC);
-            let to = a * (1.0 - part) + b * part;
-            let len = to.length();
-            if !(len > 0.0 && len.is_finite()) {
+    /// Points `off` outside the grown hole, a quarter, half and three quarters of the way up: at
+    /// [`ROUND`] places evenly round it, and in the middle of each stretch between two places where
+    /// it crosses the plane of one of the flat `walls` along the hole, moved in by `d`. What stands
+    /// clear of all of them there is so along the whole stretch, however short.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn beside(&self, b: &Brep, walls: &[FaceId], d: f64, off: f64) -> Result<Vec<Point3>> {
+        let [x, y] = self.across;
+        let mut turns: Vec<f64> = (0..ROUND)
+            .map(|i| f64::from(i) / f64::from(ROUND) * TAU)
+            .collect();
+        for &f in walls {
+            let Some(wall) = plane(b, f)? else {
                 continue;
-            }
-            for up in [0.25, 0.5, 0.75] {
-                points.push(self.from + self.v * (up * self.height) + to * ((self.r + off) / len));
+            };
+            let (nx, ny) = (wall.normal.dot(x), wall.normal.dot(y));
+            let across = det::hypot(nx, ny);
+            // its normal points out of the body
+            let far = ((wall.origin - self.from).dot(wall.normal) - d) / across;
+            if wall.normal.dot(self.v).abs() < 1e-9 && far.abs() < self.r {
+                let (to, half) = (det::atan2(ny, nx), det::acos(far / self.r));
+                turns.extend([to - half, to + half].map(|turn| turn.rem_euclid(TAU)));
             }
         }
-        points
+        turns.sort_by(f64::total_cmp);
+        let next = turns.iter().skip(1).copied();
+        let after = turns.first().map(|first| first + TAU);
+        let mut points = Vec::new();
+        for (from, to) in turns.iter().zip(next.chain(after)) {
+            let (sin, cos) = det::sin_cos(0.5 * (from + to));
+            let side = (x * cos + y * sin) * (self.r + off);
+            points
+                .extend([0.25, 0.5, 0.75].map(|up| self.from + self.v * (up * self.height) + side));
+        }
+        Ok(points)
     }
 
     /// Whether an end, a quarter or the middle of an edge of `cavity` lies deeper inside than
@@ -200,14 +221,14 @@ pub(super) fn pieces(
             let ([x, y, v], [low, high]) = (past.axes, heights);
             let from = past.origin + x * at[0] + y * at[1] + v * low;
             match privately(k, |k| prism(k, b, &past, heights)) {
-                Ok(Some((prism, round))) => out.push(Piece {
+                Ok(Some(prism)) => out.push(Piece {
                     wall: p,
                     grown: Grown {
                         from,
                         v,
                         height: high - low,
                         r,
-                        arc: sides(&prism, round, from, v)?,
+                        across: [x, y],
                     },
                     prism,
                 }),
@@ -284,13 +305,8 @@ fn heights(
 }
 
 /// The prism over the lens of `past` between the heights `low` and `high` (the module notes),
-/// its round face carrying the hole's tags, and that face; `None` where it is no solid.
-fn prism(
-    k: &mut Kernel,
-    b: &Brep,
-    past: &PastSide,
-    [low, high]: [f64; 2],
-) -> Result<Option<(Brep, FaceId)>> {
+/// its round face carrying the hole's tags; `None` where it is no solid.
+fn prism(k: &mut Kernel, b: &Brep, past: &PastSide, [low, high]: [f64; 2]) -> Result<Option<Brep>> {
     let [x, y, v] = past.axes;
     let place = |q: [f64; 2], h: f64| past.origin + x * q[0] + y * q[1] + v * h;
     let way = |n: [f64; 2]| x * n[0] + y * n[1];
@@ -367,26 +383,7 @@ fn prism(
         EntityRef::Face(f),
         Attribute::long(ids::OFFSET_ROLE, ids::OFFSET_ROLE_COPY, Behavior::Copy),
     )?;
-    Ok(Some((made, f)))
-}
-
-/// From the axis through `from` along the unit `v` to the two sides of `prism`'s round face
-/// `round`: to one of its corners, and to the corner furthest from that one across the axis.
-fn sides(prism: &Brep, round: FaceId, from: Point3, v: Vec3) -> Result<[Vec3; 2]> {
-    let mut out = Vec::new();
-    for u in face4::vertices(prism, round, None, false, None)? {
-        let to = prism.vertex(u)?.point - from;
-        out.push(to - v * to.dot(v));
-    }
-    let first = out.first().copied().unwrap_or_default();
-    let far = out.into_iter().fold(first, |far, to| {
-        if (to - first).length() > (far - first).length() {
-            to
-        } else {
-            far
-        }
-    });
-    Ok([first, far])
+    Ok(Some(made))
 }
 
 /// A copy of `a` for another B-rep, one given by reference staying so.
@@ -452,7 +449,7 @@ pub(super) fn cavity(
                 d,
                 part.tolerance(),
                 &cavity,
-                |_, _, _, step| Ok(hole.beside(step - d)),
+                |_, b, walls, step| hole.beside(b, walls, d, step - d),
             )?;
             if solid.is_some() {
                 return Ok(None);
