@@ -1,0 +1,1 @@
+offset: Parting Draft pull-side classification accepts proved surfaces of revolution via face_normal_angle
