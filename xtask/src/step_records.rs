@@ -109,7 +109,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let text = std::fs::read_to_string(root.join(LIST)).map_err(|e| format!("{LIST}: {e}"))?;
     let on_main = std::env::var("GITHUB_REF").is_ok_and(|r| r == "refs/heads/main");
     let base = find_base(root, on_main, base_ref)?;
-    let before = base.as_ref().and_then(|b| list_at(root, &b.rev));
+    let before = match &base {
+        Some(base) => list_at(root, &base.rev)?,
+        None => None,
+    };
     let (list, mut errors) = parse(&text);
     errors.extend(miscounted(&list, before.as_ref(), RECORDS));
     let names = reader_names(root)?;
@@ -133,16 +136,21 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// The list at commit `rev`, `None` where it has none.
-fn list_at(root: &Path, rev: &str) -> Option<BTreeMap<String, State>> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["show", &format!("{rev}:{LIST}")])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then(|| parse(&String::from_utf8_lossy(&out.stdout)).0)
+/// The list at commit `rev`, `None` where it has none. One that is there and can't be read, as in a clone
+/// without old files, is an error: without it nothing would be compared.
+fn list_at(root: &Path, rev: &str) -> Result<Option<BTreeMap<String, State>>, String> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(root).args(args).output();
+        let out = out.map_err(|e| format!("step-records: git {}: {e}", args.join(" ")))?;
+        if !out.status.success() {
+            return Err(format!("step-records: git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    if git(&["ls-tree", "--name-only", "--full-tree", rev, "--", LIST])?.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(parse(&git(&["show", &format!("{rev}:{LIST}")])?).0))
 }
 
 /// The list's records with their states, and what is wrong with its lines.
@@ -157,8 +165,9 @@ fn parse(text: &str) -> (BTreeMap<String, State>, Vec<String>) {
             errors.push(format!("line {at}: `{line}` is not `<record type> <state> <first edition>-<last edition> <area>`"));
             continue;
         };
-        if !editions.split_once('-').is_some_and(|(a, b)| matches!((a.parse::<u8>(), b.parse::<u8>()), (Ok(a), Ok(b)) if 1 <= a && a <= b)) {
-            errors.push(format!("line {at}: `{record}`: `{editions}` is not `<first edition>-<last edition>`"));
+        if !editions.split_once('-').is_some_and(|(a, b)| matches!((a.parse::<u8>(), b.parse::<u8>()), (Ok(a), Ok(b)) if 1 <= a && a <= b && b <= 4))
+        {
+            errors.push(format!("line {at}: `{record}`: `{editions}` is not `<first edition>-<last edition>`, from 1 to 4"));
         }
         let Some(state) = State::parse(state) else {
             errors.push(format!("line {at}: `{record}`: `{state}` is not a state (used, kept, named, helper, silent)"));
