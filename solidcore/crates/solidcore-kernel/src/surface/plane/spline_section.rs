@@ -568,10 +568,10 @@ fn separate_places(
 ///
 /// A plane within a few degrees of the wall is where the general march is weak: a profile
 /// that touches the plane and crosses it a little further on gave the touch alone (#38047).
-/// Each line found belongs to the ruling nearest to it, unless the side leaves the plane between the
-/// two, and a crossing with none is lost. What was found is never changed: where every crossing has its line, the section stays as it is. A
-/// touch without one is not added, as the wall is on the same side of the plane before and
-/// after it.
+/// Each line found belongs to the ruling nearest to it, unless the side leaves the plane between
+/// the two (#39245), and a crossing with none is lost. What was found is never changed: where every
+/// crossing has its line, the section stays as it is. A touch without one is not added, as the
+/// wall is on the same side of the plane before and after it.
 ///
 /// A crossing close behind its touch makes a strip far thinner than the tolerance, which a boolean
 /// may put on the wrong side, and whose edges a later offset cannot move. So an added crossing is
