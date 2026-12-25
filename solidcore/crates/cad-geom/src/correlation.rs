@@ -133,6 +133,34 @@ impl Correlation {
             Err(CorrelationRefused::Numbers)
         }
     }
+
+    /// Each value's share of the variance of a weighted sum, `spreads` as for
+    /// [`sum_sigma`](Self::sum_sigma). What two values add together is split evenly between them, so
+    /// the shares add up to 1, and one that mostly cancels others is below 0. All 0 when nothing
+    /// varies, or when all of it cancels but for rounding.
+    pub fn sum_shares(&self, spreads: &[f64]) -> Result<Vec<f64>, CorrelationRefused> {
+        let sigma = self.sum_sigma(spreads)?;
+        let mut shares = vec![0.0; self.size];
+        let largest = spreads.iter().fold(0.0_f64, |m, s| m.max(s.abs()));
+        if sigma <= largest * nothing(self.size).sqrt() {
+            return Ok(shares);
+        }
+        for column in &self.columns {
+            let part: f64 = column
+                .iter()
+                .zip(spreads)
+                .map(|(l, s)| l * (s / sigma))
+                .sum();
+            for ((share, l), s) in shares.iter_mut().zip(column).zip(spreads) {
+                *share += l * (s / sigma) * part;
+            }
+        }
+        if shares.iter().all(|s| s.is_finite()) {
+            Ok(shares)
+        } else {
+            Err(CorrelationRefused::Numbers)
+        }
+    }
 }
 
 /// The full symmetric matrix of the pairs, by rows.
@@ -170,12 +198,16 @@ fn correlation_matrix(
         .collect())
 }
 
+/// The rounding of a matrix's entries and of its factorization, whose error on entries of at most 1
+/// grows with the size. A remainder this small is nothing.
+fn nothing(size: usize) -> f64 {
+    64.0 * size as f64 * f64::EPSILON
+}
+
 /// Factors a correlation matrix, the largest remaining diagonal first.
 fn factor(mut rest: Vec<Vec<f64>>) -> Result<Correlation, CorrelationRefused> {
     let size = rest.len();
-    // The rounding of the matrix's entries and of the factorization, whose error on entries of at
-    // most 1 grows with the size. A remainder this small is nothing.
-    let nothing = 64.0 * size as f64 * f64::EPSILON;
+    let nothing = nothing(size);
     let mut columns = Vec::new();
     // A value whose variation is all accounted for has only zeros left in its row and column.
     for _ in 0..size {
@@ -259,6 +291,33 @@ mod tests {
         let limit = all(-0.5).unwrap();
         assert_eq!(limit.sources(), 2);
         assert!(limit.sum_sigma(&[1.0; 3]).unwrap() < 1e-7);
+        assert_eq!(limit.sum_shares(&[1.0; 3]), Ok(vec![0.0; 3]));
+    }
+
+    /// `A - B` at 0.5 has the variance `4e-4 + 1e-4 - 2e-4 = 3e-4`. A adds `4e-4 - 1e-4` of it, all,
+    /// and B `1e-4 - 1e-4`, nothing. At 0.8 it is `1.8e-4`: A adds 2.4e-4 and B takes 0.6e-4 back.
+    #[test]
+    fn shares_split_what_two_values_add_together() {
+        let shares = |r| {
+            Correlation::new(2, &[(0, 1, r)])
+                .unwrap()
+                .sum_shares(&[0.02, -0.01])
+                .unwrap()
+        };
+        for (r, want) in [
+            (0.0, [0.8, 0.2]),
+            (0.5, [1.0, 0.0]),
+            (0.8, [4.0 / 3.0, -1.0 / 3.0]),
+        ] {
+            let got = shares(r);
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-14),
+                "{r}: {got:?}"
+            );
+        }
+        let same = Correlation::new(2, &[(0, 1, 1.0)]).unwrap();
+        assert_eq!(same.sum_shares(&[0.02, -0.02]), Ok(vec![0.0; 2]));
+        assert_eq!(same.sum_shares(&[1.0]), Err(CorrelationRefused::Numbers));
     }
 
     #[test]

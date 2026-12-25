@@ -4,12 +4,13 @@
 //! A draw depends on the seed, the variable's place in the study and the attempt's number only, so
 //! the same seed gives the same counts however the attempts are split into batches.
 
-use cad_geom::process_spread::Draws;
+use cad_geom::correlation::Correlation;
+use cad_geom::process_spread::{Draws, ProcessKind};
 use cad_geom::trial_counts::RunningSpread;
 pub use cad_geom::trial_counts::{RateRange, TrialCounts};
 use thiserror::Error;
 
-use super::{Closing, EquationKind, Limit, Requirement, Spread, Study, StudyRefusal, Unbuilt, row};
+use super::{Closing, EquationKind, Limit, Requirement, Spread, Study, StudyRefusal, Unbuilt, row, shared_effect};
 
 /// Attempts of a run that does not say.
 pub const DEFAULT_TRIALS: u64 = 10_000;
@@ -133,16 +134,20 @@ pub fn simulate(study: &Study, plan: &Plan, stop: &dyn Fn() -> bool) -> Result<S
         .enumerate()
         .map(|(index, d)| d.equation.closing(&study.variables).map_err(|why| StudyRefusal::Closing { index, name: d.name.clone(), why }))
         .collect::<Result<Vec<_>, _>>()?;
-    let drawn = drawn(study, &closings)?;
+    let mut drawn = drawn(study, &closings)?;
+    let together = together(study)?;
+    if let Some(together) = &together {
+        drawn.retain(|(index, _)| together.members.iter().all(|(member, _)| member != index));
+    }
 
     let build_steps: u64 = study.closing_dimensions.iter().map(|d| d.equation.steps() as u64).sum();
-    let steps = (drawn.len() as u64 * DRAW_STEPS).saturating_add(build_steps).max(1);
+    let steps = (drawn.len() as u64 * DRAW_STEPS).saturating_add(together.as_ref().map_or(0, Together::steps)).saturating_add(build_steps).max(1);
     let most = (MAX_STEPS / steps).max(1);
     if plan.trials > most {
         return Err(SimulationRefusal::TooMuchWork { most });
     }
 
-    let run = run(plan, &drawn, study.variables.iter().map(|v| v.nominal).collect(), closings.len(), stop, &|sizes, attempts| {
+    let run = run(plan, &drawn, together.as_ref(), study.variables.iter().map(|v| v.nominal).collect(), closings.len(), stop, &|sizes, attempts| {
         for ((attempt, dimension), closing) in attempts.iter_mut().zip(&study.closing_dimensions).zip(&closings) {
             *attempt = match dimension.equation.value(sizes) {
                 Ok(value) => judge(value, dimension.requirement, closing.rounding),
@@ -168,6 +173,37 @@ fn drawn(study: &Study, closings: &[Closing]) -> Result<Vec<(usize, Spread)>, Si
         .collect()
 }
 
+/// Variables drawn with their shared effects. All of a study's take part, used or not: which ones a
+/// study uses must not change the parts.
+struct Together {
+    /// Normal processes only, ascending.
+    members: Vec<(usize, Spread)>,
+    /// One value for each of `members`.
+    correlation: Correlation,
+}
+
+impl Together {
+    fn steps(&self) -> u64 {
+        let (members, sources) = (self.members.len() as u64, self.correlation.sources() as u64);
+        // Each source adds to each member.
+        sources * (DRAW_STEPS + members)
+    }
+}
+
+fn together(study: &Study) -> Result<Option<Together>, SimulationRefusal> {
+    let pairs = shared_effect::pairs(study)?;
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let mut places: Vec<usize> = pairs.iter().flat_map(|&(a, b, _)| [a, b]).collect();
+    places.sort_unstable();
+    places.dedup();
+    let correlation = shared_effect::matrix(study, &pairs, &places)?;
+    // Each has a normal process, which was checked with the study.
+    let members = places.into_iter().filter_map(|index| Some((index, study.variables.get(index)?.spread().ok()??))).collect();
+    Ok(Some(Together { members, correlation }))
+}
+
 /// Reaching a limit meets it, also where rounding puts the value a hair past it.
 fn judge(value: f64, requirement: Option<Requirement>, rounding: f64) -> Attempt {
     let Some(Requirement { min, max }) = requirement else { return Attempt::Good(value) };
@@ -186,6 +222,7 @@ fn judge(value: f64, requirement: Option<Requirement>, rounding: f64) -> Attempt
 fn run(
     plan: &Plan,
     drawn: &[(usize, Spread)],
+    together: Option<&Together>,
     mut sizes: Vec<f64>,
     closing_dimensions: usize,
     stop: &dyn Fn() -> bool,
@@ -194,6 +231,11 @@ fn run(
     let draws = Draws::new(plan.seed);
     let batch = plan.batch.clamp(1, MAX_BATCH);
     let mut columns = vec![vec![0.0; batch]; drawn.len()];
+    // A source draws from the column of the member in its place, so the first member draws the parts
+    // it would draw alone.
+    let sources = together.map_or(0, |t| t.correlation.sources());
+    let mut source_columns = vec![vec![0.0; batch]; sources];
+    let (mut independent, mut shared) = (vec![0.0; sources], vec![0.0; together.map_or(0, |t| t.members.len())]);
     let mut attempts = vec![Attempt::Unbuilt(Unbuilt::Unsolved); closing_dimensions];
     let mut result = Simulation {
         cancelled: false,
@@ -208,7 +250,24 @@ fn run(
         for ((variable, spread), column) in drawn.iter().zip(&mut columns) {
             draws.fill(spread.kind, *variable as u32, first, column);
         }
+        if let Some(together) = together {
+            for ((variable, _), column) in together.members.iter().zip(&mut source_columns) {
+                draws.fill(ProcessKind::Normal, *variable as u32, first, column);
+            }
+        }
         for trial in 0..count {
+            if let Some(together) = together {
+                for (value, column) in independent.iter_mut().zip(&source_columns) {
+                    *value = column.get(trial).copied().unwrap_or(0.0);
+                }
+                // The lists have the matrix's lengths, so this is never refused.
+                let _ = together.correlation.correlate(&independent, &mut shared);
+                for ((variable, spread), draw) in together.members.iter().zip(&shared) {
+                    if let Some(size) = sizes.get_mut(*variable) {
+                        *size = spread.mean + spread.sigma * draw;
+                    }
+                }
+            }
             for ((variable, spread), column) in drawn.iter().zip(&columns) {
                 if let (Some(size), Some(draw)) = (sizes.get_mut(*variable), column.get(trial)) {
                     *size = spread.mean + spread.sigma * draw;

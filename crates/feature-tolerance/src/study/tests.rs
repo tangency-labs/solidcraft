@@ -2,7 +2,11 @@ use super::*;
 
 fn study(variables: Vec<Variable>, coefficients: &[f64], requirement: Option<Requirement>) -> Study {
     let terms = coefficients.iter().enumerate().map(|(variable, &coefficient)| Term { variable, coefficient }).collect();
-    Study { variables, closing_dimensions: vec![ClosingDimension { name: "Gap".into(), equation: Equation::Linear(Linear { terms }), requirement }] }
+    Study {
+        variables,
+        closing_dimensions: vec![ClosingDimension { name: "Gap".into(), equation: Equation::Linear(Linear { terms }), requirement }],
+        ..Study::default()
+    }
 }
 
 fn housing_and_insert(housing: f64, insert: f64) -> Vec<Variable> {

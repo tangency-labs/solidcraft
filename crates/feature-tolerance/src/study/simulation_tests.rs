@@ -1,4 +1,4 @@
-use super::super::{ClosingDimension, Equation, Limits, Linear, NormalSpread, Process, Shape, Term, Variable};
+use super::super::{ClosingDimension, Equation, Limits, Linear, NormalSpread, Process, Shape, SharedEffect, Term, Variable};
 use super::*;
 
 const NEVER: &dyn Fn() -> bool = &|| false;
@@ -20,6 +20,7 @@ fn gap(requirement: Requirement) -> Study {
             equation: Equation::Linear(Linear { terms }),
             requirement: Some(requirement),
         }],
+        ..Study::default()
     }
 }
 
@@ -37,7 +38,7 @@ fn mixed(attempt: usize) -> Attempt {
 
 fn mixed_run(plan: &Plan, stop: &dyn Fn() -> bool) -> Simulation {
     let attempt = std::cell::Cell::new(0);
-    run(plan, &[], Vec::new(), 1, stop, &|_, attempts| {
+    run(plan, &[], None, Vec::new(), 1, stop, &|_, attempts| {
         attempts[0] = mixed(attempt.replace(attempt.get() + 1));
     })
 }
@@ -66,7 +67,7 @@ fn one_failed_dimension_fails_the_assembly() {
         ([unsolved, outside], TrialCounts { outside: 1, ..TrialCounts::default() }),
         ([outside, apart], TrialCounts { not_assembled: 1, ..TrialCounts::default() }),
     ] {
-        let r = run(&Plan { trials: 1, ..Plan::new(1) }, &[], Vec::new(), 2, NEVER, &|_, out| out.copy_from_slice(&attempts));
+        let r = run(&Plan { trials: 1, ..Plan::new(1) }, &[], None, Vec::new(), 2, NEVER, &|_, out| out.copy_from_slice(&attempts));
         assert_eq!(r.assembly, expected, "{attempts:?}");
     }
 }
@@ -199,4 +200,54 @@ fn a_refused_run_says_what_to_change() {
     let dimension = ClosingDimension { name: String::new(), equation: Equation::Linear(Linear { terms }), requirement: None };
     large.closing_dimensions = (0..64).map(|i| ClosingDimension { name: format!("Gap {i}"), ..dimension.clone() }).collect();
     assert_eq!(said(&large, Plan { trials: MAX_TRIALS, ..plan }), "`trials`: a study of this size takes at most 121773");
+}
+
+/// Two parts of 0.02 and 0.01 whose difference is 0.022361 mm wide when independent and 0.017321 mm at
+/// 0.5, both within five standard errors; equal parts that always vary together leave no spread.
+#[test]
+fn parts_that_vary_together_are_drawn_together() {
+    let trials = 100_000;
+    let sigma = |b: f64, correlation: f64| {
+        let mut study = gap(ZERO_TO_ONE);
+        for (variable, sigma) in study.variables.iter_mut().zip([0.02, b]) {
+            variable.process = Process::Normal { mean: None, spread: NormalSpread::Sigma(sigma) };
+        }
+        study.shared_effects = vec![SharedEffect { variables: vec![1, 0], correlation }];
+        simulate(&study, &Plan { trials, ..Plan::new(42) }, NEVER).unwrap().closing_dimensions[0].values.mean_and_sigma().unwrap().1
+    };
+    for (correlation, want) in [(0.0, 5e-4_f64.sqrt()), (0.5, 3e-4_f64.sqrt()), (-1.0, 0.03)] {
+        let got = sigma(0.01, correlation);
+        assert!((got / want - 1.0).abs() < 5.0 / (2.0 * trials as f64).sqrt(), "{correlation}: {got}, not {want}");
+    }
+    assert!(sigma(0.02, 1.0) < 1e-13);
+}
+
+/// The batch changes nothing, and neither does an effect on variables no closing dimension uses.
+#[test]
+fn a_shared_effect_keeps_a_run_repeatable() {
+    let normal = Process::Normal { mean: None, spread: NormalSpread::default() };
+    let mut study = gap(ZERO_TO_ONE);
+    study.variables.extend([made("Lid", 2.0, 0.1, normal), made("Seal", 1.0, 0.1, normal)]);
+    let plan = Plan { trials: 3_000, ..Plan::new(7) };
+    let alone = simulate(&study, &plan, NEVER).unwrap();
+    study.shared_effects = vec![SharedEffect { variables: vec![2, 3], correlation: 0.7 }];
+    assert_eq!(simulate(&study, &plan, NEVER).unwrap(), alone);
+    study.shared_effects.push(SharedEffect { variables: vec![0, 1], correlation: 0.7 });
+    let together = simulate(&study, &plan, NEVER).unwrap();
+    assert_ne!(together, alone);
+    for batch in [1, 999] {
+        assert_eq!(simulate(&study, &Plan { batch, ..plan }, NEVER).unwrap(), together, "batches of {batch}");
+    }
+}
+
+/// 256 parts that all vary together, each with something of its own: 2e9 / (256 * (20 + 256) + 1).
+#[test]
+fn many_shared_effects_shorten_a_run() {
+    let normal = Process::Normal { mean: None, spread: NormalSpread::default() };
+    let mut study = gap(ZERO_TO_ONE);
+    study.variables = (0..256).map(|i| made(&format!("Plate {i}"), 1.0, 0.1, normal)).collect();
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms: vec![Term { variable: 0, coefficient: 1.0 }] });
+    study.shared_effects = vec![SharedEffect { variables: (0..256).collect(), correlation: 0.5 }];
+    let said = simulate(&study, &Plan { trials: MAX_TRIALS, ..Plan::new(1) }, NEVER).unwrap_err().to_string();
+    assert_eq!(said, "`trials`: a study of this size takes at most 28305");
 }

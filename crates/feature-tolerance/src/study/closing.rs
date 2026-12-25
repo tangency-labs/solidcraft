@@ -1,5 +1,7 @@
 //! The dimension a chain of variables closes with.
 
+use cad_geom::correlation::Correlation;
+
 use super::refusal::name_refusal;
 use super::{ClosingRefusal, ClosingSpread, Equation, EquationKind, Limit, Range, Requirement, Variable, Violation};
 
@@ -60,10 +62,11 @@ impl ClosingDimension {
         self.requirement.as_ref().map_or(Ok(()), |r| r.check().map_err(ClosingRefusal::Requirement))
     }
 
-    pub(super) fn evaluate(&self, variables: &[Variable]) -> Result<ClosingResult, ClosingRefusal> {
+    /// `correlation` has one value for each of `variables`; without one they are independent.
+    pub(super) fn evaluate(&self, variables: &[Variable], correlation: Option<&Correlation>) -> Result<ClosingResult, ClosingRefusal> {
         let closing = self.equation.closing(variables)?;
         let violations = self.requirement.map_or_else(Vec::new, |r| r.violations(&closing));
-        let spread = ClosingSpread::of(&closing, self.requirement, variables)?;
+        let spread = ClosingSpread::of(&closing, self.requirement, variables, correlation)?;
         Ok(ClosingResult { closing, violations, spread })
     }
 }

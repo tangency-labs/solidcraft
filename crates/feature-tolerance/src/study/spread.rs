@@ -1,7 +1,8 @@
 //! How a closing dimension spreads when its variables' processes are known.
 
+use cad_geom::correlation::Correlation;
 use cad_geom::process_spread::ProcessKind;
-use cad_geom::spread_sum::{Part, spread_sum};
+use cad_geom::spread_sum::{Part, correlated_spread_sum, spread_sum};
 
 use super::{Closing, ClosingRefusal, Range, Requirement, Variable};
 
@@ -9,8 +10,8 @@ use super::{Closing, ClosingRefusal, Range, Requirement, Variable};
 /// a normal distribution.
 pub const RANGE_SIGMAS: f64 = 3.0;
 
-/// The spread of a closing dimension, its variables independent of each other. An equation that is
-/// not a sum is taken as straight near nominal, by its sensitivities.
+/// The spread of a closing dimension, its variables independent of each other but for the study's
+/// shared effects. An equation that is not a sum is taken as straight near nominal, by its sensitivities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosingSpread {
     /// The mean. A range, as each variable known only by its limits may sit anywhere in them; both
@@ -37,7 +38,9 @@ pub struct ClosingSpread {
 pub struct VarianceShare {
     /// The variable's index in the study.
     pub variable: usize,
-    /// 0 to 1. All shares add up to 1, or are 0 when nothing varies.
+    /// All shares add up to 1, or are 0 when nothing varies. From 0 to 1 for a variable that varies
+    /// on its own. What two add together is split evenly between them, so a shared effect can put
+    /// one below 0: it takes back variation the others bring.
     pub share: f64,
 }
 
@@ -54,35 +57,47 @@ pub struct FailureRates {
 }
 
 impl ClosingSpread {
-    pub(super) fn of(closing: &Closing, requirement: Option<Requirement>, variables: &[Variable]) -> Result<Option<Self>, ClosingRefusal> {
-        let mut parts = Vec::with_capacity(closing.influences.len());
+    pub(super) fn of(
+        closing: &Closing,
+        requirement: Option<Requirement>,
+        variables: &[Variable],
+        correlation: Option<&Correlation>,
+    ) -> Result<Option<Self>, ClosingRefusal> {
+        // One part an influence, or with a correlation one a variable, of which some add nothing.
+        let count = if correlation.is_some() { variables.len() } else { closing.influences.len() };
+        let mut parts = vec![Part::Between { low: 0.0, high: 0.0 }; count];
         let mut varying = Vec::new();
         let mut limits_only = Vec::new();
         let mut all_normal = true;
         for (at, influence) in closing.influences.iter().enumerate() {
-            let Some(variable) = variables.get(influence.variable) else { continue };
+            let at = if correlation.is_some() { influence.variable } else { at };
+            let (Some(variable), Some(part)) = (variables.get(influence.variable), parts.get_mut(at)) else { continue };
             // The variables were checked, so only a number past a double is left to go wrong.
             let Some(spread) = variable.spread().map_err(|_| ClosingRefusal::Overflow)? else {
                 limits_only.push(influence.variable);
-                parts.push(Part::Between { low: influence.to_min, high: influence.to_max });
+                *part = Part::Between { low: influence.to_min, high: influence.to_max };
                 continue;
             };
             let moved = |size: f64| influence.sensitivity * (size - variable.nominal);
             all_normal &= spread.kind == ProcessKind::Normal;
             varying.push((at, influence.variable));
-            parts.push(Part::Varying {
+            *part = Part::Varying {
                 shift: moved(spread.mean),
                 sigma: influence.sensitivity * spread.sigma,
                 ends: spread.ends.map(|ends| {
                     let (a, b) = (moved(ends.min), moved(ends.max));
                     (a.min(b), a.max(b))
                 }),
-            });
+            };
         }
         if varying.is_empty() {
             return Ok(None);
         }
-        let sum = spread_sum(closing.nominal, &parts, RANGE_SIGMAS).ok_or(ClosingRefusal::Overflow)?;
+        let sum = match correlation {
+            Some(correlation) => correlated_spread_sum(closing.nominal, &parts, correlation, RANGE_SIGMAS),
+            None => spread_sum(closing.nominal, &parts, RANGE_SIGMAS),
+        }
+        .ok_or(ClosingRefusal::Overflow)?;
         let failures = requirement.map(|requirement| {
             // Reaching a limit meets it, as in the worst case.
             let room = |limit: f64| closing.rounding + limit.abs() * f64::EPSILON;
