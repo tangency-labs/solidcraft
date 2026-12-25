@@ -149,7 +149,7 @@ fn a_damaged_study_is_refused_with_its_row() {
     }
     row("/0/variables/2/name", json!("Housing"), "variables[2] (`Housing`): variables[0] has the same name");
     row("/0/measures/0/equation/linear/1/variable", json!("insrt"), "closing_dimensions[0] (`Play`): terms[1]: the study has no variable `insrt`");
-    row("/0/measures/0/equation/linear/1/factor", json!(1e300), "terms[1]: `coefficient`");
+    row("/0/measures/0/equation/linear/1/factor", json!(2e9), "terms[1]: `coefficient`");
     row("/0/measures/0/equation/linear", json!(vec![json!({"variable": "lid", "factor": 1}); 257]), "at most 256");
     row("/0/measures/0/requirement", json!({}), "`requirement`: give");
     row("/0/measures/0/requirement", json!({"lower": "1"}), "closing_dimensions[0] (`Play`): `requirement`: `1` must be a length");
