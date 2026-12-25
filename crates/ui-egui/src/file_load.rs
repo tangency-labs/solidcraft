@@ -1662,11 +1662,6 @@ fn start(app: &mut SolveApp) {
     if insert || request.kind == Kind::Open {
         scratch.set_answers_import_checks(request.reply.is_some() && !crate::control::agent_background_checks());
     }
-    // An open shows the design at the speed of the read, an agent's too: the window shows what the
-    // check found when it ends (`timeline::tick_import_checks`).
-    if request.kind == Kind::Open {
-        scratch.set_answers_import_checks(false);
-    }
     // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
     // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
     if update || matches!(request.kind, Kind::Export { .. }) {
@@ -1850,8 +1845,6 @@ fn start_staged(app: &mut SolveApp) {
     let insert = request.insert();
     let before = if insert { crate::open_meshing::session_world(&app.session).bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
     let mut session = if insert { app.session.scratch() } else { Session::default() };
-    // The window shows what the check of an import's parts found when it ends.
-    session.set_answers_import_checks(false);
     session.set_command_check(app.session.command_check());
     session.set_validation(app.preferences.validation);
     crate::print_face_ui::sync(&mut session, &app.preferences);

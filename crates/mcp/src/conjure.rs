@@ -902,8 +902,6 @@ fn roundtrip_verify_step(
         Err(e) => return Err((format!("STEP round-trip read failed: {e}"), None)),
     };
     let mut fresh = Session::default();
-    // The reply is not read: the open need not wait for the check of the parts.
-    fresh.set_answers_import_checks(false);
     if let Err(e) = fresh.execute("doc.open", &json!({"path": path})) {
         return Err((format!("STEP round-trip open failed: {e}"), None));
     }
