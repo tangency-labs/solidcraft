@@ -337,7 +337,7 @@ fn replaced_by_a_later_one(id: &str) -> bool {
 
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
-fn computes_whole(id: &str) -> bool {
+pub(crate) fn computes_whole(id: &str) -> bool {
     id == crate::break_links::COMMAND || id == crate::sketch_from_section::CMD
 }
 

@@ -359,18 +359,22 @@ pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
         && (!names_a_file(params) || only_reads_a_design(id, params))
 }
 
-/// An `engine.execute` / `command` request for `component.break_link`: returns its validated
-/// parameters object so it executes whole on a worker with the design's `path` and lands via
-/// `accept_commands` without re-running `bring_history` on the window thread (#35347).
-fn break_link_request(req: &ControlRequest) -> Option<Value> {
+/// An `engine.execute` / `command` request for a command computed whole
+/// ([`crate::deferred::computes_whole`]): returns its id and validated parameters object so it
+/// executes on a worker with the design's `path` and lands via `accept_commands` without
+/// re-running `bring_history` (#35347), or cutting the bodies again, on the window thread.
+fn whole_request(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<(&'static str, Value)> {
     if !matches!(req.method.as_str(), "engine.execute" | "command") {
         return None;
     }
     let (command, _) = executed(&req.params)?;
-    if spec_id(command) != Some("component.break_link") {
+    let id = spec_id(command).filter(|id| crate::deferred::computes_whole(id))?;
+    // Refused at once while a sketch is open: nothing to compute.
+    if id == crate::sketch_from_section::CMD && (session.active_sketch.is_some() || session.active_sheet_sketch.is_some()) {
         return None;
     }
-    crate::control_params::parse::<crate::control_params::Execute>(&req.params).ok().map(crate::control_params::Execute::params)
+    let params = crate::control_params::parse::<crate::control_params::Execute>(&req.params).ok()?.params();
+    Some((id, params))
 }
 
 /// The command an `engine.execute` request (its `params`) runs and its parameters.
@@ -658,10 +662,12 @@ enum Work {
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
-    /// `component.break_link` executes whole on a worker with the design's `path` and folder scope,
-    /// then lands via `accept_commands` once checked against the live session (#35347).
+    /// `component.break_link`, or another `command` computed whole ([`whole_request`]), executes
+    /// on a worker with the design's `path` and folder scope, then lands via `accept_commands`
+    /// once checked against the live session (#35347).
     BreakLink {
         prepared: Receiver<solidcraft_engine::Result<solidcraft_engine::ComputedCommands>>,
+        command: &'static str,
         params: Value,
         level: Option<solidcraft_engine::schema::ParamCheck>,
         doc: Arc<solidcraft_engine::doc::Document>,
@@ -1046,13 +1052,14 @@ fn begin_ahead_for(
     Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, evaluated, answers }, rx, steps))
 }
 
-/// Start computing `component.break_link` whole on a worker thread, preserving `session.path` so
-/// relative linked `.sc` files resolve against the owning design's folder (#35347).
+/// Start computing `component.break_link`, or another command of [`whole_request`], whole on a
+/// worker thread, preserving `session.path` so relative linked `.sc` files resolve against the
+/// owning design's folder (#35347).
 #[allow(clippy::too_many_arguments)]
 fn start_break_link_worker(
     session: &solidcraft_engine::Session,
     req: &ControlRequest,
-    params: Value,
+    (command, params): (&'static str, Value),
     level: Option<solidcraft_engine::schema::ParamCheck>,
     quality: solidcraft_engine::doc::display_quality::DisplayQuality,
     tries: u8,
@@ -1077,7 +1084,7 @@ fn start_break_link_worker(
         {
             let _ = guard.recv();
         }
-        let result = copy.compute_commands(&[("component.break_link".into(), work_params)], None);
+        let result = copy.compute_commands(&[(command.into(), work_params)], None);
         if let Ok(computed) = &result {
             let _ = warm_plugin_display(computed, quality, &warm_progress);
         }
@@ -1087,6 +1094,7 @@ fn start_break_link_worker(
     Some((
         Work::BreakLink {
             prepared,
+            command,
             params,
             level,
             doc: session.doc.clone(),
@@ -2048,11 +2056,12 @@ impl SolveApp {
         }
         // `component.break_link`: runs whole on a worker with `session.path` preserved so relative
         // linked `.sc` files resolve properly and `bring_history` never freezes the window (#35347).
+        // So does Create Sketch from Section, which cuts the bodies itself.
         if cfg!(not(target_arch = "wasm32"))
             && self.saving.is_none()
             && !crate::edit_in_place::saving_finish_host(self)
             && !self.session.provisional
-            && let Some(params) = break_link_request(&req)
+            && let Some((command, params)) = whole_request(&self.session, &req)
         {
             if job_busy {
                 let held = match target {
@@ -2067,7 +2076,7 @@ impl SolveApp {
                 return Some(req);
             }
             self.session.set_validation(self.preferences.validation);
-            if crate::workspace::command_receiver(self, "component.break_link", &params).is_err() {
+            if crate::workspace::command_receiver(self, command, &params).is_err() {
                 return Some(req);
             }
             crate::print_face_ui::sync(&mut self.session, &self.preferences);
@@ -2078,7 +2087,7 @@ impl SolveApp {
             let Some((work, done)) = start_break_link_worker(
                 &self.session,
                 &req,
-                params,
+                (command, params),
                 level,
                 quality,
                 0,
@@ -2087,7 +2096,7 @@ impl SolveApp {
             ) else {
                 return Some(req);
             };
-            let job = ControlJob { label: label(self, "component.break_link"), req, work, done, started: crate::now_ms(), steps: None };
+            let job = ControlJob { label: label(self, command), req, work, done, started: crate::now_ms(), steps: None };
             if within_wait(self, &job.done).is_some() {
                 self.finish_break_link_job(ctx, job, target, false);
                 return None;
@@ -2508,7 +2517,7 @@ impl SolveApp {
             return;
         }
         let ControlJob { req, work, started, label, .. } = job;
-        let Work::BreakLink { prepared, params, level, doc, revision, undo_len, path, tries, .. } = work else { return };
+        let Work::BreakLink { prepared, command, params, level, doc, revision, undo_len, path, tries, .. } = work else { return };
         if !shows_design(&self.session, &doc) {
             let _ = req.reply.send(design_replaced(&label));
             return;
@@ -2532,7 +2541,7 @@ impl SolveApp {
                 if let Some((work, done)) = start_break_link_worker(
                     &self.session,
                     &req,
-                    params,
+                    (command, params),
                     level,
                     quality,
                     tries + 1,
@@ -2570,14 +2579,12 @@ impl SolveApp {
         let result = match worker {
             Ok(Ok(computed)) => crate::agent_chat::with_tool_request(self, req.chat_turn.as_ref(), |app| app.session.accept_commands(computed))
                 .map_err(|e| e.to_string())
-                .and_then(|replies| {
-                    replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| "component.break_link returned no result".to_string())
-                }),
+                .and_then(|replies| replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| format!("{command} returned no result"))),
             Ok(Err(error)) => Err(error.to_string()),
             Err(_) => Err(format!("`{label}` ended without a result")),
         };
         self.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
-        let result = self.after_command("component.break_link", &params, revision_before, selected_before, result);
+        let result = self.after_command(command, &params, revision_before, selected_before, result);
         if result.is_ok()
             && was_empty
             && self.session.forms_prototype.is_none()
@@ -3589,7 +3596,7 @@ fn offload_background_chat_control(
     }
     if cfg!(not(target_arch = "wasm32"))
         && !slot.session.provisional
-        && let Some(params) = break_link_request(&req)
+        && let Some((command, params)) = whole_request(&slot.session, &req)
     {
         if slot.jobs.chat_jobs.job.is_some() {
             requeue_held(&mut slot.jobs.chat_jobs.held, req);
@@ -3605,7 +3612,7 @@ fn offload_background_chat_control(
         let Some((work, done)) = start_break_link_worker(
             &slot.session,
             &req,
-            params,
+            (command, params),
             level,
             quality,
             0,
@@ -3614,8 +3621,7 @@ fn offload_background_chat_control(
         ) else {
             return Some(req);
         };
-        let job =
-            ControlJob { label: label_for(&bg.preferences.language, "component.break_link"), req, work, done, started: crate::now_ms(), steps: None };
+        let job = ControlJob { label: label_for(&bg.preferences.language, command), req, work, done, started: crate::now_ms(), steps: None };
         // Never block the active viewport for `APPLY_AT_ONCE` on a background tab; `poll_background_chat_jobs`
         // picks up the result once the worker finishes.
         job.req.ticket.computing(false);
@@ -3667,7 +3673,7 @@ fn finish_background_break_link_job(
         return false;
     }
     let ControlJob { req, work, started, label, .. } = job;
-    let Work::BreakLink { prepared, params, level, doc, revision, undo_len, path, tries, .. } = work else { return false };
+    let Work::BreakLink { prepared, command, params, level, doc, revision, undo_len, path, tries, .. } = work else { return false };
     if !shows_design(&slot.session, &doc) {
         let _ = req.reply.send(design_replaced(&label));
         return false;
@@ -3689,7 +3695,7 @@ fn finish_background_break_link_job(
             if let Some((work, done)) = start_break_link_worker(
                 &slot.session,
                 &req,
-                params,
+                (command, params),
                 level,
                 quality,
                 tries + 1,
@@ -3722,20 +3728,20 @@ fn finish_background_break_link_job(
             } else {
                 slot.session.accept_commands(computed)
             };
-            accepted.map_err(|e| e.to_string()).and_then(|replies| {
-                replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| "component.break_link returned no result".to_string())
-            })
+            accepted
+                .map_err(|e| e.to_string())
+                .and_then(|replies| replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| format!("{command} returned no result")))
         }
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(format!("`{label}` ended without a result")),
     };
     slot.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
-    crate::issue_report::ticket::log_command("component.break_link", &result, " on a background tab");
+    crate::issue_report::ticket::log_command(command, &result, " on a background tab");
     let language = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
     match &result {
         Ok(v) => {
             if v.get("continuous").and_then(Value::as_bool) != Some(true) {
-                let cmd_label = crate::agent_label::name_in(language, "component.break_link");
+                let cmd_label = crate::agent_label::name_in(language, command);
                 slot.session.echo(tr!(language, "ui.command_done", command = cmd_label.as_str()));
             }
             if was_empty
@@ -3753,7 +3759,7 @@ fn finish_background_break_link_job(
             }
         }
         Err(error) => {
-            slot.session.echo(crate::friendly_error("component.break_link", error));
+            slot.session.echo(crate::friendly_error(command, error));
         }
     }
     let mut reply = match result {
@@ -5309,6 +5315,44 @@ mod tests {
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*off_thread_doc == *twin.app.session.doc, "off-thread doc matches synchronous run");
         assert_eq!(off_thread_undo_len, twin.app.session.undo.len(), "off-thread undo depth matches synchronous run");
+    }
+
+    /// An agent's Create Sketch from Section cuts the bodies on a worker, too, and its finished
+    /// sketch lands (#40164): the window evaluates nothing, and it is one undo step. The box is cut
+    /// in 40 x 20 mm. While a sketch is open the window refuses it at once.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_sketch_from_a_section_runs_whole_on_a_worker() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.run("inspect.section", json!({"plane": "XZ", "at": 10})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        let (features, undo) = (h.app.session.doc.features.len(), h.app.session.undo.len());
+
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let request = || ControlRequest::new("engine.execute", json!({"command": "sketch.from_section"}));
+        let (req, reply) = request();
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "it leaves the window thread");
+        assert!(matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::BreakLink { command: "sketch.from_section", .. })));
+        assert!(reply.try_recv().is_err());
+        assert_eq!(h.app.session.doc.features.len(), features, "the design is as it was");
+
+        worker_done(&mut h.app);
+        let window = Arc::new(Progress::default());
+        solidcraft_engine::doc::progress::watch(window.clone(), || h.app.poll_control_jobs(&h.ctx));
+        assert_eq!(window.features(), (0, 0), "nothing is evaluated on the window thread");
+        let got = reply.try_recv().expect("answered once the worker is done");
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["result"]["bodies"].as_array().map(Vec::len), Some(1), "{got}");
+        assert_eq!((h.app.session.doc.features.len(), h.app.session.undo.len()), (features + 1, undo + 1));
+        let areas: Vec<f64> = h.app.session.model.state().sketches.last().unwrap().profiles.iter().map(|p| p.area.round()).collect();
+        assert_eq!((areas, h.app.session.section.len()), (vec![800.0], 1));
+
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(whole_request(&h.app.session, &request().0).is_none());
     }
 
     /// #35347: `component.break_link` targeting a background tab runs on a worker without switching
