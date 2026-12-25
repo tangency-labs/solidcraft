@@ -1086,7 +1086,7 @@ fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
     if parts.len() == 1 {
         return Ok(parts.pop());
     }
-    BSplineCurve::create_by_joining(&mut parts, None).map(Some)
+    BSplineCurve::create_path_by_joining(&mut parts).map(Some)
 }
 
 /// [`one_bspline`], a curve with no B-spline form [`Error::Argument`] and the join's error its
@@ -4235,6 +4235,47 @@ pub fn project_curves(
     if !direction.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) {
         return Err(Error::Argument);
     }
+    let made = projected_with(body, order, face, curves, direction, tolerance, false)?;
+    Ok(made
+        .into_iter()
+        .map(|(c, interval, _)| (c, interval))
+        .collect())
+}
+
+/// A projected curve, its interval, and its turns: the parameters inside it, in order, where it
+/// turns back at the outline of the face's surface seen along the projection.
+pub type Turning = (Curve, [f64; 2], Vec<f64>);
+
+/// [`project_curves`], each curve with its turns ([`past_face::turns`]): between two of them it
+/// lies on the side of the face the projection meets first, or on the side behind. A curve whose
+/// turns cannot be found has none.
+///
+/// # Errors
+/// As [`project_curves`].
+pub fn project_curves_with_turns(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curves: &[Curve],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<Turning>> {
+    if !direction.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) {
+        return Err(Error::Argument);
+    }
+    projected_with(body, order, face, curves, direction, tolerance, true)
+}
+
+/// [`project_curves`] and [`project_curves_with_turns`] (`turns`), their numbers checked.
+fn projected_with(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curves: &[Curve],
+    direction: [f64; 3],
+    tolerance: f64,
+    turns: bool,
+) -> Result<Vec<Turning>> {
     with_body("project_curves", body, |k, b| {
         let given = parsed!(parse(k, curves));
         let face = parsed!(face_of(b, order, face));
@@ -4259,8 +4300,17 @@ pub fn project_curves(
                 Err(e) => return Ok(Err(directed_or_status(e))),
             };
             for m in &projected {
+                let turned = if turns {
+                    match past_face::turns(k, c, m, v3(direction), tolerance) {
+                        Ok(t) => t,
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Err(_) => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
                 match put_curve(m)? {
-                    Ok(x) => out.push(x),
+                    Ok((c, interval)) => out.push((c, interval, turned)),
                     Err(e) => return Ok(Err(e)),
                 }
             }
@@ -5469,6 +5519,25 @@ mod tests {
                     "{degrees} {decimals}: {message}"
                 );
             }
+        }
+    }
+
+    /// With its floor 10, f and f wide, the groove's floor is 9 (10 - f) / 8 under 10 at its least:
+    /// f - (10 - f) / 8. At f = 1.107 that is -0.0046, so the sides, at 45 degrees, cross 0.0023
+    /// over the floor: a piece nobody sees, and the loft builds. At f = 1.05 it is -0.0688, the
+    /// piece 0.034 thick, and it is refused. The volume is 60 (1575 - 7.5 w) with w the floor's mean
+    /// (10 + 5 f) / 6 = 2.589: 93 334.9, within the rounding and the middle section's place.
+    #[test]
+    fn a_loft_of_a_groove_whose_sides_cross_by_a_hair_builds() {
+        for degrees in [17.0, 33.0] {
+            let body = loft(&typed_groove([10.0, 1.107, 1.107], degrees, 4), 2, true)
+                .expect("the sides cross by a hair only");
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - 93_334.9).abs() < 5.0, "{degrees}: {got}");
+            let message = loft(&typed_groove([10.0, 1.05, 1.05], degrees, 4), 2, true)
+                .expect_err("the sides cross")
+                .to_string();
+            assert!(message.contains("walls cross"), "{degrees}: {message}");
         }
     }
 
