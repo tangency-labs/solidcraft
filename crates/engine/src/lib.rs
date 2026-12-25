@@ -4799,7 +4799,18 @@ impl Session {
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
         self.model.set_background_checks(self.background_checks && !self.is_copy);
-        let evaluated = self.model.evaluate_shared(&self.doc);
+        let evaluated = if let Some(inputs) = self.captured_drag_inputs() {
+            // Run every feature and resolve the recorded move, including its parameters.
+            // The settled joints are the only inputs left out of this evaluation. No feature
+            // reads a joint value or starts a joint here, so all fingerprints carry over.
+            let evaluated = self.model.evaluate_shared(&inputs);
+            if evaluated && self.model.fingerprinted_for(&inputs) {
+                self.model.refingerprint_shared(&self.doc, self.doc.features.len());
+            }
+            evaluated
+        } else {
+            self.model.evaluate_shared(&self.doc)
+        };
         self.model.set_background_checks(false);
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);

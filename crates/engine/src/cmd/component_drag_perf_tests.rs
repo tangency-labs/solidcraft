@@ -422,6 +422,13 @@ fn dragging_a_free_copy_keeps_the_solution_of_other_copies() {
             assert_eq!(s.doc.occurrences, full.doc.occurrences);
             assert_eq!(s.doc.assembly, full.doc.assembly);
             assert_eq!(s.joint_issues(), full.joint_issues());
+            assert_eq!(s.model.resolved_occurrences(), full.model.resolved_occurrences());
+            assert_eq!(s.model.resolved_joints(), full.model.resolved_joints());
+            assert_eq!(s.model.param_errors, full.model.param_errors);
+            if capture {
+                assert!(s.model.is_current(&s.doc));
+                assert!(s.model.fingerprinted_for(&s.doc));
+            }
             assert_eq!(s.doc.features.len(), usize::from(capture));
             assert_eq!(s.occurrence_placement(&[4]).unwrap().local[3][1], f64::from(step));
             assert_eq!(s.occurrence_placement(&[2]).unwrap().local, IDENTITY);
@@ -453,4 +460,22 @@ fn a_free_drag_requires_a_clean_ordinary_solve() {
     assert!(s.doc.inactive_pattern_occurrences().contains(&6));
     drag_and_count(&mut s);
     assert_eq!(drag_and_count(&mut s), 1, "a configuration suppresses another copy");
+}
+
+#[test]
+fn a_captured_drag_requires_stationary_joint_endpoints() {
+    let mut s = free_drag_scene();
+    s.execute("assemble.begin", &serde_json::json!({})).unwrap();
+    drag_and_count(&mut s);
+    s.remember_placement(crate::DragProof::Captured);
+    let input = s.captured_drag_inputs().unwrap();
+    assert!(input.assembly.joints.is_empty());
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+    s.doc_mut().occurrences[1].base_transform = Some(IDENTITY);
+    s.remember_placement(crate::DragProof::Captured);
+    assert!(s.captured_drag_inputs().is_none());
+    s.doc_mut().occurrences[1].base_transform = None;
+    s.doc_mut().assembly.joints[0].b.occurrence = 4;
+    s.remember_placement(crate::DragProof::Captured);
+    assert!(s.captured_drag_inputs().is_none());
 }

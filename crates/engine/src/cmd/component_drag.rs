@@ -39,6 +39,7 @@ fn refused(message: String) -> EngineError {
 impl Session {
     pub(crate) fn can_keep_drag_solution(&self) -> bool {
         !self.is_copy
+            && !self.model.is_shown_only()
             && !self.stop.is_stopped()
             && !self.deferred_dirty
             && self.deferred_edits.is_empty()
@@ -58,6 +59,38 @@ impl Session {
             && self.model.primed_count() == 0
             && !self.model.checking_features()
             && !self.model.has_pending_import_checks()
+    }
+
+    /// A drag in Assemble can append to a final Capture Position. Its evaluation would
+    /// solve the same joints before and after the move. They are already at a fixed point
+    /// throughout this timeline if none of their endpoints has a different starting pose
+    /// or appears in the marker. The live design always retains its joints and links.
+    pub(crate) fn captured_drag_inputs(&self) -> Option<std::sync::Arc<solidcraft_doc::Document>> {
+        use solidcraft_doc::FeatureKind;
+        let placed = self.joints_settled.as_ref()?;
+        if placed.drag != crate::DragProof::Captured
+            || !self.assembling()
+            || !std::sync::Arc::ptr_eq(&placed.doc, &self.doc)
+            || placed.model.as_ptr() != std::sync::Arc::as_ptr(&self.model.state())
+            || !self.can_keep_drag_solution()
+        {
+            return None;
+        }
+        let (last, before) = self.doc.features.split_last()?;
+        let FeatureKind::CapturePosition { moves, joints } = &last.kind else { return None };
+        if last.suppressed || !joints.is_empty() || moves.is_empty() || before.iter().any(|f| matches!(f.kind, FeatureKind::CapturePosition { .. })) {
+            return None;
+        }
+        let moving: HashSet<_> = moves.iter().map(|m| m.occurrence).collect();
+        if self.doc.occurrences.iter().any(|o| o.base_transform.is_some() && !moving.contains(&o.id))
+            || self.doc.assembly.joints.iter().any(|j| moving.contains(&j.a.occurrence) || moving.contains(&j.b.occurrence))
+        {
+            return None;
+        }
+        let mut inputs = (*self.doc).clone();
+        inputs.assembly.joints.clear();
+        inputs.assembly.links.clear();
+        Some(std::sync::Arc::new(inputs))
     }
 
     /// A one-member drag group alone is not enough: an origin can refer to a child or
