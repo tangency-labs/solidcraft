@@ -16,7 +16,7 @@ use cadmpeg_ir::codec::DecodeResult;
 use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
 use cadmpeg_ir::document::CadIr;
 
-use crate::records;
+use crate::{HiddenShapes, LeftOut, records};
 
 /// `bytes` (a file called `name`, extension `ext`) decoded with the codec cadmpeg detects from the
 /// bytes, else the one the extension names, if it is one of `codecs` (cadmpeg codec ids), under
@@ -25,21 +25,30 @@ fn decode(name: &str, ext: &str, bytes: &[u8], codecs: &[&str], max_bytes: u64) 
     crate::decode::decode(name, ext, bytes, codecs, max_bytes).map_err(|e| e.to_string())
 }
 
+/// A file restated as STEP text ([`restate_as_step`]).
+pub struct Restated {
+    pub step: String,
+    /// What cadmpeg could not bring over, and what was left out.
+    pub warnings: Vec<String>,
+    /// The hidden shapes left out.
+    pub left_out: LeftOut,
+}
+
 /// A FreeCAD or Rhino file (`name`, its extension `.fcstd` or `.3dm`) restated as STEP AP214 by
-/// cadmpeg's STEP writer, with the losses and warnings cadmpeg reported. The body members FreeCAD
-/// shows only through its body are written invisible (cadmpeg's reader hides them), and the swept surfaces cadmpeg's FreeCAD
-/// reader keeps in their source form are restated as the sweeps the writer writes exactly.
-pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(String, Vec<String>), String> {
+/// cadmpeg's STEP writer, with the losses and warnings cadmpeg reported. The shapes a FreeCAD file
+/// hides are left out, or written invisible, as `hidden` asks, and the swept surfaces cadmpeg's
+/// FreeCAD reader keeps in their source form are restated as the sweeps the writer writes exactly.
+pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64, hidden: HiddenShapes) -> Result<Restated, String> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let (format, decoded) = decode(name, &ext, bytes, &["fcstd", "rhino"], max_bytes)?;
     let (mut ir, report, fidelity) = decoded.into_parts();
-    crate::decode::hide_binders(&mut ir);
-    crate::decode::fold_freecad_bodies(&mut ir);
+    let mut warnings = Vec::new();
+    let left_out = crate::decode::settle_freecad(name, &mut ir, hidden, &mut warnings);
     restate_swept_surfaces(&mut ir);
     if !report.geometry_transferred() {
         return Err(format!("{name}: no geometry could be read from this {format} file"));
     }
-    let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
+    warnings.extend(report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)));
 
     crate::decode::validated(name, &format, &mut ir, bytes, max_bytes, &mut warnings)?;
 
@@ -55,7 +64,7 @@ pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(Stri
     let mut out = Vec::new();
     plan.write_to(&mut out).map_err(|e| e.to_string())?;
     let step = String::from_utf8(out).map_err(|e| e.to_string())?;
-    Ok((name_unnamed_products(step, name), warnings))
+    Ok(Restated { step: name_unnamed_products(step, name), warnings, left_out })
 }
 
 /// cadmpeg's STEP writer calls a product it has no name for `cadmpeg_model`; name it after the
@@ -111,7 +120,8 @@ pub fn step_records(name: &str, bytes: &[u8], system: &str, max_bytes: u64) -> R
     let (codec, decoded) = decode(name, &ext, bytes, &["step"], max_bytes)?;
     let (ir, report, _) = decoded.into_parts();
     let (records, warnings, _) =
-        records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false, None).map_err(|e| e.to_string())?;
+        records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false, None, HiddenShapes::default())
+            .map_err(|e| e.to_string())?;
     Ok((records, warnings))
 }
 

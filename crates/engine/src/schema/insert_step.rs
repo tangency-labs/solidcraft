@@ -39,6 +39,9 @@ use super::types::not_blank_pattern;
 
 /// What `pmi` says when it is neither true nor false; the handler says the same.
 pub(crate) const PMI_MESSAGE: &str = "`pmi` must be true (the file's semantic PMI comes in as model annotations) or false";
+/// What `include_hidden` says when it is neither true nor false; the handler says the same.
+pub(crate) const INCLUDE_HIDDEN_MESSAGE: &str =
+    "`include_hidden` must be true (the shapes a FreeCAD file hides come in too, hidden) or false (they are left out)";
 /// What `folder` says when it is neither true nor false, as `step_options` has it.
 const FOLDER_MESSAGE: &str =
     "`folder` must be true (an import that brings more than one item goes into a `Group #N` history folder) or false (no folder)";
@@ -80,6 +83,15 @@ fn pmi_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
         return Ok(None);
     }
     value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(PMI_MESSAGE)))
+}
+
+/// `include_hidden`: true or false, `null` as left out, with the handler's message for anything else.
+pub(crate) fn include_hidden_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(INCLUDE_HIDDEN_MESSAGE)))
 }
 
 /// `flatten`: true or false, `null` as left out, with the handler's message for anything else.
@@ -210,6 +222,12 @@ pub struct InsertStepKeys {
     /// default), or only its solids as one Import feature.
     #[serde(default)]
     pub history: Option<HistoryParam>,
+    /// For a FreeCAD file whose solids come in as an Import feature: true brings in the shapes the
+    /// file hides too, hidden. Default: false: they are left out, and a warning says how many,
+    /// unless the file shows no solid or surface at all.
+    #[serde(default, deserialize_with = "include_hidden_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub include_hidden: Option<bool>,
     /// true brings every solid in as a body of the import's own component: no components below
     /// it, no occurrences and no joints, a part the file places several times one body per
     /// placement where the file places it. Each body's name is prefixed with the outermost named
@@ -294,6 +312,7 @@ fn leave_unread(value: &mut Value) {
             "names",
             "folder",
             "history",
+            "include_hidden",
             "flatten",
             "reader",
             "matrix",

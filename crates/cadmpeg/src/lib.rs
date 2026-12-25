@@ -33,6 +33,7 @@ mod export_tests;
 mod export_textures;
 mod export_write;
 mod freecad_history;
+mod hidden;
 mod records;
 #[cfg(test)]
 mod tests;
@@ -42,6 +43,8 @@ mod validation;
 
 #[doc(hidden)]
 pub mod staged;
+
+pub use hidden::{HiddenShapes, LeftOut};
 
 /// The size limit [`ImportOptions::new`] sets, and the size cadmpeg's decoding caps are scaled
 /// against: the default limit for STEP and the other CAD files read as an Import feature.
@@ -238,6 +241,8 @@ pub struct ImportOptions {
     /// Creo: where an assembly's parts and subassemblies are read from. `None` (the default, and
     /// a host with no files, such as the browser) leaves each out with a warning.
     pub siblings: Option<Siblings>,
+    /// FreeCAD: what becomes of the shapes the file hides.
+    pub hidden: HiddenShapes,
 }
 
 /// The files a Creo assembly places, each saved apart from it: called with a component's model
@@ -265,6 +270,7 @@ impl ImportOptions {
             history: false,
             meshes: false,
             siblings: None,
+            hidden: HiddenShapes::default(),
         }
     }
 }
@@ -445,6 +451,7 @@ fn read_bodies(
         colours,
         shown,
         externals,
+        options.hidden,
     )?;
     if let Some(externals) = externals
         && let Some(faces) = creo::faces_in_file(report)

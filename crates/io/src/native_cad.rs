@@ -506,7 +506,7 @@ fn cadmpeg_options(name: &str) -> solidcraft_cadmpeg::ImportOptions {
 }
 
 /// `file`'s name without its folders.
-fn file_name(file: &str) -> String {
+pub(crate) fn file_name(file: &str) -> String {
     std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string())
 }
 
@@ -532,6 +532,11 @@ fn records_read(imported: solidcraft_cadmpeg::Imported) -> RecordsRead {
 /// it is (a Rhino file can be called `.FCStd`), the name only where they do not. Panics inside
 /// cadmpeg or the reader become errors.
 pub fn native_cad_records(bytes: &[u8], file: &str) -> Result<RecordsRead, String> {
+    native_cad_records_with(bytes, file, crate::HiddenShapes::default())
+}
+
+/// [`native_cad_records`], with the shapes a FreeCAD file hides as `hidden` asks.
+pub(crate) fn native_cad_records_with(bytes: &[u8], file: &str, hidden: crate::HiddenShapes) -> Result<RecordsRead, String> {
     use solidcraft_cadmpeg::Format;
     let name = creo_unversioned(&file_name(file));
     let ext = extension(&name);
@@ -545,7 +550,7 @@ pub fn native_cad_records(bytes: &[u8], file: &str) -> Result<RecordsRead, Strin
         _ if CREO_EXTS.contains(&ext.as_str()) => Format::Creo,
         _ => Format::Rhino,
     };
-    let options = solidcraft_cadmpeg::ImportOptions { siblings: creo_siblings(file), ..cadmpeg_options(&name) };
+    let options = solidcraft_cadmpeg::ImportOptions { siblings: creo_siblings(file), hidden, ..cadmpeg_options(&name) };
     solidcraft_cadmpeg::import(bytes, format, &options).map(records_read).map_err(|e| {
         // Other programs save parts and assemblies under the same extensions.
         if format == Format::Creo && detected.is_none() { format!("{name}: not a Creo file, though it is named like one") } else { e.to_string() }
@@ -645,14 +650,25 @@ pub fn native_cad_design(bytes: &[u8], file: &str) -> Result<NativeDesign, Strin
             e => e.to_string(),
         })?;
     let rebuilt = design::evaluate(&design.doc)?;
-    let file_solids = crate::step_import_feature(bytes, file).map_err(|e| e.to_string())?;
-    let skip = match &file_solids.kind {
-        solidcraft_doc::FeatureKind::Import { skip, .. } => skip.clone(),
-        _ => Vec::new(),
+    let solids = |hidden| {
+        let (solids, left_out) = crate::formats::freecad::restated(bytes, file, crate::StepNames::default(), hidden).map_err(|e| e.to_string())?;
+        let skip = match &solids.kind {
+            solidcraft_doc::FeatureKind::Import { skip, .. } => skip.clone(),
+            _ => Vec::new(),
+        };
+        let left_in = solids.import.bodies.iter().zip(0u64..).filter(|(_, i)| hidden == crate::HiddenShapes::Include || !skip.contains(i));
+        Ok::<_, String>((left_in.map(|(b, _)| b.body.clone()).collect::<Vec<_>>(), left_out))
     };
-    let theirs: Vec<_> = file_solids.import.bodies.iter().zip(0u64..).filter(|(_, i)| !skip.contains(i)).map(|(b, _)| b.body.clone()).collect();
-    design::check_against(&rebuilt, &theirs)?;
-    Ok(design)
+    let (shown, left_out) = solids(crate::HiddenShapes::LeaveOut)?;
+    let Err(why) = design::check_against(&rebuilt, &shown) else { return Ok(design) };
+    // The rebuild shows an object that only `Document.xml` hides: such a file's history is
+    // checked against all it holds, as before those were told apart.
+    let by_document = left_out.shapes > 0 && left_out.by_document == left_out.shapes;
+    if by_document && rebuilt.len() == shown.len() + left_out.shapes {
+        design::check_against(&rebuilt, &solids(crate::HiddenShapes::Include)?.0).map_err(|_| why)?;
+        return Ok(design);
+    }
+    Err(why)
 }
 
 /// A FreeCAD file's sketches alone, as [`native_cad_design`] makes them, for a file whose history
@@ -801,8 +817,8 @@ pub fn read_usd(bytes: &[u8], file: &str) -> crate::Result<(crate::GltfImport, b
     })
 }
 
-pub(crate) use convert::step_route::hidden_items;
 pub use convert::step_route::native_cad_to_step;
+pub(crate) use convert::step_route::{hidden_items, native_cad_restated};
 
 mod convert {
     pub(super) mod step_route;

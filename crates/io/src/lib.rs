@@ -151,6 +151,7 @@ pub use native_cad::read_usd;
 pub use native_cad::usd_from_design;
 pub use native_cad::usd_records;
 pub use native_cad::{dialog_extensions, dialog_last_extensions, dialog_patterns};
+pub use solidcraft_cadmpeg::HiddenShapes;
 pub mod paper;
 mod pat;
 mod pcd;
@@ -820,17 +821,21 @@ pub fn step_import_feature_selection(
     reader: StepReader,
     body_index: Option<usize>,
 ) -> Result<StepFeature> {
-    if body_index.is_some() && !reader.supports_body_selection(file) {
+    step_import_feature_with(bytes, file, &formats::ReadOptions { names, reader, body_index, ..Default::default() })
+}
+
+/// [`step_import_feature_selection`] with every choice an import of the file takes.
+pub fn step_import_feature_with(bytes: &[u8], file: &str, options: &formats::ReadOptions) -> Result<StepFeature> {
+    if options.body_index.is_some() && !options.reader.supports_body_selection(file) {
         return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
     }
     let _span = solidcraft_profile::span("import", "step_import_feature_named");
     // A name of no CAD format holds STEP text (a link keeps the name of the file it came from).
     if !is_step_path(file) {
         limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
-        return step_text_import_feature(bytes, file, names, body_index);
+        return step_text_import_feature(bytes, file, options.names, options.body_index);
     }
-    let options = formats::ReadOptions { names, reader, body_index, ..Default::default() };
-    formats::read_brep(bytes, file, &options).map(|read| read.feature)
+    formats::read_brep(bytes, file, options).map(|read| read.feature)
 }
 
 /// STEP bytes read by SolidCraft's own reader. STEP is 7-bit text with escapes; stray 8-bit bytes

@@ -560,6 +560,156 @@ fn freecad_hidden_intermediate_shapes_are_not_imported() {
     }
 }
 
+/// An object of [`drawn`]: its name and type, the `Visibility` its own properties state and its
+/// view's, a property holding what it links to, and whether it keeps the block's shape.
+#[derive(Clone, Copy)]
+struct Object {
+    name: &'static str,
+    kind: &'static str,
+    visible: Option<bool>,
+    view: Option<bool>,
+    links: &'static str,
+    shape: bool,
+}
+
+/// An object that keeps a shape, hidden or not as its own properties say.
+const fn part(name: &'static str, visible: Option<bool>) -> Object {
+    Object { name, kind: "Part::Feature", visible, view: None, links: "", shape: true }
+}
+
+/// A FreeCAD file of `objects`, each shape the 10 × 20 × 30 mm block of `block.FCStd`: saved with a
+/// window (a `GuiDocument.xml`) when one of them has a view's `Visibility`.
+fn drawn(objects: &[Object]) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+    let mut block = String::new();
+    let mut source = zip::ZipArchive::new(Cursor::new(BLOCK_FCSTD)).unwrap();
+    source.by_name("Block.Shape.brp").unwrap().read_to_string(&mut block).unwrap();
+    let visibility = |v: Option<bool>| {
+        v.map_or_else(String::new, |v| format!(r#"<Property name="Visibility" type="App::PropertyBool"><Bool value="{v}"/></Property>"#))
+    };
+    let count = |properties: &str| properties.matches("<Property ").count();
+    let (mut listed, mut data, mut views) = (String::new(), String::new(), String::new());
+    for (id, o) in objects.iter().enumerate() {
+        let name = o.name;
+        listed += &format!(r#"<Object type="{}" name="{name}" id="{}"/>"#, o.kind, id + 1);
+        let shape = format!(r#"<Property name="Shape" type="Part::PropertyPartShape"><Part file="{name}.Shape.brp"/></Property>"#);
+        let label = format!(r#"<Property name="Label" type="App::PropertyString"><String value="{name}"/></Property>"#);
+        let own = [label.as_str(), o.links, if o.shape { &shape } else { "" }, &visibility(o.visible)].concat();
+        data += &format!(r#"<Object name="{name}"><Properties Count="{}">{own}</Properties></Object>"#, count(&own));
+        let view = visibility(o.view);
+        views += &format!(r#"<ViewProvider name="{name}"><Properties Count="{}">{view}</Properties></ViewProvider>"#, count(&view));
+    }
+    let n = objects.len();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut entry = |name: String, text: &str| {
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(text.as_bytes()).unwrap();
+    };
+    entry(
+        "Document.xml".into(),
+        &format!(
+            r#"<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="4" ProgramVersion="1.1R20260928 (Git shallow)" FileVersion="1"><Properties Count="0"/><Objects Count="{n}">{listed}</Objects><ObjectData Count="{n}">{data}</ObjectData></Document>"#
+        ),
+    );
+    if objects.iter().any(|o| o.view.is_some()) {
+        entry(
+            "GuiDocument.xml".into(),
+            &format!(
+                r#"<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="1"><ViewProviderData Count="{n}">{views}</ViewProviderData></Document>"#
+            ),
+        );
+    }
+    for o in objects.iter().filter(|o| o.shape) {
+        entry(format!("{}.Shape.brp", o.name), &block);
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// The bodies an import of `bytes` builds, each with whether it starts hidden, sorted by name, and
+/// the warnings that say what became of hidden shapes.
+fn brought_in(bytes: &[u8], reader: crate::StepReader, hidden: crate::HiddenShapes) -> (Vec<(String, bool)>, Vec<String>) {
+    let options = crate::formats::ReadOptions { reader, hidden, ..Default::default() };
+    let sf = crate::step_import_feature_with(bytes, "steps.FCStd", &options).unwrap_or_else(|e| panic!("{reader:?}: {e}"));
+    let solidcraft_doc::FeatureKind::Import { skip, .. } = &sf.kind else { panic!("not an Import feature") };
+    let bodies = sf.body_names.iter().zip(&sf.invisible).zip(0u64..).filter(|(_, i)| !skip.contains(i));
+    let mut bodies: Vec<_> = bodies.map(|((name, hidden), _)| (name.clone(), *hidden)).collect();
+    bodies.sort();
+    (bodies, sf.warnings.iter().filter(|w| w.contains("hid")).cloned().collect())
+}
+
+/// #26600: the shapes a file hides are left out of the import of its stored solids, by what its
+/// objects say (a file saved without a window) or their views, with a warning that counts them;
+/// asked for, they come in and start hidden.
+#[test]
+fn freecad_hidden_shapes_are_left_out_unless_asked_for() {
+    use crate::HiddenShapes::{Include, LeaveOut};
+    let shown = |name: &str| (name.to_string(), false);
+    let hidden = |name: &str| (name.to_string(), true);
+    let window = |name, visible, view| Object { view: Some(view), ..part(name, visible) };
+    for reader in READERS {
+        for (tag, file) in [
+            ("no window", drawn(&[part("Cut", Some(false)), part("Fuse", Some(false)), part("Last", Some(true))])),
+            ("window", drawn(&[window("Cut", Some(false), false), window("Fuse", None, false), window("Last", Some(true), true)])),
+        ] {
+            let (bodies, warnings) = brought_in(&file, reader, LeaveOut);
+            assert_eq!(bodies, [shown("Last")], "{reader:?} {tag}");
+            assert_eq!(warnings.len(), 1, "{reader:?} {tag}: {warnings:?}");
+            assert!(warnings[0].contains("2 hidden shapes of 2 objects") && warnings[0].contains("include_hidden"), "{warnings:?}");
+            let (bodies, warnings) = brought_in(&file, reader, Include);
+            assert_eq!(bodies, [hidden("Cut"), hidden("Fuse"), shown("Last")], "{reader:?} {tag}");
+            assert!(warnings.is_empty(), "{reader:?} {tag}: {warnings:?}");
+        }
+        // What the view says goes before what the object says, and an object with neither is shown.
+        let file = drawn(&[window("Viewed", Some(false), true), part("Unsaid", None), part("Off", Some(false))]);
+        let (bodies, warnings) = brought_in(&file, reader, LeaveOut);
+        assert_eq!(bodies, [shown("Unsaid"), shown("Viewed")], "{reader:?}");
+        assert!(warnings.len() == 1 && warnings[0].contains("1 hidden shape of 1 object left out"), "{reader:?}: {warnings:?}");
+        // Nothing hidden, nothing to say.
+        assert_eq!(brought_in(&drawn(&[part("A", None), part("B", Some(true))]), reader, LeaveOut), (vec![shown("A"), shown("B")], vec![]));
+    }
+}
+
+/// A file that shows no solid at all brings in everything, shown, and says so: there is no telling
+/// which of its shapes is wanted.
+#[test]
+fn a_freecad_file_that_hides_every_shape_brings_them_all() {
+    let file = drawn(&[part("A", Some(false)), part("B", Some(false))]);
+    for reader in READERS {
+        let (bodies, warnings) = brought_in(&file, reader, crate::HiddenShapes::LeaveOut);
+        assert_eq!(bodies, [("A".to_string(), false), ("B".to_string(), false)], "{reader:?}");
+        assert!(warnings.len() == 1 && warnings[0].contains("all 2 it hides were imported"), "{reader:?}: {warnings:?}");
+    }
+}
+
+/// A shown link brings in the hidden object it places, and a shown container only its shown
+/// children, the others counted.
+#[test]
+fn freecad_links_show_hidden_objects_and_containers_do_not() {
+    let linked = r#"<Property name="LinkedObject" type="App::PropertyXLink"><XLink file="" stamp="" name="Tool"/></Property>"#;
+    let link = |visible| Object { name: "Link", kind: "App::Link", visible: Some(visible), view: None, links: linked, shape: false };
+    let group =
+        r#"<Property name="Group" type="App::PropertyLinkList"><LinkList count="2"><Link value="In"/><Link value="Off"/></LinkList></Property>"#;
+    let container = |visible| Object { name: "Box", kind: "App::Part", visible: Some(visible), view: None, links: group, shape: false };
+    for reader in READERS {
+        let bodies = |objects: &[Object]| {
+            let (bodies, warnings) = brought_in(&drawn(objects), reader, crate::HiddenShapes::LeaveOut);
+            (bodies.into_iter().filter(|(_, hidden)| !hidden).count(), warnings)
+        };
+        let (n, warnings) = bodies(&[part("Tool", Some(false)), link(true), part("Last", Some(true))]);
+        assert_eq!((n, warnings), (2, vec![]), "{reader:?}: the link shows the tool");
+        let (n, warnings) = bodies(&[part("Tool", Some(false)), link(false), part("Last", Some(true))]);
+        assert_eq!(n, 1, "{reader:?}: nothing shows the tool");
+        assert!(warnings.len() == 1 && warnings[0].contains("1 hidden shape of 1 object"), "{reader:?}: {warnings:?}");
+        let (n, warnings) = bodies(&[part("In", Some(true)), part("Off", Some(false)), container(true)]);
+        assert_eq!(n, 1, "{reader:?}: the container shows one of its two");
+        assert!(warnings.len() == 1 && warnings[0].contains("1 hidden shape of 1 object"), "{reader:?}: {warnings:?}");
+        // A hidden container hides what it holds: counted too, never dropped without a word.
+        let (n, warnings) = bodies(&[part("In", Some(true)), part("Off", Some(false)), container(false), part("Last", Some(true))]);
+        assert_eq!((n, warnings.len()), (1, 2), "{reader:?}: {warnings:?}");
+        assert!(warnings[0].contains("1 body in groups") && warnings[1].contains("1 hidden shape of 1 object"), "{reader:?}: {warnings:?}");
+    }
+}
+
 /// The hidden-shape skip follows the format detected in the file's contents, not its name: a
 /// FreeCAD file called .3dm is still a FreeCAD file, so its hidden intermediate shapes are left
 /// out; a Rhino file called .FCStd is still a Rhino file, whose hidden objects would import.

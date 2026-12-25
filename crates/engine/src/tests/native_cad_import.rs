@@ -379,6 +379,65 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A copy of `block.FCStd` as a chain of operations would save it without a window: the block twice
+/// more before it, hidden, as shapes no feature rebuilds.
+fn chained_block() -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+    let mut source = zip::ZipArchive::new(Cursor::new(BLOCK_FCSTD)).unwrap();
+    let mut shape = Vec::new();
+    source.by_name("Block.Shape.brp").unwrap().read_to_end(&mut shape).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let (mut objects, mut data) = (String::new(), String::new());
+    for (id, (name, shown)) in [("Cut", false), ("Fuse", false), ("Block", true)].into_iter().enumerate() {
+        out.start_file(format!("{name}.Shape.brp"), zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&shape).unwrap();
+        objects += &format!(r#"<Object type="Part::Feature" name="{name}" id="{}"/>"#, id + 1);
+        data += &format!(
+            r#"<Object name="{name}"><Properties Count="3"><Property name="Label" type="App::PropertyString"><String value="{name}"/></Property><Property name="Shape" type="Part::PropertyPartShape"><Part file="{name}.Shape.brp"/></Property><Property name="Visibility" type="App::PropertyBool"><Bool value="{shown}"/></Property></Properties></Object>"#
+        );
+    }
+    out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    let xml = format!(
+        r#"<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="4" ProgramVersion="1.1R20260928 (Git shallow)" FileVersion="1"><Properties Count="0"/><Objects Count="3">{objects}</Objects><ObjectData Count="3">{data}</ObjectData></Document>"#
+    );
+    out.write_all(xml.as_bytes()).unwrap();
+    out.finish().unwrap().into_inner()
+}
+
+/// #26600: a FreeCAD file whose history is not rebuilt brings in only the solids it shows, with a
+/// warning that counts the others and names the option that brings them in, hidden.
+#[test]
+fn a_freecad_files_hidden_shapes_come_in_only_with_include_hidden() {
+    let (dir, path) = file("hidden", "chain.FCStd", &chained_block());
+    for cmd in ["file.insert_step", "doc.open"] {
+        for reader in ["solidcraft", "cadmpeg"] {
+            let of = |include: Value| {
+                let mut s = Session::default();
+                let r = run(&mut s, cmd, json!({"path": path, "reader": reader, "include_hidden": include}));
+                let shown = s.model.state().bodies.iter().filter(|b| s.body_visible(&b.name)).count();
+                let said: Vec<String> = r["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|w| w.contains("left out"))
+                    .map(str::to_string)
+                    .collect();
+                (body_names(&s).len(), shown, said)
+            };
+            for left_out in [Value::Null, json!(false)] {
+                let (bodies, shown, said) = of(left_out);
+                assert_eq!((bodies, shown), (1, 1), "{cmd} {reader}");
+                assert!(said.len() == 1 && said[0].contains("2 hidden shapes") && said[0].contains("include_hidden"), "{cmd} {reader}: {said:?}");
+            }
+            assert_eq!(of(json!(true)), (3, 1, vec![]), "{cmd} {reader}");
+        }
+        let e = Session::default().execute(cmd, &json!({"path": path, "include_hidden": "yes"})).expect_err("neither true nor false");
+        assert!(e.to_string().contains("include_hidden"), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `reader` chooses how a FreeCAD or Rhino file's solids are read: by default (`solidcraft`)
 /// cadmpeg's STEP writer restates them and the Import feature keeps that STEP text, as before the
 /// records route; `cadmpeg` reads cadmpeg's model straight into records, with no STEP text. Both

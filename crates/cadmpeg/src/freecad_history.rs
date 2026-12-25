@@ -250,7 +250,9 @@ fn read_design(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(CadIr, Arena
     if format != "fcstd" {
         return Err(format!("{format} files carry no feature history to rebuild"));
     }
-    let (ir, _, _) = decoded.into_parts();
+    let (mut ir, _, _) = decoded.into_parts();
+    // As the file's solids are read, so that both agree on what is hidden.
+    crate::hidden::mark_hidden_by_document(&mut ir);
     let mut arenas = arenas_of(&ir)?;
     // Each object's placement, from cadmpeg's record of FreeCAD's attachments.
     for r in ir.native.namespace("fcstd").and_then(|n| n.arenas().get("attachments")).into_iter().flatten() {

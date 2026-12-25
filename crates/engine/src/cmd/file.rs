@@ -91,6 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "structure?: bool with `split_to_files` (default true: each linked assembly keeps its components, as component.insert_design with structure; false: each linked assembly is one component holding all its bodies); refused without `split_to_files`); ",
             "reuse_import?: bool (STEP/IGES: reuse an unchanged import from the local saved-model cache, default true; false recomputes without reading or writing the cache; → import_reused: bool, content_sha256: exact source digest. A design whose file keeps no model this build takes: false rebuilds it without reading or writing the model this build kept for it); ",
             "history?: features|solids for a FreeCAD file (see file.insert_step); ",
+            "include_hidden?: bool for a FreeCAD file (see file.insert_step); ",
             "reader?: solidcraft|cadmpeg for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
             "body_index?: zero-based body occurrence of a .step/.stp file, in the reader's order (SolidCraft reader only; see file.insert_step); ",
             "geometry?: meshes|exact for an OpenUSD file (see file.insert_mesh); ",
@@ -139,6 +140,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "up?: z|y (default z: the file's axes are kept; y: the file has Y up, so the import's component is turned a quarter turn about X, Y becoming Z → stand_up: its occurrence); ",
             "names?: auto|solid|product|instance (default auto: keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's); ",
             "history?: features|solids for a FreeCAD file (default features: its sketches and the Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitive features that use them are rebuilt as features in the new component, when every one can be and they build what the file holds → features_added, history: \"features\"; else, or with solids, the file's solids come in as an Import feature, and a warning says why the history was not rebuilt; with features, the file's sketches then come in beside the solids as editable sketches → features_added, history: \"sketches\"; a file with no solid or surface, only sketches, brings its sketches alone in the new component, with no bodies and a warning that it has no solids → features_added, history: \"sketches\"; with solids, such a file is refused, saying so); ",
+            "include_hidden?: bool for a FreeCAD file whose solids come in as an Import feature (default false: the shapes the file hides, such as the steps before the last of a chain of operations, are left out, and a warning says how many, unless it shows none at all; true: they come in too, hidden); ",
             "reader?: solidcraft|cadmpeg for a .step/.stp, .igs/.iges, FreeCAD or Rhino file (default solidcraft: SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file restated as STEP), a FreeCAD or Rhino file's solids restated as STEP by cadmpeg's STEP writer first; cadmpeg: cadmpeg's model read straight into B-rep records, with no STEP text in between, a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder, to compare the two; `flatten` works with either); ",
             "body_index?: zero-based STEP body occurrence in the reader's order, counting a body that cannot be read and each placement of a repeated part (.step/.stp, SolidCraft reader only); only that body is converted, with its placement and product names, and the design keeps the choice; an index past the last body, or a file or reader that cannot select, is refused; default: every body; ",
             "translate?: [x, y, z] in mm (numeric, or {\"x\", \"y\", \"z\"}; moves the new component's occurrence in the active component, after `up`, as component.insert_design takes it, including with `split_to_files`; not with `matrix`); ",
@@ -643,6 +645,9 @@ pub(super) struct StepOptions {
     reader: solidcraft_io::StepReader,
     /// `body_index`: read only this zero-based body occurrence of a STEP file (SolidCraft reader).
     body_index: Option<usize>,
+    /// `include_hidden`: whether the shapes a FreeCAD file hides come in with its solids, hidden.
+    /// Left out by default.
+    hidden: solidcraft_io::HiddenShapes,
     /// Write each leaf product and each assembly node as its own `.sc` under `split_folder`.
     split_to_files: bool,
     /// Destination folder for `split_to_files` (default: the STEP file's directory).
@@ -701,6 +706,11 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, BODY_INDEX_NUMBER_MESSAGE))?),
     };
+    let hidden = match p.get("include_hidden") {
+        None | Some(Value::Null | Value::Bool(false)) => solidcraft_io::HiddenShapes::LeaveOut,
+        Some(Value::Bool(true)) => solidcraft_io::HiddenShapes::Include,
+        Some(_) => return Err(bad(cmd, crate::schema::insert_step::INCLUDE_HIDDEN_MESSAGE)),
+    };
     let pmi = match p.get("pmi") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(pmi)) => *pmi,
@@ -717,6 +727,7 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         flatten: false,
         reader,
         body_index,
+        hidden,
         split_to_files: false,
         split_folder: None,
         split_name: None,
@@ -879,7 +890,9 @@ fn add_step_bytes(
             Err(why) => not_rebuilt = Some(format!("the feature history was not rebuilt, so the file's solids were imported instead: {why}")),
         }
     }
-    let mut sf = match solidcraft_io::step_import_feature_selection(bytes, path, options.names, options.reader, options.body_index) {
+    let read =
+        ReadOptions { names: options.names, reader: options.reader, body_index: options.body_index, hidden: options.hidden, ..Default::default() };
+    let mut sf = match solidcraft_io::step_import_feature_with(bytes, path, &read) {
         Ok(sf) => sf,
         // A FreeCAD file with no solid or surface to import, only sketches (#26882).
         Err(e) => match solidcraft_io::is_freecad_path(path).then(|| solidcraft_io::native_cad_shapeless_sketches(bytes, path)).flatten() {
@@ -1075,6 +1088,9 @@ fn import_key_options(options: &StepOptions) -> Value {
     // the keys of opens without it stay as they were.
     if options.pmi {
         key["pmi"] = json!(true);
+    }
+    if options.hidden == solidcraft_io::HiddenShapes::Include {
+        key["include_hidden"] = json!(true);
     }
     key
 }
@@ -1416,6 +1432,7 @@ fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<b
         flatten: false,
         reader: solidcraft_io::StepReader::Cadmpeg,
         body_index: None,
+        hidden: Default::default(),
         split_to_files: false,
         split_folder: None,
         split_name: None,

@@ -14,7 +14,7 @@
 
 mod creo;
 mod e57;
-mod freecad;
+pub(crate) mod freecad;
 mod gltf;
 mod iges;
 mod obj;

@@ -10,6 +10,7 @@ use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::validate::validate_neutral_for_decode;
 use cadmpeg_registry::{DETECTION_PREFIX_LEN, InputCatalog, ResolveSourceError, ResolvedSource, forced_input};
 
+use crate::hidden::{self, HiddenShapes, LeftOut};
 use crate::{DEFAULT_MAX_BYTES, ExchangeError, Format};
 
 /// Caps for hostile input: cadmpeg's tight `service` profile, its caps scaled with the size limit
@@ -108,8 +109,9 @@ pub(crate) fn decode_with_fcstd_depth(
 /// Mark hidden the shapes of FreeCAD's binders (a `ShapeBinder` or `SubShapeBinder`: a reference
 /// copy of other geometry for sketches to use), which the import leaves out. cadmpeg 0.7.0 hides a
 /// PartDesign body's members itself, a binder in a body among them, but not a binder outside one.
-/// A FreeCAD body's id names its object (`fcstd:model:body#<object>:...`).
-pub(crate) fn hide_binders(ir: &mut CadIr) {
+/// A FreeCAD body's id names its object (`fcstd:model:body#<object>:...`). Returns the binders'
+/// names.
+fn hide_binders(ir: &mut CadIr) -> std::collections::HashSet<String> {
     let binders: std::collections::HashSet<String> = ir
         .native
         .namespace("fcstd")
@@ -120,7 +122,7 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
         .filter_map(|r| r.field("name").and_then(|n| n.as_str().map(str::to_string)))
         .collect();
     if binders.is_empty() {
-        return;
+        return binders;
     }
     let object = |id: &str| id.strip_prefix("fcstd:model:body#").and_then(|rest| rest.split(':').next()).map(str::to_string);
     for body in &mut ir.geometry.bodies {
@@ -128,6 +130,19 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
             body.visible = Some(false);
         }
     }
+    binders
+}
+
+/// Settle what a FreeCAD file's import brings in, before the model is checked and read: what the
+/// file hides, by both of its statements ([`hidden::mark_hidden_by_document`]), its binders left
+/// out ([`hide_binders`]), its PartDesign Bodies folded into the document
+/// ([`fold_freecad_bodies`]), and its hidden shapes as `hidden` asks ([`hidden::leave_out`]).
+/// Another format's model is left as it is.
+pub(crate) fn settle_freecad(name: &str, ir: &mut CadIr, hidden: HiddenShapes, warnings: &mut Vec<String>) -> LeftOut {
+    let by_document = hidden::mark_hidden_by_document(ir);
+    let binders = hide_binders(ir);
+    fold_freecad_bodies(ir);
+    hidden::leave_out(name, ir, &binders, &by_document, hidden, warnings)
 }
 
 /// Fold each FreeCAD PartDesign Body back into the document, so a FreeCAD file's solids come in
@@ -136,7 +151,7 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
 /// only bodies, and that no look, mesh or layer names, gives its bodies to the document, its
 /// placement put on each, and a drawing view of it shows its first body; anything else stays as
 /// cadmpeg read it.
-pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
+fn fold_freecad_bodies(ir: &mut CadIr) {
     use cadmpeg_ir::appearance::AppearanceTarget;
     use cadmpeg_ir::pmi::PmiTarget;
     use cadmpeg_ir::tessellation::Meshed;

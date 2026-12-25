@@ -1644,6 +1644,12 @@ pub struct OpenParams {
     /// SolidCraft features, or only its solids as one Import feature. Default: features.
     #[serde(default)]
     pub history: Option<HistoryParam>,
+    /// For a FreeCAD file whose solids come in as an Import feature (ignored for other files): true
+    /// brings in the shapes the file hides too, hidden. Default: false: they are left out, and a
+    /// warning says how many, unless the file shows no solid or surface at all.
+    #[serde(default, deserialize_with = "super::insert_step::include_hidden_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub include_hidden: Option<bool>,
     /// For a STEP (`.step`, `.stp`), IGES (`.igs`, `.iges`), FreeCAD or Rhino file (ignored for
     /// other files): which reader reads it.
     /// Default: solidcraft.

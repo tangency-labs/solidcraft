@@ -119,6 +119,7 @@ fn schemas_and_the_key_check_agree() {
             "geometry",
             "history",
             "holes",
+            "include_hidden",
             "linked_bodies",
             "max_points",
             "names",
