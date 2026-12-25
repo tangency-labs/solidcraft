@@ -124,7 +124,7 @@ describes the body. In a note, `drawing.note.inspect` shows that field with `sta
 note's `fields`; `drawing.check` reports `empty_field` for title block cells only.
 
 ### Inspection
-- `inspect.measure`: `bodies?`, `names_only?`, or `items` (faces and edges) for lengths, areas,
+- `inspect.measure`: `bodies?` or `body?`, `names_only?`, or `items` (faces and edges) for lengths, areas,
   volumes, diameters, distances, centre distances and angles between two faces or edges.
 - `inspect.interference {"bodies":[...]}`: pairs that overlap, with volume, area and bbox.
 - `inspect.clearance {"bodies":[...],"against":[...],"clearance":...}`: gaps and overlaps on exact
