@@ -1361,7 +1361,8 @@ fn find_sector(
     let found = match found {
         Ok(mut sector) => {
             if let Some(eu) = sector.radial_edgeuse {
-                sector.radial_edgeuse = Some(slit_sector(k, brep, edge, face, tmp, eu)?);
+                let clear = slit_sector(k, brep, edge, face, tmp, eu)?;
+                sector.radial_edgeuse = Some(k.contact_readings().late_steps().settle(clear, eu));
             }
             Ok(sector)
         }

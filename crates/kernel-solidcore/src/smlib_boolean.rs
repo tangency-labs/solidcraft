@@ -332,8 +332,15 @@ mod smlib {
         matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
     }
 
-    /// [`boolean`] with the contacts read as this thread's calls read them.
+    /// [`boolean`] with the contacts read as this thread's calls read them, tried again without the
+    /// steps that make some booleans fail that built before them
+    /// ([`solidcore_ops::session::settling_late_steps`]).
     fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        solidcore_ops::session::settling_late_steps(|| boolean_once(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)))
+    }
+
+    /// [`boolean`], done once.
+    fn boolean_once(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         #[cfg(test)]
         TRIES.set(TRIES.get() + 1);
         a.require_brep("a boolean")?;

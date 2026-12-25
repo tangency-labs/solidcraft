@@ -173,6 +173,7 @@ pub enum NodeEnds {
 /// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
+    late_steps: LateSteps,
     reading: ContactReading,
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
@@ -180,6 +181,70 @@ pub struct ContactReadings {
     /// ([`Self::strict`]).
     strict: bool,
     crossings: AddedCrossings,
+}
+
+/// Two steps that let some operations build and make others fail (not upstream): whether they are
+/// left out, and whether one gave something else than there was without it. A combine that is
+/// refused after one did is done once more without them (`solidcore_ops::session::settling_late_steps`).
+/// A clone notes into the same record. The steps are:
+///
+/// - The second use a face makes of an edge drawn inside it goes in the other part of its sector
+///   where the part it was found in is a sliver (`slit_sector`, `topology::brep::p6`,
+///   tangency-labs/solidcraft#37598).
+/// - Where a curve that starts at a domain's end runs on is read against that end, not against the
+///   curve's own samples (`SurfaceIntersector::is_gap_open`, tangency-labs/solidcraft#35332).
+#[derive(Clone, Debug, Default)]
+pub struct LateSteps {
+    left_out: bool,
+    told: Arc<AtomicBool>,
+}
+
+impl LateSteps {
+    /// The steps left out, with a record of their own.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// What to go by where a step gives `with` and there was `without`: `with`, noted where the two
+    /// differ, or `without` where the steps are left out.
+    #[must_use]
+    pub fn settle<T: PartialEq>(&self, with: T, without: T) -> T {
+        if with == without {
+            return with;
+        }
+        if self.left_out {
+            return without;
+        }
+        self.told.store(true, Ordering::Relaxed);
+        with
+    }
+
+    /// Whether some step gave something else than there was without it.
+    #[must_use]
+    pub fn told(&self) -> bool {
+        self.told.load(Ordering::Relaxed)
+    }
+}
+
+impl ContactReadings {
+    /// These readings, taking the late steps as `steps` says and noting them there.
+    #[must_use]
+    pub fn with_late_steps(self, steps: &LateSteps) -> Self {
+        Self {
+            late_steps: steps.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with the late steps.
+    #[must_use]
+    pub const fn late_steps(&self) -> &LateSteps {
+        &self.late_steps
+    }
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's

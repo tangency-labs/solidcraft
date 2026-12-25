@@ -1368,3 +1368,29 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert!(!valid(&split.unwrap().unwrap()));
     assert_eq!(runs.take(), [false]);
 }
+
+/// An operation in which a late step told is done once more without the steps where its answer does
+/// not stand, and only then; with no second answer that stands, the first is given.
+#[test]
+fn an_operation_a_late_step_told_in_is_done_again_without_them() {
+    let run = |told: bool, right: &[u8]| {
+        let mut tries = Vec::new();
+        let answer = settling_late_steps(
+            || {
+                let try_ = u8::try_from(tries.len()).unwrap() + 1;
+                let steps = CONTACTS.with(|c| c.borrow().late_steps().clone());
+                // (a step that gives 1 where there was 0 without it)
+                let gave = if told { steps.settle(1, 0) } else { 1 };
+                tries.push(gave);
+                try_
+            },
+            |r| right.contains(r),
+        );
+        (answer, tries)
+    };
+    assert_eq!(run(true, &[1]), (1, vec![1]));
+    assert_eq!(run(true, &[2]), (2, vec![1, 0]));
+    assert_eq!(run(true, &[]), (1, vec![1, 0]));
+    assert_eq!(run(false, &[2]), (1, vec![1]));
+    assert!(!CONTACTS.with(|c| c.borrow().late_steps().told()));
+}

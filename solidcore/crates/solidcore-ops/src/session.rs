@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    LateSteps, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -319,6 +319,26 @@ fn settled<T>(
     }
     let others = readings.others().map(by).collect();
     settling(first, others, attempt, stands)
+}
+
+/// `attempt`, an operation with one boolean, done once more without the late steps
+/// ([`LateSteps`]) where one of them told in it and its answer does not stand (`stands`): each of
+/// them lets some booleans build and makes others fail that built before it
+/// (tangency-labs/solidcraft#37951, #35339). The second answer is returned where it stands, and the
+/// first otherwise, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`]. The contacts are read as this thread's calls read them both times.
+///
+/// `stands` is asked only where a step told. It is to be `true` for stopped work, which is then
+/// passed on and not tried again.
+pub fn settling_late_steps<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let steps = LateSteps::default();
+    let first = reading_contacts(own.clone().with_late_steps(&steps), &mut attempt);
+    if !steps.told() {
+        return first;
+    }
+    let without = own.with_late_steps(&LateSteps::left_out());
+    settling_by(first, || reading_contacts(without, attempt), stands)
 }
 
 /// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection

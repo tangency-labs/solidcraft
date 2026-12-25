@@ -1970,7 +1970,14 @@ impl SurfaceIntersector<'_> {
 
                 // 2nd: is the gap function open: the first order intersection of the
                 // planes (C, biNorm, tangent) and (S, Su, Sv) must be off a surface
-                let open = self.is_gap_open(o, bi_norm, tangent, cp, foot, uv_drop, o_surf_pv)?;
+                let read = |from: Point3| {
+                    self.is_gap_open(o, bi_norm, tangent, cp, from, uv_drop, o_surf_pv)
+                };
+                let mut open = read(foot)?;
+                if foot_on.is_some() {
+                    let steps = k.contact_readings().late_steps();
+                    open = steps.settle(open, read(cp)?);
+                }
 
                 // monotonic and diverging are only tested for a nonzero gap
                 if !zero {

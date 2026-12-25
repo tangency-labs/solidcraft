@@ -135,6 +135,12 @@ leaves the edge within 10° of the first use, rounding can make the narrow part 
 a whole turn; the second use then goes in the other part, or the solid leaks out through the slit
 (#37598).
 
+That rule, and the one that reads a curve at a domain's end against that end
+(`SurfaceIntersector::is_gap_open`, #35332), each let some booleans build and make others fail. Where
+one of them gave something else than there was without it (`LateSteps`, `kernel.rs`) and the boolean
+is then refused, the app does it once more without both (`settling_late_steps`, `session.rs` in
+`solidcore-ops`).
+
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,
 closes the gaps (`fix_gaps`); it repeats at most ten times. A pass goes on past each closure that
