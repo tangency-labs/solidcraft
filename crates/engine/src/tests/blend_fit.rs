@@ -3976,7 +3976,8 @@ fn a_chamfer_on_a_bored_ball_builds_beside_the_pole() {
     for (size, want) in [(5.622034728324515, 158934.1323), (5.3, 159042.2553)] {
         let mut s = Session::default();
         run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 34.638, "operation": "new", "body_name": "P"}));
-        let bore = json!({"base": [16.3529, 0, -69.276], "radius": 8.7103, "height": 138.552, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
+        let bore =
+            json!({"base": [16.3529, 0, -69.276], "radius": 8.7103, "height": 138.552, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
         run(&mut s, "solid.cylinder", bore);
         run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [[16.3529, 8.7103, 29.266096075493223]], "distance": size}));
         let got = volume(&mut s);
