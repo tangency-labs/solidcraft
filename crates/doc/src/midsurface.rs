@@ -1803,7 +1803,12 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             }
         }
     }
-    rivalries(&mut pairs, tol)?;
+    for (wall, patches) in rivalries(&mut pairs, tol)? {
+        let a = pairs.get(wall).and_then(|p| p.faces.first()).and_then(|f| flats.get(*f)).and_then(Option::as_ref);
+        if let Some(a) = a {
+            unblock_from_patches(&q, a, &mut pairs, (wall, &patches), &samples, tol);
+        }
+    }
     let in_pair = |f: usize| pairs.iter().any(|p| p.faces.contains(&f));
     let mut leftovers = Vec::new();
     for face in (0..n).filter(|f| !in_pair(*f)) {
@@ -1899,11 +1904,95 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     Ok(Analysis { pairs, leftovers, faces: n, tolerance: tol, beyond, joints })
 }
 
+/// The most of a flat wall's sheet that patches on it (pads, shallow recesses) may cover together
+/// for the wall to be built without asking: one twentieth. The wall's sheet then has the wall's
+/// own thickness over at least 95% of its area, so building it is not a choice between two walls.
+/// Past that the second thickness is a feature of the wall that the analyst has to weigh (a
+/// reinforcement pad around a hole, two halves of a wall).
+const PATCH_SHARE: f64 = 0.05;
+
+/// Whether what `patch` covers is a small part of what `wall` covers, and no other part: of two
+/// competing flat pairs that share `area` mm².
+fn patch_on(patch: &Pair, wall: &Pair, area: f64, sag: f64) -> bool {
+    // `area` is read on chords within `sag`: a round patch is measured the same way, or its exact
+    // area would always look larger than what it shares.
+    let own = if has_curves(patch) {
+        in_frame(patch, &patch.frame, sag).map_or(patch.overlap_area, |on| on.iter().map(|r| r.area()).sum())
+    } else {
+        patch.overlap_area
+    };
+    patch.draft == 0.0 && wall.draft == 0.0 && area >= own * (1.0 - 1e-6) && patch.overlap_area <= wall.overlap_area * PATCH_SHARE
+}
+
+/// A recess that is a patch on flat pair `wall` has its floor and sides between the wall's two
+/// faces: that is the recess, not something else in the way. The wall's `blocked` note it made is
+/// dropped, and the edge test made again without the edges of the patches' own faces and of the
+/// faces between them and the wall's, so that anything else between the faces is still seen. A face
+/// the ray met that is no patch's own keeps every note.
+fn unblock_from_patches(q: &Query, a: &Flat, pairs: &mut [Pair], (wall, patches): (usize, &[usize]), samples: &[([f64; 3], usize)], tol: f64) {
+    let Some(shared_faces) = pairs.get(wall).map(|p| p.faces) else { return };
+    let own: Vec<usize> = patches.iter().filter_map(|i| pairs.get(*i)).flat_map(|r| r.faces).filter(|f| !shared_faces.contains(f)).collect();
+    let Some(p) = pairs.get_mut(wall) else { return };
+    let ours = |mark: &Mark| match mark {
+        Mark::FaceBlock(f) => own.contains(f),
+        Mark::EdgeBlock(_) => true,
+        Mark::Step(_) => false,
+    };
+    let another = p.marks.iter().any(|(mark, _)| matches!(mark, Mark::FaceBlock(f) if !own.contains(f)));
+    if another || !p.marks.iter().any(|(mark, _)| ours(mark)) {
+        return;
+    }
+    // (a bore that breaks into a recess borders its floor, too, but not the wall's face)
+    let side = |f: &usize| neighbours(q, *f).iter().any(|g| shared_faces.contains(g));
+    let round_them = own.iter().flat_map(|f| neighbours(q, *f)).filter(side);
+    let skipped: HashSet<usize> = round_them.chain(own.iter().copied()).flat_map(|f| face_edges(q, f)).collect();
+    let pool: Vec<([f64; 3], usize)> = samples.iter().filter(|(_, e)| !skipped.contains(e)).copied().collect();
+    let found = edge_block(&mut HalfWalls::new(&pool, a, &p.mid, p.thickness, tol * 100.0), &p.shared, &p.bore_points, p.faces);
+    let dropped: Vec<String> = p.marks.iter().filter(|(mark, _)| ours(mark)).map(|(_, note)| note.clone()).collect();
+    p.marks.retain(|(mark, _)| !ours(mark));
+    p.notes.retain(|n| !dropped.contains(n));
+    if let Some((at, note)) = found {
+        p.marks.push((Mark::EdgeBlock(at), note.clone()));
+        p.notes.push(note);
+    }
+    p.confidence = if p.notes.is_empty() { Confidence::High } else { Confidence::Review };
+}
+
+/// The area of `wall`'s sheet that `patches` on it stand on, each place counted once: what they
+/// share with it, and the openings of its faces they stand in (a tapered recess's mouth is wider
+/// than its floor). `None` when that cannot be read.
+fn patched_area(wall: &Pair, patches: &[&Pair], sag: f64, slack: f64) -> Option<f64> {
+    let add = |mut to: Vec<Region2>, r: Region2| {
+        if to.is_empty() {
+            to.push(r);
+            return Some(to);
+        }
+        planar_regions_boolean(&to, std::slice::from_ref(&r), BoolOp::Union, slack).ok()
+    };
+    let mut cover = Vec::new();
+    for patch in patches {
+        for r in in_frame(patch, &wall.frame, sag)? {
+            cover = add(cover, r)?;
+        }
+    }
+    for opening in &wall.filled {
+        let met = planar_regions_boolean(&cover, std::slice::from_ref(opening), BoolOp::Intersect, slack).ok()?;
+        if !met.is_empty() {
+            cover = add(cover, opening.clone())?;
+        }
+    }
+    Some(cover.iter().map(|r| r.area()).sum())
+}
+
 /// Pairs that share a face are fine when they cover different parts of it (a flange split by its
 /// web); they compete when what they share overlaps (a stepped wall): that is a decision. Regions
 /// with curved edges are compared on chords; an overlap no wider than the two regions' readings
 /// can stand apart (a drafted pair beside a flat one) is where they meet, not a competition.
-fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
+///
+/// A flat pair whose only competitors are patches on it ([`patch_on`]), together standing on no
+/// more than [`PATCH_SHARE`] of it ([`patched_area`]), is not left for a decision: the patches are.
+/// Returns each such pair with its patches.
+fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
     let slack = tol.clamp(1e-9, 1e-4);
     // Curved edges are compared on chords as fine as the outlines are read.
     let sag = tol * 100.0;
@@ -1944,6 +2033,8 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
         }
     }
     checks.sort_unstable();
+    // For each pair, the competitors that are patches on it.
+    let mut patches: Vec<Vec<usize>> = vec![Vec::new(); pairs.len()];
     for (i, j) in checks {
         let (Some(p), Some(r)) = (pairs.get(i), pairs.get(j)) else { continue };
         // A sliver no wider than how far the two regions' readings can stand apart is where the
@@ -1988,6 +2079,13 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
                 if area <= 0.0 {
                     continue;
                 }
+                for (patch, wall, under) in [(i, j, r), (j, i, p)] {
+                    if pairs.get(patch).is_some_and(|x| patch_on(x, under, area, finer))
+                        && let Some(slot) = patches.get_mut(wall)
+                    {
+                        slot.push(patch);
+                    }
+                }
                 format!("competes with the pair of faces {other:?}: they share {area:.1} mm² of the same wall; choose which to build")
             }
             Ok(Some(Err(area))) => format!(
@@ -2007,13 +2105,25 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<()> {
             slot.push(back);
         }
     }
+    let mut walls = Vec::new();
+    for (i, (notes, on_it)) in rivalry.iter_mut().zip(patches).enumerate() {
+        if on_it.is_empty() || on_it.len() != notes.len() {
+            continue;
+        }
+        let under: Vec<&Pair> = on_it.iter().filter_map(|j| pairs.get(*j)).collect();
+        let wall = pairs.get(i).is_some_and(|p| patched_area(p, &under, sag, slack).is_some_and(|a| a <= p.overlap_area * PATCH_SHARE));
+        if wall {
+            notes.clear();
+            walls.push((i, on_it));
+        }
+    }
     for (p, notes) in pairs.iter_mut().zip(rivalry) {
         if !notes.is_empty() {
             p.confidence = Confidence::Review;
             p.notes.extend(notes);
         }
     }
-    Ok(())
+    Ok(walls)
 }
 
 /// The pairs (indices) whose walls hold face `face`, when it borders them and every point of its
@@ -6195,6 +6305,45 @@ mod tests {
         let mut pairs = vec![first.clone(), stand_in(other, vec![at(50.0, 9.99, 150.0, 15.0)])];
         rivalries(&mut pairs, 1e-6).unwrap();
         assert!(pairs.iter().all(|p| p.confidence == Confidence::High && p.notes.is_empty()), "{pairs:?}");
+    }
+
+    /// The plate's pair made to cover 100 x 40 with `filled` openings, and a pair on one of its
+    /// faces for each of `patches`.
+    fn wall_with_patches(filled: Vec<Region2>, patches: &[Region2]) -> Vec<Pair> {
+        let a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
+        let plate = a.pairs[0].clone();
+        let stand_in = |faces: [usize; 2], region: Region2, filled: Vec<Region2>| Pair {
+            faces,
+            overlap_area: region.area(),
+            shared: vec![region],
+            filled,
+            ..plate.clone()
+        };
+        let mut pairs = vec![stand_in(plate.faces, rect(100.0, 40.0), filled)];
+        for (i, r) in patches.iter().enumerate() {
+            pairs.push(stand_in([plate.faces[0], 90 + i], r.clone(), Vec::new()));
+        }
+        pairs
+    }
+
+    #[test]
+    fn patches_over_one_another_are_counted_once() {
+        // Patches of 10 x 10, 9 x 9 and 8 x 8 from one corner: 245 mm2 added up, past a
+        // twentieth of the wall's 4000, but they stand on 100.
+        let mut pairs = wall_with_patches(Vec::new(), &[rect(10.0, 10.0), rect(9.0, 9.0), rect(8.0, 8.0)]);
+        rivalries(&mut pairs, 1e-6).unwrap();
+        assert_eq!(pairs[0].confidence, Confidence::High, "{:?}", pairs[0].notes);
+    }
+
+    #[test]
+    fn a_patch_counts_the_opening_it_stands_in() {
+        // A 10 x 10 floor in a 20 x 20 mouth stands on 400 mm2 of the wall's 4000, past a
+        // twentieth (200); in a mouth its own size, on 100.
+        for (mouth, confidence) in [(20.0, Confidence::Review), (10.0, Confidence::High)] {
+            let mut pairs = wall_with_patches(vec![rect(mouth, mouth)], &[rect(10.0, 10.0)]);
+            rivalries(&mut pairs, 1e-6).unwrap();
+            assert_eq!(pairs[0].confidence, confidence, "{mouth}: {:?}", pairs[0].notes);
+        }
     }
 
     #[test]

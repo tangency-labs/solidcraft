@@ -20,7 +20,8 @@
 //! every vertex's place first, then every edge and face. A vertex that only splits one curve in two
 //! (two edges end there, both between the same two faces) is no difference in shape: one kernel may
 //! cut a curve short a little way off a face it touches, where another ends it on that face, so the
-//! counts are compared without such vertices and the geometry decides. One held the same way in the
+//! counts are compared without such vertices and the geometry decides. A vertex may also have slid a
+//! little along the faces that meet at it. One held the same way in the
 //! same place is the same. Any other must be one of the other body's held the same way nearby, or
 //! lie on one nearby: its points (along the edge, spread over the face) on that member by the
 //! kernel's exact queries (on its surface and inside its loops). A point no nearby member holds is
@@ -44,7 +45,7 @@ use solidcraft_doc::display_quality::DisplayQuality;
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
 
-use super::remove_history::{Frozen, FrozenPayload, freeze, moved};
+use super::remove_history::{Frozen, FrozenPayload, freeze_as_saved, moved};
 use crate::{Session, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
@@ -56,6 +57,10 @@ const BASE_TOL: f64 = 1e-6;
 /// How far (mm) the edge between two pieces of one smooth surface may have slid along them and still
 /// be the same edge ([`slid`]).
 const SLIDE: f64 = 1e-3;
+/// How far (mm) a corner may have slid along the faces that meet at it and still be the same corner
+/// ([`on_faces_at`]): where faces cross almost flat, two builds place the end of the crossing this
+/// far apart, each within the tolerance of all of them.
+const CORNER_SLIDE: f64 = 2e-3;
 /// The angle in degrees between the normals of two faces that meet as pieces of one smooth surface,
 /// at most.
 const SMOOTH: f64 = 1.0;
@@ -103,13 +108,13 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
         }
         return Some(with_volume(parts.join(", "), saved, rebuilt));
     }
-    if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1]) {
+    let mut slides = false;
+    if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1], &mut slides) {
         return Some(with_volume(moved, saved, rebuilt));
     }
     // Then every edge and face: one held the same way in the same place is the same; any other
     // must lie on the other body's edges or faces, both ways round, within tolerance.
     let tol = body_tolerance(a).max(body_tolerance(b));
-    let mut slides = false;
     if let Some(what) = moved_edge(a, b, tol, &mut slides) {
         return Some(with_volume(what, saved, rebuilt));
     }
@@ -455,7 +460,7 @@ thread_local! {
 /// faces that meet there at no more than a degree ([`SMOOTH`]), with `p` still on the surfaces of
 /// both within `tol`, and the two faces together as large as the two of `from`. A hole's edge moved
 /// along the face it opens in is off the hole's wall, and meets it at an angle.
-fn slid(from: &solidcraft_kernel::Body, edge: usize, to: &Target, p: [f64; 3], tol: f64) -> bool {
+fn slid(from: &Target, edge: usize, to: &Target, p: [f64; 3], tol: f64) -> bool {
     let pair = |faces: Vec<usize>| if let [f, g] = faces[..] { (f != g).then_some([f, g]) } else { None };
     let area = |body: &solidcraft_kernel::Body, faces: [usize; 2]| faces.iter().map(|f| body.face_area(*f).ok().flatten()).sum::<Option<f64>>();
     let v = |p: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
@@ -463,7 +468,7 @@ fn slid(from: &solidcraft_kernel::Body, edge: usize, to: &Target, p: [f64; 3], t
         solidcraft_kernel::query::face_surface_points(to.body, f, &[p])
             .is_ok_and(|on| on.first().copied().flatten().is_some_and(|q| dist(p, q) <= tol + BASE_TOL))
     };
-    let Some(mine) = pair(solidcraft_kernel::query::Query::of(from).edge_faces(edge)) else { return false };
+    let Some(mine) = pair(from.query.edge_faces(edge)) else { return false };
     to.near(p).into_iter().any(|m| {
         let Ok(Some(c)) = to.body.closest_to_point(&[], &[m], p) else { return false };
         let Some([f, g]) = pair(to.query.edge_faces(m)).filter(|_| c.distance <= SLIDE) else { return false };
@@ -471,7 +476,7 @@ fn slid(from: &solidcraft_kernel::Body, edge: usize, to: &Target, p: [f64; 3], t
         holds(f)
             && holds(g)
             && normal(f).zip(normal(g)).is_some_and(|(x, y)| solidcraft_kernel::angle_between_deg(x.into(), y.into()) <= SMOOTH)
-            && area(from, mine).zip(area(to.body, [f, g])).is_some_and(|(x, y)| (x - y).abs() <= 1e-5 * x.max(y))
+            && area(from.body, mine).zip(area(to.body, [f, g])).is_some_and(|(x, y)| (x - y).abs() <= 1e-5 * x.max(y))
     })
 }
 
@@ -493,8 +498,8 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
             continue;
         }
         let (on_a, on_b) = targets.get_or_insert_with(|| (Target::edges(a), Target::edges(b)));
-        for (from, to) in [(a, &*on_b), (b, &*on_a)] {
-            let points = edge_points(from, i);
+        for (from, to) in [(&*on_a, &*on_b), (&*on_b, &*on_a)] {
+            let points = edge_points(from.body, i);
             // The same edge in another place in the order: a nearby edge with the same points.
             let elsewhere = points.get(1).is_some_and(|mid| {
                 to.near(*mid).into_iter().any(|m| {
@@ -652,37 +657,60 @@ fn mesh_difference(saved: &ModelBody, rebuilt: &ModelBody) -> Option<String> {
 /// A vertex of either body with none of the other's within their tolerances, said in plain words.
 /// The vertices in `skip` (of `a`, then of `b`) only split a curve, and are left out: the edges
 /// either side of one are compared as edges.
-fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, skip: [&[usize]; 2]) -> Option<String> {
-    let points = |x: &solidcraft_kernel::Body, skip: &[usize]| -> Option<Vec<([f64; 3], f64)>> {
+fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, skip: [&[usize]; 2], slides: &mut bool) -> Option<String> {
+    let points = |x: &solidcraft_kernel::Body, skip: &[usize]| -> Option<Vec<([f64; 3], f64, usize)>> {
         (0..x.vertex_count())
             .filter(|i| !skip.contains(i))
             .map(|i| {
                 let p = x.vertex_point(i)?;
                 let tol = x.vertex_tolerance(i).filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(0.0);
-                Some(([p.x, p.y, p.z], tol))
+                Some(([p.x, p.y, p.z], tol, i))
             })
             .collect()
     };
     let (Some(pa), Some(pb)) = (points(a, skip[0]), points(b, skip[1])) else { return Some("its vertices could not be read".into()) };
-    let unmatched = |from: &[([f64; 3], f64)], to: &[([f64; 3], f64)]| -> Option<[f64; 3]> {
+    let mut unmatched = |from: &[([f64; 3], f64, usize)], to: &[([f64; 3], f64, usize)], body: &solidcraft_kernel::Body| -> Option<[f64; 3]> {
         // Sorted along x, so each vertex looks only at those within reach of it along x.
-        let mut sorted: Vec<&([f64; 3], f64)> = to.iter().collect();
+        let mut sorted: Vec<&([f64; 3], f64, usize)> = to.iter().collect();
         sorted.sort_by(|p, q| p.0[0].total_cmp(&q.0[0]));
         let reach = to.iter().map(|p| p.1).fold(BASE_TOL, f64::max);
-        from.iter().find_map(|(p, tp)| {
+        // The body made ready for exact queries, once, and only where a corner moved.
+        let query = std::cell::OnceCell::new();
+        from.iter().find_map(|(p, tp, _)| {
             let start = sorted.partition_point(|q| q.0[0] < p[0] - reach - tp - BASE_TOL);
-            let found = sorted.iter().skip(start).take_while(|q| q.0[0] <= p[0] + reach + tp + BASE_TOL).any(|(q, tq)| {
+            let found = sorted.iter().skip(start).take_while(|q| q.0[0] <= p[0] + reach + tp + BASE_TOL).any(|(q, tq, _)| {
                 let d = ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2) + (p[2] - q[2]).det_powi(2)).sqrt();
                 d <= BASE_TOL.max(*tp).max(*tq) + BASE_TOL
             });
-            (!found).then_some(*p)
+            if found {
+                return None;
+            }
+            let near = sorted.iter().filter(|(q, _, _)| dist(*p, *q) <= CORNER_SLIDE);
+            let slid = near.clone().any(|(_, tq, v)| {
+                on_faces_at(body, query.get_or_init(|| solidcraft_kernel::query::Query::of(body)), *v, *p, BASE_TOL.max(*tp).max(*tq) + BASE_TOL)
+            });
+            *slides |= slid;
+            (!slid).then_some(*p)
         })
     };
     let at = |p: [f64; 3]| format!("({:.3}, {:.3}, {:.3})", p[0], p[1], p[2]);
-    if let Some(p) = unmatched(&pa, &pb) {
+    if let Some(p) = unmatched(&pa, &pb, b) {
         return Some(format!("its corner at {} moved or is gone", at(p)));
     }
-    unmatched(&pb, &pa).map(|p| format!("it has a new corner at {}", at(p)))
+    unmatched(&pb, &pa, a).map(|p| format!("it has a new corner at {}", at(p)))
+}
+
+/// Whether `p` lies within `tol` of the surface of every face that meets at vertex `vertex` of
+/// `body`. A corner that moved with one of its faces does not: it is off that face as it was.
+fn on_faces_at(body: &solidcraft_kernel::Body, query: &solidcraft_kernel::query::Query, vertex: usize, p: [f64; 3], tol: f64) -> bool {
+    let topology = body.topology();
+    let at = |e: &usize| topology.edge_vertices(*e).is_some_and(|ends| ends.into_iter().any(|v| usize::try_from(v) == Ok(vertex)));
+    let faces: BTreeSet<usize> = (0..body.edge_count()).filter(at).flat_map(|e| query.edge_faces(e)).collect();
+    !faces.is_empty()
+        && faces.into_iter().all(|f| {
+            let on = query.face_uv(f, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), tol).and_then(|uv| query.face_point(f, uv));
+            on.is_some_and(|q| dist(p, [q.x, q.y, q.z]) <= tol)
+        })
 }
 
 /// A face of either body held otherwise than the other's in its place, with a point inside it
@@ -1007,7 +1035,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
 /// a step of `refused` had used up is not one of them: it is there because that step fails now, and
 /// that is said ([`keep_bodies`]).
 fn new_bodies(doc: &Document, refused: &BTreeSet<u64>, saved: &ModelState, rebuilt: &ModelState) -> Vec<String> {
-    let used: BTreeSet<String> = refused.iter().flat_map(|step| used_up(doc, *step, saved, rebuilt)).collect();
+    let used = all_used_up(doc, refused.iter().copied(), saved, rebuilt);
     rebuilt.bodies.iter().map(|body| &body.name).filter(|name| saved.body(name).is_none() && !used.contains(*name)).cloned().collect()
 }
 
@@ -1069,6 +1097,11 @@ fn used_up(doc: &Document, feature: u64, saved: &ModelState, rebuilt: &ModelStat
     let mut used: BTreeSet<String> = names.into_iter().filter(|name| saved.body(name).is_none() && rebuilt.body(name).is_some()).collect();
     add_split_pieces(&mut used, saved, rebuilt);
     used
+}
+
+/// The bodies of `rebuilt` that any of the steps `failing` had used up ([`used_up`]).
+fn all_used_up(doc: &Document, failing: impl Iterator<Item = u64>, saved: &ModelState, rebuilt: &ModelState) -> BTreeSet<String> {
+    failing.flat_map(|feature| used_up(doc, feature, saved, rebuilt)).collect()
 }
 
 /// Add to `removed` the pieces the rebuild separated from them: those of `rebuilt` split from one
@@ -1134,10 +1167,22 @@ fn edited_before_known(body: &str, why: &str) -> String {
     )
 }
 
-/// The body `name` and the pieces `rebuilt` separated from it that `saved` does not have.
-fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str) -> BTreeSet<String> {
+/// The body `name` and the bodies of `rebuilt` that `saved` has in it and not on their own: the
+/// pieces separated from it, and a body a join made part of it when the design was saved and no
+/// longer does (#34448), which lies wholly in the saved `name`, with its pieces. The bodies in
+/// `used`, which a failing step had used up, are for that step to take away ([`keep_bodies`]).
+fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str, used: &BTreeSet<String>) -> BTreeSet<String> {
     let mut names = BTreeSet::from([name.to_string()]);
     add_split_pieces(&mut names, saved, rebuilt);
+    if let Some(whole) = saved.body(name) {
+        for body in &rebuilt.bodies {
+            let new = saved.body(&body.name).is_none() && !used.contains(&body.name) && !names.contains(&body.name);
+            if new && lies_in(&body.body, &whole.body) {
+                names.insert(body.name.clone());
+            }
+        }
+        add_split_pieces(&mut names, saved, rebuilt);
+    }
     names
 }
 
@@ -1230,9 +1275,12 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     s.refresh();
     // What the features the design opened with build now, against what they built before.
     let now = s.model.state();
+    let refused = refused_steps(&s.model.results, &early.refused);
+    let used_before = all_used_up(&early.opened, early.refused.iter().copied(), &original, &early.rebuilt);
+    let used = all_used_up(&s.doc, refused.iter().map(|step| step.feature), &saved, &now);
     let edit_changed = |name: &str| {
-        let was = with_pieces(&original, &early.rebuilt, name);
-        let is = with_pieces(&saved, &now, &now_called(name));
+        let was = with_pieces(&original, &early.rebuilt, name, &used_before);
+        let is = with_pieces(&saved, &now, &now_called(name), &used);
         let new_piece = is.iter().any(|n| !was.iter().any(|w| now_called(w) == *n));
         new_piece
             || was.iter().any(|w| match (early.rebuilt.body(w), now.body(&now_called(w))) {
@@ -1247,10 +1295,8 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     let bodies: Vec<(String, String)> = unchanged.iter().map(|(name, why)| (now_called(name), why.clone())).collect();
     // A body a refused step had used up stays when the edit changed it, or when one that came out
     // differently is shown as edited: then not every such body is as it was saved.
-    let refused = refused_steps(&s.model.results, &early.refused);
     let left_alone = |name: &String| early.rebuilt.bodies.iter().any(|b| now_called(&b.name) == *name && !edit_changed(&b.name));
-    let stay: BTreeSet<String> =
-        refused.iter().flat_map(|step| used_up(&s.doc, step.feature, &saved, &now)).filter(|name| !changed.is_empty() || !left_alone(name)).collect();
+    let stay: BTreeSet<String> = used.iter().filter(|name| !changed.is_empty() || !left_alone(name)).cloned().collect();
     // The hardware of a body the edit changed differs from the saved one by the edit.
     saved.surface_sheets.retain(|sheet| !changed.iter().any(|(name, _)| now_called(name) == sheet.body));
     let marked = s.doc.clone();
@@ -1354,6 +1400,7 @@ fn keep_bodies(
             used.push((step, bodies.into_iter().collect()));
         }
     }
+    let all_used = all_used_up(&s.doc, refused.iter().map(|step| step.feature), saved_state, &rebuilt);
     let total = changes.len();
     if total == 0 && used.is_empty() {
         return (warnings, BTreeMap::new());
@@ -1384,13 +1431,22 @@ fn keep_bodies(
             warnings.push(not_kept(&body.name, &why, "faces something else in the design is on have new names"));
             continue;
         }
-        match freeze(s, body) {
+        match freeze_as_saved(s, body) {
             Ok(frozen) => candidates.push((body, why, still_built, frozen)),
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
     }
     if candidates.is_empty() && (total > 0 || used.is_empty()) {
         return (warnings, BTreeMap::new());
+    }
+    // Rebuilt bodies that are a saved one under another name, by the saved one: where the rebuild
+    // finds a body more, those after it are named one on, and the last has no saved body of its name
+    // to be replaced by. Kept as well as the saved one, it would be in the design twice (#39055).
+    let mut renamed: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for extra in rebuilt.bodies.iter().filter(|b| saved_state.body(&b.name).is_none() && linked_component(&before.doc, b).is_none()) {
+        if let Some((body, ..)) = candidates.iter().find(|(body, ..)| difference(body, Some(extra)).is_none()) {
+            renamed.entry(body.name.as_str()).or_default().push(extra.name.clone());
+        }
     }
     // A step edited since the design opened makes what the edit asks for, not what was saved.
     let steps: BTreeSet<u64> = model.built_features().into_iter().filter(|id| opened.feature(*id) == before.doc.feature(*id)).collect();
@@ -1406,11 +1462,12 @@ fn keep_bodies(
         for (i, (body, why, still_built, frozen)) in candidates.iter().enumerate() {
             // Replacing the saved whole must also remove pieces that exist only
             // because this rebuild separated it. Bodies already saved separately stay.
-            let mut removed = with_pieces(saved_state, &rebuilt, &body.name);
+            let mut removed = with_pieces(saved_state, &rebuilt, &body.name, &all_used);
             removed.extend(of_saved.iter().filter(|(_, holder)| **holder == body.name).map(|(name, _)| name.clone()));
             if !*still_built {
                 removed.remove(&body.name);
             }
+            removed.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
             let removed: Vec<BodyName> = removed.into_iter().map(BodyName).collect();
             match keep_body(&mut doc, &before.doc, body, &removed, frozen) {
                 Ok(k) => kept.push(Kept { index: i, why: why.clone(), ..k }),
@@ -2527,6 +2584,39 @@ mod tests {
         assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), ["A"]);
     }
 
+    /// A join that built when the design was saved and fails now: the saved A holds its tool B, a
+    /// 5 mm box against the 10 mm one, and is kept. B is still left out by the join that had used it
+    /// up, which is said, and not taken away unsaid as a body the saved A has in it (#34448).
+    #[test]
+    fn a_tool_a_kept_body_holds_is_still_left_out_by_its_refused_join() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "B", "corner": [10, 0, 0], "length": 5, "width": 5, "height": 5})).unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"})).unwrap();
+        let model = s.model.saved(&s.doc).unwrap();
+        let saved = s.model.state();
+        let built: std::collections::BTreeSet<u64> = s.model.results.iter().map(|r| r.id).collect();
+        // The Combine refused: here, for the target listed as its own tool too.
+        let mut doc = (*s.doc).clone();
+        let combine = doc.features.last().unwrap().id;
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(combine).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("A".into()));
+        }
+        s.set_doc(doc);
+        s.refresh();
+        let volumes = |s: &Session| -> Vec<(String, f64)> {
+            s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume.round())).collect()
+        };
+        assert_eq!(volumes(&s), [("A".to_string(), 1000.0), ("B".to_string(), 125.0)]);
+
+        let opened = s.doc.clone();
+        let (said, bases) = super::keep_bodies(&mut s, (&model, &opened), &saved, &built, None);
+        let said = said.join(" ");
+        assert_eq!(bases.len(), 1, "A is kept as saved: {said}");
+        assert!(said.contains("B is left out: Combine1 had used it up"), "{said}");
+        assert_eq!(volumes(&s), [("A".to_string(), 1125.0)]);
+    }
+
     /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch whose edges were picked from the
     /// one at `first` on, stitched to it when `stitch`.
     fn capped(first: usize, bow: f64, crown: f64, stitch: bool) -> Session {
@@ -2914,7 +3004,7 @@ mod tests {
                 t.elapsed().as_secs_f64() * 1000.0
             };
             let vertices = step(&|| {
-                let _ = super::moved_vertex(x, y, [&[], &[]]);
+                let _ = super::moved_vertex(x, y, [&[], &[]], &mut false);
             });
             let edges = step(&|| {
                 let _ = super::moved_edge(x, y, tol, &mut false);
