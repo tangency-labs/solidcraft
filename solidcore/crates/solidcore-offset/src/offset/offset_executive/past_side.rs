@@ -40,7 +40,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::cancel::privately;
-use super::cavity::solid_at;
+use super::cavity::{solid_at, Mitres};
 use super::clip::{face_hull, projection};
 use super::consumed::plane;
 use super::eliminated_strip::neighbour;
@@ -449,6 +449,7 @@ pub(super) fn cavity(
                 d,
                 part.tolerance(),
                 &cavity,
+                Mitres::BehindBothPlanes,
                 |_, b, walls, step| hole.beside(b, walls, d, step - d),
             )?;
             if solid.is_some() {
