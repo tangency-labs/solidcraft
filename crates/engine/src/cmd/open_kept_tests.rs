@@ -1172,6 +1172,22 @@ fn a_body_in_a_kept_one_that_no_longer_builds_keeps_its_own_name() {
     crate::wait_for_kept_designs();
 }
 
+/// A 10 x 20 x 30 `Block` and a 5 mm cube `Tool` at `corner`, saved when a Combine still made one
+/// `Block` of them by `operation`. The Combine is refused now. Its path.
+fn refused_combine(dir: &std::path::Path, corner: [i32; 3], operation: &str) -> (std::path::PathBuf, Session) {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30, "corner": [0, 0, 0]})).unwrap();
+    s.execute("solid.box", &json!({"body_name": "Tool", "length": 5, "width": 5, "height": 5, "corner": corner, "operation": "new"})).unwrap();
+    s.execute("solid.combine", &json!({"target": "Block", "tools": ["Tool"], "operation": operation})).unwrap();
+    let saved = s.model.saved(&s.doc).unwrap();
+    // The Combine refused: here, for the target listed as its own tool too.
+    let mut doc = (*s.doc).clone();
+    if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(s.doc.features[2].id).map(|f| &mut f.kind) {
+        tools.push(solidcraft_doc::BodyName("Block".into()));
+    }
+    (with_stale_model(dir, "combined.sc", &doc, &saved), s)
+}
+
 /// A `Tool` cut out of `Block` leaves its faces there, but the saved `Block` does not contain it.
 /// With the Combine refused now, the `Tool` is left out and named; edited before the rebuild ended,
 /// it is as the edit left it, and the `Block` is still kept as saved (#35653). The block is
@@ -1179,19 +1195,9 @@ fn a_body_in_a_kept_one_that_no_longer_builds_keeps_its_own_name() {
 #[test]
 fn an_edit_of_a_tool_a_refused_cut_used_up_is_no_edit_of_the_kept_body() {
     let dir = tempfile::tempdir().unwrap();
-    let mut s = Session::default();
-    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30, "corner": [0, 0, 0]})).unwrap();
-    s.execute("solid.box", &json!({"body_name": "Tool", "length": 5, "width": 5, "height": 5, "corner": [2, 5, 5], "operation": "new"})).unwrap();
-    s.execute("solid.combine", &json!({"target": "Block", "tools": ["Tool"], "operation": "cut"})).unwrap();
-    let saved = s.model.saved(&s.doc).unwrap();
+    let (path, s) = refused_combine(dir.path(), [2, 5, 5], "cut");
     let (tool, combine) = (s.doc.features[1].id, s.doc.features[2].id);
     let length = s.doc.features[1].param_names[0].clone();
-    // The Combine refused: here, for the target listed as its own tool too.
-    let mut doc = (*s.doc).clone();
-    if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(combine).map(|f| &mut f.kind) {
-        tools.push(solidcraft_doc::BodyName("Block".into()));
-    }
-    let path = with_stale_model(dir.path(), "cut.sc", &doc, &saved);
     for (command, params, left) in [
         ("", json!({}), None),
         ("parameters.change", json!({"name": length, "expression": "6 mm"}), Some(150.0)),
@@ -1211,6 +1217,32 @@ fn an_edit_of_a_tool_a_refused_cut_used_up_is_no_edit_of_the_kept_body() {
         assert!((volume(&s, "Block") - 5875.0).abs() < 1e-6, "{command}: {now:?} {said}");
         assert!(left.is_none_or(|left| (volume(&s, "Tool") - left).abs() < 1e-6), "{command}: {now:?} {said}");
         assert_eq!(s.kept_as_saved().len(), 1, "{command}: {said}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// A `Tool` joined to `Block` is in the saved `Block`. With the Join refused now, the `Tool` is left
+/// out; with that Join deleted before the rebuild ended, both are there as rebuilt, not the `Tool`
+/// beside a `Block` that still has it (#35653).
+#[test]
+fn a_refused_join_deleted_before_the_rebuild_ended_leaves_its_tool_there_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, s) = refused_combine(dir.path(), [10, 5, 5], "join");
+    let combine = s.doc.features[2].id;
+    for delete in [false, true] {
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(s.rechecking());
+        if delete {
+            s.execute("timeline.delete", &json!({"feature": combine})).unwrap();
+        }
+        let said = s.settle_recheck(true).join(" ");
+        let now = volumes(&s);
+        assert_eq!(now.len(), 1 + usize::from(delete), "{delete}: {now:?} {said}");
+        let block = if delete { 6000.0 } else { 6125.0 };
+        assert!((volume(&s, "Block") - block).abs() < 1e-6, "{delete}: {now:?} {said}");
+        assert!(!delete || (volume(&s, "Tool") - 125.0).abs() < 1e-6, "{delete}: {now:?} {said}");
+        assert_eq!(s.kept_as_saved().len(), usize::from(!delete), "{delete}: {said}");
     }
     crate::wait_for_kept_designs();
 }
