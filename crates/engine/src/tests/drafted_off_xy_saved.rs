@@ -383,7 +383,7 @@ fn try_neg_pad_beside_rib() {
 #[test]
 fn try_neg_pad_variants() {
     // rib from, rib width, pad's y from and to, its height above the face, the wall
-    for (at, rib, y0, y1, out, wall) in [
+    for (at, rib, y0, y1, out, wall) in <[(f64, f64, f64, f64, f64, f64); 7]>::from([
         (13.0, 1.0, 4.0, 9.0, 1.0, 1.0),
         (20.0, 1.0, 4.0, 9.0, 1.0, 1.0),
         (13.0, 1.0, 4.0, 9.0, 3.0, 1.0),
@@ -391,7 +391,7 @@ fn try_neg_pad_variants() {
         (13.0, 1.0, 4.0, 9.0, 3.0, 0.4),
         (13.0, 2.0, 4.0, 9.0, 3.0, 1.2),
         (13.0, 1.5, 4.0, 9.0, 1.0, 1.0),
-    ] {
+    ]) {
         eprintln!("NEG ==== rib {at} {rib} pad {y0} {y1} {out} wall {wall}");
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":33,"width":28,"height":12,"operation":"new","body_name":"P"}));
