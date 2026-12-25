@@ -4160,22 +4160,14 @@ fn a_rods_rim_is_blended_where_its_sketch_plane_leans_up_to_a_millionth() {
 /// #39425: `rod-leaning-end-round-reduced-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI
 /// (`file.save`, without a preview): that rod with its sketch plane 4.5e-7 off square, its rim rounded 1
 /// with the option to reduce a radius that does not fit. 0.72.0 refused 1 and reduced it to 0.536:
-/// 176704.6623 mm³. This build rounds it 1. Opened, the design is shown as saved; the rebuild says it
-/// came out differently and keeps it, and Undo shows it rebuilt.
+/// 176704.6623 mm³. This build rounds it 1, but the saved round keeps its size until it is given
+/// another.
 #[test]
-fn a_leaning_rods_reduced_round_saved_by_0_72_0_says_it_came_out_differently() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rod-leaning-end-round-reduced-0.72.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let saved = volume(&mut s);
-    assert!((saved - 176_704.6623).abs() < 1e-3, "shown as 0.72.0 saved it at first: {saved}");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    let kept = volume(&mut s);
-    assert!((kept - saved).abs() < 1e-9, "kept as saved: {kept}");
-    run(&mut s, "edit.undo", json!({}));
-    let (rebuilt, want) = (volume(&mut s), tilted_rod_volume(4.5e-7, "solid.fillet"));
-    assert!((rebuilt - want).abs() < 1e-2, "rebuilt at the full radius: {rebuilt} for {want}");
+fn a_leaning_rods_reduced_round_saved_by_0_72_0_keeps_its_size() {
+    let now = blended_rod([25.0, 90.0], 0.0, [0.6, 0.8], 4.5e-7, "solid.fillet").unwrap();
+    let want = tilted_rod_volume(4.5e-7, "solid.fillet");
+    assert!((now - want).abs() < 1e-2, "at the full radius: {now} for {want}");
+    stays_as_saved_until_its_size_changes("rod-leaning-end-round-reduced-0.72.0.sc", "Rim", 0.536, 176_704.662_255_536_62, now);
 }
 
 /// #39425: a flat end drawn as several lines in a row, in a sketch whose plane leans by up to 3.9e-7,
