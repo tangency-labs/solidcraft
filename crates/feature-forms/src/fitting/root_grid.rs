@@ -1,5 +1,6 @@
 //! Common symmetric parameters keep reversed neighboring boundary curves identical.
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_geom::tess::{nurbs_surface, uv};
 
 /// The loosest CAD fit tolerance, mm.
@@ -60,10 +61,15 @@ impl Cage {
                 let limit = Limit::SameParameters(tolerance);
                 // One that cannot be made is no refusal: the roots are then fitted on their own.
                 let mut worst = f64::INFINITY;
-                if !tried.is_empty()
-                    && let Ok(Some(shared)) = fit(&grids, &fine, level, limit, &mut worst, Some(&exact), &tried)
+                let mut shared_at = tried.clone();
+                while !shared_at.is_empty()
+                    && let Ok(Some(shared)) = fit(&grids, &fine, level, limit, &mut worst, Some(&exact), &shared_at)
                 {
-                    return Ok(Some(shared));
+                    let smoother = smoother_with_a_plane(&shared_at, &shared, &grids)?;
+                    if smoother.len() == shared_at.len() {
+                        return Ok(Some(shared));
+                    }
+                    shared_at = smoother;
                 }
                 fit(&grids, &fine, level, limit, &mut last, Some(&exact), &rings)
             });
@@ -98,6 +104,71 @@ impl Cage {
             .map(|fit| Fit { root_basis: None, ..fit })
             .ok_or_else(|| bad(&format!("root surface sampled deviation {last:.6} mm exceeds {tolerance:.6} mm")))
     }
+}
+
+/// The `rings` whose seams kink no more in `shared`, fitted with their tangent planes, than between
+/// the same roots each fitted on its own at the same stations. Where many edges meet, as at a
+/// sphere's pole, the plane holds only at the point itself: just beside it the patches turn away
+/// from each other, further than they do without it.
+fn smoother_with_a_plane(rings: &[StarRing], shared: &Fit, grids: &[Vec<Vec3>]) -> Result<Vec<StarRing>> {
+    let basis = shared.root_basis.as_ref().ok_or_else(|| bad("missing root basis"))?;
+    let parameters = basis.parameters()?;
+    let width = (1_usize << basis.level) + 1;
+    let own = |root: usize| {
+        let grid = grids.get(root).ok_or_else(|| bad("invalid root sample grid"))?;
+        let mut samples = Vec::with_capacity(basis.indices.len() * basis.indices.len());
+        for &i in &basis.indices {
+            for &j in &basis.indices {
+                samples.push(*grid.get(i * width + j).ok_or_else(|| bad("invalid root sample grid"))?);
+            }
+        }
+        fit_grid_parameters(&samples, &parameters, &NO_CORNER_TANGENTS)
+    };
+    let first = parameters.get(1).copied().ok_or_else(|| bad("root interpolation requires stations"))?;
+    let mut kept = Vec::with_capacity(rings.len());
+    for ring in rings {
+        let with = ring.iter().map(|&(root, _)| shared.patches.get(root).ok_or_else(|| bad("invalid root patch"))).collect::<Result<Vec<_>>>()?;
+        let without = ring.iter().map(|&(root, _)| own(root)).collect::<Result<Vec<_>>>()?;
+        if ring_kink(ring, &with, first)? <= ring_kink(ring, &without.iter().collect::<Vec<_>>(), first)? + KINK_NOISE {
+            kept.push(ring.clone());
+        }
+    }
+    Ok(kept)
+}
+
+/// A difference between two kinks that is no difference, radians.
+const KINK_NOISE: f64 = 1e-6;
+
+/// The widest angle between neighbours of `patches`, those of `ring` in its order, along the half
+/// of each seam at the star point: closely up to the `first` station, where the widest one is.
+fn ring_kink(ring: &[StarRingCorner], patches: &[&NurbsSurface], first: f64) -> Result<f64> {
+    let normal = |patch: &NurbsSurface, uv: [f64; 2]| {
+        let (_, du, dv) = patch.derivs(uv).ok_or_else(|| bad("invalid root patch"))?;
+        Ok::<_, super::super::SubdivisionError>(du.cross(dv))
+    };
+    let along: Vec<_> = (0..=16).map(|k| first * f64::from(k) / 16.0).chain((1..=8).map(|k| first + (0.5 - first) * f64::from(k) / 8.0)).collect();
+    let mut widest = 0.0_f64;
+    let next = ring.iter().zip(patches).cycle().skip(1);
+    for ((&(_, corner), patch), (&(_, next_corner), next_patch)) in ring.iter().zip(patches).zip(next) {
+        for &t in &along {
+            // The edge to this root's previous corner is the one to the following root's next corner.
+            let a = match corner {
+                0 => [0.0, t],
+                1 => [1.0 - t, 0.0],
+                2 => [1.0, 1.0 - t],
+                _ => [t, 1.0],
+            };
+            let b = match next_corner {
+                0 => [t, 0.0],
+                1 => [1.0, t],
+                2 => [1.0 - t, 1.0],
+                _ => [0.0, 1.0 - t],
+            };
+            let (a, b) = (normal(patch, a)?, normal(next_patch, b)?);
+            widest = widest.max(a.cross(b).length().det_atan2(a.dot(b)));
+        }
+    }
+    Ok(widest)
 }
 
 pub(crate) fn fit(
