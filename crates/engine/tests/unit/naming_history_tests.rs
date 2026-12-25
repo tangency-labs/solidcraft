@@ -1600,6 +1600,13 @@ fn a_round_saved_on_a_whole_closed_edge_builds_again_where_a_seam_split_it() {
 /// arc's name without a number: that name must find the long piece alone.
 #[test]
 fn a_round_saved_on_an_arc_stays_off_the_stretch_an_earlier_round_added() {
+    // With both pieces taken, a round of 1 was too long and one of 2 was refused.
+    for radius in [1, 2] {
+        arc_round_stays_off_the_added_stretch(radius);
+    }
+}
+
+fn arc_round_stays_off_the_added_stretch(radius: i32) {
     let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-40, -4], "p1": [40, 4]}));
@@ -1610,14 +1617,15 @@ fn a_round_saved_on_an_arc_stays_off_the_stretch_an_earlier_round_added() {
     // On the arc of radius `r` about (-5, 0), left of its centre, at height z.
     let on_arc = |r: f64, y: f64, z: f64| [-5.0 - (r * r - y * y).sqrt(), y, z];
     // Without the chain, a round takes the picked piece alone.
-    run(&mut s, "solid.fillet", json!({"edges": [on_arc(7.0, 5.5, 0.0)], "radius": 1, "tangent_chain": false, "name": "Last"}));
+    run(&mut s, "solid.fillet", json!({"edges": [on_arc(7.0, 5.5, 0.0)], "radius": radius, "tangent_chain": false, "name": "Last"}));
     assert_eq!(error(&s, "Last"), None);
     let last = id(&s, "Last");
     let numbered = s.doc.feature(last).unwrap().edge_names[0].clone();
     let (whole, number) = numbered.rsplit_once('~').expect("the arc is in two numbered pieces");
     assert!(number.bytes().all(|b| b.is_ascii_digit()), "{numbered}");
-    // 0.1 inside the wall and 0.1 above the bottom face: a round of 1 leaves that point out (it is
-    // 0.9 * sqrt(2) = 1.27 from the ball's centre), a sharp edge holds it.
+    // 0.1 inside the wall and 0.1 above the bottom face: a round leaves that point out (it is
+    // 0.9 * sqrt(2) = 1.27 from the centre of a ball of 1, 1.9 * sqrt(2) = 2.69 from that of a
+    // ball of 2), a sharp edge holds it.
     let (short, long) = (on_arc(6.9, 3.3, 0.1), on_arc(6.9, 5.5, 0.1));
     assert!(solid_at(&s, short) && !solid_at(&s, long), "picked by its number, the long piece alone is rounded");
     let picked = volume_of(&s, "Bar");
@@ -1627,11 +1635,11 @@ fn a_round_saved_on_an_arc_stays_off_the_stretch_an_earlier_round_added() {
     let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
     cold.model.no_cache = true;
     cold.refresh();
-    assert_eq!(error(&cold, "Last"), None);
+    assert_eq!(error(&cold, "Last"), None, "radius {radius}");
     assert!(!solid_at(&cold, long), "the saved arc is rounded");
     assert!(solid_at(&cold, short), "the stretch the bar's round added stays sharp");
     let opened = volume_of(&cold, "Bar");
-    assert!((opened - picked).abs() < 1e-6 * picked, "as picked: {picked} vs {opened}");
+    assert!((opened - picked).abs() < 1e-6 * picked, "radius {radius}, as picked: {picked} vs {opened}");
 }
 
 /// A shell opened by a point pick on a bar's end face keeps opening that face when a parameter
