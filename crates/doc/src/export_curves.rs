@@ -172,3 +172,53 @@ fn through(points: &[Vec3]) -> Result<(Vec<WireCurve>, f64)> {
     }
     Ok((curves, off))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_geom::vec_geom::Vec3Geom as _;
+    use solidcraft_sketch::{LinkKind, LinkSource, Sketch, find_profiles, solve};
+
+    fn solved(mut sketch: Sketch) -> SolvedSketch {
+        let report = solve(&mut sketch);
+        let profiles = find_profiles(&sketch);
+        let plane = cad_values::Plane::XY;
+        SolvedSketch { feature: 1, name: "Rim".into(), plane, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
+    }
+
+    /// A linked curve known by its points alone is a spline through every one of them, broken at
+    /// its corner, and what is said of it bounds how far the spline is from the straight pieces.
+    /// Two points are a line, which is exact, and a point is no curve.
+    #[test]
+    fn a_curve_known_by_its_points_is_a_spline_through_them() {
+        let v = Vec3::new;
+        // An arch of radius 10 in steps of 10°, then straight down from its end.
+        let step = std::f64::consts::PI / 18.0;
+        let mut arch: Vec<Vec3> = (0..=18).map(|i| v(10.0 * (step * f64::from(i)).cos(), 0.0, 10.0 * (step * f64::from(i)).sin())).collect();
+        arch.push(v(0.0, 0.0, -10.0));
+        let mut sketch = Sketch::new();
+        let wires = [arch.clone(), vec![v(0.0, 0.0, 0.0), v(3.0, 4.0, 0.0)], vec![v(1.0, 1.0, 1.0)]];
+        sketch.add_link_with_wires(LinkKind::Include, LinkSource::Origin, &[], &wires).unwrap();
+        let ids: Vec<String> = sketch.wires.iter().map(|w| w.id.clone()).collect();
+        let SketchCurveSet { set, fitted } = sketch_curve_set(&solved(sketch)).unwrap();
+        assert_eq!(set.name, "Rim");
+        let [spline, down, line] = &set.curves[..] else { panic!("{set:?}") };
+        assert_eq!([&spline.name, &down.name, &line.name], [&ids[0], &ids[0], &ids[1]]);
+        assert_eq!(line.curve, RecordCurve::Line { start: [0.0; 3], end: [3.0, 4.0, 0.0] });
+        assert_eq!(down.curve, RecordCurve::Line { start: arch[18].into(), end: [0.0, 0.0, -10.0] });
+        let RecordCurve::Spline { knots, points } = &spline.curve else { panic!("{spline:?}") };
+        assert_eq!(knots.len(), points.len() + 4);
+        let at = |t: f64| solidcraft_kernel::curves::curve_point(&spline.curve, t).unwrap();
+        let [t0, t1] = spline.interval;
+        let samples: Vec<Vec3> = (0..=2000).map(|i| at(t0 + (t1 - t0) * f64::from(i) / 2000.0)).collect();
+        for p in &arch[..19] {
+            assert!(samples.iter().any(|q| q.dist(*p) < 0.02), "{p:?}");
+        }
+        let [FittedCurve { curve, off }] = &fitted[..] else { panic!("{fitted:?}") };
+        assert_eq!(curve, &ids[0]);
+        // The arc rises 10 (1 - cos 5°) = 0.038 mm over a chord of 10°.
+        let gap = |q: &Vec3| arch[..19].windows(2).map(|c| q.dist_to_segment(c[0], c[1])).fold(f64::INFINITY, f64::min);
+        let farthest = samples.iter().map(gap).fold(0.0, f64::max);
+        assert!(farthest > 0.03 && farthest <= *off && *off < 0.1, "{farthest} {off}");
+    }
+}

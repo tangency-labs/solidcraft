@@ -226,7 +226,7 @@ mod tests {
             })
             .collect();
         let turn = 30.0_f64.to_radians();
-        assert_eq!(smooth_runs(&arc, turn), [arc.clone()]);
+        assert_eq!(smooth_runs(&arc, turn), std::slice::from_ref(&arc));
         let corner = arc.last().copied().unwrap();
         let end = corner + Vec3::Z * 5.0;
         let mut bent = arc.clone();

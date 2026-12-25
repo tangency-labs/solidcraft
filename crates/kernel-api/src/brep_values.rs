@@ -1,7 +1,7 @@
 //! Plain reads and builds of record values that need no kernel: the record curve a sketch
-//! segment, ellipse or control point spline is on its plane, the edges a face uses, and the analytic surface a face lies on with
-//! its outward side ([`Surf`]), and the heap bytes a record curve holds
-//! ([`record_curve_heap_bytes`]). Every kernel's adapter and the features
+//! segment, ellipse or control point spline is on its plane, the edges a face uses, and the
+//! analytic surface a face lies on with its outward side ([`Surf`]), and the heap bytes a record
+//! curve holds ([`record_curve_heap_bytes`]). Every kernel's adapter and the features
 //! that build faces themselves share them.
 
 use solidcore_record::brep::{self, Brep, Frame, Loop, Shell, Surface};
@@ -69,9 +69,9 @@ pub fn sketch_record_ellipse(plane: &Plane, center: Vec2, major: Vec2, minor: f6
 }
 
 /// A control point spline drawn on `plane` as the record curve that is it, on its domain: its
-/// degree, its full `knots`, a weight for each point and its control points. All weights alike make a plain
-/// B-spline. `None` where the counts do not fit, a weight is not positive or a number is not
-/// finite.
+/// degree, its full `knots`, a weight for each point and its control points. All weights alike
+/// make a plain B-spline. `None` where the counts do not fit, a weight is not positive or a number
+/// is not finite.
 pub fn sketch_record_spline(plane: &Plane, degree: usize, knots: &[f64], weights: &[f64], points: &[Vec2]) -> Option<(brep::Curve, [f64; 2])> {
     let n = points.len();
     let counts = degree >= 1 && n > degree && weights.len() == n && Some(knots.len()) == n.checked_add(degree)?.checked_add(1);
@@ -177,5 +177,28 @@ mod tests {
         let frame = brep::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] };
         assert_eq!(sketch_record_curve(&plane, &arc), Some((brep::Curve::Circle { frame, radius: 2.0 }, [-0.5, 0.5])));
         assert_eq!(sketch_record_curve(&plane, &Seg2::Line { a: Vec2::new(f64::NAN, 0.0), b: Vec2::new(1.0, 0.0) }), None);
+    }
+
+    /// An ellipse and a control point spline of a sketch are the record curves they are on its plane
+    /// (here YZ-like: x along world Y, y along world Z), weights carried where they differ.
+    #[test]
+    fn sketch_ellipses_and_splines_become_their_record_curves() {
+        let plane = Plane { origin: Vec3::new(5.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let v = Vec2::new;
+        let frame = brep::Frame { origin: [5.0, 1.0, 2.0], x_axis: [0.0, 0.0, 1.0], y_axis: [0.0, -1.0, 0.0] };
+        let ellipse = sketch_record_ellipse(&plane, v(1.0, 2.0), v(1.0, 8.0), 3.0);
+        assert_eq!(ellipse, Some((brep::Curve::Ellipse { frame, radii: [6.0, 3.0] }, [0.0, std::f64::consts::TAU])));
+        assert_eq!(sketch_record_ellipse(&plane, v(1.0, 2.0), v(1.0, 2.0), 3.0), None);
+        assert_eq!(sketch_record_ellipse(&plane, v(1.0, 2.0), v(1.0, 8.0), 0.0), None);
+
+        let (knots, points) = ([0.0, 0.0, 0.0, 2.0, 2.0, 2.0], [v(0.0, 0.0), v(1.0, 2.0), v(3.0, 0.0)]);
+        let flat = brep::Curve::Spline { knots: knots.to_vec(), points: vec![[5.0, 0.0, 0.0], [5.0, 1.0, 2.0], [5.0, 3.0, 0.0]] };
+        assert_eq!(sketch_record_spline(&plane, 2, &knots, &[1.0; 3], &points), Some((flat, [0.0, 2.0])));
+        let homogeneous = vec![[5.0, 0.0, 0.0, 1.0], [2.5, 0.5, 1.0, 0.5], [5.0, 3.0, 0.0, 1.0]];
+        let weighted = brep::Curve::RationalSpline { knots: knots.to_vec(), homogeneous };
+        assert_eq!(sketch_record_spline(&plane, 2, &knots, &[1.0, 0.5, 1.0], &points), Some((weighted, [0.0, 2.0])));
+        for (degree, weights) in [(3, vec![1.0; 3]), (2, vec![1.0; 2]), (2, vec![1.0, 0.0, 1.0]), (usize::MAX, vec![1.0; 3])] {
+            assert_eq!(sketch_record_spline(&plane, degree, &knots, &weights, &points), None, "{degree} {weights:?}");
+        }
     }
 }

@@ -2066,12 +2066,12 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
         };
         return Err(IoError::Invalid(format!("{format} export writes solids and surfaces, and {what}")));
     }
-    let notes = mesh_notes(&meshes, format);
+    let notes = meshes_left_out(&meshes, format);
     Ok((exact, notes))
 }
 
 /// What an exact export (`format`) says of each mesh body it leaves out.
-fn mesh_notes(meshes: &[&solidcraft_doc::ModelBody], format: &str) -> Vec<String> {
+fn meshes_left_out(meshes: &[&solidcraft_doc::ModelBody], format: &str) -> Vec<String> {
     meshes
         .iter()
         .map(|b| format!("{}: skipped: a mesh body is not written to {format}; convert it with Convert Mesh to include it", b.name))
@@ -2085,7 +2085,7 @@ fn exact_beside<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str, curves:
         return exact_bodies(sel, format);
     }
     let (meshes, exact): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) = sel.iter().copied().partition(|b| b.body.is_mesh());
-    let notes = mesh_notes(&meshes, format);
+    let notes = meshes_left_out(&meshes, format);
     Ok((exact, notes))
 }
 

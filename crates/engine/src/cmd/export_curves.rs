@@ -172,12 +172,16 @@ impl Request {
         }
     }
 
-    /// The occurrence paths the bodies given by name are placed at; `None` when none was given.
+    /// The occurrence paths the bodies given by name are placed at; `None` when none was given, or
+    /// every one, which is the whole design as well.
     fn beside_paths(&self, s: &Session) -> Option<BTreeSet<Vec<u64>>> {
         if self.beside.is_empty() {
             return None;
         }
         let frames = s.placed_document().body_frames_with_source(&s.model.state());
+        if frames.iter().all(|(world, ..)| self.beside.contains(world)) {
+            return None;
+        }
         Some(frames.into_iter().filter(|(world, ..)| self.beside.contains(world)).map(|(_, _, _, path, _)| path).collect())
     }
 }

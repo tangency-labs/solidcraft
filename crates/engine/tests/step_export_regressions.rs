@@ -1,5 +1,6 @@
 //! STEP export regressions found by round-tripping the robustness designs: a body the app built
 //! must export, and read back as the same solid.
+//! Also what a STEP file holds beside the bodies: the curves of sketches.
 #![cfg(feature = "solidcore")]
 
 use serde_json::{Value, json};
@@ -118,4 +119,314 @@ fn shelled_chamfered_revolve_exports() {
         ]),
     );
     round_trips(&s);
+}
+
+/// A STEP file's entities, read far enough to find the curves of sketches in it: the type and the
+/// parameters of each by id.
+struct StepFile(std::collections::BTreeMap<String, (String, Vec<String>)>);
+
+/// A curve of a set as the file has it.
+#[derive(Debug, PartialEq)]
+struct FileCurve {
+    name: String,
+    /// The entity it is, or the one it is a trimmed part of.
+    kind: String,
+    /// Its length for a line or an arc, in mm.
+    length: f64,
+    /// Its ends, or its control points for a spline.
+    points: Vec<[f64; 3]>,
+}
+
+impl StepFile {
+    fn read(path: &str) -> Self {
+        let text = std::fs::read_to_string(path).unwrap();
+        let data = text.split_once("DATA;").unwrap().1;
+        let entity = |line: &str| {
+            let (id, rest) = line.trim().strip_prefix('#')?.split_once('=')?;
+            let (kind, params) = rest.strip_suffix(')')?.split_once('(')?;
+            Some((format!("#{}", id.trim()), (kind.trim().to_string(), split_params(params))))
+        };
+        StepFile(data.split(";\n").filter_map(entity).collect())
+    }
+
+    fn of_kind(&self, kind: &str) -> Vec<&Vec<String>> {
+        self.0.values().filter(|(k, _)| k == kind).map(|(_, p)| p).collect()
+    }
+
+    fn params(&self, id: &str) -> &(String, Vec<String>) {
+        self.0.get(id).unwrap_or_else(|| panic!("no entity {id}"))
+    }
+
+    fn point(&self, id: &str) -> [f64; 3] {
+        let (kind, p) = self.params(id);
+        assert_eq!(kind, "CARTESIAN_POINT");
+        let xyz: Vec<f64> = list(&p[1]).iter().map(|x| x.parse().unwrap()).collect();
+        [xyz[0], xyz[1], xyz[2]]
+    }
+
+    /// The origin of an `AXIS2_PLACEMENT_3D`.
+    fn origin(&self, id: &str) -> [f64; 3] {
+        self.point(&self.params(id).1[1])
+    }
+
+    fn curve(&self, id: &str) -> FileCurve {
+        let (kind, p) = self.params(id);
+        let name = p[0].trim_matches('\'').to_string();
+        if kind != "TRIMMED_CURVE" {
+            let points = if kind.starts_with("B_SPLINE") { list(&p[2]).iter().map(|q| self.point(q)).collect() } else { Vec::new() };
+            return FileCurve { name, kind: kind.clone(), length: f64::NAN, points };
+        }
+        let trim = |p: &str| {
+            let [at, angle] = &list(p)[..] else { panic!("{p}") };
+            (self.point(at), angle.strip_prefix("PARAMETER_VALUE(").unwrap().trim_end_matches(')').parse::<f64>().unwrap())
+        };
+        let ((a, t0), (b, t1)) = (trim(&p[2]), trim(&p[3]));
+        let (basis, q) = self.params(&p[1]);
+        let length = match basis.as_str() {
+            "LINE" => t1 - t0,
+            "CIRCLE" => (t1 - t0).rem_euclid(std::f64::consts::TAU) * q[2].parse::<f64>().unwrap(),
+            other => panic!("{other}"),
+        };
+        FileCurve { name, kind: basis.clone(), length, points: vec![a, b] }
+    }
+
+    /// The curve sets by name, with their curves.
+    fn sets(&self) -> Vec<(String, Vec<FileCurve>)> {
+        let set = |p: &Vec<String>| (p[0].trim_matches('\'').to_string(), list(&p[1]).iter().map(|id| self.curve(id)).collect());
+        self.of_kind("GEOMETRIC_CURVE_SET").into_iter().map(set).collect()
+    }
+}
+
+/// The items of a list in parentheses.
+fn list(p: &str) -> Vec<String> {
+    split_params(p.strip_prefix('(').unwrap().strip_suffix(')').unwrap())
+}
+
+/// Parameters at the commas outside parentheses and strings.
+fn split_params(p: &str) -> Vec<String> {
+    let (mut out, mut depth, mut quoted) = (vec![String::new()], 0, false);
+    for c in p.chars().filter(|c| *c != '\n') {
+        quoted ^= c == '\'';
+        depth += i32::from(!quoted && c == '(') - i32::from(!quoted && c == ')');
+        if c == ',' && depth == 0 && !quoted { out.push(String::new()) } else { out.last_mut().unwrap().push(c) }
+    }
+    out
+}
+
+/// The five control points of [`rim_line`]'s spline.
+const RIM_CONTROL: [[f64; 3]; 5] = [[0.0, 0.0, 0.0], [10.0, 5.0, 2.0], [20.0, -5.0, 4.0], [30.0, 5.0, 6.0], [40.0, 0.0, 8.0]];
+
+/// The 3D sketch `name` of #40200: a line of 30 mm, an arc of ⌀20 over 90° in a plane that is no
+/// main plane, and a control point spline with five points.
+fn rim_line(s: &mut Session, name: &str) {
+    let (h, r) = (std::f64::consts::FRAC_1_SQRT_2, 10.0);
+    let through = [50.0 + 0.6 * r * h, r * h, 0.8 * r * h];
+    run(
+        s,
+        json!([
+            {"command":"sketch.create3d","params":{"name": name}},
+            {"command":"sketch.line3d","params":{"points":[[1,2,3],[11,22,23]]}},
+            {"command":"sketch.arc3d","params":{"start":[56,0,8],"through":through,"end":[50,10,0]}},
+            {"command":"sketch.spline3d.control_point","params":{"points": RIM_CONTROL}},
+            {"command":"sketch.finish","params":{}}
+        ]),
+    );
+}
+
+/// The curves of [`rim_line`] in a file, moved by `by` in X.
+fn assert_rim_line(curves: &[FileCurve], by: f64) {
+    let near = |a: &[[f64; 3]], b: &[[f64; 3]]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (0..3).all(|i| (a[i] - b[i] - if i == 0 { by } else { 0.0 }).abs() < 1e-6))
+    };
+    let [line, arc, spline] = curves else { panic!("{curves:?}") };
+    assert_eq!((line.kind.as_str(), arc.kind.as_str(), spline.kind.as_str()), ("LINE", "CIRCLE", "B_SPLINE_CURVE_WITH_KNOTS"));
+    assert!((line.length - 30.0).abs() < 1e-3 && near(&line.points, &[[1.0, 2.0, 3.0], [11.0, 22.0, 23.0]]), "{line:?}");
+    assert!((arc.length - 15.708).abs() < 1e-3, "{arc:?}");
+    let ends = [[56.0, 0.0, 8.0], [50.0, 10.0, 0.0]];
+    assert!(near(&arc.points, &ends) || near(&arc.points, &[ends[1], ends[0]]), "{arc:?}");
+    assert!(near(&spline.points, &RIM_CONTROL), "{spline:?}");
+}
+
+fn export_path(name: &str) -> String {
+    std::env::temp_dir().join(format!("solidcraft-sketch-curves-{}-{name}", std::process::id())).to_string_lossy().into_owned()
+}
+
+/// #40200: a design with a 3D sketch alone exports its curves, one named set with the line, the
+/// arc and the spline as they are, through either command, and the same with the sketch named.
+/// Without `sketch_curves` it is still refused for having no bodies, and no file is written.
+#[test]
+fn a_3d_sketch_exports_its_curves_as_one_named_set() {
+    let mut s = crate::session();
+    rim_line(&mut s, "Rim line");
+    let path = export_path("rim.step");
+    let _ = std::fs::remove_file(&path);
+    for off in [Value::Null, json!(false), json!([])] {
+        for command in ["file.export", "file.export_step"] {
+            let refused = s.execute(command, &json!({"path": path, "sketch_curves": off})).unwrap_err().to_string();
+            assert!(refused.contains("no bodies") && !std::path::Path::new(&path).exists(), "{command} {off}: {refused}");
+        }
+    }
+    let id = s.doc.find_feature("Rim line").unwrap().id;
+    for asked in [json!(true), json!("Rim line"), json!(["Rim line"]), json!([id])] {
+        for command in ["file.export", "file.export_step"] {
+            let reply = s.execute(command, &json!({"path": path, "sketch_curves": asked})).unwrap();
+            assert_eq!(reply["warnings"], json!([]), "{asked}");
+            let sets = StepFile::read(&path).sets();
+            let [(name, curves)] = &sets[..] else { panic!("{sets:?}") };
+            assert_eq!(name, "Rim line");
+            assert_rim_line(curves, 0.0);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// #40200: the curves of a component's sketch are in the component's product, which the assembly
+/// places, so in a component moved by (100, 0, 0) they are 100 mm along X; in a flat file the
+/// points themselves are. A second placement is a second set there, named for its occurrence.
+#[test]
+fn sketch_curves_are_where_the_component_is_placed() {
+    let mut s = crate::session();
+    run(&mut s, json!([{"command":"component.create","params":{"name":"Rim"}}]));
+    rim_line(&mut s, "Rim line");
+    run(
+        &mut s,
+        json!([
+            {"command":"component.activate","params":{"component":"root"}},
+            {"command":"occurrence.move","params":{"occurrence":"Rim:1","translate":[100,0,0],"capture":true}}
+        ]),
+    );
+    let path = export_path("placed.step");
+    s.execute("file.export_step", &json!({"path": path, "sketch_curves": true})).unwrap();
+    let file = StepFile::read(&path);
+    let sets = file.sets();
+    let [(_, curves)] = &sets[..] else { panic!("{sets:?}") };
+    assert_rim_line(curves, 0.0);
+    // The one occurrence's placement: from the product's own origin to 100 mm along X.
+    let [placement] = file.of_kind("ITEM_DEFINED_TRANSFORMATION")[..] else { panic!("one placement") };
+    let (a, b) = (file.origin(&placement[2]), file.origin(&placement[3]));
+    assert_eq!([(b[0] - a[0]).abs(), (b[1] - a[1]).abs(), (b[2] - a[2]).abs()], [100.0, 0.0, 0.0]);
+
+    s.execute("file.export_step", &json!({"path": path, "sketch_curves": true, "structure": "products"})).unwrap();
+    let sets = StepFile::read(&path).sets();
+    let [(name, curves)] = &sets[..] else { panic!("{sets:?}") };
+    assert_eq!(name, "Rim line");
+    assert_rim_line(curves, 100.0);
+
+    run(&mut s, json!([{"command":"occurrence.copy","params":{"component":"Rim","translate":[0,0,0]}}]));
+    s.execute("file.export_step", &json!({"path": path, "sketch_curves": true, "structure": "products"})).unwrap();
+    let sets = StepFile::read(&path).sets();
+    let names: Vec<&str> = sets.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["Rim line", "Rim line (Rim:2)"]);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// #40200: beside a solid the curves are one more thing in the file, the solid keeping its volume;
+/// without the parameter, or with it off, the file is the same to the byte but for its date.
+#[test]
+fn sketch_curves_beside_a_solid_leave_the_solid_as_it_is() {
+    let mut s = crate::session();
+    run(&mut s, json!([{"command":"solid.box","params":{"length":40,"width":30,"height":5,"body_name":"Plate"}}]));
+    let path = export_path("beside.step");
+    let write = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["path"] = json!(path);
+        let reply = s.execute("file.export_step", &p).unwrap();
+        // The header's time stamp is the one line that changes from one export to the next.
+        let text = std::fs::read_to_string(&path).unwrap();
+        (text.lines().filter(|l| !l.starts_with("FILE_NAME(")).collect::<Vec<_>>().join("\n"), reply)
+    };
+    let (before, _) = write(&mut s, json!({}));
+    // On, with no sketch to write: the solid is written, and the reply says so.
+    let (alone, reply) = write(&mut s, json!({"sketch_curves": true}));
+    assert_eq!(alone, before);
+    assert!(reply["warnings"].to_string().contains("no visible sketch has curves"), "{reply}");
+    rim_line(&mut s, "Rim line");
+    assert_eq!(write(&mut s, json!({})).0, before);
+    assert_eq!(write(&mut s, json!({"sketch_curves": false})).0, before);
+
+    write(&mut s, json!({"sketch_curves": true}));
+    let sets = StepFile::read(&path).sets();
+    let [(_, curves)] = &sets[..] else { panic!("{sets:?}") };
+    assert_rim_line(curves, 0.0);
+    let imported = step_import(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(imported.bodies.len(), 1);
+    let volume = measure(&imported.bodies[0].body).unwrap().volume;
+    assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
+    // A hidden sketch is left out unless it is named, and `visible_only` with the solid hidden
+    // leaves the curves alone in the file.
+    run(&mut s, json!([{"command":"browser.visibility","params":{"items":["Plate"],"visible":false}}]));
+    write(&mut s, json!({"sketch_curves": true, "visible_only": true}));
+    let file = StepFile::read(&path);
+    assert_eq!((file.of_kind("MANIFOLD_SOLID_BREP").len(), file.sets().len()), (0, 1));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// #40200: construction curves and points are left out. A sketch with nothing else is a message
+/// and no file; one that does not exist, a feature that is no sketch and a format or a writer that
+/// holds no curves are refused by name.
+#[test]
+fn a_sketch_without_curves_to_export_says_so() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        json!([
+            {"command":"sketch.create","params":{"plane":"XY","name":"Guides"}},
+            {"command":"sketch.line","params":{"points":[[0,0],[40,10]],"construction":true}},
+            {"command":"sketch.point","params":{"point":[5,5]}},
+            {"command":"sketch.finish","params":{}}
+        ]),
+    );
+    let path = export_path("guides.step");
+    let _ = std::fs::remove_file(&path);
+    let mut refused = |p: Value| {
+        let mut p = p;
+        p["path"] = p.get("path").cloned().unwrap_or_else(|| json!(path));
+        let error = s.execute("file.export", &p).unwrap_err().to_string();
+        assert!(!std::path::Path::new(p["path"].as_str().unwrap()).exists(), "{p}: a file was written");
+        error
+    };
+    for asked in [json!(true), json!(["Guides"])] {
+        let error = refused(json!({"sketch_curves": asked}));
+        assert!(error.contains("Guides") && error.contains("no curves to export"), "{asked}: {error}");
+    }
+    assert!(refused(json!({"sketch_curves": ["Rim"]})).contains("Rim"));
+    assert!(refused(json!({"sketch_curves": 5})).contains("`sketch_curves` must be"));
+    assert!(refused(json!({"sketch_curves": true, "writer": "cadmpeg"})).contains("cadmpeg"));
+    assert!(refused(json!({"sketch_curves": true, "path": export_path("guides.stl")})).contains("`sketch_curves` is for STEP"));
+}
+
+/// Planar curves are exact too (#40200): a rectangle with a round hole, an ellipse and a fit point
+/// spline on a sketch plane are lines, circles, an ellipse and one spline, the ellipse and the
+/// circle whole, while the construction line beside them is left out.
+#[test]
+fn planar_sketch_curves_export_as_what_they_are() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        json!([
+            {"command":"sketch.create","params":{"plane":"XZ","name":"Outline"}},
+            {"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[30,20]}},
+            {"command":"sketch.circle.center","params":{"center":[10,10],"radius":4}},
+            {"command":"sketch.ellipse","params":{"center":[60,10],"major":[70,10],"minor_radius":4}},
+            {"command":"sketch.spline.fit_point","params":{"points":[[0,40],[20,48],[40,40],[60,50]]}},
+            {"command":"sketch.line","params":{"points":[[0,0],[100,50]],"construction":true}},
+            {"command":"sketch.finish","params":{}}
+        ]),
+    );
+    let path = export_path("outline.step");
+    let reply = s.execute("file.export_step", &json!({"path": path, "sketch_curves": ["Outline"]})).unwrap();
+    assert_eq!(reply["warnings"], json!([]));
+    let sets = StepFile::read(&path).sets();
+    let [(_, curves)] = &sets[..] else { panic!("{sets:?}") };
+    let mut kinds: Vec<&str> = curves.iter().map(|c| c.kind.as_str()).collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["B_SPLINE_CURVE_WITH_KNOTS", "CIRCLE", "ELLIPSE", "LINE", "LINE", "LINE", "LINE"]);
+    let lines: f64 = curves.iter().filter(|c| c.kind == "LINE").map(|c| c.length).sum();
+    assert!((lines - 100.0).abs() < 1e-9, "{lines}");
+    // On XZ: nothing leaves the plane, and the spline ends on its first and last points.
+    let spline = curves.iter().find(|c| c.kind.starts_with("B_SPLINE")).unwrap();
+    assert!(curves.iter().flat_map(|c| &c.points).all(|p| p[1].abs() < 1e-9), "{curves:?}");
+    let ends = [spline.points.first().unwrap(), spline.points.last().unwrap()];
+    assert!(ends[0][0].abs() < 1e-9 && (ends[1][0] - 60.0).abs() < 1e-9, "{ends:?}");
+    let _ = std::fs::remove_file(&path);
 }
