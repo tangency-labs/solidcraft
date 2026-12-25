@@ -1,7 +1,7 @@
 //! Exact face attachments. Explicit linked updates may recover a face on the same surface at
 //! its stored pick; ordinary evaluation never uses a proximity fallback.
 use crate::config::ConfigFaceTarget;
-use crate::{DocError, Document, EmbossFace, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
+use crate::{DocError, Document, EmbossFace, Feature, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,12 @@ pub struct FaceAnchor {
     /// drawn; a new anchor never has it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moved_frame: bool,
+    /// On a sheet metal panel past a bend, where that bend lay in the flat pattern when `coordinates` and
+    /// `x_axis` were taken: the sketch keeps its place from the bend (#39066). An anchor of a
+    /// design saved without it keeps its place from the flat pattern's origin until the design is
+    /// next edited ([`Document::with_sheet_holds`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::BendHold>,
 }
 
 /// A face of the rebuilt body behind a body kept as it was saved ([`Document::kept_faces`]).
@@ -51,6 +57,25 @@ pub struct KeptFace {
     /// from it, so what is on the face follows it to where an edit has put it since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<Plane>,
+}
+
+/// What holds each sketch an older design keeps on a sheet metal panel to the panel's bend, by the
+/// sketch's feature, with the attachment it was worked out for ([`Document::find_sheet_holds`]).
+/// Kept with the open design and never saved: a sketch that is rolled back or suppressed when the
+/// design is first edited is not in the model any more, and is held all the same.
+#[derive(Clone, Debug, Default)]
+pub struct SheetHolds(std::collections::BTreeMap<u64, (FaceAnchor, crate::BendHold)>);
+
+impl SheetHolds {
+    fn knows(&self, feature: u64, anchor: &FaceAnchor) -> bool {
+        self.0.get(&feature).is_some_and(|(known, _)| known == anchor)
+    }
+}
+
+/// The plane and attachment of a sketch on a face that saves nothing of a bend.
+fn unheld(feature: &Feature) -> Option<(&PlaneRef, &FaceAnchor)> {
+    let FeatureKind::Sketch { plane, .. } = &feature.kind else { return None };
+    plane_face_anchor(plane).filter(|anchor| anchor.held.is_none()).map(|anchor| (plane, anchor))
 }
 
 impl FaceAnchor {
@@ -112,6 +137,7 @@ impl FaceAnchor {
             || self.coordinates.iter().any(|value| !value.is_finite() || value.abs() > 1e9)
             || self.x_axis.iter().any(|value| !value.is_finite())
             || (self.x_axis[0].det_hypot(self.x_axis[1]) - 1.).abs() > 1e-6
+            || self.held.as_ref().is_some_and(|held| !held.is_valid())
         {
             return Err(DocError::Invalid("invalid exact face attachment".into()));
         }
@@ -626,6 +652,11 @@ impl Document {
                 // moves with the source. Keep the sketch where it was when the face stays in its plane.
                 let old_doc = doc.filter(|_| pick(&anchor.target).is_some()).map(|doc| before_doc.unwrap_or(doc));
                 let old = old_doc.and_then(|old_doc| old_doc.anchor_canonical_plane(anchor, component, before));
+                // Its place as it is now, on a sheet metal panel its bend carried.
+                let mut placed = anchor.clone();
+                if let Some(old_doc) = old_doc {
+                    old_doc.settle_anchor(&mut placed, before);
+                }
                 let point = old_doc.and_then(|old_doc| {
                     before.bodies.iter().find(|b| b.definition_name() == anchor.target.body).and_then(|body| {
                         anchor
@@ -676,13 +707,14 @@ impl Document {
                     if crate::config::same_oriented_plane(&new, &old, scale) {
                         // Same plane: carry the point and axis through world space with the
                         // planes' own maps, so no geometry is computed here.
-                        let origin = old.to_world(cad_values::Vec2::new(anchor.coordinates[0], anchor.coordinates[1]));
-                        let x = old.dir_to_world(cad_values::Vec2::new(anchor.x_axis[0], anchor.x_axis[1]));
+                        let origin = old.to_world(cad_values::Vec2::new(placed.coordinates[0], placed.coordinates[1]));
+                        let x = old.dir_to_world(cad_values::Vec2::new(placed.x_axis[0], placed.x_axis[1]));
                         let at = new.to_local(origin);
                         let along = new.to_local(new.origin + x);
                         anchor.coordinates = [at.x, at.y];
                         anchor.x_axis = [along.x, along.y];
                         anchor.old_kernel_frame = false;
+                        anchor.held = doc.and_then(|doc| doc.anchor_hold(&today, after())).filter(|held| !held.is_flat_origin());
                         carried = true;
                     }
                 }
@@ -830,6 +862,9 @@ impl Document {
                 .body(old_body)
                 .ok_or_else(|| DocError::Unknown(format!("face `{}` on `{old_body}` no longer exists", old_anchor.target.name)))?;
             source_doc.configuration_face_indices(old_body_state, &old_anchor.target)?;
+            let mut old_anchor = old_anchor.clone();
+            source_doc.settle_anchor(&mut old_anchor, before_source);
+            let old_anchor = &old_anchor;
             let old_plane = source_doc
                 .anchor_canonical_plane(old_anchor, source_feature.component, before_source)
                 .ok_or_else(|| DocError::Invalid(format!("cannot compute source plane for `{}`", old_anchor.target.name)))?;
@@ -859,6 +894,7 @@ impl Document {
             let along = new_plane.to_local(new_plane.origin + x);
             anchor.coordinates = [at.x, at.y];
             anchor.x_axis = [along.x, along.y];
+            anchor.held = snapshot.anchor_hold(anchor, before_cloned).filter(|held| !held.is_flat_origin());
             anchor.validate()?;
             rebound_face_name = Some(new_face_name);
             rebound = true;
@@ -1108,6 +1144,7 @@ impl Document {
             x_axis: [1., 0.],
             old_kernel_frame: false,
             moved_frame: false,
+            held: None,
         };
         let canonical = map_plane(&anchor.source_to_author(self, author, body)?, &source)?;
         if picked.normal().dot(canonical.normal()) < 1. - 1e-7 || (picked.origin - canonical.origin).dot(canonical.normal()).abs() > 1e-7 {
@@ -1303,6 +1340,95 @@ impl Document {
         self.anchor_frame(anchor, author, body, first, &plane).ok()
     }
 
+    /// The anchor's coordinates and x direction in its face's plane as `state` has it: as saved, or
+    /// on a sheet metal panel as far from the panel's bend as they were ([`FaceAnchor::held`]).
+    fn anchor_place(anchor: &FaceAnchor, state: &ModelState, body: &ModelBody, first: usize) -> ([f64; 2], [f64; 2]) {
+        match anchor.held.and_then(|held| Some((held, crate::sheet_bend_hold::hold_of(state, body, first)?))) {
+            Some((held, now)) => held.carried(&now, anchor.coordinates, anchor.x_axis),
+            None => (anchor.coordinates, anchor.x_axis),
+        }
+    }
+
+    /// The anchor's face as `state` has it, and where that face's panel is held there.
+    fn anchor_hold(&self, anchor: &FaceAnchor, state: &ModelState) -> Option<crate::BendHold> {
+        let body = self.anchored_body(state, &anchor.target)?;
+        let (indices, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
+        crate::sheet_bend_hold::hold_of(state, body, *indices.first()?)
+    }
+
+    /// The anchor measured from its face as `state` has it: its place there, and what holds it there.
+    fn settle_anchor(&self, anchor: &mut FaceAnchor, state: &ModelState) {
+        let Some(held) = anchor.held else { return };
+        let Some(now) = self.anchor_hold(anchor, state) else { return };
+        (anchor.coordinates, anchor.x_axis) = held.carried(&now, anchor.coordinates, anchor.x_axis);
+        anchor.held = Some(now);
+    }
+
+    /// Hold `anchor`, just captured on face `index` of `body` in `state`, to the bend of its sheet
+    /// metal panel. An anchor on any other face is left as it is.
+    pub fn hold_to_bend(anchor: &mut FaceAnchor, state: &ModelState, body: &ModelBody, index: usize) {
+        anchor.held = crate::sheet_bend_hold::hold_of(state, body, index).filter(|held| !held.is_flat_origin());
+    }
+
+    /// Work out for each sketch an older design keeps on a sheet metal panel what holds it to the
+    /// panel's bend, as `model` was last evaluated, and add it to `holds` (#39066). A sketch `model`
+    /// has elsewhere than its attachment puts it (an undo brought the attachment back) is left out.
+    pub fn find_sheet_holds(&self, model: &Model, holds: &mut SheetHolds) {
+        if model.state().surface_sheets.is_empty() {
+            return;
+        }
+        // The sketches as they were evaluated: the marker or a suppression may have been set since.
+        let mut active: Option<Document> = None;
+        for feature in &self.features {
+            let Some((plane, anchor)) = unheld(feature).filter(|(_, anchor)| !holds.knows(feature.id, anchor)) else { continue };
+            let Some(was) = model.result(feature.id).and_then(|result| result.state.sketch(feature.id)).map(|sketch| sketch.plane) else { continue };
+            let state = model.state_before(feature.id);
+            if !state.surface_sheets.iter().any(|sheet| sheet.body == anchor.target.body) {
+                continue;
+            }
+            let doc = active.get_or_insert_with(|| {
+                let mut doc = self.clone();
+                doc.marker = None;
+                doc.features.iter_mut().for_each(|f| f.suppressed = false);
+                doc
+            });
+            let Some(held) = doc.anchor_hold(anchor, &state) else { continue };
+            let Ok(now) = crate::state_in_face_anchor_frame(doc, &state, anchor, feature.component)
+                .and_then(|framed| doc.resolve_attached_plane(&doc.evaluation_values(), plane, feature.component, &state, &framed))
+            else {
+                continue;
+            };
+            // Along the plane only: the edit may be the one that sets its offset from the face.
+            let slid = cad_geom::vec_geom::line_point_distance(was.origin, was.normal(), now.origin);
+            if slid <= 1e-6 && now.x.dist(was.x) <= 1e-9 && now.y.dist(was.y) <= 1e-9 {
+                holds.0.insert(feature.id, (anchor.clone(), held));
+            }
+        }
+    }
+
+    /// The design with each sketch of `holds` still attached as it was then held to its bend: from
+    /// this edit on it stays there. `None` when there is none.
+    pub fn with_sheet_holds(&self, holds: &SheetHolds) -> Option<Document> {
+        let held = |f: &Feature| {
+            let (known, held) = holds.0.get(&f.id)?;
+            unheld(f).filter(|(_, anchor)| *anchor == known && !held.is_flat_origin()).map(|_| *held)
+        };
+        let found: Vec<_> = self.features.iter().filter_map(|f| Some((f.id, held(f)?))).collect();
+        if found.is_empty() {
+            return None;
+        }
+        let mut next = self.clone();
+        for (id, held) in found {
+            let FeatureKind::Sketch { plane, .. } = &mut next.feature_mut(id)?.kind else { return None };
+            let mut anchors = Vec::new();
+            collect_plane_anchors_mut(plane, 0, &mut anchors);
+            for (_, anchor) in anchors.into_iter().take(1) {
+                anchor.held = Some(held);
+            }
+        }
+        Some(next)
+    }
+
     /// The face plane `plane` of the anchor's face `first` in the author's frame, in the frame its
     /// coordinates were saved in ([`FaceAnchor::old_kernel_frame`]).
     fn anchor_frame(&self, anchor: &FaceAnchor, author: u64, body: &ModelBody, first: usize, plane: &Plane) -> Result<Plane> {
@@ -1410,8 +1536,9 @@ impl Document {
             }
         }
         let canonical = self.anchor_frame(anchor, author, body, first, &plane)?;
-        let origin = canonical.origin + canonical.x * anchor.coordinates[0] + canonical.y * anchor.coordinates[1];
-        let x = canonical.x * anchor.x_axis[0] + canonical.y * anchor.x_axis[1];
+        let (at, along) = Self::anchor_place(anchor, state, body, first);
+        let origin = canonical.origin + canonical.x * at[0] + canonical.y * at[1];
+        let x = canonical.x * along[0] + canonical.y * along[1];
         let plane =
             Plane::new(origin, x, canonical.normal().cross(x)).ok_or_else(|| DocError::Invalid("attached sketch basis is degenerate".into()))?;
         Ok((plane, note))
@@ -1573,13 +1700,14 @@ impl Document {
 
 pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
     let fields = value.as_object().ok_or_else(|| DocError::Invalid("face anchor must be an object".into()))?;
-    if !(6..=9).contains(&fields.len())
+    if !(6..=10).contains(&fields.len())
         || fields.keys().any(|key| {
-            !["target", "component", "path", "author_path", "placement", "coordinates", "x_axis", "old_kernel_frame", "moved_frame"]
+            !["target", "component", "path", "author_path", "placement", "coordinates", "x_axis", "old_kernel_frame", "moved_frame", "held"]
                 .contains(&key.as_str())
         })
         || fields.get("old_kernel_frame").is_some_and(|flag| !flag.is_boolean())
         || fields.get("moved_frame").is_some_and(|moved| !moved.is_boolean())
+        || fields.get("held").is_some_and(|held| !serde_json::from_value::<crate::BendHold>(held.clone()).is_ok_and(|held| held.is_valid()))
     {
         return Err(DocError::Invalid("unknown or missing face anchor fields".into()));
     }

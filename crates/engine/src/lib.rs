@@ -1795,6 +1795,12 @@ pub struct Session {
     edit_source_sketch: Option<u64>,
     prepared_edit_source: Option<(String, SketchFinishEvent)>,
     edit_entry_depth: u32,
+    /// Whether a command that edits the design is running, not one that brings a design back as it
+    /// was (undo, redo, a checkpoint, Cancel), moves the timeline marker or opens one ([`Session::hold_sheet_sketches`]).
+    editing: bool,
+    /// What holds the sketches of an older design to their sheet metal bends, worked out while the
+    /// model has them and written by the first edit ([`Session::hold_sheet_sketches`]).
+    sheet_holds: solidcraft_doc::face_anchor::SheetHolds,
     edit_start_sequence: u64,
     prepared_edit_intent: Option<String>,
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
@@ -3142,6 +3148,8 @@ impl Session {
             edit_source_sketch: None,
             prepared_edit_source: None,
             edit_entry_depth: 0,
+            editing: false,
+            sheet_holds: Default::default(),
             edit_start_sequence: 0,
             prepared_edit_intent: None,
             active_sheet_sketch: None,
@@ -4470,6 +4478,43 @@ impl Session {
     }
 
     pub fn refresh(&mut self) {
+        let token_current = self.design_token_is_current();
+        // Edits left to be evaluated later may be evaluated by a command that edits nothing.
+        if (self.editing && !token_current) || self.deferred_dirty {
+            self.hold_sheet_sketches();
+        }
+        self.refresh_as_designed();
+        if token_current {
+            self.follow_design_token();
+        }
+    }
+
+    /// Before an edit is evaluated: the sketches an older design keeps on sheet metal panels are
+    /// held to their bends, as the design had them when the model last had them
+    /// ([`Document::with_sheet_holds`]).
+    fn hold_sheet_sketches(&mut self) {
+        self.doc.find_sheet_holds(&self.model, &mut self.sheet_holds);
+        if let Some(next) = self.doc.with_sheet_holds(&self.sheet_holds) {
+            self.doc_generation = self.doc_generation.wrapping_add(1);
+            self.doc = Arc::new(next);
+        }
+    }
+
+    /// [`Session::hold_sheet_sketches`] for a command that edits the design and leaves the
+    /// evaluation to its end, as a dimension or a drag in a sketch does: its change is committed
+    /// by then. Finish Sketch, which evaluates what stands on the sketch, is no edit itself.
+    fn hold_sheet_sketches_for_edit(&mut self) {
+        if self.editing {
+            let token_current = self.design_token_is_current();
+            self.hold_sheet_sketches();
+            if token_current {
+                self.follow_design_token();
+            }
+        }
+    }
+
+    /// [`Session::refresh`] of the design exactly as it is, as undo and redo bring it back.
+    fn refresh_as_designed(&mut self) {
         self.sketch_finish_pending = false;
         self.deferred_dirty = false;
         let token_current = self.design_token_is_current();
@@ -4779,6 +4824,8 @@ impl Session {
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
+        // The sketches this evaluation may leave out (rolled back, suppressed) are looked at first.
+        self.doc.find_sheet_holds(&self.model, &mut self.sheet_holds);
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = self.model.evaluate_shared(&self.doc);
         self.model.set_background_checks(false);
@@ -5045,7 +5092,12 @@ impl Session {
         }
         // A deferred edit leaves the design for the last edit of its run to evaluate.
         if !self.already_refreshed() && !self.deferred_dirty {
-            self.refresh();
+            if visibility_restored {
+                self.refresh_as_designed();
+            } else {
+                self.hold_sheet_sketches_for_edit();
+                self.refresh();
+            }
         }
     }
 
@@ -6099,6 +6151,7 @@ impl Session {
         }
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
+        self.hold_sheet_sketches();
         let solved = self.refresh_with_joint_report(true);
         if token_current {
             self.follow_design_token();
@@ -6416,7 +6469,23 @@ impl Session {
         // Plugin data is transient view state, so it stays out of undo snapshots.
         // Restore it for every command error, including failures after guest publication.
         let plugin_panels_before = (spec.id == "plugin.run").then(|| self.plugin_state.panels.clone());
+        let edits = spec.undoable
+            && !matches!(
+                spec.id,
+                "edit.undo"
+                    | "edit.redo"
+                    | "edit.restore_checkpoint"
+                    | "sketch.cancel"
+                    | "timeline.rollback"
+                    | "timeline.roll_to"
+                    | "timeline.step_back"
+                    | "timeline.step_forward"
+                    | "timeline.roll_to_start"
+                    | "timeline.roll_to_end"
+            );
+        let editing = std::mem::replace(&mut self.editing, edits);
         let result = self.run_copy_command(spec.id, params, |session| session.execute_spec_inner(spec, params));
+        self.editing = editing;
         if result.is_err()
             && let Some(panels) = plugin_panels_before
         {
@@ -6812,6 +6881,7 @@ impl Session {
                     match live_edit {
                         Some(edit) => {
                             let sketch = edit.sketch;
+                            self.hold_sheet_sketches_for_edit();
                             self.refresh_live(edit);
                             self.live_links = Some((sketch, self.doc.clone(), self.revision));
                         }
@@ -6826,6 +6896,7 @@ impl Session {
                         // The next command that reads the model evaluates the design, as after
                         // a finished sketch.
                         None if leaves_evaluation => {
+                            self.hold_sheet_sketches_for_edit();
                             self.sketch_finish_pending = true;
                             self.revision += 1;
                         }
@@ -7271,7 +7342,7 @@ impl Session {
             || self.pending_move_records != before.pending_move_records
             || self.pending_joint_bases != before.pending_joint_bases
         {
-            self.refresh();
+            self.refresh_as_designed();
         } else if restored_form {
             self.invalidate_view(self.revision);
         }
@@ -7350,6 +7421,8 @@ impl Session {
             edit_source_sketch: self.edit_source_sketch,
             prepared_edit_source: self.prepared_edit_source.clone(),
             edit_entry_depth: 0,
+            editing: false,
+            sheet_holds: self.sheet_holds.clone(),
             edit_start_sequence: 0,
             prepared_edit_intent: self.prepared_edit_intent.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
@@ -7646,6 +7719,8 @@ impl Session {
             edit_source_sketch: None,
             prepared_edit_source: None,
             edit_entry_depth: 0,
+            editing: false,
+            sheet_holds: Default::default(),
             edit_start_sequence: 0,
             prepared_edit_intent: None,
             active_sheet_sketch: None,
@@ -8711,6 +8786,7 @@ impl Session {
         self.sketch_finish_pending = computed.sketch_finish_pending;
         self.noted_patterns = computed.noted_patterns;
         self.sketch_by_person = computed.sketch_by_person;
+        self.sheet_holds = std::mem::take(&mut computed.sheet_holds);
         self.prepared_edit_source = computed.prepared_edit_source;
         self.prepared_edit_intent = computed.prepared_edit_intent;
         self.edit_start_sequence = self.edit_start_sequence.saturating_add(computed.edit_start_sequence);
