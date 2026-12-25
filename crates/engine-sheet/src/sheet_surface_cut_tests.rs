@@ -642,8 +642,9 @@ fn a_small_slanted_hole_saved_by_0_71_0_says_it_came_out_differently() {
     run(&mut plain, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, 1]], "angle": "90 deg", "height": "20 mm"}));
     let whole = exact_volume(&plain);
 
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-small-slanted-hole-0.71.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let path = crate::tests::fixture("sheet-small-slanted-hole-0.71.0.sc");
+    let mut opened = Session::default();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
     let saved = whole - exact_volume(&opened);
     assert!((saved - 0.075091).abs() < 1e-5, "opened as saved: {saved}");

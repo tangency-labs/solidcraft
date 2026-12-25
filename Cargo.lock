@@ -6983,7 +6983,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-engine-sheet"
-version = "0.71.0"
+version = "0.72.0"
 dependencies = [
  "cad-geom",
  "cad-values",

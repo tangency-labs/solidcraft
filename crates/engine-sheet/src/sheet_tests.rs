@@ -17574,9 +17574,10 @@ fn a_flange_beside_a_cut_with_a_rounded_corner_keeps_the_strip() {
     // The issue's part as two releases saved it: 0.70.0's opens as saved, says that it came out
     // differently, and Undo shows it with the strip.
     for (version, saved, shells) in [("0.69.0", expected(4.5), 2), ("0.70.0", 26_649.227_092, 1)] {
-        let file = format!("src/tests/fixtures/sheet-bend-end-beside-a-rounded-cut-{version}.sc");
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let file = format!("sheet-bend-end-beside-a-rounded-cut-{version}.sc");
+        let path = fixture(&file);
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": path}));
         holds(&mut s, &format!("opened as {version} saved it"), saved, shells);
         let said = s.settle_recheck(true).join(" ");
