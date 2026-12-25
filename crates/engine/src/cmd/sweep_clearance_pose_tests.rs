@@ -300,7 +300,7 @@ fn a_search_for_the_nearest_triangles_broken_off_is_no_distance() {
 }
 
 /// The bodies a sweep takes in are counted with its meshes where it measures them, and its pairs
-/// are counted while they are gathered, without those declared intended.
+/// are counted while they are gathered, those declared intended by themselves.
 #[test]
 fn a_sweep_counts_its_meshes_and_stops_at_its_most_pairs() {
     let mut s = three_blocks();
@@ -329,9 +329,14 @@ fn a_sweep_counts_its_meshes_and_stops_at_its_most_pairs() {
     let refused = s.execute(SWEEP, &followed).unwrap_err().to_string();
     assert!(refused.contains("more than 1 pairs to test"), "{refused}");
     run(&mut s, "assembly.intended_contact.add", json!({"a": "BB", "b": "BC", "reason": "a stop"}));
-    let r = run(&mut s, SWEEP, followed);
+    let r = run(&mut s, SWEEP, followed.clone());
     assert_eq!((r["pairs"].as_array().unwrap().len(), r["intended"].as_array().unwrap().len()), (1, 1), "{r}");
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "BB", "b": "BA", "reason": "a stop"}));
+    let refused = s.execute(SWEEP, &followed).unwrap_err().to_string();
+    assert!(refused.contains("more than 1 pairs declared intended"), "{refused}");
     drop(limit);
+    let r = run(&mut s, SWEEP, followed);
+    assert_eq!((r["pairs"].as_array().unwrap().len(), r["intended"].as_array().unwrap().len()), (0, 2), "{r}");
 }
 
 /// Two mesh cubes of 10 mm, one 5 mm along x, y and z from the other, overlap for sure: a point

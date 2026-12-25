@@ -810,9 +810,14 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
         search.course.refine(first, wide)?;
     }
     let (mut tested, mut intended) = (Vec::new(), Vec::new());
+    // One occurrence declared intended against another is a pair of each two of their bodies, so those
+    // are limited too, each list by itself.
     let most = most_pairs();
     each_near(sweep, &search.course, [from, to], reach, |a, b| {
         match declared.reason(a, b) {
+            Some(_) if intended.len() == most => {
+                return Err(bad(CMD, format!("more than {most} pairs declared intended: narrow `against` or `bodies`")));
+            }
             Some(reason) => intended.push(DeclaredPair { a: a.to_string(), b: b.to_string(), reason: reason.to_string() }),
             None if tested.len() == most => {
                 return Err(bad(CMD, format!("more than {most} pairs to test: narrow `against` or `bodies`")));
