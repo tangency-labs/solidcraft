@@ -37,11 +37,11 @@ pub struct StudyVariableInput {
     pub minus: Option<f64>,
 }
 
-/// One term of a linear equation.
+/// A variable times a coefficient.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyTermInput {
-    /// The name of one of the study's variables, a length.
+    /// The name of one of the study's variables.
     pub variable: String,
     /// The factor the variable is taken with. Default: 1. Use -1 for a dimension that closes the
     /// gap. Must be finite and non-zero.
@@ -49,40 +49,78 @@ pub struct StudyTermInput {
     pub coefficient: Option<f64>,
 }
 
-/// One step of a chain, in the frame the step before it leaves. The first starts at the origin.
+/// How far a step of a chain goes: a fixed number, or a variable times its coefficient.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StudyLinkInput {
-    /// Moves along an axis by a length.
-    Shift {
-        /// The name of one of the study's variables, a length.
-        variable: String,
-        /// The direction [x, y, z] in the current frame; its length does not matter. Default: [1, 0, 0].
-        #[serde(default)]
-        axis: Option<[f64; 3]>,
-    },
-    /// Turns the frame about an axis through the current point, right-handed.
-    Turn {
-        /// The name of one of the study's variables, an angle.
-        variable: String,
-        /// The axis [x, y, z] in the current frame; its length does not matter. Default: [0, 0, 1], a
-        /// turn in the xy plane.
-        #[serde(default)]
-        axis: Option<[f64; 3]>,
-    },
+#[serde(untagged)]
+pub enum StudyAmountInput {
+    /// Always this far: mm in a move, degrees in a turn.
+    Fixed(f64),
+    /// As far as a variable, a length in a move and an angle in a turn.
+    Variable(StudyTermInput),
 }
 
-/// The length read at a chain's end.
+/// An axis.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StudyMeasureInput {
-    /// The end's distance from the chain's start.
-    Distance {},
-    /// The end's coordinate along a direction of the frame the chain starts in.
-    Along {
-        /// The direction [x, y, z]; its length does not matter.
-        direction: [f64; 3],
-    },
+#[serde(rename_all = "snake_case")]
+pub enum StudyAxis {
+    X,
+    Y,
+    Z,
+}
+
+/// The plane a flat chain keeps to.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyPlane {
+    Xy,
+    Yz,
+    Zx,
+}
+
+/// A move along the current axes. Give at least one.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyMoveInput {
+    /// Along x. Default: not at all.
+    #[serde(default)]
+    pub x: Option<StudyAmountInput>,
+    /// Along y. Default: not at all.
+    #[serde(default)]
+    pub y: Option<StudyAmountInput>,
+    /// Along z. Default: not at all.
+    #[serde(default)]
+    pub z: Option<StudyAmountInput>,
+}
+
+/// A turn about one axis through the current point, by the right-hand rule. To turn about another
+/// point, move there, turn and move back.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyTurnInput {
+    /// The axis.
+    pub about: StudyAxis,
+    /// The angle.
+    pub by: StudyAmountInput,
+}
+
+/// One step of a chain, seen from where the steps before it have led.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyStepInput {
+    /// A move.
+    Move(StudyMoveInput),
+    /// A turn.
+    Turn(StudyTurnInput),
+}
+
+/// What is read at a chain's end.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyReadInput {
+    /// The distance from the base.
+    Distance,
+    /// The position along a direction [x, y, z] of the base's frame; its length does not matter.
+    Along([f64; 3]),
 }
 
 /// How variables make up a closing dimension.
@@ -94,12 +132,16 @@ pub enum StudyEquationInput {
         /// 1 to 256 terms. A variable named twice is one dimension: its coefficients add up.
         terms: Vec<StudyTermInput>,
     },
-    /// A run of shifts and turns, in a plane or in space, and a length read at its end.
+    /// A run of moves and turns from a base to the measured point, in a plane or in space.
     Chain {
-        /// 1 to 256 links over at most 64 variables. A variable named twice is one dimension.
-        links: Vec<StudyLinkInput>,
+        /// Makes the chain flat: a step that leaves this plane is refused. Default: free in space.
+        #[serde(default)]
+        plane: Option<StudyPlane>,
+        /// 1 to 256 steps over at most 62 variables; a move counts once for each of its axes. A
+        /// variable named twice is one dimension.
+        steps: Vec<StudyStepInput>,
         /// What is read at the end.
-        measure: StudyMeasureInput,
+        read: StudyReadInput,
     },
 }
 
@@ -167,7 +209,9 @@ pub struct StudyContribution {
     /// The variable's name.
     pub variable: String,
     /// How far the closing dimension moves for each mm of the variable, at nominal. In mm per radian for an angle.
-    pub sensitivity: f64,
+    /// Absent for a distance that is 0 at nominal, which has no direction to change in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<f64>,
     /// How far the variable moves it from nominal to its minimum, in mm. In a `chain`: what the variable
     /// does alone, so these need not add up to the whole way.
     pub to_min: f64,
@@ -199,7 +243,7 @@ pub struct StudyViolation {
     pub limit: StudyRequirementLimit,
     /// The limit's value in mm.
     pub required: f64,
-    /// The worst value on that side in mm that is known to be reached.
+    /// The worst value in mm found on that side.
     pub actual: f64,
     /// How far `actual` is past `required`, in mm, above 0.
     pub by: f64,
@@ -218,18 +262,30 @@ pub struct StudyUndecided {
     pub limit: StudyRequirementLimit,
     /// The limit's value in mm.
     pub required: f64,
-    /// The worst value on that side in mm that is known to be reached. It keeps the limit.
-    pub reached: f64,
-    /// The value on that side in mm that is proved not to be passed. It is past the limit.
-    pub proved: f64,
+    /// The worst value in mm found on that side. It keeps the limit.
+    pub found: f64,
+    /// The value in mm guaranteed not to be passed on that side. It is past the limit.
+    pub guaranteed: f64,
 }
 
-/// Values a closing dimension is known to reach.
+/// The lowest and highest values that sizes within the limits were found to give.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct StudyReached {
-    /// The smallest, in mm.
+pub struct StudyFound {
+    /// The lowest, in mm.
     pub min: f64,
-    /// The largest, in mm.
+    /// The highest, in mm.
+    pub max: f64,
+}
+
+/// A chain as a straight-line equation near nominal: `constant` plus each variable times its
+/// `sensitivity`, angles in radians. An estimate only: it can miss the worst case either way.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyLinearEstimate {
+    /// The part no variable changes, in mm.
+    pub constant: f64,
+    /// The estimate's lowest value in mm.
+    pub min: f64,
+    /// The estimate's highest value in mm.
     pub max: f64,
 }
 
@@ -240,14 +296,17 @@ pub struct StudyClosingReport {
     pub name: String,
     /// Its value in mm with every variable at nominal.
     pub nominal: f64,
-    /// Its smallest value in mm with every variable within its limits. Proved: no variables go below it.
+    /// Its smallest value in mm with every variable within its limits. Guaranteed: no sizes go below it.
     pub min: f64,
-    /// Its largest value in mm with every variable within its limits. Proved: no variables go above it.
+    /// Its largest value in mm with every variable within its limits. Guaranteed: no sizes go above it.
     pub max: f64,
-    /// Present when `min` and `max` are only bounds, because the search of a `chain` ended early: the
-    /// worst case lies between these values and those.
+    /// For a `chain`: what was found by trying sizes, at `at_min` and `at_max`. The worst case lies
+    /// between these and the guaranteed `min` and `max`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reached: Option<StudyReached>,
+    pub found: Option<StudyFound>,
+    /// For a `chain`: its straight-line estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linear_estimate: Option<StudyLinearEstimate>,
     /// The requirement it was checked against. Absent when the request gave none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requirement: Option<StudyRequirement>,

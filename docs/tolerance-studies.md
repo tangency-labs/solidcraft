@@ -42,44 +42,57 @@ housing at 30.3 mm. The variable that moves the gap most comes first.
 
 ## Chains in a plane or in space
 
-An equation of the kind `chain` is a run of links. A `shift` moves along an axis by a length, a `turn`
-turns about an axis by an angle, and each is given in the frame the link before it leaves. A flat chain
-needs no axes: a shift goes along x and a turn is about z. An angle is a variable with `"unit": "deg"`.
+An equation of the kind `chain` is a list of steps from a base to the measured point. A `move` goes
+along x, y or z, a `turn` turns about one axis by the right-hand rule, and each is seen from where the
+steps before it have led. Every amount is a fixed number (mm or degrees) or a variable, with a
+`coefficient` if needed. An angle is a variable with `"unit": "deg"`.
 
-A 100 mm link that turns by ±1°:
+Two arms of 3 ±0.1 and 4 ±0.1 mm, joined at 90 ±1°, and the distance between their free ends:
 
 ```json
 {
   "variables": [
-    {"name": "Turn", "nominal": 0, "tolerance": 1, "unit": "deg"},
-    {"name": "Link", "nominal": 100}
+    {"name": "arm_1", "nominal": 3, "tolerance": 0.1},
+    {"name": "knee", "nominal": 90, "tolerance": 1, "unit": "deg"},
+    {"name": "arm_2", "nominal": 4, "tolerance": 0.1}
   ],
   "closing_dimensions": [
     {
-      "name": "x",
+      "name": "Reach",
       "equation": {
         "kind": "chain",
-        "links": [{"kind": "turn", "variable": "Turn"}, {"kind": "shift", "variable": "Link"}],
-        "measure": {"kind": "along", "direction": [1, 0, 0]}
+        "plane": "xy",
+        "steps": [
+          {"move": {"x": {"variable": "arm_1"}}},
+          {"turn": {"about": "z", "by": {"variable": "knee"}}},
+          {"move": {"x": {"variable": "arm_2"}}}
+        ],
+        "read": "distance"
       },
-      "requirement": {"max": 99.99}
+      "requirement": {"max": 5.18}
     }
   ]
 }
 ```
 
-x is 99.985 mm at both limits of the angle and 100 mm at 0° between them, so the requirement is
-violated. `at_max` gives the angle where that happens.
+The distance is 5 mm at nominal size and lies between 4.819 and 5.183 mm at worst, so the requirement
+is violated, with long arms at 89°. The straight-line estimate ends at 5.182 mm and misses that.
 
-- **`measure`** is what is read at the end: `{"kind": "distance"}` from the start, or the coordinate
-  `along` a direction of the frame the chain starts in. A chain that ends on its start at nominal size
-  has no distance to read; measure it along a direction.
-- **`sensitivity`** to an angle is in mm per radian. In a chain, `to_min` and `to_max` are what a
-  variable does alone, so they need not add up to the whole way.
-- **`undecided`** lists the limits that are neither proved kept nor shown passed. The worst case of a
-  chain is searched for, and a request may cost only so much work. Such a limit counts as not met:
-  `satisfied` is false. `reached` then says how far the closing dimension is known to go, while `min`
-  and `max` are never passed. Smaller tolerances or fewer variables make the search shorter.
+- **`plane`** makes the chain flat: a step that leaves the plane is refused with its number. Without it
+  the same list of steps is free in space.
+- **`read`** is `"distance"` from the base, or `{"along": [x, y, z]}` for the position along a direction
+  of the base.
+- **To turn about another point,** move there, turn and move back.
+- **`min` and `max`** are guaranteed: no sizes within the limits go past them. **`found`** holds the
+  worst values that real sizes gave, at the `at_min` and `at_max` of each variable. These may lie
+  between a variable's limits: a 100 mm link at 0 ±1° reaches farthest at 0°.
+- **`undecided`** lists the limits between `found` and the guaranteed value. The search for the worst
+  case may cost only so much work. Such a limit counts as not met: `satisfied` is false. Smaller
+  tolerances or fewer variables make the search shorter.
+- **`sensitivity`** is the effect at nominal size, for an angle in mm per radian. `linear_estimate` adds
+  these up, starting from `constant`, with angles in radians. It is an estimate and never decides a
+  requirement. A distance of 0 has no direction, so it has a range but neither of these.
+- **`to_min` and `to_max`** are what a variable does alone, so they need not add up to the whole way.
 
 A refusal names the row, counted from 0, and its name:
 ``closing_dimensions[0] (`Gap`): terms[1]: the study has no variable `Insrt` ``.

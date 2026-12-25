@@ -9,17 +9,17 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use solidcraft_feature_tolerance::study::{
-    self, Cause, Chain, ClosingDimension, ClosingResult, Equation, Limit, Limits, Linear, Link, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES, Measure,
-    Motion, Place, Requirement, Study, StudyRefusal, Term, Undecided, Unit, Variable, Violation,
-    equation::{MAX_LINKS, MAX_TERMS},
+    self, Amount, Axis, Cause, Chain, ClosingDimension, ClosingRefusal, ClosingResult, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS,
+    MAX_VARIABLES, Place, Plane, Read, Requirement, Step, Study, StudyRefusal, Term, Undecided, Unit, Variable, Violation,
+    equation::{MAX_STEPS, MAX_TERMS},
 };
 
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
-    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyLinkInput, StudyMeasureInput, StudyReached,
-    StudyRequirement, StudyRequirementLimit, StudyUndecided, StudyUnit, StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams,
-    ToleranceStudyReply,
+    StudyAmountInput, StudyAxis, StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyFound,
+    StudyLinearEstimate, StudyPlane, StudyReadInput, StudyRequirement, StudyRequirementLimit, StudyStepInput, StudyTermInput, StudyUndecided,
+    StudyUnit, StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -39,8 +39,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "variables: [{name, nominal, unit?: mm|deg (default mm), tolerance?: ± | plus?/minus?: with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]} | {kind: chain, links: [{kind: shift, variable: a length, axis?: [x,y,z] (default x)} | {kind: turn, variable: an angle, axis?: (default z)}] (1..=256, each in the frame the one before leaves), measure: {kind: distance} | {kind: along, direction: [x,y,z]}}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it; a limit that is not proved kept is undecided and not met. A variable in several terms or links is one dimension. Refusals name the row. \
-     → satisfied, closing_dimensions: [{name, nominal, min, max, reached?: {min, max}, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper|inside, size, shift}]}], undecided: [{limit, required, reached, proved}], contributions: [{variable, sensitivity: mm per mm or per radian, to_min, to_max, at_min, at_max}]}]",
+    "variables: [{name, nominal, unit?: mm|deg (default mm), tolerance?: ± | plus?/minus?: with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]} | {kind: chain, plane?: xy|yz|zx (refuses a step out of it), steps: [{move: {x?, y?, z?: amount}} | {turn: {about: x|y|z, by: amount}}] (1..=256, each seen from where the ones before led; amount: mm or degrees | {variable, coefficient?}), read: distance | {along: [x,y,z]}}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it; a limit that is not proved kept is undecided and not met. A variable in several terms or steps is one dimension. Refusals name the row. \
+     → satisfied, closing_dimensions: [{name, nominal, min, max (guaranteed), found?: {min, max}, linear_estimate?: {constant, min, max}, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper|inside, size, shift}]}], undecided: [{limit, required, found, guaranteed}], contributions: [{variable, sensitivity?: mm per mm or per radian, to_min, to_max, at_min, at_max}]}]",
 )];
 
 fn refused(why: StudyRefusal) -> EngineError {
@@ -64,15 +64,33 @@ fn variable(index: usize, input: &StudyVariableInput) -> Result<Variable> {
     Ok(variable)
 }
 
-/// A link with its variable looked up by name.
-fn link(index: usize, input: &StudyLinkInput, by_name: &BTreeMap<&str, usize>, row: &str) -> Result<Link> {
-    let (motion, name, axis) = match input {
-        StudyLinkInput::Shift { variable, axis } => (Motion::Shift, variable.trim(), axis.unwrap_or([1.0, 0.0, 0.0])),
-        StudyLinkInput::Turn { variable, axis } => (Motion::Turn, variable.trim(), axis.unwrap_or([0.0, 0.0, 1.0])),
+/// A variable looked up by name. `row` names the row that asks for it.
+fn term(input: &StudyTermInput, by_name: &BTreeMap<&str, usize>, row: impl Fn() -> String) -> Result<Term> {
+    let name = input.variable.trim();
+    let &variable = by_name.get(name).ok_or_else(|| bad(CMD, format!("{}: the study has no variable `{}`", row(), study::shown(name))))?;
+    Ok(Term { variable, coefficient: input.coefficient.unwrap_or(1.0) })
+}
+
+/// A step of a chain with its variables looked up by name.
+fn step(index: usize, input: &StudyStepInput, by_name: &BTreeMap<&str, usize>, row: &str) -> Result<Step> {
+    let amount = |input: &StudyAmountInput| match input {
+        StudyAmountInput::Fixed(size) => Ok(Amount::Fixed(*size)),
+        StudyAmountInput::Variable(input) => term(input, by_name, || format!("{row}: steps[{index}]")).map(Amount::Variable),
     };
-    let &variable =
-        by_name.get(name).ok_or_else(|| bad(CMD, format!("{row}: links[{index}]: the study has no variable `{}`", study::shown(name))))?;
-    Ok(Link { motion, variable, axis })
+    Ok(match input {
+        StudyStepInput::Move(by) => {
+            let along = |input: &Option<StudyAmountInput>| input.as_ref().map(amount).transpose();
+            Step::Move([along(&by.x)?, along(&by.y)?, along(&by.z)?])
+        }
+        StudyStepInput::Turn(turn) => Step::Turn {
+            about: match turn.about {
+                StudyAxis::X => Axis::X,
+                StudyAxis::Y => Axis::Y,
+                StudyAxis::Z => Axis::Z,
+            },
+            by: amount(&turn.by)?,
+        },
+    })
 }
 
 /// The equation with its variables looked up by name. `row` names the closing dimension.
@@ -82,25 +100,24 @@ fn equation(input: &StudyEquationInput, by_name: &BTreeMap<&str, usize>, row: &s
             if terms.len() > MAX_TERMS {
                 return Err(bad(CMD, format!("{row}: `terms` accepts at most {MAX_TERMS} items")));
             }
-            let mut found = Vec::with_capacity(terms.len());
-            for (i, term) in terms.iter().enumerate() {
-                let name = term.variable.trim();
-                let &variable =
-                    by_name.get(name).ok_or_else(|| bad(CMD, format!("{row}: terms[{i}]: the study has no variable `{}`", study::shown(name))))?;
-                found.push(Term { variable, coefficient: term.coefficient.unwrap_or(1.0) });
-            }
+            let found = terms.iter().enumerate().map(|(i, t)| term(t, by_name, || format!("{row}: terms[{i}]"))).collect::<Result<_>>()?;
             Ok(Equation::Linear(Linear { terms: found }))
         }
-        StudyEquationInput::Chain { links, measure } => {
-            if links.len() > MAX_LINKS {
-                return Err(bad(CMD, format!("{row}: `links` accepts at most {MAX_LINKS} items")));
+        StudyEquationInput::Chain { plane, steps, read } => {
+            if steps.len() > MAX_STEPS {
+                return Err(bad(CMD, format!("{row}: {}", ClosingRefusal::TooManySteps)));
             }
-            let links = links.iter().enumerate().map(|(i, l)| link(i, l, by_name, row)).collect::<Result<_>>()?;
-            let measure = match *measure {
-                StudyMeasureInput::Distance {} => Measure::Distance,
-                StudyMeasureInput::Along { direction } => Measure::Along(direction),
+            let steps = steps.iter().enumerate().map(|(i, s)| step(i, s, by_name, row)).collect::<Result<_>>()?;
+            let plane = plane.map(|plane| match plane {
+                StudyPlane::Xy => Plane::Xy,
+                StudyPlane::Yz => Plane::Yz,
+                StudyPlane::Zx => Plane::Zx,
+            });
+            let read = match *read {
+                StudyReadInput::Distance => Read::Distance,
+                StudyReadInput::Along(direction) => Read::Along(direction),
             };
-            Ok(Equation::Chain(Chain { links, measure }))
+            Ok(Equation::Chain(Chain { plane, steps, read }))
         }
     }
 }
@@ -137,7 +154,7 @@ fn requirement_limit(limit: Limit) -> StudyRequirementLimit {
 }
 
 fn undecided(open: &Undecided) -> StudyUndecided {
-    StudyUndecided { limit: requirement_limit(open.limit), required: open.required, reached: open.reached, proved: open.proved }
+    StudyUndecided { limit: requirement_limit(open.limit), required: open.required, found: open.found, guaranteed: open.guaranteed }
 }
 
 fn violation(v: &Violation, variables: &[Variable]) -> StudyViolation {
@@ -158,7 +175,8 @@ fn report(dimension: &ClosingDimension, result: &ClosingResult, variables: &[Var
         nominal: closing.nominal,
         min: closing.range.min,
         max: closing.range.max,
-        reached: (!closing.is_exact()).then_some(StudyReached { min: closing.reached.min, max: closing.reached.max }),
+        found: matches!(dimension.equation, Equation::Chain(_)).then_some(StudyFound { min: closing.found.min, max: closing.found.max }),
+        linear_estimate: closing.estimate.map(|e| StudyLinearEstimate { constant: e.constant, min: e.range.min, max: e.range.max }),
         requirement: dimension.requirement.map(|r| StudyRequirement { min: r.min, max: r.max }),
         satisfied: dimension.requirement.map(|_| result.satisfied()),
         violations: violations.iter().map(|v| violation(v, variables)).collect(),
