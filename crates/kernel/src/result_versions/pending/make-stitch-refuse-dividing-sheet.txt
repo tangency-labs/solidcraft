@@ -1,1 +1,0 @@
-make: stitch refuses a picked open sheet that divides a closed body along shared edges instead of dropping it silently (#40160)

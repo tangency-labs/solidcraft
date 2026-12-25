@@ -25,9 +25,20 @@ pub(crate) fn stitch(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch)
 }
 
+/// [`stitch`], also returning the native face indices of any dividing open sheets left out.
+pub(crate) fn stitch_noted(body: &Body, tolerance: f64) -> Result<(Body, bool, Vec<usize>)> {
+    stitch_by_noted(body, tolerance, solidcore_ops::stitch::stitch_noted)
+}
+
 /// Sew within the explicitly requested pairing distance.
 pub(crate) fn stitch_at_requested_tolerance(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_at_requested_tolerance)
+}
+
+/// [`stitch_at_requested_tolerance`], also returning the native face indices of any dividing open
+/// sheets left out.
+pub(crate) fn stitch_at_requested_tolerance_noted(body: &Body, tolerance: f64) -> Result<(Body, bool, Vec<usize>)> {
+    stitch_by_noted(body, tolerance, solidcore_ops::stitch::stitch_at_requested_tolerance_noted)
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
@@ -45,6 +56,24 @@ fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> solidcore_ops::R
         return Err(Error::Internal("SmBrep::StitchFaces: the body was left unfinished by an earlier panic".into()));
     }
     ops_as("SmBrep::StitchFaces", &[("brep", body)], super::blend::refused, || sew(body.copy()?, tolerance))
+}
+
+/// Like [`stitch_by`], keeping the left-out dividing sheet face indices.
+fn stitch_by_noted(
+    body: &Body,
+    tolerance: f64,
+    sew: fn(Body, f64) -> solidcore_ops::Result<solidcore_ops::stitch::Stitched>,
+) -> Result<(Body, bool, Vec<usize>)> {
+    if !tolerance.is_finite() || !(tolerance > 0.0) || tolerance > 1e3 {
+        return Err(Error::Argument);
+    }
+    if body.kernel_left_unfinished() {
+        return Err(Error::Internal("SmBrep::StitchFaces: the body was left unfinished by an earlier panic".into()));
+    }
+    ops_as("SmBrep::StitchFaces", &[("brep", body)], super::blend::refused, || {
+        let s = sew(body.copy()?, tolerance)?;
+        Ok((s.body, s.closed, s.left_out))
+    })
 }
 
 /// The capi's merge contract, as solidcore-ops runs it ([`solidcore_ops::stitch::merge_faces_with`]):

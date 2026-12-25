@@ -226,6 +226,17 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
 }
 
+/// [`stitch_at_requested_tolerance`], also reporting any picked bodies (or sheets within them)
+/// left out because they divided a closed body along shared edges.
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_at_requested_tolerance_noted(bodies: &[&Body], tol: f64) -> Result<(Body, Vec<crate::StitchLeftOut>)> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance_noted(bodies, tol))
+}
+
 /// Surface bodies sewn as [`stitch`] sews them (with `requested`, as
 /// [`stitch_at_requested_tolerance`]), a result whose shells close staying a surface with nothing
 /// inside ([`adapter::surfaces::stitch_as_surface`]).
@@ -236,6 +247,17 @@ pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<
     let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     checks::stitch(bodies.len())?;
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_as_surface(bodies, tol, requested))
+}
+
+/// [`stitch_as_surface`], also reporting any picked bodies (or sheets within them) left out
+/// because they divided a closed body along shared edges.
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_as_surface_noted(bodies: &[&Body], tol: f64, requested: bool) -> Result<(Body, Vec<crate::StitchLeftOut>)> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_as_surface_noted(bodies, tol, requested))
 }
 
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).

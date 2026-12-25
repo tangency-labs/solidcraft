@@ -1940,11 +1940,17 @@ pub(crate) fn nearest_parameter_in(c: &ExactCurve, [a, b]: [f64; 2], p: Vec3, sa
 /// neighbours agree (outward on a solid). The result's history is over `bodies`: each face the one
 /// it was sewn from, each edge the edges sewn into it.
 pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
-    stitch_using(bodies, tol, false, false)
+    stitch_using(bodies, tol, false, false).map(|(b, _)| b)
 }
 
 /// Sew for the explicit Sew command, using its requested gap limit in both sewing passes.
 pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, true, false).map(|(b, _)| b)
+}
+
+/// [`stitch_at_requested_tolerance`], also reporting any picked bodies (or sheets within them) left
+/// out because they divided a closed body along shared edges.
+pub fn stitch_at_requested_tolerance_noted(bodies: &[&Body], tol: f64) -> Result<(Body, Vec<solidcraft_kernel_api::op_values::StitchLeftOut>)> {
     stitch_using(bodies, tol, true, false)
 }
 
@@ -1953,6 +1959,12 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
 /// [`Body::is_surface`] says a surface and its volume is 0. A later stitch of it makes the solid.
 /// Its faces, edges and history are the stitch's.
 pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
+    stitch_using(bodies, tol, requested, true).map(|(b, _)| b)
+}
+
+/// [`stitch_as_surface`], also reporting any picked bodies (or sheets within them) left out
+/// because they divided a closed body along shared edges.
+pub fn stitch_as_surface_noted(bodies: &[&Body], tol: f64, requested: bool) -> Result<(Body, Vec<solidcraft_kernel_api::op_values::StitchLeftOut>)> {
     stitch_using(bodies, tol, requested, true)
 }
 
@@ -1968,7 +1980,12 @@ fn kept_a_surface(body: Body) -> Result<Body> {
     Ok(out)
 }
 
-fn stitch_using(bodies: &[&Body], tol: f64, requested: bool, stays_surface: bool) -> Result<Body> {
+fn stitch_using(
+    bodies: &[&Body],
+    tol: f64,
+    requested: bool,
+    stays_surface: bool,
+) -> Result<(Body, Vec<solidcraft_kernel_api::op_values::StitchLeftOut>)> {
     crate::checks::stitch(bodies.len())?;
     for b in bodies {
         b.require_brep("stitch")?;
@@ -1984,18 +2001,31 @@ fn stitch_using(bodies: &[&Body], tol: f64, requested: bool, stays_surface: bool
     // Under an evaluation that checks each kept body at its feature's end, the stitch leaves its
     // check there, with its operands: the carried-fault verdict (`check_kept`) needs them, as a
     // sweep's or a boolean's does. The other modes check here.
-    let (body, h) = if crate::validation::step() == crate::validation::Step::Defer {
+    let (body, h, left_out_canon) = if crate::validation::step() == crate::validation::Step::Defer {
         // A result the stitch's check passes as made is kept checked; only one it refuses is left
         // to the feature's end, where the carried-fault verdict judges it with its operands.
-        let (body, h, valid) = imp::stitched_deferred(&c, tol, requested)?;
+        let (body, h, valid, left_out) = imp::stitched_deferred(&c, tol, requested)?;
         let body = kept(body)?;
-        (if valid { body } else { body.left_unchecked("SMLib stitch", bodies) }, h)
+        (if valid { body } else { body.left_unchecked("SMLib stitch", bodies) }, h, left_out)
     } else {
-        let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, requested)?;
-        (kept(body)?, h)
+        let (body, h, left_out) = imp::stitched(&c.brep, &c.unchecked, tol, requested)?;
+        (kept(body)?, h, left_out)
     };
+    let mut left_out_faces: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>> = std::collections::BTreeMap::new();
+    for cf in left_out_canon {
+        if let Some((op, face)) = c.faces.get(cf).and_then(|p| owner(&offsets, *p, 0)) {
+            left_out_faces.entry(op).or_default().insert(face);
+        }
+    }
+    let left_out = left_out_faces
+        .into_iter()
+        .filter_map(|(body_idx, faces)| {
+            let total = bodies.get(body_idx)?.kernel_record().faces.len();
+            Some(solidcraft_kernel_api::op_values::StitchLeftOut { body: body_idx, whole: total > 0 && faces.len() >= total })
+        })
+        .collect();
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
-    Ok(body.with_checked_history(h, &record::counts(bodies)))
+    Ok((body.with_checked_history(h, &record::counts(bodies)), left_out))
 }
 
 /// [`stitch`] at `tol` exactly, taking a result whose SMLib check fails no more tests than the
@@ -2837,7 +2867,7 @@ fn pieces_joined(pieces: &[(Brep, Vec<FaceProv>)], unchecked: &[Vec<usize>]) -> 
 /// The joined record `r` sewn where its faces share edges, each sewn face with the history of
 /// the face of `r` it was (from `faces`; `None` where that can't be told).
 fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option<Vec<FaceProv>>)> {
-    let (body, h) = imp::stitched(r, &[], r.tolerance * 10.0, false)?;
+    let (body, h, _) = imp::stitched(r, &[], r.tolerance * 10.0, false)?;
     // A stitched face keeps the tag of the joined record's face it was.
     let sewn = h.zip(faces).and_then(|(h, faces)| {
         h.faces
@@ -4945,24 +4975,24 @@ mod imp {
     /// stitch keeps at the feature's end, with the stitch's operands
     /// ([`crate::validation::check_kept`], the carried-fault verdict): the second value says it
     /// passed.
-    pub(super) fn stitched_deferred(c: &Canonical, tol: f64, requested: bool) -> Result<(Body, Option<History>, bool)> {
+    pub(super) fn stitched_deferred(c: &Canonical, tol: f64, requested: bool) -> Result<(Body, Option<History>, bool, Vec<usize>)> {
         let mut passed = None;
-        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, true, requested, |_, made, _| {
+        let (body, h, left_out) = stitched_with(&c.brep, &c.unchecked, tol, true, requested, |_, made, _| {
             let check = made.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
             passed = check.is_valid().then_some(check);
             Ok(())
         })?;
         let valid = passed.is_some();
-        Ok((kept_as_checked(body, passed), h, valid))
+        Ok((kept_as_checked(body, passed), h, valid, left_out))
     }
 
     /// The record `r` sewn by SMLib at `tol` (`smlib_stitch`), with its history over `[r]` (faces
     /// and edges by their index in `r`); none where SMLib's import of `r` does not number it as
     /// `r` does. A result its check passes as the stitch made it is kept as checked
     /// ([`kept_as_checked`]). `unchecked`: the faces of `r` that are unproved, as in [`stitched_with`].
-    pub(super) fn stitched(r: &Brep, unchecked: &[usize], tol: f64, requested: bool) -> Result<(Body, Option<History>)> {
+    pub(super) fn stitched(r: &Brep, unchecked: &[usize], tol: f64, requested: bool) -> Result<(Body, Option<History>, Vec<usize>)> {
         let mut passed = None;
-        let (body, h) = stitched_with(r, unchecked, tol, true, requested, |input, sewn, h| {
+        let (body, h, left_out) = stitched_with(r, unchecked, tol, true, requested, |input, sewn, h| {
             let check = sewn.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
             if check.is_valid() {
                 passed = Some(check);
@@ -4970,7 +5000,7 @@ mod imp {
             }
             checked_stitched(input, sewn, "stitch", h).map(|_| ())
         })?;
-        Ok((kept_as_checked(body, passed), h))
+        Ok((kept_as_checked(body, passed), h, left_out))
     }
 
     /// `body`, a stitch's result, marked as passed by the stitch's own check of it (`check`, at
@@ -4992,9 +5022,9 @@ mod imp {
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
     pub(super) fn stitched_offsets(c: &Canonical, tol: f64) -> Result<(Body, Option<History>)> {
         if crate::validation::skipped() {
-            stitched_with(&c.brep, &c.unchecked, tol, true, false, |_, _, _| Ok(()))
+            stitched_with(&c.brep, &c.unchecked, tol, true, false, |_, _, _| Ok(())).map(|(b, h, _)| (b, h))
         } else {
-            stitched(&c.brep, &c.unchecked, tol, false)
+            stitched(&c.brep, &c.unchecked, tol, false).map(|(b, h, _)| (b, h))
         }
     }
 
@@ -5009,7 +5039,7 @@ mod imp {
         exempt: &[u32],
     ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
         let mut checks = None;
-        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, false, false, |before, after, _| {
+        let (body, h, _) = stitched_with(&c.brep, &c.unchecked, tol, false, false, |before, after, _| {
             let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
             let before_failure = crate::validation::check_failure_of(&before_check);
             let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
@@ -5091,20 +5121,27 @@ mod imp {
         cover: bool,
         requested: bool,
         mut accept: impl FnMut(&SmBrep, &SmBrep, Option<&crate::history::History>) -> Result<()>,
-    ) -> Result<(Body, Option<History>)> {
+    ) -> Result<(Body, Option<History>, Vec<usize>)> {
         // Import can rotate a loop's start, reverse a support's orientation, or
         // choose a different canonical traversal without changing its topology.
         // Use the same verified record/native correspondence as booleans.
         let (brep, order) = crate::native::smlib_record_ordered_unchecked(r, unchecked)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
-        let (sewn, _closed) = if requested {
-            tagged.stitch_at_requested_tolerance(tol)
+        let (sewn, _closed, left_out_native) = if requested {
+            tagged.stitch_at_requested_tolerance_noted(tol)
         } else if cover {
-            tagged.stitch(tol)
+            tagged.stitch_noted(tol)
         } else {
-            tagged.stitch_uncovered(tol)
+            tagged.stitch_uncovered(tol).map(|(b, c)| (b, c, Vec::new()))
         }
         .map_err(sm("stitch"))?;
+        let left_out_canon: Vec<usize> = left_out_native
+            .into_iter()
+            .filter_map(|native_f| match order.as_ref() {
+                Some(o) if !o.faces.is_empty() => o.faces.get(native_f).copied(),
+                _ => Some(native_f),
+            })
+            .collect();
         // The record-level history the carried-fault verdict judges per curve is proven before the
         // result is accepted, so the check of the result sees the same history the body keeps. The
         // export that proves it rewrites what it exports (a sheet kinked a hair, #32959: its
@@ -5115,7 +5152,7 @@ mod imp {
         let unchecked = unproved(&sewn, &kept, unchecked, "stitch")?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
         accept(&brep, &made, h.as_ref())?;
-        Ok((Body::from_smlib_record_unchecked(record, unchecked)?, h))
+        Ok((Body::from_smlib_record_unchecked(record, unchecked)?, h, left_out_canon))
     }
 
     pub(super) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
@@ -6205,7 +6242,7 @@ mod tests {
         // Renumber the complete record before passing it to the native import.
         let record = record.canonical().unwrap().brep;
         Body::from_record(record.clone()).expect("rotated loops form a valid canonical source");
-        let (sewn, history) = imp::stitched(&record, &[], 1e-6, false).unwrap();
+        let (sewn, history, _) = imp::stitched(&record, &[], 1e-6, false).unwrap();
         let history = history.expect("cyclic loop starts preserve verified topology correspondence");
         history.check_counts((sewn.face_count(), sewn.edge_count()), &[(record.faces.len(), record.edges.len())]).unwrap();
         assert_eq!(sewn.face_count(), record.faces.len());

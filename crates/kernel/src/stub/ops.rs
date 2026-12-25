@@ -698,11 +698,27 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
     refused("stitch")
 }
 
+/// [`stitch_at_requested_tolerance`], also reporting any dividing sheets left out.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_at_requested_tolerance_noted(_bodies: &[&Body], _tol: f64) -> Result<(Body, Vec<crate::StitchLeftOut>)> {
+    refused("stitch")
+}
+
 /// Surface bodies sewn into one that stays a surface where its shells close.
 ///
 /// # Errors
 /// Always, in the stub build.
 pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool) -> Result<Body> {
+    refused("stitch")
+}
+
+/// [`stitch_as_surface`], also reporting any dividing sheets left out.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_as_surface_noted(_bodies: &[&Body], _tol: f64, _requested: bool) -> Result<(Body, Vec<crate::StitchLeftOut>)> {
     refused("stitch")
 }
 

@@ -281,6 +281,16 @@ pub enum ExtendNote {
     TangentFollowsSurface,
 }
 
+/// A picked body (or a sheet within one) that a stitch left out because it divided a closed body
+/// along shared edges (`an edge joins only two faces`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StitchLeftOut {
+    /// Index of the picked body in the slice passed to stitch.
+    pub body: usize,
+    /// `true` when every face of that body was left out, `false` when only part of it was.
+    pub whole: bool,
+}
+
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
 impl<B> Clone for ExtendLimit<'_, B> {
     fn clone(&self) -> Self {
