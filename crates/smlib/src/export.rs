@@ -43,7 +43,7 @@ use std::collections::{HashMap, HashSet};
 
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
-use solidcore_record::brep::blend::{BlendDefinition, OffsetDefinitionRecord};
+use solidcore_record::brep::blend::BlendDefinition;
 
 use crate::core::MAX_VALUE;
 use crate::flat::{self, *};
@@ -215,7 +215,8 @@ impl Brep {
             }
             let net = face.nurbs.take().unwrap_or_else(|| face.surface.clone());
             if let BlendDefinition::Offset(offset) = &mut definition {
-                offset.bound = bound_as_read(offset, &net)?;
+                offset.bound = crate::core::call::ops("offset bound", || solidcore_ops::blend_definition::offset_bound_as_read(offset, &net))
+                    .map_err(ExportError::Smlib)?;
             }
             face.surface = b::Surface::Blend { definition: Box::new(definition) };
             face.nurbs = Some(net);
@@ -234,38 +235,6 @@ impl Brep {
         }
         Ok(())
     }
-}
-
-/// The bound to write for the offset face `offset` whose net goes to the record as `net`: one that
-/// holds for the numbers a reader has. The arrays carry a rational net's points divided by their
-/// weights, so its record, and the net read back from that, are each a rounding off the net the
-/// kernel proved its bound on. The proof on those numbers could come out a hair above the bound,
-/// and the reader refused the body (#39525: 5.62436e-12 mm proved against 5.62409e-12 stated).
-/// Only a difference the rounding explains is taken: past that the stated bound stays, and the
-/// reader refuses the net as it should. A net without weights is carried exactly.
-fn bound_as_read(offset: &OffsetDefinitionRecord, net: &b::Surface) -> Res<f64> {
-    let b::Surface::RationalSpline { u_knots, v_knots, homogeneous } = net else { return Ok(offset.bound) };
-    let through_arrays = |h: &[f64; 4]| {
-        let w = h[3];
-        [h[0] / w * w, h[1] / w * w, h[2] / w * w, w]
-    };
-    let read = b::Surface::RationalSpline {
-        u_knots: u_knots.clone(),
-        v_knots: v_knots.clone(),
-        homogeneous: homogeneous.iter().map(|row| row.iter().map(through_arrays).collect()).collect(),
-    };
-    // Each way there and back moves a coordinate by at most two roundings.
-    let size = homogeneous.iter().flatten().flat_map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]).fold(0.0, |m: f64, x| m.max(x.abs()));
-    let rounding = 16.0 * f64::EPSILON * size;
-    let mut bound = offset.bound;
-    for net in [net, &read] {
-        match crate::core::call::ops("offset bound", || solidcore_ops::blend_definition::offset_bound(offset, net)) {
-            Ok(proved) if proved <= offset.bound + rounding => bound = bound.max(proved),
-            Err(stopped @ super::Error::Cancelled(_)) => return Err(ExportError::Smlib(stopped)),
-            Ok(_) | Err(_) => {}
-        }
-    }
-    Ok(bound)
 }
 
 /// What the mapping could not put in its own kind, or turned.

@@ -2058,7 +2058,11 @@ fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> 
     for &source in faceuses {
         let source = b.faceuse(source)?;
         let (f, orientation) = (link(source.face, NO_FACE)?, source.orientation);
-        let mut points = face::points_in_face_drawing(k, b, f, samples, &mut rng)?.pv;
+        let drawn = face::points_in_face_drawing(k, b, f, samples, &mut rng);
+        let Some(drawn) = or_held(drawn, doubtful)? else {
+            continue;
+        };
+        let mut points = drawn.pv;
         if orientation == OrientType::Opposite {
             for pair in points.chunks_exact_mut(2) {
                 if let Some(normal) = pair.get_mut(1) {
@@ -2070,10 +2074,16 @@ fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> 
             let (Some(&origin), Some(&direction)) = (pair.first(), pair.get(1)) else {
                 continue;
             };
-            let (hits, on_sliver) = ray_hits(k, b, &single, f, &mut caches, origin, direction)?;
+            let hits = ray_hits(k, b, &single, f, &mut caches, origin, direction);
+            let Some((hits, on_sliver)) = or_held(hits, doubtful)? else {
+                continue;
+            };
             let mut count = ray_count(&hits);
             if count.decides().is_some() && !doubled.is_empty() {
-                let (twice, _) = ray_hits(k, b, &doubled, f, &mut caches, origin, direction)?;
+                let twice = ray_hits(k, b, &doubled, f, &mut caches, origin, direction);
+                let Some((twice, _)) = or_held(twice, doubtful)? else {
+                    continue;
+                };
                 if ray_count(&twice) == RayCount::Abandoned {
                     count = RayCount::Abandoned;
                 }
@@ -2087,6 +2097,16 @@ fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> 
         }
     }
     doubtful.map_or_else(|| rays.after_samples(), Ok)
+}
+
+/// `asked`, or `None` where it failed (not for a cancel) with an answer of a sliver's ray `held`:
+/// that answer stands, as it did when the ray that gave it was the last one asked.
+fn or_held<T>(asked: Result<T>, held: Option<bool>) -> Result<Option<T>> {
+    match asked {
+        Ok(got) => Ok(Some(got)),
+        Err(e) if held.is_some() && !e.is_cancelled() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// A target face's tolerance and the hits on it of a ray of [`is_inner_shell`]: each its line

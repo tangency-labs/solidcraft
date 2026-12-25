@@ -2243,7 +2243,8 @@ pub fn is_inner_shell_of(
     let cnt = if is_fu_shell { inner_faceuses.len() } else { 1 };
     let mut smp_pv: Vec<Vec3> = Vec::new();
     let mut ii = 0;
-    while ii < cnt && !found_solution {
+    // (a held answer of a sliver's ray stops nothing: a later face's ray may decide)
+    while ii < cnt && (!found_solution || doubtful.is_some()) {
         k.check_cancelled(OP_ISO)?;
         // sPV[0,2,4,...] = point to start ray for each SmpPoint,
         // sPV[1,3,5,...] = direction to run ray for each SmpPoint

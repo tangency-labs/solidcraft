@@ -82,6 +82,61 @@ pub fn offset_bound(
     })
 }
 
+/// The bound to write for the offset face `definition` whose net goes to a record as `net`: one
+/// that holds for the numbers a reader has. Arrays carry a rational net's points divided by their
+/// weights, so its record, and the net read back from that, are each a rounding off the net the
+/// kernel proved its bound on. The proof on those numbers can come out a hair above the bound, and
+/// the reader then refuses the body (solidcraft#39525: 5.62436e-12 mm proved against 5.62409e-12
+/// stated). Only a difference the rounding explains is taken: past that, or where nothing is
+/// proved, the stated bound stays, and the reader refuses the net as it should. A net without
+/// weights is carried exactly.
+///
+/// # Errors
+///
+/// [`Error::Cancelled`].
+pub fn offset_bound_as_read(
+    definition: &OffsetDefinitionRecord,
+    net: &solidcore_record::brep::Surface,
+) -> Result<f64> {
+    use solidcore_record::brep::Surface;
+    let Surface::RationalSpline {
+        u_knots,
+        v_knots,
+        homogeneous,
+    } = net
+    else {
+        return Ok(definition.bound);
+    };
+    let through_arrays = |h: &[f64; 4]| {
+        let [x, y, z, w] = *h;
+        [x / w * w, y / w * w, z / w * w, w]
+    };
+    let read = Surface::RationalSpline {
+        u_knots: u_knots.clone(),
+        v_knots: v_knots.clone(),
+        homogeneous: homogeneous
+            .iter()
+            .map(|row| row.iter().map(through_arrays).collect())
+            .collect(),
+    };
+    // each way there and back moves a coordinate by at most two roundings
+    let size = homogeneous
+        .iter()
+        .flatten()
+        .flat_map(|&[x, y, z, w]| [x / w, y / w, z / w])
+        .fold(0.0, |m: f64, x| m.max(x.abs()));
+    let rounding = 16.0 * f64::EPSILON * size;
+    let mut bound = definition.bound;
+    for net in [net, &read] {
+        match offset_bound(definition, net) {
+            Ok(proved) if proved <= definition.bound + rounding => bound = bound.max(proved),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(bound)
+}
+
 /// [`adopt`] for faces built with "Certify geometry" off: a procedural blend is given its
 /// definition with its stated bound, marked and never refused for want of a proof
 /// (`adopt_unchecked_definitions`); any other definition as [`adopt`] gives it.
