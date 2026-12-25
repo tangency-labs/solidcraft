@@ -460,6 +460,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
             && names.iter().any(|n| !n.is_empty())
         {
             f.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&st, &f.kind, &names);
+            f.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &st, &f.kind, &names, f.component);
             f.face_names = names;
         }
     }

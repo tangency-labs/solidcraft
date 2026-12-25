@@ -111,6 +111,44 @@ fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
     assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
 }
 
+/// A saved curve pick whose region split at a line-arc touch refills with every recovered piece,
+/// so accepting the unchanged edit dialog does not drop the disc (#40159).
+#[test]
+fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [0, 0], "start": [5, -0.002], "end": [-5, 0]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[5, -10], [5, 0]]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -5], [20, -5], [20, 5], [0, 5]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"].map(String::from).to_vec();
+    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sketch).unwrap();
+    let mut refilled = profile_indices(ss, &selection);
+    refilled.sort_unstable();
+    let disc = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, cad_values::Vec2::ZERO).unwrap();
+    let plate = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, cad_values::Vec2::new(10.0, 0.0)).unwrap();
+    let mut expected = vec![disc, plate];
+    expected.sort_unstable();
+    assert_eq!(refilled, expected);
+    // Round-tripping the refilled indices through timeline.redefine keeps both pieces.
+    let made = h.app.run("solid.extrude", json!({"sketch": sketch, "profiles": [plate], "distance": 5})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    h.app
+        .run(
+            "timeline.redefine",
+            json!({"feature": feature, "command": "solid.extrude", "params": {"sketch": sketch, "profiles": refilled, "distance": 5}}),
+        )
+        .unwrap();
+    let measure = h.app.run("inspect.measure", json!({})).unwrap();
+    let volume = measure["total"]["volume_mm3"].as_f64().unwrap();
+    let disc_area = 25.0 * std::f64::consts::PI;
+    let want = 5.0 * (175.0 - disc_area / 4.0 + disc_area);
+    assert!((volume - want).abs() < 1e-3, "got {volume}, want {want}");
+}
+
 #[test]
 fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
     for command in ["solid.extrude", "solid.sweep"] {
