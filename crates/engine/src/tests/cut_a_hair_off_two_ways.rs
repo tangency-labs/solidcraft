@@ -101,13 +101,12 @@ fn a_cut_run_again_never_leaves_the_body_whole() {
     }
 }
 
-/// The same with a post beside the leg, which the box meets too: the boolean run again took the post's
-/// piece and missed most of the leg's thin wedge, 30.9 of 165.690 mm3, and said nothing. The post's piece
-/// hid that from a check of the volume alone. The right volume (the leg's level sections clipped to the box
-/// and integrated, and the post's piece) or a refusal, for what the box meets and for what it leaves.
+/// The same with a post beside the leg, which the box meets too, but for the 1.63 mm of the post past the
+/// box's end. The boolean run again takes both pieces: the leg's level sections clipped to the box and
+/// integrated (52.0218 mm3) and the post's piece (82.7671 mm3).
 #[test]
-fn a_boolean_run_again_misses_no_piece_beside_another() {
-    const SHARED: f64 = 165.689_527;
+fn a_box_a_hair_off_two_ways_takes_the_post_beside_the_leg_too() {
+    const SHARED: f64 = 134.788_967;
     let plate =
         [[0.0, 0.0], [50.3689, 0.0], [50.3689, 20.21343301318237], [42.3689, 21.21343301318237], [8.0, 21.21343301318237], [0.0, 20.21343301318237]];
     let foot = [
@@ -130,15 +129,18 @@ fn a_boolean_run_again_misses_no_piece_beside_another() {
             "operation": "join", "targets": ["P"]
         });
         run(&mut s, "solid.box", post);
-        let whole = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        let volume = |s: &mut Session| -> f64 {
+            let measured = run(s, "inspect.measure", json!({}));
+            measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum()
+        };
+        let whole = volume(&mut s);
         let tool = json!({
             "corner": [8.0, 21.21343201318237, 21.386541209869886], "length": 34.3689, "width": 14, "height": 15.178128622515816,
             "operation": operation, "targets": ["P"]
         });
-        if s.execute("solid.box", &tool).is_ok() {
-            let got = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
-            let right = if operation == "cut" { whole - SHARED } else { SHARED };
-            assert!((got - right).abs() < 2e-3, "{operation}: {got}, not {right}");
-        }
+        run(&mut s, "solid.box", tool);
+        let right = if operation == "cut" { whole - SHARED } else { SHARED };
+        let got = volume(&mut s);
+        assert!((got - right).abs() < 2e-3, "{operation}: {got}, not {right}");
     }
 }

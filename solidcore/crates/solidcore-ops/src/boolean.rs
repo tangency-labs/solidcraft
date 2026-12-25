@@ -430,7 +430,9 @@ fn has_every_piece(
                 BooleanOp::Subtract => (within == tool, false),
             };
             let right = match found {
-                Ok(Located::OnBoundary) => kept,
+                // also where the result's own tolerance, wider than the operands', reaches a point
+                // that lies a hair off it
+                Ok(Located::OnBoundary) => true,
                 Ok(Located::InRegion { material, .. }) => !kept && material == Some(buried),
                 Err(_) => false,
             };
@@ -2463,6 +2465,33 @@ mod tests {
             );
         }
         assert_eq!(missed(3.0, BooleanOp::Union, None), None);
+    }
+
+    /// solidcraft#37439: two posts on a plate and a bar through both. A result made with a bar that
+    /// stops short of the second post lacks a piece, though the first post's is there; the right one
+    /// lacks none.
+    #[test]
+    fn a_result_that_lacks_one_of_two_pieces_is_told_from_the_right_one() {
+        all_fixes();
+        let posts = || {
+            let plate = make_box([0.0; 3], [10.0, 4.0, 2.0]).unwrap();
+            [1.0, 7.0].into_iter().fold(plate, |part, x| {
+                let post = make_box([x, 1.0, 2.0], [2.0, 2.0, 5.0]).unwrap();
+                boolean(part, post, BooleanOp::Union).unwrap().unwrap()
+            })
+        };
+        let bar = |length: f64| make_box([0.5, 0.5, 4.0], [length, 3.0, 1.0]).unwrap();
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect, BooleanOp::Union] {
+            for (length, whole) in [(9.0, true), (4.0, false)] {
+                let result = boolean(posts(), bar(length), op).unwrap().unwrap();
+                let (part, tool) = (posts(), bar(9.0));
+                let has = session::run("has_every_piece", |k| {
+                    let (r, a, b) = (result.lock(), part.lock(), tool.lock());
+                    Ok(Some(has_every_piece(k, &r, &a, &b, op)?))
+                });
+                assert_eq!(has.unwrap(), Some(whole), "{op:?}, a bar of {length}");
+            }
+        }
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.
