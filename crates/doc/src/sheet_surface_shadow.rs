@@ -1097,7 +1097,7 @@ fn assemble(
             };
             let (cycle, _) = walk_chain(start_piece, start_node, &ends, &mut used, &broken)?;
             if let Some((mut segs, mut chain_juncs)) = cycle_to_segs(r, &pieces, &cycle, false, around, &broken)? {
-                let probe = orient_open_chain(r, &pieces, &cycle, &mut segs, &broken)?;
+                let probe = orient_open_chain(r, &pieces, &cycle, &mut segs, sheet_pieces, &broken)?;
                 chain_juncs.extend(segs.first().map(Seg2::start));
                 chain_juncs.extend(segs.last().map(Seg2::end));
                 open_chains.push((segs, chain_juncs, probe));
@@ -1293,6 +1293,7 @@ fn orient_open_chain(
     pieces: &[Piece],
     cycle: &[(usize, bool)],
     segs: &mut Vec<Seg2>,
+    sheet_pieces: &[(Carrier<'_>, Region2)],
     broken: &dyn Fn() -> String,
 ) -> Result<Vec2, String> {
     let h = (r.step * 0.05).max(r.tol * 100.0).min(0.05);
@@ -1318,7 +1319,10 @@ fn orient_open_chain(
             steps.push([from.at, to.at]);
         }
     }
-    orient_chain(segs, &steps, h).map_err(|_| broken())
+    // A wall that is one face with the sheet's own edge runs on along it, and a step off it there
+    // leaves the sheet: it tells nothing of where the hole is.
+    let on_sheet: Vec<[Vec2; 2]> = steps.iter().filter(|[_, to]| sheet_pieces.iter().any(|(_, reg)| region_holds(reg, *to))).copied().collect();
+    orient_chain(segs, if on_sheet.is_empty() { &steps } else { &on_sheet }, h).map_err(|_| broken())
 }
 
 /// Close open chains ending on the sheet's outer boundary along the outline of the flat: the
