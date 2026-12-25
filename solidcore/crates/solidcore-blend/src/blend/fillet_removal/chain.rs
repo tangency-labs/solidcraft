@@ -259,7 +259,11 @@ fn curved_support(k: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
             Err(_) => {}
         }
     }
-    Ok(None)
+    // An arc of a few degrees is too short for the recogniser: read off the control rows instead.
+    match AnalyticSupport::short_arc_cylinder(k, form) {
+        Err(e) if !e.is_cancelled() => Ok(None),
+        named => named,
+    }
 }
 
 /// A corner of a chain: a three-sided face each of whose edges meets a face of the chain
