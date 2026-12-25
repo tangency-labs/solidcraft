@@ -896,3 +896,46 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
         assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
     }
 }
+
+/// The block of acid-3's stage 6 (solidcore#3361): 80 × 60 × 30 with a Ø4.917 bore 20 deep at the
+/// top's centre, tapped with a modelled M6 × 1 thread down 15 (`thread`), and a Ø3 notch cut 4
+/// deep into the top front edge 0.00001 clear of the left face (`notch`), closed-shelled 1.2 mm
+/// inward: the volume of the walls.
+fn acid_3_block_shell(thread: bool, notch: bool) -> f64 {
+    let what = format!("thread {thread}, notch {notch}");
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": 30, "corner": [0, 0, 0], "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.4585, "height": 20, "base": [40, 30, 10], "operation": "cut", "targets": ["Part"]}));
+    if thread {
+        run(&mut s, "solid.thread", json!({"face": [42.4585, 30, 25], "designation": "M6x1", "modeled": true, "length": 15}));
+    }
+    if notch {
+        run(&mut s, "solid.cylinder", json!({"radius": 1.5, "height": 6, "base": [1.50001, 0, 26], "operation": "cut", "targets": ["Part"]}));
+    }
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 1.2, "direction": "inside", "body": "Part"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{what}: {errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "{what}: one body");
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "{what}: the outside and the cavity");
+    assert!(st.bodies[0].body.validity().is_empty(), "{what}: {:?}", st.bodies[0].body.validity());
+    volume(&s)
+}
+
+/// solidcore#3361: the tapped block of acid-3 shells, with and without the notch. Before, the
+/// thread was refused after minutes ("an edge of its offset closes to nothing"): the 1.2 mm wall
+/// uses up every tooth (from 0.758 mm on), yet each tooth's inset was offset and closed. The
+/// notch's wall is split at its cylinder's seam, which the shell's retry joins; that retry turned
+/// the seams of the thread's roots too, and with the notch the shell ran past five minutes. The
+/// notch is far from the thread, so it takes as much off the tapped block's shell as off the
+/// plain bored block's.
+#[test]
+fn a_closed_shell_of_a_tapped_block_with_a_notch_at_a_corner_builds() {
+    let plain = acid_3_block_shell(false, false);
+    let plain_notched = acid_3_block_shell(false, true);
+    let tapped = acid_3_block_shell(true, false);
+    let tapped_notched = acid_3_block_shell(true, true);
+    let (got, want) = (tapped_notched - tapped, plain_notched - plain);
+    assert!(want < -1.0, "the notch {want}");
+    assert!((got - want).abs() < 1e-9 * tapped, "the notch takes {got} off the tapped block's shell, {want} off the bored block's");
+}
