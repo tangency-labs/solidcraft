@@ -26,7 +26,7 @@ use solidcore::kernel::{Kernel, Tolerances};
 use solidcore::primitive::api_trim_ops::{create_planar_faces, create_planar_faces_with_edges};
 use solidcore::primitive::primitive_creation::Boolean2d;
 use solidcore::prism::{
-    bridge, extrude, fill, measure, profile as kp, reach, read, section, sheet,
+    bridge, extrude, fill, measure, profile as kp, reach, read, section, section_measure, sheet,
 };
 use solidcore::topology::EdgeId;
 use solidcore::Brep;
@@ -1669,6 +1669,7 @@ pub struct PlanarFaceOn {
 }
 
 impl Answer for Vec<PlanarFaceOn> {}
+impl Answer for Vec<SectionRegion> {}
 impl Answer for Vec<Region2> {}
 
 /// Every planar face of `body` lying in `plane` (every vertex within `tolerance` of it), with its
@@ -1820,6 +1821,56 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     })
 }
 
+/// One region of a body's section, measured ([`section_measure`]): each value with the bound the
+/// kernel proves on its measuring of the region as [`plane_section_regions`] reads it. A section
+/// curve within the tolerance of a line is read as that line, and what that moves is in no bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SectionRegion {
+    /// Its area, its holes taken away.
+    pub area: f64,
+    /// The bound on [`SectionRegion::area`].
+    pub area_bound: f64,
+    /// The length of its loops, the outer one and every hole's.
+    pub perimeter: f64,
+    /// The bound on [`SectionRegion::perimeter`].
+    pub perimeter_bound: f64,
+    /// Its centroid, in the world.
+    pub centroid: Vec3,
+    /// How far from [`SectionRegion::centroid`] the exact centroid may lie in the plane, before the
+    /// rounding of placing it in the world, which grows with the plane's distance from the origin.
+    pub centroid_bound: f64,
+    /// How many holes it has.
+    pub holes: usize,
+}
+
+/// `body`'s section by `plane`, each region's area, perimeter and centroid measured on its exact
+/// boundary ([`section_measure::section_measure`]), in [`plane_section_regions`]'s order; none
+/// where the plane does not cut the body. Nothing is changed.
+///
+/// # Errors
+/// Those of [`plane_section_regions`]; the kernel's refusal for a region it does not measure.
+pub fn section_measure(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<SectionRegion>> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let frame = convert::plane(plane);
+    read_body("section_measure", body, |k, b| {
+        let regions = section_measure::section_measure(k, b, &frame, tolerance)?;
+        Ok(regions
+            .iter()
+            .map(|r| SectionRegion {
+                area: r.measure.area.value,
+                area_bound: r.measure.area.bound,
+                perimeter: r.measure.perimeter.value,
+                perimeter_bound: r.measure.perimeter.bound,
+                centroid: convert::record_vec3(r.centroid),
+                centroid_bound: r.measure.centroid_bound,
+                holes: r.holes,
+            })
+            .collect::<Vec<_>>())
+    })
+}
+
 /// Whether `a` and `b` share area, by `eps` ([`kp::regions_overlap`]); `None` where that is not
 /// decided.
 #[must_use]
@@ -1878,7 +1929,7 @@ fn groups_of_meeting(boxes: &[cad_geom::Aabb3]) -> Vec<usize> {
 }
 
 /// The root of `i` in the union-find `parent`, halving the path on the way.
-fn root(parent: &mut [usize], mut i: usize) -> usize {
+pub(crate) fn root(parent: &mut [usize], mut i: usize) -> usize {
     while let Some(&p) = parent.get(i) {
         if p == i {
             break;

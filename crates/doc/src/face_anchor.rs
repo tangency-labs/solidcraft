@@ -1118,8 +1118,9 @@ impl Document {
         anchor.x_axis = [picked.x.dot(canonical.x), picked.x.dot(canonical.y)];
         // A part built against another component uses that assembly context to define its
         // own shape. Moving either occurrence later must not move the sketch inside the part.
-        // Root sketches and references inside the same component keep their live placements.
-        if author != 0 && author != anchor.component {
+        // Root sketches, references inside the same component, and sketches in an assembly on
+        // a face of one of its own descendant occurrences keep their live placements (#35553).
+        if author != 0 && author != anchor.component && !anchor.path.starts_with(&anchor.author_path) {
             let inverse = crate::mat_inverse(&anchor.author_frame(self, author)?)
                 .ok_or_else(|| DocError::Invalid("attached sketch author frame is invalid".into()))?;
             let source = EmbossFace::component_frame(self, anchor.component, &anchor.path)?;
@@ -1880,6 +1881,28 @@ mod tests {
         assert!(doc.resolve_face_anchor(&legacy, author, &state).unwrap().origin.dist(picked.origin - Vec3::X * 40.) < 1e-9);
         doc.occurrences.clear();
         assert!(doc.resolve_face_anchor(&anchor, author, &state).is_err(), "a captured context still validates its paths");
+    }
+
+    #[test]
+    fn assembly_anchor_on_own_descendant_stays_live_while_sibling_instance_captures() {
+        let (mut doc, mut body, index, picked) = fixture();
+        let asm = doc.add_component(Some("Asm"), 0).unwrap();
+        let sub = doc.add_component(Some("Sub"), asm).unwrap();
+        let pin = doc.add_component(Some("Pin"), sub).unwrap();
+        doc.body_components.insert(body.name.clone(), pin);
+        body.component = pin;
+        let asm_path = doc.first_path(asm);
+        let pin_path = doc.first_path(pin);
+        assert!(pin_path.starts_with(&asm_path));
+        // Sketch in Asm on its own descendant Pin: live placement (placement == None).
+        let live = doc.capture_face_anchor(&body, index, &picked, &pin_path, asm, &asm_path).unwrap();
+        assert_eq!(live.placement, None, "descendant inside the authoring assembly must stay live");
+        // Sketch in Asm:1 on Pin inside a sibling instance Asm:2: captured placement (Some).
+        let asm2 = doc.add_occurrence(asm, 0, crate::IDENTITY).unwrap();
+        let mut sibling_pin_path = pin_path.clone();
+        sibling_pin_path[0] = asm2;
+        let captured = doc.capture_face_anchor(&body, index, &picked, &sibling_pin_path, asm, &asm_path).unwrap();
+        assert_eq!(captured.placement, Some(crate::IDENTITY), "descendant in another assembly instance must capture placement");
     }
 
     #[test]

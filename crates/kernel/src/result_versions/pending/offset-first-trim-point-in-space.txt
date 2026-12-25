@@ -1,1 +1,0 @@
-offset: in a local operation (a draft, an offset or moved face), an open edge whose second end is cut at its first end's point, a rounding of the coordinates along its curve, closes to that point instead of being kept with no length (#32275)
