@@ -1121,7 +1121,7 @@ fn running_out_of_work_on_the_way_to_a_contact_is_no_contact() {
     place(&mut s, 0.5);
     let frames = g.frames(&s).unwrap();
     let compared: usize = g.pairs.iter().filter_map(|(a, b, ..)| g.flat_pair((*a, *b), &frames)).map(|p| p.compared()).sum();
-    let mut spent = super::Spent { compared: super::MAX_COMPARED - compared, intersections: super::MAX_INTERSECTIONS, curved: 0 };
+    let mut spent = super::Spent { compared: super::MAX_COMPARED - compared, intersections: super::MAX_INTERSECTIONS, ..Default::default() };
     let hits = g.overlaps(&s, &mut spent, true).unwrap();
     assert_eq!(hits.iter().map(super::Overlap::is_flat).collect::<Vec<_>>(), [true]);
     let found = g.first_contact(&mut s, &mut place, super::Bracket { lo: 0.0, hi: 0.5, hits }, &mut spent);
@@ -2595,45 +2595,59 @@ fn a_curved_pair_within_the_touch_band_is_not_brought_nearer() {
     }
 }
 
-/// Where the search on the faces ends before it is through, its bound may be nothing long before the
-/// parts meet: the solids are asked, and closing in goes on. A ball 1 over a plate, its every search
-/// taken as cut short, comes to rest by its stand-off all the same, and stays there on the next drive.
+/// A plate with a countersunk hole (90 degrees) pushed across a screw's cone in it, 0.5 from the hole's
+/// at rest, whose axis is turned by a small angle toward the way pushed. The hole's cone meets the
+/// screw's lower rim, where the screw is 3 across: at 3.5 + 3 sin - 3 cos of the angle, in the plane of
+/// both axes. The plate stops just short of that and stays there however often it is pushed. Where
+/// every search on the faces is taken as cut short it stops further off, never past.
 #[test]
-fn a_search_cut_short_leaves_closing_in_to_the_solids() {
+fn a_screw_turned_by_a_hair_stops_its_plate_short_of_contact() {
+    for tilt in [0.0f64, 1e-9, 1e-7, 1e-6, 1e-3] {
+        for cut_short in [false, true] {
+            let mut s = Session::default();
+            let screw = json!({"base": [0, 0, 3], "axis": [tilt, 0, 1], "radius": 3, "top_radius": 6, "height": 3});
+            let hole = json!({"radius": 3, "height": 6, "base": [0, 0, -0.5], "operation": "cut"});
+            let plate = json!({"length": 40, "width": 40, "height": 6, "corner": [-20, -20, -0.5]});
+            part(&mut s, "Screw", &[("solid.cone", screw)]);
+            let sink = ("solid.chamfer", json!({"edges": [[3, 0, 5.5]], "distance": 3}));
+            part(&mut s, "Plate", &[("solid.box", plate), ("solid.cylinder", hole), sink]);
+            jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Screw", "Plate");
+            let angle = tilt.det_atan();
+            let contact = 3.5 + 3.0 * angle.det_sin() - 3.0 * angle.det_cos();
+            super::CUT_SHORT.with(|c| c.set(cut_short));
+            let found: Vec<(f64, bool)> = (0..4).map(|_| drive(&mut s, json!(2))).collect();
+            super::CUT_SHORT.with(|c| c.set(false));
+            assert!(found.iter().all(|(value, stopped)| *stopped && *value < contact), "{tilt:e} {cut_short}: {found:?} for {contact}");
+            if cut_short {
+                assert!(found[0].0 > 0.1 && found.is_sorted(), "{tilt:e}: nearer with each drive, {found:?}");
+            } else {
+                assert!(found[0].0 > contact - 3.0 * touch(&s) && found.iter().all(|f| f == &found[0]), "{tilt:e}: {found:?} for {contact}");
+            }
+        }
+    }
+}
+
+/// A pair whose search on its faces runs out of steps is asked once whether it overlaps, then left to
+/// the solids, and for its gap a few times, then rests: the search is the dear part.
+#[test]
+fn a_pair_cut_short_is_not_searched_for_ever() {
     let mut s = Session::default();
     part(&mut s, "Plate", &[("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, -5]}))]);
     part(&mut s, "Ball", &[("solid.sphere", json!({"radius": 5, "center": [0, 0, 6]}))]);
     jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Ball");
-    let band = touch(&s);
-    super::CUT_SHORT.with(|c| c.set(true));
-    let found = [drive(&mut s, json!(-8)), drive(&mut s, json!(-8))];
-    super::CUT_SHORT.with(|c| c.set(false));
-    let bands = (found[0].0 + 1.0) / band;
-    assert!(found[0].1 && bands > 1.4 && bands < 2.1, "{found:?}, {bands} bands short");
-    assert_eq!(found[1], found[0], "a second drive stays");
-    assert_eq!(drive(&mut s, json!(-8)), found[0], "and one that searches to the end");
-}
-
-/// A countersunk head (90 degrees) lowered 1 into its seat, its axis turned by 1e-6 from the seat's: the
-/// cones meet all round, but for a hair, and the search on their faces runs out of steps all the way, with
-/// a bound not far below the gap. The solids tell less there, having only the meshes: the better of the
-/// two brings the head within 0.01 of its seat.
-#[test]
-fn a_search_out_of_steps_still_tells_what_the_solids_cannot() {
-    let mut s = Session::default();
-    let sink = json!({"base": [0, 0, -1], "axis": [0, 0, 1], "radius": 2, "top_radius": 14, "height": 12, "operation": "cut"});
-    part(&mut s, "Seat", &[("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0]})), ("solid.cone", sink)]);
-    part(&mut s, "Head", &[("solid.cone", json!({"base": [0, 0, 1], "axis": [0, 1e-6, 1], "radius": 3, "top_radius": 12, "height": 9}))]);
-    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Seat", "Head");
     let g = super::ContactGeometry::new(&s).unwrap();
-    let (gap, through) = g.curved_gap((0, 1), &g.frames(&s).unwrap(), &mut super::Spent::default()).unwrap();
-    assert!(!through && gap > 0.7 && gap < 0.7072, "{gap} {through}");
-    let (value, stopped) = drive(&mut s, json!(-3));
-    assert!(stopped && (-1.0..-0.99).contains(&value), "{value}");
+    let (frames, mut spent) = (g.frames(&s).unwrap(), super::Spent::default());
+    super::CUT_SHORT.with(|c| c.set(true));
+    let told = [0, 1].map(|_| g.curved_contact((0, 1), &frames, &mut spent).is_some());
+    let gaps = [0; 5].map(|_| g.curved_gap((0, 1), &frames, &mut spent).unwrap());
+    super::CUT_SHORT.with(|c| c.set(false));
+    assert_eq!(told, [true, false]);
+    assert!(gaps[..3].iter().all(|g| (g - 0.5).abs() < 1e-8) && gaps[3..] == [0.0, 0.0], "{gaps:?}");
+    assert_eq!(spent.curved, 4);
 }
 
 /// Checks on curved faces are counted wherever they are made, closing in included, and none is made past
-/// the drive's budget: the gap is then measured on the solids, the stand-off kept.
+/// the drive's budget: the pair then rests where it is, never stepped by the solids' distance.
 #[test]
 fn closing_in_counts_its_checks_on_curved_faces() {
     let mut s = Session::default();
@@ -2654,8 +2668,8 @@ fn closing_in_counts_its_checks_on_curved_faces() {
     let (on_faces, stands_off) = gap(&mut spent);
     assert!(stands_off && (on_faces - 1.0).abs() < 1e-8 && spent.curved == 3, "{on_faces}");
     spent.curved = super::MAX_CURVED;
-    let (on_solids, stands_off) = gap(&mut spent);
-    assert!(stands_off && (0.9..=1.0 + 1e-9).contains(&on_solids) && spent.curved == super::MAX_CURVED, "{on_solids}");
+    assert_eq!((gap(&mut spent), spent.curved), ((0.0, true), super::MAX_CURVED));
+    assert!(g.at_rest(&clear, &past, &hits, &mut spent).unwrap());
 }
 
 /// A ball resting on a plate, touching it at one point: undecided on the faces there, the solids find

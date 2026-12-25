@@ -11,6 +11,7 @@ use crate::det::DetMath;
 use crate::prelude::*;
 use crate::rigid::Rigid3;
 
+use super::apart::apart;
 use super::geom::{Curve, Kind, Profile, Surf, along, in_turn, profile};
 use super::special::{Near, Plan, plan};
 use super::trim::{NEAR, edge_distance, holds_with};
@@ -294,6 +295,18 @@ impl State {
     fn lost(&mut self) {
         self.floor = 0.0;
         self.lost = true;
+    }
+
+    /// The bound `lb` over a cell or interval within `r` of its middle, to be looked at further; `None`
+    /// where it is too small for that, its bound then kept as what cannot be told nearer. (One at the
+    /// end of a face, whose points are on neither side, would be halved for ever, and first of all
+    /// where its bound is 0.)
+    fn settle(&mut self, lb: f64, r: f64) -> Option<f64> {
+        if r > 0.1 * GAP_EPS {
+            return Some(lb);
+        }
+        self.floor = self.floor.min(lb);
+        None
     }
 
     fn push(&mut self, lb: Option<f64>, work: Work) {
@@ -593,6 +606,7 @@ impl<'a> Pair<'a> {
                     Plan::Search => (Vec::new(), false),
                 };
                 let search = pairs.is_empty() && !zeros;
+                let zeros = zeros && !apart(sa, fa.levels(), sb, fb.levels());
                 for (p, q) in pairs {
                     // Put back on the surfaces: a pair worked out for surfaces taken as sharing an
                     // axis may be a hair off them, and a distance offered is between real points.
@@ -724,8 +738,17 @@ impl<'a> Pair<'a> {
         let sp = sxf.spread(lo, hi);
         let r = sp.su * hu + sp.sv * hv;
         let (on_x, ex) = me.on_face(x, p);
-        if on_x == Some(false) && ex > r {
-            return None;
+        if ex > r {
+            // No edge comes into the cell: it is all on the face or all off it, and where its middle
+            // is not told (its path passes an edge's end) another of its points is asked.
+            let side = on_x.or_else(|| {
+                [(0.31, 0.47), (-0.43, 0.29), (0.37, -0.61), (-0.53, -0.41)]
+                    .iter()
+                    .find_map(|(a, b)| me.on_face(x, sxf.point(m[0] + a * hu, m[1] + b * hv)).0)
+            });
+            if side == Some(false) {
+                return None;
+            }
         }
         let nr = syf.near(p);
         let g = nr.g.abs();
@@ -761,7 +784,7 @@ impl<'a> Pair<'a> {
         if one_side && (zeros || !stationary) {
             return None;
         }
-        Some(lb)
+        st.settle(lb, r)
     }
 
     /// An interval of an edge against a face's surface or another edge's line or circle, the same
@@ -841,7 +864,7 @@ impl<'a> Pair<'a> {
         if (g > r || lb > 0.0) && !stationary {
             return None;
         }
-        Some(lb)
+        st.settle(lb, r)
     }
 }
 

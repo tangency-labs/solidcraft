@@ -1021,12 +1021,9 @@ fn large_kernel_parts_are_read() {
     }
 }
 
-/// Cones in the same window, measured and held to no wrong answer only: a rod (radius 3, length
-/// 30) beside a taper (a cone from radius 4 at z = -20 to 2 at z = 20) with its axis turned from
+/// Cones in the same window: a rod (radius 3, length 30) beside a taper (a cone from radius 4 at z = -20 to 2 at z = 20) with its axis turned from
 /// the taper's by the angle, and a rod laid along the taper's side, turned by the angle about the
-/// line from the taper to it. Along the side the nearest points make a line, or nearly: a cone
-/// against a cylinder has no closed form here and its search stops at its step limit, safe but not
-/// exact (what this prints).
+/// line from the taper to it. Along the side the nearest points make a line, or nearly.
 #[test]
 fn nearly_parallel_cones_measured() {
     let mut t = Tally::new();
@@ -1053,7 +1050,95 @@ fn nearly_parallel_cones_measured() {
             t.add(&format!("rod along the taper at {a:e}, {g} off"), got, truth, s);
         }
     }
-    let bad = t.report("nearly parallel cones");
+    let mut bad = t.report("nearly parallel cones");
+    if t.inexact > 0 {
+        bad.push(format!("{} inexact", t.inexact));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A screw's cone in a countersunk hole moved across, a plug in a seat of the same taper pushed in,
+/// and a pin in a bore, the first of each with its axis turned by a small angle. Where they first
+/// touch is worked out in the plane both axes lie in, from the ends of the cones there. Clear, exactly
+/// and with the search through, up to 2e-4 before that, by no more than the way left; not clear past it.
+#[test]
+fn nested_with_nearly_one_axis() {
+    let plate = cut(
+        &box_solid(Vec3::new(-20.0, -20.0, -0.5), Vec3::new(20.0, 20.0, 5.5)).unwrap(),
+        &cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 3.0, 7.0).unwrap(),
+    );
+    let plate = read(&solidcraft_kernel::chamfer(&plate, &[Vec3::new(3.0, 0.0, 5.5)], 3.0).unwrap());
+    let screw = read(&turned(&[(0.0, 0.0), (3.0, 0.0), (6.0, 3.0), (0.0, 3.0)]));
+    let block = |hole: &Body, top: f64| read(&cut(&box_solid(Vec3::new(-15.0, -15.0, 0.0), Vec3::new(15.0, 15.0, top)).unwrap(), hole));
+    let seat = block(&turned(&[(0.0, 5.0), (3.0, 5.0), (6.2, 21.0), (0.0, 21.0)]), 20.0);
+    let plug = read(&turned(&[(0.0, 0.0), (3.0, 0.0), (6.0, 15.0), (0.0, 15.0)]));
+    let bore = block(&cylinder(Vec3::new(0.0, 0.0, 5.0), Vec3::Z, 5.0, 26.0).unwrap(), 30.0);
+    let pin = read(&cylinder(Vec3::ZERO, Vec3::Z, 4.9, 30.0).unwrap());
+    let (diag, slope) = (0.25 * PI, 0.2f64.det_atan());
+    let mut bad = Vec::new();
+    for t in [0.0f64, 1e-12, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2] {
+        let (sn, cs) = t.det_sin_cos();
+        // The screw's lower rim against the hole's cone, and the hole's rim against the screw's.
+        let screw_to = |k: f64| (3.5 + k * 3.0 * sn - 3.0 * cs).min(6.0 - k * 3.0 * sn - (2.5 + 3.0 * cs) * (diag - k * t).det_tan());
+        let mut cases = vec![
+            ("screw, plate one way", &screw, 3.0, &plate, Vec3::X, screw_to(1.0)),
+            ("screw, plate the other", &screw, 3.0, &plate, -Vec3::X, screw_to(-1.0)),
+            ("plug", &plug, 6.0, &seat, Vec3::Z, (16.0 - 3.0 * sn - 15.0 * cs).min((6.0 + 15.0 * sn) / (slope + t).det_tan() - 14.0 - 15.0 * cs)),
+        ];
+        if t < 5e-3 {
+            cases.push(("pin", &pin, 15.0, &bore, Vec3::Z, 10.0 - 4.9 * sn));
+        }
+        for (name, first, height, second, way, far) in cases {
+            for left in [0.5 * far, 1e-2, 1e-3, 2e-4] {
+                let (got, through) = first.contact_searched(&moved(&rot_y(t), Vec3::Z * height), second, &shift(way * (far - left)), TOUCH);
+                if !matches!(got, CurvedContact::Clear { gap, exact: true } if gap <= left && gap >= 0.01 * left) || !through {
+                    bad.push(format!("{name} at {t:e}, {left} left: {got:?} {through}"));
+                }
+            }
+            for past in [1e-3, 1e-2] {
+                let got = first.contact(&moved(&rot_y(t), Vec3::Z * height), second, &shift(way * (far + past)), TOUCH);
+                if matches!(got, CurvedContact::Clear { .. }) {
+                    bad.push(format!("{name} at {t:e}, {past} past: {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Parts with rounded rims, one axis turned by a small angle from the other's: a drum in a hole with a
+/// rounded rim, and a ring round a taper and on another ring. Exact, with the search through; and as
+/// near as with the axes one, but for what the turn moves them.
+#[test]
+fn rounded_with_nearly_one_axis() {
+    let drum = fillet(&cylinder(Vec3::ZERO, Vec3::Z, 3.9, 6.0).unwrap(), &[Vec3::new(3.9, 0.0, 0.0), Vec3::new(3.9, 0.0, 6.0)], 1.0).unwrap();
+    let (drum, rim) = (read(&drum), read(&rim_plate()));
+    let taper = read(&turned(&[(0.0, -20.0), (4.0, -20.0), (2.0, 20.0), (0.0, 20.0)]));
+    let ring = read(&torus(Vec3::ZERO, 5.0, 1.0).unwrap());
+    let mut bad = Vec::new();
+    for (name, first, second, by) in [
+        ("drum in the hole", &drum, &rim, Vec3::Z * -3.0),
+        ("drum in the hole's rim", &drum, &rim, Vec3::Z * -0.5),
+        ("drum aside", &drum, &rim, Vec3::new(0.05, 0.02, -1.0)),
+        ("ring round the taper", &ring, &taper, Vec3::Z * 3.0),
+        ("ring round the taper aside", &ring, &taper, Vec3::new(0.6, 0.0, 3.0)),
+        ("ring over a ring", &ring, &ring, Vec3::Z * 2.02),
+        ("ring over a ring aside", &ring, &ring, Vec3::new(0.3, 0.0, 2.05)),
+    ] {
+        let gap = |t: f64| match first.contact_searched(&moved(&rot_y(t), by), second, &IDENTITY, TOUCH) {
+            (CurvedContact::Clear { gap, exact: true }, true) => Some(gap),
+            _ => None,
+        };
+        let Some(level) = gap(0.0) else {
+            bad.push(format!("{name}: not told"));
+            continue;
+        };
+        for t in [1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3] {
+            if !gap(t).is_some_and(|g| (g - level).abs() <= 8.0 * t + 2.0 * GAP_EPS) {
+                bad.push(format!("{name} at {t:e}: {:?} for {level}", gap(t)));
+            }
+        }
+    }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 

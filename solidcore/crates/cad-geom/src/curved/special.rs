@@ -10,6 +10,7 @@ use crate::prelude::*;
 
 use super::GAP_EPS;
 use super::geom::{Frame, Kind, Surf};
+use super::normals::{common_normals, round_core};
 
 /// How far (mm) a point or an axis may be from another axis to be taken as on it. Taking surfaces
 /// within this and within [`Near::turn`] of each other's axis or direction as exactly so moves one
@@ -68,7 +69,7 @@ fn axis(s: &Surf) -> Option<(Vec3, Vec3)> {
 /// `v` scaled to length 1, however short it is: a point a hair off an axis, but not within
 /// [`ON_LINE`] of it, has its own direction from it (`normalized` gives none under 1e-9, and a
 /// direction taken instead would put the nearest pair up to that far off).
-fn unit(v: Vec3) -> Option<Vec3> {
+pub(crate) fn unit(v: Vec3) -> Option<Vec3> {
     let l = v.len();
     (l > 0.0 && l.is_finite()).then(|| v * (1.0 / l))
 }
@@ -76,7 +77,7 @@ fn unit(v: Vec3) -> Option<Vec3> {
 /// The part of `w` square to the unit `a`, taken off twice: once leaves a part along `a` of the
 /// rounding of `w`, which against a short remainder (a point a hair off an axis) is no longer
 /// small, and turns its direction off the square.
-fn square_to(w: Vec3, a: Vec3) -> Vec3 {
+pub(crate) fn square_to(w: Vec3, a: Vec3) -> Vec3 {
     let r = w - a * w.dot(a);
     r - a * r.dot(a)
 }
@@ -115,6 +116,12 @@ fn common_axis(sa: &Surf, sb: &Surf, near: Near) -> Option<Frame> {
 /// and never asks for where the surfaces meet alone without the pairs: where it cannot name them,
 /// it searches.
 pub(crate) fn plan(sa: &Surf, sb: &Surf, near: Near) -> Plan {
+    let cylinders =
+        matches!(sa.kind, Kind::Cylinder { .. }) && matches!(sb.kind, Kind::Cylinder { .. });
+    if !cylinders && let Some(pairs) = common_normals(sa, sb, near) {
+        // All there are, also when there is none.
+        return Plan::Pairs { pairs, zeros: true };
+    }
     match plan_of(sa, sb, near) {
         Plan::Pairs { pairs, zeros: true } if pairs.is_empty() => Plan::Search,
         other => other,
@@ -183,6 +190,13 @@ fn plan_of(sa: &Surf, sb: &Surf, near: Near) -> Plan {
                 zeros: true,
             })
         }
+        (Torus { .. }, Cone { .. } | Torus { .. }) => {
+            round_core(sa, sb).map_or(Plan::Search, |pairs| Plan::Pairs { pairs, zeros: true })
+        }
+        (Cone { .. }, Torus { .. }) => round_core(sb, sa).map_or(Plan::Search, |p| Plan::Pairs {
+            pairs: flip(p),
+            zeros: true,
+        }),
         _ => Plan::Search,
     }
 }

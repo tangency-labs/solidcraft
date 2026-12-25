@@ -12,12 +12,13 @@
 //! once per part, and the pairs that may come nearer than the best distance found so far are
 //! searched, nearest first:
 //!
-//! - a face's interior against another face's: in closed form where the two surfaces are planes,
-//!   share an axis, or have parallel axes with a cylinder on each side (every point where the
-//!   distance is least lies on a line or circle there, so a sample of it or the edges where it ends
-//!   reach it), else by halving the face's parameters with bounds on the distance's first and
-//!   second derivatives, keeping only the cells that may hold a smaller distance, a point where the
-//!   gradient vanishes, or a point where the surfaces meet;
+//! - a face's interior against another face's: every pair of points where the two surfaces' distance
+//!   is stationary is worked out (in closed form, or for a torus along its core circle); where it is
+//!   a line or circle of them, a sample of it or the edges where it ends reach it. Where the surfaces
+//!   may still meet, and are not told apart at once (one inside the other, or a plane between them),
+//!   the face's parameters are halved with bounds on the distance's first and second derivatives,
+//!   keeping only the cells that may hold a point where the surfaces meet. The few pairs of surfaces
+//!   not worked out are searched the same way for the least distance too;
 //! - an edge against a face's interior or another edge, the same way along the edge, with the
 //!   distance written as polynomials or trigonometric sums of the edge's parameter;
 //! - the ends of edges (the vertices), and the apexes of cone faces, directly.
@@ -56,8 +57,10 @@
 //! gap: it is a limit on what reading accepts, not a measure of it, and taking it off every gap
 //! would put parts 1e-5 mm apart inside a touch band of 2e-5.
 
+mod apart;
 mod build;
 mod geom;
+mod normals;
 mod search;
 mod special;
 mod trim;
@@ -79,8 +82,9 @@ pub const GAP_EPS: f64 = 1e-9;
 const MARGIN: f64 = 0.5 * GAP_EPS;
 
 /// Most cells, intervals and candidate pairs one check looks at before it gives up (undecided, or a
-/// gap that is only a lower bound).
-const MAX_STEPS: usize = 40_000;
+/// gap that is only a lower bound). Pairs of parts of some dozens of faces take a few hundred, and
+/// those within the touch band of each other up to some two thousand.
+const MAX_STEPS: usize = 10_000;
 
 /// How near the images of the axes a placement has to be to a turn's (a mirror is none).
 const TURN: f64 = 1e-9;
@@ -175,6 +179,17 @@ struct Face {
     apex: bool,
 }
 
+impl Face {
+    /// The least and the most of the second parameter over the face.
+    fn levels(&self) -> [f64; 2] {
+        self.cells
+            .iter()
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], c| {
+                [lo.min(c.lo[1]), hi.max(c.hi[1])]
+            })
+    }
+}
+
 /// A cell of a face's parameter box: its corners, the point at its middle, a radius that holds
 /// every point of the surface over it, and whether all of them are on the face.
 #[derive(Clone, Copy, Debug)]
@@ -264,45 +279,60 @@ impl Curved {
         at_other: &[[f64; 4]; 4],
         touch: f64,
     ) -> CurvedContact {
+        self.contact_searched(at_self, other, at_other, touch).0
+    }
+
+    /// [`Curved::contact`] and whether its search was through. Where it ran out of steps the answer is
+    /// as true, but asking again near there costs all the steps again.
+    #[must_use]
+    pub fn contact_searched(
+        &self,
+        at_self: &[[f64; 4]; 4],
+        other: &Curved,
+        at_other: &[[f64; 4]; 4],
+        touch: f64,
+    ) -> (CurvedContact, bool) {
         let (Some(a), Some(b)) = (
             Rigid3::from_columns(at_self, TURN),
             Rigid3::from_columns(at_other, TURN),
         ) else {
-            return CurvedContact::Undecided;
+            return (CurvedContact::Undecided, true);
         };
         // `other` in this part's frame.
         let b_to_a = b.then(&a.inverse());
         self.contact_placed(other, &b_to_a, touch)
     }
 
-    fn contact_placed(&self, other: &Curved, b_to_a: &Rigid3, touch: f64) -> CurvedContact {
+    fn contact_placed(&self, other: &Curved, b_to_a: &Rigid3, touch: f64) -> (CurvedContact, bool) {
         let pair = search::Pair::new(self, other, b_to_a);
         // Bodies whose spheres are apart by more than the band: the boundaries are, by at least
         // that; whether one holds the other is still asked.
         let found = pair.distance(touch);
-        if found.lower > touch {
-            return match pair.holds_other() {
+        let contact = if found.lower > touch {
+            match pair.holds_other() {
                 Some(true) => CurvedContact::Overlap { depth: found.lower },
                 Some(false) => CurvedContact::Clear {
                     gap: (found.lower - MARGIN).max(0.0),
                     exact: found.exact,
                 },
                 None => CurvedContact::Undecided,
-            };
-        }
-        match pair.witness(&found, touch) {
-            Some(depth) => CurvedContact::Overlap { depth },
-            None => CurvedContact::Undecided,
-        }
+            }
+        } else {
+            match pair.witness(&found, touch) {
+                Some(depth) => CurvedContact::Overlap { depth },
+                None => CurvedContact::Undecided,
+            }
+        };
+        (contact, found.finished)
     }
 
     /// A lower bound on the least distance between the two parts' boundaries where `at_self` and
     /// `at_other` place them, also where they are within `touch` of each other (then it may be
     /// anything from 0 up). Whether one holds the other is not asked: for parts known to be clear of
     /// each other, it is never more than their gap, and where they are further apart than `touch` it
-    /// is the gap [`Curved::contact`] gives. With it, whether the search was through: when not (out
-    /// of steps), the bound may be far below the gap. `None` for a placement that is not a rigid
-    /// motion.
+    /// is the gap [`Curved::contact`] gives. With it, whether the search was through: when it ran out
+    /// of steps the bound may be far below the gap, and asking again near there costs as much again.
+    /// `None` for a placement that is not a rigid motion.
     #[must_use]
     pub fn gap_at_least(
         &self,
