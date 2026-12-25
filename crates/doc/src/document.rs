@@ -5859,12 +5859,15 @@ impl PhysicalOverride {
     pub const MAX_MASS: f64 = 1e9;
 
     /// Whether these are numbers a command accepts, unlike what a hand-edited file could hold.
+    /// Every number is at most [`crate::format::MAX_REAL`] either way: a design file refuses
+    /// a larger one, so it would save but not open again.
     pub fn is_sane(&self) -> bool {
+        let held = |x: &f64| x.is_finite() && x.abs() <= crate::format::MAX_REAL;
         self.mass.is_finite()
             && self.mass > 0.0
             && self.mass <= Self::MAX_MASS
-            && self.com.is_none_or(|c| c.iter().all(|x| x.is_finite()))
-            && self.inertia.is_none_or(|i| i.iter().all(|x| x.is_finite()) && i[..3].iter().all(|x| *x > 0.0))
+            && self.com.is_none_or(|c| c.iter().all(held))
+            && self.inertia.is_none_or(|i| i.iter().all(held) && i[..3].iter().all(|x| *x > 0.0))
     }
 }
 
@@ -6407,6 +6410,9 @@ pub enum PatternKind {
         /// `spacing` is the distance from the first to the last instance.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extent: bool,
+        /// Space the instances over the remaining path, or a full lap for a closed chain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        even_spacing: bool,
         /// Run from the path's other end.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
@@ -7861,9 +7867,11 @@ impl Feature {
     /// When a body Pattern's bodies change from `old`, move its stored names with their sources:
     /// each source it still copies keeps its copies' names, and a new source's copies get new
     /// names (#12114). Names still read in order (`pattern_names_in_order`) stay as they are, as
-    /// they did before then.
+    /// they did before then. A Mirror's copies keep theirs in the same way, one for each body, so
+    /// taking a body out of its list does not give the next one's copy that name (#37850); one
+    /// that joins its copies names pieces, not copies.
     pub fn keep_pattern_names_with_sources(&mut self, old: &[BodyName]) {
-        let FeatureKind::Pattern { bodies, .. } = &self.kind else { return };
+        let (FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, combine: false, .. }) = &self.kind else { return };
         if self.pattern_names_in_order || old.is_empty() || bodies.as_slice() == old || !self.body_names.len().is_multiple_of(old.len()) {
             return;
         }
@@ -8616,6 +8624,9 @@ pub struct Visibility {
     /// Named joint origins whose triads are hidden. Their names are independent of joint and construction names.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_joint_origins: Vec<String>,
+    /// Saved cable routes by id: their centrelines are not drawn (their Cable bodies still are).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_routes: Vec<u64>,
     /// The browser's Origin folder is hidden (`None`: the app's preference decides).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -8693,6 +8704,7 @@ impl Visibility {
             && self.hidden_joints.is_empty()
             && self.hidden_weld_symbols.is_empty()
             && self.hidden_joint_origins.is_empty()
+            && self.hidden_routes.is_empty()
             && self.origin_hidden.is_none()
             && self.shown_component_origins.is_empty()
             && self.hidden_profiles.is_empty()

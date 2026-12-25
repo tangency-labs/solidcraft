@@ -2907,17 +2907,19 @@ mod tests {
 
     /// The patch's edges picked from another one on: the same corners, edges, area and volume, with the
     /// crown turned by a third of a turn. That is another shape, alone and stitched to its prism, and
-    /// where the crown is steep only the centre of mass tells.
+    /// where the crown is steep only the centre of mass tells: from a crown of 0.25 between straight
+    /// sides, and of 0.3 between these bowed ones. Below that a point looked at on the face does.
     #[test]
     fn a_crowned_patch_turned_by_a_third_of_a_turn_is_another_shape() {
-        for (bow, crown) in [(0.0, 0.25), (1.0, 0.2)] {
+        for (bow, crown, steep) in [(0.0, 0.25, true), (1.0, 0.2, false), (1.0, 0.4, true)] {
             for (stitch, name) in [(false, "P"), (true, "J")] {
                 let [as_picked, again, second, third] = [0, 0, 1, 2].map(|first| capped(first, bow, crown, stitch));
                 let differs = |to: &Session| difference(as_picked.model.state().body(name).unwrap(), to.model.state().body(name));
-                assert_eq!(differs(&again), None, "sides bowed by {bow}, {name}");
+                assert_eq!(differs(&again), None, "sides bowed by {bow}, crown {crown}, {name}");
                 for turned in [&second, &third] {
                     let said = differs(turned).unwrap_or_default();
-                    assert!(said.starts_with(super::CHANGED_CENTRE), "sides bowed by {bow}, {name}: {said}");
+                    let told = said.starts_with(super::CHANGED_CENTRE) || !steep && said.starts_with("its face through ");
+                    assert!(told, "sides bowed by {bow}, crown {crown}, {name}: {said}");
                 }
             }
         }
@@ -3236,6 +3238,36 @@ mod tests {
             let why = difference(x, Some(y)).expect("a dome of another height");
             assert!(why.starts_with("its face through"), "{why}");
         }
+    }
+
+    /// #39455: a STEP model of two boxes, 10 x 10 x 5 and 10 x 10 x 7, 3 apart. With the first one's
+    /// faces turned round it reads as 700 - 500 mm³, every face, edge and corner where it was.
+    #[test]
+    fn a_shell_turned_inside_out_is_said_by_the_volume() {
+        let whole = include_str!("../tests/fixtures/step-two-boxes-one-model.step");
+        let first = whole.find("=CLOSED_SHELL").expect("a shell");
+        let turned: String = whole
+            .split_inclusive('\n')
+            .scan(0, |at, line| {
+                let face = *at < first && (line.contains("=ADVANCED_FACE") || line.contains("=FACE_OUTER_BOUND"));
+                *at += line.len();
+                Some(if face { line.replace(",.T.)", ",.F.)") } else { line.to_string() })
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            let path = dir.path().join("boxes.step");
+            std::fs::write(&path, text).unwrap();
+            let mut s = Session::default();
+            s.execute("file.insert_step", &json!({"path": path})).unwrap();
+            s.model.state()
+        };
+        let (whole, again, turned) = (read(whole), read(whole), read(&turned));
+        let [whole, again, turned] = [&whole, &again, &turned].map(|state| &state.bodies[0]);
+        assert_eq!(whole.body.shell_count(), 2);
+        assert_eq!(difference(whole, Some(again)), None);
+        assert_eq!(difference(turned, Some(whole)).as_deref(), Some("volume 200.000 mm³ saved, 1200.000 mm³ rebuilt"));
+        assert_eq!(difference(whole, Some(turned)).as_deref(), Some("volume 1200.000 mm³ saved, 200.000 mm³ rebuilt"));
     }
 
     /// A block 8 x 4 x 10 whose top side is a straight line, or a control point spline along it whose

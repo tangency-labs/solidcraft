@@ -1224,7 +1224,7 @@ impl Error {
 }
 
 /// What shows a Boolean's intersection loop is left open across the cut ([`Error::LoopLeftOpen`]).
-/// Both read the same message; which a cut reaches first can differ by platform.
+/// The first two read the same message; which a cut reaches first can differ by platform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OpenLoop {
@@ -1242,6 +1242,13 @@ pub enum OpenLoop {
         /// Whether the Boolean left out an edge of the intersection it could not place on
         /// its faces before it refused ([`OpenLoop::edge_left_out`]).
         edge_left_out: bool,
+    },
+    /// The loop closes, but round one piece of the cut only: a separate piece of one operand is
+    /// on the wrong side of the other, and the result is wrong at `at`
+    /// (tangency-labs/solidcraft#39067). It has its own message.
+    PieceMisplaced {
+        /// The point, on the piece.
+        at: [f64; 3],
     },
     /// Closing the loop along an edge would cover a measured gap past the bound an edge or a
     /// face imprint certifies, or give the edge a tolerance that covers its length (the
@@ -1275,6 +1282,7 @@ impl OpenLoop {
         match *self {
             OpenLoop::SectorsDisagree { edge_left_out, .. }
             | OpenLoop::EdgeOverreaches { edge_left_out, .. } => edge_left_out,
+            OpenLoop::PieceMisplaced { .. } => false,
         }
     }
 }
@@ -2452,14 +2460,16 @@ impl std::fmt::Display for Error {
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
             ),
-            Error::BandFeatureLost { kind, at: [x, y, z] } => {
+            Error::BandFeatureLost { kind, at } => {
+                // rounding only (3.7e-16) reads as 0, not as a coordinate or -0.000
+                let [x, y, z] = at.map(|c| if c.abs() < 1e-9 { 0.0 } else { c });
                 let what = match kind {
                     crate::blend::BandFeatureKind::Hole => "hole",
                     crate::blend::BandFeatureKind::Boss => "boss",
                 };
                 write!(
                     f,
-                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                    "the round would remove the {what} inside its band at ({x:.3}, {y:.3}, {z:.3}), which it cannot keep yet: round it smaller, or make the {what} after the round"
                 )
             }
             Error::Cancelled => write!(f, "cancelled"),
@@ -2476,7 +2486,11 @@ impl std::fmt::Display for Error {
                 "the body was changed by another call while this one was built: nothing was changed"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
-            // one message for both: which a cut reaches first can differ by platform
+            Error::LoopLeftOpen(OpenLoop::PieceMisplaced { at: [x, y, z] }) => write!(
+                f,
+                "a separate piece of one body was put on the wrong side of the other, at ({x:.4}, {y:.4}, {z:.4}): the result would keep or lose it whole. Move one of the bodies very slightly and try again"
+            ),
+            // one message for both others: which a cut reaches first can differ by platform
             Error::LoopLeftOpen(open) => {
                 f.write_str(solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN)?;
                 if open.edge_left_out() {
@@ -2836,6 +2850,12 @@ fn typed(e: SolidError) -> Error {
                         edge_left_out,
                     })
                 }
+                Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                    misplaced: Some(at),
+                    ..
+                }) => Error::LoopLeftOpen(OpenLoop::PieceMisplaced {
+                    at: [at.x, at.y, at.z],
+                }),
                 Some(&BooleanFailure::LoopLeftOpenAcrossCut {
                     face,
                     edge,
@@ -4249,6 +4269,12 @@ mod remedy_tests {
                 SOME_SIZE,
             ),
             (Error::SectionLayersDiffer { first: 2, this: 1 }, None),
+            (
+                Error::LoopLeftOpen(OpenLoop::PieceMisplaced {
+                    at: [1.0, 2.0, 3.0],
+                }),
+                None,
+            ),
             (
                 Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
                     needed: 0.1,
