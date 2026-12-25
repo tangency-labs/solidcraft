@@ -384,6 +384,10 @@ mod tests {
         assert!((largest.distance_mm - 0.3).abs() < 1e-9 && shown.measured.not_compared_length_mm < 1e-9, "{largest:?}");
         assert!(h.app.body_drawn("Old") && h.app.body_drawn("New") && undo == h.app.session.undo.len());
         assert!(crate::scenario::rect_of("compare_map:largest").is_some(), "the largest distance is labelled");
+        assert_eq!((h.app.session.selection.len(), h.app.highlighted().len()), (2, 0), "both stay selected, with no blue over the colours");
+        let drawn = |h: &Harness| crate::viewport::build_highlight(&h.app).overlay.len();
+        let coloured = drawn(&h);
+        assert!(coloured > 0, "over the model and the sketches");
         assert_eq!(super::labelled(&h.app, 0.3), crate::prefs::show_mm(&h.app, 0.3, 1));
         let card = |h: &Harness| crate::viewport_details::description(&h.app, &h.app.session.status_items().remove(0));
         let labels = card(&h).readout.into_iter().map(|(label, _)| label).collect::<Vec<_>>();
@@ -399,8 +403,10 @@ mod tests {
             h.app.run(&effect.command, params).unwrap();
             super::settle(h);
         };
+        let key = crate::viewport::highlight_key(&h.app);
         edit(&mut h, "high", &V::Length { value: 2.0, units: "mm".into(), decimals: 3 });
         assert_eq!(h.app.session.distance_range(), Some([0.0, 2.0]));
+        assert_ne!(crate::viewport::highlight_key(&h.app), key, "another range draws it again");
         let shown = h.app.session.curves_kept().expect("measured where it is now");
         assert!((shown.measured.mean_mm.unwrap() - 1.3).abs() < 1e-9, "{:?}", shown.measured);
         assert!((shown.measured.not_compared_length_mm - 9.99).abs() < 1e-6, "10 mm past the end: {:?}", shown.measured);
@@ -408,6 +414,9 @@ mod tests {
         h.app.run("inspect.compare", json!({"clear": true})).unwrap();
         h.frames(1);
         assert!(crate::scenario::rect_of("compare_map:largest").is_none() && h.app.session.curves_asked().is_none());
+        assert_eq!(h.app.highlighted().len(), h.app.session.selection.len(), "selected as before once the colours are off");
+        h.app.session.selection.clear();
+        assert!(drawn(&h) < coloured, "and the colours are gone");
     }
 
     /// Esc stops the measuring, and it is not started again until the bodies are compared again.

@@ -1590,11 +1590,6 @@ fn base_scene_key_with_names(
         (&asked.a, &asked.b, app.session.distances_generation()).hash(&mut h);
         app.session.distances_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
     }
-    // Of two curves the first is drawn in the colours themselves, so its range draws it again.
-    if app.session.compared_curve_visible() {
-        app.session.curves_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
-        app.session.distance_range().map(|range| range.map(f64::to_bits)).hash(&mut h);
-    }
     // So are the faces Isocurve Analysis shows (their curves follow the bodies, hashed above).
     for pick in &app.session.isocurves {
         pick.body.hash(&mut h);
@@ -4510,7 +4505,6 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     section_outlines(&mut sc, app, &st);
     continuity_seams(&mut sc, app);
     isocurves(&mut sc, app);
-    compared_curve(&mut sc, app);
     control_nets(&mut sc, app);
     crate::edit_in_place::draw_context(app, &mut sc);
     let mut block_of = std::collections::HashMap::with_capacity(sc.blocks.len() * 8);
@@ -4598,7 +4592,8 @@ fn isocurves(sc: &mut GpuScene, app: &SolveApp) {
 }
 
 /// Compare Bodies on two curves: the first in the colours of its distance to the second, over
-/// whatever lies in front of it.
+/// whatever lies in front of it. Part of the highlight: that is drawn over the sketches too, whose
+/// curves it may be.
 fn compared_curve(sc: &mut GpuScene, app: &SolveApp) {
     let t = Tokens::get();
     for line in app.session.compared_curve(&t.analysis) {
@@ -11075,6 +11070,12 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     for item in selected {
         hash_sel(item, &mut h);
     }
+    // The first of two curves compared is drawn in the colours themselves, so its range draws it
+    // again, as does the end of its measuring.
+    if app.session.compared_curve_visible() {
+        app.session.curves_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
+        app.session.distance_range().map(|range| range.map(f64::to_bits)).hash(&mut h);
+    }
     // The brush lights the whole body. A different face on it draws the same highlight.
     if !matches!(&app.viewport.hover, Some(Hit::Face { .. })) || !brush_face_hover(app) {
         hover_drawn(&app.viewport.hover).hash(&mut h);
@@ -11754,6 +11755,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let gpu_lit = |b: &solidcraft_engine::doc::ModelBody| !dragged.contains(b.name.as_str());
     // Faces lit over the model use the triangles the model shows them with.
     let product = crate::render_workspace::active(app);
+    // First, so that what is lit under the pointer shows over it.
+    if !product {
+        compared_curve(&mut sc, app);
+    }
     let outlines = image_target_outlines(app);
     // Bodies a Move dialog moves are lit where they stand (as they are picked). While its triad
     // is dragged they aren't lit at all, so the highlight is built again once, when it lets go,

@@ -324,13 +324,11 @@ fn edges_of_bodies_are_compared_as_curves() {
     let shown = s.curves_kept().expect("measured");
     assert_eq!(shown.measured.largest.as_ref().map(|l| l.at[2]), Some(15.3));
 
-    run(s, "solid.cylinder", json!({"center": [100, 0, 0], "diameter": 20, "height": 30, "operation": "new", "body_name": "Rod"}));
-    run(s, "solid.cylinder", json!({"center": [100, 0, 30], "diameter": 20.2, "height": 5, "operation": "new", "body_name": "Cap"}));
-    let round = std::f64::consts::TAU * 10.1;
-    assert_apart(
-        &curves(s, &json!({"edge": [110.1, 0, 30], "body": "Cap"}), &json!({"edge": [110, 0, 30], "body": "Rod"}), json!(true)),
-        [0.1, 0.1, round, 0.0],
-    );
+    run(s, "solid.cylinder", json!({"base": [100, 0, 0], "diameter": 20, "height": 30, "operation": "new", "body_name": "Rod"}));
+    run(s, "solid.cylinder", json!({"base": [100, 0, 30], "diameter": 20.2, "height": 5, "operation": "new", "body_name": "Cap"}));
+    let m = curves(s, &json!({"edge": [110.1, 0, 30], "body": "Cap"}), &json!({"edge": [110, 0, 30], "body": "Rod"}), json!(true));
+    assert_apart(&m, [0.1, 0.1, std::f64::consts::TAU * 10.1, 0.0]);
+    assert_eq!(m["measured"]["not_compared_length_mm"], 0.0, "no rounding left over, which the key would show as not compared: {m}");
 }
 
 /// The colours run along the curve from the range's low end to its high one, as the shader blends
@@ -358,14 +356,16 @@ fn a_curve_is_drawn_in_its_colours() {
     let grey: Vec<f64> = grey.iter().flat_map(|l| &l.points).map(|p| p.x).collect();
     let (from, to) = grey.iter().fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
     assert!((from - 20.01).abs() < 1e-3 && (to - 40.0).abs() < 1e-9, "past the end of the other: {from} to {to}");
-    // Hidden with its sketch, and gone once the colours are turned off.
+    // Gone once the colours are turned off, and the design is as it was.
+    assert_eq!(run(s, "inspect.compare", json!({"clear": true})), json!({"map": null}));
+    assert!(s.compared_curve(&colors).is_empty() && s.analysis.is_none());
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo);
+    // Hidden with its sketch.
+    curves(s, &tilted, &half, json!(true));
     run(s, "browser.visibility", json!({"items": ["Tilted"], "visible": false}));
     assert!(s.compared_curve(&colors).is_empty());
     run(s, "browser.visibility", json!({"items": ["Tilted"], "visible": true}));
     assert!(!s.compared_curve(&colors).is_empty());
-    assert_eq!(run(s, "inspect.compare", json!({"clear": true})), json!({"map": null}));
-    assert!(s.compared_curve(&colors).is_empty() && s.analysis.is_none());
-    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo);
 }
 
 /// Two edges or sketch curves selected are what a map is of when it names nothing, two bodies go

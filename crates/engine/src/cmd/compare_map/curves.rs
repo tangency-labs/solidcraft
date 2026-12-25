@@ -183,8 +183,8 @@ pub(super) fn picked(s: &Session, st: &ModelState, p: &Value, map: bool) -> Resu
     let (a, b) = match (item("a")?, item("b")?) {
         (Some(a), Some(b)) => (CurvePick::read(s, st, &a, "a")?, CurvePick::read(s, st, &b, "b")?),
         (None, None) if map => return selected(s, st),
-        // One of the two missing is said where bodies are.
-        _ => return Ok(None),
+        (Some(CompareItem::Body(_)) | None, None) | (None, Some(CompareItem::Body(_))) => return Ok(None),
+        _ => return Err(bad(COMMAND, "give both `a` and `b`")),
     };
     match (a, b) {
         (Some(a), Some(b)) if a == b => Err(bad(COMMAND, "`a` and `b` must be two different curves")),
@@ -232,6 +232,8 @@ pub struct ShownCurves {
     pub measured: MeasuredCurves,
     /// The points measured, in order along each piece of the first curve.
     stations: Vec<ApartStation>,
+    /// Where either is an edge, all the edges of its body it is made of.
+    edges: [Vec<usize>; 2],
 }
 
 /// A stretch of a curve in one colour, straight 0 to 1 as the theme has them; none where nothing
@@ -246,6 +248,8 @@ impl ShownCurves {
     /// Measure `asked` on the exact curves in `st`.
     pub(super) fn measure(st: &ModelState, asked: Arc<MapAsked<CurvePick>>) -> Result<ShownCurves> {
         let (a, b) = (asked.a.pieces(st)?, asked.b.pieces(st)?);
+        let edges = |pick: &CurvePick| Ok::<_, EngineError>(pick.edge_in(st)?.map_or_else(Vec::new, |(b, edge)| b.whole_edge(edge)));
+        let edges = [edges(&asked.a)?, edges(&asked.b)?];
         let how = ApartAsked { spacing: asked.spacing, past: asked.tolerance, within: asked.within };
         let found = solidcraft_kernel::curves::curves_apart(&a, &b, how)
             .map_err(|e| if crate::cmd::caller_cancelled() { EngineError::Cancelled(COMMAND.into()) } else { bad(COMMAND, e.to_string()) })?;
@@ -254,15 +258,30 @@ impl ShownCurves {
             at: at.point.into(),
             closest: at.foot.into(),
         });
+        // The two lengths are sums, which a rounding keeps apart where all of the curve is compared.
+        let rest = if found.stations.iter().all(|at| at.compared) { 0.0 } else { (found.length - found.compared).max(0.0) };
         let measured = MeasuredCurves {
             largest,
             mean_mm: found.mean,
             compared_length_mm: found.compared,
-            not_compared_length_mm: (found.length - found.compared).max(0.0),
+            not_compared_length_mm: rest,
             points: found.stations.len(),
             spacing_mm: found.spacing,
         };
-        Ok(ShownCurves { asked, measured, stations: found.stations })
+        Ok(ShownCurves { asked, measured, stations: found.stations, edges })
+    }
+
+    /// Whether `item` is one of the two curves, so that a view can leave its selection colour off
+    /// them: they lie close together, and it would cover the colours.
+    #[must_use]
+    pub fn compares(&self, item: &Sel) -> bool {
+        [&self.asked.a, &self.asked.b].into_iter().zip(&self.edges).any(|(pick, edges)| match (pick, item) {
+            (CurvePick::Edge { body, .. }, Sel::Edge { body: of, index, .. }) => body == of && edges.contains(index),
+            (CurvePick::SketchCurve { sketch, curve }, Sel::ExternalSketchCurve { sketch: of, id } | Sel::SketchCurve { sketch: Some(of), id }) => {
+                sketch == of && curve == id
+            }
+            _ => false,
+        })
     }
 
     /// The first curve as the view draws it, its colours running over `range`.

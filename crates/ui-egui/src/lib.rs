@@ -5331,6 +5331,12 @@ impl SolveApp {
             return Vec::new();
         }
         let mut v = self.session.selection.clone();
+        // Nor are two curves compared: the colours of their distance show, not the blue over them.
+        if !v.is_empty()
+            && let Some(shown) = self.session.curves_kept()
+        {
+            v.retain(|item| !shown.compares(item));
+        }
         if joint_handles::began_on(self).is_some() {
             // While dragging a Move handle on the GPU motion table, sub-body highlights
             // (face/edge/vertex) would stay at the pre-drag pose and force a CPU world rebuild;
