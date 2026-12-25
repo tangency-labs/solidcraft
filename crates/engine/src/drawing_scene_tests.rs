@@ -7108,7 +7108,10 @@ fn manual_centre_annotations_use_the_shared_sheet_hit_test() {
     // A saved mark whose occurrence can no longer be found keeps its own failed finding.
     let mut drawing = (**s.drawing("test").unwrap()).clone();
     let at = drawing.centre_mark_index(mark).unwrap();
-    Arc::make_mut(drawing.centre_marks.get_mut(at).unwrap()).edge.path = vec![999];
+    let solidcraft_doc::drawing::centre_mark::MarkRim::Edge(edge) = &mut Arc::make_mut(drawing.centre_marks.get_mut(at).unwrap()).edge else {
+        panic!("the mark is on a rim of the model")
+    };
+    edge.path = vec![999];
     s.doc_mut().put_drawing(Arc::new(drawing));
     let check = run(&mut s, "drawing.check", json!({"sheet": ids::encode(sheet)}));
     assert!(
@@ -9644,7 +9647,8 @@ fn automatic_marks_do_not_scan_or_retain_host_circles_for_another_design() {
     assert!(off["exclusions"].as_array().unwrap().is_empty());
 }
 
-/// Flat views draw no model edges even when another shown body has circular rims.
+/// Flat views draw no model edges even when another shown body has circular rims: a rule on the flat
+/// of a plate with no cut-outs marks nothing.
 #[test]
 fn automatic_marks_skip_flat_views_but_scan_ordinary_views() {
     let mut s = plate();
@@ -9661,17 +9665,171 @@ fn automatic_marks_skip_flat_views_but_scan_ordinary_views() {
     assert!(marks.is_empty() && lines.is_empty());
     assert!(!automatic_mark_candidates(&s, base).unwrap().0.is_empty());
     run(&mut s, "drawing.auto_center_mark.set", json!({"view":ids::encode(base),"enabled":true}));
-    assert!(s.execute("drawing.auto_center_mark.set", &json!({"view":ids::encode(flat),"enabled":true})).is_err());
-    // A previously saved rule can remain when a view becomes flat.
-    let mut drawing = (**s.drawing("test").unwrap()).clone();
-    let view = drawing.views.iter_mut().find(|view| view.id == flat).unwrap();
-    Arc::make_mut(view).centre_marks = Some(Default::default());
-    drawing.validate().unwrap();
-    s.doc_mut().put_drawing(Arc::new(drawing));
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view":ids::encode(flat),"enabled":true}));
     for scene in [&built(&s, sheet).scene, &settled(&mut s, sheet).scene] {
         assert!(automatic_scene_groups(scene, flat).is_empty());
         assert!(!automatic_scene_groups(scene, base).is_empty());
     }
+}
+
+/// [`plate`]'s sheet with two Ø10 holes at (30, 35) and (70, 35), the first in the sketch the plate was
+/// made from and the second a cut of its own, and its flat pattern view at `scale`, turned `turn`,
+/// centred at (200, 150): the session, the sheet, the view and the cut's feature.
+///
+/// Worked by hand (2 mm, inner radius 1 mm, K-factor 0.5): the bend takes 3 mm off each side and adds
+/// π/2 · (1 + 0.5 · 2) = π, so the flat is 57 + π + 17 long and its middle lies 57 − (37 + π/2) below
+/// the plate's far edge. The holes lie 25 from that edge, so 12 + π/2 above the middle, and 20 either
+/// side of it.
+fn flat_with_two_holes(scale: &str, turn: u16) -> (Session, u64, u64, Value) {
+    let mut s = Session::default();
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 35], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [70, 35], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = json!({"sketch": "Cut", "profiles": "all", "distance": "6 mm", "direction": "symmetric", "operation": "cut"});
+    let cut = run(&mut s, "solid.extrude", cut)["feature"].clone();
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let view = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": scale, "turn": turn, "position_mm": [200, 150]}));
+    (s, sheet, ids::decode(view["view"].as_str().unwrap()).unwrap(), cut)
+}
+
+/// The box round a group's strokes.
+fn stroke_box(group: &Group) -> Aabb2 {
+    let paths = group.items.iter().filter_map(|item| if let Item::Stroke { path, .. } = item { Some(path) } else { None });
+    paths.flatten().fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()))
+}
+
+/// Whether `b` is the box from `min` to `max`, to 1e-6 mm.
+fn is_box(b: &Aabb2, min: Vec2, max: Vec2) -> bool {
+    b.min.dist(min) < 1e-6 && b.max.dist(max) < 1e-6
+}
+
+/// On a flat pattern view (#39212), at 1:1, at 1:2 and turned a quarter: two holes of the flat make a
+/// centre mark on each, 2 mm on paper past the rim, and a centre line between them, 2 mm past each
+/// centre, where the view draws the holes. The one-shot scene, the provider's and the saved drawing
+/// opened again draw the same, and an exported DXF has the strokes. The view's automatic rule marks the
+/// same two holes.
+#[test]
+fn a_flat_pattern_view_marks_the_holes_of_its_flat() {
+    let up = 12.0 + std::f64::consts::FRAC_PI_2;
+    for (scale, factor, turn) in [("1:1", 1.0, 0), ("1:2", 0.5, 0), ("1:1", 1.0, 90)] {
+        let (mut s, sheet, view, _) = flat_with_two_holes(scale, turn);
+        let id = ids::encode(view);
+        let on_paper = |x: f64| Vec2::new(200.0, 150.0) + if turn == 0 { Vec2::new(x, up) } else { Vec2::new(-up, x) } * factor;
+        let centres = [on_paper(-20.0), on_paper(20.0)];
+        let strokes = |s: &mut Session| {
+            let reply = run(s, "drawing.export", json!({"sheet": ids::encode(sheet), "format": "dxf"}));
+            reply["dxf"].as_str().unwrap().lines().filter(|line| matches!(line.trim(), "LINE" | "LWPOLYLINE" | "POLYLINE")).count()
+        };
+        let before = strokes(&mut s);
+        let holes = json!([{"hole": [30, 35]}, {"hole": [70, 35]}]);
+        let made = run(&mut s, "drawing.center_marks.from_holes", json!({"view": id, "holes": holes, "overshoot_mm": 2.0}));
+        assert_eq!(made["made"], "line", "{made}");
+        let object = |list: &str, at: usize| ids::decode(made[list][at].as_str().unwrap()).unwrap();
+        let (marks, line) = ([object("marks", 0), object("marks", 1)], object("lines", 0));
+        assert!(strokes(&mut s) > before, "{scale}, {turn}: the DXF has the marks");
+        let check = |scene: &Scene, what: &str| {
+            let arm = Vec2::new(5.0 * factor + 2.0, 5.0 * factor + 2.0);
+            for (mark, centre) in marks.iter().zip(centres) {
+                let drawn = stroke_box(group_of(scene, *mark));
+                assert!(is_box(&drawn, centre - arm, centre + arm), "{what}, {scale}, {turn}: {drawn:?} about {centre:?}");
+            }
+            let past = if turn == 0 { Vec2::new(2.0, 0.0) } else { Vec2::new(0.0, 2.0) };
+            let drawn = stroke_box(group_of(scene, line));
+            assert!(is_box(&drawn, centres[0] - past, centres[1] + past), "{what}, {scale}, {turn}: {drawn:?}");
+        };
+        check(&built(&s, sheet).scene, "one-shot");
+        check(&settled(&mut s, sheet).scene, "provider");
+        let drawing = s.open_drawing.unwrap();
+        check(&built(&reopened(&mut s, drawing, "flat-centre-marks.sc"), sheet).scene, "reopened");
+
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": id, "enabled": true}));
+        for scene in [&built(&s, sheet).scene, &settled(&mut s, sheet).scene] {
+            let automatic = automatic_scene_groups(scene, view);
+            assert_eq!(automatic.len(), 2, "{scale}, {turn}: one mark on each hole");
+            for mark in marks {
+                let ours = stroke_box(group_of(scene, mark));
+                assert!(automatic.iter().any(|group| is_box(&stroke_box(group), ours.min, ours.max)), "{scale}, {turn}: {automatic:?}");
+            }
+        }
+    }
+}
+
+/// The marks follow the flat as it changes: a K-factor of 0.3 makes the bend π/2 · (1 + 0.3 · 2) = 0.8π,
+/// so the holes lie 12 + 0.4π above the view's middle. With the second hole's cut suppressed its mark
+/// and the line to it are lost and draw nothing, and the first hole's mark stays: none of them goes
+/// to the other hole. With the cut back, all are drawn again.
+#[test]
+fn marks_on_a_flat_pattern_view_follow_its_flat() {
+    let (mut s, sheet, view, cut) = flat_with_two_holes("1:1", 0);
+    let id = ids::encode(view);
+    let mark = |s: &mut Session, x: i32| {
+        let reply = run(s, "drawing.center_mark.add", json!({"view": id, "edge": {"hole": [x, 35]}, "overshoot_mm": 2.0}));
+        assert_eq!((&reply["status"], reply["radius_mm"].as_f64().map(f64::round)), (&json!("ok"), Some(5.0)), "{reply}");
+        ids::decode(reply["mark"].as_str().unwrap()).unwrap()
+    };
+    let (first, second) = (mark(&mut s, 30), mark(&mut s, 70));
+    let ends = json!({"view": id, "a": {"hole": [30, 35]}, "b": {"hole": [70, 35]}, "overshoot_mm": 2.0});
+    let line = ids::decode(run(&mut s, "drawing.center_line.add", ends)["line"].as_str().unwrap()).unwrap();
+    settled(&mut s, sheet);
+    in_the_model(&mut s, "sheet.manage_rules", json!({"name": "T2", "k_factor": 0.3}));
+    let arm = Vec2::new(7.0, 7.0);
+    let centre = Vec2::new(180.0, 162.0 + 0.4 * std::f64::consts::PI);
+    let moved = settled(&mut s, sheet);
+    let drawn = stroke_box(group_of(&moved.scene, first));
+    assert!(is_box(&drawn, centre - arm, centre + arm), "{drawn:?}");
+    let other = stroke_box(group_of(&moved.scene, second));
+    assert!(is_box(&other, centre + Vec2::new(40.0, 0.0) - arm, centre + Vec2::new(40.0, 0.0) + arm), "{other:?}");
+
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": cut, "suppressed": true}));
+    let without = settled(&mut s, sheet);
+    let kept = stroke_box(group_of(&without.scene, first));
+    assert!(is_box(&kept, centre - arm, centre + arm), "{kept:?}");
+    for lost in [second, line] {
+        assert!(!without.scene.groups.iter().any(|group| group.object == lost));
+        assert!(without.annotation_failures.iter().any(|failure| failure.object == lost), "{:?}", without.annotation_failures);
+    }
+    assert_eq!(run(&mut s, "drawing.center_mark.inspect", json!({"mark": ids::encode(second)}))["status"], "lost");
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": cut, "suppressed": false}));
+    let back = settled(&mut s, sheet);
+    for object in [first, second, line] {
+        assert!(back.scene.groups.iter().any(|group| group.object == object));
+    }
+}
+
+/// What a centre annotation on a flat pattern view can't name is refused in words, and nothing is
+/// added: an edge of the model, a flat's hole on a view of the model, a hole twice, a pitch circle, and
+/// hiding one automatic mark.
+#[test]
+fn centre_marks_on_a_flat_pattern_view_refuse_what_it_does_not_draw() {
+    let (mut s, _, view, _) = flat_with_two_holes("1:1", 0);
+    let flat = ids::encode(view);
+    let base = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [80, 80]}))["view"].clone();
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": flat, "enabled": true}));
+    let (a, b) = (json!({"hole": [30, 35]}), json!({"hole": [70, 35]}));
+    let before = s.drawing("test").unwrap().clone();
+    for (command, params, why) in [
+        ("drawing.center_mark.add", json!({"view": flat, "edge": [35, 35, 2], "overshoot_mm": 2.0}), "give a round cut-out of the flat"),
+        ("drawing.center_line.add", json!({"view": flat, "a": [0, 60, 2], "b": b, "overshoot_mm": 2.0}), "give a round cut-out of the flat"),
+        ("drawing.center_mark.add", json!({"view": base, "edge": a, "overshoot_mm": 2.0}), "this view draws the model"),
+        ("drawing.center_mark.add", json!({"view": flat, "edge": {"hole": [30]}, "overshoot_mm": 2.0}), "{hole: [x, y]}"),
+        ("drawing.center_line.add", json!({"view": flat, "a": a, "b": a, "overshoot_mm": 2.0}), "endpoints coincide"),
+        ("drawing.center_marks.from_holes", json!({"view": flat, "holes": [a, a], "overshoot_mm": 2.0}), "names a hole twice"),
+        ("drawing.center_marks.from_holes", json!({"view": flat, "holes": [a, b, a], "overshoot_mm": 2.0}), "centre circles on a flat pattern view"),
+        ("drawing.auto_center_mark.exclude", json!({"view": flat, "edge": [35, 35, 2]}), "hiding one automatic centre mark"),
+    ] {
+        let refused = s.execute(command, &params).unwrap_err().to_string();
+        assert!(refused.contains(why), "{command} {params}: {refused}");
+    }
+    assert_eq!(*s.drawing("test").unwrap(), before);
 }
 
 /// A saved view changed to a flat pattern must not reuse its old model-edge annotations.

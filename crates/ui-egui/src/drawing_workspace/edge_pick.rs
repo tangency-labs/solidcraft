@@ -70,8 +70,8 @@ pub(crate) struct Picked {
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
 /// their index among the body's edges or faces. A cylinder seen side on shows two outline lines. On
-/// a flat pattern view, for the Dimension tool only, a place of the body's flat: a straight edge, a
-/// bend line or a round cut-out (#19754).
+/// a flat pattern view, for the Dimension tool and the centre tools, a place of the body's flat: a
+/// straight edge, a bend line or a round cut-out (#19754).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Of {
     Edge(usize),
@@ -205,6 +205,20 @@ impl Picked {
         Some(json!({ place.kind().name(): place.at() }))
     }
 
+    /// The round cut-out of a flat pattern view's flat it is, if it is one.
+    pub(super) fn flat_hole(&self) -> Option<&FlatRef> {
+        match &self.of {
+            Of::Flat(place @ FlatRef::Hole { .. }) => Some(place),
+            _ => None,
+        }
+    }
+
+    /// The hole it is, as the centre mark and centre line commands take one: the edge, or a flat
+    /// pattern view's round cut-out.
+    pub(super) fn rim(&self) -> Value {
+        self.flat_place().unwrap_or_else(|| self.edge())
+    }
+
     /// Whether it is the outline of only part of a cylinder in its view, such as a fillet's
     /// quarter round: one of the cylinder's silhouettes is not on the body, so it has no diameter.
     pub(super) fn is_part_of_cylinder(&self) -> bool {
@@ -275,7 +289,7 @@ fn pick_line(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool,
 }
 
 /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
-/// (#19754): what the Dimension tool picks. The other tools never pick a flat's place.
+/// (#19754): what the Dimension tool and the centre tools pick. The other tools never pick a flat's place.
 pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
     let prefer_hidden = app.drawing_workspace.prefer_hidden_dimension;
     if let Some(hit) = pick_line(app, sheet, point, band, draw, prefer_hidden)? {
@@ -328,7 +342,8 @@ pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2,
     hovered_in(app, at, sheet, point, band, more, false)
 }
 
-/// [`hovered`], with a flat pattern view's places too ([`pick_with_flat`]): the Dimension tool's.
+/// [`hovered`], with a flat pattern view's places too ([`pick_with_flat`]): the Dimension tool's and
+/// the centre tools'.
 pub(super) fn hovered_with_flat(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
     hovered_in(app, at, sheet, point, band, more, true)
 }

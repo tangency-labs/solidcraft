@@ -2154,6 +2154,12 @@ fn dimension_tool_dimensions_the_angle_between_two_edges() {
 /// flat's free edge is at y = 111.43, its bend line at y = 130.00 (the flat's own y + 128.57) and the
 /// cut-out a circle of radius 5 about (180, 163.57).
 fn flat_plate_dimensioning() -> Harness {
+    flat_plate_with_holes(&[[30, 35]])
+}
+
+/// [`flat_plate_dimensioning`]'s plate with a Ø10 cut-out at each of `holes`: one at (x, y) is on paper
+/// about (150 + x, 128.57 + y).
+fn flat_plate_with_holes(holes: &[[i32; 2]]) -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1400, "height": 900}));
@@ -2161,7 +2167,9 @@ fn flat_plate_dimensioning() -> Harness {
     h.app.run("sheet.manage_rules", rule).unwrap();
     h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
-    h.app.run("sketch.circle.center", json!({"center": [30, 35], "radius": 5})).unwrap();
+    for hole in holes {
+        h.app.run("sketch.circle.center", json!({"center": hole, "radius": 5})).unwrap();
+    }
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("sheet.flange", json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
     h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20})).unwrap();
@@ -2196,6 +2204,35 @@ fn dimension_tool_dimensions_a_flat_pattern() {
     click_paper(&mut h, 200.0, 180.0);
     let read = added_dimension(&mut h, &before);
     assert_eq!(read["text"], "⌀10.00", "{read}");
+}
+
+/// On a flat pattern view (#39212) Center Mark marks the round cut-out clicked, and Center Line joins
+/// two, a mark on each and a line between them, each in one undo step. A click on the bend line or on
+/// the bare sheet metal says what to pick, never to wait for the view. A third cut-out off the line is
+/// refused, as a flat has no pitch circles yet, and the two stay.
+#[test]
+fn centre_tools_mark_the_holes_of_a_flat_pattern() {
+    let mut h = flat_plate_with_holes(&[[30, 35], [70, 35], [50, 15]]);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 220.0, 130.0);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_mark_tool.not_round")), "on the bend line");
+    click_paper(&mut h, 200.0, 155.0);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_hole_pick.no_hole")), "on the bare plate");
+    assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 0, 0), undo));
+    click_paper(&mut h, 185.0, 163.57);
+    assert_eq!((centre_records(&h), h.app.session.undo.len()), ((1, 0, 0), undo + 1), "{:?}", status(&h));
+    h.app.run("edit.undo", json!({})).unwrap();
+
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    click_paper(&mut h, 185.0, 163.57);
+    click_paper(&mut h, 225.0, 163.57);
+    assert_eq!(centre_records(&h), (2, 1, 0), "{:?}", status(&h));
+    click_paper(&mut h, 205.0, 143.57);
+    assert_eq!(centre_records(&h), (2, 1, 0), "the third hole joins nothing");
+    assert!(status(&h).is_some_and(|said| said.contains("centre circles on a flat pattern view")), "{:?}", status(&h));
 }
 
 /// One round edge dimensions its size: the hole's rim, a whole circle, reads Ø12, its text where
@@ -10915,7 +10952,7 @@ fn center_mark_tool_marks_a_hole_seen_beyond_a_sections_cut() {
     let marks = h.app.session.drawing("drawing.inspect").unwrap().centre_marks.clone();
     assert_eq!(marks.len(), 1, "one mark: {:?}", status(&h));
     let holes = [1.0, -1.0].map(|y| bush_round_edge(&h, part, [on_circle, y * on_circle, 8.0], 4.5));
-    assert!(holes.contains(&marks[0].edge), "it marks the hole's rim: {:?}", marks[0].edge);
+    assert!(marks[0].edge.edge().is_some_and(|edge| holes.contains(edge)), "it marks the hole's rim: {:?}", marks[0].edge);
 }
 
 /// On a section through the axis, the Balloon tool passes over a bore wall (the bore's outline, not

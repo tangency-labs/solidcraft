@@ -2645,6 +2645,21 @@ impl<'a> Lookup<'a> {
         self.flats.get(body).cloned().unwrap_or_else(|| Err(Status::lost(crate::sheet::not_sheet_metal(body))))
     }
 
+    /// The round cut-out `hole` names on the flat that flat pattern view `view` draws: its centre, at
+    /// z 0 in the flat's own coordinates, and its radius.
+    pub(super) fn flat_hole(&mut self, view: &ResolvedView, hole: &FlatRef) -> std::result::Result<(Vec3, f64), Status> {
+        let of = view.flat.as_ref().ok_or_else(|| Status::Unmeasurable("it names a flat pattern's cut-out, and its view draws none".into()))?;
+        let (centre, radius) = self.flat(&of.body)?.hole(hole)?;
+        Ok((centre.extend(0.0), radius))
+    }
+
+    /// Every round cut-out of the flat that `view` draws, as [`Lookup::flat_hole`] gives one: none for a
+    /// view that draws no flat.
+    pub(super) fn flat_holes(&mut self, view: &ResolvedView) -> std::result::Result<Vec<(Vec3, f64)>, Status> {
+        let Some(of) = &view.flat else { return Ok(Vec::new()) };
+        Ok(self.flat(&of.body)?.holes.iter().map(|(centre, radius)| (centre.extend(0.0), *radius)).collect())
+    }
+
     /// The body a reference names, as the model has it now: its index, and the frame its geometry
     /// is in through the reference's occurrence path.
     fn body(&self, body: &str, feature: u64, path: &[u64]) -> std::result::Result<(usize, Mat), Status> {

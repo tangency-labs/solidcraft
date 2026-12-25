@@ -245,8 +245,9 @@ paper millimetres. This selection and extent interface is proposed in issue #941
 
 Two crossing patterned lines that show the centre of a circular feature in a drawing view.
 
-A manual mark follows a named model edge. Its extension beyond the circle is measured in paper
-millimetres, so changing the view scale does not change that extension.
+A manual mark follows a named model edge, or on a flat pattern view a round cut-out
+of the flat. Its extension beyond the circle is measured in paper millimetres, so changing the view
+scale does not change that extension.
 
 - **In SolidCraft:** `drawing.center_mark.add`, `drawing.center_mark.inspect`, and the drawing's
   `centre_marks` records.

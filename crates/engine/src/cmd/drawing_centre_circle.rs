@@ -3,17 +3,19 @@
 //! makes what the picked holes make: a mark, a line between two marks, or a pitch circle.
 
 use super::CommandSpec;
+use super::drawing_centre_mark::rim;
 use super::drawing_dimension::status_words;
 use super::drawing_view::{centre_warning, check_drawn};
 use crate::params::bad;
 use crate::schema::drawing_centre_circle::{AddParams, ChangeResult, CircleParams, CircleResult, EditParams, HoleResult, MadeResult};
+use crate::schema::drawing_dimension::{EdgeParam, OrFlatHole};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
 use solidcraft_doc::drawing::centre_circle::{CentreCircle, MAX_CIRCLE_HOLES, MIN_CIRCLE_HOLES, names_a_hole_twice};
-use solidcraft_doc::drawing::centre_line::CentreLine;
-use solidcraft_doc::drawing::centre_mark::CentreMark;
-use solidcraft_doc::drawing::dimension::{CornerPick, Reference, Status};
+use solidcraft_doc::drawing::centre_line::{CentreLine, CentrePoint};
+use solidcraft_doc::drawing::centre_mark::{CentreMark, MarkRim};
+use solidcraft_doc::drawing::dimension::{CornerPick, ModelEdge, Reference, Status};
 use solidcraft_doc::ids;
 use std::sync::Arc;
 
@@ -59,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_drawing()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<MadeResult>)
-        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); holes: 1 to 1024 face-on rim picks (one or two picks may also be open model arcs seen obliquely); overshoot_mm: on paper, how far each centre mark and radial line runs past its hole's rim, and a centre line past each hole's centre (its mark's arm already reaches past the rim) → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); holes: 1 to 1024 face-on rim picks (one or two picks may also be open model arcs seen obliquely, or on a flat pattern view round cut-outs of its flat, each {hole: [x, y]} as drawing.center_mark.add takes one); overshoot_mm: on paper, how far each centre mark and radial line runs past its hole's rim, and a centre line past each hole's centre (its mark's arm already reaches past the rim) → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -120,22 +122,28 @@ fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<
     let view = request.view.resolve(s, cmd)?;
     record.view(view).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(view))))?;
     crate::drawing_view::check_centre_view(&record, view, if circle { "centre circles" } else { "centre marks" }, cmd)?;
-    let holes = request
-        .holes
-        .iter()
-        .map(|hole| s.doc.edge_reference(&s.model, &hole.pick, &hole.path).map_err(|e| bad(cmd, e.to_string())))
-        .collect::<Result<Vec<_>>>()?;
-    check_drawn(s, &record, view, holes.iter().map(Reference::Edge), cmd)?;
-    if names_a_hole_twice(&holes) {
+    if circle && record.view(view).and_then(crate::drawing_view::no_model_edges).is_some() {
+        return Err(bad(cmd, "not supported yet: centre circles on a flat pattern view"));
+    }
+    let rims = request.holes.iter().map(|hole| rim(s, &record, view, hole, cmd)).collect::<Result<Vec<_>>>()?;
+    let edges: Vec<ModelEdge> = rims.iter().filter_map(|rim| rim.edge().cloned()).collect();
+    check_drawn(s, &record, view, edges.iter().map(Reference::Edge), cmd)?;
+    if names_a_hole_twice(&edges) || matches!(rims.as_slice(), [a, b] if a == b) {
         return Err(bad(cmd, "it names a hole twice"));
     }
     // A centre line joins the holes' centres, which it saves as points of its own.
-    let centres = match request.holes.as_slice() {
-        [a, b] => {
-            let centre = |hole: &crate::schema::drawing_dimension::EdgeParam| {
-                s.doc.corner_reference(&s.model, &CornerPick::Centre(hole.pick.clone()), &hole.path).map_err(|e| bad(cmd, e.to_string()))
+    let centres = match (request.holes.as_slice(), rims.as_slice()) {
+        ([a, b], [on_a, on_b]) => {
+            let centre = |hole: &OrFlatHole<EdgeParam>, rim: &MarkRim| match (hole, rim) {
+                (_, MarkRim::Flat(hole)) => Ok(CentrePoint::Flat(hole.clone())),
+                (OrFlatHole::Model(edge), MarkRim::Edge(_)) => s
+                    .doc
+                    .corner_reference(&s.model, &CornerPick::Centre(edge.pick.clone()), &edge.path)
+                    .map(CentrePoint::Model)
+                    .map_err(|e| bad(cmd, e.to_string())),
+                (OrFlatHole::Hole(_), MarkRim::Edge(_)) => Err(bad(cmd, "a flat pattern's hole has no model edge")),
             };
-            Some((centre(a)?, centre(b)?))
+            Some((centre(a, on_a)?, centre(b, on_b)?))
         }
         _ => None,
     };
@@ -144,10 +152,10 @@ fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<
     let mut made = Made::default();
     if circle {
         let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-        made.circles.push(Arc::new(CentreCircle { id, view, holes, overshoot_mm }));
+        made.circles.push(Arc::new(CentreCircle { id, view, holes: edges, overshoot_mm }));
         probe.add_centre_circles(made.circles.clone());
     } else {
-        for edge in holes {
+        for edge in rims {
             let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
             let mark = Arc::new(CentreMark { id, view, edge, overshoot_mm, end_overshoot_mm: None });
             probe.add_centre_marks([mark.clone()]);

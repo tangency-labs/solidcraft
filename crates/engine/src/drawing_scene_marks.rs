@@ -9,7 +9,7 @@ use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
 };
 use solidcraft_doc::drawing::centre_line::ENDS;
-use solidcraft_doc::drawing::centre_mark::ARMS;
+use solidcraft_doc::drawing::centre_mark::{ARMS, MAX_FLAT_MARKS};
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -178,6 +178,8 @@ pub(super) fn centre_groups(
     let resolved_circles = s.doc.resolve_centre_circles(&s.model, drawing, &wanted_circles);
     for (i, circle) in circles.into_iter().enumerate() {
         let (apart, line_group, iso) = view_info.get(&circle.view).copied().unwrap_or((None, drawing.line_group, false));
+        // A pitch circle names rims of the model, which a flat pattern view doesn't draw.
+        let apart = apart.or_else(|| drawing.view(circle.view).and_then(drawing_view::no_model_edges).map(|_| "a flat pattern view"));
         let result = if let Some(apart) = apart {
             Err(format!("centre annotations on {apart} are not supported yet"))
         } else {
@@ -207,11 +209,12 @@ pub(super) fn centre_groups(
     }
     for (id, (frame, at)) in frames {
         let Some(view) = drawing.view(*id) else { continue };
-        if crate::drawing_view::no_model_edges(view).is_some() {
-            continue;
-        }
         let Some(rule) = view.centre_marks.as_ref() else { continue };
         let iso = view_info.get(id).is_some_and(|&(_, _, iso)| iso);
+        if drawing_view::no_model_edges(view).is_some() {
+            groups.extend(flat_marks(s, drawing, *id, (frame, *at), iso).unwrap_or_else(|why| vec![automatic(*id, Err(why), None)]));
+            continue;
+        }
         let result = (|| -> Result<Vec<Mark>> {
             let view = drawing.resolve_view(*id).map_err(|e| bad(CMD, e.to_string()))?;
             // A saved rule cannot scan a view that draws its parts in another configuration or placement.
@@ -356,6 +359,25 @@ fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Sha
     }
 }
 
+/// The automatic centre marks of flat pattern view `id`: one on each round cut-out of the flat it draws
+/// (#39212), through its frame, or why there are none. None of them names a rim, so none is hidden alone.
+fn flat_marks(s: &Session, drawing: &Drawing, id: u64, (frame, at): (&ViewFrame, Vec2), iso: bool) -> std::result::Result<Vec<Mark>, String> {
+    if let Some(apart) = drawing_view::unsupported_centre_view(drawing, id) {
+        return Err(apart_why(apart));
+    }
+    let view = drawing.resolve_view(id).map_err(|e| e.to_string())?;
+    let holes = s.doc.flat_round_holes(&s.model, &view).map_err(missing)?;
+    if holes.len() > MAX_FLAT_MARKS {
+        return Err(format!("more than {MAX_FLAT_MARKS} round cut-outs to mark"));
+    }
+    let marked = holes.into_iter().map(|(centre, radius)| {
+        let radius = radius * frame.scale().factor();
+        let drawn = group(id, frame.to_paper(centre) + at, radius, CENTRE_MARK_OVERSHOOT_MM, view.line_group.value, iso);
+        automatic(id, drawn.map_err(|e| e.to_string()), None)
+    });
+    Ok(marked.collect())
+}
+
 fn automatic(view: u64, result: std::result::Result<Group, String>, rim: Option<(solidcraft_doc::drawing::dimension::ModelEdge, bool)>) -> Mark {
     let (group, why) = match result {
         Ok(group) => (Some(group), None),
@@ -405,7 +427,8 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
     marks
 }
 
-/// Eligible marks and lines for a saved view, independent of exclusions.
+/// Eligible marks and lines for a saved view, independent of exclusions: those named by a rim of the
+/// model, so none on a flat pattern view.
 pub(super) fn candidates(s: &Session, id: u64) -> Result<(Vec<MarkCandidate>, Vec<LineCandidate>)> {
     let drawing = s.drawing(CMD)?;
     if drawing.view(id).and_then(crate::drawing_view::no_model_edges).is_some() {
