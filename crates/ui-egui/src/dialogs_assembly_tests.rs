@@ -3209,10 +3209,11 @@ fn as_built_takes_a_component_with_a_sub_component_as_one() {
         let want = if outer_first { (json!(outer), json!(inner)) } else { (json!(inner), json!(outer)) };
         assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), want, "Outer with no body (Outer first {outer_first})");
         if outer_first {
-            // Position is active, so Other's row is not a third component, and picks no position.
+            // Position is active, so Other's row is not a third component: its origin is the position.
             click_row(&mut h, other);
             let d = h.app.dialog.as_ref().unwrap();
-            assert_eq!((d.inputs[0].items.len(), d.active, d.inputs[1].items.len()), (1, 1, 0), "Other's row changes nothing");
+            assert_eq!((d.inputs[0].items.len(), d.active), (1, 1), "Other's row leaves Components alone");
+            assert_eq!(d.inputs[1].items, vec![Sel::Occurrence { path: vec![other] }], "Other's origin is the position");
             let c = apply_commands(&h.app, d).unwrap();
             assert_eq!((c[0].1["a"].clone(), c[0].1["b"].clone()), (json!(outer), json!(inner)), "Other's row leaves the two components");
         }

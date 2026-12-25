@@ -3391,7 +3391,7 @@ fn occurrence_rows_inner(
         crate::dialogs_part_size::open(app, placement.component);
     }
     let rename_here = r.slow_rename && app.dialog.is_none();
-    if r.clicked && (takes_components && !only_selects(app, r.how.as_ref()) || crate::dialogs_move::picks_components(app)) {
+    if r.clicked && (takes_components && !only_selects(app, r.how.as_ref(), r.double) || crate::dialogs_move::picks_components(app)) {
         pick_row(app, rows.ui().ctx(), r.how.as_ref(), Sel::Occurrence { path: path.to_vec() });
     } else if r.clicked && !r.double && !rename_here {
         let names = app.session.occurrence_bodies(path, true).unwrap_or_default();
@@ -3809,7 +3809,7 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
             let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
         } else if r.clicked
             && app.dialog.as_ref().is_some_and(|d| crate::pick_frame::takes(d, crate::selection::JOINT_ORIGINS))
-            && !only_selects(app, r.how.as_ref())
+            && !only_selects(app, r.how.as_ref(), r.double)
         {
             pick_row(app, rows.ui().ctx(), r.how.as_ref(), sel);
         } else if r.clicked || (r.secondary.is_some() && !selected) {
@@ -5265,10 +5265,12 @@ fn release_dialog_value_focus(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether a click with Ctrl or Shift on a row leaves the open dialog's field alone: in a joint's
-/// field it selects rows, as it did before that field took them.
-fn only_selects(app: &SolveApp, how: Option<&How>) -> bool {
-    matches!(how, Some(How::Toggle | How::Range(_) | How::RangeAdd(_))) && app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps)
+/// Whether a click on a row leaves the open dialog's field alone. For a joint's field these are a
+/// click with Ctrl or Shift, which selects rows as it did before that field took them, and the
+/// second click of a double-click: the first one already went on to the joint's other side.
+fn only_selects(app: &SolveApp, how: Option<&How>, double: bool) -> bool {
+    (double || matches!(how, Some(How::Toggle | How::Range(_) | How::RangeAdd(_))))
+        && app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps)
 }
 
 /// Picks a component's or a joint origin's row into the open dialog's active field. A joint's
