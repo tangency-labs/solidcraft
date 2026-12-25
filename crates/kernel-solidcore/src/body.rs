@@ -2839,7 +2839,9 @@ impl Body {
     }
 
     /// For each of `points`, in order, the faces within `reach` of it by the exact distance to the
-    /// trimmed face, in face order: [`Body::faces_within`] for many points at once.
+    /// trimmed face, in face order: [`Body::faces_within`] for many points at once. Only a face
+    /// whose box ([`Body::face_boxes`]) comes within reach of a point is measured from it, all of
+    /// them in one kernel call.
     ///
     /// # Errors
     /// For a mesh body or one the kernel can't take, and when a distance can't be measured.
@@ -2847,27 +2849,26 @@ impl Body {
         if self.held_body().is_some() {
             return points.iter().map(|p| Ok(self.faces_within(*p, reach)?.into_iter().map(|(face, _)| face).collect())).collect();
         }
-        let mut found = vec![Vec::new(); points.len()];
-        if points.is_empty() {
+        let boxes = self.face_boxes().ok_or_else(|| KernelError::Invalid("faces near points: no exact faces".into()))?;
+        let near = |p: &Vec3| -> Vec<usize> { boxes.iter().enumerate().filter(|(_, b)| b.distance_to(*p) <= reach).map(|(face, _)| face).collect() };
+        let mut found: Vec<Vec<usize>> = points.iter().map(near).collect();
+        let pairs: Vec<(usize, [f64; 3])> =
+            points.iter().zip(&found).flat_map(|(p, faces)| faces.iter().map(|face| (*face, [p.x, p.y, p.z]))).collect();
+        if pairs.is_empty() {
             return Ok(found);
         }
-        let form = self.ops_body().ok_or_else(|| KernelError::Invalid("faces near points: a mesh body".into()))?;
-        let (ops, order) = &*form;
-        // The kernel's answer is dense, one distance per face per point, and each call reads
-        // every face again: at most 16 MB of distances a call.
-        let batch = (1_048_576 / self.face_count().max(1)).clamp(1, 2048);
-        for (samples, near) in points.chunks(batch).zip(found.chunks_mut(batch)) {
-            let xyz: Vec<_> = samples.iter().map(|p| [p.x, p.y, p.z]).collect();
-            let distances = ops.face_distances_within(order, &xyz, reach).map_err(|e| KernelError::Failed(format!("faces near points: {e}")))?;
-            for (face, row) in distances.into_iter().enumerate() {
-                for (near, distance) in near.iter_mut().zip(row) {
-                    if distance.is_some_and(|d| d <= reach) {
-                        near.push(face);
-                    }
+        let mut measured = self.closest_on_faces(&pairs)?.into_iter();
+        let mut failed = false;
+        for faces in &mut found {
+            faces.retain(|_| match measured.next().flatten() {
+                Some(closest) => closest.distance <= reach,
+                None => {
+                    failed = true;
+                    false
                 }
-            }
+            });
         }
-        Ok(found)
+        if failed { Err(KernelError::Failed("faces near points: a distance can't be measured".into())) } else { Ok(found) }
     }
 
     /// Every face within `reach` of `p`, by its exact distance to the trimmed face, in face

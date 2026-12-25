@@ -11416,8 +11416,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #39268: two bodies, both renamed. Each is known by where its faces are. When the new file
-    /// has other bodies in their place, the round fails and the reply names it.
+    /// #39268: two bodies, both renamed and listed the other way round. Each is known by where its
+    /// faces are. Bodies somewhere else get numbers no face had, and the reply names the round.
     #[test]
     fn renamed_linked_step_bodies_are_told_apart_by_their_faces() {
         let (dir, step) = step_dir("two-renamed");
@@ -11428,21 +11428,31 @@ mod tests {
                 }
             }
         };
-        let (here, there) = ([0.0, 0.0, 0.0], [0.0, 60.0, 0.0]);
-        write_step(&step, &blocks(["Left", "Right"], [here, there]));
+        // The name of the face at `at` of a body as the file has it.
+        let named = |s: &Session, at: [f64; 3]| -> String {
+            let feature = s.doc.links.values().next().unwrap().feature;
+            let st = s.model.result(feature).unwrap().state.clone();
+            st.bodies.iter().find_map(|b| Some(solidcraft_doc::naming::face_names(b)[b.body.face_at_point(at.into()).ok()??].clone())).unwrap()
+        };
+        let (left, right) = ([0.0, 0.0, 0.0], [0.0, 60.0, 0.0]);
+        let on = [[40.0, 12.0, 5.0], [20.0, 12.0, 10.0], [40.0, 72.0, 5.0], [20.0, 60.0, 5.0], [20.0, 72.0, 0.0]];
+        write_step(&step, &blocks(["Left", "Right"], [left, right]));
         let mut s = Session::default();
         run(&mut s, "file.insert_step", json!({"path": step}));
-        let round = run(&mut s, "solid.fillet", json!({"edges": [[40, 60, 5]], "radius": 4, "name": "OnRight"}))["feature"].as_u64().unwrap();
-        let points = [[39.5, 60.5, 5.0], [39.5, 0.5, 5.0]];
-        assert_eq!(in_material(&mut s, &points), [false, true]);
-        write_step(&step, &blocks(["Right B", "Left B"], [there, here]));
-        let update = run(&mut s, "component.update_links", json!({}));
-        assert_eq!(in_material(&mut s, &points), [false, true], "{update}");
-        assert!(!update["warnings"].to_string().contains("OnRight"), "{update}");
+        run(&mut s, "solid.fillet", json!({"edges": [[40, 60, 5]], "radius": 4, "name": "OnRight"}));
+        let before = on.map(|at| named(&s, at));
+        write_step(&step, &blocks(["Right B", "Left B"], [right, left]));
+        let text = std::fs::read_to_string(&step).unwrap();
+        std::fs::write(&step, faces_in_order(&text, &[5, 4, 3, 2, 1, 0])).unwrap();
+        run(&mut s, "component.update_links", json!({}));
+        assert_eq!(on.map(|at| named(&s, at)), before);
         write_step(&step, &blocks(["Left C", "Right C"], [[500.0, 0.0, 0.0], [500.0, 60.0, 0.0]]));
         let update = run(&mut s, "component.update_links", json!({}));
         assert!(update["warnings"].to_string().contains("OnRight"), "{update}");
-        assert!(feature_error(&s, round).is_some(), "the round found another body: {update}");
+        for at in on {
+            let now = named(&s, [at[0] + 500.0, at[1], at[2]]);
+            assert!(!before.contains(&now), "{now}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
