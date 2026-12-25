@@ -25605,7 +25605,12 @@ fn feature_tools_with_constructor(
             if let Some(sk) = sketch {
                 let stored = require_sketch(doc, st, sk.0, "sketch")?;
                 let ss = constructor_profile_in_frame(doc, stored, f)?;
-                let regions = select_profiles(&ss, profiles)?;
+                let selected = select_profiles(&ss, profiles)?;
+                let regions = if matches!(profiles, ProfileSel::Curves { loops, .. } if loops.len() == 1) && selected.len() > 1 {
+                    solidcraft_sketch::merge_regions(&selected)
+                } else {
+                    selected
+                };
                 if regions.iter().any(|r| !r.holes.is_empty()) {
                     return Err(DocError::Invalid("a coil from a sketch takes a profile without holes".into()));
                 }

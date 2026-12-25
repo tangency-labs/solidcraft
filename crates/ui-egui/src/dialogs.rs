@@ -14434,6 +14434,7 @@ fn profile_indices_for_edit(ss: &solidcraft_engine::doc::SolvedSketch, sel: &Pro
             recovered = rebuilt;
             found
         }
+        // Keep every piece when a saved loop splits at a line-arc touch (#40159).
         ProfileSel::Curves { loops, sides } => match solidcraft_engine::doc::profile_selection_for_edit(ss, sel) {
             Ok((found, rebuilt)) => {
                 recovered = rebuilt;
