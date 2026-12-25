@@ -3340,3 +3340,81 @@ fn two_sides_moved_together_keep_the_names_they_get_moved_apart() {
     assert_eq!(names(&[json!([[100, 30, 1], [50, 60, 1]])]), apart);
     assert_eq!(names(&[]), apart, "as if they had not moved");
 }
+
+/// A plate 87.534 x 55.655 x 2 with a flange on each long side, whose end at x = 87.534 is moved in
+/// by 1.386 and then again by 0.884. The first move edited, the body is the profile times what both
+/// leave of the length, and so is the flat pattern. Edited to 2.122, the second move no longer finds
+/// its face, as before a moved side had a flat pattern: it is named, and the body is without it.
+#[test]
+fn the_first_of_two_moves_of_an_end_can_be_edited() {
+    let mut s = session();
+    rule(&mut s, "Q", 2.0, 0.5, 3.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [87.534, 55.655]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[43.767, 0, 2]], "height": 16.287}));
+    run(&mut s, "sheet.flange", json!({"edges": [[43.767, 55.655, 2]], "height": 12.572}));
+    let profile = exact_volume(&s) / 87.534;
+    run(&mut s, "solid.offset_face", json!({"faces": [[87.534, 27.8275, 1]], "distance": -1.386, "name": "Move"}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[86.148, 27.8275, 1]], "distance": -0.884, "name": "Again"}));
+    for by in [2.27, 2.122, 1.0, 1.386] {
+        let r = run(&mut s, "timeline.edit", json!({"feature": "Move", "set": {"distance": -by}}));
+        let failing = r["failing"].as_array().cloned().unwrap_or_default();
+        let lost = failing.iter().any(|f| f["feature"] == "Again");
+        assert!(!lost || by == 2.122, "{by}: {r}");
+        let long = 87.534 - by - if lost { 0.0 } else { 0.884 };
+        assert!((exact_volume(&s) - profile * long).abs() < 1e-6 * profile * long, "{by}: {} of {}", exact_volume(&s), profile * long);
+        assert!((flat_sides(&mut s)[1] - long).abs() < 1e-5, "{by}");
+    }
+}
+
+/// A perforated sheet has the holes it was made with when a side of it is moved out: the sheet
+/// doesn't follow the move, so its flat pattern is refused. The plate is 100 x 60 x 3, its 1 mm
+/// margin and 10 mm grid of 2 mm holes give 16 more in the 20 mm added at x = 100.
+#[test]
+fn a_perforated_sheet_gains_no_holes_when_its_side_is_moved() {
+    for perforated in [false, true] {
+        let mut s = session();
+        rule(&mut s, "Q", 3.0, 0.44, 2.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 3]], "height": 30, "angle": "35 deg"}));
+        if perforated {
+            run(&mut s, "sheet.perforate", json!({"diameter": 2, "pitch": 10, "margin": 1, "pattern": "square"}));
+        }
+        let total = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let (body, all) = (exact_volume(&s), total(&mut s));
+        assert_eq!(perforated, body - all > 1.0, "the holes come off the measure: {body}, {all}");
+        run(&mut s, "solid.offset_face", json!({"faces": [[100, 30, 1.5]], "distance": 20}));
+        let grown = body * 0.2;
+        assert!((exact_volume(&s) - body - grown).abs() < 1e-6 * body);
+        assert!((total(&mut s) - all - grown).abs() < 1e-6 * body, "{} vs {}", total(&mut s), all + grown);
+        assert_eq!(s.execute("sheet.flat_pattern", &json!({})).is_err(), perforated);
+    }
+}
+
+/// `sheet-perforated-side-moved-*.sc`, saved by 0.71.0 and 0.72.0: the perforated plate above with
+/// its side moved out 20 mm. It opens with the holes it was made with, and has the same when
+/// computed again and when the move is edited: 2 mm more adds the plate's section over 2 mm.
+#[test]
+fn a_saved_perforated_sheet_with_a_moved_side_gains_no_holes() {
+    let total = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    for release in ["0.71.0", "0.72.0"] {
+        let file = format!("src/tests/fixtures/sheet-perforated-side-moved-{release}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let saved = 31280.632323;
+        assert!((total(&mut s) - saved).abs() < 1e-3, "{release}: {}", total(&mut s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{release}: {said:?}");
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert!((total(&mut s) - saved).abs() < 1e-3, "{release}, computed: {}", total(&mut s));
+        let section = exact_volume(&s) / 120.0;
+        run(&mut s, "timeline.edit", json!({"feature": "Move", "set": {"distance": 22}}));
+        assert!((total(&mut s) - saved - 2.0 * section).abs() < 1e-3, "{release}, edited: {}", total(&mut s));
+    }
+}

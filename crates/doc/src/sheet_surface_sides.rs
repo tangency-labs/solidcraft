@@ -28,6 +28,9 @@ impl MovedSides {
     /// The sheet `sk` of the body `was`, moved as the feature moved the body to `now`, and its body
     /// built again; none where the sheet has no such side, or where that body is not `now`.
     pub fn on_sheet(&self, sk: &SurfaceSheet, was: &Body, now: &Body) -> Result<Option<(SurfaceSheet, Body)>> {
+        if !follows_moves(sk) {
+            return Ok(None);
+        }
         let tol = crate::sheet_surface_cuts::tolerance(was);
         let Some(mut out) = unless_stopped(self.moved(sk, was, now, tol))?.flatten() else { return Ok(None) };
         // A sheet that can't be built so isn't what the feature left.
@@ -149,6 +152,13 @@ impl MovedSides {
         }
         Ok(Some(out))
     }
+}
+
+/// Whether a moved side is read back onto the sheet `sk`. Not onto one with a perforation field:
+/// its holes lie where the field's grid puts them on the flat's outline, so a larger outline would
+/// have more of them than were made, and no body shows it, as the holes are not cut into it.
+pub(crate) fn follows_moves(sk: &SurfaceSheet) -> bool {
+    sk.perforations.is_empty()
 }
 
 /// What `r` holds, none where it failed: the sheet is left as it was then. Only a stopped
