@@ -21432,3 +21432,92 @@ fn a_slab_that_crosses_a_blocks_side_within_the_tolerance_joins() {
         }
     }
 }
+
+/// Joins the block [0, 10] x [0, 6] x [0, 2] and a slab 1 wide, from x = 1 to 2 and up to y = 8,
+/// whose front lies a depth `d` in the block at one end and `g` off it at the other, for every
+/// `(d, g)` of `rows`: the deep end at x = 1 and, mirrored, at x = 2, each with the block and
+/// with the slab first. The rows that are not one valid solid of the right volume, by name.
+///
+/// Exactly, the join is 120 + 2 (2 + (d - g) / 2 - d^2 / (2 (d + g))): the two boxes' volumes,
+/// the slab's front moved by its mean offset, less the overlap up to where the planes cross,
+/// d / (d + g) from the deep end. Merging what lies within the tolerance moves a side 1 x 2 by at
+/// most 2e-5.
+fn slab_joins_that_are_wrong(rows: &[(f64, f64)]) -> Vec<String> {
+    let join = |a: Body, b: Body, want: f64| -> Result<(), String> {
+        let u = boolean(a, b, BooleanOp::Union)
+            .map_err(|e| e.to_string())?
+            .ok_or("nothing left")?;
+        let solids = u.solid_count().map_err(|e| e.to_string())?;
+        if solids != 1 {
+            return Err(format!("{solids} solids"));
+        }
+        if !u.is_manifold_solid().map_err(|e| e.to_string())? {
+            return Err("not a manifold solid".to_owned());
+        }
+        let report = u.check(CheckLevel::All).map_err(|e| e.to_string())?;
+        if !report.is_valid() {
+            return Err(format!("not valid: {}", report.text));
+        }
+        let v = u.volume(1e-8).map_err(|e| e.to_string())?;
+        if (v - want).abs() <= 2e-5 * 2.0 + 1e-7 {
+            Ok(())
+        } else {
+            Err(format!("volume {v}, exactly {want}"))
+        }
+    };
+    let block = || prism_from_the_ground(&[[0.0, 0.0], [10.0, 0.0], [10.0, 6.0], [0.0, 6.0]], 2.0);
+    let mut wrong = Vec::new();
+    for &(d, g) in rows {
+        let want = 120.0 + 2.0 * (2.0 + (d - g) / 2.0 - d * d / (2.0 * (d + g)));
+        for (side, at_1, at_2) in [("plain", -d, g), ("mirrored", g, -d)] {
+            let slab = || {
+                prism_from_the_ground(
+                    &[[1.0, 6.0 + at_1], [2.0, 6.0 + at_2], [2.0, 8.0], [1.0, 8.0]],
+                    2.0,
+                )
+            };
+            for (order, a, b) in [
+                ("block first", block(), slab()),
+                ("slab first", slab(), block()),
+            ] {
+                if let Err(why) = join(a, b, want) {
+                    wrong.push(format!("d {d:e}, g {g:e}, {side}, {order}: {why}"));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+/// #39918: a slab turned against a block's side, one corner up to 1e-5 in it, joins in either
+/// order. Between that corner and the line where the two sides cross lie two strips, one of each
+/// side, with the same four edges. At the corner's edge, d off the block's side, the strips'
+/// directions alone put each outside the other body, and where that edge was read first the union
+/// kept both: refused, with the slab first, from 0.001 degrees on (g = 1.446e-5 at d = 3e-6).
+/// Which edge comes first depends on the operands' order and on which end is the deep one.
+#[test]
+fn a_slab_joined_onto_a_block_builds_in_either_order() {
+    all_fixes();
+    let wrong = slab_joins_that_are_wrong(&[
+        (3e-6, 1.445e-5),
+        (3e-6, 1.446e-5),
+        (3e-6, 1.5e-5),
+        (3e-6, 1e-4),
+        (3e-6, 1e-3),
+        (3e-6, 1e-2),
+        (3e-6, 0.1),
+        (1e-7, 1e-3),
+        (9.9e-6, 1e-3),
+    ]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #39918: as [`a_slab_joined_onto_a_block_builds_in_either_order`], the corner deeper than one
+/// body's tolerance, 1e-5, and within the two together, 2e-5. There the strips no longer read as
+/// one surface at their short edges either, and both orders were refused.
+#[test]
+fn a_slab_joined_onto_a_block_past_one_tolerance_builds_in_either_order() {
+    all_fixes();
+    let wrong = slab_joins_that_are_wrong(&[(1.1e-5, 1e-3), (1.5e-5, 1e-3), (1.9e-5, 1e-3)]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
