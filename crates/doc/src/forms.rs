@@ -347,6 +347,11 @@ fn convert_source_with_preview(
     }
 }
 
+/// `body`, made in the Form's own axes, where `placement` puts it.
+fn placed(body: crate::kernel::Body, placement: &Placement) -> Result<crate::kernel::Body> {
+    if placement.is_identity() { Ok(body) } else { Ok(crate::kernel::place_matrix(&body, placement.matrix())?) }
+}
+
 /// The body `source`'s sheets sew into.
 fn convert_fitted(
     definition: &Definition,
@@ -422,9 +427,7 @@ fn convert_fitted(
         // The same faces in the same order, so the patch owners stand.
         body = crate::kernel::as_surface(&body)?;
     }
-    if !definition.placement.is_identity() {
-        body = crate::kernel::place_matrix(&body, definition.placement.matrix())?;
-    }
+    body = placed(body, &definition.placement)?;
     Ok((
         body,
         ConversionReport {
@@ -4231,6 +4234,16 @@ mod tests {
         };
         assert!(settled(&points_only));
         assert!(settled(&finished));
+        // Finish settles a Form in the design's axes and saves it in its component's: the kept body
+        // is placed as the saved Form is.
+        use cad_values::Vec3;
+        let turned = Placement { origin: Vec3::new(80.3, 20.7, 5.1), axes: [Vec3::Y, Vec3::new(-1.0, 0.0, 0.0), Vec3::Z] };
+        let mut elsewhere = finished.clone().settle_star_points(0.05).unwrap();
+        elsewhere.placement = turned;
+        let fits = fits_on_this_thread();
+        let kept = format!("{:?}", convert_settled(&elsewhere, 0.05).unwrap().0.record());
+        assert_eq!(fits_on_this_thread(), fits, "the kept body is used");
+        assert_eq!(kept, own(&elsewhere));
         assert!(!settled(&sphere), "the sphere's patches are fitted on their own");
         assert!(!settled(&made("torus", [2; 3], true)), "a torus has no star point");
         // A fit that fails leaves the Form to its evaluation, without the mark; a cancel stops Finish.
