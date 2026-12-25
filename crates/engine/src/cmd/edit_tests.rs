@@ -481,6 +481,28 @@ fn redefining_a_fillet_as_g2_on_sloped_ends_survives_undo_and_reopen() {
     assert!((volume(&reopened) - expected(3.0)).abs() < 1e-8 * 12000.0);
 }
 
+/// A session that keeps failed features (#34504, Allow acceptance of failed features) keeps an
+/// edit that makes a fillet fail, with the fillet in its failed state, as one undo step; off, the
+/// edit is refused.
+#[test]
+fn a_session_that_keeps_failed_features_keeps_an_edit_that_fails() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2, "name": "Round"}))["feature"].as_u64().unwrap();
+    let edit = json!({"feature": id, "command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 100}});
+    let before = s.doc.clone();
+    assert!(s.execute("timeline.redefine", &edit).is_err());
+    assert_eq!(s.doc, before);
+    s.set_keep_failed_features(true);
+    let reply = run(&mut s, "timeline.redefine", edit);
+    let error = reply["error"].as_str().map(str::to_string);
+    assert!(error.is_some(), "{reply}");
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), error);
+    assert_ne!(s.doc, before, "the edit is kept");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
 #[test]
 fn redefining_a_blend_replaces_persistent_edge_selection_and_survives_resize() {
     let mut s = Session::default();
@@ -6789,6 +6811,76 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
     for id in [later, later_component] {
         assert!(id != plane && id != component, "id {id} was given before: plane {plane}, component {component}");
     }
+}
+
+#[test]
+fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
+    // A sheet lofted straight between two curves, its left side the line from (0, 0, 0) to
+    // (0, 2, 25). The strip on it has two handles on its far edge, 6 mm behind the sheet.
+    let mut s = Session::default();
+    for (plane, name, points) in [("XY", "S1", json!([[0, 0], [8, 6], [22, 3], [32, 0]])), ("Up", "S2", json!([[0, 2], [9, 9], [21, 6], [32, 3]]))] {
+        if plane == "Up" {
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "Up"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "S1", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Skin"}));
+    let handles = json!([[[8.0, -6.0, 8.0], [8.0, -6.0, 17.0]]]);
+    let (left, right) = (json!([0, 1, 12.5]), json!([32, 1.5, 12.5]));
+    let strip = json!({"body": "Skin", "edges": [left], "distance": 4, "mode": "normal"});
+    let mut shaped = strip.clone();
+    shaped["far"] = handles.clone();
+    shaped["body_name"] = json!("Strip");
+    shaped["name"] = json!("Strip1");
+    let id = run(&mut s, "surface.ruled", shaped)["feature"].as_u64().unwrap();
+    let area = |s: &Session| s.world_state().unwrap().body("Strip").unwrap().measure().unwrap().area;
+    let far = |s: &Session| match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::SurfaceRuled { far, .. } => json!(far),
+        other => panic!("{other:?}"),
+    };
+    let made = area(&s);
+    // The area of the same strip made anew, with `far` and `distance` as given.
+    let fresh = |s: &Session, distance: f64, far: &Value| {
+        let mut s = s.scratch();
+        let made =
+            run(&mut s, "surface.ruled", json!({"body": "Skin", "edges": [[0, 1, 12.5]], "distance": distance, "far": far, "body_name": "Fresh"}));
+        assert!(made["feature"].is_u64(), "{made}");
+        s.world_state().unwrap().body("Fresh").unwrap().measure().unwrap().area
+    };
+    let edit = |s: &mut Session, params: &Value| {
+        s.execute("timeline.redefine", &json!({"feature": "Strip1", "command": "surface.ruled", "params": params})).map_err(|e| e.to_string())
+    };
+
+    // As the window sends it, picked where it was and elsewhere along the same edge.
+    let mut elsewhere = strip.clone();
+    elsewhere["edges"] = json!([[0, 0.4, 5]]);
+    for params in [&strip, &elsewhere] {
+        edit(&mut s, params).unwrap();
+        assert_eq!(far(&s), handles, "{params}");
+        assert!((area(&s) - made).abs() < 1e-6, "{params}: {made} mm² became {}", area(&s));
+    }
+    let mut wider = strip.clone();
+    wider["distance"] = json!(6);
+    edit(&mut s, &wider).unwrap();
+    assert_eq!(far(&s), handles, "a new distance keeps them");
+    assert!((area(&s) - fresh(&s, 6.0, &handles)).abs() < 1e-6, "6 mm wide with the same handles: {}", area(&s));
+    edit(&mut s, &strip).unwrap();
+
+    // On another edge they fit nothing: refused, and the strip is as it was.
+    let mut other = strip.clone();
+    other["edges"] = json!([right]);
+    let refused = edit(&mut s, &other).unwrap_err();
+    assert!(refused.contains("handles on its far edge"), "{refused}");
+    assert!((area(&s) - made).abs() < 1e-6);
+    // `null` takes them away: the strip is the plain one.
+    let mut plain = strip.clone();
+    plain["far"] = Value::Null;
+    edit(&mut s, &plain).unwrap();
+    assert_eq!(far(&s), json!([]));
+    assert!((area(&s) - fresh(&s, 4.0, &Value::Null)).abs() < 1e-6 && area(&s) < made - 50.0, "{} mm², {made} mm² with them", area(&s));
 }
 
 #[test]
