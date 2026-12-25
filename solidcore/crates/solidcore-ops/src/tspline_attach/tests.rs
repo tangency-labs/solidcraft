@@ -3998,6 +3998,92 @@ fn a_sheet_beside_a_small_arc_that_turns_towards_it_does_not_fold() {
     }
 }
 
+/// A sheet attached to a straight wall along x of the size `k`, its next side along a curve at Touch, their
+/// corner at the start or the end (`at_end`) of the wall's edge. The edge's control points lie at `places`
+/// from the corner, each with the wall's width there, on `knots` from the corner.
+fn beside_a_widening_wall(
+    k: f64,
+    order: usize,
+    at_end: bool,
+    places: &[[f64; 2]],
+    knots: &[f64],
+) -> AttachedSheet {
+    let x = |t: f64| k * if at_end { 1.0 - t } else { t };
+    let at = |t: f64, z: f64| CPoint::from_point(Vec3::new(x(t), 0.0, z * k));
+    let degree = knots.len() - places.len() - 1;
+    let mut net: Vec<Vec<CPoint>> = places
+        .iter()
+        .map(|&[t, width]| vec![at(t, 0.0), at(t, width)])
+        .collect();
+    let mut along = knots.to_vec();
+    if at_end {
+        net.reverse();
+        along = along.iter().rev().map(|u| 1.0 - u).collect();
+    }
+    let across = vec![0.0, 0.0, 1.0, 1.0];
+    let wall = net_body(&Net::new(net, degree, 1, along, across).unwrap());
+    let rec = wall.to_record().unwrap().0;
+    // the sheet hangs below the wall and leans out of its plane
+    let cage = TSpline::flat_cage([k, 0.4 * k], [4, 3], 3).unwrap();
+    let placed: Vec<solidcore_record::Vec3> = cage
+        .points()
+        .iter()
+        .map(|p| solidcore_record::Vec3::new(p.x, 0.8 * (0.4 * k - p.y), p.y - 0.4 * k))
+        .collect();
+    let cage = TSpline::new(cage.mesh().clone(), cage.degree(), &placed, &cage.weights()).unwrap();
+    let bezier = [[0.0, 0.0], [0.0, -0.15], [0.2, -0.25], [0.32, -0.4]];
+    let curve = Curve::Spline {
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        points: bezier
+            .iter()
+            .map(|p| [x(0.0), p[0] * k, p[1] * k])
+            .collect(),
+    };
+    let ties = [
+        (
+            0,
+            Tied::Edges(Tie {
+                side: Side::T1,
+                order,
+                target: &rec,
+                chain: vec![edge_between(&rec, [0.0; 3], [k, 0.0, 0.0])],
+                pins: Vec::new(),
+            }),
+        ),
+        (
+            0,
+            Tied::Curves(CurveTie {
+                side: if at_end { Side::S1 } else { Side::S0 },
+                order: 0,
+                curves: vec![vec![(curve, [0.0, 1.0])]],
+                tolerance: 1e-6 * k.max(1.0),
+            }),
+        ),
+    ];
+    attached_sheet_tied(&cage, &ties, &[]).unwrap()
+}
+
+/// The length the sheet leaves the edge with, at parts of the way from the corner to the first line.
+fn row_beside_the_corner(sheet: &AttachedSheet, at_end: bool, cells: f64) -> Vec<f64> {
+    let top = sheet.faces.iter().map(|f| f.rect[1][1]).fold(0.0, f64::max);
+    let side = |f: &&SheetFace| {
+        f.rect[1][1] == top && f.rect[0][usize::from(at_end)] == if at_end { cells } else { 0.0 }
+    };
+    let f = sheet.faces.iter().find(side).unwrap();
+    let net = face_net(f);
+    let [u0, u1] = f.rect[0];
+    assert_eq!(u1 - u0, 1.0, "the corner face is one cell");
+    (0..=20)
+        .map(|i| {
+            let t = f64::from(i) / 20.0;
+            let u = if at_end { u1 - t } else { u0 + t };
+            let span = if u == u1 { Span::Right } else { Span::Left };
+            let d = net.derivs(u, top, span, Span::Right, false, 1, 1).unwrap();
+            d[0][1].length()
+        })
+        .collect()
+}
+
 /// A sheet attached to a straight wall that widens along the edge, from 0.1 or 0.4 to 1, its next side along a
 /// curve at Touch: beside that corner the wall's own cross parameter runs three times as fast at the
 /// corner face's far end as at the corner. The row the sheet leaves with runs from its length at the corner
@@ -4010,90 +4096,16 @@ fn a_row_beside_a_corner_keeps_its_length_where_the_neighbour_widens() {
     crate::test_corpus::rig_fixes();
     let build = |k: f64, order: usize, at_end: bool, narrow: f64, joint: bool| {
         // the corner lies at the narrow end
-        let x = |t: f64| k * if at_end { 1.0 - t } else { t };
-        let width = |t: f64| k * (narrow + (1.0 - narrow) * t);
-        let at = |t: f64, z: f64| CPoint::from_point(Vec3::new(x(t), 0.0, z));
+        let width = |t: f64| [t, narrow + (1.0 - narrow) * t];
         // with a joint, a cubic in the edge's direction whose second derivative jumps at 0.1
-        let (degree, places, knots) = if joint {
-            (
-                3,
-                vec![0.0, 0.025, 0.2 / 3.0, 0.4, 0.7, 1.0],
-                vec![0.0, 0.0, 0.0, 0.0, 0.1, 0.1, 1.0, 1.0, 1.0, 1.0],
-            )
+        if joint {
+            let places = [0.0, 0.025, 0.2 / 3.0, 0.4, 0.7, 1.0].map(width);
+            let knots = [0.0, 0.0, 0.0, 0.0, 0.1, 0.1, 1.0, 1.0, 1.0, 1.0];
+            beside_a_widening_wall(k, order, at_end, &places, &knots)
         } else {
-            (1, vec![0.0, 1.0], vec![0.0, 0.0, 1.0, 1.0])
-        };
-        let mut net: Vec<Vec<CPoint>> = places
-            .iter()
-            .map(|&t| vec![at(t, 0.0), at(t, width(t))])
-            .collect();
-        let mut along = knots;
-        if at_end {
-            net.reverse();
-            along = along.iter().rev().map(|u| 1.0 - u).collect();
+            let places = [0.0, 1.0].map(width);
+            beside_a_widening_wall(k, order, at_end, &places, &[0.0, 0.0, 1.0, 1.0])
         }
-        let across = vec![0.0, 0.0, 1.0, 1.0];
-        let wall = net_body(&Net::new(net, degree, 1, along, across).unwrap());
-        let rec = wall.to_record().unwrap().0;
-        // the sheet hangs below the wall and leans out of its plane
-        let cage = TSpline::flat_cage([k, 0.4 * k], [4, 3], 3).unwrap();
-        let placed: Vec<solidcore_record::Vec3> = cage
-            .points()
-            .iter()
-            .map(|p| solidcore_record::Vec3::new(p.x, 0.8 * (0.4 * k - p.y), p.y - 0.4 * k))
-            .collect();
-        let cage =
-            TSpline::new(cage.mesh().clone(), cage.degree(), &placed, &cage.weights()).unwrap();
-        let bezier = [[0.0, 0.0], [0.0, -0.15], [0.2, -0.25], [0.32, -0.4]];
-        let curve = Curve::Spline {
-            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-            points: bezier
-                .iter()
-                .map(|p| [x(0.0), p[0] * k, p[1] * k])
-                .collect(),
-        };
-        let ties = [
-            (
-                0,
-                Tied::Edges(Tie {
-                    side: Side::T1,
-                    order,
-                    target: &rec,
-                    chain: vec![edge_between(&rec, [0.0; 3], [k, 0.0, 0.0])],
-                    pins: Vec::new(),
-                }),
-            ),
-            (
-                0,
-                Tied::Curves(CurveTie {
-                    side: if at_end { Side::S1 } else { Side::S0 },
-                    order: 0,
-                    curves: vec![vec![(curve, [0.0, 1.0])]],
-                    tolerance: 1e-6 * k.max(1.0),
-                }),
-            ),
-        ];
-        attached_sheet_tied(&cage, &ties, &[]).unwrap()
-    };
-    // the length the sheet leaves the edge with, at parts of the way from the corner to the first line
-    let lengths = |sheet: &AttachedSheet, at_end: bool| -> Vec<f64> {
-        let top = sheet.faces.iter().map(|f| f.rect[1][1]).fold(0.0, f64::max);
-        let side = |f: &&SheetFace| {
-            f.rect[1][1] == top && f.rect[0][usize::from(at_end)] == if at_end { 4.0 } else { 0.0 }
-        };
-        let f = sheet.faces.iter().find(side).unwrap();
-        let net = face_net(f);
-        let [u0, u1] = f.rect[0];
-        assert_eq!(u1 - u0, 1.0, "the corner face is one cell");
-        (0..=20)
-            .map(|i| {
-                let t = f64::from(i) / 20.0;
-                let u = if at_end { u1 - t } else { u0 + t };
-                let span = if u == u1 { Span::Right } else { Span::Left };
-                let d = net.derivs(u, top, span, Span::Right, false, 1, 1).unwrap();
-                d[0][1].length()
-            })
-            .collect()
     };
     let cases = [1, 2].into_iter().flat_map(|order| {
         [false, true].into_iter().flat_map(move |at_end| {
@@ -4113,7 +4125,10 @@ fn a_row_beside_a_corner_keeps_its_length_where_the_neighbour_widens() {
             let seam = &sheet.seams[0];
             assert!(seam.gap < 1e-9 * k.max(1.0), "{name}: gap {}", seam.gap);
             assert!(seam.angle < 1e-6, "{name}: angle {}", seam.angle);
-            let rows: Vec<f64> = lengths(&sheet, at_end).iter().map(|l| l / k).collect();
+            let rows: Vec<f64> = row_beside_the_corner(&sheet, at_end, 4.0)
+                .iter()
+                .map(|l| l / k)
+                .collect();
             let most = rows[0].max(rows[20]);
             for (i, l) in rows.iter().enumerate() {
                 assert!(*l <= over * most, "{name}: {l} at {i}, over {most}");
@@ -4128,6 +4143,44 @@ fn a_row_beside_a_corner_keeps_its_length_where_the_neighbour_widens() {
             let body = Body::from_record(&rec, false).unwrap().0;
             let check = body.check(crate::check::CheckLevel::All).unwrap();
             assert!(check.is_valid(), "{name}: {}", check.text);
+        }
+    }
+}
+
+/// The same sheet beside a wall that narrows from 1 to 0.7 over an edge's first hundredth, which holds a
+/// fifth of its length, and runs on slowly past a joint there. The wall's cross parameter changes its slope
+/// at that joint many times over. The change stays at the joint: the sheet is made, the row it leaves with
+/// is nowhere longer or shorter than at both ends by more than a twentieth, and it is one body that passes the
+/// check. So it is for a scaled copy.
+#[test]
+fn a_corners_row_keeps_its_length_past_a_joint_where_the_edge_slows_down() {
+    crate::test_corpus::rig_fixes();
+    let places = [
+        [0.0, 1.0],
+        [0.1, 0.9],
+        [0.198, 0.8],
+        [0.2, 0.7],
+        [0.4, 0.6],
+        [0.7, 0.5],
+        [1.0, 0.4],
+    ];
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.01, 0.01, 0.01, 1.0, 1.0, 1.0, 1.0];
+    for at_end in [false, true] {
+        for k in [1.0, 0.1, 1000.0] {
+            let name = format!("corner at the end {at_end}, size {k}");
+            let sheet = beside_a_widening_wall(k, 1, at_end, &places, &knots);
+            let row = row_beside_the_corner(&sheet, at_end, 4.0);
+            let (a, b) = (row[0], row[row.len() - 1]);
+            for r in &row {
+                assert!(
+                    *r <= 1.05 * a.max(b) && *r >= 0.95 * a.min(b),
+                    "{name}: {row:?}"
+                );
+            }
+            let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
+            let body = Body::from_record(&rec, false).unwrap().0;
+            let check = body.check(crate::check::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{name}: {check}");
         }
     }
 }

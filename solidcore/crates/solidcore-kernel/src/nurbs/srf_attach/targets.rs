@@ -244,6 +244,12 @@
 //! `p / s`, its cells halved as between the lines, with `α' = -α s' / s` at the corner. Where the Hermite
 //! function is within [`OFF`] of `p / s` all through the reach it is kept, bit for bit, and up to twice
 //! that off the two are blended, so a dragged sheet does not jump where the spline comes in.
+//! Where the reach passes a cut, `s` changes its slope there, and `α` must change its own by `-α Δs' / s`
+//! so that the length does not. So each stretch has its own spline, leaving the cut with the slope
+//! `α' = (p' - α s') / s` of its own side. As one `C2` spline over the whole reach it left the change out;
+//! [`carried`] put it back at the cut and it ran out over all of the next stretch. Where `s`
+//! falls fast on a short stretch beside the corner and slowly beyond it, that took `α` below 0, and the
+//! sheet was refused. What a lean adds to the slope at a cut still runs out over the next stretch.
 //! `β` and the functions of `T_2` are still run from end to end there. At a slanted corner at G2 on an edge
 //! whose speed changes many times over inside the corner face, the sheet may still fold.
 //!
@@ -2027,7 +2033,12 @@ fn alpha_through(
 
 /// The value and slope at `u` of a spline of [`length_through`] or [`alpha_through`].
 fn pull_at(c: &Curve, u: f64) -> Result<[f64; 2]> {
-    let d = c.derivs(u, Side::Right, 1)?;
+    pull_from(c, u, Side::Right)
+}
+
+/// [`pull_at`], from the `side` of `u`.
+fn pull_from(c: &Curve, u: f64, side: Side) -> Result<[f64; 2]> {
+    let d = c.derivs(u, side, 1)?;
     match d.as_slice() {
         [v, s, ..] => Ok([v.x, s.x]),
         _ => Err(invalid("a pull with no slope")),
@@ -2101,9 +2112,9 @@ pub(super) struct Reach {
     hi: f64,
     /// The values at its far end, measured into it.
     far: EndValues,
-    /// `α` over it where the pull keeps its length through it ([`Reach::keep_length`]); else its cubic
-    /// Hermite function.
-    alpha: Option<Curve>,
+    /// `α` on each of its stretches where the pull keeps its length through it
+    /// ([`Reach::keep_length`]); empty where `α` is its cubic Hermite function.
+    alpha: Vec<Curve>,
 }
 
 /// One stretch of a corner's reach: its values at its start and end, and its part of the corner's
@@ -2145,7 +2156,7 @@ impl Reach {
             lo: a.0.min(b.0),
             hi: a.1.max(b.1),
             far: far.get(last).copied().ok_or_else(missing)?,
-            alpha: None,
+            alpha: Vec::new(),
         })
     }
 
@@ -2218,28 +2229,59 @@ impl Reach {
         let part = (off - 1.0).min(1.0);
         let part = part * part * (3.0 - 2.0 * part);
         let slope = a.slope(0.0, sa);
-        let (at, slopes) = if at_end {
-            ([[self.lo, far[0]], [self.hi, near.alpha]], [far[1], -slope])
-        } else {
-            ([[self.lo, near.alpha], [self.hi, far[0]]], [slope, -far[1]])
+        // along the side, no longer from the corner
+        let sign = if at_end { -1.0 } else { 1.0 };
+        // place, `α` and its slope at a cut, read on the stretch `rows`
+        let at_cut = |rows: &Rows, at_end: bool| -> Result<[f64; 3]> {
+            let (lo, hi) = rows.bounds();
+            let u = if at_end { hi } else { lo };
+            let across = PullAt::new(u, 0.0, &Frame::of(&rows.end(at_end)?)?).across;
+            let [p, by, _] = bezier_at(&pull, h, from_corner(u));
+            let k = PullAt {
+                u,
+                alpha: p / across,
+                across,
+            };
+            Ok([u, k.alpha, k.slope(sign * by, across_slope(rows, at_end)?)])
         };
         let least = SETTLE * SETTLE * h;
-        let c = alpha_through(at.to_vec(), slopes, least, &plan.places, &wanted)?;
-        self.alpha = Some(if part < 1.0 {
-            // at weight 1, as the spline's: `pull_at` reads the sum at a cut
-            let mut held: Vec<CPoint> = plain
-                .iter()
-                .map(|&x| CPoint::new(x, 0.0, 0.0, 1.0))
-                .collect();
-            if at_end {
-                held.reverse();
-            }
-            let (lo, hi) = (self.lo, self.hi);
-            let held = Curve::new(held, 3, vec![lo, lo, lo, lo, hi, hi, hi, hi])?;
-            combo(&[(part, &c), (1.0 - part, &held)])?
-        } else {
-            c
-        });
+        let mut alpha = Vec::new();
+        for (j, r) in rows.iter().enumerate() {
+            let (lo, hi) = r.bounds();
+            let (from, to) = if at_end { (hi, lo) } else { (lo, hi) };
+            let from = if j == 0 {
+                [from, near.alpha, sign * slope]
+            } else {
+                at_cut(r, at_end)?
+            };
+            let to = if j + 1 == rows.len() {
+                [to, far[0], -sign * far[1]]
+            } else {
+                at_cut(r, !at_end)?
+            };
+            let [[u0, a0, s0], [u1, a1, s1]] = if at_end { [to, from] } else { [from, to] };
+            let at = vec![[u0, a0], [u1, a1]];
+            let c = alpha_through(at, [s0, s1], least, &plan.places, &wanted)?;
+            alpha.push(if part < 1.0 {
+                // at weight 1, as the spline's: `pull_at` reads the sum at a cut
+                let mut held: Vec<CPoint> = plain
+                    .iter()
+                    .map(|&x| CPoint::new(x, 0.0, 0.0, 1.0))
+                    .collect();
+                if at_end {
+                    held.reverse();
+                }
+                let (a, b) = (self.lo, self.hi);
+                let mut held = Curve::new(held, 3, vec![a, a, a, a, b, b, b, b])?;
+                if (lo, hi) != (a, b) {
+                    held = held.extract_seg(lo, hi)?;
+                }
+                combo(&[(part, &c), (1.0 - part, &held)])?
+            } else {
+                c
+            });
+        }
+        self.alpha = alpha;
         near.alpha_slope = part * slope;
         Ok(())
     }
@@ -2253,20 +2295,17 @@ impl Reach {
         s: &EndValues,
         t: &EndValues,
     ) -> Result<Option<CurveFunction>> {
-        let Some(c) = &self.alpha else {
+        if self.alpha.is_empty() {
             return Ok(None);
-        };
-        let c = if (lo, hi) == c.param_bounds() {
-            c.clone()
-        } else {
-            c.extract_seg(lo, hi)?
-        };
+        }
+        let own = self.alpha.iter().find(|c| (lo, hi) == c.param_bounds());
+        let c = own.ok_or_else(|| invalid("a stretch without its pull"))?;
         let c = if self.passes() {
-            let d = deriv(&c)?;
+            let d = deriv(c)?;
             let beside = |e: &EndValues, at_end: bool| -> Result<[f64; 2]> {
                 let slope = last_or_first(&d, at_end)?.x;
                 Ok([
-                    e.alpha - last_or_first(&c, at_end)?.x,
+                    e.alpha - last_or_first(c, at_end)?.x,
                     e.alpha_slope - if at_end { -slope } else { slope },
                 ])
             };
@@ -2277,9 +2316,9 @@ impl Reach {
                 .map(|&x| CPoint::new(x, 0.0, 0.0, 0.0))
                 .collect();
             let beside = Curve::new(points, beside.degree(), beside.knots().to_vec())?;
-            combo(&[(1.0, &c), (1.0, &beside)])?
+            combo(&[(1.0, c), (1.0, &beside)])?
         } else {
-            c
+            c.clone()
         };
         let values = c.cpts().iter().map(|p| p.x).collect();
         CurveFunction::new(values, c.degree(), c.knots().to_vec()).map(Some)
@@ -2314,8 +2353,19 @@ impl Reach {
         };
         let quintic = |a: [f64; 3], b: [f64; 3]| bezier_at(&quintic_coefficients(h, a, b), h, y);
         let [al, al1, _] = cubic([near.alpha, near.alpha_slope], [far.alpha, far.alpha_slope]);
-        // measured from the corner
-        let own = self.alpha.as_ref().and_then(|c| pull_at(c, x).ok());
+        // measured from the corner; at a cut, on the side the corner is on
+        let (own, side) = if self.at_end {
+            (
+                self.alpha.iter().find(|c| x >= c.param_bounds().0),
+                Side::Right,
+            )
+        } else {
+            (
+                self.alpha.iter().find(|c| x <= c.param_bounds().1),
+                Side::Left,
+            )
+        };
+        let own = own.and_then(|c| pull_from(c, x, side).ok());
         let [al, al1] = own.map_or([al, al1], |[v, s]| [v, if self.at_end { -s } else { s }]);
         let [be, be1, _] = cubic([near.beta, near.slopes[0]], [far.beta, far.slopes[0]]);
         let [rh, rh1, _] = cubic([near.rho, near.slopes[1]], [far.rho, far.slopes[1]]);
