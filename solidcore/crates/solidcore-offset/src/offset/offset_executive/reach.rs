@@ -56,6 +56,7 @@ use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
+use crate::offset::torus_net;
 use crate::surface::extend::TorusForm;
 use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
@@ -590,7 +591,7 @@ fn as_far_as_it_goes(
 }
 
 /// `base`, or the surface it is the offset of, as a torus: `base` itself where that is one, or a
-/// surface of revolution or a B-spline proved to be one to its rounding ([`analytic_of`], exact),
+/// surface of revolution or a B-spline proved to be one to its rounding ([`torus_net::recognised`]),
 /// a torus carried on round its tube once being kept as one of those. Such a `base` comes back as
 /// the torus on its own parameters where its form proves that too, so that it is carried on from
 /// the torus and not from its last span. `None` for any other surface, and where the recognition fails: the
@@ -610,17 +611,12 @@ fn as_torus<'a>(k: &Kernel, base: &'a Surface) -> Result<Option<std::borrow::Cow
         SurfaceKind::BSpline(_) | SurfaceKind::SurfOfRevolution(_) => {}
         _ => return Ok(None),
     }
-    let found = match analytic_of(k, carrier, 0.0) {
-        Ok(Some(found)) => found,
-        Err(e) if e.is_cancelled() => return Err(e),
-        _ => return Ok(None),
-    };
-    if !found.exact || !matches!(found.implicit, Implicit::Torus { .. }) {
+    let Some((_, support)) = torus_net::recognised(k, carrier)? else {
         return Ok(None);
-    }
+    };
     if let (false, Some(support)) = (
         matches!(base.kind(), SurfaceKind::OffsetSurface(_)),
-        found.support,
+        support,
     ) {
         let torus = match as_b_spline(k, base) {
             Ok(Some(form)) => support.build(k, form.into_owned()),

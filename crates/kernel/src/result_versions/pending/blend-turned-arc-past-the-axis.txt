@@ -1,0 +1,1 @@
+blend: a round that runs out of its faces over a moved turned face, or beside one, finds that face on its exact circle where the circle touches or crosses the axis (#40804)
