@@ -11,7 +11,11 @@ use solidcraft_engine::{
     cmd::DimensionDrag,
     doc::{drawing::Drawing, ids::encode},
     drawing_scene::{self, BalloonState, CentreState, SheetObject},
-    geom::{Aabb2, paper::ObjectKind, prelude::*},
+    geom::{
+        Aabb2,
+        paper::{ObjectKind, Scene},
+        prelude::*,
+    },
 };
 use solidcraft_theme::Tokens;
 
@@ -517,6 +521,7 @@ pub(super) struct Canvas<'a> {
     pub response: &'a egui::Response,
     pub drawing: &'a Drawing,
     pub sheet: u64,
+    pub scene: &'a Scene,
     pub objects: &'a [SheetObject],
     /// The views drawn out of date ([`drawing_scene::SheetView::stale`]).
     pub stale: &'a [u64],
@@ -750,17 +755,13 @@ impl Canvas<'_> {
     }
 
     /// The automatic centre mark or line a click lands on: one under the pointer inside its view,
-    /// with no balloon tip or object placed on the view over it.
+    /// with no balloon tip or object placed on the view over it, nor a dimension's line or text nearer.
     fn auto_mark_clicked(&self, app: &SolveApp) -> Option<drawing_scene::AutoMarkState> {
         let point = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point))?;
         if balloon_tip_at(self.balloons, sole_selected_balloon(app, self.drawing), point, self.at).is_some() {
             return None;
         }
-        let paper = self.at.paper(point);
-        if drawing_scene::hit(self.objects, paper, HOVER_BAND / self.at.scale).is_some_and(|hit| hit.kind != ObjectKind::View) {
-            return None;
-        }
-        super::auto_marks::at(app, paper, self.at)
+        super::auto_marks::under(app, self.scene, self.objects, self.at.paper(point), self.at).1
     }
 
     /// The selection as the shared drag moves it: each selected thing of the drawing, each moving its
