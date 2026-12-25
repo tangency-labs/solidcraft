@@ -432,15 +432,20 @@ impl FrameFolder {
 
     /// All `n` frames are written: they take their names, and frames of a longer export go.
     fn finish(mut self, n: usize) -> std::io::Result<()> {
+        // One export at a time: two that end together in one folder would leave a mix of both.
+        static FINISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = FINISHING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // All are asked first: a name that is refused (a link out of an agent's folders) replaces none.
+        for k in 1..=n {
+            solidcraft_io::vfs::check_write(&self.frame(k))?;
+        }
         // The last moment Cancel stops it: from here every frame goes in.
         if solidcraft_kernel::watch::current().is_some_and(|watch| !watch.begin_commit()) {
             return Err(solidcraft_io::safe_write::cancelled_error());
         }
         if self.staging.is_some() {
             for k in 1..=n {
-                let to = self.frame(k);
-                solidcraft_io::vfs::check_write(&to)?;
-                std::fs::rename(self.unfinished(k), &to)?;
+                solidcraft_io::safe_write::replace_synced(Path::new(&self.unfinished(k)), Path::new(&self.frame(k)))?;
             }
         }
         for stale in (n + 1..=MAX_FRAMES).map(|k| self.frame(k)).filter(|f| solidcraft_io::vfs::exists(f)) {

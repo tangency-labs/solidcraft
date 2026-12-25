@@ -2222,6 +2222,29 @@ fn a_cancelled_animation_stops_at_its_frame_and_leaves_earlier_files_alone() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #33803: a frame whose name is a link out of the agent's folders is refused before any frame of
+/// the earlier export is replaced.
+#[cfg(unix)]
+#[test]
+fn a_refused_frame_name_replaces_no_earlier_frame() {
+    let s = rail();
+    let dir = out_dir("refused_frame");
+    let frames = dir.join("frames");
+    std::fs::create_dir_all(&frames).unwrap();
+    std::fs::write(dir.join("outside.png"), "outside").unwrap();
+    std::fs::write(frames.join("frame-0001.png"), "earlier").unwrap();
+    std::os::unix::fs::symlink(dir.join("outside.png"), frames.join("frame-0002.png")).unwrap();
+    let p = json!({"joint": "Rail", "from": 10, "to": 0, "path": frames.to_string_lossy(), "samples": 2, "width": 16, "height": 16});
+    let e = solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([frames.clone()])), || {
+        super::animation::export_with(&s, &p, Some(&cpu)).unwrap_err().to_string()
+    });
+    assert!(e.contains("outside the folders this agent may use"), "{e}");
+    assert_eq!(std::fs::read(frames.join("frame-0001.png")).unwrap(), b"earlier");
+    assert_eq!(std::fs::read(dir.join("outside.png")).unwrap(), b"outside");
+    assert_eq!(std::fs::read_dir(&frames).unwrap().count(), 2, "no unfinished frames are left");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_two_frame_drive_gives_two_different_frames() {
     let s = rail();
