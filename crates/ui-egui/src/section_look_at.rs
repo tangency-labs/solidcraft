@@ -33,6 +33,9 @@ impl Section {
 /// A click on a section's row picks it, alone. It turns nothing: Look At does.
 pub(crate) fn pick(app: &mut SolveApp, section: Section) {
     crate::browser::let_go_of_picks(app);
+    crate::browser::let_go_of_welds(app);
+    crate::model_notes::select(app, None);
+    app.tree.clear_folder_pick();
     app.tree.picked_components.clear();
     app.tree.picked_timeline_groups.clear();
     app.tree.timeline_anchor = None;
@@ -44,7 +47,10 @@ pub(crate) fn pick(app: &mut SolveApp, section: Section) {
 pub(crate) fn picked(app: &SolveApp) -> Option<&Section> {
     let (session, section) = app.tree.picked_section.as_ref()?;
     let t = &app.tree;
-    let alone = app.session.selection.is_empty()
+    let alone = !app.session.has_selection()
+        && app.viewport.notes.selected.is_none()
+        && crate::browser::selected_weld(app).is_none()
+        && crate::browser::picked_view(app).is_none()
         && t.picked_components.is_empty()
         && t.picked_canvases.is_empty()
         && t.picked_joints.is_empty()

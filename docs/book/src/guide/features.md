@@ -752,9 +752,9 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   section off.
 - **Look At** faces a cut squarely from its open side, centred on what the plane cuts, and from
   the other side when asked again. Click the section's row in the browser and press Ctrl+8 or the
-  button, or choose it in the menu of the row or of the cut face. A hidden section can be faced
-  too, and a saved one with several planes is faced on its first. Scripts give `view.normal_to` a
-  `section`: a plane's id or a saved section's name.
+  button, or choose it in the row's menu; in the cut face's menu it is **Look At Section**. A
+  hidden section can be faced too, and a saved one with several planes is faced on its first.
+  Scripts give `view.normal_to` a `section`: a plane's id or a saved section's name.
 - The browser's **Analysis** folder lists each plane as **Section 1**, **Section 2** and so on,
   by the plane's number. Its eye hides and shows that plane, a double-click edits it, and Delete
   in its menu removes it. The folder's own eye hides the planes on show and brings them back;

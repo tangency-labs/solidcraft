@@ -1510,7 +1510,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     // A section's cut face: face it, edit its plane, or turn it off (the whole section when it has only
     // that one).
     if let Some(plane) = app.menu.section_plane.filter(|id| app.session.section.iter().any(|c| c.id == *id)) {
-        v.push(act("ui.lookAt", "Look At", "lookat").with(json!({ "section": plane })));
+        // A name of its own: a flat face still selected has its Look At further down.
+        v.push(act("ui.lookAtSection", "Look At Section", "lookat").with(json!({ "section": plane })));
         v.push(act("ui.editSectionView", "Edit Section View", "section").with(json!({ "plane": plane })));
         v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
         v.push(Item::sep());
@@ -4685,6 +4686,7 @@ mod tests {
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",
+            "ui.lookAtSection",
             "ui.nav",
             "ui.customOpacity",
         ] {

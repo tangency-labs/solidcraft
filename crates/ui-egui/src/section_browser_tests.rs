@@ -1440,10 +1440,16 @@ fn look_at_faces_the_section_picked_in_the_browser() {
 fn a_sections_menus_look_at_its_cut() {
     let mut h = front_cut();
     let home = h.app.cam;
+    // A flat face still selected has its own Look At in the same menu.
+    h.step(&json!({"click": {"world": [20, 25, 20]}})).unwrap();
+    assert!(matches!(h.app.session.selection[..], [solidcraft_engine::Sel::Face { .. }]), "{:?}", h.app.session.selection);
     let labels = menu_at(&mut h, [20.0, 15.0, 10.0]);
-    assert!(labels.iter().any(|l| l == "Look At"), "{labels:?}");
-    pick(&mut h, "Look At");
+    for label in ["Look At Section", "Look At"] {
+        assert_eq!(labels.iter().filter(|l| *l == label).count(), 1, "{label}: {labels:?}");
+    }
+    pick(&mut h, "Look At Section");
     assert!(faces_the_cut(&h, true, home.distance), "from the cut face: {:?}", h.app.cam);
+    h.app.session.selection.clear();
 
     h.app.cam = home;
     click(&mut h, "eye:Section 1");
@@ -1479,4 +1485,49 @@ fn show_hide_and_delete_act_on_the_picked_section() {
     h.frames(2);
     assert!(h.app.session.section.is_empty() && h.app.session.section_hidden.is_empty(), "Delete takes it out");
     assert_eq!(h.app.session.model.state().bodies.len(), 1, "and nothing of the model");
+}
+
+/// A section and a weld, a note, a saved view or every body are never picked together: Delete
+/// takes what was picked last, and a pick let go doesn't come back (#40157).
+#[test]
+fn a_picked_section_and_any_other_pick_let_go_of_each_other() {
+    let mut h = front_cut();
+    let weld = crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+    let note = h.app.run("note.add", json!({"anchor": [0, 0, 20], "text": "Deburr"})).unwrap()["note"].clone();
+    let note = solidcraft_engine::doc::ids::ObjectId::from_json(&note).unwrap();
+    h.app.run("view.save", json!({"name": "Photo", "camera": h.app.cam})).unwrap();
+    h.frames(3);
+    let picked = |h: &Harness| crate::section_look_at::picked(&h.app).is_some();
+
+    crate::browser::pick_weld(&mut h.app, weld, false);
+    click(&mut h, "row:Section 1");
+    assert!(picked(&h) && crate::browser::selected_weld(&h.app).is_none(), "the weld is let go");
+    crate::model_notes::select(&mut h.app, Some(note));
+    assert!(!picked(&h));
+    h.frames(2);
+    click(&mut h, "row:Section 1");
+    assert!(picked(&h) && h.app.viewport.notes.selected.is_none(), "the note is let go");
+
+    let later: [(&str, &dyn Fn(&mut crate::SolveApp)); 4] = [
+        ("a weld", &|app| crate::browser::pick_weld(app, weld, false)),
+        ("a note", &|app| crate::model_notes::select(app, Some(note))),
+        ("a saved view", &|app| app.tree.picked_view = Some("Photo".into())),
+        ("every body", &|app| app.session.selection_all_bodies = true),
+    ];
+    for (what, select) in later {
+        click(&mut h, "row:Section 1");
+        assert!(picked(&h), "before {what}");
+        select(&mut h.app);
+        assert!(!picked(&h) && !crate::section_look_at::deletable(&h.app), "{what} is picked now");
+        h.frames(2);
+        assert!(h.app.tree.picked_section.is_none(), "{what}: the section doesn't come back");
+        crate::browser::let_go_of_welds(&mut h.app);
+        crate::model_notes::select(&mut h.app, None);
+        h.app.session.clear_selection();
+    }
+
+    crate::browser::pick_weld(&mut h.app, weld, false);
+    click(&mut h, "row:Section 1");
+    crate::delete::delete_selection(&mut h.app);
+    assert!(h.app.session.section.is_empty() && h.app.session.doc.welds.len() == 1, "Delete takes the section, not the weld");
 }

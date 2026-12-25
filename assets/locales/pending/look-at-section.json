@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.look_at_section": "Look At Section"
+  },
+  "ar": {
+    "ui.look_at_section": "النظر إلى المقطع"
+  },
+  "de": {
+    "ui.look_at_section": "Senkrecht auf den Schnitt"
+  },
+  "he": {
+    "ui.look_at_section": "מבט אל החתך"
+  },
+  "ja": {
+    "ui.look_at_section": "断面を正面視"
+  },
+  "ko": {
+    "ui.look_at_section": "단면 바라보기"
+  },
+  "vi": {
+    "ui.look_at_section": "Nhìn trực diện mặt cắt"
+  },
+  "zh": {
+    "ui.look_at_section": "朝向剖面"
+  }
+}

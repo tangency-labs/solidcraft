@@ -277,6 +277,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let _ = app.run("browser.visibility", json!({ "items": keys, "visible": show }));
             }
         }
+        "ui.lookAtSection" => {
+            if let Some(section) = p.get("section") {
+                crate::section_look_at::look_at(app, section);
+            }
+        }
         "ui.lookAt" => {
             let st = crate::open_meshing::session_world(&app.session);
             if let Some(section) = p.get("section") {
