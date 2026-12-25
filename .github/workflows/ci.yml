@@ -295,8 +295,8 @@ jobs:
           release_pr=
           release_batch=
           # Whether the NUL-separated paths in $1 reach any code: scripts/ci/affected.py selects
-          # something or the whole workspace. Documentation, packaging, other workflows and the bots'
-          # scripts select nothing. Pull requests and pushes to main share it.
+          # something or the whole workspace. Documentation and packaging no crate reads, other
+          # workflows and the bots' scripts select nothing. Pull requests and pushes to main share it.
           select_packages() {
             python3 -I scripts/ci/affected.py --paths "$1" > "$RUNNER_TEMP/ci-affected"
             cat "$RUNNER_TEMP/ci-affected"
@@ -355,17 +355,19 @@ jobs:
             if grep -qz '^solidcore/' "$1"; then solidcore=true; fi
           }
           # Whether the NUL-separated paths in $1 reach the Python client (python): the package and
-          # its tests, its generator and wheel builder, its packaging, the MCP server it mirrors, and
-          # the command schemas its bindings are generated from. Pull requests and merge groups
-          # share it; no other pull request runs the client's tests (the release job runs them too).
+          # its tests, its generator and wheel builder, its packaging, the MCP server it mirrors, the
+          # CLI that serves it (`solidcraft-cli mcp`), and the command schemas its bindings are
+          # generated from. Pull requests and merge groups share it; no other pull request runs the
+          # client's tests (the release job runs them too).
           python_paths() {
-            if grep -qzE '^(python/|xtask/src/python\.rs$|packaging/python/|crates/mcp/|crates/engine/src/schema/)' "$1"; then python=true; fi
+            if grep -qzE '^(python/|xtask/src/python\.rs$|packaging/python/|crates/mcp/|apps/solidcraft-cli/|crates/engine/src/schema/)' "$1"; then python=true; fi
           }
           # Whether they reach the TypeScript client (typescript): the package and its tests, its
-          # generator (which shares the Python generator's CLI helpers), its CI script, and the
-          # command schemas its bindings are generated from.
+          # generator (which shares the Python generator's CLI helpers), its CI script, the MCP
+          # server it talks to, the CLI that serves it, and the command schemas its bindings are
+          # generated from.
           typescript_paths() {
-            if grep -qzE '^(typescript/|xtask/src/(typescript|python)\.rs$|scripts/ci/typescript-client\.sh$|crates/engine/src/schema/)' "$1"; then typescript=true; fi
+            if grep -qzE '^(typescript/|xtask/src/(typescript|python)\.rs$|scripts/ci/typescript-client\.sh$|crates/mcp/|apps/solidcraft-cli/|crates/engine/src/schema/)' "$1"; then typescript=true; fi
           }
           # Whether the NUL-separated paths in $1 (the diff $2..$3) change what the build jobs' caches
           # are keyed on, and which (cache_key): rust-cache hashes the toolchain file and the lockfile,
@@ -895,6 +897,9 @@ jobs:
         run: |
           cargo xtask skills
           cargo test -p xtask skills --locked
+      # Its tests read every page of docs/book, which select no package (scripts/ci/affected.py).
+      - name: Book pages show pictures the book makes
+        run: cargo test -p xtask book:: --locked
       - name: Design format pending changes
         run: bash scripts/test-format-pending.sh
       - name: Kernel result pending changes
