@@ -1670,17 +1670,13 @@ fn wire_split_shell(
     let head_deleted =
         head == Some(EntityRef::Edgeuse(eu)) || head == Some(EntityRef::Edgeuse(eu_mate));
 
-    let mut indexed = body.is_none().then(Marks::default);
-    let mut marks = match indexed.as_mut() {
-        Some(marks) => super::p3::DeletionMarks::Indexed(marks),
-        None => super::p3::DeletionMarks::Retained,
-    };
-
-    // Fast path when marks are call-local (`body.is_none()`) and the shell head is not
-    // the deleted edge: a bidirectional BFS between `v1` and `v2` settles connectivity in
-    // O(local_hops) when they stay connected, or O(min(|C(v1)|, |C(v2)|)) when split,
-    // instead of traversing the entire shell on every wire deletion.
-    if body.is_none() && !head_deleted {
+    // Fast path when the shell head is not the deleted edge: a bidirectional BFS between `v1`
+    // and `v2` settles connectivity in O(local_hops) when they stay connected, or
+    // O(min(|C(v1)|, |C(v2)|)) when split, instead of traversing the entire shell on every wire
+    // deletion (a blend deletes each edge it replaces, so a plate's shell was walked once an
+    // edge). It leaves no marks, in the caller's records either: this deletion took the mark
+    // type for its own walk and frees it, and a later walk advances the mark before it reads one.
+    if !head_deleted {
         match topology_traverser::shell_wire_split_check(k, b, v1, v2, shell, lock)? {
             topology_traverser::WireSplitCheck::Connected => {
                 delete_edgeuse(k, b, env, eu)?;
@@ -1692,6 +1688,8 @@ fn wire_split_shell(
                 v1_has_faceuse,
                 v1_first_edgeuse,
             } => {
+                let mut walked = Marks::default();
+                let mut marks = super::p3::DeletionMarks::Indexed(&mut walked);
                 transfer_wire_split_component(k, b, env, &mut marks, lock, shell, v2)?;
                 let shell_keeps_faceuses = v1_has_faceuse
                     || (!v1_exhausted
@@ -1731,6 +1729,11 @@ fn wire_split_shell(
         }
     }
 
+    let mut indexed = body.is_none().then(Marks::default);
+    let mut marks = match indexed.as_mut() {
+        Some(marks) => super::p3::DeletionMarks::Indexed(marks),
+        None => super::p3::DeletionMarks::Retained,
+    };
     let mut edgeuses1 = Vec::new();
     let mut faceuses1 = Vec::new();
     marks.with_marks(env.records, env.key_of, |marks| {

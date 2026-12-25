@@ -818,7 +818,7 @@ mod convert {
 
     /// The design history of a FreeCAD file (`name`), rebuilt.
     pub(super) fn design(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        super::design::rebuild(&history(name, bytes)?)
+        super::design::rebuild(&history(name, bytes)?, name)
     }
 
     /// The sketches of a FreeCAD file (`name`) alone.

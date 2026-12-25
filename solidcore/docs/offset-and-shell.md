@@ -1019,6 +1019,25 @@ offset, `delete_fillet_faces` removes adjoining sections together on a private c
 for the cavity. Every selected opening must survive. The ordinary offset collapse
 test still handles individual rounds at r ≤ t.
 
+**An edge that ends at a seam, beside a collapsed round.** Where the opening's rim has a notch,
+an edge of the notch can end where the side's seam meets the rim, and the inset can move the two
+apart. `periodic_boundary_end` decides whether the seam still ends the edge there. It cuts the
+candidate for the edge's offset curve with the offsets of the faces beyond the seam and at the
+edge's other end. Such a face can be a bottom round of radius r ≤ t. It collapsed, so it has no
+offset. The one face behind it has, and the side's inset is mated with that one across the
+round (`support_beyond`). Where no single face is found behind it, the shell is refused.
+
+**A collapsed round whole round an axis.** A cup's bottom round of radius r ≤ t has
+no inset, and the insets of the side and the bottom are mated across it, rail to rail.
+Each rail is a circle, cut where a seam ends on it: the round's own seam cuts both, and the
+side's seam cuts only the side's rail. They cut it at one place until the side's seam is
+turned clear of a notch. Then one rail has two arcs and the other one, so no arc
+has a single opposite. `pair_ring_rounds` (`p2.rs`) then cuts both rails at the same angles
+and pairs their arcs, as is done for a chamfer's band (`band_pairs`). It does so for a round
+that is a torus, tangent to two planes, cylinders, cones or spheres about its axis
+(`eliminated_strip::ring_round`). A round beside the opening's face is not paired, and
+with more than one arc on a rail the shell is refused there.
+
 **A collapsed rim on a collapsing round.** A section of a cap's rim can run
 along a round that also disappears in the inset. The ordinary collapse mating
 then finds no surviving face opposite the cap along that section's rails.
