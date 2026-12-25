@@ -534,6 +534,15 @@ pub enum Error {
     /// encloses no volume, so no solid can be made of it, whatever the angle. Change the axis or
     /// the profile (#31048). Status `SM_ERR`.
     AxisNormalToProfile,
+    /// A capped extrusion, straight or drafted, whose sides are no longer than the kernel's
+    /// tolerance (the kernel's `PrimitiveFailure::SweepDistanceTooSmall`): its two caps would
+    /// be taken as one and its sides dropped (#37262). Status `SM_ERR`.
+    SweepDistanceTooSmall {
+        /// The distance asked for.
+        distance: f64,
+        /// The kernel's tolerance: a distance over it builds.
+        tolerance: f64,
+    },
     /// A partial revolution that brings a straight profile edge back within the intersection
     /// tolerance of where it started, along its whole length (the kernel's
     /// `PrimitiveFailure::TurnClosesInsideTolerance`): that edge's side face would have its start
@@ -959,6 +968,7 @@ impl Error {
             Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::AxisNormalToProfile => "AxisNormalToProfile",
+            Error::SweepDistanceTooSmall { .. } => "SweepDistanceTooSmall",
             Error::TurnClosesInsideTolerance { .. } => "TurnClosesInsideTolerance",
             Error::SectionLayersDiffer { .. } => "SectionLayersDiffer",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
@@ -1067,6 +1077,18 @@ impl Error {
                 }
             }
             Error::RoundsCross { fit, .. } => at_most(*fit, Radius),
+            // the check passes over the tolerance, never at it. A distance over it was refused
+            // because rounding still joined the two ends: no size is named there
+            Error::SweepDistanceTooSmall {
+                distance,
+                tolerance,
+            } => {
+                if distance <= tolerance {
+                    resize(*tolerance, Distance, Bound::AtLeast, false, None)
+                } else {
+                    SOME_SIZE
+                }
+            }
             Error::RoomRunsOut { largest, .. } => at_most(Some(*largest), Radius),
             Error::TooFar { largest, .. } => at_most(*largest, Distance),
             Error::RoundTooSmall { edge, smallest, .. } => {
@@ -2527,6 +2549,14 @@ impl std::fmt::Display for Error {
                 "the revolution axis is square to the profile's plane, so the turn keeps \
                  the profile in that plane and encloses no volume",
             ),
+            Error::SweepDistanceTooSmall {
+                distance,
+                tolerance,
+            } => write!(
+                f,
+                "the distance {distance} mm is too small: it must be more than {tolerance} mm, \
+                 the kernel's tolerance, or the solid has no sides"
+            ),
             Error::TurnClosesInsideTolerance {
                 angle,
                 distance,
@@ -2895,18 +2925,27 @@ fn typed(e: SolidError) -> Error {
                 reason: NurbsFailure::BENT_LINEAR_TRAJECTORY_REASON,
             }
         }
-        // a turn about an axis square to the profile, and a loft between sections with different
-        // numbers of loops: the kernel names them, so they are not a bare status (#31048)
+        // a turn about an axis square to the profile, a loft between sections with different
+        // numbers of loops (#31048) and an extrusion within the tolerance (#37262): the kernel
+        // names them, so they are not a bare status
         e if matches!(
             e.primitive_failure(),
             Some(
                 PrimitiveFailure::AxisNormalToProfile
                     | PrimitiveFailure::SectionLayersDiffer { .. }
+                    | PrimitiveFailure::SweepDistanceTooSmall { .. }
                     | PrimitiveFailure::TurnClosesInsideTolerance { .. }
             )
         ) =>
         {
             match e.primitive_failure() {
+                Some(&PrimitiveFailure::SweepDistanceTooSmall {
+                    distance,
+                    tolerance,
+                }) => Error::SweepDistanceTooSmall {
+                    distance,
+                    tolerance,
+                },
                 Some(&PrimitiveFailure::SectionLayersDiffer { first, this }) => {
                     Error::SectionLayersDiffer { first, this }
                 }
@@ -2988,6 +3027,24 @@ pub fn is_no_answer(e: &SolidError) -> bool {
         && !e.is_port_failure()
         && !std::iter::successors(Some(e), |e| e.cause())
             .any(|c| c.is_cancelled() || c.is_not_certified())
+}
+
+/// The kernel's refusal of an extrusion within its tolerance, as [`Error::SweepDistanceTooSmall`]
+/// (#37262), for a caller that runs the kernel's drafted extrusion or sweep itself; `None` for
+/// any other error.
+#[must_use]
+pub fn sweep_too_small(e: &SolidError) -> Option<Error> {
+    use solidcore::error::primitive::PrimitiveFailure;
+    match e.primitive_failure() {
+        Some(&PrimitiveFailure::SweepDistanceTooSmall {
+            distance,
+            tolerance,
+        }) => Some(Error::SweepDistanceTooSmall {
+            distance,
+            tolerance,
+        }),
+        _ => None,
+    }
 }
 
 /// The status a caller whose own error still has a status variant passes on for the kernel
@@ -3139,6 +3196,28 @@ mod named_primitive_refusal_tests {
         assert!(!e.is_generic_kernel_failure());
         assert!(
             e.to_string().contains("2 in the first, 1 in this one"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_extrusion_within_the_tolerance_says_both_lengths() {
+        let e = typed(PrimitiveFailure::SweepDistanceTooSmall {
+            distance: 9e-6,
+            tolerance: 1e-5,
+        });
+        assert_eq!(
+            e,
+            Error::SweepDistanceTooSmall {
+                distance: 9e-6,
+                tolerance: 1e-5,
+            }
+        );
+        assert!(!e.is_generic_kernel_failure());
+        assert!(
+            e.to_string().starts_with(
+                "the distance 0.000009 mm is too small: it must be more than 0.00001 mm"
+            ),
             "{e}"
         );
     }
@@ -4256,6 +4335,20 @@ mod remedy_tests {
             (Error::ChangedMeanwhile, None),
             (Error::NotOneFoot { found: 2 }, None),
             (Error::AxisNormalToProfile, None),
+            (
+                Error::SweepDistanceTooSmall {
+                    distance: 9e-6,
+                    tolerance: 1e-5,
+                },
+                Some(open(1e-5, Distance, Bound::AtLeast)),
+            ),
+            (
+                Error::SweepDistanceTooSmall {
+                    distance: 1.000_000_01e-5,
+                    tolerance: 1e-5,
+                },
+                SOME_SIZE,
+            ),
             (
                 Error::TurnClosesInsideTolerance {
                     angle: 359.9999,

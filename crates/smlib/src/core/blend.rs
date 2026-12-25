@@ -34,6 +34,10 @@ pub(super) fn status(e: SolidError) -> Error {
     if let Some(failed) = solidcore_ops::blend::failure(&e) {
         return Error::Refused(failed);
     }
+    // an extrusion too short to have sides says so, as solidcore-ops words it (#37262)
+    if let Some(small) = solidcore_ops::error::sweep_too_small(&e) {
+        return Error::Solidcore(small.to_string());
+    }
     if let Some(code) = solidcore_ops::error::passed_status(&e) {
         return Error::Status(code);
     }

@@ -61,6 +61,9 @@
 //! the convex hull of the profile's control points close to that plane, and the circle's
 //! in-plane change, `r (t² + |xa ya| / cx + ...)` plus its rounding, within what is
 //! left. Otherwise the fit's frame stays, as upstream.
+//! Not upstream (SolidCraft #37262): [`PrimitiveCreation::create_linear_sweep`] refuses a
+//! capped sweep no longer than the B-rep's tolerance, within which the stitch takes the two
+//! caps' edges as one and drops the walls between them.
 //! Not upstream (WR-596; the fork's tangency-labs/smlib 0df62c8, 35008b1, 449c81c):
 //! [`PrimitiveCreation::create_box`] returns each face's and the stitch's status and skips
 //! sides of zero extent, as the fork's `AddBoxFace` does; upstream drops them and returns
@@ -1717,6 +1720,23 @@ impl PrimitiveCreation {
                 sweep_dir *= -1.0;
                 distance = -distance;
             }
+            // Not upstream (SolidCraft #37262): the caps' edges lie `distance` apart, and the
+            // stitch takes edges closer than the B-rep's tolerance as one, so it closed the
+            // two caps on each other and dropped the walls between them. At the tolerance
+            // itself the solid it leaves fails the validity check.
+            let tolerance = brep.tolerance();
+            let too_small = || {
+                SolidError::primitive(
+                    "primitive::primitive_creation::p1::create_linear_sweep",
+                    PrimitiveFailure::SweepDistanceTooSmall {
+                        distance,
+                        tolerance,
+                    },
+                )
+            };
+            if cap_ends && distance <= tolerance {
+                return Err(too_small());
+            }
             let mut analytic_domain = Extent2d::from_bounds(0.0, 0.0, 1.0, distance);
             // A single full-circle sweep into an empty B-rep makes the same convex right cylinder
             // as `create_cylinder`, so `stitch_solid` can orient its shell without a closing ray.
@@ -1740,21 +1760,26 @@ impl PrimitiveCreation {
                         // Keep the underlying plane's natural UV patch wider than 2 * tol so
                         // `assert_valid` does not reject a narrow wall in `(tol, 2 * tol]` as
                         // having coincident opposite iso-boundaries; trim the face to `[0, u_max]`.
-                        let (scale_x, u_max) = if tol > 0.0 && len > 0.0 && len <= 2.0 * tol {
-                            let sx = 10.0 * tol;
-                            (sx, len / sx)
-                        } else {
-                            (len, 1.0)
+                        // The same along the sweep (#37262), trimmed to `[0, v_max]`.
+                        let patch = |size: f64| {
+                            if tol > 0.0 && size > 0.0 && size <= 2.0 * tol {
+                                let scale = 10.0 * tol;
+                                (scale, size / scale)
+                            } else {
+                                (size, 1.0)
+                            }
                         };
+                        let (scale_x, u_max) = patch(len);
+                        let (scale_y, v_max) = patch(distance);
                         Some((
                             Surface::from(Plane::new(
                                 ends.start,
                                 tangent,
                                 sweep_dir,
-                                Vec2::new(scale_x, distance),
+                                Vec2::new(scale_x, scale_y),
                                 &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
                             )),
-                            Extent2d::from_bounds(0.0, 0.0, u_max, 1.0),
+                            Extent2d::from_bounds(0.0, 0.0, u_max, v_max),
                         ))
                     } else if oblique_line_wall(
                         k,
@@ -1873,7 +1898,20 @@ impl PrimitiveCreation {
                 if outside.is_some() {
                     stitch_solid(k, brep, outside)?;
                 } else {
-                    stitch_exact_sweep(k, brep)?;
+                    let built = brep.face_list().len();
+                    let stitched = stitch_exact_sweep(k, brep);
+                    // A distance a hair over the tolerance: the ends' coordinates are rounded (by up to
+                    // 2e-9 at 1e7 mm, a few 1e-4 of the tolerance), so where the profile lies
+                    // decides whether the caps' edges are closer than it.
+                    let at_tolerance = distance <= tolerance * 1.001;
+                    match stitched {
+                        Err(e) if !at_tolerance || e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => return Err(too_small()),
+                        Ok(()) if at_tolerance && brep.face_list().len() < built => {
+                            return Err(too_small());
+                        }
+                        Ok(()) => {}
+                    }
                 }
             } else {
                 // the profile's two copies stay open: the walls are a sheet
