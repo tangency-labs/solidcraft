@@ -477,6 +477,58 @@ fn a_point_field_leaves_a_sketch_point_on_another_copy() {
     }
 }
 
+/// #39319: a Pivot picked in the middle of an edge stays the middle. The plane follows it, an
+/// edit keeps the saved point until another is picked, and it goes with "Use axis direction only".
+#[test]
+fn plane_at_angle_keeps_its_pivot_in_the_middle_of_an_edge() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "l", "expression": "40 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "l", "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.frames(40);
+    let pivot = point_field(&mut h, "construct.plane.at_angle", "Pivot");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    // The pointer over the top front edge wakes its middle; the click there takes it.
+    h.step(&json!({"move": {"world": [10, 0, 20]}})).unwrap();
+    h.step(&json!({"click": {"world": [20, 0, 20]}})).unwrap();
+    let picked = &h.app.dialog.as_ref().unwrap().inputs[pivot].items;
+    assert!(
+        matches!(picked.as_slice(), [Sel::Vertex { body, point }] if body == "Box" && point.dist(Vec3::new(20.0, 0.0, 20.0)) < 1e-6),
+        "{picked:?}"
+    );
+    let (command, params) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().into_iter().next().unwrap();
+    h.app.dialog = None;
+    let id = h.app.run(&command, params).unwrap()["feature"].as_u64().unwrap();
+    let misses = |h: &Harness, p: Vec3| {
+        let plane = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.0 == id).unwrap().2;
+        (p - plane.origin).dot(plane.normal()).abs()
+    };
+    assert!(misses(&h, Vec3::new(20.0, 0.0, 0.0)) < 1e-6);
+    // The box gets longer, and the middle of its edge moves.
+    h.app.run("parameters.change", json!({"name": "l", "expression": "80 mm"})).unwrap();
+    assert!(misses(&h, Vec3::new(40.0, 0.0, 0.0)) < 1e-6, "the plane follows the middle");
+    // Edit Feature, with nothing woken: OK sends the saved point back.
+    h.app.viewport.snapped.clear();
+    let sent = |h: &Harness, d: &crate::dialogs::Dialog| crate::dialogs::apply_commands(&h.app, d).unwrap()[0].1["params"].clone();
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    let kept = sent(&h, &d);
+    assert_eq!((&kept["pivot"]["type"], &kept["pivot"]["kind"]), (&json!("snap"), &json!("middle")), "{kept}");
+    h.app.run("timeline.redefine", json!({"feature": id, "command": "construct.plane.at_angle", "params": kept})).unwrap();
+    assert!(misses(&h, Vec3::new(40.0, 0.0, 0.0)) < 1e-6, "an unchanged edit keeps the pivot");
+    // Without the row, the saved point is not sent; with another point, that one is.
+    let mut without = d.clone();
+    if let Kind::AnglePlane { direction_only, .. } = &mut without.kind {
+        *direction_only = false;
+    }
+    crate::dialogs::show_angle_pivot(&mut without, false);
+    assert!(sent(&h, &without).get("pivot").is_none_or(Value::is_null));
+    d.active = d.inputs.iter().position(|i| i.label == "Pivot").unwrap();
+    d.pick(&h.app.session, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
+    assert_eq!(sent(&h, &d)["pivot"], json!({"type": "origin"}));
+}
+
 /// #39319: a click on the middle of a straight body edge fills every field for one point. The
 /// pointer only comes over the edge, as in the view. Cell Grid and Living Hinge send where it is.
 #[test]
@@ -600,58 +652,6 @@ fn a_tangent_plane_follows_the_middle_of_an_edge() {
     check(&h, 0.6, 0.8);
     h.app.run("parameters.change", json!({"name": "d", "expression": "8 mm"})).unwrap();
     check(&h, 0.8, 0.6);
-}
-
-/// #39319: a Pivot picked in the middle of an edge stays the middle. The plane follows it, an
-/// edit keeps the saved point until another is picked, and it goes with "Use axis direction only".
-#[test]
-fn plane_at_angle_keeps_its_pivot_in_the_middle_of_an_edge() {
-    let mut h = Harness::new();
-    h.app.run("parameters.add", json!({"name": "l", "expression": "40 mm"})).unwrap();
-    h.app.run("solid.box", json!({"length": "l", "width": 30, "height": 20, "body_name": "Box"})).unwrap();
-    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
-    h.frames(40);
-    let pivot = point_field(&mut h, "construct.plane.at_angle", "Pivot");
-    let d = h.app.dialog.as_mut().unwrap();
-    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
-    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
-    // The pointer over the top front edge wakes its middle; the click there takes it.
-    h.step(&json!({"move": {"world": [10, 0, 20]}})).unwrap();
-    h.step(&json!({"click": {"world": [20, 0, 20]}})).unwrap();
-    let picked = &h.app.dialog.as_ref().unwrap().inputs[pivot].items;
-    assert!(
-        matches!(picked.as_slice(), [Sel::Vertex { body, point }] if body == "Box" && point.dist(Vec3::new(20.0, 0.0, 20.0)) < 1e-6),
-        "{picked:?}"
-    );
-    let (command, params) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().into_iter().next().unwrap();
-    h.app.dialog = None;
-    let id = h.app.run(&command, params).unwrap()["feature"].as_u64().unwrap();
-    let misses = |h: &Harness, p: Vec3| {
-        let plane = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.0 == id).unwrap().2;
-        (p - plane.origin).dot(plane.normal()).abs()
-    };
-    assert!(misses(&h, Vec3::new(20.0, 0.0, 0.0)) < 1e-6);
-    // The box gets longer, and the middle of its edge moves.
-    h.app.run("parameters.change", json!({"name": "l", "expression": "80 mm"})).unwrap();
-    assert!(misses(&h, Vec3::new(40.0, 0.0, 0.0)) < 1e-6, "the plane follows the middle");
-    // Edit Feature, with nothing woken: OK sends the saved point back.
-    h.app.viewport.snapped.clear();
-    let sent = |h: &Harness, d: &crate::dialogs::Dialog| crate::dialogs::apply_commands(&h.app, d).unwrap()[0].1["params"].clone();
-    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
-    let kept = sent(&h, &d);
-    assert_eq!((&kept["pivot"]["type"], &kept["pivot"]["kind"]), (&json!("snap"), &json!("middle")), "{kept}");
-    h.app.run("timeline.redefine", json!({"feature": id, "command": "construct.plane.at_angle", "params": kept})).unwrap();
-    assert!(misses(&h, Vec3::new(40.0, 0.0, 0.0)) < 1e-6, "an unchanged edit keeps the pivot");
-    // Without the row, the saved point is not sent; with another point, that one is.
-    let mut without = d.clone();
-    if let Kind::AnglePlane { direction_only, .. } = &mut without.kind {
-        *direction_only = false;
-    }
-    crate::dialogs::show_angle_pivot(&mut without, false);
-    assert!(sent(&h, &without).get("pivot").is_none_or(Value::is_null));
-    d.active = d.inputs.iter().position(|i| i.label == "Pivot").unwrap();
-    d.pick(&h.app.session, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
-    assert_eq!(sent(&h, &d)["pivot"], json!({"type": "origin"}));
 }
 
 /// A Plane at Angle about a sketch line keeps its side as the line turns past 135 degrees
