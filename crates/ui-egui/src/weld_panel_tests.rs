@@ -1365,6 +1365,43 @@ fn weld_spots_on_a_sketch_point_offer_all_its_points() {
     assert!(!offered(WeldType::Fillet, true));
 }
 
+/// A pick taken out of one of the panel's boxes, or a box cleared, is told by its places in the
+/// whole list of picks: two picks can have the same text.
+#[test]
+fn weld_picks_taken_out_are_told_by_their_places() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Accessory, Element, Field};
+
+    /// The box to act in, and the pick to take out of it; none clears it.
+    struct Host(&'static str, Option<usize>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields.into_iter().filter(|field| field.id == self.0) {
+                let Element::Accessory(Accessory::GeometryPick(_, outcome)) = field.element else { panic!("a box of picks") };
+                outcome.removed = self.1;
+                outcome.clear = self.1.is_none();
+            }
+        }
+    }
+
+    crate::i18n::install();
+    for (mut host, places) in [
+        (Host("pick_geometry", Some(1)), vec![2]),
+        (Host("pick_geometry_1", Some(0)), vec![1]),
+        (Host("pick_geometry", None), vec![0, 2]),
+        (Host("pick_geometry_1", None), vec![1, 3]),
+    ] {
+        let mut state = WeldPanelState::default();
+        state.pick_type(WeldType::Stud);
+        *state.pick_list() = vec!["0.0, 0.0, 0.0".to_owned(); 4];
+        state.pick_roles = vec![0, 1, 0, 1];
+        let count = places.len();
+        assert_eq!(show_body(&mut host, &mut state), WeldPanelEvent::PicksRemoved(places));
+        assert_eq!(state.pick_list().len(), 4 - count);
+    }
+}
+
 /// 6a: the Length section has a box with the path's length its preview told, and nothing before a
 /// preview has told one; a shorter one typed there is a From/To, the whole path again is none.
 #[test]

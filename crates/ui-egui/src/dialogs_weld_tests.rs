@@ -76,7 +76,7 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     let face = Sel::Face { body: "Body 1".into(), index: 2, point: cad_values::Vec3::new(1.0, 2.0, 3.0) };
     let edge = Sel::Edge { body: "Body 2".into(), index: 5, point: cad_values::Vec3::new(4.0, 5.0, 6.0) };
     d.inputs[0].items = vec![face.clone(), edge];
-    chips(&mut d, false);
+    chips(&mut d);
     let Kind::Weld(state) = &d.kind else { panic!() };
     assert_eq!(state.panel.picks.line.len(), 2, "a fillet shows its picks as chips, in pick order");
     let p = request(&d).unwrap();
@@ -84,9 +84,7 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     assert_eq!(p["picks"]["line"][1], json!({"edge":[4.0,5.0,6.0],"body":"Body 2","index":5}));
     assert!(p.get("replace").is_none());
     // A chip removed in the panel drops its pick.
-    let Kind::Weld(state) = &mut d.kind else { panic!() };
-    state.panel.picks.line.remove(1);
-    chips(&mut d, true);
+    event(&mut app, &mut d, WeldPanelEvent::PicksRemoved(vec![1]));
     assert_eq!(d.inputs[0].items, vec![face.clone()]);
     // Edit Weld opens the panel on the weld with its picks and replaces it on OK.
     let id = saved_unplaced(&mut app.session, &json!({"weld_type":"spot","size":{"d":"7 mm"},"density":"7850"}));
@@ -196,7 +194,7 @@ fn weld_picks_are_listed_in_a_box_per_part_and_the_second_part_drawn_in_its_colo
         state.panel.pick_type(kind);
         state.panel.root = root;
         d.inputs[0].items = items;
-        chips(&mut d, false);
+        chips(&mut d);
         app.dialog = Some(d);
         let Some(Dialog { kind: Kind::Weld(state), .. }) = &app.dialog else { panic!() };
         (state.panel.pick_roles.clone(), crate::dialogs_weld::coloured_picks(&app))
@@ -448,6 +446,50 @@ fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
     follow_picks(&mut app, &mut d);
     let Kind::Weld(state) = &d.kind else { panic!() };
     assert_eq!(state.panel.weld_type, WeldType::Stud);
+}
+
+/// Points a chip's text does not tell apart have the same chip, on either side of 0 too: the one
+/// taken out goes and the other stays (#40332).
+#[test]
+fn a_point_taken_out_goes_and_the_one_that_reads_the_same_stays() {
+    let mut app = app();
+    let point = |x: f64| Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(x, 0.0, 0.0) };
+    for (removed, left) in [(vec![0], vec![point(0.01)]), (vec![1], vec![point(-0.01)]), (vec![0, 1], vec![])] {
+        let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        state.panel.pick_type(crate::weld_panel::WeldType::Spot);
+        d.inputs[0].items = vec![point(-0.01), point(0.01)];
+        chips(&mut d);
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        assert_eq!(*state.panel.pick_list(), ["0.0, 0.0, 0.0", "0.0, 0.0, 0.0"]);
+        event(&mut app, &mut d, WeldPanelEvent::PicksRemoved(removed));
+        assert_eq!(d.inputs[0].items, left);
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        assert_eq!(state.panel.pick_list().len(), left.len());
+    }
+}
+
+/// "All points of this sketch" adds the points not picked yet, each a chip that can be taken out.
+#[test]
+fn all_points_of_a_sketch_join_the_one_picked() {
+    let mut app = app();
+    let sketch = app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    for at in [[0.0, 0.0], [-20.0, 5.0], [20.0, 5.0]] {
+        app.run("sketch.point", json!({"point": at})).unwrap();
+    }
+    app.run("sketch.finish", json!({})).unwrap();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = vec![Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(-20.0, 5.0, 0.0) }];
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.pick_type(crate::weld_panel::WeldType::Spot);
+    state.point_sketch = Some(sketch);
+    chips(&mut d);
+    event(&mut app, &mut d, WeldPanelEvent::AllSketchPoints);
+    assert_eq!(d.inputs[0].items.len(), 3);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    let mut shown = state.panel.pick_list().clone();
+    shown.sort();
+    assert_eq!(shown, ["0.0, 0.0, 0.0", "20.0, 5.0, 0.0", "−20.0, 5.0, 0.0"]);
 }
 
 /// #24180 W7: a T's two faces, a sketch point and a plate's top far from every other part, picked
