@@ -548,16 +548,7 @@ impl ModelBody {
         if let Some(kept) = known {
             return Ok(kept);
         }
-        let section = intersect()?.map(|body| ModelBody {
-            source_name: self.source_name.clone(),
-            source_transform: self.source_transform.clone(),
-            support_frame: self.support_frame.clone(),
-            component: self.component,
-            transferred: self.transferred,
-            imported: self.imported.clone(),
-            sheet: self.sheet,
-            ..ModelBody::new(self.name.clone(), body, self.feature)
-        });
+        let section = intersect()?.map(|body| self.with_section_geometry(body));
         if let Some(key) = key
             && let Ok(mut sections) = self.sections.lock()
         {
@@ -566,6 +557,20 @@ impl ModelBody {
             sections.truncate(SECTIONS_KEPT);
         }
         Ok(section)
+    }
+
+    /// A drawing-only section with fresh geometry caches and the original placement identity.
+    pub fn with_section_geometry(&self, body: Body) -> ModelBody {
+        ModelBody {
+            source_name: self.source_name.clone(),
+            source_transform: self.source_transform.clone(),
+            support_frame: self.support_frame.clone(),
+            component: self.component,
+            transferred: self.transferred,
+            imported: self.imported.clone(),
+            sheet: self.sheet,
+            ..ModelBody::new(self.name.clone(), body, self.feature)
+        }
     }
 
     /// A newly evaluated body with empty caches; a constructor adds its provenance afterward.

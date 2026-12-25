@@ -108,6 +108,8 @@ pub enum CutFaces {
     Refused(String),
     /// All of them: the body, uncut, had no face of its own there.
     All,
+    /// A planar sheet consisting solely of the exact intersection profiles.
+    Profiles,
     /// All of them, in doubt: the body had a face of its own there, and the cut kept no history to
     /// tell it from a cut face.
     InDoubt,
@@ -517,6 +519,17 @@ impl PartNames {
             Source::Silhouette { face } => self.faces.get(face).copied().flatten().map(|face| Source::Silhouette { face }),
         }
     }
+
+    /// These names of a body that was itself cut from the part, as the part's own by `earlier`, the
+    /// names of that first cut.
+    pub(super) fn through(&self, earlier: &PartNames) -> PartNames {
+        let face = |face: usize| earlier.faces.get(face).copied().flatten();
+        let line = |line: PartLine| match line {
+            PartLine::Edge(edge) => earlier.edges.get(edge).copied().flatten(),
+            PartLine::Outline(wall) => face(wall).map(PartLine::Outline),
+        };
+        PartNames { edges: self.edges.iter().map(|l| l.and_then(line)).collect(), faces: self.faces.iter().map(|f| f.and_then(face)).collect() }
+    }
 }
 
 /// [`PartNames`] of `section`, read from its history once, as the cut is made: an edge that is a
@@ -606,6 +619,65 @@ pub(crate) mod part_names_made {
     }
 }
 
+/// Keep the exact cut faces as an open sheet, retaining their original edge curves.
+pub(super) fn profile_sheet(body: &Body, telling: &CutFaces, plane: &Plane) -> Result<Option<Body>, String> {
+    match telling {
+        CutFaces::Refused(why) => return Err(why.clone()),
+        CutFaces::InDoubt => return Err("the cut faces cannot be distinguished from original walls".into()),
+        CutFaces::Coplanar(parts) => {
+            use solidcraft_kernel::profiles::{ProfileCurve, planar_faces, seg_spans};
+            let mut regions = Vec::new();
+            let mut nets = solidcraft_kernel::projection::NET_WORK;
+            let history = traced(body).ok_or("missing cut history")?;
+            let tol = body.planar_edges_tolerance();
+            for index in 0..body.face_count() {
+                if let Some(part) = parts.get(&index) {
+                    let ring = |l: &Loop2| Loop2 { segs: l.segs.iter().map(|s| part.project(s, plane)).collect() };
+                    regions.extend(
+                        part.material
+                            .iter()
+                            .map(|r| Region2 { outer: ring(&r.outer).ccw(), holes: r.holes.iter().map(|l| ring(l).ccw().reversed()).collect() }),
+                    );
+                } else if made_by_cut(history, index) && facing_out_on(body, index, plane, tol) {
+                    regions.push(face_region(body, index, plane, true, &mut nets).ok_or("the cut profile cannot be represented exactly")?);
+                }
+            }
+            let mut curves = Vec::new();
+            for region in &regions {
+                for ring in region.loops() {
+                    for seg in &ring.reversed().segs {
+                        for span in seg_spans(seg).ok_or("the cut profile cannot be represented exactly")? {
+                            let degree = span.len().checked_sub(1).filter(|n| *n > 0).ok_or("empty cut profile span")?;
+                            let points = span
+                                .iter()
+                                .map(|&[x, y, w]| {
+                                    let p = plane.to_world(Vec2::new(x / w, y / w));
+                                    [p.x, p.y, p.z, w]
+                                })
+                                .collect();
+                            let knots = std::iter::repeat_n(0.0, degree + 1).chain(std::iter::repeat_n(1.0, degree + 1)).collect();
+                            curves.push(ProfileCurve::Nurbs { degree, points, knots });
+                        }
+                    }
+                }
+            }
+            return if curves.is_empty() { Ok(None) } else { planar_faces(&curves).map(Some).map_err(|e| e.to_string()) };
+        }
+        _ => {}
+    }
+    let tol = body.planar_edges_tolerance();
+    let history = traced(body).filter(|_| matches!(telling, CutFaces::Traced));
+    let remove: Vec<_> =
+        (0..body.face_count()).filter(|&index| !facing_out_on(body, index, plane, tol) || history.is_some_and(|h| !made_by_cut(h, index))).collect();
+    if remove.len() == body.face_count() {
+        Ok(None)
+    } else if remove.is_empty() {
+        Ok(Some(body.clone()))
+    } else {
+        solidcraft_kernel::remove_faces(body, &remove).map(Some).map_err(|e| e.to_string())
+    }
+}
+
 /// Whether face `index` of `body` is planar, lies in `plane` (within `tol`) and faces against its
 /// normal, out of the side a section keeps.
 fn facing_out_on(body: &Body, index: usize, plane: &Plane, tol: f64) -> bool {
@@ -641,7 +713,9 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
             );
             continue;
         }
-        if history.is_some_and(|h| !made_by_cut(h, index)) || !planes.iter().step_by(2).any(|plane| facing_out_on(body, index, plane, tol)) {
+        if history.is_some_and(|h| !made_by_cut(h, index))
+            || (!matches!(telling, CutFaces::Profiles) && !planes.iter().step_by(2).any(|plane| facing_out_on(body, index, plane, tol)))
+        {
             continue;
         }
         out.push(

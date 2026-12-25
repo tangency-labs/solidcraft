@@ -7546,13 +7546,23 @@ fn an_edge_the_cut_leaves_whole_names_the_parts_edge() {
 #[test]
 fn every_line_clicked_on_a_section_is_drawn_where_it_was_clicked() {
     for y in [0.0, 4.0] {
-        lines_clicked_on_a_section_are_drawn_there(y);
+        lines_clicked_on_a_section_are_drawn_there(y, None);
     }
 }
 
-fn lines_clicked_on_a_section_are_drawn_there(y: f64) {
+/// The same with a limited depth: the bush is clipped 10 mm behind the cut first, through the shaft
+/// and the flange, so the cut numbers the clipped body's edges and faces, not the part's.
+#[test]
+fn every_line_clicked_on_a_section_of_limited_depth_is_drawn_where_it_was_clicked() {
+    lines_clicked_on_a_section_are_drawn_there(0.0, Some(10.0));
+}
+
+fn lines_clicked_on_a_section_are_drawn_there(y: f64, depth: Option<f64>) {
     use cad_geom::vec_geom::Vec3Geom;
     let (mut s, section, sheet) = sectioned_bush_at(y);
+    if let Some(depth) = depth {
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(section), "set": {"depth_mm": depth}}));
+    }
     assert!(crate::drawing_scene::line_at(&mut s, sheet, Vec2::new(302.0, 133.0), 0.5).unwrap().is_some(), "the flange's top isn't picked");
     let state = s.model.state();
     let edges = state.body("Bush").unwrap().mesh().edges.clone();

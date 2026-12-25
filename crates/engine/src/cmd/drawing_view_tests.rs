@@ -4718,6 +4718,30 @@ fn a_full_section_view_draws_the_bodies_cut_along_its_line() {
     assert!(body(&again).same(&body(&set)));
 }
 
+#[test]
+fn a_finite_section_depth_follows_the_cut_direction_in_model_units() {
+    let (mut s, _, cut) = drilled_with_tab();
+    let check = |s: &Session, min: f64, max: f64| {
+        let (set, hatches) = drawn_hatches(s, cut);
+        assert!(set.uncut.is_none());
+        assert_eq!(set.bodies.len(), 1);
+        let bounds = set.body(&set.bodies[0]).unwrap().body.exact_bounds().unwrap();
+        assert!((bounds.min.x - min).abs() < 1e-6 && (bounds.max.x - max).abs() < 1e-6, "{bounds:?}");
+        assert_eq!(hatches.len(), 1);
+        assert!(!hatches[0].strokes.is_empty());
+    };
+    edit_view(&mut s, cut, json!({"depth_mm": 10.0}));
+    check(&s, 50.0, 60.0);
+    edit_view(&mut s, cut, json!({"scale": "1:4"}));
+    check(&s, 50.0, 60.0);
+    edit_view(&mut s, cut, json!({"line": cutting("full", json!([[50.0, -10.0], [50.0, 70.0]]), "left")}));
+    check(&s, 40.0, 50.0);
+    edit_view(&mut s, cut, json!({"depth_mm": null}));
+    let view = saved(&s, cut);
+    let ViewKind::Section { line, .. } = view.kind else { panic!("not a section view") };
+    assert_eq!(line.depth_mm(), None);
+}
+
 /// A section's cut bodies never lend their geometry to another copy of the part, as the plane cuts
 /// each copy where it stands: with the line through the first of two cubes, each copy is a group of
 /// its own, while the parent's view still shares one copy's geometry between them.
@@ -6257,6 +6281,7 @@ fn a_section_line_drawn_on_the_sheet_is_the_same_cut() {
     let model = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
     let far = json!({"kind": "full", "points": [[0.0, 0.0], [1e12, 0.0]], "arrows": "right"});
     for (bad, says) in [
+        (json!({"parent": parent, "line": model.clone(), "excluded_occurrences": [[]]}), "nonempty path"),
         (json!({"parent": parent, "line": model, "line_mm": paper}), "not both"),
         (json!({"parent": parent}), "is needed"),
         (json!({"parent": parent, "line_mm": far}), SECTION),
@@ -6287,6 +6312,26 @@ fn a_section_line_that_misses_its_parent_is_refused() {
     }
     let beside = json!({"kind": "full", "points": [[150.0, 10.0], [160.0, 10.0]], "arrows": "right"});
     create(&mut s, SECTION, json!({"parent": parent, "line": beside}));
+}
+
+/// With every component left out of the cut, a line that crosses them is refused for that, not for
+/// where it runs; with one left in, the section is made. A line that misses them all is still
+/// refused for the line when a component is left in.
+#[test]
+fn a_section_that_leaves_every_component_out_says_so() {
+    let (s, _) = two_cubes();
+    let (mut s, [front, ..]) = three_views_of(s);
+    let parent = ids::encode(front);
+    let read = s.execute("drawing.view.inspect", &json!({"view": parent})).unwrap();
+    let paths: BTreeSet<Vec<u64>> = read["bodies"].as_array().unwrap().iter().map(|b| serde_json::from_value(b["path"].clone()).unwrap()).collect();
+    assert_eq!(paths.len(), 2);
+    let line = |z: f64| json!({"kind": "full", "points": [[-100.0, z], [100.0, z]], "arrows": "right"});
+    let all: Vec<_> = paths.iter().cloned().collect();
+    let why = create_refused(&mut s, SECTION, json!({"parent": parent, "line": line(5.0), "excluded_occurrences": all}));
+    assert!(why.contains("every component is left out of the cut") && !why.contains("cutting line"), "{why}");
+    let why = create_refused(&mut s, SECTION, json!({"parent": parent, "line": line(500.0), "excluded_occurrences": all[..1]}));
+    assert!(why.contains("doesn't cross any part of the parent view"), "{why}");
+    create(&mut s, SECTION, json!({"parent": parent, "line": line(5.0), "excluded_occurrences": all[..1]}));
 }
 
 /// Seeded random cutting lines drawn on the sheet (`line_mm`). Each value is good seven times in

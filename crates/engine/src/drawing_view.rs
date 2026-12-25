@@ -26,7 +26,7 @@ use solidcraft_doc::{MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState,
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame};
 use solidcraft_geom::paper::line::LineGroup;
-use solidcraft_geom::{Aabb2, EPS};
+use solidcraft_geom::{Aabb2, EPS, PlaneGeom};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_render::VisualStyle;
 
@@ -935,7 +935,8 @@ pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
 /// hatches nothing and keeps each part whole or takes it all away. A section is refused for it as
 /// it is made; a model change that leaves a saved line cutting nothing draws the placeholder. A view
 /// with nothing to measure for another reason, or with a part it can't cut (a mesh, a failed cut),
-/// is not judged here.
+/// is not judged here. With every part left out of the cut, the line isn't what is wrong, and the
+/// reason says so.
 pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static str> {
     let view = drawn_view(s, drawing, id).ok()?;
     let shown = shown_by(&mut ViewSessions::new(s), &view);
@@ -949,6 +950,12 @@ pub(crate) fn cut_miss_reason(measured: &std::result::Result<(Cow<'_, ShownSet>,
         Ok((set, _)) => set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference),
         Err(_) => false,
     };
+    if misses
+        && let (Some(cut), Ok(set)) = (&view.cut, &shown)
+        && set.of_view(&view).bodies.iter().filter(|b| !b.reference).all(|b| cut.line.excludes_occurrence(&b.path))
+    {
+        return Some("every component is left out of the cut: choose at least one to cut");
+    }
     misses.then_some("the cutting line doesn't cross any part of the parent view: draw it across the view")
 }
 
@@ -1144,11 +1151,23 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
     SECTION_RUNS.set(SECTION_RUNS.get() + 1);
     let offset = cut.line.kind().cuts_by_region();
     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
+    // The front plane keeps the side its normal points to. The far plane
+    // keeps the opposite side at the requested model-space distance.
+    let far = cut.line.depth_mm().and_then(|depth| {
+        let plane = planes.as_ref().ok()?.first()?;
+        Some(Plane { origin: plane.origin + plane.normal() * depth, x: plane.x, y: -plane.y })
+    });
     let mut state = ModelState::clone(&set.state);
     let (mut bodies, mut meshes, mut failed, mut why_failed) = (Vec::new(), 0usize, 0usize, None);
     let mut cut_bodies = BTreeMap::new();
     let to_cut: Vec<&ModelBody> = match &planes {
-        Ok(_) => set.bodies.iter().filter(|s| !s.reference).filter_map(|s| set.body(s)).filter(|b| !b.body.is_mesh()).collect(),
+        Ok(_) => set
+            .bodies
+            .iter()
+            .filter(|s| !s.reference && !cut.line.excludes_occurrence(&s.path))
+            .filter_map(|s| set.body(s))
+            .filter(|b| !b.body.is_mesh())
+            .collect(),
         Err(_) => Vec::new(),
     };
     let cut_one = |body: &ModelBody, planes: &[Plane]| -> SectionCut {
@@ -1161,6 +1180,20 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
         {
             return outcome;
         }
+        // Clip the back before cutting the front, so the front cut's
+        // history and hatch classification refer to the final geometry.
+        let clipped;
+        let whole = body;
+        let body = if let Some(far) = &far {
+            clipped = match body.section(far) {
+                Ok(Some(kept)) => kept,
+                Ok(None) => return SectionCut::Away,
+                Err(e) => return SectionCut::Failed(e.to_string()),
+            };
+            &clipped
+        } else {
+            body
+        };
         let section = if offset {
             body.offset_section(&cut.line, &cut.parent)
         } else {
@@ -1187,11 +1220,29 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
             Ok(Some(section)) => {
                 // A body that only touches the plane is shown whole, and nothing of it is hatched.
                 let telling = hatch::cut_faces(&body.body, &section.body, planes);
+                if cut.line.profiles_only() {
+                    let (Some(telling), Some(plane)) = (&telling, planes.first()) else { return SectionCut::Away };
+                    return match hatch::profile_sheet(&section.body, telling, plane) {
+                        Ok(Some(sheet)) => SectionCut::Kept(
+                            Box::new(section.with_section_geometry(sheet)),
+                            Some(CutFaces::Profiles),
+                            SectionEdges::default(),
+                            Arc::default(),
+                        ),
+                        Ok(None) => SectionCut::Away,
+                        Err(why) => SectionCut::Failed(why),
+                    };
+                }
                 let mut edges = if offset { hatch::offset_joins(&section.body, planes, telling.as_ref()) } else { SectionEdges::default() };
                 if telling.is_some() {
                     edges.wall_edges = hatch::shared_wall_edges(&section.body, planes);
                 }
-                let names = Arc::new(hatch::part_names(&section.body));
+                let mut names = hatch::part_names(&section.body);
+                if !std::ptr::eq(body, whole) {
+                    // The front cut names the clipped body's lines; the clip names the part's.
+                    names = names.through(&hatch::part_names(&body.body));
+                }
+                let names = Arc::new(names);
                 SectionCut::Kept(Box::new(section), telling, edges, names)
             }
             Ok(None) => SectionCut::Away,
@@ -1228,7 +1279,21 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
     let mut closed: Option<String> = None;
     for shown in &set.bodies {
         let Some(body) = set.body(shown) else { continue };
-        if shown.reference {
+        if shown.reference || cut.line.excludes_occurrence(&shown.path) {
+            // Unsectioned parts retain their entire geometry if any of it is
+            // within the far limit. Parts wholly beyond it are omitted.
+            if let Some(far) = &far
+                && !body.body.is_mesh()
+            {
+                match body.section(far) {
+                    Ok(None) => continue,
+                    Ok(Some(_)) => {}
+                    Err(e) => {
+                        failed += 1;
+                        why_failed.get_or_insert(e.to_string());
+                    }
+                }
+            }
             bodies.push(shown.clone());
             continue;
         }
