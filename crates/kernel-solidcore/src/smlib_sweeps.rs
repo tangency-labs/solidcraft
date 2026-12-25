@@ -2193,9 +2193,8 @@ mod imp {
                 }
                 let from = moved_plane(&pose, t0 * -pre);
                 let lead = usize::from(pre > 0.0);
-                let collinear_line = |s: &crate::PathSeg, dir: Vec3| matches!(*s, crate::PathSeg::Line { a, b } if (b - a).normalized().is_some_and(|d| d.dot(dir) >= (1e-3f64).det_cos()));
-                let entry_segs = if collinear_line(first, t0) { segs.iter().take_while(|s| collinear_line(s, t0)).count() } else { 1 };
-                let exit_segs = if collinear_line(last, t1) { segs.iter().rev().take_while(|s| collinear_line(s, t1)).count() } else { 1 };
+                let entry_segs = segs.iter().take_while(|s| matches!(s, crate::PathSeg::Line { .. })).count().max(1);
+                let exit_segs = segs.iter().rev().take_while(|s| matches!(s, crate::PathSeg::Line { .. })).count().max(1);
                 let run_mitres = RunMitres {
                     entry: entry.map(|m| RunMitre {
                         mitre: m,
