@@ -6,9 +6,9 @@ use super::*;
 use crate::ParamUser;
 use crate::format::{FORMAT, format_string};
 
-fn variable(id: &str, name: &str, nominal: NominalSource) -> StudyVariable {
-    let limits = StudyLimits::Deviations { lower: "-0.25 mm".into(), upper: "0.5 mm".into() };
-    StudyVariable { id: id.into(), name: name.into(), nominal, limits }
+fn variable(id: &str, name: Option<&str>, nominal: NominalSource) -> StudyVariable {
+    let limits = StudyLimits::Deviations(LengthPair { lower: "-0.25 mm".into(), upper: "0.5 mm".into() });
+    StudyVariable { id: id.into(), name: name.map(Into::into), nominal, limits }
 }
 
 /// Housing (parameter `span`) less insert (29.5) less lid (a drawing dimension).
@@ -18,15 +18,16 @@ fn study(id: u64) -> ToleranceStudy {
         id: ObjectId::numbered(id),
         name: "Gap".into(),
         variables: vec![
-            variable("housing", "Housing", NominalSource::Expression("span".into())),
-            variable("insert", "Insert", NominalSource::Expression("29.5 mm".into())),
-            variable("lid", "Lid", NominalSource::DrawingDimension(DrawingDimensionSource { drawing: 11, dimension: 12, member: Some(1) })),
+            variable("housing", Some("Housing span"), NominalSource::Expression("span".into())),
+            variable("insert", None, NominalSource::Expression("29.5 mm".into())),
+            variable("lid", None, NominalSource::DrawingDimension(DrawingDimensionSource { drawing: 11, dimension: 12, member: Some(1) })),
         ],
         measures: vec![StudyMeasure {
             id: "play".into(),
-            name: "Play".into(),
-            equation: StudyEquation::Linear(vec![term("housing", 1.0), term("insert", -1.0), term("lid", -1.0)]),
-            requirement: Some(StudyRequirement { lower: Some("0 mm".into()), upper: None }),
+            name: Some("Play".into()),
+            equation: StudyEquation { linear: vec![term("housing", 1.0), term("insert", -1.0), term("lid", -1.0)], constant: None },
+            requirement: Some(StudyRequirement { lower: Some("0 mm".into()), upper: None, target: None }),
+            reading: None,
         }],
         cases: Vec::new(),
     }
@@ -46,8 +47,14 @@ fn saved(d: &Document) -> Value {
 /// The whole record as a file has it: what later versions have to read.
 #[test]
 fn a_study_is_saved_with_its_ids_units_and_sources_and_opens_the_same() {
-    let d = design();
-    let limits = json!({"deviations": {"lower": "-0.25 mm", "upper": "0.5 mm"}});
+    let mut d = design();
+    let v = &mut d.tolerance_studies[0].variables;
+    v[1].limits = StudyLimits::Exact;
+    v[2].limits = StudyLimits::Sizes(LengthPair { lower: "1 mm".into(), upper: "2 mm".into() });
+    let m = &mut d.tolerance_studies[0].measures[0];
+    m.equation.constant = Some("-1 mm".into());
+    m.requirement = Some(StudyRequirement { lower: Some("0 mm".into()), upper: Some("1 mm".into()), target: Some("0.5 mm".into()) });
+    m.reading = Some(StudyReading::Radial);
     let lid = json!({"drawing": crate::ids::encode(11), "dimension": crate::ids::encode(12), "member": 1});
     assert_eq!(
         saved(&d)["tolerance_studies"],
@@ -55,17 +62,26 @@ fn a_study_is_saved_with_its_ids_units_and_sources_and_opens_the_same() {
             "id": 40,
             "name": "Gap",
             "variables": [
-                {"id": "housing", "name": "Housing", "nominal": {"expression": "span"}, "limits": limits},
-                {"id": "insert", "name": "Insert", "nominal": {"expression": "29.5 mm"}, "limits": limits},
-                {"id": "lid", "name": "Lid", "nominal": {"drawing_dimension": lid}, "limits": limits}
+                {
+                    "id": "housing",
+                    "name": "Housing span",
+                    "nominal": {"expression": "span"},
+                    "limits": {"deviations": {"lower": "-0.25 mm", "upper": "0.5 mm"}}
+                },
+                {"id": "insert", "nominal": {"expression": "29.5 mm"}, "limits": "exact"},
+                {"id": "lid", "nominal": {"drawing_dimension": lid}, "limits": {"sizes": {"lower": "1 mm", "upper": "2 mm"}}}
             ],
             "measures": [{
                 "id": "play",
                 "name": "Play",
-                "equation": {"linear": [
-                    {"variable": "housing", "factor": 1.0}, {"variable": "insert", "factor": -1.0}, {"variable": "lid", "factor": -1.0}
-                ]},
-                "requirement": {"lower": "0 mm"}
+                "equation": {
+                    "linear": [
+                        {"variable": "housing", "factor": 1.0}, {"variable": "insert", "factor": -1.0}, {"variable": "lid", "factor": -1.0}
+                    ],
+                    "constant": "-1 mm"
+                },
+                "requirement": {"lower": "0 mm", "upper": "1 mm", "target": "0.5 mm"},
+                "reading": "radial"
             }]
         }])
     );
@@ -98,8 +114,9 @@ fn an_older_design_opens_unchanged_and_no_study_writes_nothing() {
 fn a_newer_kind_is_kept_as_the_file_had_it() {
     for (pointer, value) in [
         ("/0/measures/0/equation", json!({"loop": ["housing"]})),
+        ("/0/measures/0/reading", json!("chordal")),
         ("/0/variables/0/nominal", json!({"annotation": 7})),
-        ("/0/variables/0/limits", json!({"sizes": {"lower": "29 mm", "upper": "31 mm"}})),
+        ("/0/variables/0/limits", json!({"zone": 7})),
     ] {
         let mut file = saved(&design());
         file["format"] = json!(format_string(FORMAT + 1));
@@ -135,71 +152,41 @@ fn a_damaged_study_is_refused_with_its_row() {
     row("/0/id", json!(0), "tolerance_studies[0]: its id");
     row("/0/name", json!(" "), "a study's name");
     row("/0/variables", json!([]), "`variables` must contain at least 1");
-    let many: Vec<Value> =
-        (0..257).map(|i| json!({"id": format!("v{i}"), "name": format!("{i}"), "nominal": {"expression": "1 mm"}, "limits": "exact"})).collect();
+    let many: Vec<Value> = (0..257).map(|i| json!({"id": format!("v{i}"), "nominal": {"expression": "1 mm"}, "limits": "exact"})).collect();
     row("/0/variables", json!(many), "`variables` accepts at most 256");
-    row("/0/variables/1/id", json!("housing"), "variables[1] (`Insert`): the id `housing` is used twice");
-    row("/0/measures/0/id", json!("lid"), "closing_dimensions[0] (`Play`): the id `lid` is used twice");
-    row("/0/variables/1/id", json!("a b"), "variables[1] (`Insert`): `id` must have");
-    row("/0/variables/0/nominal", json!({"expression": " "}), "variables[0] (`Housing`): `nominal`");
-    row("/0/variables/0/nominal", json!({"expression": "1".repeat(MAX_EXPRESSION + 1)}), "variables[0] (`Housing`): an expression has at most");
-    row("/0/variables/2/limits/deviations/upper", json!("-1 mm"), "variables[2] (`Lid`): the lower limit");
-    for bad in ["0.5", "span", "0.5 deg", "", "1e9 mm", "1/0 mm"] {
-        row("/0/variables/2/limits/deviations/upper", json!(bad), "variables[2] (`Lid`): `");
+    row("/0/measures", json!([]), "`measures` must contain at least 1");
+    row("/0/measures", json!(vec![first["measures"][0].clone(); 65]), "`measures` accepts at most 64");
+    row("/0/variables/1/id", json!("housing"), "row 2 `housing`: another one has the id `housing`");
+    row("/0/variables/1/id", json!(" "), "row 2: `id` must have 1 to 200");
+    row("/0/variables/0/name", json!("insert"), "row 2 `insert`: another one has the same name");
+    row("/0/variables/0/name", json!("x".repeat(201)), "`name` must have 1 to 200");
+    let long = "1".repeat(MAX_EXPRESSION + 1);
+    for bad in [" ", long.as_str()] {
+        row("/0/variables/0/nominal/expression", json!(bad), "row 1 `Housing span`: a length is an expression");
+        row("/0/variables/2/limits/deviations/upper", json!(bad), "row 3 `lid`: a length is an expression");
+        row("/0/measures/0/requirement/lower", json!(bad), "measure `Play`: a length is an expression");
     }
-    row("/0/variables/2/name", json!("Housing"), "variables[2] (`Housing`): variables[0] has the same name");
-    row("/0/measures/0/equation/linear/1/variable", json!("insrt"), "closing_dimensions[0] (`Play`): terms[1]: the study has no variable `insrt`");
-    row("/0/measures/0/equation/linear/1/factor", json!(2e9), "terms[1]: `coefficient`");
-    row("/0/measures/0/equation/linear", json!(vec![json!({"variable": "lid", "factor": 1}); 257]), "at most 256");
-    row("/0/measures/0/requirement", json!({}), "`requirement`: give");
-    row("/0/measures/0/requirement", json!({"lower": "1"}), "closing_dimensions[0] (`Play`): `requirement`: `1` must be a length");
-}
-
-#[test]
-fn a_length_is_read_back_as_it_was_and_keeps_its_unit() {
-    for mm in [0.0, -0.0, 0.1, -0.3, 1.0 / 3.0, 1e-7, 123_456_789.012_345_67, 30.000_000_000_000_004] {
-        assert_eq!(length_mm(&length_text(mm)).unwrap(), mm, "{mm}");
-    }
-    assert_eq!((length_text(-0.0), length_mm("1 in").unwrap()), ("0 mm".into(), 25.4));
-    let mut d = design();
-    let before = d.tolerance_studies.clone();
-    d.units = "in".into();
-    assert_eq!(d.tolerance_studies[0].study(&[1.0, 1.0, 1.0]).unwrap(), before[0].study(&[1.0, 1.0, 1.0]).unwrap());
-}
-
-#[test]
-fn a_new_rows_id_is_readable_and_free() {
-    let taken: BTreeSet<String> = ["housing_span", "row", "housing_span_2"].map(String::from).into();
-    assert_eq!(row_id("Housing span", &BTreeSet::new()), "housing_span");
-    assert_eq!(row_id(" Housing-Span ", &taken), "housing_span_3");
-    assert_eq!(row_id("\u{9593}\u{9699}", &taken), "row_2");
-    for name in ["x".repeat(500), "\u{e9}".into(), "--".into()] {
-        assert!(check_id(&row_id(&name, &taken), &mut BTreeSet::new()).is_ok(), "{name}");
-    }
-}
-
-#[test]
-fn the_study_to_evaluate_takes_the_sizes_given() {
-    let resolved = study(1).study(&[30.0, 29.5, 0.25]).unwrap();
-    // 30 - 29.5 - 0.25; at worst 29.75 - 30 - 0.75.
-    let result = study::evaluate(&resolved).unwrap();
-    assert_eq!((result[0].closing.nominal, result[0].closing.range.min), (0.25, -1.0));
-    assert!(study(1).study(&[30.0]).is_err());
+    row("/0/measures/0/equation/linear/1/variable", json!("insrt"), "measure `Play`: row 2: variable `insrt` is not defined");
+    row("/0/measures/0/equation/linear/1/factor", json!(0), "measure `Play`: row 2: the factor");
+    row("/0/measures/0/equation/linear", json!([]), "measure `Play`: the equation must have at least 1");
+    row("/0/measures/0/equation/linear", json!(vec![json!({"variable": "lid", "factor": 1}); 257]), "the equation accepts at most 256");
+    row("/0/measures/0/requirement", json!({}), "measure `Play`: `requirement`: give");
 }
 
 #[test]
 fn a_parameter_a_study_reads_is_renamed_with_it_and_not_deleted() {
     let mut d = design();
-    d.tolerance_studies[0].variables[1].nominal = NominalSource::Expression("span / 2 + 1 mm".into());
+    d.tolerance_studies[0].variables[1].limits = StudyLimits::Deviations(LengthPair { lower: "0 mm".into(), upper: "span / 100".into() });
+    d.tolerance_studies[0].measures[0].requirement = Some(StudyRequirement { upper: Some("0.1 * span + 1 mm".into()), ..Default::default() });
     let before = d.clone();
     d.rename_param("span", "width").unwrap();
-    assert_eq!(d.tolerance_studies[0].variables[0].nominal, NominalSource::Expression("width".into()));
-    assert_eq!(d.tolerance_studies[0].variables[1].nominal, NominalSource::Expression("width / 2 + 1 mm".into()));
+    let texts: Vec<String> = d.tolerance_studies[0].texts().into_iter().map(|(_, text)| text.to_owned()).collect();
+    assert_eq!(texts, ["width", "-0.25 mm", "0.5 mm", "29.5 mm", "0 mm", "width / 100", "-0.25 mm", "0.5 mm", "0.1 * width + 1 mm"]);
     assert_eq!(d.param_rename_from(&before), Some(("span".into(), "width".into())));
-    let user = |variable: &str| ParamUser::ToleranceStudy { study: ObjectId::numbered(40), name: "Gap".into(), variable: variable.into() };
-    assert_eq!(d.param_users("width"), [user("Housing"), user("Insert")]);
+    let user = |row: &str| ParamUser::ToleranceStudy { study: ObjectId::numbered(40), name: "Gap".into(), row: row.into() };
+    assert_eq!(d.param_users("width"), [user("Housing span"), user("insert"), user("Play")]);
     let error = d.remove_param("width").unwrap_err().to_string();
-    assert!(error.contains("tolerance study Gap (Housing)"), "{error}");
+    assert!(error.contains("tolerance study Gap (Housing span)"), "{error}");
 }
 
 /// A feature's own parameter goes with its feature: the study does not keep it alive, and no new
@@ -252,28 +239,28 @@ fn a_study_change_is_told_apart_from_every_other() {
 fn a_case_saves_only_what_differs() {
     let mut d = design();
     assert!(saved(&d)["tolerance_studies"][0].get("cases").is_none());
-    let tighter = StudyLimits::Deviations { lower: "-0.2 mm".into(), upper: "0.2 mm".into() };
+    let tighter = StudyLimits::Deviations(LengthPair { lower: "-0.2 mm".into(), upper: "0.2 mm".into() });
     let pose = Pose::Joints(vec![crate::drawing_view::JointPose { joint: 5, values: vec![1.5] }].into());
     d.tolerance_studies[0].cases = vec![
         StudyCase {
-            id: "tighter_insert".into(),
-            name: "Tighter insert".into(),
+            id: "tighter".into(),
+            name: Some("Tighter insert".into()),
             configuration: None,
             pose: Pose::Designed,
             changes: vec![CaseChange { variable: "insert".into(), nominal: None, limits: Some(tighter.clone()) }],
         },
-        StudyCase { id: "long".into(), name: "Long, open".into(), configuration: Some(7), pose, changes: Vec::new() },
+        StudyCase { id: "long".into(), name: None, configuration: Some(7), pose, changes: Vec::new() },
     ];
     let file = saved(&d);
     assert_eq!(
         file["tolerance_studies"][0]["cases"],
         json!([
             {
-                "id": "tighter_insert",
+                "id": "tighter",
                 "name": "Tighter insert",
                 "changes": [{"variable": "insert", "limits": {"deviations": {"lower": "-0.2 mm", "upper": "0.2 mm"}}}]
             },
-            {"id": "long", "name": "Long, open", "configuration": 7, "pose": {"joints": [{"joint": 5, "values": [1.5]}]}}
+            {"id": "long", "configuration": 7, "pose": {"joints": [{"joint": 5, "values": [1.5]}]}}
         ])
     );
     assert_eq!(Document::from_json(&file.to_string()).unwrap().tolerance_studies, d.tolerance_studies);
@@ -286,21 +273,18 @@ fn a_case_saves_only_what_differs() {
 
     let one = |case: Value| json!([case]);
     for (cases, why) in [
-        (json!([{"id": "a", "name": "Long"}, {"id": "b", "name": "Long"}]), "cases[1] (`Long`): cases[0] has the same name"),
-        (one(json!({"id": "lid", "name": "Long"})), "cases[0] (`Long`): the id `lid` is used twice"),
-        (one(json!({"id": "a", "name": " "})), "cases[0]: `name`"),
-        (one(json!({"id": "a", "name": "Open", "pose": {"joints": []}})), "cases[0] (`Open`): a position sets at least one joint"),
-        (one(json!({"id": "a", "name": "A", "changes": [{"variable": "gone", "limits": "exact"}]})), "changes[0]: the study has no variable `gone`"),
-        (one(json!({"id": "a", "name": "A", "changes": [{"variable": "lid"}]})), "changes[0]: give variable `lid`"),
+        (json!([{"id": "a", "name": "Long"}, {"id": "b", "name": "Long"}]), "case `Long`: another one has the same name"),
+        (json!([{"id": "a"}, {"id": "a", "name": "Long"}]), "case `Long`: another one has the id `a`"),
+        (one(json!({"id": " "})), "case 1: `id` must have"),
+        (one(json!({"id": "a", "pose": {"joints": []}})), "case `a`: a position sets at least one joint"),
+        (one(json!({"id": "a", "changes": [{"variable": "gone", "limits": "exact"}]})), "case `a`: change 1: variable `gone` is not defined"),
+        (one(json!({"id": "a", "changes": [{"variable": "lid"}]})), "case `a`: change 1: give variable `lid`"),
         (
-            one(json!({"id": "a", "name": "A", "changes": [{"variable": "lid", "limits": "exact"}, {"variable": "lid", "limits": "exact"}]})),
-            "changes[1]: variable `lid` is changed twice",
+            one(json!({"id": "a", "changes": [{"variable": "lid", "limits": "exact"}, {"variable": "lid", "limits": "exact"}]})),
+            "case `a`: change 2: variable `lid` is changed twice",
         ),
-        (
-            one(json!({"id": "a", "name": "A", "changes": [{"variable": "lid", "limits": {"deviations": {"lower": "1 mm", "upper": "0 mm"}}}]})),
-            "cases[0] (`A`): variables[2] (`Lid`): the lower limit",
-        ),
-        (json!((0..65).map(|i| json!({"id": format!("c{i}"), "name": format!("{i}")})).collect::<Vec<_>>()), "`cases` accepts at most 64"),
+        (one(json!({"id": "a", "changes": [{"variable": "lid", "nominal": {"expression": " "}}]})), "case `a`: a length is an expression"),
+        (json!((0..65).map(|i| json!({"id": format!("c{i}")})).collect::<Vec<_>>()), "`cases` accepts at most 64"),
     ] {
         let mut file = file.clone();
         file["tolerance_studies"][0]["cases"] = cases;
@@ -315,11 +299,11 @@ fn a_parameter_a_case_reads_is_renamed_reserved_and_not_deleted() {
     d.set_param("wide", "40 mm", Some("mm"), None).unwrap();
     let change = CaseChange { variable: "housing".into(), nominal: Some(NominalSource::Expression("wide".into())), limits: None };
     d.tolerance_studies[0].cases =
-        vec![StudyCase { id: "wide".into(), name: "Wide".into(), configuration: None, pose: Pose::Designed, changes: vec![change] }];
+        vec![StudyCase { id: "wide".into(), name: None, configuration: None, pose: Pose::Designed, changes: vec![change] }];
     d.rename_param("wide", "d1").unwrap();
     assert_eq!(d.tolerance_studies[0].cases[0].changes[0].nominal, Some(NominalSource::Expression("d1".into())));
     let error = d.remove_param("d1").unwrap_err().to_string();
-    assert!(error.contains("tolerance study Gap (Housing, case Wide)"), "{error}");
+    assert!(error.contains("tolerance study Gap (case `wide`)"), "{error}");
     d.params.retain(|p| p.name != "d1");
     assert_eq!(d.next_d_name(), "d2");
 }

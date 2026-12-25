@@ -2028,8 +2028,8 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
-    /// A variable of a saved tolerance study whose nominal size reads it.
-    ToleranceStudy { study: crate::ids::ObjectId, name: String, variable: String },
+    /// A row (a variable or a measure) of a saved tolerance study that reads it.
+    ToleranceStudy { study: crate::ids::ObjectId, name: String, row: String },
 }
 
 impl ParamUser {
@@ -2050,7 +2050,7 @@ impl ParamUser {
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
-            ParamUser::ToleranceStudy { name, variable, .. } => format!("tolerance study {name} ({variable})"),
+            ParamUser::ToleranceStudy { name, row, .. } => format!("tolerance study {name} ({row})"),
         }
     }
 }
@@ -2567,9 +2567,7 @@ impl Document {
             });
         }
         for t in &self.tolerance_studies {
-            for (variable, _) in t.sources().filter(|(_, source)| source.parameters().iter().any(|p| p == name)) {
-                out.push(ParamUser::ToleranceStudy { study: t.id, name: t.name.clone(), variable });
-            }
+            out.extend(t.readers(name).into_iter().map(|row| ParamUser::ToleranceStudy { study: t.id, name: t.name.clone(), row }));
         }
         out
     }
@@ -2964,8 +2962,7 @@ impl Document {
         }
         for t in &mut next.tolerance_studies {
             let place = format!("tolerance study `{}`", t.name);
-            for source in t.sources_mut() {
-                let crate::tolerance_study::NominalSource::Expression(e) = source else { continue };
+            for e in t.texts_mut() {
                 let r = numeric(e);
                 check_rewritten_len(old, new, e, &r, &place)?;
                 if r != *e {

@@ -8,60 +8,44 @@ use serde_json::Value;
 use solidcraft_doc::ids::ObjectId;
 
 use super::drawing_view::{ConfigurationParam, PoseParam};
-use super::tolerance_stack::DrawingDimensionReference;
-use super::tolerance_study::{StudyClosingInput, StudyEquationInput, StudyRequirement, StudyVariableInput, study_schema};
+use super::tolerance_study::{
+    StudyDefinition, StudyEquationInput, StudyLimitsInput, StudyMeasureInput, StudyNominalInput, StudyReading, StudyRequirementInput,
+    StudyVariableInput, study_schema,
+};
 use super::types::present;
 
-/// Save a tolerance study with the design: `variables` and `closing_dimensions`, or `copy_of`. One
-/// undo step.
+/// Save a tolerance study with the design: a `definition`, or `copy_of`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ToleranceStudyCreateParams {
-    /// Unique name (at most 200 characters). Default: "Tolerance Study" and the first number no
-    /// study's name has, or the copied study's name with a number.
+    /// The study, as `tolerance.study.evaluate` takes it. It must be possible to evaluate it now. Its
+    /// name is unique in the design; default: "Tolerance Study" and the first number no study has.
     #[serde(default)]
-    pub name: Option<String>,
-    /// 1 to 256 input dimensions. Every source must give a length now, and every variable needs its
-    /// `tolerance`, or `plus` and `minus`: 0 for a size that does not vary.
-    #[serde(default)]
-    pub variables: Option<Vec<StudyVariableInput>>,
-    /// 1 to 64 dimensions that result from them.
-    #[serde(default)]
-    pub closing_dimensions: Option<Vec<StudyClosingInput>>,
-    /// Up to 64 cases, each with what differs from the study.
+    pub definition: Option<StudyDefinition>,
+    /// With a `definition`: up to 64 cases, each with what differs from the study.
     #[serde(default)]
     pub cases: Option<Vec<StudyCaseInput>>,
     /// A saved study to copy. The copy has an id of its own; its rows keep theirs.
     #[serde(default)]
     #[schemars(schema_with = "study_schema")]
     pub copy_of: Option<Value>,
+    /// The copy's name. Default: the copied study's with a number.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// What a case has instead of a variable's own values. Give a nominal size, limits or both.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyCaseChangeInput {
-    /// The variable, by id or name.
+    /// The variable's id.
     pub variable: String,
-    /// A nominal size in mm. Give at most one of `nominal`, `expression` and `drawing_dimension`.
+    /// Another nominal size.
     #[serde(default)]
-    pub nominal: Option<f64>,
-    /// A length with its unit, a parameter or a formula.
+    pub nominal: Option<StudyNominalInput>,
+    /// Other limits.
     #[serde(default)]
-    pub expression: Option<String>,
-    /// A drawing dimension to read.
-    #[serde(default)]
-    pub drawing_dimension: Option<DrawingDimensionReference>,
-    /// Symmetric tolerance `±t` in mm (non-negative).
-    #[serde(default)]
-    #[schemars(range(min = 0.0))]
-    pub tolerance: Option<f64>,
-    /// Upper deviation in mm, with its sign. Default: 0 when `minus` is given.
-    #[serde(default)]
-    pub plus: Option<f64>,
-    /// Lower deviation in mm, with its sign. Default: 0 when `plus` is given.
-    #[serde(default)]
-    pub minus: Option<f64>,
+    pub limits: Option<StudyLimitsInput>,
 }
 
 /// A case: the study in another state of the design, with other values, or both. What it does not
@@ -69,11 +53,11 @@ pub struct StudyCaseChangeInput {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyCaseInput {
-    /// A permanent id, as a variable's. Default: one made from the name.
+    /// Unique id in the study's cases (at most 200 characters).
+    pub id: String,
+    /// Unique name (at most 200 characters). Default: the id.
     #[serde(default)]
-    pub id: Option<String>,
-    /// Unique name of this case (at most 200 characters).
-    pub name: String,
+    pub name: Option<String>,
     /// A row of the design's configuration table. Default: the design's values as they are.
     #[serde(default)]
     pub configuration: Option<ConfigurationParam>,
@@ -106,35 +90,29 @@ pub struct StudyCaseSet {
 pub struct StudyVariableSet {
     /// A new name; its id stays.
     pub name: Option<String>,
-    /// A nominal size in mm. Give at most one of `nominal`, `expression` and `drawing_dimension`.
-    pub nominal: Option<f64>,
-    /// A length with its unit, a parameter or a formula.
-    pub expression: Option<String>,
-    /// A drawing dimension to read.
-    pub drawing_dimension: Option<DrawingDimensionReference>,
-    /// Symmetric tolerance `±t` in mm (non-negative).
-    #[schemars(range(min = 0.0))]
-    pub tolerance: Option<f64>,
-    /// Upper deviation in mm, with its sign.
-    pub plus: Option<f64>,
-    /// Lower deviation in mm, with its sign.
-    pub minus: Option<f64>,
+    /// Another nominal size.
+    pub nominal: Option<StudyNominalInput>,
+    /// Other limits.
+    pub limits: Option<StudyLimitsInput>,
 }
 
-/// What to set of a closing dimension; what is left out stays.
+/// What to set of a measure; what is left out stays.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
-pub struct StudyClosingSet {
+pub struct StudyMeasureSet {
     /// A new name; its id stays.
     pub name: Option<String>,
-    /// A new equation.
+    /// Another equation.
     pub equation: Option<StudyEquationInput>,
-    /// A new requirement; null removes it.
+    /// Another requirement; null removes it.
     #[serde(deserialize_with = "present")]
-    pub requirement: Option<Option<StudyRequirement>>,
+    pub requirement: Option<Option<StudyRequirementInput>>,
+    /// Another label; null removes it.
+    #[serde(deserialize_with = "present")]
+    pub reading: Option<Option<StudyReading>>,
 }
 
-/// One change of a study. Rows are named by id or name.
+/// One change of a study. Rows are named by id.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StudyChange {
@@ -148,18 +126,22 @@ pub enum StudyChange {
     },
     /// Change a variable.
     EditVariable { variable: String, set: StudyVariableSet },
+    /// Move a variable to place `to` (from 0).
+    MoveVariable { variable: String, to: usize },
     /// Remove a variable that no equation and no case names.
     RemoveVariable { variable: String },
-    /// Add a closing dimension at place `at` (from 0; default: last).
-    AddClosingDimension {
-        closing_dimension: StudyClosingInput,
+    /// Add a measure at place `at` (from 0; default: last).
+    AddMeasure {
+        measure: StudyMeasureInput,
         #[serde(default)]
         at: Option<usize>,
     },
-    /// Change a closing dimension.
-    EditClosingDimension { closing_dimension: String, set: StudyClosingSet },
-    /// Remove a closing dimension.
-    RemoveClosingDimension { closing_dimension: String },
+    /// Change a measure.
+    EditMeasure { measure: String, set: StudyMeasureSet },
+    /// Move a measure to place `to` (from 0).
+    MoveMeasure { measure: String, to: usize },
+    /// Remove a measure.
+    RemoveMeasure { measure: String },
     /// Add a case at place `at` (from 0; default: last).
     AddCase {
         case: StudyCaseInput,
@@ -168,15 +150,15 @@ pub enum StudyChange {
     },
     /// Change a case.
     EditCase { case: String, set: StudyCaseSet },
+    /// Move a case to place `to` (from 0).
+    MoveCase { case: String, to: usize },
     /// Remove a case.
     RemoveCase { case: String },
-    /// Move a row to place `to` (from 0) of its list.
-    Move { row: String, to: usize },
 }
 
 /// Change a saved study: every change in order, or none if one is refused. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ToleranceStudyEditParams {
     /// The study.
     #[schemars(schema_with = "study_schema")]
@@ -187,50 +169,43 @@ pub struct ToleranceStudyEditParams {
 
 /// One saved study, or one of its cases.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ToleranceStudyInspectParams {
     /// The study.
     #[schemars(schema_with = "study_schema")]
     pub study: Value,
-    /// A case, by id or name: the variables are shown with its values, read in its state of the design.
+    /// The id of a case: the rows are then shown with its values, read in its state of the design.
     #[serde(default)]
     pub case: Option<String>,
 }
 
 /// `tolerance.study.list` takes no parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ToleranceStudyListParams {}
 
 /// One saved study.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ToleranceStudyKeyParams {
     /// The study.
     #[schemars(schema_with = "study_schema")]
     pub study: Value,
 }
 
-/// A row's id and name.
+/// A study that was saved or removed.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct StudyRowNamed {
-    pub id: String,
-    pub name: String,
-}
-
-/// A study that was saved, with the ids of its rows.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct ToleranceStudyCreated {
+pub struct ToleranceStudyNamed {
     /// Its id.
     #[schemars(with = "u64")]
     pub study: ObjectId,
     pub name: String,
-    pub variables: Vec<StudyRowNamed>,
-    pub closing_dimensions: Vec<StudyRowNamed>,
-    pub cases: Vec<StudyRowNamed>,
-    /// In the warn parameter-check mode: what the call's parameters got wrong.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_warnings: Vec<String>,
+    /// The ids of its variables.
+    pub variables: Vec<String>,
+    /// The ids of its measures.
+    pub measures: Vec<String>,
+    /// The ids of its cases.
+    pub cases: Vec<String>,
 }
 
 /// A study that was changed.
@@ -242,21 +217,6 @@ pub struct ToleranceStudyEdited {
     pub name: String,
     /// The ids of the rows that were added, changed, moved or removed, each once, in the changes' order.
     pub changed: Vec<String>,
-    /// In the warn parameter-check mode: what the call's parameters got wrong.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_warnings: Vec<String>,
-}
-
-/// A study that was removed.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct ToleranceStudyRemoved {
-    /// The id it had.
-    #[schemars(with = "u64")]
-    pub study: ObjectId,
-    pub name: String,
-    /// In the warn parameter-check mode: what the call's parameters got wrong.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_warnings: Vec<String>,
 }
 
 /// `tolerance.study.list`'s reply.
@@ -264,9 +224,6 @@ pub struct ToleranceStudyRemoved {
 pub struct ToleranceStudyListed {
     /// In the order they were made.
     pub studies: Vec<ToleranceStudySummary>,
-    /// In the warn parameter-check mode: what the call's parameters got wrong.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_warnings: Vec<String>,
 }
 
 /// A saved study in a list.
@@ -278,9 +235,9 @@ pub struct ToleranceStudySummary {
     pub name: String,
     /// How many variables it has.
     pub variables: usize,
-    /// How many closing dimensions it has.
-    pub closing_dimensions: usize,
-    /// How many of its variables are `lost`, as `tolerance.study.inspect` shows them.
+    /// How many measures it has.
+    pub measures: usize,
+    /// How many of its variables and measures are `lost`, as `tolerance.study.inspect` shows them.
     pub lost_rows: usize,
     /// How many cases it has.
     pub cases: usize,
@@ -288,11 +245,11 @@ pub struct ToleranceStudySummary {
     pub lost_cases: usize,
 }
 
-/// How a variable's nominal size stands.
+/// How a row's sources stand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StudyLinkState {
-    /// A typed value.
+    /// Typed values only.
     Fixed,
     /// Read from the design now.
     Linked,
@@ -310,72 +267,19 @@ pub enum StudyLinkState {
     Unreadable,
 }
 
-/// A saved variable: what it is set to, and how its source stands.
+/// How the sources of a variable or a measure stand.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct StudyVariableShown {
-    /// Its id.
+pub struct StudyRowState {
+    /// The row's id.
     pub id: String,
-    pub name: String,
-    /// Its state. `evaluate` refuses a study with a variable that is neither `fixed` nor `linked`.
+    /// Its state. `evaluate` refuses a study with a row that is neither `fixed` nor `linked`.
     pub state: StudyLinkState,
-    /// Its nominal size in mm now. Absent when the source gives none.
+    /// A variable's nominal size in mm now. Absent when its source gives none, and for a measure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nominal: Option<f64>,
-    /// The expression it reads.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expression: Option<String>,
-    /// The drawing dimension it reads.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub drawing_dimension: Option<DrawingDimensionReference>,
-    /// Upper deviation in mm, with its sign.
-    pub plus: f64,
-    /// Lower deviation in mm, with its sign.
-    pub minus: f64,
     /// Why there is no value, and what to do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-}
-
-/// One term of a saved linear equation.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct StudyTermShown {
-    /// The variable's id.
-    pub variable: String,
-    pub coefficient: f64,
-}
-
-/// A saved equation, as `create` takes it.
-#[derive(Debug, Serialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum StudyEquationShown {
-    /// The sum of the terms.
-    Linear { terms: Vec<StudyTermShown> },
-}
-
-/// A saved closing dimension, as `create` takes it.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct StudyClosingShown {
-    /// Its id.
-    pub id: String,
-    pub name: String,
-    pub equation: StudyEquationShown,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requirement: Option<StudyRequirement>,
-}
-
-/// What a saved case has instead of a variable's own values.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct StudyCaseChangeShown {
-    /// The variable's id.
-    pub variable: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expression: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub drawing_dimension: Option<DrawingDimensionReference>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plus: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub minus: Option<f64>,
 }
 
 /// A saved case.
@@ -383,16 +287,19 @@ pub struct StudyCaseChangeShown {
 pub struct StudyCaseShown {
     /// Its id.
     pub id: String,
+    /// Its name.
     pub name: String,
     /// `linked` when the design has all it names, else `lost`: `evaluate` then refuses the case.
     pub state: StudyLinkState,
-    /// Its row of the configuration table.
+    /// The id of its row of the configuration table.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub configuration: Option<u64>,
     /// Its position as saved: `{"joints": [...]}` in radians and mm, or `{"study": {"id", "step"}}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pose: Option<Value>,
-    pub changes: Vec<StudyCaseChangeShown>,
+    /// The variables with other values, as `create` takes them.
+    #[schemars(with = "Vec<StudyCaseChangeInput>")]
+    pub changes: Value,
     /// What is lost, and what to do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -404,14 +311,13 @@ pub struct ToleranceStudyInspected {
     /// Its id.
     #[schemars(with = "u64")]
     pub study: ObjectId,
-    pub name: String,
-    /// The case the variables are shown in. Absent for the study itself.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub case: Option<StudyRowNamed>,
-    pub variables: Vec<StudyVariableShown>,
-    pub closing_dimensions: Vec<StudyClosingShown>,
+    /// The study as `tolerance.study.create` takes it.
+    #[schemars(with = "StudyDefinition")]
+    pub definition: Value,
+    /// How each variable stands, in the definition's order; with the case's values if one is asked for.
+    pub variables: Vec<StudyRowState>,
+    /// How each measure's own expressions stand, in the definition's order.
+    pub measures: Vec<StudyRowState>,
+    /// Its cases, in their order.
     pub cases: Vec<StudyCaseShown>,
-    /// In the warn parameter-check mode: what the call's parameters got wrong.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_warnings: Vec<String>,
 }

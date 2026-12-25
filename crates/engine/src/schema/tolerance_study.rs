@@ -1,4 +1,7 @@
 //! Contract and reply types for `tolerance.study.evaluate` in `cmd/tolerance_study.rs` (#36586).
+//!
+//! Unknown fields are refused in every parameter-check mode: a misspelt limit that is ignored would
+//! pass for a met requirement.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
@@ -7,107 +10,153 @@ use solidcraft_doc::ids::ObjectId;
 
 use super::drawing_view::DrawnJointResult;
 use super::tolerance_stack::DrawingDimensionReference;
-use super::tolerance_study_saved::StudyRowNamed;
 
-/// One dimension of a part, with its limits.
+/// Where a variable's nominal size comes from.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyNominalInput {
+    /// A length expression: a value with its unit (`"30 mm"`), a design parameter or a formula
+    /// (`"span - 2 mm"`), evaluated now. A number without a unit is in mm.
+    Expression(String),
+    /// A dimension of one of the design's drawings: its current measurement, never its overridden text.
+    /// Its view must show the design as it is.
+    DrawingDimension(DrawingDimensionReference),
+}
+
+/// Two lengths, the lower one first.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyLimitPair {
+    /// The lower one, as a length expression (`"-0.3 mm"`).
+    pub lower: String,
+    /// The upper one, as a length expression. Must not be below `lower`.
+    pub upper: String,
+}
+
+/// What the drawing allows.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyLimitsInput {
+    /// Signed deviations from the nominal size: a shaft with -0.02/-0.05 has a `lower` of `"-0.05 mm"`
+    /// and an `upper` of `"-0.02 mm"`.
+    Deviations(StudyLimitPair),
+    /// The smallest and the largest allowed size.
+    Sizes(StudyLimitPair),
+    /// The size does not vary.
+    Exact,
+}
+
+/// One physical size that differs from build to build. Two parts made to one drawing are two
+/// variables.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyVariableInput {
-    /// A permanent id: 1 to 64 letters, digits, `_` or `-`, unique in the study. Default: one made from
-    /// the name when the study is saved.
+    /// Unique id, by which equations and the reply refer to this variable (at most 200 characters).
+    pub id: String,
+    /// Unique name for messages and the reply (at most 200 characters). Default: the id.
     #[serde(default)]
-    pub id: Option<String>,
-    /// Unique name, by which equations and the reply refer to this variable (at most 200 characters).
-    pub name: String,
-    /// Nominal size in mm. Give exactly one of `nominal`, `expression` and `drawing_dimension`.
-    #[serde(default)]
-    pub nominal: Option<f64>,
-    /// The nominal size as a length with its unit, a design parameter or a formula: `30 mm`, `span`,
-    /// `span / 2 + 1 mm`. Parameters are read each time.
-    #[serde(default)]
-    pub expression: Option<String>,
-    /// A drawing dimension whose current measurement is the nominal size, never its overridden text.
-    #[serde(default)]
-    pub drawing_dimension: Option<DrawingDimensionReference>,
-    /// Symmetric tolerance `±t` in mm (non-negative). Cannot be combined with `plus` or `minus`.
-    #[serde(default)]
-    #[schemars(range(min = 0.0))]
-    pub tolerance: Option<f64>,
-    /// Upper deviation in mm, with its sign. Default: 0. Must not be below `minus`.
-    #[serde(default)]
-    pub plus: Option<f64>,
-    /// Lower deviation in mm, with its sign (`-0.05`). Default: 0.
-    #[serde(default)]
-    pub minus: Option<f64>,
+    pub name: Option<String>,
+    /// The nominal size.
+    pub nominal: StudyNominalInput,
+    /// What the drawing allows. There is no default, so that a forgotten tolerance is not taken for a
+    /// perfect part: a size without variation is `"exact"`.
+    pub limits: StudyLimitsInput,
 }
 
-/// One term of a linear equation.
+/// One row of a sum.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyTermInput {
-    /// The name or id of one of the study's variables.
+    /// The id of one of the study's variables.
     pub variable: String,
-    /// The factor the variable is taken with. Default: 1. Use -1 for a dimension that closes the
-    /// gap. Must be finite and non-zero.
-    #[serde(default)]
-    pub coefficient: Option<f64>,
+    /// The factor the variable is taken with, finite and not 0. A positive one opens the gap, a
+    /// negative one closes it.
+    pub factor: f64,
 }
 
-/// How variables make up a closing dimension.
+/// How variables make up a measure: `constant` plus the rows of `linear`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StudyEquationInput {
-    /// The sum of the terms, each a variable times its coefficient.
-    Linear {
-        /// 1 to 256 terms. A variable named twice is one dimension: its coefficients add up.
-        terms: Vec<StudyTermInput>,
-    },
+#[serde(deny_unknown_fields)]
+pub struct StudyEquationInput {
+    /// 1 to 256 rows, each a variable times its factor. A variable in several rows is one size: its
+    /// factors add up first, so x - x is 0.
+    pub linear: Vec<StudyTermInput>,
+    /// A fixed length, as an expression (`"11 mm"`). Default: 0.
+    #[serde(default)]
+    pub constant: Option<String>,
 }
 
-/// The values a closing dimension may take. Give `min`, `max` or both; reaching a limit meets it.
+/// What a measure must keep to. Reaching a limit meets it; a side left out is not checked.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyRequirementInput {
+    /// Smallest allowed value, as a length expression. Default: no lower limit.
+    #[serde(default)]
+    pub lower: Option<String>,
+    /// Largest allowed value, as a length expression. Default: no upper limit.
+    #[serde(default)]
+    pub upper: Option<String>,
+    /// The value aimed at, as a length expression. It never decides whether the requirement is met.
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+/// Whether a round fit is read across its diameter or its radius. A label only: a factor of 1/2
+/// belongs in the equation.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StudyRequirement {
-    /// Smallest allowed value in mm. Default: no lower limit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min: Option<f64>,
-    /// Largest allowed value in mm. Default: no upper limit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max: Option<f64>,
+#[serde(rename_all = "snake_case")]
+pub enum StudyReading {
+    /// Across the diameter.
+    Diametral,
+    /// On one side.
+    Radial,
 }
 
-/// A dimension that results from others, such as a gap.
+/// A resulting gap, overlap or offset: the closing dimension of a chain.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct StudyClosingInput {
-    /// A permanent id, as a variable's. Default: one made from the name when the study is saved.
+pub struct StudyMeasureInput {
+    /// Unique id (at most 200 characters).
+    pub id: String,
+    /// Unique name for messages and the reply (at most 200 characters). Default: the id.
     #[serde(default)]
-    pub id: Option<String>,
-    /// Unique name of this closing dimension (at most 200 characters).
-    pub name: String,
+    pub name: Option<String>,
     /// How it is made up of the variables.
     pub equation: StudyEquationInput,
     /// What it must keep to. Default: nothing; it is then evaluated and not checked.
     #[serde(default)]
-    pub requirement: Option<StudyRequirement>,
+    pub requirement: Option<StudyRequirementInput>,
+    /// Label for a round fit. Default: none.
+    #[serde(default)]
+    pub reading: Option<StudyReading>,
 }
 
-/// `tolerance.study.evaluate`: nominal value and worst case of closing dimensions, checked against
-/// both limits of their requirements. Give a saved `study`, or `variables` and `closing_dimensions`.
+/// A complete study: the sizes that vary and what they result in.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyDefinition {
+    /// The study's name, returned with the result. Default: none.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// 1 to 256 sizes that vary.
+    pub variables: Vec<StudyVariableInput>,
+    /// 1 to 64 measures to evaluate.
+    pub measures: Vec<StudyMeasureInput>,
+}
+
+/// `tolerance.study.evaluate`: nominal value and worst case of the gaps a study describes, checked
+/// against both limits of their requirements.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ToleranceStudyParams {
-    /// A saved study, by id (a number) or name.
+    /// The study to evaluate. Nothing is saved.
+    #[serde(default)]
+    pub definition: Option<StudyDefinition>,
+    /// A saved study instead of a definition, by id (a number) or name.
     #[serde(default)]
     #[schemars(schema_with = "study_schema")]
     pub study: Option<Value>,
-    /// 1 to 256 input dimensions.
-    #[serde(default)]
-    pub variables: Option<Vec<StudyVariableInput>>,
-    /// 1 to 64 dimensions to evaluate.
-    #[serde(default)]
-    pub closing_dimensions: Option<Vec<StudyClosingInput>>,
-    /// A case of the saved `study`, by id or name. Default: the study itself, with the design as it is.
+    /// The id of a case of the saved `study`. Default: the study itself, with the design as it is.
     #[serde(default)]
     pub case: Option<String>,
 }
@@ -117,49 +166,92 @@ pub(super) fn study_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"description": "A saved study, by id (a number) or name.", "type": ["number", "string"]})
 }
 
-/// One of a dimension's two limits.
+/// A lower or an upper limit.
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum StudyVariableLimit {
-    /// Nominal plus `minus`.
+pub enum StudyLimit {
+    /// The lower limit.
     Lower,
-    /// Nominal plus `plus`.
+    /// The upper limit.
     Upper,
 }
 
-/// A limit of a requirement.
+/// How a worst case stands to a requirement.
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum StudyRequirementLimit {
-    /// The requirement's `min`.
-    Min,
-    /// The requirement's `max`.
-    Max,
+pub enum StudyStatus {
+    /// Every limit is kept.
+    Met,
+    /// A limit is reached and none is passed. This meets the requirement.
+    AtLimit,
+    /// A limit is passed.
+    Violated,
+    /// No limit is given.
+    Open,
 }
 
-/// What one variable adds to a closing dimension.
+/// The lowest and the highest value in mm.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub struct StudyRange {
+    /// The lowest value.
+    pub lower: f64,
+    /// The highest value.
+    pub upper: f64,
+}
+
+/// A value in mm for each limit the requirement has.
+#[derive(Debug, Clone, Copy, Default, Serialize, JsonSchema)]
+pub struct StudySides {
+    /// For the lower limit. Absent when it is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lower: Option<f64>,
+    /// For the upper limit. Absent when it is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upper: Option<f64>,
+}
+
+/// The value aimed at.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub struct StudyTarget {
+    /// The target in mm.
+    pub value: f64,
+    /// Nominal value less target, in mm. It decides nothing.
+    pub distance: f64,
+}
+
+/// What one variable adds to a measure, and its size at either end of the worst case.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyContribution {
-    /// The variable's name.
+    /// The variable's id.
     pub variable: String,
-    /// How far the closing dimension moves for each mm of the variable.
-    pub sensitivity: f64,
-    /// How far the variable moves it from nominal to its minimum, in mm.
-    pub to_min: f64,
-    /// How far the variable moves it from nominal to its maximum, in mm.
-    pub to_max: f64,
+    /// The variable's name.
+    pub name: String,
+    /// The sum of its factors: how far the measure moves for each mm of the variable.
+    pub factor: f64,
+    /// Its nominal size in mm, as evaluated now.
+    pub nominal: f64,
+    /// Its size in mm where the measure is lowest.
+    pub size_at_lower: f64,
+    /// Its size in mm where the measure is highest.
+    pub size_at_upper: f64,
+    /// How far it moves the measure from nominal to its lowest value, in mm.
+    pub to_lower: f64,
+    /// How far it moves the measure from nominal to its highest value, in mm.
+    pub to_upper: f64,
 }
 
 /// One variable behind a violated limit.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyCause {
-    /// The variable's name.
+    /// The variable's id.
     pub variable: String,
+    /// The variable's name.
+    pub name: String,
     /// Which of its own limits the variable is at in this worst case.
-    pub at: StudyVariableLimit,
+    pub at: StudyLimit,
     /// The variable's size there, in mm.
     pub size: f64,
-    /// How far it moves the closing dimension from nominal, in mm, with its sign.
+    /// How far it moves the measure from nominal, in mm, with its sign.
     pub shift: f64,
 }
 
@@ -167,7 +259,7 @@ pub struct StudyCause {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyViolation {
     /// Which limit.
-    pub limit: StudyRequirementLimit,
+    pub limit: StudyLimit,
     /// The limit's value in mm.
     pub required: f64,
     /// The worst value on that side in mm.
@@ -177,29 +269,35 @@ pub struct StudyViolation {
     /// Whether the nominal value is past the limit too, so that tighter tolerances alone cannot
     /// meet it.
     pub nominal_outside: bool,
-    /// The variables whose tolerance moves the closing dimension towards this limit, the largest
-    /// move first. Empty when only the nominal value is wrong.
+    /// The variables whose tolerance moves the measure towards this limit, the largest move first.
+    /// Empty when only the nominal value is wrong.
     pub causes: Vec<StudyCause>,
 }
 
-/// One evaluated closing dimension.
+/// One evaluated measure.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct StudyClosingReport {
+pub struct StudyMeasureReport {
+    /// Its id.
+    pub id: String,
     /// Its name.
     pub name: String,
+    /// The request's label for a round fit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading: Option<StudyReading>,
     /// Its value in mm with every variable at nominal.
     pub nominal: f64,
-    /// Its smallest value in mm with every variable within its limits.
-    pub min: f64,
-    /// Its largest value in mm with every variable within its limits.
-    pub max: f64,
-    /// The requirement it was checked against. Absent when the request gave none.
+    /// Every build within the drawing limits falls in here, and both ends can occur.
+    pub worst_case: StudyRange,
+    /// The limits it was checked against, in mm. Empty when all are open.
+    pub required: StudySides,
+    /// How far the worst case keeps inside each limit, in mm. Below 0 is violated, 0 is at the limit.
+    pub margins: StudySides,
+    /// The target and the nominal value's distance from it. Absent without a target.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub requirement: Option<StudyRequirement>,
-    /// Whether the worst case keeps to the requirement. Absent without one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub satisfied: Option<bool>,
-    /// The violated limits, `min` before `max`.
+    pub target: Option<StudyTarget>,
+    /// How the worst case stands to the requirement.
+    pub status: StudyStatus,
+    /// The violated limits, the lower one first, with the variables behind them.
     pub violations: Vec<StudyViolation>,
     /// What each variable of the equation adds, in the equation's order.
     pub contributions: Vec<StudyContribution>,
@@ -208,23 +306,16 @@ pub struct StudyClosingReport {
 /// A variable with the values it was evaluated with.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct StudyInputUsed {
-    /// Its id. Absent when the request held the study and gave none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// The variable's name.
+    /// The variable's id.
     pub variable: String,
+    /// The variable's name.
+    pub name: String,
     /// Its nominal size in mm, as its source gives it now.
     pub nominal: f64,
-    /// Upper deviation in mm, with its sign.
-    pub plus: f64,
-    /// Lower deviation in mm, with its sign.
-    pub minus: f64,
-    /// The expression it was read from.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expression: Option<String>,
-    /// The drawing dimension it was read from.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub drawing_dimension: Option<DrawingDimensionReference>,
+    /// Its lower deviation in mm, with its sign.
+    pub lower: f64,
+    /// Its upper deviation in mm, with its sign.
+    pub upper: f64,
 }
 
 /// A row of the design's configuration table.
@@ -234,6 +325,22 @@ pub struct StudyConfiguration {
     pub id: u64,
     /// The row's name.
     pub name: String,
+}
+
+/// The case a study was evaluated in.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyCaseUsed {
+    /// Its id.
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// The joints its pose sets, at the values they took, in degrees and mm. A value past a joint's
+    /// limit is read at the limit. Absent when the parts are where the design places them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joints: Option<Vec<DrawnJointResult>>,
+    /// The features that fail in its configuration and not in the design, each as `name: error`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
 }
 
 /// How a study was evaluated.
@@ -247,23 +354,22 @@ pub enum StudyMethod {
 /// `tolerance.study.evaluate`'s reply.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceStudyReply {
-    /// The saved study's id. Absent when the request held the study.
+    /// The saved study's id. Absent when the request held the definition.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<u64>")]
     pub study: Option<ObjectId>,
-    /// The saved study's name.
+    /// The study's name. Absent when the definition has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// The case. Absent for the study itself.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub case: Option<StudyRowNamed>,
-    /// The joints the case's pose sets, at the values they took, in degrees and mm. A value past a
-    /// joint's limit is read at the limit. Absent when the parts are where the design places them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub joints: Option<Vec<DrawnJointResult>>,
-    /// The features that fail in the case's configuration and not in the design, each as `name: error`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub errors: Vec<String>,
+    pub case: Option<StudyCaseUsed>,
+    /// Whether no measure is violated. True also when no limit is given.
+    pub satisfied: bool,
+    /// The measures in the definition's order.
+    pub measures: Vec<StudyMeasureReport>,
+    /// The variables with the values used, in the definition's order.
+    pub inputs: Vec<StudyInputUsed>,
     /// The configuration of the design it was read in. Absent when the design matches no row of its
     /// configuration table.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -272,16 +378,7 @@ pub struct ToleranceStudyReply {
     pub method: StudyMethod,
     /// The version of the calculation: another one may give other numbers for the same inputs.
     pub calculation_version: u32,
-    /// SHA-256 of the calculation's version and method, the sizes, limits, equations and requirements
-    /// it used, with their ids. Equal: a repeated evaluation would give the same result.
+    /// SHA-256 of the calculation and of every number it was given, by the rows' ids. Equal: a repeated
+    /// evaluation gives the same result.
     pub input_checksum: String,
-    /// The variables with the values used, in their order.
-    pub inputs: Vec<StudyInputUsed>,
-    /// Whether every requirement of the request is met. True when there is none.
-    pub satisfied: bool,
-    /// The closing dimensions in the request's order.
-    pub closing_dimensions: Vec<StudyClosingReport>,
-    /// In the warn parameter-check mode: what the call's parameters got wrong.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_warnings: Vec<String>,
 }

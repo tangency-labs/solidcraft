@@ -5,68 +5,85 @@ use super::{ToleranceStudyParams, ToleranceStudyReply};
 use crate::schema::tests::{assert_keys, conforms, session_at};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
-fn request(requirement: &Value) -> Value {
-    json!({
-        "variables": [{"name": "Bore", "nominal": 10, "plus": 0.03, "minus": 0}, {"name": "Pin", "nominal": 10, "tolerance": 0.01}],
-        "closing_dimensions": [{
-            "name": "Play",
-            "equation": {"kind": "linear", "terms": [{"variable": "Bore"}, {"variable": "Pin", "coefficient": -1}]},
-            "requirement": requirement
+fn request(limits: &Value, requirement: &Value) -> Value {
+    json!({"definition": {
+        "name": "Pin in bore",
+        "variables": [
+            {"id": "bore", "name": "Bore", "nominal": {"expression": "10 mm"}, "limits": {"deviations": {"lower": "0 mm", "upper": "0.03 mm"}}},
+            {"id": "pin", "nominal": {"expression": "10 mm"}, "limits": limits}
+        ],
+        "measures": [{
+            "id": "play",
+            "equation": {"linear": [{"variable": "bore", "factor": 1}, {"variable": "pin", "factor": -1}], "constant": "0 mm"},
+            "requirement": requirement,
+            "reading": "diametral"
         }]
-    })
+    }})
 }
 
 #[test]
 fn schema_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ToleranceStudyParams>(), &["case", "closing_dimensions", "study", "variables"]);
+    assert_keys(input_schema_for::<ToleranceStudyParams>(), &["definition", "study"]);
 }
 
 #[test]
 fn tolerance_study_replies_with_its_schema() {
-    let schema = output_schema_for::<ToleranceStudyReply>();
-    let schema = schema.as_value();
-    for requirement in [json!({"min": 0, "max": 0.03}), json!({"min": -1}), json!(null)] {
-        let r = session_at(ParamCheck::Warn).execute("tolerance.study.evaluate", &request(&requirement)).unwrap();
-        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
-        assert!(r.get("param_warnings").is_none(), "{r}");
-        session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &request(&requirement)).unwrap();
+    let (input, output) = (input_schema_for::<ToleranceStudyParams>(), output_schema_for::<ToleranceStudyReply>());
+    let (input, output) = (input.as_value(), output.as_value());
+    for limits in [json!("exact"), json!({"sizes": {"lower": "9.98 mm", "upper": "10.01 mm"}})] {
+        for requirement in [json!({"lower": "0 mm", "upper": "0.03 mm", "target": "0.01 mm"}), json!({"lower": "-1 mm"}), json!(null)] {
+            let p = request(&limits, &requirement);
+            assert!(conforms(input, input, &p), "{p} doesn't match {input}");
+            let r = session_at(ParamCheck::Warn).execute("tolerance.study.evaluate", &p).unwrap();
+            assert!(conforms(output, output, &r), "{r} doesn't match {output}");
+            assert!(r.get("param_warnings").is_none(), "{r}");
+            session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
+        }
     }
-    let mut misspelt = request(&json!({"min": 0}));
-    misspelt["unit"] = json!("mm");
-    let r = session_at(ParamCheck::Warn).execute("tolerance.study.evaluate", &misspelt).unwrap();
-    assert!(r["param_warnings"][0].as_str().unwrap().contains("unit"), "{r}");
-    assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
-    assert!(session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &misspelt).is_err());
 }
 
-/// Each saved-study command's reply matches its schema.
+/// `inspect.tolerance_stack` ignores a field it does not know unless keys are checked strictly. Here
+/// that would leave a limit unchecked, so it is refused in every mode, at every level.
+#[test]
+fn an_unknown_field_is_refused_in_every_mode() {
+    let base = request(&json!("exact"), &json!({"lower": "0 mm"}));
+    for level in ParamCheck::ALL {
+        for pointer in ["", "/definition", "/definition/variables/0", "/definition/measures/0", "/definition/measures/0/requirement"] {
+            let mut p = base.clone();
+            p.pointer_mut(pointer).unwrap()["max_clearance"] = json!("1 mm");
+            let e = session_at(level).execute("tolerance.study.evaluate", &p).unwrap_err().to_string();
+            assert!(e.contains("max_clearance"), "{pointer}: {e}");
+        }
+    }
+}
+
+/// Each saved-study command's reply matches its schema, and what `inspect` shows can be saved again.
 #[test]
 fn the_saved_study_commands_reply_with_their_schemas() {
     use crate::schema::tolerance_study_saved as saved;
-    assert_keys(input_schema_for::<saved::ToleranceStudyCreateParams>(), &["cases", "closing_dimensions", "copy_of", "name", "variables"]);
+    assert_keys(input_schema_for::<saved::ToleranceStudyCreateParams>(), &["copy_of", "definition", "name"]);
     assert_keys(input_schema_for::<saved::ToleranceStudyEditParams>(), &["changes", "study"]);
     assert_keys(input_schema_for::<saved::ToleranceStudyKeyParams>(), &["study"]);
-    assert_keys(input_schema_for::<saved::ToleranceStudyInspectParams>(), &["case", "study"]);
     let mut s = session_at(ParamCheck::Strict);
     s.execute("parameters.add", &json!({"name": "bore", "expression": "10 mm"})).unwrap();
-    let mut study = request(&json!({"min": 0}));
-    study["variables"][0] = json!({"name": "Bore", "expression": "bore", "plus": 0.03});
-    study["cases"] = json!([{"name": "Wide", "configuration": "Wide", "changes": [{"variable": "Pin", "expression": "9.9 mm", "tolerance": 0}]}]);
-    s.execute("config.configure", &json!({"params": ["bore"]})).unwrap();
-    s.execute("config.row", &json!({"name": "Wide", "values": {"bore": "11 mm"}})).unwrap();
+    let mut study = request(&json!({"sizes": {"lower": "9.98 mm", "upper": "10.01 mm"}}), &json!({"lower": "-1 mm", "target": "0.01 mm"}));
+    study["definition"]["variables"][0]["nominal"] = json!({"expression": "bore"});
     let mut run = |command: &str, p: Value, schema: schemars::Schema| {
         let r = s.execute(command, &p).unwrap_or_else(|e| panic!("{command}: {e}"));
         assert!(conforms(schema.as_value(), schema.as_value(), &r), "{command}: {r}");
         r
     };
-    let id = run("tolerance.study.create", study, output_schema_for::<saved::ToleranceStudyCreated>())["study"].clone();
-    let changes =
-        json!([{"op": "rename", "name": "Fit"}, {"op": "edit_closing_dimension", "closing_dimension": "play", "set": {"requirement": null}}]);
+    let id = run("tolerance.study.create", study, output_schema_for::<saved::ToleranceStudyNamed>())["study"].clone();
+    let changes = json!([{"op": "rename", "name": "Fit"}, {"op": "edit_measure", "measure": "play", "set": {"reading": null}}]);
     run("tolerance.study.edit", json!({"study": id, "changes": changes}), output_schema_for::<saved::ToleranceStudyEdited>());
     run("tolerance.study.list", json!({}), output_schema_for::<saved::ToleranceStudyListed>());
-    run("tolerance.study.inspect", json!({"study": "Fit"}), output_schema_for::<saved::ToleranceStudyInspected>());
+    let mut shown = run("tolerance.study.inspect", json!({"study": "Fit"}), output_schema_for::<saved::ToleranceStudyInspected>());
     run("tolerance.study.evaluate", json!({"study": "Fit"}), output_schema_for::<ToleranceStudyReply>());
-    run("tolerance.study.inspect", json!({"study": "Fit", "case": "wide"}), output_schema_for::<saved::ToleranceStudyInspected>());
-    run("tolerance.study.evaluate", json!({"study": "Fit", "case": "wide"}), output_schema_for::<ToleranceStudyReply>());
-    run("tolerance.study.remove", json!({"study": id}), output_schema_for::<saved::ToleranceStudyRemoved>());
+    run("tolerance.study.remove", json!({"study": id}), output_schema_for::<saved::ToleranceStudyNamed>());
+    let definition = shown["definition"].take();
+    run("tolerance.study.create", json!({"definition": definition}), output_schema_for::<saved::ToleranceStudyNamed>());
+    assert_eq!(
+        run("tolerance.study.inspect", json!({"study": "Fit"}), output_schema_for::<saved::ToleranceStudyInspected>())["definition"],
+        definition
+    );
 }
