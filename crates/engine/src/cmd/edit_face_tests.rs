@@ -158,20 +158,25 @@ fn ruled_strips_saved_by_0_72_0_are_as_wide_as_asked_and_keep_their_handles() {
     assert_eq!(r["errors"], json!(0), "{r}");
 }
 
-/// #40675: a flat strip 7 wide inside a spline bent like a U with a narrow neck. Its rulings don't
-/// cross, but its far edge would cross itself at the neck. The strip keeps the smoother far edge it
-/// always had: one face whose boundary crosses nothing.
+/// #40675: a flat strip 6 wide inside a spline bent like a horseshoe, 10 wide at its neck. Its
+/// tightest bend on that side has a radius of 8.06, so no ruling reaches another beside it, but at
+/// the neck the strip's two arms would run over each other: its far edge would cross itself, which
+/// the kernel's check lets pass. The strip keeps the smoother far edge it always had, and the
+/// area 0.72.0 gave it: one face whose boundary crosses nothing.
 #[test]
 fn a_ruled_strip_that_would_cross_itself_keeps_a_smoother_far_edge() {
     let mut s = Session::default();
+    let horseshoe = json!([[-12, 27.8], [-5, 14.6], [-7.7, 9.2], [-11.3, -4.1], [0, -12], [11.3, -4.1], [7.7, 9.2], [5, 14.6], [12, 27.8]]);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
-    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 30], [6, 15], [2, 2], [15, -8], [28, 2], [24, 15], [30, 30]]}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": horseshoe}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "surface.extrude", json!({"sketch": "K", "curves": ["s1"], "distance": 20, "body_name": "U"}));
-    run(&mut s, "surface.ruled", json!({"body": "U", "edges": [[15, -8, 20]], "distance": 7, "flip": true, "body_name": "Lip"}));
+    run(&mut s, "surface.extrude", json!({"sketch": "K", "curves": ["s1"], "distance": 20, "body_name": "Shoe"}));
+    run(&mut s, "surface.ruled", json!({"body": "Shoe", "edges": [[0, -12, 20]], "distance": 6, "flip": true, "body_name": "Lip"}));
     let st = s.world_state().unwrap();
     let lip = &st.body("Lip").unwrap().body;
     assert_eq!((lip.face_count(), lip.crossed_face_loops().unwrap()), (1, 0));
+    let area = lip.measure().unwrap().area;
+    assert!((area - 489.780).abs() < 1e-2, "{area} mm²");
 }
 
 /// An inner point moved: the edited net is the old one with that point displaced and every other
