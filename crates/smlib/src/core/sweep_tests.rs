@@ -568,6 +568,21 @@ fn a_line_into_an_arc_sweeps_a_cylinder_and_a_torus() {
     check_motions(&placed, &[translate([0.0; 3]), turned((2.5 * PI - 5.0) / 10.0), turned(FRAC_PI_2)]);
 }
 
+/// An open line that reaches past the centre of the path's bend is swept as a sheet: from z = 0 to 2
+/// at y = 2, along 10 of line and a quarter turn of radius 1.5, a plane 10 long and a quarter of a
+/// cylinder of radius 0.5 (the line stands 0.5 past the axis), 2 (10 + 0.5 π/2) of area.
+#[test]
+fn an_open_line_past_the_centre_of_a_bend_sweeps_a_sheet() {
+    let (faces, size) = timed("sheet past a bend", || {
+        let bend = Curve::Arc { center: [10.0, 1.5, 0.0], axis: Z, reference: [0.0, -1.0, 0.0], radius: 1.5, start: 0.0, end: FRAC_PI_2 };
+        let path = [line([0.0; 3], [10.0, 0.0, 0.0]), bend];
+        let (b, _) = sweep_placed(&[line([0.0, 2.0, 0.0], [0.0, 2.0, 2.0])], &path, SweepFrame::Follow, false).unwrap();
+        (counts(&b).unwrap()[0], area(&b, 1e-8).unwrap())
+    });
+    assert_eq!(faces, 2);
+    assert!(rel(size, 20.0 + 0.5 * PI) < 1e-9, "{size}");
+}
+
 /// A diagonal 10 above a 10 x 10 x 10 box's top, projected down onto the top: the same diagonal
 /// at z = 10.
 #[test]

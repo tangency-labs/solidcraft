@@ -2245,6 +2245,38 @@ fn the_exact_open_sweep_is_the_one_sweep_placed_takes() {
     }
 }
 
+/// A section reaching past the centre of an open path's arc makes no solid, but an open one is
+/// swept as a sheet. The line from z = 0 to 2 at y = 2, along 10 of line and a quarter arc of
+/// radius 1.5 about (10, 1.5): a plane 10 long, and, half a unit past the centre, a quarter of a
+/// cylinder of radius 0.5, `2 (10 + 0.5 pi / 2)` of area. The 4 x 2 rectangle round the path is
+/// refused as a solid, with its reach of 2.
+#[test]
+fn a_sheet_past_the_centre_of_an_arc_is_swept_where_a_solid_is_refused() {
+    rig_fixes();
+    let path = [
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        Curve::Arc {
+            center: [10.0, 1.5, 0.0],
+            axis: Z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 1.5,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+    ];
+    let upright = [line([0.0, 2.0, 0.0], [0.0, 2.0, 2.0])];
+    let (b, placed, route) = sweep_placed(&upright, &path, SweepFrame::Follow, false).unwrap();
+    assert_eq!(route, SweepRoute::Segments);
+    assert_eq!(faces(&b), 2);
+    let area = b.area(1e-8).unwrap();
+    assert!(rel(area, 20.0 + 0.5 * PI) < 1e-9, "{area}");
+    let end = placed[2].t;
+    let off = [end[0] - 11.5, end[1] - 1.5, end[2]];
+    assert!(off.iter().all(|x| x.abs() < 1e-12), "{end:?}");
+    let got = sweep_placed(&across(0.0, 2.0, 2.0), &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.0, 1.5);
+}
+
 #[test]
 fn a_closed_path_whose_ends_are_almost_meeting_is_refused() {
     rig_fixes();

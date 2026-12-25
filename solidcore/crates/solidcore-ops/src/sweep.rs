@@ -1401,8 +1401,12 @@ fn exact_open_sweep(
         }
         match path::path_as_segments(k, &along.pieces, &PATH)? {
             PathShape::Is(segs) => {
-                if let Some(e) = past_corner(k, &made.pieces, &segs)? {
-                    return Ok(Err(e));
+                // past an arc's centre the walls turn back through each other: no solid, but a
+                // sheet is still each curve's walls end to end
+                if cap {
+                    if let Some(e) = past_corner(k, &made.pieces, &segs)? {
+                        return Ok(Err(e));
+                    }
                 }
                 match sweep_along_segments(k, &made.curves, &segs, cap, &PATH) {
                     Ok((b, placed)) => break 'swept (Ok(b), placed, SweepRoute::Segments),
@@ -1432,8 +1436,8 @@ fn exact_open_sweep(
 /// # Errors
 /// [`Error::Argument`] for a curve list refused; the kernel's status; [`Error::Empty`];
 /// [`Error::NotSolid`] for walls that are no solid with `cap`;
-/// [`Error::SectionPastCorner`] for a section, square to a path of lines and arcs where it
-/// starts, reaching past the centre of one of the arcs; [`Error::Refused`] for a sweep that
+/// [`Error::SectionPastCorner`] with `cap` for a section, square to a path of lines and arcs
+/// where it starts, reaching past the centre of one of the arcs; [`Error::Refused`] for a sweep that
 /// runs into itself at its ends ([`RUNS_INTO_ITSELF`]).
 pub fn sweep_along_open_path(
     profile: &[Curve],
@@ -1481,9 +1485,10 @@ pub fn sweep_along_open_path(
 /// [`Error::PathUndecided`] for a `Follow` path
 /// left undecided; [`Error::PathGap`] for a curve-sweep path whose join is not proved to meet,
 /// or whose ends neither meet to the path gap nor are proved apart (the closing join, the last);
-/// [`Error::SectionPastCorner`] for a `Follow` path of lines and arcs, open or closed (not arcs
-/// about one axis), whose section, square to it where it starts, reaches past the centre of one
-/// of its arcs, and for such a path kept `Upright` when it lies square to the up direction;
+/// [`Error::SectionPastCorner`] for a `Follow` path of lines and arcs, open (with `cap`) or
+/// closed (not arcs about one axis), whose section, square to it where it starts, reaches past
+/// the centre of one of its arcs, and for such a path kept `Upright` when it lies square to the
+/// up direction;
 /// the kernel's status (an upright path running along its up direction: [`Error::Unsupported`]);
 /// [`Error::Empty`], [`Error::NotSolid`].
 pub fn sweep_placed(
