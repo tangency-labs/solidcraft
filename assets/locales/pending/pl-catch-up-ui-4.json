@@ -573,7 +573,7 @@
     "ui.timeline_2d_group_selection": "Grupuj zaznaczenie (funkcje: {count})",
     "ui.timeline_2d_group_tip_active": "Aktywna",
     "ui.timeline_2d_group_tip_features": "Funkcje w tej grupie:",
-    "ui.timeline_2d_group_tip_hint": "Kliknij dwukrotnie, aby otworzyć lub zamknąć. Prawy przycisk otwiera opcje grupy.",
+    "ui.timeline_2d_group_tip_hint": "Kliknij, aby otworzyć lub zamknąć. Prawy przycisk otwiera opcje grupy.",
     "ui.timeline_2d_group_tip_inactive": "Cofnięta (nieaktywna)",
     "ui.timeline_2d_group_tip_no_steps": "Brak kroków",
     "ui.timeline_2d_group_tip_step": "Krok {step}",

@@ -9279,7 +9279,7 @@
   "ui.timeline_2d_group_selection": "Grupēt atlasi (operācijas: {count})",
   "ui.timeline_2d_group_tip_active": "Aktīva",
   "ui.timeline_2d_group_tip_features": "Operācijas šajā grupā:",
-  "ui.timeline_2d_group_tip_hint": "Veiciet dubultklikšķi, lai atvērtu vai aizvērtu. Ar labo klikšķi atveriet grupas opcijas.",
+  "ui.timeline_2d_group_tip_hint": "Noklikšķiniet, lai atvērtu vai aizvērtu. Ar labo klikšķi atveriet grupas opcijas.",
   "ui.timeline_2d_group_tip_inactive": "Atritināta (neaktīva)",
   "ui.timeline_2d_group_tip_no_steps": "Nav soļu",
   "ui.timeline_2d_group_tip_step": "Solis {step}",

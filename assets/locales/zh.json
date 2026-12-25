@@ -9281,7 +9281,7 @@
   "ui.timeline_2d_group_selection": "将所选编组 ({count} 个特征)",
   "ui.timeline_2d_group_tip_active": "活动",
   "ui.timeline_2d_group_tip_features": "此组中的特征：",
-  "ui.timeline_2d_group_tip_hint": "双击以打开或关闭。右键单击可查看组选项。",
+  "ui.timeline_2d_group_tip_hint": "单击以打开或关闭。右键单击可查看组选项。",
   "ui.timeline_2d_group_tip_inactive": "已回滚（非活动）",
   "ui.timeline_2d_group_tip_no_steps": "无步骤",
   "ui.timeline_2d_group_tip_step": "步骤 {step}",

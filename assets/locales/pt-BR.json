@@ -9371,7 +9371,7 @@
   "ui.timeline_2d_group_selection": "Seleção de Grupo ({count} Recursos)",
   "ui.timeline_2d_group_tip_active": "Ativo",
   "ui.timeline_2d_group_tip_features": "Recursos neste grupo:",
-  "ui.timeline_2d_group_tip_hint": "Clique duas vezes para abrir ou fechar. Botão direito para opções do grupo.",
+  "ui.timeline_2d_group_tip_hint": "Clique para abrir ou fechar. Botão direito para opções do grupo.",
   "ui.timeline_2d_group_tip_inactive": "Retrocedido (inativo)",
   "ui.timeline_2d_group_tip_no_steps": "Sem passos",
   "ui.timeline_2d_group_tip_step": "Passo {step}",

@@ -9279,7 +9279,7 @@
   "ui.timeline_2d_group_selection": "Agrupar selecció ({count} Operacions)",
   "ui.timeline_2d_group_tip_active": "Actiu",
   "ui.timeline_2d_group_tip_features": "Operacions d'aquest grup:",
-  "ui.timeline_2d_group_tip_hint": "Feu doble clic per obrir o tancar. Feu clic dret per opcions de grup.",
+  "ui.timeline_2d_group_tip_hint": "Feu clic per obrir o tancar. Feu clic dret per opcions de grup.",
   "ui.timeline_2d_group_tip_inactive": "Revertida (inactiva)",
   "ui.timeline_2d_group_tip_no_steps": "Sense passos",
   "ui.timeline_2d_group_tip_step": "Pas {step}",

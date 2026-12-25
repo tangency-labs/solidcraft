@@ -4450,7 +4450,7 @@
     "ui.timeline_2d_group_selection": "Gruppér valgte ({count} features)",
     "ui.timeline_2d_group_tip_active": "Aktiv",
     "ui.timeline_2d_group_tip_features": "Features i denne gruppe:",
-    "ui.timeline_2d_group_tip_hint": "Dobbeltklik for at åbne eller lukke. Højreklik for gruppeindstillinger.",
+    "ui.timeline_2d_group_tip_hint": "Klik for at åbne eller lukke. Højreklik for gruppeindstillinger.",
     "ui.timeline_2d_group_tip_inactive": "Rullet tilbage (inaktiv)",
     "ui.timeline_2d_group_tip_no_steps": "Ingen trin",
     "ui.timeline_2d_group_tip_step": "Trin {step}",

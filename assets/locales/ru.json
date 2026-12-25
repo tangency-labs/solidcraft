@@ -8444,7 +8444,7 @@
   "ui.timeline_2d_group_selection": "Сгруппировать выбранные операции ({count})",
   "ui.timeline_2d_group_tip_active": "Активна",
   "ui.timeline_2d_group_tip_features": "Операции в группе:",
-  "ui.timeline_2d_group_tip_hint": "Двойной щелчок сворачивает или раскрывает группу. Щёлкните правой кнопкой мыши, чтобы открыть меню группы.",
+  "ui.timeline_2d_group_tip_hint": "Щелчок сворачивает или раскрывает группу. Щёлкните правой кнопкой мыши, чтобы открыть меню группы.",
   "ui.timeline_2d_group_tip_inactive": "Откат выполнен (неактивна)",
   "ui.timeline_2d_group_tip_no_steps": "Нет шагов",
   "ui.timeline_2d_group_tip_step": "Шаг {step}",

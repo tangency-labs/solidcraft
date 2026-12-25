@@ -9281,7 +9281,7 @@
   "ui.timeline_2d_group_selection": "تجميع التحديد ({count} ميزات)",
   "ui.timeline_2d_group_tip_active": "نشطة",
   "ui.timeline_2d_group_tip_features": "الميزات في هذه المجموعة:",
-  "ui.timeline_2d_group_tip_hint": "انقر نقرًا مزدوجًا للفتح أو الإغلاق. انقر بزر الماوس الأيمن لخيارات المجموعة.",
+  "ui.timeline_2d_group_tip_hint": "انقر للفتح أو الإغلاق. انقر بزر الماوس الأيمن لخيارات المجموعة.",
   "ui.timeline_2d_group_tip_inactive": "تم الرجوع عنها (غير نشطة)",
   "ui.timeline_2d_group_tip_no_steps": "لا توجد خطوات",
   "ui.timeline_2d_group_tip_step": "الخطوة {step}",

@@ -9193,7 +9193,7 @@
   "ui.timeline_2d_group_selection": "Auswahl gruppieren ({count} Merkmale)",
   "ui.timeline_2d_group_tip_active": "Aktiv",
   "ui.timeline_2d_group_tip_features": "Merkmale in dieser Gruppe:",
-  "ui.timeline_2d_group_tip_hint": "Doppelklick zum Öffnen oder Schließen. Rechtsklick für Gruppenoptionen.",
+  "ui.timeline_2d_group_tip_hint": "Klick zum Öffnen oder Schließen. Rechtsklick für Gruppenoptionen.",
   "ui.timeline_2d_group_tip_inactive": "Zurückgesetzt (inaktiv)",
   "ui.timeline_2d_group_tip_no_steps": "Keine Schritte",
   "ui.timeline_2d_group_tip_step": "Schritt {step}",

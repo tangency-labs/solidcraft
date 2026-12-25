@@ -97,7 +97,7 @@
     "ui.timeline_2d_group_selection": "Taldekatu hautapena ({count} eragiketa)",
     "ui.timeline_2d_group_tip_active": "Aktibo",
     "ui.timeline_2d_group_tip_features": "Talde honetako eragiketak:",
-    "ui.timeline_2d_group_tip_hint": "Egin klik bikoitza irekitzeko edo ixteko. Egin eskuineko klika taldearen aukeretarako.",
+    "ui.timeline_2d_group_tip_hint": "Egin klik irekitzeko edo ixteko. Egin eskuineko klika taldearen aukeretarako.",
     "ui.timeline_2d_group_tip_inactive": "Atzera eramana (ez dago aktibo)",
     "ui.timeline_2d_group_tip_no_steps": "Urratsik ez",
     "ui.timeline_2d_group_tip_step": "{step}. urratsa",

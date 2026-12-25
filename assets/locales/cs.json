@@ -8551,7 +8551,7 @@
   "ui.timeline_2d_group_selection": "Seskupit výběr (prvků: {count})",
   "ui.timeline_2d_group_tip_active": "Aktivní",
   "ui.timeline_2d_group_tip_features": "Prvky v této skupině:",
-  "ui.timeline_2d_group_tip_hint": "Dvojklikem otevřete nebo zavřete. Pravým tlačítkem zobrazíte možnosti skupiny.",
+  "ui.timeline_2d_group_tip_hint": "Kliknutím otevřete nebo zavřete. Pravým tlačítkem zobrazíte možnosti skupiny.",
   "ui.timeline_2d_group_tip_inactive": "Vráceno zpět (neaktivní)",
   "ui.timeline_2d_group_tip_no_steps": "Žádné kroky",
   "ui.timeline_2d_group_tip_step": "Krok {step}",
