@@ -1,0 +1,1 @@
+offset: the wall of a flat sheet thickened along a fitted curve is the rim moved straight across, not creased between its two edges (#39533)
