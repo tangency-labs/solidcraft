@@ -2677,7 +2677,7 @@ mod tests {
             .unwrap()
             .into_iter()
             .filter(|&f| {
-                let bx = face_bounding_box(&k, &b, f, false).unwrap();
+                let bx = face_bounding_box(&k, &b, f, true).unwrap();
                 (bx.min().z - 5.0).abs() < 1e-6 && (bx.max().z - 5.0).abs() < 1e-6
             })
             .collect();
