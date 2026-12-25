@@ -422,6 +422,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if e.is_some() {
         keep_dimension_start(s, &name);
+        keep_lines_at_rounds(s);
     }
     s.settle_value_edit(&solved)?;
     let live_driven = s.model.state().driven_params();
@@ -640,6 +641,67 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
     }
 }
 
+/// A rounded corner whose radius changes keeps the two lines beside it where they are: the arc and
+/// the line ends at it move, and nothing else (#40731). The solve alone shares the change out over
+/// every free point, which moves the lines, or turns them. The new places are stored here, before
+/// the design evaluates from them, and only where they solve the sketch as they are; otherwise (a
+/// dimension on a shortened line, no room for the arc) evaluation solves as before. A sketch with
+/// offset curves is left to that solve too, which moves the offsets with their sources.
+fn keep_lines_at_rounds(s: &mut Session) {
+    let sized: Vec<(u64, Vec<(String, f64)>)> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. }
+                if sketch.offsets.is_empty() && sketch.freeform_offsets.is_empty() && sketch.freeform_chain_offsets.is_empty() =>
+            {
+                Some((f.id, arc_radii(sketch)))
+            }
+            _ => None,
+        })
+        .filter(|(_, radii)| !radii.is_empty())
+        .collect();
+    if sized.is_empty() {
+        return;
+    }
+    let vals = s.doc.evaluation_values();
+    let differs = |(param, now): &(String, f64)| vals.get(param).and_then(|v| v.to_kind(Kind::Length).ok()).is_some_and(|v| (v - now).abs() > 1e-9);
+    for (id, _) in sized.iter().filter(|(_, radii)| radii.iter().any(differs)) {
+        let Ok(stored) = sketch_store::read(&s.doc, *id) else { continue };
+        let mut fitted = stored.clone();
+        if s.doc.apply_dimension_values(&vals, &mut fitted).is_err() || !fitted.fit_rounds_to_radii() {
+            continue;
+        }
+        let places: Vec<_> = fitted.points.iter().map(|p| p.pos).collect();
+        let solved = solve_with(&mut fitted, &Hold::default(), Some(&places), Analysis::StatusOnly, None).keeps_orientation();
+        if !solved || fitted.points.iter().zip(&places).any(|(p, at)| p.pos.dist(*at) > 1e-6) {
+            continue;
+        }
+        let mut kept = stored.clone();
+        for (p, at) in kept.points.iter_mut().zip(places) {
+            p.pos = at;
+        }
+        let _ = sketch_store::write(s.doc_mut(), *id, kept);
+    }
+}
+
+/// The parameter of each driving radius or diameter of an arc, and the value the arc has now.
+fn arc_radii(sketch: &Sketch) -> Vec<(String, f64)> {
+    let dimensions = sketch.constraints.iter().filter(|c| !c.driven);
+    dimensions
+        .filter_map(|c| {
+            let (curve, times) = match c.kind {
+                ConstraintKind::Radius { c, .. } => (c, 1.0),
+                ConstraintKind::Diameter { c, .. } => (c, 2.0),
+                _ => return None,
+            };
+            let arc = matches!(sketch.curves.get(curve)?.kind, CurveKind::Arc { .. });
+            arc.then(|| Some((c.param.clone()?, times * sketch.radius(curve)?)))?
+        })
+        .collect()
+}
+
 /// `parameters.change {changes}`: several existing parameters set at once, so a design is
 /// rebuilt once for all of them instead of once per parameter.
 fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, issues_before: &crate::JointIssues) -> Result<Value> {
@@ -672,6 +734,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         normalize_negative_dimension(s, name, expr);
         keep_dimension_start(s, name);
     }
+    keep_lines_at_rounds(s);
     s.settle_value_edit(solved)?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
