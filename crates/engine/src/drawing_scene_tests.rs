@@ -9702,7 +9702,7 @@ fn flat_with_two_holes(scale: &str, turn: u16) -> (Session, u64, u64, Value) {
 }
 
 /// The box round a group's strokes.
-fn stroke_box(group: &Group) -> Aabb2 {
+fn group_box(group: &Group) -> Aabb2 {
     let paths = group.items.iter().filter_map(|item| if let Item::Stroke { path, .. } = item { Some(path) } else { None });
     paths.flatten().fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()))
 }
@@ -9739,11 +9739,11 @@ fn a_flat_pattern_view_marks_the_holes_of_its_flat() {
         let check = |scene: &Scene, what: &str| {
             let arm = Vec2::new(5.0 * factor + 2.0, 5.0 * factor + 2.0);
             for (mark, centre) in marks.iter().zip(centres) {
-                let drawn = stroke_box(group_of(scene, *mark));
+                let drawn = group_box(group_of(scene, *mark));
                 assert!(is_box(&drawn, centre - arm, centre + arm), "{what}, {scale}, {turn}: {drawn:?} about {centre:?}");
             }
             let past = if turn == 0 { Vec2::new(2.0, 0.0) } else { Vec2::new(0.0, 2.0) };
-            let drawn = stroke_box(group_of(scene, line));
+            let drawn = group_box(group_of(scene, line));
             assert!(is_box(&drawn, centres[0] - past, centres[1] + past), "{what}, {scale}, {turn}: {drawn:?}");
         };
         check(&built(&s, sheet).scene, "one-shot");
@@ -9756,8 +9756,8 @@ fn a_flat_pattern_view_marks_the_holes_of_its_flat() {
             let automatic = automatic_scene_groups(scene, view);
             assert_eq!(automatic.len(), 2, "{scale}, {turn}: one mark on each hole");
             for mark in marks {
-                let ours = stroke_box(group_of(scene, mark));
-                assert!(automatic.iter().any(|group| is_box(&stroke_box(group), ours.min, ours.max)), "{scale}, {turn}: {automatic:?}");
+                let ours = group_box(group_of(scene, mark));
+                assert!(automatic.iter().any(|group| is_box(&group_box(group), ours.min, ours.max)), "{scale}, {turn}: {automatic:?}");
             }
         }
     }
@@ -9784,14 +9784,14 @@ fn marks_on_a_flat_pattern_view_follow_its_flat() {
     let arm = Vec2::new(7.0, 7.0);
     let centre = Vec2::new(180.0, 162.0 + 0.4 * std::f64::consts::PI);
     let moved = settled(&mut s, sheet);
-    let drawn = stroke_box(group_of(&moved.scene, first));
+    let drawn = group_box(group_of(&moved.scene, first));
     assert!(is_box(&drawn, centre - arm, centre + arm), "{drawn:?}");
-    let other = stroke_box(group_of(&moved.scene, second));
+    let other = group_box(group_of(&moved.scene, second));
     assert!(is_box(&other, centre + Vec2::new(40.0, 0.0) - arm, centre + Vec2::new(40.0, 0.0) + arm), "{other:?}");
 
     in_the_model(&mut s, "timeline.suppress", json!({"feature": cut, "suppressed": true}));
     let without = settled(&mut s, sheet);
-    let kept = stroke_box(group_of(&without.scene, first));
+    let kept = group_box(group_of(&without.scene, first));
     assert!(is_box(&kept, centre - arm, centre + arm), "{kept:?}");
     for lost in [second, line] {
         assert!(!without.scene.groups.iter().any(|group| group.object == lost));
