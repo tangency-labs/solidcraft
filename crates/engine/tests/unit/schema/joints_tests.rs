@@ -65,7 +65,7 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<CreateConstraintParams>(), &["a", "angle", "b", "center_faces", "flip", "name", "offset", "quiet", "type"]);
     assert_keys(input_schema_for::<AsBuiltJointParams>(), &["a", "at", "b", "limits", "name", "quiet", "type", "value", "values"]);
-    assert_keys(input_schema_for::<DriveJointParams>(), &["continuous", "index", "joint", "quiet", "stop_at_budget", "value", "values"]);
+    assert_keys(input_schema_for::<DriveJointParams>(), &["continuous", "index", "joint", "keep", "quiet", "stop_at_budget", "value", "values"]);
     assert_keys(input_schema_for::<JointLimitsParams>(), &["index", "joint", "max", "min", "quiet"]);
     assert_keys(input_schema_for::<DeleteJointParams>(), &["joint", "link", "origin", "quiet"]);
     assert_keys(

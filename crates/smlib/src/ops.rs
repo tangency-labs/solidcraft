@@ -960,6 +960,20 @@ impl Brep {
         r
     }
 
+    /// [`Brep::thicken`] with the sheet's rim edges first cut at the joints between their spans,
+    /// so each stretch gets a side wall of its own. Where no rim edge has such a joint the
+    /// kernel says it changes nothing.
+    pub fn thicken_by_joints(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
+        let r = core::offset::thicken_by_joints(self.core(), thickness, symmetric).map(Brep::made_core);
+        trace::made("thicken_by_joints", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
+    }
+
+    /// Whether a rim edge (one face only) is a spline with a joint between two spans inside it.
+    pub fn has_rim_joints(&self) -> Result<bool> {
+        core::offset::has_rim_joints(self.core())
+    }
+
     /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along
     /// its faces' normals (negative: against them), or half each way when `symmetric`.
     pub fn thicken_closed(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
