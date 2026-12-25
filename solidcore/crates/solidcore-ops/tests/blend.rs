@@ -20,6 +20,7 @@ use common::*;
 use std::f64::consts::PI;
 use std::io::Read as _;
 
+use solidcore::blend::blend_corner::join_gap::chords_as_balls;
 use solidcore::blend::definition_check::surface_kind_name;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
@@ -4314,6 +4315,210 @@ fn a_round_runs_through_lines_and_arcs_just_off_tangent() {
     }
 }
 
+/// #38459: a plate whose corner arcs run through points given to four decimals, so that each
+/// arc meets its sides thousandths of a degree off tangent: its whole rim takes a round of one
+/// chord length, as it takes a rolling ball, which it is where the walls stand square to the
+/// top. The chord's own rounds are refused at such a join: "Unable to Compute Geometry", and
+/// with the arcs' walls splines, as a sketch makes them, "Fillet Surface Computation Failure",
+/// the issue's. With the plate, a window of its outline, whose corners are all inside ones. A
+/// plate whose arcs meet its sides a whole degree off has real corners there: they are not
+/// taken as smooth, and the chord round's refusal stays, though a ball builds. It stays too for
+/// a chord of 5 on the plate with exact points: its ball, of radius 3.54, does not fit the
+/// corners of 2.5738, and the round a ball then builds is not 5 wide. The largest chord whose
+/// ball fits them is `2.5738 sqrt(2) = 3.6399`; what refuses a larger one first hangs on the
+/// last digits, so the kernel is asked for the ball itself too.
+///
+/// The volume taken off: the walls stand square to the top, so a chord `l` spans the quarter
+/// circle of radius `r = l / sqrt(2)`. Its spandrel has the area `(1 - pi/4) r^2` and the first
+/// moment about the wall `(5/6 - pi/4) r^3`; carried once round an outline of length `p`, a full
+/// turn, it takes the area times `p`, less the moment times `2 pi` (more round a window). A join
+/// `t` off tangent, mitred, departs from that by the moment times `t^3 / 12`: nothing here. A
+/// spline wall runs up to 1.2e-7 off its arc, which over the round's face (at most a quarter
+/// circle of `r` along `p`) is up to 2e-6 of the volume taken off.
+#[test]
+fn a_chord_round_runs_through_arcs_given_to_four_decimals() {
+    type Corner = [[f64; 2]; 3];
+    // each arc's start, middle and end, counter-clockwise round the plate
+    let issue: Vec<Corner> = vec![
+        [[42.446, 0.0], [44.266, 0.7538], [45.0198, 2.5738]],
+        [[45.0198, 12.2317], [44.266, 14.0516], [42.446, 14.8055]],
+        [[0.0, 14.8055], [-1.82, 14.0516], [-2.5738, 12.2317]],
+        [[-2.5738, 2.5738], [-1.82, 0.7538], [0.0, 0.0]],
+    ];
+    // the middles moved in, so that each arc turns 88 degrees, a degree short at each end: the
+    // arc over a chord `c` that turns `2 h` rises `c / 2 tan(h / 2)` over it
+    let sharp: Vec<Corner> = issue
+        .iter()
+        .map(|&[a, m, b]| {
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            let out = [m[0] - mid[0], m[1] - mid[1]];
+            let rise = det::hypot(b[0] - a[0], b[1] - a[1]) / 2.0 * det::tan(PI * 22.0 / 180.0);
+            let to = rise / det::hypot(out[0], out[1]);
+            [a, [mid[0] + out[0] * to, mid[1] + out[1] * to], b]
+        })
+        .collect();
+    let (radius, slant) = (2.5738, 2.5738 * 0.5_f64.sqrt());
+    let exact: Vec<Corner> = [
+        ([42.446, radius], [1.0, -1.0]),
+        ([42.446, 12.2317], [1.0, 1.0]),
+        ([0.0, 12.2317], [-1.0, 1.0]),
+        ([0.0, radius], [-1.0, -1.0]),
+    ]
+    .iter()
+    .map(|&([x, y], [u, v])| {
+        let (beside, over) = ([x + u * radius, y], [x, y + v * radius]);
+        let middle = [x + u * slant, y + v * slant];
+        // counter-clockwise round the plate
+        if u * v > 0.0 {
+            [beside, middle, over]
+        } else {
+            [over, middle, beside]
+        }
+    })
+    .collect();
+    let at = |p: [f64; 2]| [p[0], p[1], 0.0];
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: at(a),
+        end: at(b),
+    };
+    let apart = |a: [f64; 2], b: [f64; 2]| det::hypot(a[0] - b[0], a[1] - b[1]);
+    // the arc through a corner's three points, and its length
+    let arc = |[a, m, b]: Corner| {
+        let (u, v) = ([m[0] - a[0], m[1] - a[1]], [b[0] - a[0], b[1] - a[1]]);
+        let turn = u[0] * v[1] - u[1] * v[0];
+        let (uu, vv) = (u[0] * u[0] + u[1] * u[1], v[0] * v[0] + v[1] * v[1]);
+        let to = [
+            (v[1] * uu - u[1] * vv) / (2.0 * turn),
+            (u[0] * vv - v[0] * uu) / (2.0 * turn),
+        ];
+        let radius = det::hypot(to[0], to[1]);
+        let sweep =
+            2.0 * (det::asin(apart(a, m) / 2.0 / radius) + det::asin(apart(m, b) / 2.0 / radius));
+        let arc = Curve::Arc {
+            center: [a[0] + to[0], a[1] + to[1], 0.0],
+            axis: [0.0, 0.0, turn.signum()],
+            reference: [-to[0] / radius, -to[1] / radius, 0.0],
+            radius,
+            start: 0.0,
+            end: sweep,
+        };
+        (arc, radius * sweep)
+    };
+    // the same arc as a rational quadratic spline, as a sketch hands it over: one span up to a
+    // quarter turn, over that one on each side of its middle; a span of angle `2 h` has the
+    // weight `cos h` at its tangents' crossing
+    let spline = |[a, m, b]: Corner| {
+        let (
+            Curve::Arc {
+                center,
+                radius,
+                end: sweep,
+                ..
+            },
+            _,
+        ) = arc([a, m, b])
+        else {
+            unreachable!()
+        };
+        let crossing = |p: [f64; 2], q: [f64; 2]| {
+            let out = [
+                (p[0] + q[0]) / 2.0 - center[0],
+                (p[1] + q[1]) / 2.0 - center[1],
+            ];
+            let cos = det::hypot(out[0], out[1]) / radius;
+            let to = 1.0 / (cos * cos);
+            [center[0] + out[0] * to, center[1] + out[1] * to, 0.0, cos]
+        };
+        let on = |p: [f64; 2]| [p[0], p[1], 0.0, 1.0];
+        if sweep < PI / 2.0 + 1e-9 {
+            return Curve::Nurbs {
+                degree: 2,
+                points: vec![on(a), crossing(a, b), on(b)],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            };
+        }
+        Curve::Nurbs {
+            degree: 2,
+            points: vec![on(a), crossing(a, m), on(m), crossing(m, b), on(b)],
+            knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        }
+    };
+    let height = 4.615;
+    all_fixes();
+    for (case, corners, chord, window, splines) in [
+        ("the issue's plate", &issue, 0.533, false, false),
+        (
+            "the issue's plate, its arcs splines",
+            &issue,
+            0.533,
+            false,
+            true,
+        ),
+        ("a window", &issue, 0.533, true, false),
+        ("real corners", &sharp, 0.533, false, false),
+        ("a ball too big", &exact, 5.0, false, true),
+    ] {
+        let r = chord / 2.0_f64.sqrt();
+        let (area, moment) = (
+            (1.0 - PI / 4.0) * r * r,
+            (5.0 / 6.0 - PI / 4.0) * det::powi(r, 3),
+        );
+        let (mut profile, mut picks, mut length) = (Vec::new(), Vec::new(), 0.0);
+        let mut from = corners[corners.len() - 1][2];
+        for &corner in corners {
+            let [a, m, b] = corner;
+            let (mut bend, bend_length) = arc(corner);
+            if splines {
+                bend = spline(corner);
+            }
+            profile.extend([line(from, a), bend]);
+            picks.extend([[(from[0] + a[0]) / 2.0, (from[1] + a[1]) / 2.0], m]);
+            length += apart(from, a) + bend_length;
+            from = b;
+        }
+        if window {
+            let outer = [[-20.0, -20.0], [60.0, -20.0], [60.0, 35.0], [-20.0, 35.0]];
+            profile.extend((0..4).map(|i| line(outer[i], outer[(i + 1) % 4])));
+        }
+        let b = solidcore_ops::sweep::planar_faces(&profile).unwrap();
+        solidcore_ops::offset::thicken(&b, height, false).unwrap();
+        let edges: Vec<usize> = picks
+            .iter()
+            .map(|p| nearest_edge(&b, [p[0], p[1], height]))
+            .collect();
+        let before = volume(&b);
+        let made = blend(&b, Blend::Chord, &edges, &[chord], &[], Corners::Filled);
+        if ["real corners", "a ball too big"].contains(&case) {
+            assert!(
+                matches!(made, Err(Error::BlendFailed { .. } | Error::NoRoom)),
+                "{case}: {made:?}"
+            );
+            let (k, mut brep) = kernel_copy(&b);
+            let rim: Vec<EdgeId> = edges.iter().map(|&e| brep.edge_list()[e]).collect();
+            let fits = case == "a ball too big";
+            for (chord, ball) in [(3.63, fits), (3.65, false), (5.0, false)] {
+                let radii = chords_as_balls(&k, &mut brep, &rim, &[chord]).unwrap();
+                let want = ball.then(|| vec![chord / 2.0_f64.sqrt()]);
+                assert_eq!(radii, want, "{case}: a chord of {chord}");
+            }
+            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{case}");
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            continue;
+        }
+        made.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        // the top, the bottom, a wall and a round for each edge, and the outer walls
+        let faces = 2 + 2 * edges.len() + if window { 4 } else { 0 };
+        assert_eq!(b.counts().unwrap()[0], faces, "{case}");
+        let turn = if window { 2.0 * PI } else { -2.0 * PI };
+        let want = area * length + turn * moment;
+        let took = before - volume(&b);
+        let within = if splines { 2e-6 } else { 1e-8 };
+        assert!(rel(took, want) < within, "{case}: {took} off, want {want}");
+    }
+}
+
 /// A 40 x 30 x 10 plate with a 10 x 10 x 5 boss on it (x 15..25, y 10..20), the boss's four
 /// base edges rounded r 1: at each upright boss edge two concave rounds turn round the sharp
 /// convex edge. Each base edge gains the spandrel A = (1 - pi/4) r^2 along its 10, and each
@@ -7079,6 +7284,139 @@ fn a_round_at_a_notch_s_radius_ending_on_a_side_through_its_axis_names_the_size_
     blend(&b, Blend::Round, &edges, &[size], &[], Corners::Filled).unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     assert!(volume(&b) > before);
+}
+
+/// A rod of radius 10 about the z axis, 30 high, of which the sector from `start` to `end`
+/// degrees is kept: its flat sides hold the axis (one face for half a rod).
+fn sector_of_a_rod(start: f64, end: f64) -> Body {
+    let at = |deg: f64| {
+        let a = deg.to_radians();
+        [10.0 * det::cos(a), 10.0 * det::sin(a), 0.0]
+    };
+    let mut profile = vec![Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 10.0,
+        start: start.to_radians(),
+        end: end.to_radians(),
+    }];
+    let corners = if end - start == 180.0 {
+        vec![at(end), at(start)]
+    } else {
+        vec![at(end), [0.0; 3], at(start)]
+    };
+    for side in corners.windows(2) {
+        profile.push(Curve::Line {
+            start: side[0],
+            end: side[1],
+        });
+    }
+    let up = [0.0, 0.0, 1.0];
+    extrude(&profile, up, 30.0, 0.0, DraftCorner::default(), true).unwrap()
+}
+
+/// The end edge of half, a quarter and three quarters of a rod blended at the rod's own radius
+/// `R`. The ball's centre stays on the axis, `R` below the end, and it touches the end at the
+/// axis, on the flat sides' edges with it. The flat sides hold the centre too, so they cut the
+/// ball in the round's own section and the round ends on them whole: the end is a sector of a
+/// ball (a chamfer: of a cone), the rod's end face gone. Refused before as a collapsed offset,
+/// though the size it named, 9.99, and 9.9999 built.
+///
+/// Closed forms, for a sector of `a` radians: a round takes the slab `a R^3 / 2` less the ball's
+/// part `a R^3 / 3`, a chamfer the slab less the cone's `a R^3 / 6`.
+#[test]
+fn a_blend_at_the_radius_of_a_rod_cut_flat_through_its_axis_ends_on_the_flat_sides() {
+    all_fixes();
+    let r = 10.0_f64;
+    // half a rod: bottom, flat side, rod and blend, and the vertex the end closes to; the
+    // others have a second flat side, which meets the first along the axis
+    let sectors = [
+        (0.0, 180.0, [4, 7, 5]),
+        (45.0, 135.0, [5, 9, 6]),
+        (-45.0, 225.0, [5, 9, 6]),
+    ];
+    for (start, end, counts) in sectors {
+        let a = f64::to_radians(end - start);
+        for (kind, taken) in [
+            (Blend::Round, a * r.powi(3) / 6.0),
+            (Blend::Chamfer, a * r.powi(3) / 3.0),
+        ] {
+            let b = sector_of_a_rod(start, end);
+            let e = edge_at(&b, [0.0, r, 30.0]);
+            let made = blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|x| panic!("{start} to {end} {kind:?}: {x:?}"));
+            assert_eq!(made.made.len(), 1, "{start} to {end} {kind:?}");
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{start} to {end} {kind:?}"
+            );
+            assert_eq!(b.counts().unwrap(), counts, "{start} to {end} {kind:?}");
+            assert!(vertex_lies_at(&b, [0.0, 0.0, 30.0]));
+            let want = a / 2.0 * r * r * 30.0 - taken;
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{start} to {end} {kind:?}: {} vs {want}",
+                volume(&b)
+            );
+        }
+    }
+}
+
+/// Half a rod standing against a wall, its end edge blended at the rod's radius
+/// ([`sector_of_a_rod`]'s closed forms). Below the end the wall changes nothing. Where it rises
+/// past the end, the end's edge with the wall is concave: a chamfer builds, and a round is
+/// refused as before, naming a size just under the radius, which builds.
+#[test]
+fn a_blend_at_the_radius_of_half_a_rod_against_a_wall_builds_or_names_its_size() {
+    all_fixes();
+    let r = 10.0_f64;
+    let against = |wall: f64| {
+        let w = make_box([-20.0, -5.0, 0.0], [40.0, 5.0, wall]).unwrap();
+        solidcore_ops::boolean::boolean(
+            sector_of_a_rod(0.0, 180.0),
+            w,
+            solidcore_ops::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let round = PI * r.powi(3) / 6.0;
+    for (wall, kind, taken) in [
+        (15.0, Blend::Round, round),
+        (15.0, Blend::Chamfer, 2.0 * round),
+        (40.0, Blend::Chamfer, 2.0 * round),
+    ] {
+        let b = against(wall);
+        let before = volume(&b);
+        let e = edge_at(&b, [0.0, r, 30.0]);
+        blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|x| panic!("{wall} {kind:?}: {x:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{wall} {kind:?}"
+        );
+        assert!(
+            rel(before - volume(&b), taken) < 1e-9,
+            "{wall} {kind:?}: {} vs {taken}",
+            before - volume(&b)
+        );
+    }
+    let b = against(40.0);
+    let before = volume(&b);
+    let e = edge_at(&b, [0.0, r, 30.0]);
+    let size = match blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            why: Some(solidcore_ops::RoomReason::OffsetCollapses),
+            ..
+        }) => size,
+        other => panic!("{other:?}"),
+    };
+    assert!((9.9..r).contains(&size), "{size}");
+    assert!(rel(volume(&b), before) < 1e-12);
+    blend(&b, Blend::Round, &[e], &[size], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
 }
 
 /// A body the kernel sweeps along +z, `height` high, from a closed profile in z = 0.
@@ -20278,6 +20616,87 @@ fn open_frustum_end_refusal_names_the_interior_peak_that_fits() {
         None,
         true,
     );
+}
+
+/// A round whose radius law has a corner runs over a hole beside its edge, trimmed at the
+/// hole's rim (#29652): 1.5 at the ends and 3 between them, on the edge x = -30, z = 25 of a
+/// 60 x 40 x 25 block with an upright hole of radius 2 and depth 10 whose nearest side is 2
+/// from the edge. The law's corner is over the hole, or beside it; its dip (3 at the ends and
+/// 1.5 between them) is beside the hole.
+///
+/// The block with its hole holds 60 * 40 * 25 - 40 pi. The round removes its balls' union
+/// outside the hole: over each point (x, y) of the top it takes the least depth
+/// r - sqrt(r^2 - (x - r)^2 - (y - s)^2) of the law's balls (centred r in from both faces at
+/// s along the edge, r the law's radius there), integrated over the strip x < r(y) and, for
+/// what the hole had taken already, over its part inside the hole's circle:
+///
+/// | law | corner at y | hole at y | removed from a whole block | of that, in the hole |
+/// |---|---|---|---|---|
+/// | 1.5, 3, 1.5 | 0 | 0 | 44.982999 | 0.085826 |
+/// | 1.5, 3, 1.5 | 0 | 6 | 44.982999 | 0.014817 |
+/// | 1.5, 3, 1.5 | -10 | 0 | 44.955542 | 0.010723 |
+/// | 1.5, 3, 1.5 | -8 | 0 | 44.967277 | 0.016592 |
+/// | 3, 1.5, 3 | 0 | 12 | 44.983023 | 0.005253 |
+/// | 3, 1.5, 3 | -8 | 12 | 44.967487 | 0.016592 |
+///
+/// (Gauss-Legendre sums of two orders that agree to 1e-6; the same integral gives 39.542073
+/// for the 4, 2, 4 case above.) Rolled with one radius the same sums give 77.256661 and
+/// 0.098601 at 3, and 19.314165 and nothing at 1.5, whose rail stays 0.5 clear of the hole.
+///
+/// Each is one sound body: the block's 6 faces, the hole's wall and floor, and the round's
+/// face, two with a corner in its law, and the corner ball's zone between them at a dip.
+#[test]
+fn a_variable_round_with_a_corner_in_its_law_runs_over_a_hole() {
+    all_fixes();
+    let drilled = |y: f64| {
+        let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let hole = make_cylinder([-26.0, y, 15.0], 2.0, 10.0).unwrap();
+        let cut = solidcore_ops::boolean::boolean(
+            block,
+            hole,
+            solidcore_ops::boolean::BooleanOp::Subtract,
+        );
+        cut.unwrap().unwrap()
+    };
+    let whole = 60_000.0 - 40.0 * PI;
+    let sound = |b: &Body, what: &str, removed: f64, in_hole: f64, faces: usize| {
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}:\n{}", report.text);
+        let (got, want) = (whole - volume(b), removed - in_hole);
+        assert!(
+            (got - want).abs() <= 1e-4 * want,
+            "{what}: removed {got}, want {want}"
+        );
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    };
+
+    // the law's ends, its value at the corner, the corner's place along the edge, the hole's y,
+    // removed from a whole block, of that in the hole, faces
+    let cases = [
+        (1.5, 3.0, 0.5, 0.0, 44.982_999, 0.085_826, 10),
+        (1.5, 3.0, 0.5, 6.0, 44.982_999, 0.014_817, 10),
+        (1.5, 3.0, 0.25, 0.0, 44.955_542, 0.010_723, 10),
+        (1.5, 3.0, 0.3, 0.0, 44.967_277, 0.016_592, 10),
+        (3.0, 1.5, 0.5, 12.0, 44.983_023, 0.005_253, 11),
+        (3.0, 1.5, 0.3, 12.0, 44.967_487, 0.016_592, 11),
+    ];
+    for (ends, middle, at, y, removed, in_hole, faces) in cases {
+        let what = format!("{ends}, {middle} at {at}, {ends} beside a hole at y = {y}");
+        let b = drilled(y);
+        let e = edge_at(&b, [-30.0, 0.0, 25.0]);
+        let start = vertex_at(&b, [-30.0, -20.0, 25.0]);
+        let knots = [0.0, 0.0, at, 1.0, 1.0];
+        fillet_variable(&b, e, start, 1, &knots, &[ends, middle, ends])
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        sound(&b, &what, removed, in_hole, faces);
+    }
+
+    for (radius, removed, in_hole) in [(3.0, 77.256_661, 0.098_601), (1.5, 19.314_165, 0.0)] {
+        let b = drilled(0.0);
+        let e = edge_at(&b, [-30.0, 0.0, 25.0]);
+        blend(&b, Blend::Round, &[e], &[radius], &[], Corners::Filled).unwrap();
+        sound(&b, &format!("one radius {radius}"), removed, in_hole, 9);
+    }
 }
 
 /// A law corner where the law's slope jumps only a little is a corner of the union of its

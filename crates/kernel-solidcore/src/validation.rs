@@ -2387,6 +2387,69 @@ mod tests {
         assert!(!accepts_inherited(None, &detail, &checks, &[&part, &tool]));
     }
 
+    /// #38693: cuts of a ball made in turn leave what they leave one by one, to the bit, and run
+    /// once each. From an answer that is refused on they are made again: with the second of five
+    /// refused, the first stays and four run twice, and an error of a cut made on the refused one
+    /// is not the answer. A cut that leaves nothing is the last.
+    #[test]
+    fn cuts_of_a_ball_in_turn_are_the_cuts_one_by_one() {
+        use solidcore_record::Vec3;
+        let bore = |at: Vec3| crate::cylinder(at * 7.0, at, 1.5, 10.0).unwrap();
+        let ball = crate::sphere(Vec3::ZERO, 10.0).unwrap();
+        let bores = [Vec3::X, Vec3::Y, Vec3::Z, -Vec3::X, -Vec3::Y].map(bore);
+        let all = crate::sphere(Vec3::ZERO, 20.0).unwrap();
+        let tools: Vec<&Body> = bores.iter().collect();
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut);
+        let ran = |tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>| {
+            let before = crate::smlib_boolean::tries();
+            let (made, _) = validating(Validation::EachFeature, || crate::cut_in_turn(&ball, tools, cut).unwrap());
+            (made, crate::smlib_boolean::tries() - before)
+        };
+        let (one_by_one, _) = validating(Validation::EachFeature, || {
+            let mut left = vec![ball.clone()];
+            for tool in &tools {
+                let next = cut(left.last().unwrap(), tool).unwrap().unwrap();
+                left.push(next);
+            }
+            left.split_off(1)
+        });
+        let same = |made: &[Option<Body>]| {
+            assert_eq!(made.len(), one_by_one.len());
+            for (i, (made, one)) in made.iter().zip(&one_by_one).enumerate() {
+                let made = made.as_ref().expect("a body");
+                assert_eq!(format!("{:?}", made.record()), format!("{:?}", one.record()), "cut {i}");
+                assert_eq!(made.face_count(), 1 + 2 * (i + 1));
+            }
+        };
+
+        let (made, tries) = ran(&tools, &cut);
+        same(&made);
+        assert_eq!(tries, 5);
+        let last = made.last().unwrap().as_ref().unwrap();
+        assert!(last.known.lock().unwrap().check.is_some(), "judged as it was made");
+        check_kept(last).unwrap();
+
+        crate::smlib_boolean::refuse_ahead(1);
+        let (made, tries) = ran(&tools, &cut);
+        same(&made);
+        assert_eq!(tries, 5 + 4);
+
+        let calls = std::cell::Cell::new(0);
+        let fails_once = |a: &Body, b: &Body| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 4 { Err(crate::KernelError::Failed("on a refused cut".into())) } else { cut(a, b) }
+        };
+        crate::smlib_boolean::refuse_ahead(1);
+        same(&ran(&tools, &fails_once).0);
+        calls.set(0);
+        let (failed, _) = validating(Validation::EachFeature, || crate::cut_in_turn(&ball, &tools, &fails_once));
+        assert!(failed.is_err_and(|e| e.to_string().contains("on a refused cut")), "no cut before it is refused");
+
+        let [x, y, z, ..] = &bores;
+        let (made, tries) = ran(&[x, y, &all, z], &cut);
+        assert_eq!((made.len(), made.last().unwrap().is_none(), tries), (3, true, 3));
+    }
+
     /// #37283: a boolean of a part with a ball face runs a second time only where the feature would
     /// refuse the first answer. A part that comes in with curve warnings fails the check before
     /// and after every cut, and the feature takes the cut, so each cut runs once.
