@@ -215,6 +215,54 @@ fn a_relief_can_be_shelled() {
     close(volume(&body), flat - 32.0 * 24.0 + area - mean, 2e-3);
 }
 
+/// A wall thicker than the raised face curves is refused, naming the least radius it curves at on
+/// the wall's side: that of the level relief's own splines, `1 / k` for the largest principal
+/// curvature `k` of `z = h Bu Bv`, bulging out. A wall under it builds.
+#[test]
+fn a_shell_thicker_than_a_relief_curves_names_its_least_radius() {
+    let (h, n, m) = (3.0, 16_usize, 12_usize);
+    let b = plate();
+    let top = face_at(&b, TOP.centre, [0.0, 0.0, 1.0]);
+    let (body, order, _, how) = raised(&b, top, &TOP, &fine(2.0, 1e-6), &|_| h).unwrap();
+    assert_eq!(sorted(how.spans), [m, n]);
+    let (mut least, steps) = (f64::INFINITY, 40_u32);
+    let count = |n: usize| u32::try_from(n).unwrap() * steps;
+    for i in 0..=count(n) {
+        let u = level(f64::from(i) / f64::from(steps), n);
+        for j in 0..=count(m) {
+            let v = level(f64::from(j) / f64::from(steps), m);
+            // the spans are 2 long
+            let (zx, zy) = (h * u[1] * v[0] / 2.0, h * u[0] * v[1] / 2.0);
+            let (zxx, zyy) = (h * u[2] * v[0] / 4.0, h * u[0] * v[2] / 4.0);
+            let zxy = h * u[1] * v[1] / 4.0;
+            let w = (1.0 + zx * zx + zy * zy).sqrt();
+            let mean = -((1.0 + zy * zy) * zxx - 2.0 * zx * zy * zxy + (1.0 + zx * zx) * zyy)
+                / (2.0 * w * w * w);
+            let gauss = (zxx * zyy - zxy * zxy) / (w * w * w * w);
+            let bend = mean + (mean * mean - gauss).max(0.0).sqrt();
+            if bend > 0.0 {
+                least = least.min(1.0 / bend);
+            }
+        }
+    }
+    let bottom = face_at(&body, [30.0, 20.0, 0.0], [0.0, 0.0, -1.0]);
+    let refused = solidcore_ops::offset::shell(&body, &order, &[bottom], -1.5 * least);
+    let Err(solidcore_ops::Error::WallFolds {
+        largest: Some(largest),
+        at: Some(_),
+    }) = refused
+    else {
+        panic!("a wall of 1.5 radii folds: {refused:?}");
+    };
+    // the grid's least is no less than the face's, and close to it
+    assert!(
+        largest <= least * (1.0 + 1e-6) && largest > 0.99 * least,
+        "{largest} {least}"
+    );
+    solidcore_ops::offset::shell(&body, &order, &[bottom], -0.8 * least).unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+}
+
 /// What a relief level at `h` adds round a cylinder of radius `r`, `n` spans round and `m` along.
 /// Square to the axis the raised curve is `P + t w`: `P` the circle, `t` the height the splines along
 /// the axis give, and `w` the free splines round it, each times the normal at its peak and

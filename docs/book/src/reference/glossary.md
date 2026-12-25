@@ -488,7 +488,9 @@ A compartmented indication of a geometrical characteristic, tolerance and any da
   characteristic, tolerance zone, supported modifiers and ordered datum references. It supplies
   validated text and local geometry below the UI. On a drawing, the **Feature Control Frame** tool
   and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
-  dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`).
+  dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`). A position or concentricity frame picked
+  by a rim or the wall of a whole round hole or boss controls that hole's or boss's axis, as it
+  would on its size dimension.
 - **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
 - **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
@@ -559,6 +561,14 @@ along, and so does a support that Match or a Form Surface follows.
 - **Elsewhere:** freeze, pin.
 - **For translators:** not a frozen (suppressed) feature or a frozen view; the point stays editable
   by Unfreeze.
+
+### full round
+
+A fillet that replaces a whole end face with a round tangent to the original end and both sides.
+On a bar with parallel sides, the radius is half the distance between the sides.
+
+In SolidCraft, choose **Full round** in Fillet or use `solid.fillet` with `type: full_round`.
+The three face picks are a side, the end to round and the opposite side, in that order.
 
 ### gather radius
 
@@ -660,7 +670,8 @@ Each edit gives the entry a new revision. A library folder holds one file per en
 name is only a label.
 
 - **In SolidCraft:** `solidcraft_io::library::Listed` and the catalog's `Entry` (`id`, `revision`,
-  `provenance`, `definition`); the `materials/` and `appearances/` folders of a library folder.
+  `provenance`, `definition`); the `materials/` and `appearances/` folders of a library folder, where a
+  material can also be a card file (`id`, `look`, `card`).
 - **Don't use:** item, record, preset (a starter appearance's own word).
 - **Elsewhere:** library material, library appearance, asset.
 - **For translators:** one thing kept in a library; not a line of a list or a table.
@@ -810,7 +821,8 @@ A card is checked when it is read and never changes the density used for mass. S
 *value basis*, a direction and a test method to each value, and more kinds of value. Schema 3
 adds the design values of wrought metal: grain directions across the rolling direction,
 compressive yield and bearing strength, compression and shear modulus, and the product form and thickness
-range a value holds for.
+range a value holds for. Schema 4 adds the diameter, cross-section area and temperature ranges and the
+place in a casting a value holds for, and reduction of area.
 
 - **In SolidCraft:** `solidcraft_doc::physical_material::MaterialCard`; the `physical_card` key of
   `material.create`, `material.edit` and `user_materials`; `material.properties.validate`.
@@ -1355,7 +1367,10 @@ A point of a Form where more or fewer than four patches meet, or more than three
 boundary.
 
 - **In SolidCraft:** Check Form CAD (`form.prototype.validate`) sorts the fitted patches' seams by
-  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`).
+  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`). On a
+  T-spline Surface, an inner cage point where 3, or 5 and more, charts meet: `surface.tspline`
+  with `sides` makes one, `surface.tspline.net` lists them (`stars`), and the cage editor's Split
+  Round Star Point and Merge Round Star Point act on the rings round one.
 - **Don't use:** pole, singular point.
 - **Elsewhere:** extraordinary vertex, irregular vertex.
 - **For translators:** not a star shape or a rating star.
@@ -1587,6 +1602,8 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | the room a Combine cut leaves round its tools | offset (Combine) | the Combine dialog's Offset, `ui.combine_offset` |
 | | the room between a tab and its slot, on each side | clearance (joint) | the Tab and Slot dialog's Clearance row, `ui.tab_slot.clearance` |
 | | the radial room a modelled thread's profile is moved by, so printed parts fit | clearance (thread) | the Thread dialog's Clearance row, `ui.thread_clearance` |
+| Finish | end a mode or a sketch | finish | the green check mark of Assemble and Annotate mode, `Finish` |
+| | how a surface is treated: brushed, powder coated | surface finish | Design Properties, the bill of materials, `ui.design_properties.finish` |
 | Fit | fit the view to the model | fit (view) | the view's Fit action, `ui.fit` |
 | | how much room a clearance hole leaves around the bolt | clearance fit | the Hole dialog's Fit, `ui.clearance_fit` |
 | Flat | a hole's flat bottom | flat bottom | the Hole dialog's tip |

@@ -1,7 +1,7 @@
 //! The straight runs of a closed loop and the corners where two of them meet, a loop that is one
-//! whole circle, and where two parallel lines face each other: the plain 2D maths a flat pattern's
-//! own lines and points are named and measured by (a drawing dimension on a flat pattern view,
-//! SolidCraft #19754).
+//! whole circle, where two parallel lines face each other, and the stretches straight edges share:
+//! the plain 2D maths a flat pattern's own lines and points are named and measured by (a drawing
+//! dimension on a flat pattern view, SolidCraft #19754).
 //!
 //! | Function | What it gives |
 //! |---|---|
@@ -12,8 +12,11 @@
 //! | [`foot`] | the foot of a point on a line |
 //! | [`facing`] | a point on one of two parallel lines where they overlap, and its foot on the other |
 //! | [`circle_marks`] | a whole circle's start, middle and end |
+//! | [`band_beside`] | the rectangle between a stretch of a line and the same stretch moved to one side |
+//! | [`shared_sides`] | the stretches of one set of straight edges that another shares across a direction |
+//! | [`join_stretches`] | stretches on one line that overlap or meet, made one |
 
-use cad_values::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::profile::{Loop2Geom, Seg2Geom};
 use crate::vec_geom::Vec2Geom;
@@ -211,6 +214,86 @@ pub fn circle_marks(center: Vec2, radius: f64) -> [Vec2; 3] {
     [arc.start(), arc.mid(), arc.end()]
 }
 
+/// The rectangle between the stretch `along` (from, to) of the line that starts at `start` and runs
+/// the unit direction `way`, and the same stretch moved by `aside`: its outer loop anticlockwise.
+#[must_use]
+pub fn band_beside(start: Vec2, way: Vec2, along: (f64, f64), aside: Vec2) -> Region2 {
+    let (from, to) = (start + way * along.0, start + way * along.1);
+    Region2 {
+        outer: Loop2::polygon(&[from, to, to + aside, from + aside]).ccw(),
+        holes: Vec::new(),
+    }
+}
+
+/// The stretches of the edges `mine` that the edges `others` share, of those of `mine` that run
+/// across the unit direction `e` (the cosine between them under `square`), each as its two ends.
+/// Two edges share what of them lies on one line, within `on_line`, when that is longer than
+/// `on_line`.
+#[must_use]
+pub fn shared_sides(
+    mine: &[(Vec2, Vec2)],
+    others: &[(Vec2, Vec2)],
+    e: Vec2,
+    on_line: f64,
+    square: f64,
+) -> Vec<[Vec2; 2]> {
+    let mut out = Vec::new();
+    for &(p, q) in mine {
+        let Some(d) = (q - p).normalized() else {
+            continue;
+        };
+        if d.dot(e).abs() >= square {
+            continue;
+        }
+        for &(u, v) in others {
+            if d.cross(u - p).abs() > on_line || d.cross(v - p).abs() > on_line {
+                continue;
+            }
+            let (s, t) = ((u - p).dot(d), (v - p).dot(d));
+            let (from, to) = (s.min(t).max(0.0), s.max(t).min(p.dist(q)));
+            if to - from > on_line {
+                out.push([p + d * from, p + d * to]);
+            }
+        }
+    }
+    out
+}
+
+/// `stretches` with those that lie on one line (within `on_line`) and overlap or meet end to end
+/// made one.
+#[must_use]
+pub fn join_stretches(mut stretches: Vec<[Vec2; 2]>, on_line: f64) -> Vec<[Vec2; 2]> {
+    let join = |[p, q]: [Vec2; 2], [u, v]: [Vec2; 2]| -> Option<[Vec2; 2]> {
+        let d = (q - p).normalized()?;
+        if d.cross(u - p).abs() > on_line || d.cross(v - p).abs() > on_line {
+            return None;
+        }
+        let (len, s, t) = (p.dist(q), (u - p).dot(d), (v - p).dot(d));
+        if s.max(t) < -on_line || s.min(t) > len + on_line {
+            return None;
+        }
+        Some([p + d * s.min(t).min(0.0), p + d * s.max(t).max(len)])
+    };
+    let mut out = Vec::new();
+    while let Some(mut stretch) = stretches.pop() {
+        loop {
+            let before = stretches.len();
+            stretches.retain(|&other| match join(stretch, other) {
+                Some(longer) => {
+                    stretch = longer;
+                    false
+                }
+                None => true,
+            });
+            if stretches.len() == before {
+                break;
+            }
+        }
+        out.push(stretch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +473,64 @@ mod tests {
             "{start:?} {end:?}"
         );
         assert!(mid.dist(Vec2::new(25.0, 40.0)) < 1e-12, "{mid:?}");
+    }
+
+    /// The stretch 2..5 of a line up from (1, 0), moved 4 to either side: 3 x 4 = 12, anticlockwise
+    /// whichever side it lies on.
+    #[test]
+    fn a_band_beside_a_line_is_the_rectangle_on_that_side() {
+        let band = |aside: f64| {
+            band_beside(
+                Vec2::new(1.0, 0.0),
+                Vec2::new(0.0, 1.0),
+                (2.0, 5.0),
+                Vec2::new(aside, 0.0),
+            )
+        };
+        for (aside, inside) in [(4.0, Vec2::new(3.0, 3.0)), (-4.0, Vec2::new(-1.0, 3.0))] {
+            let r = band(aside);
+            assert!((r.outer.signed_area() - 12.0).abs() < 1e-12, "{aside}");
+            assert!(r.outer.contains(inside), "{aside}");
+        }
+    }
+
+    /// Of an edge up x = 0 and one along x, only the first runs across +x: another on its line
+    /// from y 4 to 20 shares it from 4 to its end at 10. One off the line, or only touching its
+    /// end, shares nothing.
+    #[test]
+    fn edges_across_a_direction_share_what_lies_on_one_line() {
+        let p = Vec2::new;
+        let mine = [(p(0.0, 0.0), p(0.0, 10.0)), (p(0.0, 0.0), p(10.0, 0.0))];
+        let shared = |others: &[(Vec2, Vec2)]| shared_sides(&mine, others, p(1.0, 0.0), 1e-7, 0.1);
+        assert_eq!(
+            shared(&[(p(0.0, 20.0), p(0.0, 4.0)), (p(0.0, 0.0), p(10.0, 0.0))]),
+            [[p(0.0, 4.0), p(0.0, 10.0)]]
+        );
+        assert!(shared(&[(p(1.0, 0.0), p(1.0, 10.0)), (p(0.0, 10.0), p(0.0, 12.0))]).is_empty());
+    }
+
+    /// Stretches of the x axis that overlap or meet end to end are one; one past a gap, and one
+    /// on a parallel line, stay apart.
+    #[test]
+    fn stretches_on_one_line_that_meet_are_one() {
+        let p = Vec2::new;
+        let line = |a: f64, b: f64, y: f64| [p(a, y), p(b, y)];
+        assert_eq!(
+            join_stretches(
+                vec![
+                    line(8.0, 9.0, 0.0),
+                    line(2.0, 5.0, 0.0),
+                    line(0.0, 1.0, 1.0),
+                    line(0.0, 2.0, 0.0),
+                    line(4.0, 6.0, 0.0),
+                ],
+                1e-7
+            ),
+            [
+                line(0.0, 6.0, 0.0),
+                line(0.0, 1.0, 1.0),
+                line(8.0, 9.0, 0.0)
+            ]
+        );
     }
 }

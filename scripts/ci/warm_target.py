@@ -105,9 +105,13 @@ def prepare(target, writer):
     now = index_entries(git("ls-files", "-s", "-z"))
     t = time.time()
     seen = read_times(target)
+    # A disk with any of these files was saved by main, so its dependencies can still be used.
+    saved = any(os.path.exists(os.path.join(target, name)) for name in (TIMES, *LEGACY))
+    if writer and os.path.exists(os.path.join(target, TIMES)):
+        # This run builds whether or not it gets to record its times. With the last record still there,
+        # what it builds could later pass for the content recorded before.
+        os.unlink(os.path.join(target, TIMES))
     if seen is None:
-        # A disk with any of these files was saved by main, so its dependencies can still be used.
-        saved = any(os.path.exists(os.path.join(target, name)) for name in (TIMES, *LEGACY))
         print(f"warm-target: no {TIMES} to trust in {target}: the workspace crates build from scratch")
         if writer:
             write_times(target, {p: [e, t] for p, e in now.items()}, {})
@@ -149,6 +153,11 @@ def prepare(target, writer):
     output(True)
 
 
+def possible(at):
+    """Whether `at` is a time a run can have recorded (before the year 2242, so a file can carry it)."""
+    return isinstance(at, (int, float)) and 0 < at < 1 << 33
+
+
 def read_times(target):
     """What .warm-times holds, or None when it is missing, damaged or not the disk's last word.
 
@@ -160,8 +169,8 @@ def read_times(target):
     try:
         with open(os.path.join(target, TIMES), encoding="utf-8") as f:
             seen = json.load(f)
-        ok = all(isinstance(entry, str) and isinstance(at, (int, float)) for entry, at in seen["files"].values())
-        ok = ok and all(isinstance(at, (int, float)) for at in seen["dirs"].values())
+        ok = all(isinstance(entry, str) and possible(at) for entry, at in seen["files"].values())
+        ok = ok and all(possible(at) for at in seen["dirs"].values())
     except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
         return None
     return seen if ok else None

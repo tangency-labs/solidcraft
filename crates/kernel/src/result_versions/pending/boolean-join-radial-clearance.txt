@@ -1,1 +1,0 @@
-boolean: Extrude Join leaves a separate body alone when the tool clears its through bore by more than the contact tolerance.

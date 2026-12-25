@@ -57,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          restored: features whose earlier result for the same inputs was reused (e.g. a value set back), warnings?: [{feature, warning}] (the \
          features whose warning the change gave, changed or ended: the warning now, null when it ended), switched?: [{feature, name, suppressed}] \
          (the configuration rules that switch a feature's suppression and read a parameter whose value changed run in their order, as on \
-         activation; driven parameters and restrictions wait for a configuration edit or activation)",
+         activation; driven parameters and restrictions wait for a configuration edit or activation), mate_warnings?: [one line for each assembly joint that held before and no longer does after the value changed: its name, the occurrences it joins and how far off it is, in the design's length unit; the change is kept; left out when every joint holds]",
     ),
     CommandSpec::new("parameters.list", "List Parameters", crate::checked!("parameters.list", list))
         .icon("list")
@@ -158,7 +158,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&IMPORT_CONTRACT)
         .output(output_schema_for::<ParamImportResult>)
-        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing"),
+        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing → imported, errors, mate_warnings?: [one line for each assembly joint that held before and no longer does after the import: its name, the occurrences it joins and how far off it is, in the design's length unit; the import is kept; left out when every joint holds]"),
     CommandSpec::new("expr.evaluate", "Evaluate Expression", crate::checked!("expr.evaluate", evaluate))
         .icon("params")
         .noundo()
@@ -278,8 +278,11 @@ fn pending_joint_base_users(s: &Session, name: &str) -> Vec<solidcraft_doc::Para
 fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
     let mut users = pending_move_users(s, name);
     users.extend(pending_joint_base_users(s, name));
-    if !users.is_empty() {
-        let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+    let mut list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+    if s.forms_prototype.as_ref().is_some_and(|form| form.driven_uses(name)) {
+        list.push("the open Edit Face".into());
+    }
+    if !list.is_empty() {
         return Err(bad(cmd, format!("`{name}` is used by {}", list.join(", "))));
     }
     Ok(())
@@ -314,20 +317,28 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
             }
         }
     }
+    if let Some(form) = s.forms_prototype.as_deref_mut() {
+        n += form.rename_driven(lookup)?;
+    }
     Ok(n)
 }
 
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
+    let issues_before = s.joint_issues().clone();
     if let Some(changes) = p.get("changes") {
-        return change_many(s, changes, &solved);
+        return change_many(s, changes, &solved, &issues_before);
     }
     if let Some(n) = str_(p, "delete") {
         check_pending_move_delete(s, n.trim(), cmd)?;
         s.doc_mut().remove_param(n.trim())?;
         s.settle_value_edit(&solved)?;
-        return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new() });
+        let mate_warnings = broken_mates(s, &issues_before);
+        return reply(
+            cmd,
+            ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new(), mate_warnings },
+        );
     }
     let mut name = param_name(cmd, p)?.to_string();
     let warned = WarnedFeature::before(&s.model.results);
@@ -350,6 +361,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(cmd, "`expression` must be a number or text"));
     };
+    if let Some(e) = e.as_deref().filter(|_| !is_text(s, &name, str_(p, "unit"))) {
+        crate::cmd::features::typed(e).map_err(|why| bad(cmd, why.to_string()))?;
+    }
     // `name = expression` names the value being changed (#4071): the parameter (a dimension's
     // `d7`, a feature input's) is renamed, references following, and takes the expression. A
     // text parameter's text is only text.
@@ -432,7 +446,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         name,
         expression: e,
     };
-    reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new() })
+    let mate_warnings = broken_mates(s, &issues_before);
+    reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), mate_warnings })
 }
 
 /// A negative value on a sided distance dimension flips the free side to the opposite side of its
@@ -627,7 +642,7 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
 
 /// `parameters.change {changes}`: several existing parameters set at once, so a design is
 /// rebuilt once for all of them instead of once per parameter.
-fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -> Result<Value> {
+fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, issues_before: &crate::JointIssues) -> Result<Value> {
     let cmd = "parameters.change";
     let Some(map) = changes.as_object() else { return Err(bad(cmd, "`changes` must be an object of name: expression")) };
     if map.is_empty() {
@@ -639,6 +654,9 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
         // Renaming is one parameter at a time (#4071).
         if let Some((new, _)) = expr::definition(&e).filter(|_| !is_text(s, name.trim(), None)) {
             return Err(bad(cmd, format!("`changes.{name}`: `{new} = …` would rename `{name}`; change it on its own to rename it")));
+        }
+        if !is_text(s, name.trim(), None) {
+            crate::cmd::features::typed(&e).map_err(|why| bad(cmd, format!("`changes.{name}`: {why}")))?;
         }
         list.push((name.trim().to_string(), e));
     }
@@ -667,7 +685,41 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
         warnings,
         switched,
     };
-    reply(cmd, ParamChanged { body, param_warnings: Vec::new() })
+    let mate_warnings = broken_mates(s, issues_before);
+    reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings })
+}
+
+/// A line for each joint that held before the value edit and does not now: one the solve now
+/// leaves out in error or finds in conflict, that was in neither list before. The edit is kept
+/// (it is what was asked for); the line names the joint, the occurrences it joins and why it
+/// does not hold, a conflict's gap in the design's length unit. Nothing for a joint that still
+/// holds, or that was already broken, for whatever reason.
+fn broken_mates(s: &Session, before: &crate::JointIssues) -> Vec<String> {
+    let name_of = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
+    let now = s.joint_issues();
+    let errors = now.errors.iter().map(|issue| (issue, "error"));
+    let conflicts = now.conflicts.iter().map(|issue| (issue, "conflict"));
+    let mut out = Vec::new();
+    for ((id, why), kind) in errors.chain(conflicts) {
+        if before.errors.contains_key(id) || before.conflicts.contains_key(id) {
+            continue;
+        }
+        let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == *id) else { continue };
+        let between = format!("{} and {}", name_of(joint.a.occurrence), name_of(joint.b.occurrence));
+        out.push(format!(
+            "Mate {} (between {between}) no longer holds: {}. The change was kept; joint.list shows the {kind}",
+            joint.name,
+            gap_in_design_unit(why, &s.doc.units)
+        ));
+    }
+    out
+}
+
+/// A conflict's "off by 6.0000 mm and 0.000° from ..." with its length in the design's unit.
+fn gap_in_design_unit(why: &str, units: &str) -> String {
+    let Some((mm, rest)) = why.strip_prefix("off by ").and_then(|r| r.split_once(" mm")) else { return why.to_string() };
+    let Ok(mm) = mm.trim().parse::<f64>() else { return why.to_string() };
+    format!("off by {}{rest}", solidcraft_doc::display_units::format_length(mm, units, 4))
 }
 
 /// The configuration rules that switch a feature's suppression and read a parameter this edit
@@ -727,7 +779,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn group_input<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
-    serde_json::from_value(p.clone()).map_err(|why| bad(cmd, why.to_string()))
+    crate::schema::read(cmd, p)
 }
 
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
@@ -777,6 +829,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.add";
     let name = param_name(cmd, p)?.to_string();
     let e = expr_arg(p, "expression").or_else(|| expr_arg(p, "value")).ok_or_else(|| bad(cmd, "`expression` must be a number or text"))?;
+    if !str_(p, "unit").is_some_and(solidcraft_doc::text_params::is_text_unit) {
+        crate::cmd::features::typed(&e).map_err(|why| bad(cmd, why.to_string()))?;
+    }
     let solved = s.solved_sketches();
     s.doc_mut().add_user_param(&name, &e, str_(p, "unit"), str_(p, "comment"))?;
     s.settle_value_edit(&solved)?;
@@ -1025,9 +1080,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
     let solved = s.solved_sketches();
+    let issues_before = s.joint_issues().clone();
     let names = s.doc_mut().import_params(&text)?;
     s.settle_value_edit(&solved)?;
-    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new() })
+    let mate_warnings = broken_mates(s, &issues_before);
+    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1072,7 +1129,7 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let defaults = expr::Defaults::for_unit(unit.unwrap_or(""), doc_len);
     let refs = expr::references(&e);
     let lookup = |n: &str| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")));
-    let r = expr::eval_with_defaults(&e, &lookup, defaults).and_then(|v| match kind {
+    let r = crate::cmd::features::typed(&e).and_then(|()| expr::eval_with_defaults(&e, &lookup, defaults)).and_then(|v| match kind {
         Some(k) => v.to_kind_in(k, defaults).map(|x| (x, k)),
         None => v.kind().map(|k| (v.v, k)).ok_or_else(|| solidcraft_doc::DocError::Expr(format!("the result is {}", v.describe()))),
     });
