@@ -5849,6 +5849,22 @@ fn a_joint_origin_a_few_points_inside_a_face_is_the_face() {
     assert!(matches!(inside.as_slice(), [Sel::Face { body, .. }] if body == "Body1"), "inside the face: {inside:?}");
 }
 
+/// #39869: where no face can be meant, a joint origin takes an edge from past `JOINT_EDGE_REACH`, as
+/// other inputs do: inside a face with Faces unchecked, and on the empty side of an outline edge.
+#[test]
+fn a_joint_origin_takes_an_edge_from_the_normal_reach_where_no_face_can_be_meant() {
+    for (what, edge, dy, off) in [("Faces unchecked", [15, 0, 10], 4.5, vec!["faces".to_string()]), ("empty space", [5, 20, 10], -4.5, vec![])] {
+        let mut h = joint_picking_component_1();
+        h.app.ui.pick_off = off;
+        let at = h.call("ui.at", json!({ "world": edge }))["result"].clone();
+        let p = json!([at[0].as_f64().unwrap(), at[1].as_f64().unwrap() + dy]);
+        h.step(&json!({ "move": p })).unwrap();
+        h.step(&json!({ "click": p })).unwrap();
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        assert!(matches!(picked.as_slice(), [Sel::Edge { .. } | Sel::Vertex { .. }]), "{what}: {picked:?}");
+    }
+}
+
 #[test]
 fn secondary_alignment_review_primary_hover_uses_the_displayed_pose_once() {
     let mut app = round_plates();
