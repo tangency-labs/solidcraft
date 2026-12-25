@@ -83,6 +83,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-route", Class::Layer(1)),
     ("feature-shaft-spline", Class::Layer(1)),
     ("feature-mesh-fit", Class::Layer(1)),
+    // tolerance analysis on plain numbers: no kernel, no document
+    ("feature-tolerance", Class::Layer(1)),
     ("feature-plastic", Class::Layer(1)),
     // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
     ("feature-weld", Class::Layer(1)),
