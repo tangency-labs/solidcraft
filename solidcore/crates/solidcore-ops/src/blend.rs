@@ -9392,6 +9392,17 @@ pub struct CarriedFace {
 }
 
 impl CarriedFace {
+    /// This face, found for a round of radius `distance` ([`carried_faces`]), as the one for a
+    /// chamfer that takes `distance` along both faces: only its [`contact`](Self::contact) differs
+    /// (the kernel's [`solidcore::blend::carried_face::chamfer_contact`]).
+    #[must_use]
+    pub fn for_chamfer(self, distance: f64) -> Self {
+        CarriedFace {
+            contact: solidcore::blend::carried_face::chamfer_contact(self.contact, distance),
+            ..self
+        }
+    }
+
     /// The outline of the region past the edge's line on the other face's side of it, in
     /// (`along`, `across`) from `origin` (the kernel's
     /// [`solidcore::blend::carried_face::past_edge_outline`]): between the slab's two ends,
