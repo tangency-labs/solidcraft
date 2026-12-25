@@ -4500,6 +4500,19 @@ impl Session {
         }
     }
 
+    /// [`Session::hold_sheet_sketches`] for a command that edits the design and leaves the
+    /// evaluation to its end, as a dimension or a drag in a sketch does: its change is committed
+    /// by then. Finish Sketch, which evaluates what stands on the sketch, is no edit itself.
+    fn hold_sheet_sketches_for_edit(&mut self) {
+        if self.editing {
+            let token_current = self.design_token_is_current();
+            self.hold_sheet_sketches();
+            if token_current {
+                self.follow_design_token();
+            }
+        }
+    }
+
     /// [`Session::refresh`] of the design exactly as it is, as undo and redo bring it back.
     fn refresh_as_designed(&mut self) {
         self.sketch_finish_pending = false;
@@ -5082,6 +5095,7 @@ impl Session {
             if visibility_restored {
                 self.refresh_as_designed();
             } else {
+                self.hold_sheet_sketches_for_edit();
                 self.refresh();
             }
         }
@@ -6867,6 +6881,7 @@ impl Session {
                     match live_edit {
                         Some(edit) => {
                             let sketch = edit.sketch;
+                            self.hold_sheet_sketches_for_edit();
                             self.refresh_live(edit);
                             self.live_links = Some((sketch, self.doc.clone(), self.revision));
                         }
@@ -6881,6 +6896,7 @@ impl Session {
                         // The next command that reads the model evaluates the design, as after
                         // a finished sketch.
                         None if leaves_evaluation => {
+                            self.hold_sheet_sketches_for_edit();
                             self.sketch_finish_pending = true;
                             self.revision += 1;
                         }

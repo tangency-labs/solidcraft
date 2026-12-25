@@ -3604,29 +3604,41 @@ fn a_flange_sketch_saved_by_0_71_0_is_saved_as_it_was_until_the_design_is_edited
     let edit = ("sketch.edit", json!({"sketch": "P"}));
     let finish = ("sketch.finish", json!({}));
     let suppress = |on: bool| ("timeline.suppress", json!({"feature": "K", "suppressed": on}));
+    let free = ("sketch.delete", json!({"entities": ["k6"]}));
+    let longer = ("sketch.dimension", json!({"entities": ["l1"], "value": 120}));
+    let block = ("solid.box", json!({"corner": [200, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}));
+    let undo = ("edit.undo", json!({}));
+    let drag = |live: bool| ("sketch.drag", json!({"entity": "l2", "from": [100, 30], "to": [120, 30], "live": live}));
     let ways = [
-        (
-            "a dimension in the plate's sketch",
-            vec![
-                edit.clone(),
-                ("sketch.delete", json!({"entities": ["k6"]})),
-                ("sketch.dimension", json!({"entities": ["l1"], "value": 120})),
-                finish.clone(),
-            ],
-        ),
+        ("a dimension in the plate's sketch", vec![edit.clone(), free.clone(), longer.clone(), finish.clone()]),
+        ("a side dragged in the plate's sketch", vec![edit.clone(), free.clone(), drag(false), finish.clone()]),
+        ("a side dragged live in the plate's sketch", vec![edit.clone(), free.clone(), drag(true), finish.clone()]),
+        // The box finishes the sketch and leaves its steps in the history one by one.
+        ("another edit that finishes the sketch, undone", vec![edit.clone(), free, longer, block.clone(), undo]),
         ("the length in the plate's sketch", vec![edit, length(120.0), finish]),
         ("rolled back", vec![("timeline.rollback", json!({"feature": "P"})), length(120.0), ("timeline.roll_to_end", json!({}))]),
         ("suppressed", vec![suppress(true), length(120.0), suppress(false)]),
     ];
     for (what, steps) in ways {
         let mut s = open();
+        let drawn = sketch_plane(&s, "K").origin;
         for (command, params) in &steps {
             run(&mut s, command, params.clone());
         }
-        assert!((sketch_plane(&s, "K").origin.x - 120.0).abs() < 1e-6, "{what}: {:?}", sketch_plane(&s, "K"));
-        run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}));
-        assert_hole_in_end_flange(&s, 120.0);
+        // At the end of the plate, as far down the flange as before, and the hole through it.
+        let held = |s: &Session, when: &str| {
+            let at = sketch_plane(s, "K").origin;
+            assert!((at.x - 120.0).abs() < 1e-3 && (at.z - drawn.z).abs() < 1e-6, "{what}, {when}: {at:?}, drawn at {drawn:?}");
+            assert_hole_in_end_flange(s, at.x);
+        };
+        held(&s, "at once");
         assert!(saved_hold(&saved(&mut s), "K").is_some(), "{what}");
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": copy}));
+        for (s, when) in [(&mut s, "after one more edit"), (&mut again, "saved, opened and edited")] {
+            run(s, block.0, block.1.clone());
+            held(s, when);
+        }
     }
 }
 
