@@ -611,6 +611,12 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 _ => {}
             }
+            // A value given here, not one copied from a saved row.
+            if let Some(Column::Param(name)) = s.doc.configs.columns.get(col)
+                && s.doc.text_param(name).is_none()
+            {
+                crate::cmd::features::typed(&text).map_err(|why| bad(cmd, format!("`{k}`: {why}")))?;
+            }
             if let Some(cell) = cells.get_mut(col) {
                 *cell = text;
             }

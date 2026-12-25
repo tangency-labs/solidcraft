@@ -118,6 +118,27 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     out
 }
 
+/// What `f` makes of the first of `items` it makes anything of, as `items.iter().find_map(f)`
+/// answers: for items that are each a whole piece of kernel work sharing nothing. They are made
+/// beside each other ([`map_on_threads`]), and one that is made stops those after it, never one
+/// before. In turn where the kernel counts its work ([`solidcraft_smlib::stop::within_polls`]),
+/// so that the count stays the same.
+pub(crate) fn first_beside<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Option<R> + Sync) -> Option<R> {
+    use solidcraft_smlib::stop::{Stop, token};
+    if token().is_some_and(|t| t.counts_polls()) {
+        return items.iter().find_map(f);
+    }
+    let tries: Vec<(usize, &T, Stop)> = items.iter().enumerate().map(|(i, item)| (i, item, Stop::new())).collect();
+    let made = map_on_threads(&tries, tries.len(), |(i, item, stop)| {
+        let made = if stop.is_stopped() { None } else { stop.within(|| f(item)) };
+        if made.is_some() {
+            tries.iter().skip(i + 1).for_each(|(_, _, later)| later.stop());
+        }
+        made
+    });
+    made.into_iter().flatten().flatten().next()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

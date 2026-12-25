@@ -108,7 +108,7 @@ pub fn work_area(window: &dyn HasWindowHandle) -> Option<(i32, i32, i32, i32)> {
 const ICON_RESOURCE: usize = 1;
 
 /// Give the main window's class the exe's icon, big and small. Call it before the window is
-/// shown (eframe's app creator).
+/// shown (the app's creator).
 ///
 /// The taskbar asks a window for its icon when the window appears. eframe sets the window's
 /// icon before that, while the window is still hidden, and then shows the window at the end of
@@ -166,7 +166,7 @@ pub fn register(ctx: &egui::Context) {
 }
 
 /// Answer the main window's hit test and DPI-size questions from now on. Call it on the thread
-/// that created the window (eframe's app creator), so the resize border is there from the first
+/// that created the window (the app's creator), so the resize border is there from the first
 /// message. `false` if it isn't a Win32 window, or the procedure could not be put in place.
 pub fn install(window: &dyn HasWindowHandle) -> bool {
     let Ok(handle) = window.window_handle() else { return false };
