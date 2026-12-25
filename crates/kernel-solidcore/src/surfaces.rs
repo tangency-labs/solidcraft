@@ -16,7 +16,6 @@
 //! offset face carries the tag of the face it was made from through SMLib.
 
 use cad_geom::det::DetMath;
-use cad_geom::vector::box_distance_lower_bound;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -696,7 +695,7 @@ pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<
         // the closest point is solved only for the few edges near `p`.
         let mut held = solidcraft_geom::Aabb3::EMPTY;
         if crate::body::edge_curve_bounds(e.parameters(), e.interval, &mut held).is_some()
-            && box_distance_lower_bound(held.min.into(), held.max.into(), p.into(), on) > best.map_or(reach, |(bd, ..)| bd.min(reach) + on)
+            && held.distance_to(p) > best.map_or(reach, |(bd, ..)| bd.min(reach)) + on
         {
             continue;
         }
