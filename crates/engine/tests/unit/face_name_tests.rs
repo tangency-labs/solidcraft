@@ -697,6 +697,10 @@ fn a_blends_name_of_another_bodys_edge_is_made_anew_when_its_point_is_sent_again
     assert_ne!(real, wrong);
     if let Some(f) = s.doc_mut().feature_mut(id) {
         (f.edge_names, f.edge_refs) = wrong;
+        // Those builds saved no body for the blend either.
+        if let solidcraft_doc::FeatureKind::Fillet { body, .. } = &mut f.kind {
+            *body = None;
+        }
     }
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [pick]}}));
     assert_eq!(meta(&s, id), real);
