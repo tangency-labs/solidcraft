@@ -6790,7 +6790,8 @@ impl Document {
         let Ok((spots, dir, _)) = hole_spots(self, &vals, st, f) else { return false };
         let Some(start) = spots.first() else { return false };
         let Ok(normals) = hole_start_normals(st, start.at, hole_drill_scope(f)) else { return false };
-        // 90 degrees from the outward normal runs along the face, more goes into it.
+        // 90 degrees from the outward normal runs along the face, more goes into it. The angle does
+        // not depend on the normal's length, and one of no length reads 0, which is neither.
         let from_normal: Vec<f64> = normals.iter().map(|n| kernel::angle_between_deg([n.x, n.y, n.z], [dir.x, dir.y, dir.z])).collect();
         from_normal.iter().any(|a| (a - 90.0).abs() <= tolerance_deg) && !from_normal.iter().any(|a| a - 90.0 > tolerance_deg)
     }
@@ -19030,7 +19031,9 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], mir
     if !mirror {
         return Ok(dir);
     }
-    let normals = hole_start_normals(st, p, scope)?;
+    // Every face at the spot that has a normal counts, whatever body it is on; a face with none
+    // (an apex, a pole) adds nothing and never refuses the hole.
+    let normals: Vec<Vec3> = hole_start_normals(st, p, scope)?.into_iter().filter_map(|n| n.normalized()).collect();
     if normals.is_empty() || normals.iter().any(|n| n.dot(dir) < -1e-9) {
         return Ok(dir);
     }
@@ -19040,7 +19043,7 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], mir
     })
 }
 
-/// The outward normals of the faces a hole starting at `p` starts on: those of its own bodies
+/// The outward normals (of any length) of the faces a hole starting at `p` starts on: those of its own bodies
 /// (`scope`, see [`hole_drill_scope`]) where one passes through `p`, else those of every body.
 /// Empty for a spot on no face.
 fn hole_start_normals(st: &ModelState, p: Vec3, scope: &[String]) -> Result<Vec<Vec3>> {
@@ -19057,9 +19060,7 @@ fn hole_start_normals(st: &ModelState, p: Vec3, scope: &[String]) -> Result<Vec<
             None => hole_faces_outward(st, p, tol, &[])?,
         }
     };
-    // Every face at the spot that has a normal counts, whatever body it is on; a face with none
-    // (an apex, a pole) adds nothing and never refuses the hole.
-    Ok(raw.unwrap_or_default().into_iter().filter_map(|n| n.normalized()).collect())
+    Ok(raw.unwrap_or_default())
 }
 
 /// The direction of a hole marked `mirror_outward` whose start `p` is in the air (a free
