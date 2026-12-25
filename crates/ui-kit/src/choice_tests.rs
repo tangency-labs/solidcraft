@@ -578,3 +578,20 @@ fn a_checkbox_grid_gives_up_columns_for_labels_that_do_not_fit() {
     assert_eq!(fits(&[50.0, 120.0, 60.0], 300.0, 1), 1, "a single column stays one");
     assert_eq!(fits(&[], 300.0, 2), 2, "no labels, no change");
 }
+
+/// #9083: segments as wide as their words become a dropdown when the words don't fit, instead of
+/// being cut off, and stay side by side when they do.
+#[test]
+fn proportional_segments_that_do_not_fit_become_a_dropdown() {
+    for (width, side_by_side) in [(120.0, false), (400.0, true)] {
+        let ctx = crate::test_support::context();
+        frame(&ctx, vec![], |ui| {
+            let bounds = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 120.0));
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            let mut selected = 0;
+            let config = Segments { proportional: true, targets: &["test:one", "test:two", "test:both"], ..Default::default() };
+            assert!(!segmented(&mut row, &mut selected, &["One Side", "Two Sides", "Symmetric"], config));
+            assert_eq!(solidcraft_ui_registry::rect_of("test:two").is_some(), side_by_side, "{width} points wide");
+        });
+    }
+}

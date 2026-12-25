@@ -7726,3 +7726,35 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     let second = scenario::rect_of("dialog:extent2").unwrap();
     assert_ne!(first, second);
 }
+
+/// #9083: Revolve and Coil cut off the choices themselves ("One …", "Two …", "Symm…"). Choices
+/// that don't fit side by side are a dropdown now, and the card widens for a dropdown's longest
+/// choice, so nothing the card shows is cut.
+#[test]
+fn revolve_coil_pattern_and_thread_cards_cut_off_no_choice() {
+    fn each(shape: &egui::Shape, f: &mut impl FnMut(&egui::epaint::TextShape)) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| each(shape, f)),
+            egui::Shape::Text(text) => f(text),
+            _ => {}
+        }
+    }
+    let mut h = fixture();
+    for command in ["solid.revolve", "solid.coil", "solid.pattern.rectangular", "solid.thread"] {
+        h.call("ui.start", json!({"command": command}));
+        h.frames_after_sketch_refresh(8);
+        let card = crate::scenario::rect_of("dialog:card").unwrap_or_else(|| panic!("{command}: its card is open"));
+        let mut cut = Vec::new();
+        for clipped in &h.shapes {
+            each(&clipped.shape, &mut |text| {
+                if card.contains(text.pos) && text.galley.rows.iter().any(|row| row.glyphs.iter().any(|glyph| glyph.chr == '…')) {
+                    cut.push(text.galley.text().to_string());
+                }
+            });
+        }
+        assert!(cut.is_empty(), "{command}: cut off: {cut:?}");
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.frames(4);
+    }
+}

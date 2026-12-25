@@ -3593,14 +3593,11 @@ fn docked_card<'a>(
     // settles a frame later and narrows again when the long choices go. All of it, not the
     // choices' part alone: a wider card has a wider basis for its label column and asks for less
     // label growth, and the choices' part then makes up the difference (#32575).
-    let grown_key = window_id.with(CARD_GROWN);
-    let grown = ctx.data(|d| d.get_temp::<f32>(grown_key)).unwrap_or(0.0);
-    let shortfall = ctx.data_mut(|d| d.remove_temp::<f32>(ui_kit::Panel::choice_shortfall_key(grow_key)));
     let room = (vp.width() - t.space_24 - t.form_card_width - label_grow).max(0.0);
-    let choice_grow = shortfall.map_or(0.0, |lacking| (grown + lacking - label_grow).clamp(0.0, t.form_card_width.min(room)));
+    let choice_grow = card_choice_growth(ctx, window_id, grow_key, label_grow, t.form_card_width.min(room));
     let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
     let width = (t.form_card_width + label_grow + choice_grow).min(max_width);
-    ctx.data_mut(|d| d.insert_temp(grown_key, width - t.form_card_width));
+    note_card_grown(ctx, window_id, width - t.form_card_width);
     let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
         .width(width)
         .grow_label(grow_key);
@@ -3610,9 +3607,23 @@ fn docked_card<'a>(
 /// Where a docked card keeps how much wider than a plain card it was last drawn.
 const CARD_GROWN: &str = "card_grown";
 
+/// How much the docked card `card` widens this pass, past `label_grow`, for its dropdowns to show
+/// their longest choice in full: `most` at most. `grow_key` is the card's
+/// [`ui_kit::Panel::grow_label`]. The caller tells [`note_card_grown`] the width it then gives.
+pub(crate) fn card_choice_growth(ctx: &egui::Context, card: egui::Id, grow_key: egui::Id, label_grow: f32, most: f32) -> f32 {
+    let grown = ctx.data(|d| d.get_temp::<f32>(card.with(CARD_GROWN))).unwrap_or(0.0);
+    let shortfall = ctx.data_mut(|d| d.remove_temp::<f32>(ui_kit::Panel::choice_shortfall_key(grow_key)));
+    shortfall.map_or(0.0, |lacking| (grown + lacking - label_grow).clamp(0.0, most.max(0.0)))
+}
+
+/// Keep how much wider than a plain card the docked card `card` is drawn this pass.
+pub(crate) fn note_card_grown(ctx: &egui::Context, card: egui::Id, grown: f32) {
+    ctx.data_mut(|d| d.insert_temp(card.with(CARD_GROWN), grown));
+}
+
 /// After a docked card is drawn: ask for another frame while its width still changes from frame
 /// to frame. Only the pass that is shown counts: one that egui draws again can have another width.
-fn settle_docked_card(ctx: &egui::Context, window_id: egui::Id) {
+pub(crate) fn settle_docked_card(ctx: &egui::Context, window_id: egui::Id) {
     if ctx.will_discard() {
         return;
     }

@@ -213,49 +213,52 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before = (draft.angle_degrees, draft.axis);
     let count = draft.saved(app).map_or(0, |saved| saved.bands.len());
     let (clear, finish) = super::inset(ui, |ui| {
-        let angle = ui_kit::row(ui, tr!("ui.drawing_break.angle"), |ui| {
-            ui_kit::slider_preserving(
-                ui,
-                &mut draft.angle_degrees,
-                -180.0..=180.0,
-                ui_kit::Slider {
-                    step: Some(1.0),
-                    format: |value| format!("{}°", egui::emath::format_with_decimals_in_range(value, 0..=6)),
-                    ..Default::default()
-                },
-            )
-        });
-        crate::scenario::publish_rect("drawing:break:angle", angle.rect);
-        let mut axis = if same_shortening_axis(draft.axis, [1.0, 0.0]) {
-            0
-        } else if same_shortening_axis(draft.axis, [0.0, 1.0]) {
-            1
-        } else {
-            2
-        };
-        let old_axis = axis;
-        let mut labels = vec![tr!("ui.drawing_break.horizontal"), tr!("ui.drawing_break.vertical")];
-        if axis == 2 {
-            labels.push(tr!("ui.drawing_break.custom"));
-        }
-        ui_kit::choice_row(ui, tr!("ui.drawing_break.axis"), "drawing:break:axis", &mut axis, &labels);
-        if axis != old_axis
-            && let Some(chosen) = [[1.0, 0.0], [0.0, 1.0]].get(axis)
-        {
-            draft.axis = *chosen;
-        }
-        ui_kit::row(ui, tr!("ui.drawing_break.gap"), |ui| {
-            let gap = ui_kit::slider_preserving(
-                ui,
-                &mut draft.gap_mm,
-                0.5..=20.0,
-                ui_kit::Slider {
-                    step: Some(0.5),
-                    format: |value| format!("{} mm", egui::emath::format_with_decimals_in_range(value, 1..=6)),
-                    ..Default::default()
-                },
-            );
-            crate::scenario::publish_rect("drawing:break:gap", gap.rect);
+        // Not as wide as the angle's label, which would leave the sliders no room.
+        ui_kit::fitted_form(ui, &[tr!("ui.drawing_break.axis")], |ui| {
+            let angle = ui_kit::row(ui, tr!("ui.drawing_break.angle"), |ui| {
+                ui_kit::slider_preserving(
+                    ui,
+                    &mut draft.angle_degrees,
+                    -180.0..=180.0,
+                    ui_kit::Slider {
+                        step: Some(1.0),
+                        format: |value| format!("{}°", egui::emath::format_with_decimals_in_range(value, 0..=6)),
+                        ..Default::default()
+                    },
+                )
+            });
+            crate::scenario::publish_rect("drawing:break:angle", angle.rect);
+            let mut axis = if same_shortening_axis(draft.axis, [1.0, 0.0]) {
+                0
+            } else if same_shortening_axis(draft.axis, [0.0, 1.0]) {
+                1
+            } else {
+                2
+            };
+            let old_axis = axis;
+            let mut labels = vec![tr!("ui.drawing_break.horizontal"), tr!("ui.drawing_break.vertical")];
+            if axis == 2 {
+                labels.push(tr!("ui.drawing_break.custom"));
+            }
+            ui_kit::choice_row(ui, tr!("ui.drawing_break.axis"), "drawing:break:axis", &mut axis, &labels);
+            if axis != old_axis
+                && let Some(chosen) = [[1.0, 0.0], [0.0, 1.0]].get(axis)
+            {
+                draft.axis = *chosen;
+            }
+            ui_kit::row(ui, tr!("ui.drawing_break.gap"), |ui| {
+                let gap = ui_kit::slider_preserving(
+                    ui,
+                    &mut draft.gap_mm,
+                    0.5..=20.0,
+                    ui_kit::Slider {
+                        step: Some(0.5),
+                        format: |value| format!("{} mm", egui::emath::format_with_decimals_in_range(value, 1..=6)),
+                        ..Default::default()
+                    },
+                );
+                crate::scenario::publish_rect("drawing:break:gap", gap.rect);
+            });
         });
         let step = if draft.view.is_none() {
             tr!("ui.drawing_break.step_view")

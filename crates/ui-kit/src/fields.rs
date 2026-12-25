@@ -1717,6 +1717,25 @@ pub fn dropdown_picked(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&
     picked
 }
 
+/// The dropdown [`super::segmented`] shows when its words don't fit side by side. Like a segment,
+/// an option picked again counts, and option `n` answers to `targets[n]` too. Tokens: the dropdown's.
+pub(super) fn dropdown_in_place_of_segments(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], targets: &[&str]) -> bool {
+    let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
+    let row = label(ui).to_string();
+    let mut picked = false;
+    let trigger = dropdown_menu(ui, id, text, |ui| {
+        for (index, option) in options.iter().enumerate() {
+            let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
+            picked |= response.clicked();
+            for target in std::iter::once(format!("dialog:{row}:{option}")).chain(targets.get(index).map(|target| (*target).to_string())) {
+                solidcraft_ui_registry::publish_target(&target, response.rect);
+            }
+        }
+    });
+    note_choice_width(ui, &trigger, options.iter().copied(), 0.0);
+    picked
+}
+
 /// [`dropdown`] over a long list, its options under group headings, that opens with its current
 /// choice in the middle of its view, the options on either side of it shown ([`dropdown`] always
 /// opens at the top of its list). `headings` puts a heading over the option at its index; headings
@@ -1753,6 +1772,7 @@ pub fn dropdown_grouped(ui: &mut Ui, id: &str, selected: &mut usize, options: &[
         }
     });
     ui.ctx().data_mut(|d| d.insert_temp(was_open, open));
+    note_choice_width(ui, &trigger, options.iter().copied(), 0.0);
     trigger
 }
 
