@@ -283,3 +283,37 @@ fn a_tilted_part_turn_0_70_0_made_too_small_is_right_when_rebuilt() {
     assert!((volume(&mut s) - 2_729.060_145).abs() < 1e-4, "the rebuild: {}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// tangency-labs/solidcraft#38779: a part turn between a spline's wall and an arc's, its end moved in
+/// by 0.230427 and part way back by 0.022052, is the part of the one move of 0.208375 in. The way back
+/// is over a stretch of both walls that was there before the first move.
+#[test]
+fn an_end_beside_a_spline_wall_moved_in_and_part_way_back_is_one_move() {
+    let made = |moves: &[f64]| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({"points": [[9.405_825_908, 0], [10.875_054_984, -2.545_628_392], [11.478_134_344, -5.091_256_785], [11.382_460_794, -7.636_885_177], [10.564_819_302, -10.182_513_57], [8.770_789_355, -12.728_141_962]]}),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[8.770_789_355, -12.728_141_962], [4.618_442_296, -12.728_141_962]]}));
+        run(
+            &mut s,
+            "sketch.arc.three_point",
+            json!({"start": [3.909_544_222, 0], "through": [5.051_375_142, -6.364_070_981], "end": [4.618_442_296, -12.728_141_962]}),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[3.909_544_222, 0], [9.405_825_908, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "239.6700602735167 deg"}));
+        let mut top = 12.728_141_962;
+        for d in moves {
+            let at = [-3.330_600_912, 5.807_321_122, top];
+            run(&mut s, "solid.transform_face", json!({"face": at, "translate": [0, 0, d]}));
+            top += d;
+        }
+        volume(&mut s)
+    };
+    let (two, one) = (made(&[-0.230_427, 0.022_052]), made(&[-0.208_375]));
+    assert!((two - one).abs() < 1e-9 * one, "{two} against {one}");
+}
