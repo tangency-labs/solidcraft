@@ -3,11 +3,12 @@
 //! triangle coordinates are evaluated only in visited leaves. Covered line intervals prune
 //! subsequent nodes and instances, including the entire query once coverage is complete.
 use solidcraft_geom::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use web_time::Instant;
 
+use cad_geom::retained_triangle::area_and_signed_volume6;
 use cad_values::Vec3;
 use solidcraft_doc::{apply_point, apply_vector};
 use solidcraft_geom::{Aabb3, Mesh};
@@ -15,7 +16,7 @@ use solidcraft_geom::{Aabb3, Mesh};
 use super::Refused;
 use super::meshes::{Placement, Scene, claim, every_core, transformed_bounds};
 use super::progress::Stage;
-use super::projection::{Drawing, Line, Origin, Owner, Part, Path, View, bounds, clip, key, merge_lines, occluded, overlap, xy};
+use super::projection::{Drawing, Line, Origin, Owner, Part, Path, View, bounds, clip, key, merge_key, merge_lines, occluded, overlap, xy};
 
 const MAX_LINES: usize = 1_000_000;
 const MAX_SEGMENTS: usize = 4_000_000;
@@ -96,12 +97,19 @@ struct Side {
     key: [[i64; 3]; 2],
     vertices: [u32; 2],
     triangle: usize,
+    /// The triangle runs along it from the lesser key to the greater.
+    forward: bool,
 }
 struct Shared {
     mesh: Arc<Mesh>,
     tree: Bvh,
     edges: Vec<Edge>,
     incident: Vec<usize>,
+    /// The mesh bounds a solid, its triangles facing out: every side is run as often one way as the
+    /// other, and it holds a volume above 0. Whatever lies behind one of its triangles then lies
+    /// behind one that faces the viewer, where the sight line last leaves the solid, so the ones
+    /// that face away hide nothing more and are not tested.
+    solid: bool,
 }
 impl Shared {
     /// The heap it holds: its mesh's buffers, its tree and its edges' triangles.
@@ -118,6 +126,7 @@ impl Shared {
         let welded = weld(&mesh.positions, eps, progress)?;
         let mut boxes = Vec::with_capacity(mesh.triangles.len());
         let mut sides = Vec::new();
+        let (mut origin, mut volume6) = (None, 0.);
         for (i, indices) in mesh.triangles.iter().enumerate() {
             if i.is_multiple_of(1024) {
                 progress.check()?;
@@ -127,6 +136,8 @@ impl Shared {
                 return Err(Refused::Invalid("the model contains invalid coordinates"));
             }
             boxes.push(bounds(points));
+            let [corner, ..] = points;
+            volume6 += area_and_signed_volume6(points, *origin.get_or_insert(corner)).1;
             for (a, b) in [(0, 1), (1, 2), (2, 0)] {
                 let (Some(ia), Some(ib)) = (indices.get(a), indices.get(b)) else {
                     return Err(Refused::Invalid("invalid export edge"));
@@ -137,8 +148,9 @@ impl Shared {
                 if ka == kb {
                     continue;
                 }
-                let (key, vertices) = if ka < kb { ([ka, kb], [*ia, *ib]) } else { ([kb, ka], [*ib, *ia]) };
-                sides.push(Side { key, vertices, triangle: i });
+                let forward = ka < kb;
+                let (key, vertices) = if forward { ([ka, kb], [*ia, *ib]) } else { ([kb, ka], [*ib, *ia]) };
+                sides.push(Side { key, vertices, triangle: i, forward });
             }
         }
         let tree = Bvh::new(&boxes, false);
@@ -146,17 +158,24 @@ impl Shared {
         let mut edges: Vec<Edge> = Vec::new();
         let mut incident = Vec::with_capacity(sides.len());
         let mut previous = None;
+        // How many more triangles run along the side one way than the other.
+        let (mut closed, mut one_way) = (true, 0i64);
         for side in sides {
             if previous != Some(side.key) {
+                closed &= one_way == 0;
+                one_way = 0;
                 edges.push(Edge { vertices: side.vertices, start: incident.len(), end: incident.len() });
                 previous = Some(side.key);
             }
+            one_way += if side.forward { 1 } else { -1 };
             incident.push(side.triangle);
             if let Some(e) = edges.last_mut() {
                 e.end = incident.len();
             }
         }
-        Ok(Self { mesh: mesh.clone(), tree, edges, incident })
+        // An imported mesh can hold a shell turned inside out among good ones: all of it stays tested.
+        let solid = closed && one_way == 0 && volume6 > 0. && !mesh.display_only_edges;
+        Ok(Self { mesh: mesh.clone(), tree, edges, incident, solid })
     }
 }
 
@@ -244,11 +263,21 @@ fn edge_on(view: &View, shared: &Shared, placed: &Placement, id: usize) -> bool 
     })
 }
 
+/// A projected line segment, and what drew it when the scene keeps sources.
+type Segment = (Vec3, Vec3, Option<Owner>);
+
 struct Projected {
+    /// Round the triangles that can hide a line ([`Self::hides`]).
     nodes: Vec<Aabb3>,
-    segments: Vec<(Vec3, Vec3, Option<Owner>)>,
+    segments: Vec<Segment>,
+    facing: Vec<Facing>,
 }
 impl Projected {
+    /// Whether triangle `id` can hide a line no other triangle of its mesh hides ([`Shared::solid`]).
+    fn hides(&self, shared: &Shared, id: usize) -> bool {
+        !shared.solid || self.facing.get(id) != Some(&Facing::Back)
+    }
+
     /// Placement `index`'s triangle tree bounds and line segments in `view`, each segment with its
     /// owner when the scene keeps sources.
     fn new(
@@ -274,9 +303,12 @@ impl Projected {
             } else {
                 for id in shared.tree.ids.get(node.start..node.end).ok_or("invalid export tree")? {
                     let p = triangle(view, shared, placed, *id)?;
-                    b = b.union(&bounds(p));
+                    let faces = Facing::of(view, shared, placed, *id, p);
+                    if !shared.solid || faces != Facing::Back {
+                        b = b.union(&bounds(p));
+                    }
                     if let Some(f) = facing.get_mut(*id) {
-                        *f = Facing::of(view, shared, placed, *id, p);
+                        *f = faces;
                     }
                 }
             }
@@ -355,7 +387,7 @@ impl Projected {
                 }
             }
         }
-        Ok(Self { nodes, segments: result })
+        Ok(Self { nodes, segments: result, facing })
     }
 }
 
@@ -514,6 +546,9 @@ impl Query<'_, '_> {
             }
         } else {
             for id in shared.tree.ids.get(node.start..node.end).ok_or("invalid mesh tree")? {
+                if !projected.hides(shared, *id) {
+                    continue;
+                }
                 self.budget.spend()?;
                 let points = triangle(self.view, shared, placed, *id)?;
                 if let Some((lo, hi)) = occluded(self.a, self.b, points, self.depth_eps) {
@@ -556,9 +591,9 @@ const KEPT_INDEX_BYTES: usize = 256 << 20;
 /// Whether `a` and `b` hold the same mesh: every buffer an index reads, or a scene's lines do,
 /// equal element for element. Nothing is measured.
 fn same_mesh(a: &Mesh, b: &Mesh) -> bool {
-    let Mesh { positions: p0, normals: n0, triangles: t0, tri_face: f0, edges: e0, edge_faces: a0, .. } = a;
-    let Mesh { positions: p1, normals: n1, triangles: t1, tri_face: f1, edges: e1, edge_faces: a1, .. } = b;
-    p0.len() == p1.len() && t0.len() == t1.len() && t0 == t1 && p0 == p1 && n0 == n1 && f0 == f1 && e0 == e1 && a0 == a1
+    let Mesh { positions: p0, normals: n0, triangles: t0, tri_face: f0, edges: e0, edge_faces: a0, display_only_edges: d0, .. } = a;
+    let Mesh { positions: p1, normals: n1, triangles: t1, tri_face: f1, edges: e1, edge_faces: a1, display_only_edges: d1, .. } = b;
+    d0 == d1 && p0.len() == p1.len() && t0.len() == t1.len() && t0 == t1 && p0 == p1 && n0 == n1 && f0 == f1 && e0 == e1 && a0 == a1
 }
 
 impl KeptIndex {
@@ -591,7 +626,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
     let start = Instant::now();
     let index = index(scene, sketch)?;
     let indexed_ms = start.elapsed().as_secs_f64() * 1000.;
-    let mut drawing = drawing_from(scene, &index, sketch, view, true)?;
+    let mut drawing = drawing_from(scene, &index, sketch, view, true, None)?;
     drawing.projection_ms += indexed_ms;
     Ok(drawing)
 }
@@ -642,11 +677,43 @@ pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -
     Ok(Index { eps, shared })
 }
 
+/// Which owners' lines a caller draws.
+pub(crate) type Keep<'a> = dyn Fn(Owner) -> bool + 'a;
+
+/// The segments whose visibility decides the lines of the owners `keep` takes: their own, and those
+/// that may lie on one line of the view with one of them, where [`merge_lines`] gives a stretch to
+/// one owner. A drawing view asks for the mesh's lines of the bodies it can't draw exactly, and the
+/// rest of an assembly only hides them (#39491).
+fn wanted<'a>(projected: &'a [Projected], keep: &Keep, eps: f64) -> Vec<&'a Segment> {
+    const CELL: i64 = 4;
+    let all = || projected.iter().flat_map(|p| &p.segments);
+    let kept = |segment: &Segment| segment.2.is_none_or(keep);
+    if all().all(kept) {
+        return all().collect();
+    }
+    let line = |(a, b, _): &Segment| merge_key(xy(*a), xy(*b), eps);
+    let lines: HashSet<[i64; 3]> = all().filter(|s| kept(s)).map(|s| line(s).map(|k| k.div_euclid(CELL))).collect();
+    // A cut's rounding can move a stretch's key by one from its segment's, on either of two lines.
+    let near = |segment: &Segment| {
+        let [mut x, y, offset] = line(segment).map(|k| k.saturating_sub(2).div_euclid(CELL)..=k.saturating_add(2).div_euclid(CELL));
+        x.any(|x| y.clone().any(|y| offset.clone().any(|offset| lines.contains(&[x, y, offset]))))
+    };
+    all().filter(|s| kept(s) || near(s)).collect()
+}
+
 /// [`drawing`] with the scene's `index`, made for it and the same `sketch` runs ([`index`]). Without
 /// `hidden`, the scene's lines come without their hidden pieces: none is made, so none counts
 /// against [`MAX_LINES`]. The visible ones are the same, as a visible stretch is drawn over a hidden
-/// one.
-pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: &View, hidden: bool) -> Result<Drawing, Refused> {
+/// one. With `keep`, only the lines of the owners it takes are sure to come, as they come without it:
+/// others that can't lie on one of them are never tested ([`wanted`]).
+pub(crate) fn drawing_from(
+    scene: &Scene,
+    index: &Index,
+    sketch: &[Part],
+    view: &View,
+    hidden: bool,
+    keep: Option<&Keep>,
+) -> Result<Drawing, Refused> {
     let start = Instant::now();
     let (eps, shared) = (index.eps, index.shared.as_slice());
     let count = AtomicUsize::new(0);
@@ -682,13 +749,17 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
     let output = AtomicUsize::new(0);
     let hidden_pieces = AtomicUsize::new(0);
     let too_many = || Refused::Pieces { most: MAX_LINES, hidden: hidden_pieces.load(Ordering::Relaxed) };
-    let chunks = projected.iter().flat_map(|p| p.segments.chunks(128)).collect::<Vec<_>>();
-    let progress = Stage::new("dxf_occlusion", segment_count);
+    let segments = match keep {
+        Some(keep) => wanted(&projected, keep, eps),
+        None => projected.iter().flat_map(|p| &p.segments).collect(),
+    };
+    let chunks = segments.chunks(128).collect::<Vec<_>>();
+    let progress = Stage::new("dxf_occlusion", segments.len());
     let results = parallel(&chunks, |chunk| {
         progress.check()?;
         let mut budget = Budget::new(&global, &progress);
         let mut lines = Vec::new();
-        for &(a, b, owner) in *chunk {
+        for &&(a, b, owner) in *chunk {
             let is_reference = owner.is_some_and(|o| is_reference(scene, o));
             let mut query = Query {
                 shared,
@@ -973,12 +1044,100 @@ mod tests {
                 assert_eq!(canonical(actual.lines), expected, "yaw={yaw}, pitch={pitch}, fov={fov}");
                 // Without hidden pieces: the same visible ones, and nothing else.
                 let index = index(&scene, &[]).unwrap();
-                let visible = drawing_from(&scene, &index, &[], &View::from_camera(&cam), false).unwrap();
+                let visible = drawing_from(&scene, &index, &[], &View::from_camera(&cam), false, None).unwrap();
                 let mut expected = expected;
                 assert!(expected.iter().any(|(.., hidden)| *hidden), "yaw={yaw}, pitch={pitch}, fov={fov}: the boxes hide each other");
                 expected.retain(|(.., hidden)| !hidden);
                 assert_eq!(canonical(visible.lines), expected, "yaw={yaw}, pitch={pitch}, fov={fov}");
             }
+        }
+    }
+
+    /// Boxes of [`box_mesh`]'s kind, `mesh` stretched to each `(corner, size)`, all their edges drawn and
+    /// each line naming its owner.
+    fn boxes(mesh: &Mesh, placed: &[(Vec3, Vec3)]) -> Scene {
+        let stretched = |(corner, size): &(Vec3, Vec3)| {
+            let at = |p: &Vec3| Vec3::new(corner.x + size.x * p.x / 8., corner.y + size.y * p.y / 6., corner.z + size.z * p.z / 3.);
+            let mut mesh = mesh.clone();
+            mesh.positions = mesh.positions.iter().map(at).collect();
+            mesh.edges = mesh.edges.iter().map(|edge| edge.iter().map(at).collect()).collect();
+            Arc::new(mesh)
+        };
+        let placement = |mesh: usize| Placement {
+            mesh,
+            transform: solidcraft_doc::IDENTITY,
+            edge_clips: Default::default(),
+            silhouette_clips: Vec::new(),
+            visibility: vec![true; 12],
+            tangent: Vec::new(),
+            joins: Vec::new(),
+            reference: false,
+        };
+        Scene {
+            meshes: placed.iter().map(stretched).collect(),
+            placements: (0..placed.len()).map(placement).collect(),
+            triangles: 12 * placed.len(),
+            bytes: 0,
+            sources: true,
+            reference_hides_model: true,
+        }
+    }
+
+    /// Twenty bars along X with twenty across them on top, 5 mm clear: each long edge crosses many bars.
+    fn crossed_bars() -> Vec<(Vec3, Vec3)> {
+        let (along, across) = (Vec3::new(2000., 20., 20.), Vec3::new(20., 2000., 20.));
+        (0..20).flat_map(|i| [(Vec3::new(0., 100. * i as f64, 0.), along), (Vec3::new(100. * i as f64, 0., 25.), across)]).collect()
+    }
+
+    fn corner_view() -> View {
+        View::from_camera(&Camera { target: Vec3::new(1000., 1000., 0.), yaw: 0.8, pitch: 0.6, fov: 0., distance: 9000., ..Default::default() })
+    }
+
+    /// The triangles of a solid that face away hide nothing the ones toward the viewer don't: bars drawn
+    /// as solids come out as they do when every triangle is tested (as an imported mesh's are), for less
+    /// than three quarters of the work (#39491). An open mesh, or one inside out, is no solid.
+    #[test]
+    fn a_solids_far_side_is_not_tested_and_its_lines_stay() {
+        let solid = boxes(&box_mesh(), &crossed_bars());
+        let every = boxes(&Mesh { display_only_edges: true, ..box_mesh() }, &crossed_bars());
+        let (ours, all) = (drawing(&solid, &[], &corner_view()).unwrap(), drawing(&every, &[], &corner_view()).unwrap());
+        assert!(all.lines.iter().any(|l| l.hidden) && all.lines.iter().any(|l| !l.hidden));
+        assert_eq!(canonical(ours.lines), canonical(all.lines));
+        assert!(4 * ours.work < 3 * all.work, "{} against {}", ours.work, all.work);
+
+        let made = |mesh: Mesh| Shared::new(&Arc::new(mesh), 1e-7, &Stage::new("dxf_index", 1)).unwrap().solid;
+        assert!(made(box_mesh()));
+        let mut open = box_mesh();
+        open.triangles.pop();
+        assert!(!made(open));
+        let mut inside_out = box_mesh();
+        inside_out.triangles.iter_mut().for_each(|t| t.reverse());
+        assert!(!made(inside_out));
+    }
+
+    /// A caller that keeps one body's lines gets them as they come with every body's, the stretches it
+    /// shares with another body too, and the lines of the bodies that only hide it take no work (#39491).
+    #[test]
+    fn a_kept_bodys_lines_are_the_same_without_the_others() {
+        let mut placed = crossed_bars();
+        // On the first bar's end face, so the edges of the two run on along one line.
+        let kept = placed.len() as u32;
+        placed.push((Vec3::new(2000., 0., 0.), Vec3::new(300., 20., 20.)));
+        // And one that lies under the bars, crossed by them.
+        placed.push((Vec3::new(500., 510., -30.), Vec3::new(600., 40., 20.)));
+        let scene = boxes(&box_mesh(), &placed);
+        let index = index(&scene, &[]).unwrap();
+        let keep = |owner: Owner| owner.placement >= kept;
+        let of = |drawing: &Drawing| {
+            let own = drawing.lines.iter().filter(|l| l.owner.is_some_and(keep));
+            own.map(|l| (l.owner, [l.a.x, l.a.y, l.b.x, l.b.y].map(f64::to_bits), l.hidden, l.covered)).collect::<Vec<_>>()
+        };
+        for hidden in [true, false] {
+            let all = drawing_from(&scene, &index, &[], &corner_view(), hidden, None).unwrap();
+            let ours = drawing_from(&scene, &index, &[], &corner_view(), hidden, Some(&keep)).unwrap();
+            assert!(!of(&all).is_empty());
+            assert_eq!(of(&ours), of(&all), "hidden {hidden}");
+            assert!(4 * ours.work < all.work, "{} against {}", ours.work, all.work);
         }
     }
 
@@ -1013,7 +1172,7 @@ mod tests {
         let again = scene(box_mesh(), 5.);
         let taken = index_kept(&again, &[], &mut kept).unwrap();
         assert!(Arc::ptr_eq(&made.shared[0], &taken.shared[0]));
-        let lines = |scene: &Scene, index: &Index| canonical(drawing_from(scene, index, &[], &view, true).unwrap().lines);
+        let lines = |scene: &Scene, index: &Index| canonical(drawing_from(scene, index, &[], &view, true, None).unwrap().lines);
         assert_eq!(lines(&again, &taken), lines(&again, &index(&again, &[]).unwrap()));
         let mut moved = box_mesh();
         moved.positions[6].z += 0.5;

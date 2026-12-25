@@ -241,6 +241,20 @@ pub(super) fn key(p: Vec3, eps: f64) -> [i64; 3] {
     [(p.x / eps).round() as i64, (p.y / eps).round() as i64, (p.z / eps).round() as i64]
 }
 
+/// The direction from `a` to `b`, or back: the same for a line drawn either way.
+fn along(a: Vec2, b: Vec2) -> Vec2 {
+    let delta = b - a;
+    let dir = delta / delta.len();
+    if (dir.x.abs() > 1e-8 && dir.x < 0.0) || (dir.x.abs() <= 1e-8 && dir.y < 0.0) { -dir } else { dir }
+}
+
+/// The line of the view the stretch from `a` to `b` lies on, rounded: [`merge_lines`] merges the
+/// stretches of one line.
+pub(super) fn merge_key(a: Vec2, b: Vec2, eps: f64) -> [i64; 3] {
+    let dir = along(a, b);
+    [(dir.x / 1e-8).round() as i64, (dir.y / 1e-8).round() as i64, (cross(dir, a) / eps).round() as i64]
+}
+
 /// Merge collinear projected intervals, giving visible strokes precedence. This also removes
 /// a rear edge underneath only part of a visible edge, and rejoins subdivided silhouettes. With
 /// owners, a stretch belongs to its nearest visible owner, else its nearest hidden one (owners level
@@ -250,13 +264,8 @@ pub(super) fn merge_lines(lines: Vec<Line>, eps: f64) -> Vec<Line> {
     type Events = (Vec2, Vec2, Vec<(f64, Option<Owner>, i32, i32, f64)>);
     let mut groups: BTreeMap<[i64; 3], Events> = BTreeMap::new();
     for line in lines {
-        let delta = line.b - line.a;
-        let mut dir = delta / delta.len();
-        if (dir.x.abs() > 1e-8 && dir.x < 0.0) || (dir.x.abs() <= 1e-8 && dir.y < 0.0) {
-            dir = -dir;
-        }
-        let offset = cross(dir, line.a);
-        let k = [(dir.x / 1e-8).round() as i64, (dir.y / 1e-8).round() as i64, (offset / eps).round() as i64];
+        let dir = along(line.a, line.b);
+        let k = merge_key(line.a, line.b, eps);
         let (origin, dir, events) = groups.entry(k).or_insert((line.a, dir, Vec::new()));
         let (a, b) = ((line.a - *origin).dot(*dir), (line.b - *origin).dot(*dir));
         let (v, h) = if line.hidden { (0, 1) } else { (1, 0) };

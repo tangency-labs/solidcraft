@@ -283,7 +283,7 @@ fn meshed(
     frame: &ViewFrame,
     request: &LineRequest,
     model_chord_mm: f64,
-    keep: &dyn Fn(Owner) -> bool,
+    keep: &mesh_lines::Keep,
     prepared: &mut PreparedBodies,
     cmd: &str,
 ) -> Result<Lines> {
@@ -325,7 +325,7 @@ fn meshed(
     let has_model = shown.bodies.iter().any(|b| !b.reference);
     let is_reference = |owner: Owner| shown.bodies.get(owner.placement as usize).is_some_and(|b| b.reference);
     // Hidden pieces only when some are drawn: an assembly's are most of its pieces.
-    let drawing = mesh_lines::drawing_from(&scene, &index, &[], &View::orthographic(&frame.basis()), hidden || reference_hidden)
+    let drawing = mesh_lines::drawing_from(&scene, &index, &[], &View::orthographic(&frame.basis()), hidden || reference_hidden, Some(keep))
         .map_err(|e| bad(cmd, refused(e)))?;
     let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
     let mut covered = 0;
