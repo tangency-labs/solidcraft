@@ -1060,11 +1060,12 @@ fn inside_sides(
 
 /// Whether the inset of the wall `g` (plane `side`), which rises from the open face at `foot`,
 /// still bounds the cavity where it meets the open plane `top`. Where `g` leans back over a
-/// thin wall, the inset of the face behind it can cross that of `g` above the open plane, and
-/// the cavity ends at the crossing. So the meeting line must be inside the inset of each face
-/// next to `g` that has the opening behind it; one beyond a round stands for the round. Of a
-/// wall that does not lean back this needs no answer from a neighbour that is not a plane, as
-/// the two insets then part towards the opening. `false` where it cannot be told.
+/// thin wall, the inset of a face behind it can cross that of `g` above the open plane, and the
+/// cavity ends at the crossing. So the meeting line must be inside the insets of each face next
+/// to `g` that has the opening behind it and of the face across that one, which `g`'s inset
+/// meets where the face between has none left. Of a wall that does not lean back this needs no
+/// answer from faces that cannot be told, as the insets then part towards the opening. `false`
+/// where it cannot be told.
 #[allow(clippy::too_many_arguments)]
 fn rising_inset_reaches(
     b: &Brep,
@@ -1087,33 +1088,32 @@ fn rising_inset_reaches(
     };
     for &lu in &b.faceuse(fu)?.loopuses {
         for u in eu::loopuse_edgeuses(b, lu)? {
-            let Some((_, mut r)) = neighbour(b, g, u)? else {
+            let Some((_, next)) = neighbour(b, g, u)? else {
                 return Ok(false);
             };
-            if skip.contains(&r) {
+            let an_end = |r: Plane| r.normal.dot(along).abs() > gamma(64);
+            if skip.contains(&next) || plane(b, next)?.is_some_and(an_end) {
                 continue;
             }
-            let mut behind = plane(b, r)?;
-            if behind.is_none() {
-                if let Some((_, _, next)) = across(b, r, g)? {
-                    (r, behind) = (next, plane(b, next)?);
-                }
+            let mut faces = vec![next];
+            match across(b, next, g)? {
+                Some((_, _, beyond)) => faces.push(beyond),
+                None if leans => return Ok(false),
+                None => {}
             }
-            let Some(behind) = behind else {
-                if leans {
+            for r in faces {
+                // the face across a round speaks for the round
+                let Some(behind) = plane(b, r)? else {
+                    continue;
+                };
+                // a face the opening is in front of (over a window)
+                if an_end(behind) || behind.normal.dot(foot - behind.origin) >= -tolerance {
+                    continue;
+                }
+                let inset = if unmoved.contains(&r) { 0.0 } else { d };
+                if behind.normal.dot(meets - behind.origin) >= -inset - tolerance {
                     return Ok(false);
                 }
-                continue;
-            };
-            // an end of the section, or a face the opening is in front of (over a window)
-            if behind.normal.dot(along).abs() > gamma(64)
-                || behind.normal.dot(foot - behind.origin) >= -tolerance
-            {
-                continue;
-            }
-            let inset = if unmoved.contains(&r) { 0.0 } else { d };
-            if behind.normal.dot(meets - behind.origin) >= -inset - tolerance {
-                return Ok(false);
             }
         }
     }
