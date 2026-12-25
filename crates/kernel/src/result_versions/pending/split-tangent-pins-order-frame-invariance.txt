@@ -1,1 +1,0 @@
-split: preserve face zone tolerance in loop checks, retry sub-default operand tightening on FaceLoopsTouch, and preserve parallel-cylinder tangency across origin-shift rounding (#33627)

@@ -9,6 +9,7 @@ pub static FORMAT: FormatSpec = FormatSpec {
     label: "PCD point cloud",
     extensions: &["pcd"],
     role: Role::Artifact,
+    writes: &[],
     import: Some(ImportSpec {
         target: ImportTarget::PointCloud,
         options: &[],

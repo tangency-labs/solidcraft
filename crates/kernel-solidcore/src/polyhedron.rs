@@ -208,6 +208,10 @@ pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
 /// [`shell`], with each place where a feature it left solid leaves the wall thicker than asked.
 pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
     let _span = solidcraft_profile::span("kernel", "shell");
+    // SMLib's limit, which it reports only as "invalid argument".
+    if thickness.is_finite() && thickness > 1e6 {
+        return Err(KernelError::Invalid("shell: the thickness must be at most 1000000 mm".into()));
+    }
     let (made, walls) = crate::offset_backend::shell_with_walls(b, open, thickness)?;
     Ok((made.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open)?, walls))
 }
@@ -308,10 +312,20 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane,
 pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "offset_faces");
     b.require_brep("offset faces")?;
-    if !distance.is_finite() || distance.abs() > 1e6 {
-        return Err(KernelError::Invalid("offset distance".into()));
+    if !distance.is_finite() {
+        return Err(KernelError::Invalid("the offset distance must be finite".into()));
+    }
+    if distance.abs() > 1e6 {
+        return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
     let (moved, _) = crate::offset_backend::offset_faces(&healed, at, distance)?;
-    Ok(crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]))
+    // (an Offset Face of several faces can come here more than once: the rounds of each move)
+    let extended = match (&b.rounds_extended, &moved.rounds_extended) {
+        (Some(before), Some(now)) => Some(std::sync::Arc::new([before.as_slice(), now].concat())),
+        (before, now) => now.clone().or_else(|| before.clone()),
+    };
+    let mut moved = crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]);
+    moved.rounds_extended = extended;
+    Ok(moved)
 }
