@@ -501,9 +501,8 @@ fn a_spherical_dish_that_has_the_draft_keeps_its_shape() {
 
 /// The Ell plate of the hole-group test with its wall left to the draft: the inside round drawn
 /// as an arc in the profile goes to the kernel's draft now, so the hole group lists only the
-/// hole drawn as a whole circle. Without that hole, the draft runs; on this kernel it can't put
-/// the drawn arc back (a corner drawn in the profile, the C32 kernel change), so the arc is
-/// listed as a round that can't follow, with its advice to draw the corner square.
+/// hole drawn as a whole circle. Without that hole, the draft runs and puts the drawn arc back
+/// against the drafted wall: the arc is listed as followed.
 #[test]
 fn a_profile_arc_beside_a_drafted_wall_goes_to_the_kernel_s_draft() {
     use solidcraft_doc::{RefusedKind, RefusedWhy};
@@ -527,10 +526,8 @@ fn a_profile_arc_beside_a_drafted_wall_goes_to_the_kernel_s_draft() {
             let group = group_of(&e, RefusedWhy::HoleAcross);
             assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.kind == RefusedKind::HoleWall), "{group:?}");
         } else {
-            let e = r.expect_err("refused after the draft");
-            let group = group_of(&e, RefusedWhy::TooLittle);
-            assert!(group.faces.len() == 1 && group.faces.iter().all(|f| f.feature.as_deref() == Some("Plate")), "{group:?}");
-            assert_eq!(group.draw_square, vec!["Plate".to_string()], "{group:?}");
+            let r = r.unwrap_or_else(|e| panic!("refused: {e}"));
+            assert_eq!(r["faces"]["followed"].as_array().map(Vec::len), Some(1), "{r}");
         }
     }
 }
@@ -2043,7 +2040,9 @@ fn a_feature_aimed_at_a_body_split_renamed_names_the_choices() {
 fn a_sketch_corner_round_is_told_to_be_drawn_square() {
     let mut s =
         plate_with_arc(json!([[-20, 15], [-20, -15], [20, -15], [20, 13]]), [[20.0, 13.0], [18.0, 15.0], [18.0, 13.0]], json!([[18, 15], [-20, 15]]));
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1})).expect_err("refused").to_string();
+    // the arc would follow its drafted wall now (the kernel's draft rebuilds it); that wall kept
+    // undrafted keeps it refused
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1, "exclude": [[20, 0, 5]]})).expect_err("refused").to_string();
     assert!(e.contains("from Plate") && e.contains("draw these corners square in Plate, then round them after the draft"), "{e}");
     assert!(!e.contains("before Plate") && !e.contains("can't follow the drafted walls yet;"), "{e}");
 }
@@ -2193,7 +2192,8 @@ fn rounds_that_can_t_follow_are_listed_with_each_part_of_their_advice() {
 
     let mut s =
         plate_with_arc(json!([[-20, 15], [-20, -15], [20, -15], [20, 13]]), [[20.0, 13.0], [18.0, 15.0], [18.0, 13.0]], json!([[18, 15], [-20, 15]]));
-    let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1})).expect_err("refused");
+    // the arc would follow its drafted wall now; that wall kept undrafted keeps it refused
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1, "exclude": [[20, 0, 5]]})).expect_err("refused");
     let group = group_of(&e, RefusedWhy::TooLittle);
     assert_eq!((group.move_before.clone(), group.draw_square.clone(), group.cannot_follow.clone()), (Vec::new(), vec!["Plate".to_string()], None));
 }
