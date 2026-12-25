@@ -14,6 +14,8 @@
 //! - [`field`]: the neighbour's cross-boundary field along one curve, as homogeneous splines,
 //!   exact where the neighbour allows it, and the neighbour's quantities a caller decides the
 //!   field with (a plane's normal, the way into a face, a cone's apex, a sampled station).
+//! - `lean`: how the rows beside a side's free end lean along the edge with the free row, so the
+//!   sheet's own side runs on the way its cage does.
 //! - [`loops`]: what a filled sheet adds: a closed run's targets round
 //!   its loop, its anchor's constant `K` and the wrap pair's scaled column, and the bisector at a
 //!   kink of the loop.
@@ -41,6 +43,7 @@ use crate::nurbs::crv_basic::Curve;
 pub mod chain;
 pub mod corner;
 pub mod field;
+mod lean;
 pub mod loops;
 mod slopes;
 pub mod spacing;
@@ -92,6 +95,9 @@ pub struct CrossField {
     pub n_uu: Option<Curve>,
     /// `N^h_us(s, 0)`, for G2.
     pub n_us: Option<Curve>,
+    /// Whether the neighbour is one analytic surface, whose bend jumps nowhere along the curve. A curve
+    /// traced on it lies on it to a tolerance only, so its own second derivative may still jump.
+    pub analytic: bool,
 }
 
 /// The targets of one strip piece: the part of a side one curve of the chain covers.

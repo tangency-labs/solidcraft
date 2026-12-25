@@ -453,7 +453,8 @@ fn a_free_row_turns_about_the_edge_at_a_smooth_vertex() {
 /// two sides' secants are equal, so their harmonic mean is theirs), and it never leaves the row's
 /// lengths, 1 to 3. A row that is twice as long at the line `u = 0.5` alone is felt there and not at
 /// the vertices, where the plan that reads only them keeps its cubic. A row along the line at a
-/// line of the grid says nothing of the pull there: the side is the one with no such line.
+/// line of the grid says nothing of the pull there: the pulls are those with no such line. (Read between
+/// two corners, where nothing leans: a free end's rows would lean with it, [`super::super::lean`].)
 #[test]
 fn a_followed_pull_takes_the_free_row_all_along_the_side() {
     let v = Vec3::ZERO;
@@ -511,22 +512,25 @@ fn a_followed_pull_takes_the_free_row_all_along_the_side() {
                 "G{order}"
             );
         }
-        let along = made(&|u| {
-            if u == 1.5 {
-                Vec3::X
-            } else {
-                Vec3::Z * (1.0 + u)
-            }
-        })
+        let between = side_plan(
+            &SideInput {
+                corners: [true, true],
+                ..side
+            },
+            None,
+        )
         .unwrap();
-        let mut plan = plain.clone();
-        plan.follow(&lines[..2], &mut |u| Ok(Vec3::Z * (1.0 + u)))
-            .unwrap();
-        let unread = side_rows(&plan, [None, None], None).unwrap();
-        for (p, q) in along.pieces.iter().zip(&unread.pieces) {
-            for (x, y) in p.rows.iter().zip(&q.rows) {
-                assert_eq!(x.cpts(), y.cpts(), "G{order}: as with no line there");
-            }
+        let pulls = |lines: &[f64], row: &dyn Fn(f64) -> Vec3| {
+            let mut plan = between.clone();
+            plan.follow(lines, &mut |u| Ok(row(u))).unwrap();
+            plan.pulls
+        };
+        let even = |u: f64| Vec3::Z * (1.0 + u);
+        let along = pulls(&lines, &|u| if u == 1.5 { Vec3::X } else { even(u) });
+        let unread = pulls(&lines[..2], &even);
+        assert_eq!(along.len(), unread.len());
+        for ((_, _, x), (_, _, y)) in along.iter().zip(&unread) {
+            assert_eq!(x.cpts(), y.cpts(), "G{order}: as with no line there");
         }
     }
 }
@@ -627,11 +631,13 @@ fn the_slope_of_the_length_is_its_derivative() {
 ///   from its affine place (0.51, not 0.5: put on a line of the grid), so that the curve's speed
 ///   along the side jumps there.
 /// - The second Bézier leaving at twice the speed: the plane's field `n × E'` is twice as long there,
-///   so the row is read at the joint, and turned about the curve as at a line: `|t × D| = √(6/5)`
-///   (`t` the unit tangent `(2, 1, 0) / √5`), not the row's whole length, `√3`.
+///   so the row is read at the joint too.
 ///
-/// The free ends of the side whose pull runs through the joint are turned about the curve the same way,
-/// with no component along it, though the row leans.
+/// The rows lean with the free row all along (the ends are free and the plane does not bend): each is the
+/// row's whole length `√3` long, and leans by `D·t` for each `|D·s|` square to the edge (`t` along it, `s`
+/// across): 1 at the start, `1/3` at the end, and at the joint 3, held to the most a row leans, 2. At G2
+/// the rows stand twice as far out and are shortened where the edge turns towards the sheet, which
+/// changes no lean.
 #[test]
 fn a_followed_pull_does_not_see_the_curves_speed_at_a_joint() {
     let row = Vec3::new(1.0, 1.0, 1.0);
@@ -673,34 +679,35 @@ fn a_followed_pull_does_not_see_the_curves_speed_at_a_joint() {
                 "G{order}, {second:?}, {joints:?}"
             );
             let made = side_rows(&plan, [None, None], None).unwrap();
-            if reaches == 1 {
-                let last = [second[1], second[2]].map(|[x, y]| Vec3::new(x, y, 0.0));
-                for (u, along) in [(0.0, Vec3::X), (1.0, last[1] - last[0])] {
-                    let t = along / along.length();
-                    let (pull, want) = (cross(&made.pieces[0], u), t.cross(row).length());
-                    assert!(pull.dot(t).abs() < 1e-12, "G{order} at {u}: {pull:?} leans");
-                    assert!(
-                        (pull.length() - want).abs() < 1e-12,
-                        "G{order} at {u}: {pull:?}, not {want}"
-                    );
-                }
-            } else {
-                let pull = cross(&made.pieces[0], at).length();
-                let want = 1.2f64.sqrt();
-                assert!((pull - want).abs() < 1e-12, "G{order}: {pull}, not {want}");
+            let last = [second[1], second[2]].map(|[x, y]| Vec3::new(x, y, 0.0));
+            for (u, along, tan) in [
+                (0.0, Vec3::X, 1.0),
+                (at, Vec3::new(2.0, 1.0, 0.0), 2.0),
+                (1.0, last[1] - last[0], 1.0 / 3.0),
+            ] {
+                let t = along / along.length();
+                let pull = cross(&made.pieces[0], u);
+                let (lean, size) = (pull.dot(t), pull.length());
+                assert!(
+                    order == 2 || (size - row.length()).abs() < 1e-9,
+                    "G{order} at {u}: {size}"
+                );
+                let out = (size * size - lean * lean).sqrt();
+                assert!((lean / out - tan).abs() < 1e-9, "G{order} at {u}: {pull:?}");
             }
         }
     }
 }
 
-/// A side's free ends leave square to the edge, whether or not the edge has a joint a run is cut at
-/// (module notes, A free end leaves square): two cubics that meet tangent, the second leaving the
-/// joint as fast as the first reaches it, or a millionth part faster, which cuts the side there. Though the
-/// free row leans, `T_1` at both ends has no component along the edge, and is the row turned about it,
-/// `|t × D|` long. Between them each row is that long to [`OFF`] of it (a tenth more between the places
-/// read), so the two sides' rows differ by twice that at most. Where there was no joint the lean was kept.
+/// A side's free ends leave with the free row, whether or not the edge has a joint a run is cut at
+/// (module notes, A free end leans with the free row): two cubics that meet tangent, the second leaving
+/// the joint as fast as the first reaches it, or a millionth part faster, which cuts the side there. `T_1`
+/// at both ends is the row `D` turned down into the plane in the upright plane it stands in, `|D|` long:
+/// `|D| (cos ψ s + sin ψ t)` with `s` the way out square to the edge, `t` along it and
+/// `tan ψ = D·t / |D·s|`, 2 at the most (it is 3 at the end). Between them each row is that long to [`OFF`] of it (a tenth more between the
+/// places read), so the two sides' rows differ by twice that at most.
 #[test]
-fn a_free_end_leaves_square_with_a_joint_or_without() {
+fn a_free_end_leaves_with_its_row_with_a_joint_or_without() {
     let row = Vec3::new(0.5, 1.0, 1.0);
     let lines = [0.25, 0.5, 0.75];
     let rows = |fast: f64, order: usize| {
@@ -740,11 +747,14 @@ fn a_free_end_leaves_square_with_a_joint_or_without() {
                 (1.0, Vec3::new(1.0, 1.0, 0.0)),
             ] {
                 let t = along / along.length();
-                let (pull, want) = (cross(made, u), t.cross(row).length());
-                assert!(pull.dot(t).abs() < 1e-12, "G{order} at {u}: {pull:?} leans");
+                let pull = cross(made, u);
+                let out = pull - t * pull.dot(t);
+                let s = out / out.length();
+                let tan = (row.dot(t) / row.dot(s).abs()).clamp(-2.0, 2.0);
+                let want = (s + t * tan) * (row.length() / (1.0 + tan * tan).sqrt());
                 assert!(
-                    (pull.length() - want).abs() < 1e-12,
-                    "G{order} at {u}: {pull:?}, not {want}"
+                    (pull - want).length() < 1e-12,
+                    "G{order} at {u}: {pull:?}, not {want:?}"
                 );
             }
         }

@@ -205,7 +205,8 @@ fn angle_floor() -> f64 {
 
 /// G2 on both sides, to a rational arc of two pieces and to a C1 spline of three, with the
 /// cage's free row leaning along the edges: each side holds its order, every weight is
-/// positive, the strips have no crease at the edges' joints (the lean is 0 there), and each
+/// positive, the strips have no crease at the edges' joints but what a leaning row may leave there
+/// (1e-4 rad, `lean`: the spline's bend changes its rate at its joints), and each
 /// face's offset is certified, as thickening the sheet asks. Under the app's fixes the arc's wall
 /// is a cylinder whose form runs in arc length, so the arc's middle knot reaches the side's
 /// middle cage line through an affine map, one ulp off: no two of a face's knots may lie within
@@ -253,7 +254,7 @@ fn g2_to_an_arc_and_a_spline_holds_with_no_crease_at_their_joints() {
         }
         let jump = joint_normal_jump(f);
         assert!(
-            jump < 1e-6,
+            jump < 1e-4,
             "a crease of {jump} inside the face over {:?}",
             f.rect
         );
@@ -653,6 +654,9 @@ fn a_side_of_touch_then_curvature_eases_at_the_vertex_and_holds_each_order() {
 /// part's length, `|ê × D|` (`ê` the edge's direction, `D` the cage's free row, both read here), at
 /// every `φ`: along the wall, steep to it, square to it, and leaning back over it. It was the row's
 /// projection, `cos φ` of it: 0.17 of 2 at 85°, and nothing at 90°, where the seam was 90° off.
+/// The rows lean with `D` beside the free ends, but at the vertex the wall's bend jumps by `1/R`, so there
+/// a row `order / 3 · |D|` out may lean by as much of `|D|` as turns it 1e-4 rad out of a tangent plane
+/// (`lean`'s limit): `3e-4 R / order` at most.
 /// With `D` one row spacing (2) long, less only what the arc's bending draws the row in by (under a
 /// tenth here: the row turns by 15/40 rad over three columns), the pull is above 1.8 throughout.
 #[test]
@@ -745,7 +749,7 @@ fn a_steep_sheet_keeps_its_pull_where_a_line_runs_on_into_an_arc() {
                 let (_, _, across) = f.surface.derivs([at, 0.0]).unwrap();
                 let pull = Vec3::from(across);
                 assert!(
-                    (pull - Vec3::Z * want).length() <= 1e-9 * want,
+                    (pull - Vec3::Z * want).length() <= 3e-4 * radius / order as f64,
                     "G{order} at {phi}°: the pull is {pull:?}, the free row's part is {want} long"
                 );
                 found += 1;
@@ -3905,6 +3909,93 @@ fn turned_over_beside_a_plate(
         }
     }
     (sheet, over)
+}
+
+/// A flat sheet attached to a plate's edge, a line running on into an arc that turns towards the sheet or
+/// away, in the plate's plane: the sheet's own side beside the arc runs straight on from the edge's end,
+/// as its cage's does. Its side is the first column's curve, whose control points lie on the cage's own
+/// line `x = X` but for the first, the edge's end, and the second and third, which the targets set: with
+/// the cage standing at `X`, the edge's end, they lie on it too. Left square to the edge the side swung
+/// in by a tenth of the first row's length and back.
+#[test]
+fn a_sheets_own_side_runs_straight_on_from_an_arcs_end() {
+    crate::test_corpus::rig_fixes();
+    let (len, radius) = (50.0, 15.0);
+    for degrees in [35.0f64, -35.0, 55.0] {
+        for order in [1, 2] {
+            for k in [0.1, 1.0, 100.0] {
+                let turn = degrees.to_radians();
+                let (sin, cos) = det::sin_cos(turn.abs());
+                let away = -degrees.signum();
+                let end = [len + radius * sin, away * radius * (1.0 - cos)];
+                let at = |x: f64, y: f64| [x * k, y * k, 0.0];
+                let line = |a: [f64; 2], b: [f64; 2]| Profile::Line {
+                    start: at(a[0], a[1]),
+                    end: at(b[0], b[1]),
+                };
+                let arc = Profile::Arc {
+                    center: at(len, away * radius),
+                    axis: [0.0, 0.0, away],
+                    reference: [0.0, -away, 0.0],
+                    radius: radius * k,
+                    start: 0.0,
+                    end: turn.abs(),
+                };
+                let profile = [
+                    line([0.0, 0.0], [len, 0.0]),
+                    arc,
+                    line(end, [end[0], 60.0]),
+                    line([end[0], 60.0], [0.0, 60.0]),
+                    line([0.0, 60.0], [0.0, 0.0]),
+                ];
+                let plate = extrude(
+                    &profile,
+                    [0.0, 0.0, 1.0],
+                    5.0 * k,
+                    0.0,
+                    DraftCorner::Round,
+                    true,
+                )
+                .unwrap();
+                let rec = plate.to_record().unwrap().0;
+                let face = face_where(&rec, |p| p[2].abs() < 1e-9 * k);
+                let chain = vec![
+                    edge_between(&rec, at(0.0, 0.0), at(len, 0.0)),
+                    edge_between(&rec, at(len, 0.0), at(end[0], end[1])),
+                ];
+                let flat = TSpline::flat_cage([end[0] * k, 60.0 * k], [5, 4], 3).unwrap();
+                let points: Vec<solidcore_record::Vec3> = flat
+                    .points()
+                    .iter()
+                    .map(|p| solidcore_record::Vec3::new(p.x, p.y - 70.0 * k, 0.0))
+                    .collect();
+                let cage =
+                    TSpline::new(flat.mesh().clone(), flat.degree(), &points, &flat.weights())
+                        .unwrap();
+                let tie = Tie {
+                    side: Side::T1,
+                    order,
+                    target: &rec,
+                    pins: chain.iter().map(|&(e, _)| (e, face)).collect(),
+                    chain,
+                };
+                let sheet = attached_sheet(&cage, &[tie]).unwrap();
+                let mut stray = 0.0f64;
+                for f in sheet.faces.iter().filter(|f| f.rect[0][1] >= 5.0) {
+                    let [v0, v1] = f.rect[1];
+                    for j in 0..=20 {
+                        let v = v0 + (v1 - v0) * f64::from(j) / 20.0;
+                        let (p, _, _) = f.surface.derivs([5.0, v]).unwrap();
+                        stray = stray.max((p.x / k - end[0]).abs());
+                    }
+                }
+                assert!(
+                    stray < 1e-6,
+                    "{degrees} deg, G{order}, size {k}: the side strays by {stray} of 60"
+                );
+            }
+        }
+    }
 }
 
 /// A plate's side in two edges that meet tangent, their handles uneven: short beside long at the joint,

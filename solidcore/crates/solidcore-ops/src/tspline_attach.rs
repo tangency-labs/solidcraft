@@ -2567,6 +2567,7 @@ fn neighbours(
                 n_u: None,
                 n_uu: None,
                 n_us: None,
+                analytic: false,
             });
         }
         return Ok(());
@@ -2620,6 +2621,7 @@ fn neighbours(
                 n_u: None,
                 n_uu: None,
                 n_us: None,
+                analytic: false,
             });
             continue;
         }
@@ -3137,8 +3139,17 @@ fn sampled_field(
             .iter()
             .map(|&s| station_at(s))
             .collect::<Result<Vec<_>>>()?;
-        let made =
+        let mut made =
             field::sampled(&ew.curve, &stations, &knots, SAMPLED_DEGREE, order).map_err(status)?;
+        made.analytic = matches!(
+            face.surface,
+            Surface::Plane { .. }
+                | Surface::PlaneThrough { .. }
+                | Surface::Cylinder { .. }
+                | Surface::Cone { .. }
+                | Surface::Sphere { .. }
+                | Surface::Torus { .. }
+        );
         if halving == SAMPLED_HALVINGS || within_floor(&made, &sites, &station_at)? {
             return Ok(made);
         }
@@ -3160,6 +3171,7 @@ fn sample_marks(ew: &EdgeWork, ends: [f64; 2], lines: &[f64]) -> Result<Vec<f64>
         n_u: None,
         n_uu: None,
         n_us: None,
+        analytic: false,
     };
     // the edge as it will meet the side
     let joints = joints_on_side(ew, &bare, ends, lines)?;

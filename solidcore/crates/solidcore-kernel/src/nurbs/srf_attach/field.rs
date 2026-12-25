@@ -913,6 +913,7 @@ fn field(
             n_u: None,
             n_uu: None,
             n_us: None,
+            analytic: kind != FieldKind::Iso,
         });
     }
     let nu = scaled(nu, sense.factor())?;
@@ -927,6 +928,7 @@ fn field(
         n_u: Some(nu),
         n_uu,
         n_us,
+        analytic: kind != FieldKind::Iso,
     })
 }
 
@@ -1034,6 +1036,7 @@ pub fn iso(
             n_u: None,
             n_uu: None,
             n_us: None,
+            analytic: false,
         });
     }
     let h1 = h1
@@ -1217,7 +1220,8 @@ pub fn sample_sites(knots: &[f64], degree: usize) -> Result<Vec<f64>> {
 /// curve's weight and its derivative there), each interpolated on `knots` with degree `degree`
 /// ([`interp_given_params`]; one station per control point, each at its Greville abscissa,
 /// [`sample_sites`]; module notes). The stations' derivatives are the caller's, already signed
-/// into the face. Exact at the stations only.
+/// into the face. Exact at the stations only. The caller says where the neighbour is one analytic surface
+/// ([`CrossField::analytic`]).
 ///
 /// Refused: knots that do not span the curve's parameter range exactly, stations that are not at
 /// the knots' [`sample_sites`] one for one, and the interpolation's own refusals.
@@ -1237,6 +1241,7 @@ pub fn sampled(
             n_u: None,
             n_uu: None,
             n_us: None,
+            analytic: false,
         });
     }
     let (a, b) = eh.param_bounds();
@@ -1287,6 +1292,7 @@ pub fn sampled(
         n_u: Some(n_u),
         n_uu,
         n_us,
+        analytic: false,
     })
 }
 
