@@ -563,6 +563,19 @@ inside the face, became a vertex short of the edge with the loop open beside it.
 
 **A tangent touch that reaches the curve's end.** Where a curve touches a boundary edge tangentially, the distance between the two grows with the square of the distance from the touch, so the curve lies within the band of the edge over a stretch much longer than the band, and the point the intersector reports is some point of that stretch (an intersection curve arriving at a face's spline outline tangent to it: reported 2.4e-9 from the edge, 2.6e-4 before the curve's end on it). When the curve also ends on the edge within that stretch, the classification had two points on the edge for one touch, and the piece between them, within the band whatever it is, was taken for a run along the edge: the edge was split at both, and the imprint left a face with no area between them (the cut for a round on a cone's flat: an invalid body at one radius, refused at another, right at a third where the intersector happened to report the end). Now a point solution at which the two curves are tangent (upstream's tangency angle, five times the angle tolerance) is moved to an end of the classified interval when the piece of the curve from it to that end is proved within the band of the edge (`piece_within_band`) and so is the piece of the same parameter length on its other side. A run along the edge starts where the curve comes into the band, so the piece before a point of it is outside the band once it is as long as the run; a touch has the band on both sides. Two curves of nearly one curvature (two arcs whose axes lie 8.4e-5 apart) stay within the band of each other over a long stretch, any piece of which is a run: the stretch is a touch only when the curve is out of the band a twentieth of the classified interval before the solution, the size below which upstream takes a run for a tangent touch. Two curves that cross at a small angle meet at the solution itself: it is on the edge, where a point of a touch is off it by half its angle to the edge times its way to the touch, so a solution nearer the edge than an eighth of that product stays. An end at a vertex of the edge is that vertex's: only an end inside the edge, clear of both its vertices by the tolerance and the vertex's own tolerance together, takes the solution. A solution within the band's length of the end is that end already and stays (`snap_tangent_touch_to_end`, `intersect/curve_class/p3.rs`).
 
+**Which of two glued vertices stays.** Two definitions of one proto vertex can leave two vertices
+within tolerance in each operand, and `glue_coincident_brep_vertices` (`proto_topology/p3.rs`) glues
+them into one. The first definition's vertex stays, unless only the other's lies on a seam: the
+operand's own vertex at the end of a seam edge, or, where the imprint made both vertices, the one
+made for such a vertex of the other operand. Both definitions can have that vertex: a point on the
+rim's edge within the tolerance of its end splits nothing there and takes the vertex at the end. Then
+the one made nearer to it stays. With three definitions or more, the first one takes
+over the vertices that stay, and each still counts as what it was, the operand's own or made by the
+imprint (`own_final_vertices`). The two operands' vertices become one vertex of the
+result, so it ends on the seam whichever definition came first. A shell opened at the end of a loft
+needs this: the cavity's closed rim is a curve whose own ends lie beside the wall's seam by up to
+the rim's tolerance, and its vertex is on the seam.
+
 **One image for each vertex.** Where two faces of one operand that are not adjacent come within the
 tolerance of each other, as the two faces of a wedge do near its knife edge, the operand is thinner
 than the tolerance there, and a vertex of the other operand lying on that stretch is on both faces.

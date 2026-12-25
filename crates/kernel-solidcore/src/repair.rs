@@ -856,23 +856,10 @@ fn hole(r: &Brep, edges: &[u32]) -> Hole {
     faces.sort_unstable();
     faces.dedup();
     let at: Vec<Vec3> = edges.iter().filter_map(|&e| points(r, e, 2).get(1).copied()).collect();
-    let along: Vec<Vec3> = edges.iter().flat_map(|&e| points(r, e, 8)).collect();
     let tol = edges.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
     let planes = faces.iter().all(|&f| r.faces.get(f).is_some_and(|face| plane_of(&face.surface).is_some()));
-    let flat = planes && plane_through(&along).is_some_and(|(o, n)| along.iter().all(|p| (*p - o).dot(n).abs() <= tol));
+    let flat = planes && crate::fill::planar_boundary(r, edges, tol);
     Hole { faces, edges: at, continuity: if flat { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None }
-}
-
-/// The plane of a closed polygon's points (Newell's normal, through their centroid); `None`
-/// where they enclose no area.
-fn plane_through(pts: &[Vec3]) -> Option<(Vec3, Vec3)> {
-    let n = pts.len();
-    if n < 3 {
-        return None;
-    }
-    let c = pts.iter().fold(Vec3::ZERO, |s, p| s + *p) * (1.0 / n as f64);
-    let normal = (0..n).filter_map(|i| Some((pts.get(i)?, pts.get((i + 1) % n)?))).fold(Vec3::ZERO, |s, (p, q)| s + (*p - c).cross(*q - c));
-    Some((c, normal.normalized()?))
 }
 
 /// A plane surface's point and unit normal.
@@ -1080,6 +1067,39 @@ mod tests {
 
     fn bore(x: f64, y: f64, z: f64, r: f64, h: f64) -> Body {
         crate::cylinder(Vec3::new(x, y, z), Vec3::Z, r, h).unwrap()
+    }
+
+    #[test]
+    fn every_flat_side_is_repaired_in_its_own_plane() {
+        // On the side walls the edges in discovery order used to cancel in the area vector.
+        for size in [Vec3::new(20.0, 20.0, 10.0), Vec3::new(40.0, 24.0, 10.0)] {
+            let block = box_solid(Vec3::ZERO, size).unwrap();
+            let axis = Vec3::new(1.0, 2.0, 3.0).normalized().unwrap();
+            let turned = transform(&block, Vec3::ZERO, Vec3::ZERO, axis, std::f64::consts::FRAC_PI_6).unwrap();
+            for solid in [&block, &turned] {
+                assert_eq!(solid.face_count(), 6);
+                for face in 0..solid.face_count() {
+                    let p = on_face(solid, face);
+                    comes_back(solid, &[[p.x, p.y, p.z]], 1);
+                }
+            }
+        }
+        // A side with a bore needs one face with an inner loop, not two caps.
+        let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let drill = crate::cylinder(Vec3::new(-1.0, 10.0, 5.0), Vec3::X, 3.0, 22.0).unwrap();
+        comes_back(&cut(&block, &drill), &[[20.0, 2.0, 5.0]], 2);
+    }
+
+    #[test]
+    fn a_planar_rim_on_a_curved_wall_still_calls_for_a_tangent_patch() {
+        let cylinder = bore(0.0, 0.0, 0.0, 5.0, 10.0);
+        let top = crate::surfaces::picked_face(&cylinder, Vec3::new(0.0, 0.0, 10.0)).unwrap();
+        let kept: Vec<_> = (0..cylinder.face_count()).filter(|&f| f != top).map(|f| on_face(&cylinder, f)).collect();
+        let open = copy_faces(&cylinder, &kept).unwrap();
+        let record = open.record();
+        let edges = free_edges(record).unwrap();
+        assert!(!edges.is_empty());
+        assert_eq!(hole(record, &edges).continuity, Continuity::G1);
     }
 
     /// #37221: a plate with a hole and no bottom came back closed with the bottom drawn over the hole and
