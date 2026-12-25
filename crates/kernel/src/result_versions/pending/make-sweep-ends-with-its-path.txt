@@ -1,0 +1,1 @@
+make: a sweep along lines that turn by a millionth of a radian or less ends where its path ends, not beside it (#15031)
