@@ -961,12 +961,19 @@ fn wedge_samples(
     Ok(out)
 }
 
+/// How far, as a part of the size asked, one offset for a chain may take the setbacks of an edge
+/// that has an offset of its own, where the chain is refused with it.
+const CHAIN_OFFSET_ROOM: f64 = 0.01;
+
 /// The edges (indices into `edges`) not between planes that hold their size with one offset of
 /// their own, where an edge between planes on their chain, of their size, asks for another: the
 /// offsets at the edge's wedge are the same all along it to within half the body's tolerance
 /// ([`wedge_samples`] and [`widest_wedge_bound`]), and differ by more from those at the planar
 /// edge's. `flags` are which edges lie between planes and which are knife edges. An edge whose
 /// widest wedge cannot be bounded is left out: it takes the chain's offset, as before.
+///
+/// With each, whether the planar edges' offsets would keep its setbacks within
+/// [`CHAIN_OFFSET_ROOM`] of the size asked.
 ///
 /// # Errors
 ///
@@ -979,7 +986,7 @@ fn steady_beside_planes<C: PartialEq>(
     chains: &[C],
     flags: [&[bool]; 2],
     wedges: &[f64],
-) -> Result<Vec<usize>> {
+) -> Result<Vec<(usize, bool)>> {
     let [planes, knife] = flags;
     let tol = 0.5 * b.tolerance();
     let offsets = |size: ChamferSize, w: f64| {
@@ -999,12 +1006,29 @@ fn steady_beside_planes<C: PartialEq>(
         let Some(here) = offsets(size, own) else {
             continue;
         };
-        let mut other_offset = false;
+        let keeps_size = |there: [f64; 2]| {
+            let made = ChamferDefinition::of_offsets(there, own).map(|c| c.setbacks());
+            let asked = ChamferDefinition::new(size, own).map(|c| c.setbacks());
+            made.is_ok_and(|made| {
+                asked.is_ok_and(|asked| {
+                    made.iter()
+                        .zip(asked)
+                        .all(|(m, a)| (m - a).abs() <= CHAIN_OFFSET_ROOM * a)
+                })
+            })
+        };
+        let (mut other_offset, mut close) = (false, true);
         for (other, &w) in wedges.iter().enumerate() {
-            other_offset |= is(planes, other)
-                && chains.get(other) == chains.get(index)
-                && value(OP_ALONG, sizes, other)? == size
-                && offsets(size, w).is_some_and(|there| apart(here, there));
+            if !is(planes, other)
+                || chains.get(other) != chains.get(index)
+                || value(OP_ALONG, sizes, other)? != size
+            {
+                continue;
+            }
+            if let Some(there) = offsets(size, w).filter(|&there| apart(here, there)) {
+                other_offset = true;
+                close &= keeps_size(there);
+            }
         }
         if !other_offset {
             continue;
@@ -1020,7 +1044,7 @@ fn steady_beside_planes<C: PartialEq>(
             .iter()
             .all(|&w| offsets(size, w).is_some_and(|there| !apart(here, there)))
         {
-            out.push(index);
+            out.push((index, close));
         }
     }
     Ok(out)
@@ -1912,7 +1936,8 @@ impl FilletSession<'_> {
         // makes it another size (#36730): it keeps its own, and the chain's other edges are held
         // station by station, as between two edges between planes that differ. So too where the
         // blend is tried again with one offset for its open chains: refused with its own, the
-        // edge would be built the wrong size all along it, with no message (#40078).
+        // edge would be built the wrong size all along it, with no message (#40078). Only where
+        // that offset is right for it to a hundredth of its size is it taken there.
         let mut keeps_own = vec![false; edges.len()];
         if !conic {
             let steady = steady_beside_planes(
@@ -1924,10 +1949,15 @@ impl FilletSession<'_> {
                 [&between_planes, &knife],
                 &wedges,
             )?;
-            if !steady.is_empty() {
-                super::note_chain_keeping_own_offsets();
-            }
-            for index in steady {
+            for (index, close) in steady {
+                if close {
+                    if super::open_chains_one_offset() {
+                        continue;
+                    }
+                    super::note_open_chain_stationwise();
+                } else {
+                    super::note_chain_keeping_own_offsets();
+                }
                 let Some(&id) = edges.get(index) else {
                     continue;
                 };
@@ -1940,8 +1970,10 @@ impl FilletSession<'_> {
                     }
                     self.objects.own_offset_chamfers.push(id);
                 }
-                for (keeps, chain) in keeps_own.iter_mut().zip(&chains) {
-                    *keeps |= Some(chain) == chains.get(index);
+                let size = value(OP_ALONG, sizes, index)?;
+                for (other, keeps) in keeps_own.iter_mut().enumerate() {
+                    *keeps |= chains.get(other) == chains.get(index)
+                        && value(OP_ALONG, sizes, other)? == size;
                 }
             }
         }
