@@ -5711,7 +5711,7 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     // face's centre are its centroid when the face has no hole. No kernel family numbers them:
     // saved ones rebuild once.
     let reads_face_centroid = match &f.kind {
-        FeatureKind::Scale { about: Some(ScaleAbout::Pick { at }), .. } => matches!(at, crate::construct::GeoRef::Face { .. }),
+        FeatureKind::Scale { about: Some(ScaleAbout::Pick { at, .. }), .. } => matches!(at, crate::construct::GeoRef::Face { .. }),
         FeatureKind::FramePlate { .. } => true,
         FeatureKind::SurfaceMatch { faces, .. } => faces.is_empty(),
         FeatureKind::Align { from_frame, to_frame, .. } => {
@@ -10824,6 +10824,14 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         reads.placed_body(st, &anchor.target.body);
         reads.paths.push(anchor.path.clone());
         reads.paths.push(anchor.author_path.clone());
+    }
+    // A Scale about a construction point takes it into its bodies' part: it reads where both are
+    // placed, the point's part above.
+    if let FeatureKind::Scale { bodies, body_features, about: Some(ScaleAbout::Pick { placed: true, .. }), .. } = &f.kind {
+        for body in bodies {
+            reads.placed_body(st, body);
+        }
+        reads.all |= !body_features.is_empty();
     }
     if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { reference1, reference2, .. }, .. } = &f.kind {
         for end in reference1.iter().chain(reference2) {
@@ -39309,8 +39317,14 @@ fn eval_feature_kind(
             let o = match about {
                 None => origin.0,
                 Some(ScaleAbout::Centre) => bodies_centre(st, &resolved_bodies, along)?,
-                Some(ScaleAbout::Pick { at }) => {
-                    crate::construct::scale_point(&crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component }, at)?
+                Some(ScaleAbout::Pick { at, placed }) => {
+                    let ctx = crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component };
+                    // Several bodies share the first one's frame, as the command reads its vectors.
+                    let bodies = resolved_bodies.first().and_then(|n| st.body(n)).filter(|_| *placed).map(|b| body_world(doc, b));
+                    match bodies {
+                        Some(frame) => crate::construct::placed_scale_point(&ctx, at, &frame)?,
+                        None => crate::construct::scale_point(&ctx, at)?,
+                    }
                 }
             };
             if !o.is_finite() {

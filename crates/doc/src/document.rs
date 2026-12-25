@@ -1155,9 +1155,16 @@ impl ThinSide {
 pub enum ScaleAbout {
     /// The centre of the bodies' exact bounding box, as the features before the Scale leave them.
     Centre,
-    /// A picked vertex, sketch point, construction point, circular edge or face (a flat face's
-    /// middle, a hole's or shaft's round end), found by its reference.
-    Pick { at: GeoRef },
+    /// A picked vertex, sketch point, construction point, middle of an edge, circular edge or face
+    /// (a flat face's middle, a hole's or shaft's round end), found by its reference.
+    Pick {
+        at: GeoRef,
+        /// The construction point `at` stands where its own part is placed, and is taken from there
+        /// into the bodies' part (#39319). A Scale saved without it reads the point's coordinates
+        /// as the bodies' own, which is another place when the two parts are placed apart.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        placed: bool,
+    },
 }
 
 /// Revolve axis.

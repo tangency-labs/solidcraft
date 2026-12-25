@@ -147,6 +147,9 @@ fn same_item(a: &Sel, b: &Sel) -> bool {
 /// In a joint origin input snap points belong to a face (#11476): an edge, or a body vertex that
 /// isn't a woken point, stands for the flat face beside it ([`face_context`]; `hits` again),
 /// whose normal a pick there takes and which is lit ([`lit_face`]).
+///
+/// Scale's Base point ([`crate::selection::SelInput::is_scale_base`]) wakes an edge under the
+/// pointer as a field for one point does, and no face: that is a pick itself there.
 pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj, Pos2)>) {
     if app.dialog.is_none() {
         app.viewport.snapped.clear();
@@ -182,7 +185,9 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     }
     let joint = joint_input(app);
     let is_woken = |p: Vec3| app.viewport.woken.points.iter().any(|w| w.at.dist(p) <= 1e-6 * (1.0 + p.len()));
+    let scale_base = app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.is_scale_base());
     let hovered = match app.viewport.hover.as_ref() {
+        Some(Hit::Face { .. }) if scale_base => None,
         Some(h @ Hit::Edge { .. }) if joint => face_context(app, h, hits, near).or_else(|| item_of(app, h)),
         Some(h @ Hit::Vertex { point, .. }) if joint && !is_woken(*point) => face_context(app, h, hits, near),
         Some(h) => item_of(app, h),
@@ -192,7 +197,7 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     let under = hits
         .iter()
         .find_map(|h| item_of(app, h))
-        .filter(|i| matches!(i, Sel::ExternalSketchCurve { .. }) || (edges && matches!(i, Sel::Edge { .. })));
+        .filter(|i| matches!(i, Sel::ExternalSketchCurve { .. }) || ((edges || scale_base) && matches!(i, Sel::Edge { .. })));
     let Some(item) = under.or(hovered) else { return };
     if app.viewport.woken.has(&item) || app.viewport.woken.kept_over.as_ref().is_some_and(|k| same_item(k, &item)) {
         return;

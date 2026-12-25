@@ -3141,6 +3141,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
     keep_scale_thread_records(&f, &mut nf);
+    if !sets_path(set, "about.placed") {
+        keep_scale_point_reading(&f, &mut nf);
+    }
     keep_connectors_nearest_for_the_same_points(&f.kind, &mut nf.kind);
     let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
@@ -5289,6 +5292,18 @@ fn keep_scale_thread_records(before: &Feature, after: &mut Feature) {
     }
 }
 
+/// A Scale saved before it took a construction point from where its part is placed keeps reading it
+/// as it did through an edit or a redefine that keeps the point; another point is a new pick.
+fn keep_scale_point_reading(before: &Feature, after: &mut Feature) {
+    use solidcraft_doc::ScaleAbout::Pick;
+    if let (FeatureKind::Scale { about: Some(Pick { at: was, placed: false }), .. }, FeatureKind::Scale { about: Some(Pick { at, placed }), .. }) =
+        (&before.kind, &mut after.kind)
+        && at == was
+    {
+        *placed = false;
+    }
+}
+
 /// An old design's To, From and To2 picks keep their older reading (`pick_clamped`: moved clear of the
 /// face's edges) through an edit or a redefine that keeps every one of them as it was; a pick made again
 /// is a new pick, kept exactly where it was made, as a new extrude's is.
@@ -6453,6 +6468,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
+    keep_scale_point_reading(&old, &mut new);
     keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);

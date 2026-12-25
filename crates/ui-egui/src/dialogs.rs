@@ -318,7 +318,7 @@ crate::dialog_descriptor::dialog_descriptors! {
         // Uniform and per-axis scaling keep independent drafts (#10782). The bodies
         // scale about the picked base point (a hole's or shaft's face: its round end's centre), else
         // the kept one, else their centre.
-        Scale("solid.scale", "SCALE", [("Bodies", selection::BODY_OR_FEATURE, true), ("Base point", selection::VERTICES | selection::FACES | selection::POINTS | selection::EXTERNAL_POINTS | selection::ORIGIN, false)],
+        Scale("solid.scale", "SCALE", [("Bodies", selection::BODY_OR_FEATURE, true), ("Base point", selection::SCALE_BASE_PICKS, false)],
             FeatureKind::Scale { factor, factors, .. }) {
             factor: String = "2".into() => factor.to_string(),
             factor_x: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[0].to_string()),
@@ -3357,11 +3357,11 @@ impl Dialog {
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
     }
 
-    /// A round edge where a 3D point is wanted stands for its centre: a construction point's
-    /// input keeps the edge (its centre is found again as the model changes), a face place
-    /// (a hole's) is taken at the centre when it lies on the face under the cursor, and any other
-    /// point input takes the centre as a point. Inputs that take edges themselves keep the edge
-    /// (Move's points find its centre, `dialogs_move::sel_point`).
+    /// A round edge where a 3D point is wanted stands for its centre: a construction point's input
+    /// and Scale's base point keep the edge (its centre is found again as the model changes), a
+    /// face place (a hole's) is taken at the centre when it lies on the face under the cursor, and
+    /// any other point input takes the centre as a point. Inputs that take edges themselves keep
+    /// the edge (Move's points find its centre, `dialogs_move::sel_point`).
     fn circle_centre_pick(&self, s: &Session, inp: &SelInput, h: &Hit, snap: Option<&FaceSnap>) -> Option<Sel> {
         let Hit::Edge { body, index, mid, .. } = h else { return None };
         let a = inp.accept;
@@ -3373,7 +3373,7 @@ impl Dialog {
         if places {
             return snap?.place_at(centre);
         }
-        Some(if matches!(self.kind, Kind::Construct { .. }) {
+        Some(if matches!(self.kind, Kind::Construct { .. } | Kind::Scale { .. }) {
             Sel::Edge { body: body.clone(), index: *index, point: *mid }
         } else {
             Sel::Vertex { body: body.clone(), point: centre }
@@ -11673,12 +11673,22 @@ pub(crate) fn emboss_plane_of(app: &SolveApp, dialog: &Dialog, sketch: u64) -> R
     .ok_or_else(|| "the Emboss author frame is degenerate".into())
 }
 
-/// A Scale's base point pick as the reference `solid.scale` saves: a vertex (the origin), a face,
-/// an edge, a sketch point or a construction point.
-fn scale_pick(s: &Session, x: &Sel) -> Option<Value> {
+/// A Scale's base point pick as the reference `solid.scale` saves: a vertex (the origin), a snap
+/// point, a face, a round edge for its centre, a sketch point or a construction point.
+fn scale_pick(app: &SolveApp, x: &Sel) -> Option<Value> {
+    use solidcraft_engine::snap::SnapKind;
+    let s = &app.session;
     Some(match x {
-        Sel::Vertex { body, .. } if body.is_empty() => json!({"type": "origin"}),
-        Sel::Vertex { point, .. } => json!({"vertex": pt(*point)}),
+        Sel::Vertex { body, point } => match crate::snap_wake::snapped(app, *point) {
+            // As a pick, not as a saved reference: the command takes a pick into the frame of the
+            // part it lies on, wherever that part is placed.
+            Some((Sel::Edge { point, .. }, snap)) if snap.kind == SnapKind::Middle => json!({"edge": pt(*point), "snap": "middle"}),
+            Some((Sel::Edge { point, .. }, snap)) if snap.kind == SnapKind::Centre => json!({"edge": pt(*point)}),
+            Some((item, snap)) => snap_ref(app, item, snap).ok()?,
+            None if !body.is_empty() => json!({"vertex": pt(*point)}),
+            None if *point == Vec3::ZERO => json!({"type": "origin"}),
+            None => return None,
+        },
         Sel::Face { point, .. } => json!({"face": pt(*point)}),
         Sel::Edge { point, .. } => json!({"edge": pt(*point)}),
         Sel::ExternalSketchPoint { sketch, id } => json!({"sketch": sketch, "point": id}),
@@ -12868,7 +12878,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     if matches!(x, Sel::Face { .. }) && crate::dialogs_assembly::snap_of(s, x).is_none() {
                         return Err("This face has no centre to scale about: pick a flat or round face, a vertex or a point".into());
                     }
-                    p["about"] = scale_pick(s, x).ok_or("Pick a vertex, a face or a point to scale about")?;
+                    p["about"] = scale_pick(app, x).ok_or("Pick a vertex, a face or a point to scale about")?;
                     // An edited Scale from before kept a fixed point: the pick replaces it.
                     if d.extra.contains_key("origin") {
                         p["origin"] = Value::Null;
@@ -17107,7 +17117,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 Some(solidcraft_engine::doc::ScaleAbout::Centre) => {
                     d.extra.insert("about".into(), json!("centre"));
                 }
-                Some(solidcraft_engine::doc::ScaleAbout::Pick { at }) => {
+                Some(solidcraft_engine::doc::ScaleAbout::Pick { at, .. }) => {
                     if let Ok(v) = serde_json::to_value(at) {
                         d.extra.insert("about".into(), v);
                     }

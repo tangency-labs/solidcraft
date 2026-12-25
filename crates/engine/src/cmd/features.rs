@@ -10710,12 +10710,15 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(c)) if c == "centre" || c == "center" => Some(solidcraft_doc::ScaleAbout::Centre),
         // A pick on the placed model is named on the body under it, which the pick was taken into
         // the frame of: another body whose own frame has a face there is not taken instead.
-        Some(v) => Some(solidcraft_doc::ScaleAbout::Pick {
-            at: match picked_body(s, v) {
+        Some(v) => {
+            let at = match picked_body(s, v) {
                 Some(body) => super::construct::geo_on_body(s, Some(v), cmd, "about", &body)?,
                 None => super::construct::geo(s, Some(v), cmd, "about")?,
-            },
-        }),
+            };
+            // A point of the design, not of a body: it is taken from where its part is placed.
+            let placed = matches!(at, GeoRef::ConstructPoint { .. } | GeoRef::Datum { .. });
+            Some(solidcraft_doc::ScaleAbout::Pick { at, placed })
+        }
     };
     add_feature(
         s,

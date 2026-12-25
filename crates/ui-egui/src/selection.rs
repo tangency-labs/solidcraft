@@ -123,6 +123,9 @@ pub const ORIGIN: Accept = 4096;
 pub const SKETCH_LINES: Accept = 8192;
 /// Sketch points with an explicit source sketch; only for commands that consume external references.
 pub const EXTERNAL_POINTS: Accept = 16384;
+/// What Scale's Base point takes: a point of the model as [`POINT_PICKS`] has them, and a face for
+/// its middle or its round end ([`SelInput::is_scale_base`]).
+pub const SCALE_BASE_PICKS: Accept = POINT_PICKS | EXTERNAL_POINTS | FACES;
 /// Named construction points.
 pub const CONSTRUCTION_POINTS: Accept = 32768;
 /// Snap points: an edge or face hovered wakes its centre, middle and ends (`snap_wake`).
@@ -295,6 +298,14 @@ impl SelInput {
         self
     }
 
+    /// Is this Scale's Base point? It takes the points of a point field but has no point purpose: a
+    /// face there is a pick of its own. So an edge under the pointer offers its middle, as in a point
+    /// field, and a face offers none of its points, which would take the click from the face
+    /// (`snap_wake::update`).
+    pub(crate) fn is_scale_base(&self) -> bool {
+        self.accept == SCALE_BASE_PICKS
+    }
+
     /// This input with points picked in order, repeats allowed (see [`SelInput::ordered_points`]).
     pub fn ordered_points(mut self) -> SelInput {
         self.ordered_points = true;
@@ -323,6 +334,8 @@ impl SelInput {
             // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
             || (self.other_sketches
                 && matches!(sel, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. }))
+            // As in a field for one point of the model.
+            || (self.is_scale_base() && matches!(sel, Sel::PlacedSketchPoint { .. }))
     }
 
     /// The selection a hit stands for, if this input accepts it. A curve of another sketch than

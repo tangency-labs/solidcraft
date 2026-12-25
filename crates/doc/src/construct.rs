@@ -1039,6 +1039,29 @@ pub(crate) fn scale_point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     }
 }
 
+/// [`scale_point`] for a Scale that takes a construction point from where it is placed: `bodies` is
+/// the frame the scaled bodies stand in, in the design. Any other reference is found in the
+/// bodies' own frame already.
+pub(crate) fn placed_scale_point(ctx: &Ctx, g: &GeoRef, bodies: &crate::Mat) -> Result<Vec3> {
+    let p = scale_point(ctx, g)?;
+    let owner = match g {
+        GeoRef::ConstructPoint { feature } => construct_owner(ctx, feature.0),
+        // A component's origin point, which is found as this feature's component sees it.
+        GeoRef::Datum { .. } => ctx.component,
+        _ => return Ok(p),
+    };
+    let from = ctx.doc.component_transform(owner);
+    if from == *bodies { Ok(p) } else { point_between(&from, bodies, p) }
+}
+
+/// The point `p` of the frame `from`, as the frame `to` has it.
+fn point_between(from: &crate::Mat, to: &crate::Mat, p: Vec3) -> Result<Vec3> {
+    use solidcraft_kernel::affine;
+    let inverse = affine::inverse(to).map_err(|_| bad("the feature's component frame is invalid"))?;
+    let relative = affine::then(from, &inverse).map_err(|_| bad("the feature's component frame is invalid"))?;
+    Ok(affine::apply_point(&relative, p.into()).into())
+}
+
 /// An edge of the model as a line: along a straight edge, or through the centre of a circular
 /// edge along its normal. The edge's curve decides which.
 fn line_of_edge(body: &ModelBody, index: usize) -> Result<(Vec3, Vec3)> {
@@ -1416,12 +1439,8 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             if owner == ctx.component || ctx.doc.occurrences.is_empty() {
                 return Ok(ObjectAt::Point(p));
             }
-            use solidcraft_kernel::affine;
-            let inverse =
-                affine::inverse(&ctx.doc.component_transform(ctx.component)).map_err(|_| bad("the feature's component frame is invalid"))?;
-            let relative =
-                affine::then(&ctx.doc.component_transform(owner), &inverse).map_err(|_| bad("the feature's component frame is invalid"))?;
-            Ok(ObjectAt::Point(affine::apply_point(&relative, p.into()).into()))
+            let (from, to) = (ctx.doc.component_transform(owner), ctx.doc.component_transform(ctx.component));
+            Ok(ObjectAt::Point(point_between(&from, &to, p)?))
         }
         GeoRef::Origin => Ok(ObjectAt::Point(point(ctx, &GeoRef::Origin)?)),
         _ => Err(bad("not supported yet: To / From Object on this reference; give a plane, a construction point or a sketch point")),
