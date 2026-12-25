@@ -74,13 +74,13 @@ only when the component has annotations. The existing 3D Notes move into it too.
 | Drawing GD&T | `crates/doc/src/drawing/gdt.rs`, `engine/src/cmd/drawing_gdt.rs`, `ui-egui/src/drawing_workspace/gdt.rs` (#26104) | `Controls` (Edge, Face outline, size Dimension), the pick, place and panel flow, searchable comboboxes, and findings instead of refusals |
 | Drawing dimensions from the model | `drawing/dimension.rs` `ModelDimension::Sketch { sketch, constraint }`, `drawing.dimension.from_model` | A drawing already shows a sketch's dimension by reference |
 | 3D Notes | `crates/doc/src/notes.rs` (`Note`: `id`, world `anchor`, `text`, `hidden`), `ui-egui/src/model_notes.rs`, `note.add/update/delete/list` (#27127) | A screen-facing callout. Notes are design-wide, with no component, no Browser row, and a hidden note comes back only through undo |
-| Weld records | `crates/doc/src/weld.rs`: `WeldRecord { id, number, label, settings, symbol }` and `WeldSettings` (type, sizes, spans, all-around, field weld, ISO 4063 process, `symbol_standard`: `iso2553_2019_a`, `iso2553_2019_b` or `aws_a2_4_2020`, ...). `WeldSettings::symbol()` builds the symbol record from the settings | Everything a weld symbol says is already known. The settings the symbol subset can't show stay in the record, and no symbol is made up for them |
+| Weld records | `crates/feature-weld/src/weld.rs`: `WeldRecord { id, number, label, settings, symbol }` and `WeldSettings` (type, sizes, spans, all-around, field weld, ISO 4063 process, `symbol_standard`: `iso2553_2019_a`, `iso2553_2019_b` or `aws_a2_4_2020`, ...). `WeldSettings::symbol()` builds the symbol record from the settings | Everything a weld symbol says is already known. The settings the symbol subset can't show stay in the record, and no symbol is made up for them |
 | Weld symbol record and strokes | `crates/feature-weld/src/symbol_drawing.rs` (KazW, #21761: `Weld`, `WeldSide`, `Kind`, `Size`, semantic `Side`, `Convention` as a rendering choice), `symbol_mark.rs`, `weld_symbol.rs`. These are the "weld marks" moved out of solidcore | The one weld symbol record and its paper strokes |
 | Weld symbols on screen | `ui-egui/src/weld_symbol_paint.rs` (paper → plane → screen mapping), `ui-egui/src/weld_panel/symbol.rs` (the weld's symbol editor) | One renderer and one editor. FCFs on a plane reuse the same mapping. Drawings have **no** weld symbol placement record yet: placed symbols (#13063) are generic |
 | Drafting profiles | `crates/doc/src/drafting_profile.rs`: built-ins `iso_129_1`, `iso_decimal_point`, `asme_y14_5` | The existing ISO/ASME choice, which also picks the weld symbol convention (4.6) |
 | Sheet-metal bends | `crates/doc/src/sheet.rs`: `BendInfo { angle_deg, radius, up, allowance, length, start, end }`, and the sheet rule's `AngleDisplay` (bend or included angle) that the DXF bend notes use; `sheet.bend_table`; flat pattern views draw bend lines (`engine/src/drawing_view.rs`, `bend_dashes_mm`) | Everything a bend note says is already known |
 | AP242 PMI in cadmpeg | `cadmpeg-ir` 0.6.12 `pmi.rs` (`PmiAnnotation`, `PmiTarget`, `PmiDefinition`: Datum, DatumSystem, DatumTarget, GeometricTolerance, Dimension, Presentation); `cadmpeg-codec-step` `reader/pmi.rs` and `export.rs` (`emit_pmi`) | The PMI arena #18275 refers to. It reads and writes semantic PMI |
-| STEP writer | `crates/kernel/src/step_out.rs` | Our AP242 writer. It keeps the `ADVANCED_FACE` ids for each body and face, so PMI can point at them |
+| STEP writer | `crates/kernel-solidcore/src/step_out.rs` | Our AP242 writer. It keeps the `ADVANCED_FACE` ids for each body and face, so PMI can point at them |
 | PMI test corpus | `solidcore/scripts/fetch-nist-pmi-corpus.sh` | The NIST CTC and FTC files that tholutz counted on #18275 |
 
 ## 4. Data model
@@ -225,7 +225,7 @@ Welds and bends already know everything their callouts say, so their callouts ar
 **Weld symbols**
 
 - **Source.** The weld record made by the weld features on main: fillet, butt and groove, tack, plug, stud, seam,
-  spot, surfacing and the rest (`WeldRecord` in `crates/doc/src/weld.rs`). The content is `WeldRecord.symbol` when
+  spot, surfacing and the rest (`WeldRecord` in `crates/feature-weld/src/weld.rs`). The content is `WeldRecord.symbol` when
   the weld's symbol editor set one. Otherwise it is `WeldSettings::symbol()`, which already builds the
   `feature_weld::symbol_drawing::Weld`: type, throat or leg size, intermittent spans, all-around, field weld, and a
   tail with the ISO 4063 process or "tack".
@@ -461,7 +461,7 @@ imports from and the shape the round-trip test compares.
 
 ### 8.2 Export (S3)
 
-- **The writer is ours** (`crates/kernel/src/step_out.rs`), as RFC 0021 says ("STEP is ours"). The PMI has to point
+- **The writer is ours** (`crates/kernel-solidcore/src/step_out.rs`), as RFC 0021 says ("STEP is ours"). The PMI has to point
   at the very `ADVANCED_FACE` and `EDGE_CURVE` instances our writer emits, and `step_out.rs` already keeps those ids
   for each body and face.
 - It is opt-in at first: `pmi: true` on `file.export_step` and a checkbox in the Export panel. It becomes the

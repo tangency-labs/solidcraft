@@ -1040,15 +1040,18 @@ fn order_regions_from_infinite(k: &Kernel, brep: &mut Brep) -> Result<()> {
     Ok(())
 }
 
-fn extract_solid_inner(
+/// [`extract_material`] with the map from the copy's entities back to the complex's: the
+/// joined sheet offset's `extract_sheet` (tangency-labs/solidcraft#32027) reads its pieces
+/// through it.
+///
+/// # Errors
+///
+/// As [`extract_material`].
+pub(super) fn extract_material_mapped(
     k: &mut Kernel,
     arrangement: &Arrangement,
     labelled: &LabelledArrangement,
-    options: ExtractOptions,
-    raw: Option<&RawOffsetSurface>,
-    source_brep: Option<&Brep>,
-    mut notifications: Option<&mut OffsetNotifications<'_>>,
-) -> Result<Brep> {
+) -> Result<(Brep, CopyBrepMap<EntityRef>)> {
     k.check_cancelled(OP)?;
 
     let mut material_orig_regions = BTreeSet::new();
@@ -1079,9 +1082,6 @@ fn extract_solid_inner(
         false,
         true,
     )?;
-    if let Some(ref notifications) = notifications {
-        brep.set_key(notifications.result_brep.key);
-    }
 
     let mut material_copy_regions: Vec<RegionId> = Vec::new();
     for copy_region in bp1::regions(&brep, None)? {
@@ -1102,6 +1102,91 @@ fn extract_solid_inner(
     }
 
     bp5::make_manifold(k, &mut brep, Some(&material_copy_regions), false)?;
+    Ok((brep, copy_map))
+}
+
+pub(super) fn set_void_flags(k: &mut Kernel, brep: &mut Brep) -> Result<()> {
+    if bp1::regions(brep, None)?.len() > 1 {
+        let prev_edit = brep.editing_enabled();
+        brep.set_editing_enabled(false);
+        let inf_status = stitch::find_and_set_infinite_region(
+            k,
+            brep,
+            None,
+            bp1::SetRegionVoidType::InfiniteRegionSwap,
+            None,
+        );
+        brep.set_editing_enabled(prev_edit);
+        inf_status?;
+    }
+
+    for region in bp1::regions(brep, None)? {
+        let is_inf = Some(region) == brep.infinite_region();
+        brep.region_mut(region)?.is_void = i32::from(is_inf);
+    }
+    if bp5::alternating_void_flags(brep)?.is_none() {
+        return Err(failed(OffsetFailure::Defect {
+            why: "extracted boundary faces do not alternate cleanly between material and void",
+        }));
+    }
+    bp5::set_alternating_void_flags(brep)?;
+    Ok(())
+}
+
+/// Canonicalizes planar faces, removes redundant arrangement splits (preserving `keep_edges`),
+/// and restores exact analytic intersection curves on boundary edges.
+pub(super) fn finish_extracted(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    options: ExtractOptions,
+    keep_edges: Option<&[EdgeId]>,
+) -> Result<()> {
+    if options.canonicalize_planes {
+        let prev_edit = brep.editing_enabled();
+        brep.set_editing_enabled(true);
+        let canon_res = with_simple_notification_stores(brep, |brep, stores| {
+            let faces = bp1::faces(brep, None)?;
+            for f in faces {
+                k.check_cancelled(OP)?;
+                canonicalize_planar_face(k, brep, f, stores)?;
+            }
+            Ok(())
+        });
+        brep.set_editing_enabled(prev_edit);
+        canon_res?;
+    }
+
+    if options.merge_redundant_splits {
+        let prev_edit = brep.editing_enabled();
+        brep.set_editing_enabled(true);
+        let merge_res = bp5::remove_topological_edges_and_vertices(k, brep, keep_edges, None);
+        brep.set_editing_enabled(prev_edit);
+        merge_res?;
+    }
+
+    if options.make_analytic_edges_exact {
+        with_simple_notification_stores(brep, |brep, stores| {
+            make_edges_on_analytics_exact(k, brep, stores)
+        })?;
+    }
+
+    brep.refresh_cached_topology();
+    Ok(())
+}
+
+fn extract_solid_inner(
+    k: &mut Kernel,
+    arrangement: &Arrangement,
+    labelled: &LabelledArrangement,
+    options: ExtractOptions,
+    raw: Option<&RawOffsetSurface>,
+    source_brep: Option<&Brep>,
+    mut notifications: Option<&mut OffsetNotifications<'_>>,
+) -> Result<Brep> {
+    let (mut brep, copy_map) = extract_material_mapped(k, arrangement, labelled)?;
+    if let Some(ref notifications) = notifications {
+        brep.set_key(notifications.result_brep.key);
+    }
 
     if bp1::regions(&brep, None)?.len() > 1 {
         let prev_edit = brep.editing_enabled();

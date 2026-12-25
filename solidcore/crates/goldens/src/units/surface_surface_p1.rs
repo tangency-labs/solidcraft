@@ -1694,4 +1694,43 @@ mod tests {
             );
         }
     }
+
+    /// A trim that runs along a side of its face's domain a hair outside it keeps its whole
+    /// length up to the domain's corners (#36577). It runs along u = 0 of [0, 1]^2 from (0, 0)
+    /// to (0, 1) over [0, 1], d outside from v = 0.75 on, or all along, and is extended to
+    /// [-10, 11] as the offset extends its trims. Where it is outside it passes the corner d
+    /// past the end of the side v = 0 or v = 1 and never meets that side's line: the offset
+    /// then found a 15 mm gap at the edge's end. For d = 2e-9, a fitted trim's noise, the
+    /// interval is the whole trim, [0, 1], from either end. For d = 1e-3 the trim leaves the
+    /// domain, and the interval reaches past its end, as before.
+    #[test]
+    fn find_ivl_keeps_a_trim_that_passes_the_domains_corner_by_fitting_noise() {
+        use solidcore::geom::extent2d::Extent2d;
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let k = Kernel::default();
+        for (near, d) in [(0.0, 2e-9), (2e-9, 2e-9), (0.0, 1e-3)] {
+            for back in [false, true] {
+                let mut cpts =
+                    vec![[-near, 0.0, 0.0, 1.0], [-near, 0.25, 0.0, 1.0], [-d, 0.75, 0.0, 1.0], [-d, 1.0, 0.0, 1.0]];
+                if back {
+                    cpts.reverse();
+                }
+                let trim =
+                    curve_of(&CrvIn { dim: 2, cpts, p: 1, u: vec![0.0, 0.0, 0.25, 0.75, 1.0, 1.0] }).expect("curve");
+                let ext = trim
+                    .create_extended_curve(-10.0, ContinuityType::G1G2, true)
+                    .expect("extension")
+                    .expect("extended curve")
+                    .create_extended_curve(11.0, ContinuityType::G1G2, true)
+                    .expect("extension")
+                    .expect("extended curve");
+                let ivl = ext.natural_interval();
+                let inside = if back { 0.9 } else { 0.1 };
+                let got = find_uv_curve_ivl_in_domain::<Handle>(&k, &SmCurve::from(ext), &ivl, inside, &dom)
+                    .expect("interval");
+                let whole = got.min().abs() < 1e-8 && (got.max() - 1.0).abs() < 1e-8;
+                assert_eq!(whole, d < 1e-6, "{near} then {d} outside, back {back}: {got:?}");
+            }
+        }
+    }
 }

@@ -288,7 +288,9 @@ fn wr_578_issue_1528_plate_shells_on_a_clean_operand() {
         // since #2890 (precise properties integrate from the trims' base): +4.8e-4 from the
         // closed form 10400.212373846494 (issue_1950's), within the volume's accuracy
         // (1e-6); it was 10400.21299138017, +6.2e-4. Since `brep_volume` closes tolerant
-        // edges' gaps (#16735), +5.6e-9 from it (MEASURED); it was 10400.212852557255
+        // edges' gaps (#16735), +5.6e-9 from it; it was 10400.212852557255. Since the offset
+        // of a surface of revolution is its base's circles turned (#28775), the closed form
+        // itself (MEASURED); it was 10400.212432293585
         Some(new),
         1e-9
     ));

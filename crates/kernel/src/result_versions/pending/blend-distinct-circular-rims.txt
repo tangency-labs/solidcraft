@@ -1,1 +1,0 @@
-blend: internal Boolean cuts resolve distinct concentric rims within the contact tolerance (#29913)

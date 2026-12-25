@@ -4,8 +4,53 @@
 //! application that measures a mesh without a kernel run one implementation. The arithmetic is
 //! the kernel's, operation for operation; solidcore's mesh tests still cover it.
 
+use crate::vec_geom::Vec3Geom as _;
 use crate::vector::{add, cross, dot, scaled, sub};
+use cad_values::Vec3;
 use std::collections::{HashMap, HashSet};
+
+/// Area, area centroid and a shared facet direction for a mesh body measured as one face.
+/// The direction uses the legacy angular test on facet normals. Returns `None` if stopped,
+/// a triangle names a missing corner, or the area or centroid is not finite.
+pub fn faceted_area_properties(
+    points: &[Vec3],
+    triangles: &[[u32; 3]],
+    stopped: impl Fn() -> bool,
+) -> Option<(f64, Vec3, Option<Vec3>)> {
+    let mut area = 0.0;
+    let mut first_moment = Vec3::ZERO;
+    let mut normal = Vec3::ZERO;
+    let mut one_direction = true;
+    for &triangle in triangles {
+        if stopped() {
+            return None;
+        }
+        let [Some(a), Some(b), Some(c)] = triangle.map(|i| points.get(i as usize).copied()) else {
+            return None;
+        };
+        let cross = (b - a).cross(c - a);
+        let triangle_area = cross.len() * 0.5;
+        area += triangle_area;
+        first_moment += (a + b + c) * (triangle_area / 3.0);
+        if let Some(n) = cross.normalized() {
+            if normal == Vec3::ZERO {
+                normal = n;
+            } else if normal.dot(n) < 1.0 - 1e-6 {
+                one_direction = false;
+            }
+        }
+    }
+    let centroid = if area > 0.0 {
+        first_moment / area
+    } else {
+        Vec3::ZERO
+    };
+    (area.is_finite() && centroid.is_finite()).then_some((
+        area,
+        centroid,
+        (one_direction && normal != Vec3::ZERO).then_some(normal),
+    ))
+}
 
 /// Volume and centroidal inertia of a uniformly filled triangle mesh at unit density.
 #[derive(Debug, Clone, Copy, PartialEq)]

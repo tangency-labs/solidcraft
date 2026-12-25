@@ -32,7 +32,7 @@ use solidcore_kernel::curve::curve::CurveKind;
 use solidcore_kernel::curve::ellipse::Ellipse;
 use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{
-    EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
+    EntityRef, ErrorKind, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
 use solidcore_kernel::geom::axis2_placement::Axis2Placement;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -144,6 +144,10 @@ pub struct SheetPlan {
     pub displacements: BTreeMap<(FaceId, SheetSide), f64>,
     /// True when the spec is a two-sided thicken of a sheet body.
     pub is_thicken: bool,
+    /// A thicken's unmoved copies whose extension failed, so they keep their face's own domain
+    /// (`kept_if_unmoved`): the error's kind and the operation it came from, so a gap S2's
+    /// closedness check then finds on such a sheet names it as its cause (#32027).
+    pub unextended: BTreeMap<(FaceId, SheetSide), (ErrorKind, &'static str)>,
 }
 
 type DisplacementEntry = (FaceId, SheetSide, f64);
@@ -765,7 +769,12 @@ fn certify_general_offset(
     };
 
     let reg = if let Some(uv_box) = face_uv_box {
-        let least = least_wall(k, gw_nurb, total_d, Some(uv_box))?;
+        let least = solidcore_kernel::offset::construction::sheets::least_wall_at(
+            k,
+            gw_nurb,
+            total_d,
+            Some(uv_box),
+        )?;
         match crate::offset::offset_executive::p2::face_regularity(
             k, brep, face, gw_nurb, total_d, uv_box, least,
         )? {
@@ -1060,14 +1069,55 @@ fn extend_cone_full_turn(
     Ok(out)
 }
 
+/// The reach of a face's sheet moved by `d`: as far past the face as the neighbours' offsets
+/// meet it ([`reach::extension_reach`], the `unmoved` faces held where they are), plus `|d|`.
+///
+/// # Errors
+///
+/// Those of [`reach::extension_reach`].
+fn moved_face_reach(
+    k: &Kernel,
+    brep: &mut Brep,
+    fu: FaceuseId,
+    d: f64,
+    unmoved: &[FaceId],
+    tangency_tol_rad: f64,
+) -> Result<f64> {
+    let r = reach::extension_reach(k, brep, fu, d, unmoved, tangency_tol_rad)?;
+    Ok(r.unwrap_or(0.0) + d.abs())
+}
+
+/// The other side of a thicken's sheets.
+const fn side_across(side: SheetSide) -> SheetSide {
+    match side {
+        SheetSide::Forward => SheetSide::Reversed,
+        SheetSide::Reversed => SheetSide::Forward,
+    }
+}
+
+/// How far a sheet with nothing to reach (or a step wall, whose rails are its bounds) is
+/// extended past its boundary edges so each lies inside its surface's domain, not on its
+/// bound: the floor S2 already extends its rails and mitre candidates by (`100 tol`, four times
+/// over).
+pub(super) fn boundary_margin(tol: f64) -> f64 {
+    tol * 100.0 * 4.0
+}
+
 /// Extends an exact analytic surface (`Plane`, `Cone`, `Sphere`, `Torus`) along each valid
 /// domain side via [`Surface::continued`] so it keeps its exact analytic kind (`SurfaceKind`),
 /// rather than demoting into a bounded B-spline via `extended_sides_keeping_parameters`.
-///
 /// Partial cones/cylinders (`turn < 360°`) are promoted to full-360° canonical surfaces with
 /// axial slack (`reach_dist + 1.0`) because `Surface::continued` caps each angular side at a
 /// quarter of the remaining turn, which would chop closed curve-surface intersections open.
-fn extend_analytic_surface(
+pub(super) fn extend_analytic_surface(
+    k: &Kernel,
+    base: &Surface,
+    reach_dist: f64,
+) -> Result<Surface> {
+    extend_analytic_surface_with_tol(k, base, reach_dist, EFF_ZERO.sqrt())
+}
+
+fn extend_analytic_surface_with_tol(
     k: &Kernel,
     base: &Surface,
     reach_dist: f64,
@@ -1078,7 +1128,6 @@ fn extend_analytic_surface(
             return extend_cone_full_turn(k, base, cone, reach_dist.max(0.0), tol);
         }
     }
-
     if !(reach_dist.is_finite() && reach_dist > 0.0) {
         return Ok(base.clone());
     }
@@ -1167,12 +1216,15 @@ pub fn build_offset_sheets(
         }
     }
 
+    // Each moved sheet's reach, by face and side: a thicken's unmoved twin takes it too.
+    let mut moved_reaches: BTreeMap<(FaceId, SheetSide), f64> = BTreeMap::new();
     let mut plan = SheetPlan {
         sheets: Vec::new(),
         by_face: BTreeMap::new(),
         spine_faces: BTreeSet::new(),
         displacements,
         is_thicken,
+        unextended: BTreeMap::new(),
     };
 
     let mut best_fold: Option<(SolidError, f64)> = None;
@@ -1196,7 +1248,7 @@ pub fn build_offset_sheets(
             // Derived reach past the face for sharp-edge mitres (§5.2 of offset-and-shell.md).
             let unmoved_slice = unmoved_by_side.get(&side).map_or(&[][..], Vec::as_slice);
             let (raw_reach, reach_dist) = if d == 0.0 {
-                let r = unmoved_face_reach(
+                let own = unmoved_face_reach(
                     k,
                     brep,
                     fu,
@@ -1204,6 +1256,32 @@ pub fn build_offset_sheets(
                     &plan.displacements,
                     options.tangency_tol_rad,
                 )?;
+                let other = side_across(side);
+                let across = match plan.displacements.get(&(face, other)).copied() {
+                    Some(other_d) if plan.is_thicken && other_d != 0.0 => {
+                        if let Some(&r) = moved_reaches.get(&(face, other)) {
+                            r
+                        } else {
+                            let r = moved_face_reach(
+                                k,
+                                brep,
+                                fu,
+                                other_d,
+                                unmoved_by_side.get(&other).map_or(&[][..], Vec::as_slice),
+                                options.tangency_tol_rad,
+                            )?;
+                            moved_reaches.insert((face, other), r);
+                            r
+                        }
+                    }
+                    _ => 0.0,
+                };
+                let derived = own.max(across);
+                let r = if derived > 0.0 || !plan.is_thicken {
+                    derived
+                } else {
+                    boundary_margin(tol)
+                };
                 (r, r)
             } else {
                 let r = reach::extension_reach(
@@ -1217,7 +1295,9 @@ pub fn build_offset_sheets(
                 .unwrap_or(0.0);
                 let open_curve_r =
                     tangent_open_curved_reach(k, brep, fu, side, d, &plan.displacements)?;
-                (r, (r + d.abs()).max(open_curve_r + d.abs()))
+                let total = (r + d.abs()).max(open_curve_r + d.abs());
+                moved_reaches.insert((face, side), total);
+                (r, total)
             };
 
             let mut promoted_normal_flipped = false;
@@ -1232,7 +1312,7 @@ pub fn build_offset_sheets(
                     return Ok(());
                 };
                 if class == SheetClass::Regular && reach_dist > 0.0 {
-                    match extend_analytic_surface(k, &base, reach_dist, tol) {
+                    match extend_analytic_surface_with_tol(k, &base, reach_dist, tol) {
                         Ok(ext) if matches!(ext.kind(), SurfaceKind::BallPatch(_)) => {
                             extended = ext;
                         }
@@ -1352,8 +1432,9 @@ pub fn build_offset_sheets(
                             match kind_res {
                                 None | Some((_, SheetClass::Spine)) => BlendSheetResult::Spine,
                                 Some((base, SheetClass::Inverted)) => {
-                                    let extended =
-                                        extend_analytic_surface(k, &base, reach_dist, tol)?;
+                                    let extended = extend_analytic_surface_with_tol(
+                                        k, &base, reach_dist, tol,
+                                    )?;
                                     BlendSheetResult::Ready(
                                         Box::new(base),
                                         Box::new(extended),
@@ -1377,9 +1458,10 @@ pub fn build_offset_sheets(
                                                 0.0,
                                                 solidcore_kernel::surface::offset_definition::OffsetDefinition::bound,
                                             );
-                                            let extended =
-                                                extend_analytic_surface(k, &base, reach_dist, tol)
-                                                    .unwrap_or_else(|_| base.clone());
+                                            let extended = extend_analytic_surface_with_tol(
+                                                k, &base, reach_dist, tol,
+                                            )
+                                            .unwrap_or_else(|_| base.clone());
                                             BlendSheetResult::Ready(
                                                 Box::new(base),
                                                 Box::new(extended),
@@ -1441,7 +1523,8 @@ pub fn build_offset_sheets(
                             } else {
                                 reach_dist
                             };
-                            let extended = extend_analytic_surface(k, &base, ext_reach, tol)?;
+                            let extended =
+                                extend_analytic_surface_with_tol(k, &base, ext_reach, tol)?;
                             (base, extended, class, 0.0)
                         } else {
                             let revolved_exact = match surface.kind() {
@@ -1467,8 +1550,9 @@ pub fn build_offset_sheets(
                                                 } else {
                                                     reach_dist
                                                 };
-                                            let extended =
-                                                extend_analytic_surface(k, &base, ext_reach, tol)?;
+                                            let extended = extend_analytic_surface_with_tol(
+                                                k, &base, ext_reach, tol,
+                                            )?;
                                             Some((base, extended, class, 0.0))
                                         }
                                         RevolvedOffset::NonCircular => None,
@@ -1517,7 +1601,8 @@ pub fn build_offset_sheets(
                                 } else {
                                     reach_dist
                                 };
-                                let extended = extend_analytic_surface(k, &base, ext_reach, tol)?;
+                                let extended =
+                                    extend_analytic_surface_with_tol(k, &base, ext_reach, tol)?;
                                 promoted_normal_flipped = normal_flipped;
                                 (base, extended, class, 0.0)
                             } else {

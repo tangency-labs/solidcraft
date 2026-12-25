@@ -28,6 +28,8 @@ mod face;
 mod meeting_index;
 mod merge;
 mod open_lens;
+#[allow(dead_code)]
+mod open_splits;
 mod open_step;
 mod overhang;
 pub mod p1;
@@ -35,6 +37,8 @@ pub mod p2;
 pub mod past_axis;
 mod periodic_boundary;
 pub mod reach;
+mod round_end;
+mod short_wall;
 mod spurs;
 mod step_gaps;
 pub mod tube_pinch;

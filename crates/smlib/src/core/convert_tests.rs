@@ -590,7 +590,7 @@ fn offset_stand_ins(body: &Body) -> Vec<StandIn> {
         for (i, &f) in b.face_list().iter().enumerate() {
             let face = b.face(f)?;
             let (Some(s), Some(&t)) = (face.surface.as_ref(), stated.get(i)) else { continue };
-            let Some((net, bound)) = solidcore_ops::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
+            let Some((net, bound, _)) = solidcore_ops::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
             let d = face.uv_domain;
             let mut grid = Vec::new();
             for a in 0..=60 {
@@ -649,6 +649,7 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
         ],
         1,
         false,
+        Default::default(),
     )
     .unwrap();
     let fin = super::offset::thicken(&sheet, 1.2, true).unwrap();
@@ -688,6 +689,42 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
     let thickened = largest_edge_tolerance(&fin);
     assert!(largest > 2.0 * 1e-5, "{largest}");
     assert!(thickened >= 1e-5 && thickened <= 1e-5 + thickened_bound, "{thickened} (bound {thickened_bound})");
+}
+
+/// `z = 0.01 x² + 0.0003 x³ - 0.015 y²` over 40 x 30 about the origin as four bicubic patches that
+/// meet smoothly, stitched, then thickened 2 half each way. The skin behind is four implicit
+/// offsets, each of a patch extended past its neighbours. `ApproximateSurface` ends above the
+/// tolerance on such a face, so its certified net is written, though its knots are not proved
+/// smooth. The record is a valid solid. Its faces lie within 1e-5 of the wall's, and the skin
+/// behind has an area below 2000 (1200 in plan, slopes at most 0.76 and 0.45, moved 1 with
+/// curvatures below 0.05: 1200 x 1.34 x 1.05²), so its volume is within 0.02 of the wall's.
+#[test]
+fn a_sheet_of_smooth_patches_thickened_half_each_way_is_written() {
+    // a cubic's control values over `[a, b]`: its blossom at (a, a, a) to (b, b, b)
+    let control = |[a, b]: [f64; 2], square: f64, cube: f64| {
+        [[a, a, a], [a, a, b], [a, b, b], [b, b, b]].map(|[p, q, r]| square * (p * q + p * r + q * r) / 3.0 + cube * p * q * r)
+    };
+    let thirds = |[a, b]: [f64; 2]| [a, a + (b - a) / 3.0, b - (b - a) / 3.0, b];
+    let mut patches = Vec::new();
+    for x in [[-20.0, 0.0], [0.0, 20.0]] {
+        for y in [[-15.0, 0.0], [0.0, 15.0]] {
+            let (f, g) = (control(x, 0.01, 3e-4), control(y, -0.015, 0.0));
+            let points: Vec<Vec<[f64; 3]>> =
+                thirds(x).iter().zip(f).map(|(&px, fx)| thirds(y).iter().zip(g).map(|(&py, gy)| [px, py, fx + gy]).collect()).collect();
+            let (patch, _) = super::sheet_from_net([3, 3], None, &points, None).unwrap().unwrap();
+            patches.push(patch);
+        }
+    }
+    let sheet = solidcore_ops::stitch::sew(&patches.iter().collect::<Vec<_>>(), 1e-4).unwrap().body;
+    assert_eq!(counts(&sheet).unwrap(), [4, 12, 9]);
+    let wall = super::offset::thicken(&sheet, 2.0, true).unwrap();
+    assert_eq!(counts(&wall).unwrap(), [16, 32, 18]);
+    let back = from_arrays(&import::arrays(&record(&to_arrays(&wall).unwrap()), true).unwrap()).unwrap();
+    assert_eq!(counts(&back).unwrap(), [16, 32, 18]);
+    let report = super::check(&back, crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let (written, built) = (volume(&back, 1e-8).unwrap(), volume(&wall, 1e-8).unwrap());
+    assert!((written - built).abs() < 0.02, "{written} against {built}");
 }
 
 /// A rotated cuboid keeps its geometry when each plane origin moves within its plane.
@@ -846,6 +883,65 @@ fn a_cone_far_from_the_origin_record_stabilizes_after_one_import() {
         let v = back.volume(1e-9).unwrap();
         assert!(rel(v, want) < 1e-9, "round {round}: volume {v} vs {want}");
         rec = next;
+    }
+}
+
+/// A chamfered hole's cones come back the same once the body has been read: a plate's hole
+/// chamfered at its top rim (a cone), then the edge between that cone and the hole's wall (a
+/// second cone), each written and read four times after its first import. The reader rebuilt a
+/// chamfer's cone on its written NURBS form, which gives the generator's heights back only to
+/// rounding, so it kept the cone it worked out of the form with a NURB made again from its
+/// numbers: the next write wrote another form and the cone walked (its semi-angle 44.99999999999995,
+/// ...87, ...82 degrees), and a body read back after every feature met its cones as new ones,
+/// so its check tested every one again (a circular pattern of chamfers re-checked every earlier
+/// copy's cones, about a third of the pattern's time). Kept on the written form, the record
+/// after the first import is a fixed point, and the bodies keep their counts and volumes.
+#[test]
+fn a_chamfered_hole_record_stabilizes_after_one_import() {
+    use crate::Brep;
+    let plate = Brep::make_box([0.0, 0.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+    let hole = Brep::make_cylinder([20.0, 20.0, -1.0], 5.0, 12.0).unwrap();
+    let drilled = plate.boolean(&hole, BooleanOp::Subtract).unwrap().unwrap();
+    // (picks off the rims' seam vertex, which two edges meet at)
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let rim = |x0: f64, z: f64| [x0 + 20.0 + 5.0 * c, 20.0 + 5.0 * c, z];
+    let one = drilled.chamfer(&[rim(0.0, 10.0)], 1e-3, 1.0).unwrap();
+    let two = one.chamfer(&[rim(0.0, 9.0)], 1e-3, 0.3).unwrap();
+    // the same 3.6 m from the origin (#24663's countersinks)
+    let far_plate = Brep::make_box([3600.0, 0.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+    let far_hole = Brep::make_cylinder([3620.0, 20.0, -1.0], 5.0, 12.0).unwrap();
+    let far = far_plate.boolean(&far_hole, BooleanOp::Subtract).unwrap().unwrap();
+    let far = far.chamfer(&[rim(3600.0, 10.0)], 1e-3, 1.0).unwrap().chamfer(&[rim(3600.0, 9.0)], 1e-3, 0.3).unwrap();
+    // a round on the rim (a torus) and a ball cut into the plate (a sphere)
+    let torus = drilled.fillet(&[rim(0.0, 10.0)], 1e-3, 1.0).unwrap();
+    let ball = Brep::make_sphere([8.0, 8.0, 10.0], 4.0).unwrap();
+    let sphere = drilled.boolean(&ball, BooleanOp::Subtract).unwrap().unwrap();
+    for (name, body) in
+        [("rim chamfer", &one), ("cone to wall chamfer", &two), ("both chamfers 3.6 m out", &far), ("rim round", &torus), ("ball cut", &sphere)]
+    {
+        let first = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
+        let first_bytes = serde_json::to_vec(&first).unwrap();
+        let counts = body.counts().unwrap();
+        let want = body.volume(1e-9).unwrap();
+        let mut rec = first;
+        for round in 1..=4 {
+            let back = Brep::from_record(&rec, true).unwrap();
+            let next = back.to_native().unwrap();
+            let moved: Vec<usize> = rec
+                .faces
+                .iter()
+                .zip(&next.faces)
+                .enumerate()
+                .filter(|(_, (a, b))| serde_json::to_vec(&a.surface).unwrap() != serde_json::to_vec(&b.surface).unwrap())
+                .map(|(i, _)| i)
+                .collect();
+            assert!(moved.is_empty(), "{name}, round {round}: the surfaces of faces {moved:?} changed");
+            assert!(serde_json::to_vec(&next).unwrap() == first_bytes, "{name}, round {round}: record changed");
+            assert_eq!(back.counts().unwrap(), counts, "{name}, round {round}");
+            let v = back.volume(1e-9).unwrap();
+            assert!(rel(v, want) < 1e-9, "{name}, round {round}: volume {v} vs {want}");
+            rec = next;
+        }
     }
 }
 

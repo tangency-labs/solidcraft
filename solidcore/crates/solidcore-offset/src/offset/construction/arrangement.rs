@@ -16,10 +16,16 @@
 //!
 //! Deviations: not upstream. Pure data shapes and functions with no executive state, no global
 //! state, deterministic `BTreeMap`/`Vec` ordering, and cancellation polled inside loops.
+//!
+//! The merges run in one frame (#33598): when the union box of `∂B` and `Σ` is far from the
+//! origin, every operand moves once by the boolean's own rule
+//! ([`temporary_shift_of_box`]) and the complex moves back once, so the merges in between do
+//! not each move the whole accumulated complex to the origin and back.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use solidcore_kernel::boolean::api_brep::{non_manifold_boolean, piecewise_merge};
+use solidcore_kernel::boolean::merge::p1::temporary_shift_of_box;
 use solidcore_kernel::boolean::merge::p3::copy_brep;
 use solidcore_kernel::curve::curve::p8::CurveIntersectOptions;
 use solidcore_kernel::curve::curve::{Curve, CurveKind};
@@ -30,6 +36,7 @@ use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::topology::TopologyFailure;
 use solidcore_kernel::error::{EntityRef, Failure, Reason, Result, SolidError, SM_ERR};
 use solidcore_kernel::geom::a_object::BooleanOperation;
+use solidcore_kernel::geom::axis2_placement::Axis2Placement;
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
 use solidcore_kernel::geom::extent3d::Extent3d;
@@ -45,6 +52,7 @@ use solidcore_kernel::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientT
 use solidcore_kernel::nurbs::knots::Side;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::query::api_queries::{brep_is_manifold_solid, face_bounding_box};
+use solidcore_kernel::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use solidcore_kernel::query::face::p1 as qf1;
 use solidcore_kernel::surface::cone::p1::Cone;
 use solidcore_kernel::surface::plane::p1::Plane;
@@ -54,12 +62,14 @@ use solidcore_kernel::topology::brep::p1 as bp1;
 use solidcore_kernel::topology::brep::p2::{self as bp2, ArenaNotifyState};
 use solidcore_kernel::topology::brep::p3 as bp3;
 use solidcore_kernel::topology::brep::p4 as bp4;
+use solidcore_kernel::topology::brep::p5 as bp5;
 use solidcore_kernel::topology::brep::p7::FaceCurvesInput;
 use solidcore_kernel::topology::brep::p8::{
     create_face_in_region_from_surface, make_faces_with_curves, FaceBuildEnv,
 };
 use solidcore_kernel::topology::edge;
 use solidcore_kernel::topology::edgeuse::p1 as eu1;
+use solidcore_kernel::topology::edgeuse::p3::TemporaryMove;
 use solidcore_kernel::topology::face::p2 as face2;
 use solidcore_kernel::topology::loopuse::notify_ref;
 use solidcore_kernel::topology::proto_topology::p1::CopyBrepMap;
@@ -131,9 +141,22 @@ pub struct ArrangementPiece {
     /// Sheets of `Σ` that matched this piece via a planar hole loop (`!lp.is_outer`), so
     /// Stage S4 does not misclassify intentional cavity-floor hole loops as inverted swallowtails.
     pub hole_sigma_sheets: BTreeSet<SheetId>,
+    /// Each sheet of `sources_sigma` with its own winding at this piece: the faces of its outer
+    /// loop covering the piece less those of its holes.
+    pub sigma_winding: Vec<(SheetId, i8)>,
 }
 
 impl ArrangementPiece {
+    /// The winding of `sheet` at this piece ([`Self::sigma_winding`]); `0` for a sheet that
+    /// does not cover it.
+    #[must_use]
+    pub fn sheet_winding(&self, sheet: SheetId) -> i8 {
+        self.sigma_winding
+            .iter()
+            .find(|(s, _)| *s == sheet)
+            .map_or(0, |&(_, w)| w)
+    }
+
     /// Returns `(neighbor_cell, delta_w_b, delta_w_sigma)` when crossing this piece from
     /// `from` into the adjacent cell; returns `None` if `from` is neither side or both sides
     /// are the same cell.
@@ -3010,9 +3033,43 @@ fn check_ref_face_coincidence(
     }))
 }
 
+/// The frame the merges of [`build_arrangement`] run in (#33598).
+pub fn arrangement_frame<'a>(
+    k: &Kernel,
+    source: Option<&Brep>,
+    sigma: impl IntoIterator<Item = &'a Brep>,
+) -> Result<Option<Vec3>> {
+    let opts = BoundingBoxOptions::default();
+    let mut bbox = match source {
+        Some(b) => calculate_bounding_box(k, b, opts)?,
+        None => Extent3d::new(),
+    };
+    for b in sigma {
+        k.check_cancelled(OP)?;
+        bbox = bbox.union(&calculate_bounding_box(k, b, opts)?);
+    }
+    Ok(temporary_shift_of_box(&bbox))
+}
+
+/// Translates `b` by `shift` (no scale; tolerances kept, as the boolean's temporary shift).
+fn translate_brep(
+    k: &mut Kernel,
+    b: &mut Brep,
+    shift: Vec3,
+    kept: Option<&mut TemporaryMove>,
+) -> Result<()> {
+    let mut xfm = Axis2Placement::IDENTITY;
+    xfm.translate(shift);
+    match kept {
+        Some(kept) => bp5::transform_temporarily(k, b, &xfm, None, true, None, kept),
+        None => bp5::transform(k, b, &xfm, None, true),
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn classify_piece_at_point(
     k: &Kernel,
+    raw: &RawOffsetSurface,
     p_surf: &Surface,
     x_p: Point3,
     n_p: Vec3,
@@ -3028,6 +3085,7 @@ fn classify_piece_at_point(
     Vec<(SheetId, i8)>,
     i32,
     BTreeSet<SheetId>,
+    Vec<(SheetId, i8)>,
     usize,
 )> {
     let mut sources_b: Vec<(FaceId, i8)> = Vec::new();
@@ -3066,6 +3124,7 @@ fn classify_piece_at_point(
     let mut sources_sigma: Vec<(SheetId, i8)> = Vec::new();
     let mut mult_sigma: i32 = 0;
     let mut hole_sigma_sheets: BTreeSet<SheetId> = BTreeSet::new();
+    let mut sigma_winding: Vec<(SheetId, i8)> = Vec::new();
     for (ref_brep, metas) in sigma_ref_groups.iter_mut() {
         for meta in metas {
             k.check_cancelled(OP)?;
@@ -3089,6 +3148,15 @@ fn classify_piece_at_point(
                     if meta.from_hole_loop {
                         hole_sigma_sheets.insert(sid);
                     }
+                    let own = raw
+                        .sheets
+                        .get(sid.0)
+                        .is_none_or(|sheet| sheet.outward_reversed == meta.outward_reversed);
+                    let step: i8 = if own { 1 } else { -1 };
+                    match sigma_winding.iter_mut().find(|(s, _)| *s == sid) {
+                        Some((_, w)) => *w = w.saturating_add(step),
+                        None => sigma_winding.push((sid, step)),
+                    }
                 }
                 CoincidenceHit::BoundaryHit => {
                     boundary_hits += 1;
@@ -3104,6 +3172,7 @@ fn classify_piece_at_point(
         sources_sigma,
         mult_sigma,
         hole_sigma_sheets,
+        sigma_winding,
         boundary_hits,
     ))
 }
@@ -3837,9 +3906,11 @@ fn finalize_arrangement_from_complex(
             mut sources_sigma,
             mut mult_sigma,
             mut hole_sigma_sheets,
+            mut sigma_winding,
             mut boundary_hits,
         ) = classify_piece_at_point(
             k,
+            raw,
             &p_surf,
             x_p,
             n_p,
@@ -3856,18 +3927,20 @@ fn finalize_arrangement_from_complex(
                 perturbed_interior_points(k, &mut complex, pf, &p_surf, x_p, &p_box, coin_tol)?
             {
                 let n_alt = surface_natural_normal_at(k, &p_surf, x_alt, Some(uv_alt), coin_tol)?;
-                let (alt_sb, alt_mb, alt_ss, alt_ms, alt_holes, alt_bh) = classify_piece_at_point(
-                    k,
-                    &p_surf,
-                    x_alt,
-                    n_alt,
-                    &p_box,
-                    b_ref,
-                    b_metas,
-                    sigma_ref_groups,
-                    coin_tol,
-                    cos_angle_tol,
-                )?;
+                let (alt_sb, alt_mb, alt_ss, alt_ms, alt_holes, alt_sw, alt_bh) =
+                    classify_piece_at_point(
+                        k,
+                        raw,
+                        &p_surf,
+                        x_alt,
+                        n_alt,
+                        &p_box,
+                        b_ref,
+                        b_metas,
+                        sigma_ref_groups,
+                        coin_tol,
+                        cos_angle_tol,
+                    )?;
                 let alt_non_empty = !alt_sb.is_empty() || !alt_ss.is_empty();
                 let cur_empty = sources_b.is_empty() && sources_sigma.is_empty();
                 if alt_non_empty && (alt_bh == 0 || cur_empty || alt_bh < boundary_hits) {
@@ -3876,6 +3949,7 @@ fn finalize_arrangement_from_complex(
                     sources_sigma = alt_ss;
                     mult_sigma = alt_ms;
                     hole_sigma_sheets = alt_holes;
+                    sigma_winding = alt_sw;
                     boundary_hits = alt_bh;
                     if boundary_hits == 0 {
                         break;
@@ -3895,6 +3969,7 @@ fn finalize_arrangement_from_complex(
             sources_b,
             sources_sigma,
             hole_sigma_sheets,
+            sigma_winding,
         });
         if let Some(cell) = cells.get_mut(pos_cell.0) {
             cell.boundary_pieces.push(pid);
@@ -4104,20 +4179,31 @@ pub fn build_arrangement(
 
     // All-pairs SSI with no skip list (design §1.3): merge each logical sheet/decomposed-loop
     // face sequentially while keeping untouched reference copies for multiplicity classification.
-    let mut sigma_ref_groups: Vec<(Brep, Vec<RefFaceMeta>)> = Vec::new();
     let sigma_face_breps = raw_offset_surface_to_face_breps(k, raw, source_bbox.as_ref())?;
-    for (face_brep, face_records) in sigma_face_breps {
+    let frame = arrangement_frame(k, source_brep, sigma_face_breps.iter().map(|(b, _)| b))?;
+    let mut dest_move = TemporaryMove::default();
+    if let Some(shift) = frame {
+        translate_brep(k, &mut dest, shift, Some(&mut dest_move))?;
+    }
+    let mut sigma_ref_groups: Vec<(Brep, Vec<RefFaceMeta>)> = Vec::new();
+    for (mut face_brep, face_records) in sigma_face_breps {
         k.check_cancelled(OP)?;
         let mut sigma_copy_map: CopyBrepMap<EntityRef> = CopyBrepMap::new();
         let ref_brep = copy_brep(k, &face_brep, Some(&mut sigma_copy_map), None, false, true)?;
         let metas = collect_sigma_ref_metas(k, &ref_brep, &sigma_copy_map, &face_records)?;
         sigma_ref_groups.push((ref_brep, metas));
 
+        if let Some(shift) = frame {
+            translate_brep(k, &mut face_brep, shift, None)?;
+        }
         dest.set_editing_enabled(true);
         let outcome = piecewise_merge(k, dest, face_brep, true)?;
         dest = outcome.result;
     }
     dest.set_editing_enabled(false);
+    if let Some(shift) = frame {
+        translate_brep(k, &mut dest, -shift, Some(&mut dest_move))?;
+    }
 
     finalize_arrangement_from_complex(
         k,

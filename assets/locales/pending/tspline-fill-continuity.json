@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.tspline.all_sides_continuity": "All Sides Continuity",
+    "ui.tspline.points_refitted": "Points you had moved that now follow the edges: {count}"
+  },
+  "ja": {
+    "ui.tspline.all_sides_continuity": "すべての辺の連続性",
+    "ui.tspline.points_refitted": "移動済みの点のうち、エッジに従うようになった点: {count}"
+  },
+  "zh": {
+    "ui.tspline.all_sides_continuity": "所有边界的连续性",
+    "ui.tspline.points_refitted": "您移动过、现在跟随边的点：{count}"
+  },
+  "de": {
+    "ui.tspline.all_sides_continuity": "Stetigkeit aller Seiten",
+    "ui.tspline.points_refitted": "Von Ihnen verschobene Punkte, die jetzt den Kanten folgen: {count}"
+  },
+  "ko": {
+    "ui.tspline.all_sides_continuity": "모든 변의 연속성",
+    "ui.tspline.points_refitted": "이동했던 점 중 이제 모서리를 따르는 점: {count}"
+  },
+  "ar": {
+    "ui.tspline.all_sides_continuity": "استمرارية كل الجوانب",
+    "ui.tspline.points_refitted": "النقاط التي نقلتها وأصبحت تتبع الحواف: {count}"
+  },
+  "he": {
+    "ui.tspline.all_sides_continuity": "רציפות כל הצדדים",
+    "ui.tspline.points_refitted": "נקודות שהזזת ועכשיו עוקבות אחר המקצועות: {count}"
+  },
+  "vi": {
+    "ui.tspline.all_sides_continuity": "Độ liên tục của mọi biên",
+    "ui.tspline.points_refitted": "Số điểm bạn đã di chuyển nay đi theo các cạnh: {count}"
+  }
+}
