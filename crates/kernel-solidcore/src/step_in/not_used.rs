@@ -18,9 +18,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::p21::{Entity, Exchange, Param};
 use super::{NotUsed, NotUsedKind, pmi};
 
-/// How many record names an entry gives, and how many characters of each.
+/// How many record names an entry gives, and how many characters of each: ISO's longest has 85.
 const NAMES: usize = 3;
-const NAME_CHARS: usize = 60;
+const NAME_CHARS: usize = 85;
 
 /// How one kind is written.
 struct Written {
@@ -562,7 +562,7 @@ impl<'a> Tally<'a> {
     }
 }
 
-/// `name`, cut when it is longer than any record's.
+/// `name`, cut when it is longer than any of ISO's.
 fn short(name: &str) -> String {
     match name.char_indices().nth(NAME_CHARS) {
         Some((end, _)) => format!("{}…", name.get(..end).unwrap_or(name)),
