@@ -1318,6 +1318,10 @@ const KRONROD15: KronrodRule = (&KRONROD15_NODES, &KRONROD15_WEIGHTS, &GAUSS7_WE
 /// the 7-point rule's estimate, the error of its 3-point Gauss value, needs hundreds of
 /// pieces at a billionth; the 7-point Gauss value's is as small on one.
 const KRONROD7_THEN_15: [KronrodRule; 2] = [KRONROD7, KRONROD15];
+/// How many times nearer to the accuracy than the 7-point rule the 15-point rule must come on
+/// a piece for its halves to take it. Across a corner of the integrand an estimate falls with
+/// the square of the number of points, some 5 times; on a smooth piece by orders of magnitude.
+const FINER_RULE_GAIN: f64 = 16.0;
 /// The deepest bisection of [`kronrod_integrate`]: a piece `2^-48` of the range.
 const KRONROD_MAX_DEPTH: u32 = 48;
 /// The most pieces [`kronrod_integrate`] evaluates over one range.
@@ -1331,8 +1335,7 @@ const KRONROD_MAX_PIECES: u32 = 100_000;
 /// on degrees 22 and 13), so on a smooth integrand its own error is far below that estimate. A
 /// piece is accepted when, per component, the estimate is within `accuracy` of the larger
 /// of the piece's value and the component's error `scale` (as upstream's Runge-Kutta steps
-/// are held to their values or that scale); otherwise it is taken by the 15-point rule, and
-/// halved where that falls short too.
+/// are held to their values or that scale); otherwise it is halved ([`kronrod_parts_with`]).
 /// The pieces are summed left to right. No node is an end of the range, so an integrand
 /// smooth inside `(a, b)` is never read on the far side of a knot at either end.
 /// Each rule is summed about the centre node's value `c`, as `2 c + sum w_i (f_i - c)`
@@ -1409,9 +1412,11 @@ where
 /// handed to `accept` one after another, in the order it adds them up: added up in that
 /// order, they are its integral to the bit.
 ///
-/// The range is taken by the first of `rules`; a piece that a rule leaves short of the
-/// accuracy is taken again, whole, by the next rule, and halved only once the last rule has
-/// left it short, each half then by that last rule.
+/// The range is taken by the first of `rules`, and where that falls short of the accuracy once
+/// more, whole, by the next. Where the last falls short too it is halved, and so on, the halves
+/// and all theirs by one rule: the last where it came [`FINER_RULE_GAIN`] times nearer than the
+/// rule before it, else (a corner or a singular end inside the piece, which more points hardly
+/// help) the first.
 fn kronrod_parts_with<F>(
     rules: &[KronrodRule],
     k: &Kernel,
@@ -1430,10 +1435,11 @@ where
     let mut gauss = vec![0.0; n];
     let mut dy = vec![0.0; n];
     let mut centre = vec![0.0; n];
-    // the pieces still to integrate, the leftmost last (depth and rule with each)
-    let mut stack = vec![(a, b, 0_u32, 0_usize)];
+    // the pieces still to integrate, the leftmost last: with each its depth, its rule, and how
+    // far over the accuracy the rule before left the same piece
+    let mut stack = vec![(a, b, 0_u32, 0_usize, None)];
     let mut pieces = 0_u32;
-    while let Some((lo, hi, depth, rule)) = stack.pop() {
+    while let Some((lo, hi, depth, rule, before)) = stack.pop() {
         k.check_cancelled(OP)?;
         let &(nodes, kronrod_weights, gauss_weights) = rules
             .get(rule)
@@ -1474,6 +1480,8 @@ where
             }
         }
         let mut accepted = true;
+        // the largest estimate, in the accuracy its component is held to
+        let mut over = 0.0_f64;
         for (i, ((kv, gv), c)) in kronrod
             .iter_mut()
             .zip(gauss.iter_mut())
@@ -1489,21 +1497,26 @@ where
             let estimate = (*kv - *gv).abs();
             if estimate.is_nan() || estimate > accuracy * s {
                 accepted = false;
+                over = over.max(estimate / (accuracy * s));
             }
         }
         if accepted {
             accept(&kronrod);
             continue;
         }
-        if rule + 1 < rules.len() {
-            stack.push((lo, hi, depth, rule + 1));
+        if depth == 0 && rule + 1 < rules.len() {
+            stack.push((lo, hi, depth, rule + 1, Some(over)));
             continue;
         }
         if depth >= KRONROD_MAX_DEPTH || unsteppable(lo, mid) || unsteppable(mid, hi) {
             return Err(SolidError::mass(OP_STEP_CONTROL, MassFailure::StepControl));
         }
-        stack.push((mid, hi, depth + 1, rule));
-        stack.push((lo, mid, depth + 1, rule));
+        let rule = match before {
+            Some(before) if over * FINER_RULE_GAIN > before => 0,
+            _ => rule,
+        };
+        stack.push((mid, hi, depth + 1, rule, None));
+        stack.push((lo, mid, depth + 1, rule, None));
     }
     Ok(())
 }
@@ -5519,6 +5532,45 @@ mod tests {
         assert_eq!(err.mass_failure(), Some(&MassFailure::TrimNotFinite));
         assert_eq!(err.upstream_status(), Some(SM_ERR));
     }
+    /// #3058: a smooth integrand the 7-point rule halves many times over takes the 15-point rule
+    /// and a few pieces; one with a corner, which more points a piece do not help, keeps to the
+    /// 7-point rule and costs the one 15-point piece that showed it. Integrals in closed form:
+    /// `pi / 4` for `1 / (1 + x^2)`, a quarter turn's rational form, and `(c^2 + (1 - c)^2) / 2` for `|x - c|`.
+    #[test]
+    fn the_finer_rule_is_kept_only_where_it_helps() {
+        let k = Kernel::default();
+        let count = |rules: &[KronrodRule], f: &dyn Fn(f64) -> f64, want: f64| {
+            let (mut y, mut points) = ([0.0], 0_usize);
+            kronrod_integrate_with(rules, &k, (0.0, 1.0), 1e-9, &[1.0], &mut y, |x, dy| {
+                points += 1;
+                dy[0] = f(x);
+                Ok(())
+            })
+            .unwrap();
+            assert!((y[0] - want).abs() <= 1e-9, "{} is not {want}", y[0]);
+            points
+        };
+        let smooth = |x: f64| 1.0 / (1.0 + x * x);
+        let want = PI / 4.0;
+        let (both, seven) = (
+            count(&KRONROD7_THEN_15, &smooth, want),
+            count(&[KRONROD7], &smooth, want),
+        );
+        assert!(
+            3 * both <= seven,
+            "smooth: {both} points, by 7 alone {seven}"
+        );
+        for c in [0.3, 0.071, 0.62] {
+            let corner = |x: f64| (x - c).abs();
+            let want = 0.5 * (c * c + (1.0 - c) * (1.0 - c));
+            let (both, seven) = (
+                count(&KRONROD7_THEN_15, &corner, want),
+                count(&[KRONROD7], &corner, want),
+            );
+            assert_eq!(both, seven + 15, "a corner at {c}");
+        }
+    }
+
     /// A constant integrand is integrated exactly: the piece's width times it, whatever its
     /// size (summed weight by weight, the rounded Kronrod weights' sum `2 + 2^-54` put
     /// 10^4 over `[0, 100]` 1 ulp over 10^6).
