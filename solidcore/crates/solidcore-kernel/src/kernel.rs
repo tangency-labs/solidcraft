@@ -569,11 +569,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-<<<<<<< HEAD
-const COUNTERS: usize = 94;
-=======
-const COUNTERS: usize = 97;
->>>>>>> upstream/main
+const COUNTERS: usize = 98;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
