@@ -257,7 +257,7 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
 /// to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    settling_contacts_held(attempt, stands, |_, _| None)
+    settling_crossed(attempt, stands, |_, _| None, false)
 }
 
 /// How deep a dip is, in tolerances of the solve it is from, for an answer with the crossings beside
@@ -268,16 +268,37 @@ const HELD: f64 = 100.0;
 /// that one leaves out thin gaps, and only a dip far from thin shows that it is wrong.
 const HELD_WITHOUT: f64 = 1000.0;
 
+/// How deep it is for the answer without a wall's crossing to be taken before the one with it
+/// (tangency-labs/solidcraft#38047, review): a strip this thin or thinner may be left out, and one
+/// kept has edges a later offset cannot move.
+const HELD_BEFORE: f64 = 30.0;
+
 /// [`settling_contacts`] of an operation whose answers can be held against where the curves a
 /// crossing was added to are farthest from the plane they go through ([`AddedCrossings::dips`]).
 /// `refuted` gives the refusal of an answer that is wrong at one of those points, and `None` for any
 /// other. A piece of a side that dips through a face and then runs flush with it can be taken for
 /// flush all along: the answer lost the dip, and was a valid body. Such an answer does not stand, and
 /// the one made without the crossings is refused too where it is wrong there.
+///
+/// Where a crossing was added to where a wall and a plane meet ([`AddedCrossings::of_a_wall`]), the
+/// answer without comes first: the one with it is taken only where the other does not stand, or is
+/// wrong at one of those points.
 pub fn settling_contacts_held<T>(
+    attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+) -> T {
+    settling_crossed(attempt, stands, refuted, true)
+}
+
+/// [`settling_contacts_held`], or where `refuted` tells nothing (`held` false)
+/// [`settling_contacts`]: an answer without a wall's crossing is then not taken before the one with
+/// it, as nothing shows whether it is wrong.
+fn settling_crossed<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+    held: bool,
 ) -> T {
     let crossings = AddedCrossings::default();
     let (first, stood) = settled(&crossings, &mut attempt, &stands);
@@ -289,12 +310,17 @@ pub fn settling_contacts_held<T>(
         let deep = |d: &&Dip| d.tolerances > than;
         dips.iter().filter(deep).map(|d| d.at).collect()
     };
-    if stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none() {
+    let right = stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none();
+    if right && !(held && crossings.of_a_wall()) {
         return first;
     }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
     let without = settled(&AddedCrossings::left_out(), &mut attempt, &stands).0;
+    if right && !(stands(&without) && refuted(&without, &deeper(HELD_BEFORE)).is_none()) {
+        let _ = (take_failure_detail(), take_failure_code());
+        return first;
+    }
     refuted(&without, &deeper(HELD_WITHOUT)).unwrap_or(without)
 }
 
