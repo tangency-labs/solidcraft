@@ -3653,20 +3653,22 @@ fn scale_about_a_construction_point_of_a_moved_and_turned_part_is_about_that_poi
     }
 }
 
-/// Two parts placed apart: Block (40 x 30 x 10) at x = 10, and Post (5 x 5 x 5) at x = 200 with the
-/// points Pin at its own origin and End at (5, 0, 0). Pin is shown at (200, 0, 0), which is
-/// (190, 0, 0) for the block, and End 5 mm further.
+/// Two parts placed apart: Block (40 x 30 x 10) at x = 10, and Post (5 x 5 x 5) from x = 100 of its
+/// own part, which is moved 100 along x, with the points Pin at its corner (100, 0, 0) and End at
+/// (105, 0, 0). Pin is shown at (200, 0, 0), which is (190, 0, 0) for the block, and End 5 mm
+/// further.
 fn block_and_pin() -> Session {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "PartBlock", "grounded": false}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "component.create", json!({"name": "PartPost", "grounded": false}));
-    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Post"}));
-    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [0, 0, 0]}, "name": "Pin"}));
-    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [5, 0, 0]}, "name": "End"}));
+    let post = json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new", "body_name": "Post"});
+    run(&mut s, "solid.box", post);
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [100, 0, 0]}, "name": "Pin"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [105, 0, 0]}, "name": "End"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
-    for (part, x) in [("PartBlock:1", 10), ("PartPost:1", 200)] {
+    for (part, x) in [("PartBlock:1", 10), ("PartPost:1", 100)] {
         run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [x, 0, 0], "capture": true}));
     }
     s
@@ -3676,9 +3678,9 @@ fn block_and_pin() -> Session {
 /// the point where it is shown (#39319), follows it as either part moves, and does so after saving
 /// and opening.
 ///
-/// Doubled about x = 190 of its own frame, the block runs from 2 * 0 - 190 to 2 * 40 - 190. The
-/// point's own coordinates (0, 0, 0) would leave it at 0 to 80. The middle of the post's 5 mm edge
-/// along x is 2.5 mm further, at x = 192.5.
+/// Doubled about x = 190 of its own frame, the block runs from 2 * 0 - 190 to 2 * 40 - 190. Pin's
+/// own x of 100 would put it at -100 to -20. The middle of the post's 5 mm edge along x is 2.5 mm
+/// further, at x = 192.5.
 #[test]
 fn scale_about_a_point_of_another_part_is_about_the_point_shown() {
     let along = |s: &Session| {
@@ -3711,7 +3713,8 @@ fn scale_about_a_point_of_another_part_is_about_the_point_shown() {
 
 /// A Scale saved before it took a construction point from where its part is placed keeps its
 /// result (#39319): opened, and edited with the same point, it still reads the point's own
-/// coordinates as the block's. Picked again, the point is a new pick.
+/// coordinates as the block's, so x = 100: doubled about it the block runs from 2 * 0 - 100, and
+/// tripled from 3 * 0 - 2 * 100. Another point is a new pick.
 #[test]
 fn an_older_scale_about_a_construction_point_of_another_part_keeps_its_result() {
     let mut s = block_and_pin();
@@ -3723,7 +3726,7 @@ fn an_older_scale_about_a_construction_point_of_another_part_keeps_its_result() 
     let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     let along = |s: &Session| (own_bounds(s, "Block").0.x, own_bounds(s, "Block").1.x);
     let is = |got: (f64, f64), want: (f64, f64)| (got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6;
-    assert!(is(along(&old), (0.0, 80.0)), "opened: {:?}", along(&old));
+    assert!(is(along(&old), (-100.0, -20.0)), "opened: {:?}", along(&old));
     let kept = run(&mut old, "timeline.inspect", json!({"feature": "Scale1"}))["definition"]["about"]["at"].clone();
     let redefine = |s: &mut Session, about: Value| {
         run(
@@ -3733,7 +3736,7 @@ fn an_older_scale_about_a_construction_point_of_another_part_keeps_its_result() 
         )
     };
     redefine(&mut old, kept);
-    assert!(is(along(&old), (0.0, 120.0)), "edited: {:?}", along(&old));
+    assert!(is(along(&old), (-200.0, -80.0)), "edited: {:?}", along(&old));
     // About another point it is a new pick: tripled about x = 195, from 3 * 0 - 2 * 195.
     redefine(&mut old, json!({"construct_point": "End"}));
     assert!(is(along(&old), (-390.0, -270.0)), "another point: {:?}", along(&old));
