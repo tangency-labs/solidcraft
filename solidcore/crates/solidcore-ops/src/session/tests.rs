@@ -1394,7 +1394,7 @@ fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
     };
     // the ball less the half space above z = 505, or that part of it
     let met = |ball: &Body, op: BooleanOp| {
-        let block = crate::make_box([980.0, -2020.0, 505.0], [40.0, 40.0, 40.0]).unwrap();
+        let block = make_box([980.0, -2020.0, 505.0], [40.0, 40.0, 40.0]).unwrap();
         boolean(ball.copy().unwrap(), block, op).unwrap().unwrap()
     };
     let turns = std::cell::RefCell::new(Vec::new());
@@ -1411,9 +1411,16 @@ fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
         settling_turned_balls(first, attempt, |_| turns.borrow().len() >= stands_at)
     };
     let (first, second) = (Some(BallTurn::First), Some(BallTurn::Second));
-    for (op, want) in [(BooleanOp::Intersect, cap), (BooleanOp::Subtract, all - cap)] {
+    for (op, want) in [
+        (BooleanOp::Intersect, cap),
+        (BooleanOp::Subtract, all - cap),
+    ] {
         let mut poles = Vec::new();
-        for (stands_at, runs) in [(1, vec![None]), (2, vec![None, first]), (3, vec![None, first, second])] {
+        for (stands_at, runs) in [
+            (1, vec![None]),
+            (2, vec![None, first]),
+            (3, vec![None, first, second]),
+        ] {
             let made = tried(&whole, op, stands_at);
             assert_eq!(turns.take(), runs);
             assert!(made.check(CheckLevel::All).unwrap().is_valid());
@@ -1422,7 +1429,10 @@ fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
             let [[origin, x, y]] = axes(&made)[..] else {
                 panic!("one spherical face");
             };
-            assert!((0..3).all(|i| (origin[i] - centre[i]).abs() < 1e-9), "{origin:?}");
+            assert!(
+                (0..3).all(|i| (origin[i] - centre[i]).abs() < 1e-9),
+                "{origin:?}"
+            );
             poles.push([0, 1, 2].map(|i| {
                 let (j, k) = ((i + 1) % 3, (i + 2) % 3);
                 x[j] * y[k] - x[k] * y[j]
@@ -1433,7 +1443,10 @@ fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
             [-2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0],
             [11.0 / 15.0, 2.0 / 15.0, 10.0 / 15.0],
         ]) {
-            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-12), "{got:?} for {want:?}");
+            assert!(
+                (0..3).all(|i| (got[i] - want[i]).abs() < 1e-12),
+                "{got:?} for {want:?}"
+            );
         }
         // no turn stands: the first answer, its poles where they were
         let made = tried(&whole, op, 9);
@@ -1442,7 +1455,7 @@ fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
     }
     // a ball already cut stays as it lies
     let dome = met(&whole, BooleanOp::Subtract);
-    let block = || crate::make_box([1000.0, -2020.0, 480.0], [40.0, 40.0, 40.0]).unwrap();
+    let block = || make_box([1000.0, -2020.0, 480.0], [40.0, 40.0, 40.0]).unwrap();
     let cut = |turn: Option<BallTurn>| {
         BALL_TURN.with(|b| b.set(turn));
         let made = boolean(dome.copy().unwrap(), block(), BooleanOp::Subtract);

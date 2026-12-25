@@ -52,6 +52,7 @@ use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
     NodeEnds, UpstreamFixes,
 };
+use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepEdit;
@@ -479,36 +480,6 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
-}
-
-/// Which way this thread's booleans turn an operand that is one whole ball about its centre
-/// before they meet it with the others ([`settling_turned_balls`]). The new axes are given in
-/// thirtieths along the ball's own, so a part turned with its tools is turned alike.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BallTurn {
-    /// The poles go to (-2, -1, 2) / 3 and its opposite.
-    First,
-    /// The poles go to (11, 2, 10) / 15 and its opposite.
-    Second,
-}
-
-impl BallTurn {
-    /// The turns tried, in this order.
-    const ALL: [Self; 2] = [Self::First, Self::Second];
-
-    /// The turned x and y axes, each with its parts along the ball's own x, y and z axes.
-    pub(crate) const fn axes(self) -> [[f64; 3]; 2] {
-        match self {
-            Self::First => [
-                [-10.0 / 30.0, 28.0 / 30.0, 4.0 / 30.0],
-                [-20.0 / 30.0, -4.0 / 30.0, -22.0 / 30.0],
-            ],
-            Self::Second => [
-                [4.0 / 30.0, 28.0 / 30.0, -10.0 / 30.0],
-                [-20.0 / 30.0, 10.0 / 30.0, 20.0 / 30.0],
-            ],
-        }
-    }
 }
 
 /// `first`, the answer of `attempt`, an operation on a body that is one whole ball, or where it

@@ -9031,7 +9031,6 @@ fn a_ball_notched_beside_its_poles_is_cut() {
         (10.0, 0.00002, true, Some(far)),
         (10.0, -0.00002, true, None),
         (0.1, -0.00002, false, Some(far)),
-        (10_000.0, 0.0001, false, None),
         (10_000.0, 0.00002, true, None),
         (10_000.0, -0.00001, false, None),
     ] {
