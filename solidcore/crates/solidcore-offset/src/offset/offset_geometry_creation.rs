@@ -1682,6 +1682,48 @@ fn bends_the_other_way<O: ClassObject + Copy>(
 
 fn dg_off(c: char) -> bool { std::env::var("SC39008_OFF").is_ok_and(|v| v.contains(c)) } // DIAG
 fn dg_log(m: &str) { if std::env::var("SC39008_LOG").is_ok() { eprintln!("SC39008 {m}"); } } // DIAG
+/// (not upstream, solidcraft#39008) The direction at `point`, an end of the edge of `edgeuse`,
+/// in which `uv` runs on the face's surface as it stood: a tangent edge's or a seam's own UV
+/// curve carried on past its span `own`, whose lift onto the new surface is the edge's offset
+/// at the same parameters, so the two directions correspond. `None` where the span does not
+/// end at `point` within `tolerance`, or ends there twice (a closed edge).
+fn stood_along<O: ClassObject>(
+    k: &Kernel,
+    brep: &mut impl OffsetBrep<O>,
+    edgeuse: O,
+    uv: O,
+    own: &Extent1d,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Vec3>> {
+    let Some(face) = brep.edgeuse_face(edgeuse)? else {
+        return Ok(None);
+    };
+    let Some(surface) = brep.face_surface(face)? else {
+        return Ok(None);
+    };
+    let mut direction = None;
+    for (t, left) in [(own.min(), false), (own.max(), true)] {
+        let d = curve_of(brep, uv)?.evaluate(k, t, 1, left, true)?;
+        let &[at, slope, ..] = d.as_slice() else {
+            return Ok(None);
+        };
+        let (here, du, dv) = surface_of(brep, surface)?.evaluate_1st_derivatives(
+            k,
+            Point2::new(at.x, at.y),
+            left,
+            left,
+        )?;
+        if distance(here, point) <= tolerance {
+            if direction.is_some() {
+                return Ok(None);
+            }
+            direction = Some(du * slope.x + dv * slope.y);
+        }
+    }
+    Ok(direction.and_then(|d| d.unitize().ok()))
+}
+
 /// (not upstream, solidcraft#39008) The sign that turns the natural normal of `edgeuse`'s face
 /// into the normal on the side of the face the edge use lies on; `None` without a face use. An
 /// offset edge use lies on the side that corresponds to its original's
@@ -6878,6 +6920,9 @@ impl OffsetGeometryCreation {
         // curve that runs round more than once, and a middle on another turn than the edge
         // gave its two ends the rest of the circle between them.
         let mut edge_middle: Option<Option<f64>> = own_span.map(|own| Some(own.evaluate(0.5)));
+        // (not upstream, #39008) the refusal of a curve that has only other corners at the first
+        // end, held until the second is asked whether it waits at a seam: then the edge does
+        let mut elsewhere: Option<SolidError> = None;
         // for two iterations - find a one 3DCurve trim point
         for i in 0..2 {
             let mut solutions: SolutionArray<O> = SolutionArray::with_capacity(16);
@@ -7082,6 +7127,7 @@ impl OffsetGeometryCreation {
                 if let Some(param) = corner {
                     let same_tol = 10.0 * self.this_approx_tol_3d;
                     let repeats_first = i == 1
+                        && elsewhere.is_none()
                         && is_first_point_again(
                             k,
                             curve_of(brep, curve_3d)?,
@@ -7135,7 +7181,7 @@ impl OffsetGeometryCreation {
                     &tan_uvs,
                 )? {
                     PeriodicEnd::Ordinary => {}
-                    PeriodicEnd::Unresolved => return Ok(None),
+                    PeriodicEnd::Unresolved => return elsewhere.map_or(Ok(None), Err),
                     PeriodicEnd::Pending => {
                         executive.note_periodic_pending();
                         return Ok(None);
@@ -7153,6 +7199,9 @@ impl OffsetGeometryCreation {
                         continue;
                     }
                 }
+            }
+            if let Some(refusal) = elsewhere.take() {
+                return Err(refusal);
             }
 
             // Not upstream (SCX catalogue 229, #34027): in a local operation, a vertex on an
@@ -7552,6 +7601,26 @@ impl OffsetGeometryCreation {
             };
             // (a corner the edge's faces touch at tells nothing)
             corner = corner.filter(|(_, _, crossing)| crossing.length() > sine);
+            // (at a seam or a tangent edge the faces beside it cross nowhere: there the edge's
+            // own direction tells the corner, as its offset runs the same way)
+            let mut stood = None;
+            if let (Some(own), true, true) = (
+                &own_span,
+                corner.is_none() && executive.is_local_operation(),
+                !off_adj_eus.is_empty(),
+            ) {
+                let at = brep.vertex_point(base_vertex)?;
+                let tolerance = brep.brep_tolerance(base_edge)?;
+                for (of, uv) in [
+                    (Some(base_edgeuse), uv_curve_base),
+                    (other_base_edgeuse, uv_curve_other_base),
+                ] {
+                    if let (None, Some(of), Some(uv)) = (stood, of, uv) {
+                        stood = stood_along(k, brep, of, uv, own, at, tolerance)?;
+                    }
+                }
+            }
+            let stood = if dg_off('s') { None } else { stood }; // DIAG
             // (not upstream, #39008) a cut was no candidate because it is another corner
             let mut other_corner = false;
             for &(off_adj_eu, adj_eu) in &off_adj_eus {
@@ -7603,10 +7672,12 @@ impl OffsetGeometryCreation {
                 // never the corner moved, however near the old vertex it lies: it is where the
                 // curve comes out of the third face again (the far side of a round top's
                 // cylinder, nearer than its near side once the top has moved past its axis).
-                let was = match (&corner, adj_eu) {
-                    (Some((_, _, crossing)), Some(adj)) => {
+                // Of a seam or a tangent edge it is the sign of `t . n3`, `t` its direction.
+                let along = corner.as_ref().map(|(_, _, crossing)| *crossing).or(stood);
+                let was = match (along, adj_eu) {
+                    (Some(along), Some(adj)) => {
                         let at = brep.vertex_point(base_vertex)?;
-                        normal_beside(k, brep, adj, 0.0, at)?.map(|n| crossing.dot(n))
+                        normal_beside(k, brep, adj, 0.0, at)?.map(|n| along.dot(n))
                     }
                     _ => None,
                 };
@@ -7683,12 +7754,15 @@ impl OffsetGeometryCreation {
                                 tol_3d,
                             )?);
                     if angle_deg < 85.0 || angle_deg > 95.0 || crosses {
-                        if let (Some(was), Some(side), Some((uses, uvs, _))) =
-                            (was, third_side, &corner)
-                        {
+                        if let (Some(was), Some(side)) = (was, third_side) {
                             let t = sol.start.param(0)?;
-                            let now = crossing_on(k, brep, executive, *uses, *uvs, t)?
-                                .map(|crossing| crossing.dot(normal) * side);
+                            let along = match &corner {
+                                Some((uses, uvs, _)) => {
+                                    crossing_on(k, brep, executive, *uses, *uvs, t)?
+                                }
+                                None => Some(tangent),
+                            };
+                            let now = along.map(|along| along.dot(normal) * side);
                             if now.is_some_and(|now| turned_over(was, now, sine)) { dg_log(&format!("corner {i} was {was:.4} now {now:?} t {t}")); } // DIAG
                             let now = if dg_off('b') { None } else { now }; // DIAG
                             if now.is_some_and(|now| turned_over(was, now, sine)) {
@@ -7759,7 +7833,12 @@ impl OffsetGeometryCreation {
             // Not upstream (#39008): a curve whose only cuts are other corners does not reach
             // this one. The vertex's drop onto it is no end either.
             if solutions.is_empty() && other_corner {
-                return Err(meets_elsewhere(brep, base_edgeuse, OP_TRIM)?);
+                let refusal = meets_elsewhere(brep, base_edgeuse, OP_TRIM)?;
+                if i == 1 {
+                    return Err(refusal);
+                }
+                elsewhere = Some(refusal);
+                continue;
             }
 
             // Across a collapsed face whose rails are already mated, when the
@@ -8059,6 +8138,9 @@ impl OffsetGeometryCreation {
                 trim_ivl = curve_of(brep, curve_3d)?.natural_interval();
             }
         } // end iter twice
+        if let Some(refusal) = elsewhere {
+            return Err(refusal);
+        }
 
         // (not upstream) whether the trim points come in the base edge use's order: an
         // open edge only (a closed curve's two arcs are chosen below), whose two ends are

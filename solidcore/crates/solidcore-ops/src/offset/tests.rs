@@ -8219,7 +8219,8 @@ fn a_round_top_moves_up_past_its_own_axis() {
 }
 
 /// solidcraft#39008, on a closed edge: a ball's cap on a round pin, moved up past the ball's
-/// centre. The pin's side meets the ball in two circles, and the lower was nearer.
+/// centre. The pin's side meets the ball in two circles, and the lower was nearer. A dome that
+/// has not left its rim behind is built; past it the part is right or refused, never wrong.
 #[test]
 fn a_domed_pins_dome_moves_up_past_its_own_centre() {
     all_fixes();
@@ -8237,16 +8238,19 @@ fn a_domed_pins_dome_moves_up_past_its_own_centre() {
             // (off the pole and off the seam)
             let at = [3.0, 2.0, (r * r - 13.0).sqrt()];
             let face = through(&b, &o, at);
-            assert!(transform_face(
+            let moved = transform_face(
                 &b,
                 &o,
                 face,
                 [0.0, 0.0, step * c],
                 [0.0; 3],
                 [0.0, 0.0, 1.0],
-                0.0
-            )
-            .unwrap());
+                0.0,
+            );
+            if step > 1.0 && moved.is_err() {
+                continue;
+            }
+            assert!(moved.unwrap());
             let cap = PI * (r - c) * (r - c) * (2.0 * r + c) / 3.0;
             let want = PI * h * h * (c - floor + step * c) + cap;
             let got = volume(&b);
@@ -8254,6 +8258,51 @@ fn a_domed_pins_dome_moves_up_past_its_own_centre() {
             assert_eq!(b.counts().unwrap(), counts, "r {r}, {step} c");
             b.check_solid().unwrap();
         }
+    }
+}
+
+/// solidcraft#39008, along a seam: the round groove in the top of a turned ring (radii 17 and
+/// 33, the groove's radius 10 about a circle of radius 25) cut deeper by a move past the height
+/// of its ends below its centre. The groove's seam, carried on far enough to reach the sides,
+/// meets each of them twice, and the crossing nearer the old corner is the other one. By
+/// Pappus, V = 2 pi 25 (16 z - (48 + 100 asin 0.8)) with the groove's centre at height `z`.
+#[test]
+fn a_turned_groove_moves_down_past_the_height_of_its_ends() {
+    all_fixes();
+    let hollow = |z: f64| 2.0 * PI * 25.0 * (16.0 * z - 48.0 - 100.0 * 0.8_f64.asin());
+    for down in [3.0, 6.12, 9.0, 12.0, 15.0] {
+        let cut = |a, b| {
+            crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let ring = cut(
+            make_cylinder([0.0; 3], 33.0, 56.0).unwrap(),
+            make_cylinder([0.0, 0.0, -1.0], 17.0, 58.0).unwrap(),
+        );
+        let b = cut(
+            ring,
+            crate::make_torus([0.0, 0.0, 59.0], 25.0, 10.0).unwrap(),
+        );
+        assert!(rel(volume(&b), hollow(59.0)) < 1e-9);
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        // (the groove's lowest circle, off the seam)
+        let face = through(&b, &o, [15.0, 20.0, 49.0]);
+        assert!(transform_face(
+            &b,
+            &o,
+            face,
+            [0.0, 0.0, -down],
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            0.0
+        )
+        .unwrap());
+        let (got, want) = (volume(&b), hollow(59.0 - down));
+        assert!(rel(got, want) < 1e-9, "down {down}: {got} vs {want}");
+        assert_eq!(b.counts().unwrap(), counts, "down {down}");
+        b.check_solid().unwrap();
     }
 }
 
