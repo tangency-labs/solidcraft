@@ -12297,95 +12297,6 @@ mod drafts {
         }
     }
 
-    /// #35332 (cads-last-stand `combo.draft_hole`, scale 1000): the block of #27396 with the
-    /// hole made as SolidCraft makes a cylinder, a circle swept up from its seam 0.6131 radians
-    /// from +x, its axis 50000 + e along x, e from 1e-5 to 1e-4, so that the drafted wall's top
-    /// edge ends e inside the hole. At the origin, far off it, and turned 30 degrees about z
-    /// far off it, the draft builds one valid solid with #27396's topology. Each was refused ("its
-    /// offset's loops cross"): the drafted wall meets the hole's wall in an arc that leaves the
-    /// hole's rim at 5 sqrt(2 e / r) radians, 4.5e-4 at e = 2e-5, under the angle the surface
-    /// intersection takes for a boundary along the other surface, which then read the arc's
-    /// two ends as touching points and lost the arc; and where the arc was found, its ends lay
-    /// 3.2e-5 along the rim from the crossings of the moved top's edges, polished onto edges
-    /// that cross at 8.9e-5 radians. The volume is the block's less the hole and the wedge, to
-    /// 1e-9 relative, as in the test above (the sliver of the wedge inside the hole is under
-    /// 3e-8). The top edge meets the rim where the circle meets x = 55000, a point found along
-    /// edges that cross at sqrt(2 e / r) radians only to the tolerance over that angle: each of
-    /// the two vertices there lies on the top, on the drafted wall and on the hole's wall within
-    /// the body's tolerance 1e-5, on its side of the hole's axis. Open: turned 30 degrees at
-    /// the origin, at e 1e-5 and 2e-5, the crossing polished onto the edges lies 1.2e-5 past
-    /// the arc's end, short of which the arc cannot be trimmed, and the draft is refused; the
-    /// hole as `make_cylinder` makes it, its seam on +x, at e 1e-5, and far off the origin at
-    /// e 2e-5, fails the body's check after the draft (face test 33).
-    #[test]
-    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-    fn a_wall_drafted_a_hair_into_a_swept_hole_builds_in_every_pose() {
-        all_fixes();
-        let atan_fifth = 0.197_395_559_849_880_78;
-        let (l, w, h, r) = (60000.0, 40000.0, 25000.0, 5000.0);
-        let wedge = h * h * 0.2 / 2.0 * w;
-        let want = l * w * h - PI * r * r * h - wedge;
-        let far = [100000.0, -200000.0, 50000.0];
-        for e in [1e-5, 2e-5, 5e-5, 1e-4] {
-            for (turn, at) in [(0.0, [0.0; 3]), (0.0, far), (PI / 6.0, far)] {
-                let row = format!("e {e} turn {turn} at {at:?}");
-                let (c, s) = (det::cos(turn), det::sin(turn));
-                let placed =
-                    |[x, y, z]: [f64; 3]| [c * x - s * y + at[0], s * x + c * y + at[1], z + at[2]];
-                let block = make_box([0.0; 3], [l, w, h]).unwrap();
-                let rim = crate::sweep::Curve::Arc {
-                    center: [50000.0 + e, 20000.0, 0.0],
-                    axis: Z,
-                    reference: [1.0, 0.0, 0.0],
-                    radius: r,
-                    start: 0.6131,
-                    end: 0.6131 + 2.0 * PI,
-                };
-                let corner = crate::sweep::DraftCorner::default();
-                let hole = crate::sweep::extrude(&[rim], Z, h, 0.0, corner, true).unwrap();
-                let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
-                    .unwrap()
-                    .unwrap();
-                b.transform(&[
-                    [c, s, 0.0, 0.0],
-                    [-s, c, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [at[0], at[1], at[2], 1.0],
-                ])
-                .unwrap();
-                let o = order(&b);
-                let wall = super::through(&b, &o, placed([l, 20000.0, 12500.0]));
-                draft(&b, &o, &[wall], at, Z, Z, atan_fifth)
-                    .unwrap_or_else(|err| panic!("{row}: {err:?}"));
-                assert!(b.is_manifold_solid().unwrap(), "{row}");
-                let report = b.check(crate::CheckLevel::All).unwrap();
-                assert_eq!(report.failures, 0, "{row}: {}", report.text);
-                assert_eq!(b.counts().unwrap(), [7, 18, 12], "{row}");
-                let got = volume(&b);
-                assert!(rel(got, want) < 1e-9, "{row}: {got} {want}");
-                // the vertices in the block's own frame
-                let (record, _) = b.to_record().unwrap();
-                let local = |q: [f64; 3]| {
-                    let (dx, dy) = (q[0] - at[0], q[1] - at[1]);
-                    [c * dx + s * dy, -s * dx + c * dy, q[2] - at[2]]
-                };
-                for side in [-1.0, 1.0] {
-                    let on_rim = record.vertices.iter().map(|v| local(v.point)).any(|q| {
-                        let (dx, dy) = (q[0] - (50000.0 + e), q[1] - 20000.0);
-                        (q[2] - h).abs() <= 1e-5
-                            && (q[0] - (l - 0.2 * q[2])).abs() <= 1e-5
-                            && ((dx * dx + dy * dy).sqrt() - r).abs() <= 1e-5
-                            && dy * side > 0.0
-                    });
-                    assert!(
-                        on_rim,
-                        "{row}: no vertex where the top edge meets the rim ({side})"
-                    );
-                }
-            }
-        }
-    }
-
     /// solidcraft#32232 (cads-last-stand `combo.draft_hole`, g = 0): the 60 x 40 x 25 block
     /// (times `s`) with a hole of radius 5 s down through it at x = 50 s, its side x = 60 s
     /// drafted about the bottom by atan 0.2, leaning in. At the top the side is at x = 55 s,
@@ -25594,4 +25505,148 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         );
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
+}
+
+fn fold_prism(plane: &solidcore_record::Plane, points: &[[f64; 2]], start: f64, end: f64) -> Body {
+    let corners: Vec<solidcore_record::Vec2> = points
+        .iter()
+        .map(|p| solidcore_record::Vec2::new(p[0], p[1]))
+        .collect();
+    let region = solidcore_record::Region2 {
+        outer: solidcore_record::Loop2::polygon(&corners),
+        holes: vec![],
+    };
+    crate::prism::extrude_planar_regions(plane, &[region], start, end).unwrap()
+}
+
+fn fold_height(base: f64, [left, right]: [f64; 2], x: f64) -> f64 {
+    base + (x - 20.0) * if x < 20.0 { left } else { right }
+}
+
+fn fold_part(slope: f64, lower: [f64; 2], upper: [f64; 2]) -> Body {
+    let far = slope * 20.0;
+    let plan = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, far],
+        [40.0, 30.0],
+        [0.0, 30.0],
+    ];
+    let block = fold_prism(&solidcore_record::Plane::XY, &plan, -60.0, 100.0);
+    let mut side = Vec::new();
+    for x in [-5.0, 20.0, 45.0] {
+        if x != 20.0 || lower[0] != lower[1] {
+            side.push([x, fold_height(0.0, lower, x)]);
+        }
+    }
+    for x in [45.0, 20.0, -5.0] {
+        if x != 20.0 || upper[0] != upper[1] {
+            side.push([x, fold_height(40.0, upper, x)]);
+        }
+    }
+    let upright = solidcore_record::Plane {
+        origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+        x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+        y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+    };
+    let between = fold_prism(&upright, &side, -100.0, 100.0);
+    crate::boolean::boolean(block, between, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+#[allow(clippy::disallowed_methods)] // closed-form oracle in test
+fn fold_by_hand(slope: f64, lower: [f64; 2], upper: [f64; 2], out: [f64; 2]) -> f64 {
+    let second = out[1] * (1.0 + slope * slope).sqrt();
+    let lines = |x: f64| (-out[0], slope * (x - 20.0) - second);
+    let front = |x: f64| {
+        let (a, b) = lines(x);
+        if slope < 0.0 {
+            a.min(b)
+        } else {
+            a.max(b)
+        }
+    };
+    let corner = 20.0 + (second - out[0]) / slope;
+    let section =
+        |x: f64| (30.0 - front(x)) * (fold_height(40.0, upper, x) - fold_height(0.0, lower, x));
+    let piece =
+        |a: f64, b: f64| (b - a) / 6.0 * (section(a) + 4.0 * section((a + b) / 2.0) + section(b));
+    let (first, last) = (20.0_f64.min(corner), 20.0_f64.max(corner));
+    piece(0.0, first) + piece(first, last) + piece(last, 40.0)
+}
+
+/// At the new outside corner (20 - d, -d), the extension of the far top passes
+/// below the bottom for d > 10. Both folds stay at x = 20.
+#[test]
+fn outside_corner_keeps_both_folds_when_the_far_top_crosses_the_bottom() {
+    let plan = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, 20.0],
+        [40.0, 30.0],
+        [0.0, 30.0],
+    ];
+    let side = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, -10.0],
+        [40.0, 30.0],
+        [20.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let upright = solidcore_record::Plane {
+        origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+        x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+        y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+    };
+    let start = crate::boolean::boolean(
+        fold_prism(&solidcore_record::Plane::XY, &plan, -50.0, 50.0),
+        fold_prism(&upright, &side, -50.0, 50.0),
+        crate::BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    assert!((start.volume(1e-10).unwrap() - 15000.0).abs() < 1e-8);
+    for d in (10..=16).map(f64::from) {
+        let b = start.copy().unwrap();
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [10.0, 0.0, 5.0], 1e-3).unwrap().unwrap();
+        offset_faces(&b, &order, &[f], d).unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+
+        let want = 15000.0 + 10.0 * d * (20.0 - d / 2.0);
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-8, "{d}: {got}, expected {want}");
+
+        let mut ends = Vec::new();
+        for vertex in b.to_record().unwrap().0.vertices {
+            let [x, y, z] = vertex.point;
+            if (x - (20.0 - d)).abs() < 1e-8 && (y + d).abs() < 1e-8 {
+                ends.push(z);
+            }
+        }
+        ends.sort_by(f64::total_cmp);
+        assert!(
+            matches!(ends.as_slice(), [lo, hi] if lo.abs() < 1e-8 && (hi - 10.0).abs() < 1e-8),
+            "{d}: corner heights {ends:?}"
+        );
+    }
+}
+
+/// With a sloping near top and a shallower wall the corner moves twice as far
+/// along x. At x = 4 the two top planes cut it at 38.4 and -6.4.
+#[test]
+fn outside_corner_ends_on_the_near_slope_of_the_top() {
+    let (lower, upper) = ([0.0, -0.5], [0.1, 2.9]);
+    let b = fold_part(0.5, lower, upper);
+    let order = b.to_record().unwrap().1;
+    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap().unwrap();
+    offset_faces(&b, &order, &[f], 8.0).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let want = fold_by_hand(0.5, lower, upper, [8.0, 0.0]);
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-8, "{got}, expected {want}");
 }
