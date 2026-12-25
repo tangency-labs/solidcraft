@@ -309,13 +309,19 @@ impl RimRound {
         self.hole || on_plane + on_wall * sharpest < Self::ROOM * self.radius * up
     }
 
-    /// What the distances `on_plane` and `on_wall` are both multiplied by where a boss's room ends
-    /// ([`RimRound::has_room`]); `None` for a hole's rim.
+    /// The share of a boss's room in which a chamfer that ends on the rim's ends may still be
+    /// built, where one that goes round is not ([`RimRound::ROOM`]).
+    const ENDED_ROOM: f64 = 0.995;
+
+    /// What the distances `on_plane` and `on_wall` are both multiplied by for the largest chamfer
+    /// in a boss's room ([`RimRound::has_room`]): of one that ends on the rim's ends, and of one
+    /// that goes round. `None` for a hole's rim.
     #[must_use]
-    pub fn widest_scale(&self, [on_plane, on_wall]: [f64; 2]) -> Option<f64> {
+    pub fn widest_scales(&self, [on_plane, on_wall]: [f64; 2]) -> Option<[f64; 2]> {
         let up = self.axis.dot(self.normal);
         let sharpest = det::sqrt((1.0 - up * up).max(0.0));
-        (!self.hole).then(|| Self::ROOM * self.radius * up / (on_plane + on_wall * sharpest))
+        let all = self.radius * up / (on_plane + on_wall * sharpest);
+        (!self.hole).then_some([Self::ENDED_ROOM * all, Self::ROOM * all])
     }
 
     /// The ring to chamfer the whole rim on by `on_plane` along the plane and `on_wall` along the

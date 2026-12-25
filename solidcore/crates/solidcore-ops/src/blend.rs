@@ -4400,7 +4400,7 @@ pub enum RimChamfers {
     Only,
     /// None is.
     Never,
-    /// Nothing is built: the rim only says how far the sizes can grow ([`rim_chamfer_scale`]).
+    /// Nothing is built: the rim only says how far the sizes can grow ([`rim_chamfer_scales`]).
     Asked,
 }
 
@@ -4408,7 +4408,7 @@ thread_local! {
     /// The [`with_rim_chamfers`] running on this thread.
     static RIM_CHAMFERS: std::cell::Cell<RimChamfers> = const { std::cell::Cell::new(RimChamfers::Last) };
     /// What the rim said last ([`RimChamfers::Asked`]).
-    static RIM_SCALE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    static RIM_SCALES: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
 }
 
 /// The [`with_rim_chamfers`] running on this thread.
@@ -4418,7 +4418,7 @@ fn rim_chamfers() -> RimChamfers {
 
 /// `f`, with the chamfers it makes on this thread taken round a whole rim as `when` says: for a
 /// search for the largest size that fits. The largest one round a rim is known from the rim
-/// ([`rim_chamfer_scale`]) and is tried once; at every other size of the search it would take
+/// ([`rim_chamfer_scales`]) and is tried once; at every other size of the search it would take
 /// seconds more, for the same answer (solidcraft#38749).
 pub fn with_rim_chamfers<T>(when: RimChamfers, f: impl FnOnce() -> T) -> T {
     struct Restore(RimChamfers);
@@ -4433,13 +4433,14 @@ pub fn with_rim_chamfers<T>(when: RimChamfers, f: impl FnOnce() -> T) -> T {
 }
 
 /// What the distances of the chamfer `f` makes on this thread are multiplied by for the largest
-/// chamfer round the whole rim ([`with_rim_chamfers`]), where its edges are pieces of a slanted
-/// flat face's rim on a boss. Nothing is built, and `f` is refused. `None` for any other edges, a
-/// hole's rim among them, whose wall bounds no such chamfer.
-pub fn rim_chamfer_scale<T>(f: impl FnOnce() -> T) -> Option<f64> {
-    RIM_SCALE.with(|c| c.set(None));
+/// one its rim has room for, where its edges are pieces of a slanted flat face's rim on a boss:
+/// the largest that may still end on the rim's ends, then the smaller one that goes round the
+/// whole rim ([`with_rim_chamfers`]). Nothing is built, and `f` is refused. `None` for any other
+/// edges, a hole's rim among them, whose wall bounds no such chamfer.
+pub fn rim_chamfer_scales<T>(f: impl FnOnce() -> T) -> Option<[f64; 2]> {
+    RIM_SCALES.with(|c| c.set(None));
     with_rim_chamfers(RimChamfers::Asked, f);
-    RIM_SCALE.with(std::cell::Cell::take)
+    RIM_SCALES.with(std::cell::Cell::take)
 }
 
 thread_local! {

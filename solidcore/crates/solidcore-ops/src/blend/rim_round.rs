@@ -166,7 +166,7 @@ pub(super) fn chamfer_round_the_rim(
             return Ok(Ok(None));
         }
         if super::rim_chamfers() == super::RimChamfers::Asked {
-            super::RIM_SCALE.with(|c| c.set(rim.widest_scale(on)));
+            super::RIM_SCALES.with(|c| c.set(rim.widest_scales(on)));
             return Ok(Ok(None));
         }
         if !rim.has_room(on) {
