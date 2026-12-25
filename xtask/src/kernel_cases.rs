@@ -260,6 +260,12 @@ fn wait_draining(mut child: std::process::Child, timeout: Duration) -> Result<Op
     Ok(Some(std::process::Output { status, stdout: join(stdout)?, stderr: join(stderr)? }))
 }
 
+/// Removes the `$OUT` folder of a case process that has ended. The CLI does it itself
+/// (`Scratch` in its `kernel_cases.rs`, which names the folder) unless it was killed or crashed.
+fn remove_scratch(pid: u32) {
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("solidcraft-kernel-cases-{pid}")));
+}
+
 fn run_case(o: &Options, case: &Path) -> Value {
     let rel = case.strip_prefix(root()).unwrap_or(case).to_path_buf();
     let mut cmd = match &o.cli {
@@ -311,7 +317,10 @@ fn run_case(o: &Options, case: &Path) -> Value {
     // A case may need longer than the run's timeout (`timeout_s`, at most 30 min).
     let timeout = read(&case.join("expected.json"))["timeout_s"].as_u64().map_or(o.timeout, |s| Duration::from_secs(s.min(1800)).max(o.timeout));
     let start = Instant::now();
-    let out = match wait_draining(child, timeout) {
+    let pid = child.id();
+    let waited = wait_draining(child, timeout);
+    remove_scratch(pid);
+    let out = match waited {
         Ok(Some(out)) => out,
         Ok(None) => return base("hang", format!("no result after {} s", timeout.as_secs())),
         Err(e) => return base("fail", e),
