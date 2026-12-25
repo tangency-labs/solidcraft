@@ -341,6 +341,37 @@ fn a_weld_seals_its_line_when_another_part_comes_first() {
 }
 
 #[test]
+fn a_butt_weld_picked_by_its_end_faces_seals_the_flush_lines() {
+    // two 60 x 60 x 8 plates side by side, a square-groove butt over the whole length picked by
+    // its two end faces: the four flush lines of the joint are edges of the end faces and seal
+    let model = evaluated(vec![boxed(1, [-60.0, -30.0, 0.0], [60.0, 60.0, 8.0]), boxed(2, [0.0, -30.0, 0.0], [60.0, 60.0, 8.0])]);
+    let st = model.state();
+    let (left, right) = (part(&st, 1), part(&st, 2));
+    let settings = WeldSettings {
+        weld_type: "butt".into(),
+        groove: "square".into(),
+        face: "flat".into(),
+        root_gap: Some(3.0),
+        size: [("h".to_owned(), 1.0)].into_iter().collect(),
+        picks: [(
+            "groove".to_owned(),
+            vec![
+                face(left, face_at(&left.body, [1.0, 0.0, 0.0], [0.0, 0.0, 4.0]), [0.0, 0.0, 4.0]),
+                face(right, face_at(&right.body, [-1.0, 0.0, 0.0], [0.0, 0.0, 4.0]), [0.0, 0.0, 4.0]),
+            ],
+        )]
+        .into_iter()
+        .collect(),
+        ..WeldSettings::default()
+    };
+    let welds = [record(settings)];
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    // the weld builds and joins the pair, and every line of the joint seals with it
+    assert!(report.unwelded.is_empty(), "{:?}", report.unwelded);
+    assert!(report.unsealed.is_empty(), "{:?}", report.unsealed);
+}
+
+#[test]
 fn a_part_the_finder_reads_no_joints_on_is_unchecked() {
     // a tube standing on a plate: its faces are curved, the finder reads no joint between them
     let tube =

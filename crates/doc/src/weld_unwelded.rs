@@ -20,6 +20,7 @@
 
 use std::collections::BTreeSet;
 
+use cad_values::Vec3;
 use solidcraft_feature_weld::weld::{WeldPick, WeldRecord, WeldSettings};
 use solidcraft_feature_weld::weld_joints::{FoundJoint, JointKind, PickedJoint, find_joints, find_joints_among};
 
@@ -442,7 +443,24 @@ fn runs_along(settings: &WeldSettings, i: usize, j: usize, picked: &PickedJoint,
             .clone()
             .any(|pick| pick.face.is_some() && face.face == pick.index.unwrap_or(usize::MAX) && on_part(if face.part == 0 { i } else { j }, pick))
     });
-    if !edge && !both_faces {
+    // a butt weld picked by its two end faces: the flush lines that are the ends' edges are the
+    // weld's too, though the joint's own faces are the outer faces the end faces sit between.
+    // Across the joint's gap a line sits that far off the far end face.
+    let butt_ends = settings.weld_type == "butt"
+        && joint.kind == JointKind::Flush
+        && [[i, j], [j, i]].iter().any(|&[a, b]| {
+            let spans = |part: usize, slack: f64| {
+                picks.clone().filter(|pick| pick.face.is_some() && on_part(part, pick)).any(|pick| {
+                    let index = pick.index.unwrap_or(usize::MAX);
+                    let on = |p: [f64; 3]| parts[part].body.point_lies_on_face(index, Vec3::from(p), slack).ok().flatten().is_some();
+                    let [s, e] = joint.path;
+                    let mid = [(s[0] + e[0]) / 2.0, (s[1] + e[1]) / 2.0, (s[2] + e[2]) / 2.0];
+                    [s, mid, e].iter().all(|&p| on(p))
+                })
+            };
+            spans(a, TOUCH) && spans(b, TOUCH + joint.gap[0].max(joint.gap[1]))
+        });
+    if !edge && !both_faces && !butt_ends {
         return false;
     }
     let weld_run = settings.stretch.unwrap_or([0.0, 1.0]);
