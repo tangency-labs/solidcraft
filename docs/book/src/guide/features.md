@@ -486,7 +486,8 @@ keep the same width while smoothing the transition of a reflection across the jo
 The order applies at the two faces, independently of how the radius varies along an
 edge. A sharp turn, a corner patch or a change of slope in the radius law can still
 interrupt a reflection. Smooth sections require exact sizing. If the construction
-fails, try a smaller size or choose a lower order.
+fails, try a smaller size or choose a lower order. G3 and G4 are not built yet where
+only two of the edges at a corner are rounded: round the third edge too, or choose G2.
 
 In scripts, both `solid.fillet` and `surface.fillet` accept `continuity` values
 `g1`, `g2`, `g3` and `g4`. For example, the chord option above uses
