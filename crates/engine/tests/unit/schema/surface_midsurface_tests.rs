@@ -1411,6 +1411,106 @@ fn a_plate_saved_by_0_69_0_with_a_slit_under_its_rib_rebuilds_whole() {
     assert_eq!(check(&opened), Ok(solidcraft_kernel::Checked::Passed));
 }
 
+/// The part of #38602, 3.04 thick: a channel 500 long, its upper flange stepping 3 down over a slope
+/// of 1 in 10 between two arcs of radius 20, the bend to the web (radius 8.04 outside) following
+/// it. The bend beside the slope has a wall or a round on every side: no rim touches it.
+fn stepped_channel() -> Session {
+    let square = |to: [i32; 2]| json!({"points": [[0, 0], [500, 0], [500, to[1]], [0, to[1]]], "closed": true});
+    design(&[
+        ("sketch.create", json!({"plane": "XZ", "offset": 0, "name": "Top"})),
+        ("sketch.line", json!({"points": [[0, -120], [299.0024875775822, -120]]})),
+        (
+            "sketch.arc.three_point",
+            json!({
+                "start": [299.0024875775822, -120],
+                "through": [299.9987616151854, -119.97517053849599],
+                "end": [300.99256195800217, -119.90074380419978]
+            }),
+        ),
+        ("sketch.line", json!({"points": [[300.99256195800217, -119.90074380419978], [329.00743804199783, -117.09925619580022]]})),
+        (
+            "sketch.arc.three_point",
+            json!({
+                "start": [329.00743804199783, -117.09925619580022],
+                "through": [330.0012383848146, -117.02482946150401],
+                "end": [330.9975124224178, -117]
+            }),
+        ),
+        ("sketch.line", json!({"points": [[330.9975124224178, -117], [500, -117]]})),
+        ("sketch.finish", json!({})),
+        ("surface.extrude", json!({"sketch": "Top", "curves": ["l1", "a1", "l2", "a2", "l3"], "distance": 50, "body_name": "TopF"})),
+        ("sketch.create", json!({"plane": "XZ", "offset": 0, "name": "WebS"})),
+        ("sketch.line", square([500, -140])),
+        ("sketch.finish", json!({})),
+        ("surface.patch", json!({"sketch": "WebS", "body_name": "Web"})),
+        ("sketch.create", json!({"plane": "XY", "offset": 0, "name": "BotS"})),
+        ("sketch.line", square([500, 50])),
+        ("sketch.finish", json!({})),
+        ("surface.patch", json!({"sketch": "BotS", "body_name": "BotF"})),
+        ("surface.fillet", json!({"a": {"body": "Web", "point": [100, 0, 60]}, "b": {"body": "TopF", "point": [100, 30, 120]}, "radius": 8.04})),
+        ("surface.fillet", json!({"a": {"body": "Web", "point": [100, 0, 60]}, "b": {"body": "BotF", "point": [100, 30, 0]}, "radius": 8.04})),
+        ("body.rename", json!({"body": "Web", "name": "OML"})),
+        ("surface.thicken", json!({"bodies": ["OML"], "thickness": -3.04, "body_name": "Part"})),
+        ("solid.remove", json!({"bodies": ["OML"]})),
+    ])
+}
+
+/// The bend beside the slope: 90 degrees at the radius halfway, 8.04 - 1.52 = 6.52, along the
+/// slope between its two arcs, whose ends lie 28.01488 apart in x and a tenth of that in z.
+fn sloped_bend_area() -> f64 {
+    let along = (329.007_438_041_997_83 - 300.992_561_958_002_17) * 1.01_f64.sqrt();
+    along * 6.52 * std::f64::consts::FRAC_PI_2
+}
+
+/// #38602: the bend beside the slope is sure and built, drawn here or read back from STEP: its
+/// outline matches across the wall, and it has no opening ("openings that do not match" was said
+/// of it). The analysis counts only the channel's four end and edge faces as rims: read back from
+/// STEP, the four faces of the two small rounds were counted as rims too, and left out unsaid.
+#[test]
+fn a_bend_with_walls_on_every_side_is_built_natively_and_through_step() {
+    let mut drawn = stepped_channel();
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = dir.path().join("channel.step");
+    drawn.execute("file.export", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
+    let mut read = crate::session();
+    read.execute("file.insert_step", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
+    for (how, mut s) in [("drawn", drawn), ("read from STEP", read)] {
+        let body = s.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_else(|| panic!("{how}: no body"));
+        let (pairs, a) = analysed(&mut s, &body, json!({}));
+        let bend = |p: &&Value| p.get("wall").and_then(Value::as_str) == Some("round") && (num(p, "area") - sloped_bend_area()).abs() < 1e-3;
+        let bends: Vec<&Value> = pairs.iter().filter(bend).collect();
+        let [bend] = bends.as_slice() else { panic!("{how}: {a}") };
+        assert_eq!(bend.get("confidence").and_then(Value::as_str), Some("high"), "{how}: {bend}");
+        assert_eq!(leftovers_with(&a, "rim"), 4, "{how}: {a}");
+    }
+}
+
+/// `midsurface-bend-between-walls-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: the
+/// channel above with `surface.midsurface` at its defaults, which left the bend beside the slope
+/// out, 103116.5915 mm². The pending result version rebuilds it on open; the rebuild says the
+/// midsurface came out differently and keeps it, and Undo shows it rebuilt with the bend. What is
+/// still left out are the two arcs and the two small rounds, for a decision: over the arcs' angle
+/// atan(1/10), widths 50 - 8.04 at radii 20 -+ 1.52, and quarter rounds of radius 6.52 about circles
+/// of radii 20 -+ 8.04, theirs (pi/2 r (R1 + R2) + r² - r²) an angle.
+#[test]
+fn a_channel_without_its_sloped_bend_saved_by_0_72_0_says_its_midsurface_came_out_differently() {
+    let saved = 103_116.591_477_539_86;
+    let mut opened = open_saved("midsurface-bend-between-walls-0.72.0.sc");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - saved).abs() < 1e-6, "shown as 0.72.0 saved it at first: {area}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - saved - sloped_bend_area()).abs() < 1e-3, "rebuilt: {area}");
+    assert!(!warning.contains("openings that do not match"), "{warning}");
+    let volume = solidcraft_kernel::measure(&opened.model.state().body("Part").unwrap_or_else(|| panic!("no Part")).body)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .volume;
+    let left_out = 0.1_f64.det_atan() * ((18.48 + 21.52) * 41.96 + std::f64::consts::FRAC_PI_2 * 6.52 * (11.96 + 28.04));
+    assert!((area - (volume / 3.04 - left_out)).abs() < 1e-2, "{area}, {volume}, {left_out}");
+}
+
 /// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20
 /// degrees outward, shelled 3 inward with its top open. Each wall's halfway plane stands
 /// 1.5 / cos 20 in from its outer face, c + z tan 20 from the axis (c = 30 - 1.5 / cos 20); the

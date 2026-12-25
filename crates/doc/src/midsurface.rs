@@ -912,18 +912,23 @@ fn common_round(x: &[Region2], y: &[Region2], slack: f64, what: &str) -> Result<
 ///
 /// A loop whose every edge borders a plane square to the wall's axis is the wall's end where it
 /// stands on a flat face (a tube on a plate, a bore's floor, a ring round it): no opening either.
-fn openings_match(look: &Look, faces: [usize; 2], axis_point: [f64; 3], axis: [f64; 3]) -> bool {
+///
+/// Nor is the one loop of a face without openings: it is the face's outline, which the charts have
+/// compared with the other face's (`same_outline`). A bend with walls running on from it on every
+/// side has no rim, so its outline leads only to the walls' faces on its own side.
+fn openings_match(look: &Look, faces: [usize; 2], axis_point: [f64; 3], axis: [f64; 3], same_outline: bool) -> bool {
     let q = look.q;
     let borders = |g: usize, other: usize| face_edges(q, g).into_iter().any(|e| q.edge_faces(e).contains(&other));
     let reaches = |f: usize, other: usize| {
         let Some(face) = q.record().faces.get(f) else { return false };
-        face.loops.iter().all(|l| match l {
-            Bounds::Edges { edges } => {
-                edges.iter().any(|u| q.edge_faces(u.edge as usize).into_iter().any(|g| g == other || (g != f && borders(g, other))))
-                    || edges.iter().all(|u| q.edge_faces(u.edge as usize).into_iter().any(|g| g != f && square_plane(look, g, axis_point, axis)))
-            }
-            Bounds::Vertex { .. } => true,
-        })
+        (same_outline && face.loops.len() == 1)
+            || face.loops.iter().all(|l| match l {
+                Bounds::Edges { edges } => {
+                    edges.iter().any(|u| q.edge_faces(u.edge as usize).into_iter().any(|g| g == other || (g != f && borders(g, other))))
+                        || edges.iter().all(|u| q.edge_faces(u.edge as usize).into_iter().any(|g| g != f && square_plane(look, g, axis_point, axis)))
+                }
+                Bounds::Vertex { .. } => true,
+            })
     };
     reaches(faces[0], faces[1]) && reaches(faces[1], faces[0])
 }
@@ -1143,7 +1148,7 @@ fn round_pair(
             let shorter = shorter.filter(|_| contained);
             // An opening in one face only has no partner across the wall: the sheet face's offset
             // would carry it as a hole the wall does not have (or miss one it has).
-            let matched = openings_match(look, faces, a.cylinder.axis_point, a.cylinder.axis);
+            let matched = openings_match(look, faces, a.cylinder.axis_point, a.cylinder.axis, aligned);
             whole = (aligned || shorter.is_some()) && matched;
             if let Some(f) = shorter {
                 sheet_face = f;
@@ -1814,9 +1819,22 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     for face in (0..n).filter(|f| !in_pair(*f)) {
         let flat = flats.get(face).and_then(Option::as_ref);
         let round = rounds.faces.get(face).and_then(Option::as_ref);
-        let (rim, held_by) = rim_of(body, &q, face, &pairs, tol)?;
+        let (mut rim, mut held_by) = rim_of(body, &q, face, &pairs, tol)?;
         let near = nearest.get(face).copied().unwrap_or_default();
-        let read = near != Nearest::default() || unchecked.get(face).is_some_and(Option::is_some);
+        let unsettled = unchecked.get(face).is_some_and(Option::is_some);
+        let read = near != Nearest::default() || unsettled;
+        // A piece of the wall itself, not its rim: a freeform face (a bend's round, where the walls
+        // on every side run on from it) that another face lies across from within the limits, with
+        // no pair made of the two. Its edges lie in the walls beside it, as a rim's do, but a rim
+        // meets both faces of a wall it closes. Taken for one, it would be left out unsaid.
+        if flat.is_none() && round.is_none() && near.steep.is_none() && (unsettled || near.no_overlap.is_some()) {
+            let beside: Vec<usize> = face_edges(&q, face).into_iter().flat_map(|e| q.edge_faces(e)).collect();
+            let closes = |i: &usize| pairs.get(*i).is_some_and(|p| p.faces.iter().all(|f| beside.contains(f)));
+            if !rim.iter().any(closes) {
+                rim.clear();
+                held_by.clear();
+            }
+        }
         let reason = if !rim.is_empty() {
             Reason::Rim { pairs: rim }
         } else if flat.is_none() && round.is_none() && !read {
