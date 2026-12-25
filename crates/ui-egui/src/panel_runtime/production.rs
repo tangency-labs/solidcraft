@@ -257,6 +257,7 @@ impl Product {
                 ("new-chat", "ui.agent_chat_new", "new"),
                 #[cfg(not(target_arch = "wasm32"))]
                 ("export-chat", "ui.agent_chat_export", "export"),
+                (DELETE_NOTES, "cmd.design_notes.clear", "delete"),
             ],
             Self::RenderBrowser => vec![
                 ("by-object", "render.tree_by_object", "list"),
@@ -338,6 +339,8 @@ impl Product {
             Self::Assistant => self
                 .header_actions()
                 .into_iter()
+                // Only a design that keeps notes has any to delete.
+                .filter(|action| action.id.0 != DELETE_NOTES || !app.session.doc.design_notes.entries.is_empty())
                 .map(|action| {
                     let follow_action = action.id.0 == "follow-opened-tabs";
                     let label_key = if follow_action && !app.preferences.agent_follow_opened_tabs {
@@ -350,8 +353,12 @@ impl Product {
                     #[cfg(target_arch = "wasm32")]
                     let enabled = true;
                     RuntimeAction {
+                        label: if action.id.0 == DELETE_NOTES {
+                            crate::agent_chat::delete_notes_label(app.session.doc.design_notes.entries.len())
+                        } else {
+                            solidcraft_ui_text::tr_by_id(label_key).into()
+                        },
                         id: action.id,
-                        label: solidcraft_ui_text::tr_by_id(label_key).into(),
                         enabled,
                         disabled_reason: (!enabled).then(|| tr!("ui.agent_chat_export_empty").into()),
                         pressed: follow_action.then_some(app.preferences.agent_follow_opened_tabs),
@@ -764,6 +771,7 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
                     app.preferences.agent_follow_opened_tabs = !app.preferences.agent_follow_opened_tabs;
                 }
                 "new-chat" => crate::agent_chat::request_new_chat(app),
+                DELETE_NOTES => crate::agent_chat::delete_saved_notes(app),
                 #[cfg(not(target_arch = "wasm32"))]
                 "export-chat" => crate::agent_chat::request_export(&mut app.agent_chat),
                 _ => {}
@@ -1384,6 +1392,8 @@ pub(crate) const TIMELINE_COLLAPSE: &str = "timeline-collapse";
 pub(crate) const TIMELINE_SETTINGS: &str = "settings";
 /// The side History's ⋯ menu row that lists sketches' projections under them (T-7454).
 pub(crate) const SKETCH_CONTENTS: &str = "sketch-contents";
+/// The Assistant's ⋯ menu row that deletes the notes the design keeps (#33142).
+pub(crate) const DELETE_NOTES: &str = "delete-notes";
 
 /// The height of a one-row strip docked along the bottom (the History, the Render shots): the
 /// strip's 28-point chip with a six-point inset on each side, and the shared content slot's own
@@ -1559,6 +1569,11 @@ fn registry() -> PanelResult<PanelRegistry> {
             registry.set_bottom_heights(
                 &PanelKind::new(product.kind())?,
                 vec![(bottom_height, bottom_height), (MIN_DOCK_HEIGHT + chrome_2d, MAX_LOGICAL)],
+            )?;
+            // A drag across that deadzone runs the view icon's switch, and its preview says so.
+            registry.set_bottom_height_actions(
+                &PanelKind::new(product.kind())?,
+                vec![ControlId(TIMELINE_COLLAPSE.into()), ControlId(TIMELINE_EXPAND.into())],
             )?;
         }
     }
@@ -1782,21 +1797,23 @@ impl PanelController for ProductionController {
     }
 }
 
-/// Whether a product's panel fills its side column: the Browser while it holds compact history, the
-/// Parts library while it is docked at the left or right. Floating or in a window, the library keeps
-/// sizing to its content.
+/// Whether a product's panel fills its side column: the Browser while it holds compact history, and,
+/// while docked at the left or right, the Parts library and a mode's card that asks to
+/// (`ContextualEnvironment::card_fills_column`). Floating or in a window, these two keep sizing to
+/// their content.
 fn panel_fills(app: &crate::SolveApp, product: Product) -> bool {
     match product {
         Product::Browser => crate::browser::holds_compact_history(app),
-        Product::PartsLibrary => parts_library_at_side(app),
+        Product::PartsLibrary => docked_at_side(app, product),
+        Product::SketchOptions => crate::environment::card_env(app).is_some_and(|env| env.card_fills_column()) && docked_at_side(app, product),
         _ => false,
     }
 }
 
 /// Read from the runtime's committed layout, not the host frame being built, so a frame never depends on
 /// itself. A move into a side column fills it from the next frame: one frame of content height.
-fn parts_library_at_side(app: &crate::SolveApp) -> bool {
-    let Ok(instance) = solidcraft_engine::panels::InstanceId::new("parts-library") else { return false };
+fn docked_at_side(app: &crate::SolveApp, product: Product) -> bool {
+    let Ok(instance) = solidcraft_engine::panels::InstanceId::new(product.id()) else { return false };
     app.panel_runtime().is_some_and(|runtime| runtime.layout().layout().containing(&instance).is_ok_and(|section| section.location.zone().side()))
 }
 

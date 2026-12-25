@@ -596,7 +596,12 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
     if !planar {
         // Offset Face is the way to move a curved face, so an extrude says so.
         let hint = if cmd == "solid.extrude" { "; to move a curved face, use Offset Face" } else { "" };
-        let what = if cmd == "solid.loft" { "be loft sections" } else { "be extruded" };
+        let what = match cmd {
+            "solid.loft" => "be loft sections",
+            "solid.revolve" => "be revolved",
+            "solid.sweep" => "be swept",
+            _ => "be extruded",
+        };
         return Err(bad(cmd, format!("only planar faces can {what}{hint}")));
     }
     // A point well inside the face, or the pick where none can be found.
