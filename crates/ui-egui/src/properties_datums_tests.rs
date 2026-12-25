@@ -65,6 +65,18 @@ fn the_point_is_made_at_the_placement_the_window_shows() {
     let made = datums(&h);
     assert_eq!(made.len(), 1, "{:?}", h.app.status);
     assert!(made[0].1.dist(Vec3::new(110.0, 10.0, 10.0)) < 1e-9, "{made:?}");
+    h.step(&json!({"widget": "Close"})).unwrap();
+
+    // A step inside the component sees its body once, not at the two placements shown: the status
+    // line says why nothing is made.
+    let first = h.app.session.doc.occurrences.iter().map(|o| o.id).find(|id| *id != copy).unwrap();
+    h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+    h.app.session.selection = [first, copy].map(|id| Sel::Occurrence { path: vec![id] }).to_vec();
+    let before = h.app.session.doc.to_json();
+    click(&mut h, "Create Point");
+    let (said, _, error) = h.app.status.clone().expect("the reason");
+    assert!(error && said.contains("activate the root"), "{said}");
+    assert_eq!(h.app.session.doc.to_json(), before);
 }
 
 /// Nothing shown has a mass (a surface body alone, a body left out of the mass): no buttons.
