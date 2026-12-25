@@ -8311,12 +8311,13 @@ fn a_turned_groove_moves_down_past_the_height_of_its_ends() {
     }
 }
 
-/// solidcraft#39008: `b`'s face at `at`, moved up `up` and turned about its own centre at height
-/// `centre`, about z or about a line square to it: each turn takes the face's support onto
-/// itself, so the part is the one moved without it.
+/// solidcraft#39008: `b`'s face at `at`, moved up `up` and turned about the point at height
+/// `centre` on the z axis, about z or about a line square to it: each turn takes the face's
+/// support onto itself, so the part is the one moved without it.
 fn turned_as_it_moves(make: &dyn Fn() -> Body, at: [f64; 3], centre: f64, up: f64, want: f64) {
     let turns = [
         ([0.0, 0.0, 1.0], 0.0),
+        ([0.0, 0.0, 1.0], 50.0),
         ([0.0, 0.0, 1.0], 100.0),
         ([0.0, 0.0, 1.0], 180.0),
         ([1.0, 0.0, 0.0], 180.0),
@@ -8387,11 +8388,12 @@ fn a_face_turned_onto_itself_as_it_moves_is_only_moved() {
     for up in [2.0, 9.0] {
         turned_as_it_moves(&dome, at, 12.0, up, PI * 36.0 * (10.0 + up) + cap);
     }
-    // a box's top, 40 by 20: turned in its own plane it no longer covered the outline
-    let block = || make_box([-20.0, -10.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
-    for up in [2.0, -2.0] {
+    // a box's top, 40 by 20, beside the axis: turned in its own plane it no longer covered the
+    // outline (50 degrees and 5 down gave 12084.3 for 12000)
+    let block = || make_box([-32.0, 12.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+    for up in [2.0, -5.0] {
         let want = 800.0 * (20.0 + up);
-        turned_as_it_moves(&block, [3.0, 2.0, 20.0], 20.0, up, want);
+        turned_as_it_moves(&block, [-12.0, 22.0, 20.0], 20.0, up, want);
     }
     // the groove of `a_turned_groove_moves_down_past_the_height_of_its_ends`
     let hollow = |z: f64| 2.0 * PI * 25.0 * (16.0 * z - 48.0 - 100.0 * 0.8_f64.asin());
