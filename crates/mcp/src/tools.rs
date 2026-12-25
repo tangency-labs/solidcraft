@@ -1049,7 +1049,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "skill": string("Skill name, such as solidcraft-modeling or solidcraft-conjure"),
-                    "file": {"type": "string", "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)", "default": "reference.md"},
+                    "file": {"type": "string", "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)"},
                 }),
                 &["skill"],
             ),

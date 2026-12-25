@@ -166,6 +166,27 @@ fn a_bad_entry_stays_listed_as_refused_and_the_rest_of_the_library_reads() {
     assert_eq!(set.entries().filter(|(_, l)| l.entry().is_ok()).count(), 3);
 }
 
+/// An editor that saves UTF-8 with a byte order mark (Windows Notepad) does not spoil a library's
+/// manifest or an entry.
+#[test]
+fn a_manifest_and_an_entry_with_a_byte_order_mark_read() {
+    let dir = tempfile::tempdir().unwrap();
+    shop(dir.path(), ID);
+    for name in ["Shop.sclibrary.json", "materials/PLA.json", "appearances/Blue.json"] {
+        let file = dir.path().join(name);
+        let marked = [b"\xEF\xBB\xBF".as_slice(), &std::fs::read(&file).unwrap()].concat();
+        put(&file, marked);
+    }
+    // A refused entry that has the mark is still known by its id.
+    put(&dir.path().join("materials/newer.json"), "\u{feff}{\"id\":\"user.shop/newer\",\"added_later\":1}");
+    let library = library_at(dir.path());
+    assert_eq!(library.status(), &Status::Available);
+    assert_eq!(library.entries().iter().filter(|l| l.entry().is_ok()).count(), 3);
+    assert_eq!(refused(&library, "newer.json"), &Reason::NewerFormat);
+    let newer = library.entries().iter().find(|l| l.label() == "newer.json").unwrap();
+    assert_eq!(newer.named.as_deref(), Some("user.shop/newer"));
+}
+
 /// A field a newer SolidCraft added deep inside an entry (here in a material card, whose reader
 /// puts its own words before serde's) still reads as newer, not as damage.
 #[test]
