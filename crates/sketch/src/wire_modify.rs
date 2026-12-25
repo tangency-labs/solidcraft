@@ -710,6 +710,7 @@ fn wire_end_is_held(sk: &Sketch, id: &str, end_idx: usize, end_pt: Vec3, space: 
                 return true;
             }
             WireConstraintKind::Equal { a, b, arcs: false } if a == id || b == id => return true,
+            WireConstraintKind::ArcLength { arc, .. } if arc == id && !c.driven => return true,
             WireConstraintKind::Tangent { line, arc, line_end, arc_end }
                 if (line == id && *line_end == end_idx) || (arc == id && *arc_end == end_idx) =>
             {
@@ -993,6 +994,8 @@ fn remap_trim_constraints(
             WireConstraintKind::Midpoint { line, .. } if line == id => false,
             // Length equality no longer matches after trimming the line.
             WireConstraintKind::Equal { a, b, arcs: false } if a == id || b == id => false,
+            // Nor does the whole arc's length fit a piece of it.
+            WireConstraintKind::ArcLength { arc, .. } if arc == id && !c.driven => false,
             WireConstraintKind::Coincident { a, b } => {
                 if touches_removed(a) || touches_removed(b) {
                     return false;
@@ -1158,6 +1161,8 @@ impl Sketch {
             remap_trim_constraints(&mut constraints, id, last_index, is_arc, true, true, Some(&created));
             self.wires.splice(wi..=wi, [first, second]);
             self.wire_constraints = constraints;
+            // A blend on the curve's end follows the second piece, which has that end now.
+            self.move_blend_ends(id, crate::wire_blend::WireEnd::End, &created);
             self.prune_wire_constraints();
             self.validate_wire_constraints()?;
             Ok(WireTrimOutcome::Split { kept: id.to_string(), created })

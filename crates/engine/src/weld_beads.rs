@@ -250,6 +250,8 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
     let changed_names: BTreeSet<&str> = others.iter().map(|b| b.name.as_str()).collect();
     let bead_boxes: Vec<Aabb3> = beads.iter().filter_map(|b| b.body.exact_bounds().ok()).collect();
     let left_standing = |b: &&ModelBody| !parts.contains(b.name.as_str()) && !changed_names.contains(b.name.as_str());
+    // nor may one stand where the beads go: a build says that they run into it (#24180 W60)
+    let bead_boxes: Vec<Aabb3> = bead_boxes.iter().flat_map(|b| [*b, moved_box(b, &m)]).collect();
     if now.bodies.iter().filter(left_standing).any(|b| b.body.exact_bounds().ok().is_none_or(|c| bead_boxes.iter().any(|r| !apart(r, &c, 0.0)))) {
         return None;
     }
@@ -446,6 +448,12 @@ fn build(settings: &WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Arc<
         (WeldStatus::NoLongerFits { why, .. } | WeldStatus::Ambiguous { why, .. }, _) => Err(why),
         (WeldStatus::Built, None) => Err("it has no bead".into()),
     }
+}
+
+/// What the builder tells of the weld `settings` laid on `world`, found again on its parts as its
+/// beads are. `None` where it does not build.
+pub(crate) fn told_on(settings: &WeldSettings, world: &ModelState) -> Option<Arc<[WeldNotice]>> {
+    build(settings, world).ok().map(|(_, notices)| notices)
 }
 
 /// [`build`] as the view keeps it: the beads named after weld `name`, and the builder's notices
@@ -870,7 +878,8 @@ impl Session {
         if held.early.contains(&id) {
             return None;
         }
-        let built = held.built.get(&id).filter(|b| b.beads.is_ok() && b.settings == weld.settings)?;
+        // (the last good beads of a weld that does not build now are no bead of it)
+        let built = held.built.get(&id).filter(|b| b.beads.is_ok() && b.failed.is_none() && b.settings == weld.settings)?;
         untouched(built, world).then(|| built.notices.clone())
     }
 

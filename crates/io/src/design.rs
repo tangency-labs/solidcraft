@@ -16,7 +16,9 @@ mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
+pub use native_cache::{
+    CacheStanding, import_store_identity, max_model_records, read_design_geometry, take_last_cache_partial, take_last_cache_refusal,
+};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -36,7 +38,9 @@ const PREVIEW_VERSION: &str = "solidcraft-preview/2";
 const FORM_DRAFT_ENTRY: &str = "recovery/form.json";
 /// Maximum expanded size of the editor source in a recovery package.
 pub const MAX_FORM_DRAFT_BYTES: usize = 64 << 20;
-const MAX_ENTRIES: usize = 10_000;
+/// The most entries of a design file: what a ZIP without ZIP64 can say. Each different mesh is one,
+/// so a design of many small bodies has thousands. 0.70 and earlier read at most 10,000.
+const MAX_ENTRIES: usize = 65_534;
 /// The design file limit in force ([`crate::limits`]): the largest design file read or saved.
 fn max_design() -> usize {
     crate::limits::max_design_bytes()
@@ -475,7 +479,11 @@ fn write_container(
     if matches!(contents, ContainerContents::Signed(_)) {
         writer.track_parts(provenance::is_authoritative);
     }
-    let mut features = Vec::with_capacity(doc.features.len());
+    // Each feature's record goes to text as it is made: as JSON values the features of a large design
+    // take many times their text. A newer build's file is put back together from their values.
+    let whole = doc.newer_file.is_some();
+    let mut features = Vec::new();
+    let mut features_text = Vec::new();
     for feature in &doc.features {
         let replacements = match &feature.kind {
             FeatureKind::Import { step, records, .. } => {
@@ -518,7 +526,12 @@ fn write_container(
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
             }
         }
-        features.push(value);
+        if whole {
+            features.push(value);
+        } else {
+            features_text.push(if features_text.is_empty() { b'[' } else { b',' });
+            serde_json::to_writer(&mut features_text, &value).map_err(invalid)?;
+        }
     }
     let mut canvases = Vec::with_capacity(doc.canvases.len());
     for canvas in &doc.canvases {
@@ -600,7 +613,12 @@ fn write_container(
     }
     solidcraft_doc::newer_file::restore(doc, &mut metadata);
     doc.plugin_data.write_omissions(&mut metadata);
-    let metadata = serde_json::to_vec(&metadata).map_err(invalid)?;
+    let features_text = (!whole && !doc.features.is_empty()).then(|| {
+        features_text.push(b']');
+        features_text
+    });
+    // The tree takes many times its text: not held while the model cache is made (#37011).
+    let metadata = design_json(metadata, features_text)?;
     writer.part("document.json", &metadata, true)?;
     // What a newer build's file holds beside the design goes back as it came.
     let mut container = doc.newer_file.as_ref().and_then(|file| file.container.clone()).unwrap_or_else(|| json!({"format": VERSION}));
@@ -675,6 +693,24 @@ fn write_container(
     }
     let bytes = writer.finish()?;
     Ok(bytes)
+}
+
+/// A design's record as text, with `features`, the text of its features, in place of the ones it has.
+fn design_json(record: Value, features: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    let (Value::Object(fields), Some(features)) = (&record, features) else { return serde_json::to_vec(&record).map_err(invalid) };
+    let mut out = Vec::with_capacity(features.len() + 4096);
+    for (key, value) in fields {
+        out.push(if out.is_empty() { b'{' } else { b',' });
+        serde_json::to_writer(&mut out, key).map_err(invalid)?;
+        out.push(b':');
+        if key == "features" {
+            out.extend_from_slice(&features);
+        } else {
+            serde_json::to_writer(&mut out, value).map_err(invalid)?;
+        }
+    }
+    out.push(b'}');
+    Ok(out)
 }
 
 fn validate_mesh(mesh: &MeshData) -> Result<()> {
@@ -1330,6 +1366,19 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         self.cache_or_stale_manifest()?.ok().map(|(model, _)| model)
     }
 
+    /// The model cache another build wrote for exactly this document, decoded. `None` for a signed
+    /// file, and for a cache this build takes, which is told by its manifest and not decoded.
+    fn stale_geometry(&mut self) -> Option<solidcraft_doc::SavedModel> {
+        if self.has_provenance() || !self.has_model_cache() {
+            return None;
+        }
+        let document = self.reader.document(max_design()).ok()?;
+        match native_cache::read_manifest(&mut self.reader, &document).ok()? {
+            (manifest, CacheStanding::Stale) => native_cache::decode_geometry(&mut self.reader, manifest).ok(),
+            (_, CacheStanding::Current) => None,
+        }
+    }
+
     /// [`Self::geometry_before_document`], a stale cache too, saying which it read.
     fn cache_before_document(&mut self) -> Option<(solidcraft_doc::SavedModel, CacheStanding)> {
         let (manifest, standing) = self.manifest_before_document()?;
@@ -1719,14 +1768,18 @@ pub fn read_design_with_stale_model(bytes: &[u8]) -> Option<(Document, solidcraf
         return None;
     }
     let mut reader = DesignContainerReader::new(Cursor::new(bytes)).ok()?;
-    if reader.has_provenance() {
+    let model = reader.stale_geometry()?;
+    Some((reader.read_document().ok()?, model))
+}
+
+/// The model of [`read_design_with_stale_model`] without its document, for a caller that has read
+/// the design from these `bytes`. A cache this build takes is told by its manifest, so its bodies
+/// are not decoded a second time.
+pub fn read_stale_model(bytes: &[u8]) -> Option<solidcraft_doc::SavedModel> {
+    if !is_design_container(bytes) {
         return None;
     }
-    let model = match reader.cache_before_document()? {
-        (model, CacheStanding::Stale) => model,
-        (_, CacheStanding::Current) => return None,
-    };
-    Some((reader.read_document().ok()?, model))
+    DesignContainerReader::new(Cursor::new(bytes)).ok()?.stale_geometry()
 }
 
 /// A design file read for opening ([`read_design_file_once`]): its document, the model it keeps,
@@ -4172,6 +4225,25 @@ mod tests {
         assert_eq!(read.bodies[0].fan_diagonals().unwrap(), &[[0, 2]]);
     }
 
+    /// Two evaluations of the same feature can take different times. Only the time changes
+    /// here, not the document name, the geometry, or the choice of states to keep (#33202).
+    #[test]
+    fn feature_timings_do_not_change_saved_design_bytes() {
+        let doc = document();
+        let mut model = native_geometry();
+        let save = |model: &solidcraft_doc::SavedModel| write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(model)).unwrap();
+        model.records["features"][0]["ms"] = json!(4.19);
+        let first = save(&model);
+        model.records["features"][0]["ms"] = json!(0.36);
+        let second = save(&model);
+        assert!(first == second, "feature timing changed the saved design");
+        assert_eq!(model.records["features"][0]["ms"], 0.36, "the running model keeps its timing");
+        let reopened = DesignContainerReader::new(Cursor::new(&first)).unwrap().geometry().unwrap();
+        assert_eq!(reopened.records["features"][0]["ms"], 0.0);
+        assert_eq!(reopened.final_state().unwrap().bodies.len(), 1);
+        assert!(first == save(&reopened), "resaving the cache changed the design");
+    }
+
     /// The model cache's manifest, written straight from the model's records (not copied into a
     /// JSON tree first), is byte for byte what writing it as a tree wrote: the same keys in the
     /// same (sorted) order, the same numbers.
@@ -4356,6 +4428,26 @@ mod tests {
 
     /// A model cache that does not fit the design file is left out: the save succeeds, and the
     /// design reads back as saved.
+    /// The features' text is put into the design's record as it is made: `document.json` is what
+    /// writing the whole record as one JSON value gives, its fields in the same order.
+    #[test]
+    fn a_design_is_written_a_feature_at_a_time_as_it_is_whole() {
+        let mut one = Document::new("One");
+        one.add_feature(
+            serde_json::from_value(json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "1", "width": "2", "height": "3"})).unwrap(),
+            Some("B"),
+        )
+        .unwrap();
+        for doc in [Document::new("Empty"), one, document()] {
+            let bytes = write_design_container(&doc).unwrap();
+            let text = parts(&bytes).remove("document.json").unwrap();
+            let whole: Value = serde_json::from_slice(&text).unwrap();
+            assert_eq!(whole["features"].as_array().map(Vec::len), Some(doc.features.len()), "{}", doc.name);
+            assert!(serde_json::to_vec(&whole).unwrap() == text, "{}", doc.name);
+            assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json(), "{}", doc.name);
+        }
+    }
+
     #[test]
     fn a_model_cache_too_big_for_the_file_is_left_out_not_a_failed_save() {
         let doc = document();
@@ -4923,6 +5015,61 @@ mod tests {
         assert_eq!(states(two.0 + two.1), Some(vec![false, true, false, true]));
         assert_eq!(states(one.0 + one.1), Some(vec![false, false, false, true]));
         assert_eq!(states(one.0 + one.1 - 1), None);
+    }
+
+    /// A cache that leaves states out keeps its features' times, so a design opened from it and
+    /// saved again keeps the same states: the slowest features', which opening would take longest
+    /// to evaluate again. With zeros there too, the features taken from the file had no time, the
+    /// ones evaluated while opening outranked them, and every other save dropped the slowest
+    /// feature's state. A cache of every state keeps no times (#33202).
+    #[test]
+    fn a_thinned_cache_keeps_the_same_states_when_saved_again_after_opening() {
+        let document = b"{}";
+        let costs = [5., 50., 20., 1.];
+        // Room for the final state and one other, as in the test above.
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        let (two, _, _) = timeline_model().thinned(&pieces, 24 * BODY + BODY / 2).unwrap();
+        let (manifest, payload) = native_cache::encode_model(&two, document, usize::MAX).unwrap();
+        let space = manifest.len() + payload.len();
+        let mut model = timeline_model();
+        for save in 0..4 {
+            let (manifest, _) = native_cache::encode_model(&model, document, space).unwrap();
+            let written = serde_json::from_slice::<Value>(&manifest).unwrap()["model"].clone();
+            let kept = kept_states(&written);
+            assert_eq!(kept, vec![false, true, false, true], "save {save}: the final state and the slowest other");
+            assert_eq!((&written["features"][1]["ms"], &written["features"][3]["ms"]), (&json!(50.0), &json!(1.0)), "save {save}: with their times");
+            // Opened from that file: a feature whose state it kept has the file's time, and the
+            // others are evaluated while opening, which times them.
+            model = timeline_model();
+            for (i, feature) in model.records["features"].as_array_mut().unwrap().iter_mut().enumerate() {
+                feature["ms"] = if kept[i] { written["features"][i]["ms"].clone() } else { json!(costs[i]) };
+            }
+        }
+        let (manifest, _) = native_cache::encode_model(&timeline_model(), document, usize::MAX).unwrap();
+        let whole = serde_json::from_slice::<Value>(&manifest).unwrap()["model"].clone();
+        assert_eq!(kept_states(&whole), vec![true; 4]);
+        assert!(whole["features"].as_array().unwrap().iter().all(|feature| feature["ms"] == 0.0), "a cache of every state keeps no times");
+    }
+
+    /// A design opened from a file that keeps no times and then grown past the budget: a state
+    /// whose time is not known counts as slower than one timed at 20 ms and faster than one timed
+    /// at 500 ms, and its feature is still written without a time (#33202). Counted as zero, the
+    /// states taken from the file, the slow ones too, were the first left out.
+    #[test]
+    fn a_thinned_model_does_not_take_a_state_without_a_time_for_the_fastest() {
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        // Room for the final state and one other.
+        let kept = |times: [f64; 4]| {
+            let mut model = timeline_model();
+            for (feature, ms) in model.records["features"].as_array_mut().unwrap().iter_mut().zip(times) {
+                feature["ms"] = json!(ms);
+            }
+            let (thin, _, _) = model.thinned(&pieces, 24 * BODY + BODY / 2).unwrap();
+            assert_eq!(thin.records["features"][1]["ms"], 0.0, "no time is made up for it");
+            kept_states(&thin.records)
+        };
+        assert_eq!(kept([5., 0., 20., 1.]), vec![false, true, false, true]);
+        assert_eq!(kept([5., 0., 500., 1.]), vec![false, false, true, true]);
     }
 
     /// A model whose bodies are all one part stores it once: its records, not its bodies, fill the
@@ -6838,6 +6985,25 @@ mod tests {
         assert_eq!(write_design_container(&source).unwrap(), bytes, "deterministic archive");
         let compact = write_design_container_with_compression(&source, DesignCompression::Compact).unwrap();
         assert_eq!(crate::read_design(&compact).unwrap(), source);
+    }
+
+    /// #37576: each different mesh is an entry of the file, and a design of 10,000 of them could
+    /// not be saved.
+    #[test]
+    fn a_design_of_more_than_ten_thousand_meshes_is_saved() {
+        let mut doc = document();
+        let FeatureKind::MeshImport { meshes, .. } = &mut doc.features[2].kind else { panic!() };
+        let mesh = |i: u32| {
+            let mut positions = meshes[0].positions.to_vec();
+            positions[0] = f64::from(i);
+            MeshData { positions: positions.into(), ..meshes[0].clone() }
+        };
+        let many: Vec<_> = (0..10_050).map(mesh).collect();
+        *meshes = many;
+        let source = Document::from_json(&doc.to_json()).unwrap();
+        let bytes = write_design_container(&source).unwrap();
+        assert!(zip::ZipArchive::new(Cursor::new(&bytes)).unwrap().len() > 10_050);
+        assert!(crate::read_design(&bytes).unwrap() == source);
     }
 
     #[test]

@@ -356,12 +356,22 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
 /// angle along the edge. The chord round of a single concave edge whose contact line runs off
 /// the flat face it rolls on is built by carrying that face on ([`crate::blend::or_carried_on`]).
 pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
+    fillet_chord_removing(body, edges, chord).map(|(b, _)| b)
+}
+
+/// [`fillet_chord`], with the picks whose edges a larger, overflowing round removed whole.
+pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_chord");
     let checked = || crate::checks::fillet_chord(edges, chord);
     body.require_brep("fillet")?;
     checked()?;
-    let plain = crate::blend_smlib::fillet_chord(body, edges, chord);
-    crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))
+    let mut gone = Vec::new();
+    let plain = crate::blend_smlib::fillet_chord_removing(body, edges, chord).map(|(b, dropped)| {
+        gone = dropped;
+        b
+    });
+    let b = crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))?;
+    Ok((b, gone))
 }
 
 #[cfg(test)]
@@ -472,6 +482,37 @@ mod tests {
                 let inset = d + offset;
                 assert_eq!(f.classify_point(Vec3::new(10.0 - inset, y, 30.0 - inset)).unwrap(), class);
             }
+        }
+    }
+
+    /// The issue #29712 commands: a 1 → 2 → 1 mm round must fit the notched Ø40 rim.
+    #[test]
+    fn variable_radius_on_a_notched_cylinder_rim() {
+        use crate::{BoolOp, boolean, cylinder};
+
+        let cylinder = cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 20.0, 60.0).unwrap();
+        let notch = box_solid(Vec3::new(-2.4, 17.6, 40.0), Vec3::new(2.4, 22.4, 60.0)).unwrap();
+        let body = boolean(&cylinder, &notch, BoolOp::Cut).unwrap().unwrap();
+        let at = Vec3::new(0.0, -20.0, 60.0);
+        let start = Vec3::new(2.4, 19.8555, 60.0);
+        // Only the circular rim is selected; the notch's three top edges stay sharp.
+        // Both constant limiting radii fit, as does the monotone law in the report.
+        for radius in [1.0, 2.0] {
+            crate::fillet(&body, &[at], radius).unwrap();
+        }
+        let monotone = fillet_variable(&body, at, start, 1.0, 2.0).unwrap();
+        let cornered = fillet_variable_points(&body, at, start, &[(0.0, 1.0), (0.5, 2.0), (1.0, 1.0)], false).unwrap();
+        // The notch takes from the disc, over |x| <= a, the strip between y = y0 and the circle:
+        // cap = a sqrt(R² - a²) + R² asin(a / R) - 2 a y0, over a depth of 20. A round of radius
+        // at most 2 removes material only in the top ring 18 <= rho <= 20, 58 <= z <= 60.
+        let a = 2.4_f64;
+        let cap = a * (400.0 - a * a).sqrt() + 400.0 * (a / 20.0).det_asin() - 2.0 * a * 17.6;
+        let original = std::f64::consts::PI * 400.0 * 60.0 - 20.0 * cap;
+        let ring = std::f64::consts::PI * (400.0 - 324.0) * 2.0;
+        for rounded in [monotone, cornered] {
+            let volume = measure(&rounded).unwrap().volume;
+            assert!(volume > original - ring && volume < original, "{volume}");
+            assert_eq!(rounded.unmeshed_faces(), 0);
         }
     }
 
