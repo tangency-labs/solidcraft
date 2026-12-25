@@ -17,12 +17,12 @@ use std::f64::consts::TAU;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::joints::{self, Coupling, JointDynamics, JointKind};
-use solidcraft_doc::{Mat, mat_inverse, mat_mul};
+use solidcraft_doc::{Document, Mat, mat_inverse, mat_mul};
 use solidcraft_dynamics as dyn_;
 use solidcraft_dynamics::{Body, Coord, Link, Marker, Mat3, Model, Quat, STANDARD_GRAVITY, Settings, Stop};
 
 use super::CommandSpec;
-use super::mass_properties::{MassOptions, assembly_with};
+use super::mass_properties::{MassOptions, assembly_with, impossible_inertia};
 use crate::params::bad;
 use crate::schema::mass_properties::IncompleteMassBody;
 use crate::schema::motion_simulate::{
@@ -144,6 +144,28 @@ fn arr(v: [f64; 3]) -> Vec3 {
     Vec3::new(v[0], v[1], v[2])
 }
 
+/// Makes the saved inertias of `doc` ones the equations of motion can be solved with, which need a
+/// positive moment about every axis. One no body can have is left out, so that the saved mass is
+/// spread as the component's bodies are; returned with the component's id, to be warned about. One
+/// that only its rounding takes below 0 (a thin rod's) has its first three values raised by 3 %,
+/// just past the slack [`solidcraft_doc::PhysicalOverride::inertia_is_possible`] gives it.
+fn solvable_inertias(doc: &mut Document) -> Vec<(u64, String)> {
+    let odd = doc.impossible_inertias().map(|c| (c.id, format!("{}; its mass is spread as its bodies are", impossible_inertia(&c.name)))).collect();
+    for c in &mut doc.components {
+        let added = c.physical_note.as_mut().and_then(|note| note.addition.as_mut());
+        for values in c.physical_override.iter_mut().chain(added) {
+            if !values.inertia_is_possible() {
+                values.inertia = None;
+            } else if let Some([xx, yy, zz, xy, xz, yz]) = values.inertia
+                && Mat3([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]).spd_inverse().is_none()
+            {
+                values.inertia = Some([xx * 1.03, yy * 1.03, zz * 1.03, xy, xz, yz]);
+            }
+        }
+    }
+    odd
+}
+
 /// The design (pending moves applied) as a dynamics model with the given gravity (mm/s²), every
 /// body weighed as its bodies are (no saved mass values).
 pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
@@ -159,6 +181,7 @@ pub(crate) fn model_of_with(s: &Session, gravity: Vec3, options: MassOptions) ->
             occurrence.transform = *transform;
         }
     }
+    let odd = if options.apply_overrides { solvable_inertias(&mut doc) } else { Vec::new() };
     let state = s.model.state();
     let mass = assembly_with(&doc, &state, options)?;
     let group_of: BTreeMap<u64, usize> = mass.occurrences.iter().map(|o| (o.occurrence, o.group)).collect();
@@ -167,6 +190,7 @@ pub(crate) fn model_of_with(s: &Session, gravity: Vec3, options: MassOptions) ->
     let moving_components: BTreeSet<u64> = mass.occurrences.iter().filter(|o| !fixed_groups.contains(&o.group)).map(|o| o.component).collect();
     let incomplete: Vec<IncompleteMassBody> =
         mass.incomplete_mass_bodies.iter().filter(|b| moving_components.contains(&b.component)).cloned().collect();
+    let odd = odd.into_iter().filter(|(component, _)| moving_components.contains(component)).map(|(_, warning)| warning);
     let mut map = Mapping {
         bodies: BTreeMap::new(),
         joints: Vec::new(),
@@ -174,7 +198,7 @@ pub(crate) fn model_of_with(s: &Session, gravity: Vec3, options: MassOptions) ->
         links: Vec::new(),
         link_followers: Vec::new(),
         groups: Vec::new(),
-        warnings: mass.warnings.clone(),
+        warnings: mass.warnings.iter().cloned().chain(odd).collect(),
         group_of: group_of.clone(),
         names: BTreeMap::new(),
         dynamics: BTreeMap::new(),
@@ -190,7 +214,13 @@ pub(crate) fn model_of_with(s: &Session, gravity: Vec3, options: MassOptions) ->
             return Err(bad(CMD, format!("the rigid group of occurrences {} has no mass: give its bodies a closed solid", names())));
         };
         let Some(inertia) = m.inertia_local_kg_mm2 else {
-            return Err(bad(CMD, format!("the rigid group of occurrences {} has no inertia (an open mesh or a scaled frame)", names())));
+            return Err(bad(
+                CMD,
+                format!(
+                    "the rigid group of occurrences {} has no inertia (an open mesh, a scaled frame, or a saved inertia that is not physically possible with no closed body to go by)",
+                    names()
+                ),
+            ));
         };
         if inertia.iter().flatten().all(|x| *x == 0.0) {
             return Err(bad(

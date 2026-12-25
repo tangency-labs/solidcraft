@@ -21,11 +21,11 @@ fn folder(case: &str) -> PathBuf {
 /// A body of a design: its name, edge length, x position and material.
 type Part = (&'static str, u32, u32, &'static str);
 
-/// A saved design of boxes, in this build order, apart from each other.
+/// A saved design of boxes, in this build order, each a body of its own.
 fn boxes(path: &Path, parts: &[Part]) {
     let mut s = Session::default();
     for (name, size, x, material) in parts {
-        run(&mut s, "solid.box", json!({"length": size, "width": size, "height": size, "body_name": name, "corner": [x, 0, 0]}));
+        run(&mut s, "solid.box", json!({"length": size, "width": size, "height": size, "body_name": name, "corner": [x, 0, 0], "operation": "new"}));
         run(&mut s, "material.assign", json!({"bodies": [name], "material": material}));
     }
     run(&mut s, "file.save", json!({"path": path}));
@@ -601,8 +601,9 @@ fn unsettled_twins_stay_with_their_solids_and_materials_when_child_reorders_bodi
     run(&mut s, "appearance.assign", json!({"bodies": ["TwinA"], "color": "#cc5500"}));
 
     // v2 has NewA (1000 mm³) and NewB (8000 mm³): ambiguous between TwinA/TwinB and leaves
-    // slot 0 = TwinA (NewA, 1000 mm³, Copper) and slot 1 = TwinB (NewB, 8000 mm³).
-    change(&dir, &file, |p| boxes(p, &[("NewA", 10, 0, "Steel"), ("NewB", 20, 50, "Aluminum")]));
+    // slot 0 = TwinA (NewA, 1000 mm³, Copper) and slot 1 = TwinB (NewB, 8000 mm³): their faces
+    // and their place say so, but either twin could have been either.
+    change(&dir, &file, |p| boxes(p, &[("NewA", 10, 0, "Steel"), ("NewB", 20, 0, "Aluminum")]));
     let first = run(&mut s, "component.update_links", json!({"realign": "names"}));
     assert!(first["refused"].is_array(), "{first}");
     let kept_look = s.doc.appearances.bodies.get("TwinA").cloned();
@@ -610,7 +611,7 @@ fn unsettled_twins_stay_with_their_solids_and_materials_when_child_reorders_bodi
     assert_eq!(bodies_of(&s, component)["TwinA"].0, 1000);
 
     // v3 reverses child build order [NewB, NewA]: TwinA (Copper, #cc5500) must follow NewA (1000 mm³).
-    change(&dir, &file, |p| boxes(p, &[("NewB", 20, 50, "Aluminum"), ("NewA", 10, 0, "Steel")]));
+    change(&dir, &file, |p| boxes(p, &[("NewB", 20, 0, "Aluminum"), ("NewA", 10, 0, "Steel")]));
     let second = run(&mut s, "component.update_links", json!({"realign": "names"}));
     assert!(second["refused"].is_array(), "unsettled names must stay refused across reorder: {second}");
     let bodies = bodies_of(&s, component);
@@ -682,7 +683,7 @@ fn unsettled_slots_persist_on_save_reopen_and_remap_or_clear_across_edits() {
     twins(&child, "TwinA", "TwinB");
     let mut s = Session::default();
     let comp = run(&mut s, "component.insert_design", json!({"path": &child, "name": "Sub"}))["component"].as_u64().unwrap();
-    change(&dir, &child, |p| boxes(p, &[("NewA", 10, 0, "Steel"), ("NewB", 20, 50, "Aluminum")]));
+    change(&dir, &child, |p| boxes(p, &[("NewA", 10, 0, "Steel"), ("NewB", 20, 0, "Aluminum")]));
     let first = run(&mut s, "component.update_links", json!({"realign": "names"}));
     assert!(first["refused"].is_array(), "{first}");
     let saved_unsettled = s.doc.links[&comp].unsettled.clone();
@@ -700,13 +701,13 @@ fn unsettled_slots_persist_on_save_reopen_and_remap_or_clear_across_edits() {
 
     // 2. Adding a body in front shifts slots during `doc.open` reload (`linked_bodies: false` save),
     // so `unsettled` must remap to [1, 2] instead of flagging the added `Prefix` body at slot 0.
-    change(&dir, &child, |p| boxes(p, &[("Prefix", 30, 100, "Brass"), ("NewB", 20, 50, "Aluminum"), ("NewA", 10, 0, "Steel")]));
+    change(&dir, &child, |p| boxes(p, &[("Prefix", 30, 100, "Brass"), ("NewB", 20, 0, "Aluminum"), ("NewA", 10, 0, "Steel")]));
     let mut reopened_left_out = Session::default();
     run(&mut reopened_left_out, "doc.open", json!({"path": &asm_left_out}));
     let ro_comp = *reopened_left_out.doc.links.keys().next().unwrap();
     assert_eq!(reopened_left_out.doc.links[&ro_comp].unsettled.iter().copied().collect::<Vec<_>>(), vec![1, 2]);
     // Pure change on `Prefix` -> `Lead` is allowed while TwinA/TwinB remain settled-checked.
-    change(&dir, &child, |p| boxes(p, &[("Lead", 30, 100, "Brass"), ("NewB", 20, 50, "Aluminum"), ("NewA", 10, 0, "Steel")]));
+    change(&dir, &child, |p| boxes(p, &[("Lead", 30, 100, "Brass"), ("NewB", 20, 0, "Aluminum"), ("NewA", 10, 0, "Steel")]));
     let after_prefix_rename = run(&mut reopened_left_out, "component.update_links", json!({"realign": "names"}));
     assert!(names_of(&reopened_left_out, ro_comp).contains(&"Lead".to_string()), "{after_prefix_rename}");
 
@@ -718,5 +719,120 @@ fn unsettled_slots_persist_on_save_reopen_and_remap_or_clear_across_edits() {
     let after_relink = run(&mut reopened, "component.update_links", json!({"realign": "names"}));
     assert_eq!(after_relink["refused"], Value::Null, "{after_relink}");
     assert_eq!(names_of(&reopened, reopened_comp), ["RenamedSolo"], "{after_relink}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The design at `path` opened, edited and saved over itself.
+fn edited(path: &Path, edit: impl FnOnce(&mut Session)) {
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    edit(&mut s);
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+/// A session that links `Plate`, `Lid` and `Post`, has made `Plate` of copper and cut a hole in it.
+fn with_a_hole(case: &str) -> (PathBuf, PathBuf, Session, u64) {
+    let (dir, file, mut s, component) = linked(case, &[("Plate", 10, 0, "Steel"), ("Lid", 20, 50, "Aluminum"), ("Post", 30, 100, "Brass")]);
+    run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Copper"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 99, "corner": [1, 1, -1], "operation": "cut", "targets": ["Plate"]}));
+    assert_eq!(bodies_of(&s, component)["Plate"], (960, "Copper".to_string()));
+    (dir, file, s, component)
+}
+
+fn new_box(s: &mut Session, name: &str, size: u32, x: u32) {
+    run(s, "solid.box", json!({"length": size, "width": size, "height": size, "body_name": name, "corner": [x, 0, 0], "operation": "new"}));
+    run(s, "material.assign", json!({"bodies": [name], "material": "Steel"}));
+}
+
+fn want<const N: usize>(bodies: [(&str, i64, &str); N]) -> BTreeMap<String, (i64, String)> {
+    bodies.into_iter().map(|(name, volume, material)| (name.to_string(), (volume, material.to_string()))).collect()
+}
+
+#[test]
+fn realign_names_gives_a_new_body_nothing_of_a_deleted_one() {
+    // The new body elsewhere, then in the place of the deleted one, where the hole would cut it.
+    for (case, size, x) in [("deleted-elsewhere", 16, 200), ("deleted-in-place", 11, 0)] {
+        let (dir, file, mut s, component) = with_a_hole(case);
+        edited(&file, |c| {
+            let first = c.doc.features[0].id;
+            run(c, "timeline.delete", json!({"feature": first}));
+            new_box(c, "New", size, x);
+        });
+        let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+        let volume = i64::from(size).pow(3);
+        assert_eq!(
+            bodies_of(&s, component),
+            want([("Lid", 8000, "Aluminum"), ("New", volume, "Steel"), ("Post", 27000, "Brass")]),
+            "{case}: {updated}"
+        );
+        assert!(!s.doc.materials.contains_key("Plate"), "{case}");
+        let lost = |w: &Value| w.as_str().is_some_and(|w| w.contains("`Plate`") && w.contains("material"));
+        assert!(updated["warnings"].as_array().unwrap().iter().any(lost), "{case}: the lost material is told: {updated}");
+        let refused = &updated["refused"][0];
+        assert!(refused["reason"].as_str().unwrap().contains("Plate is taken as deleted and New as new"), "{case}: {updated}");
+        assert!(s.doc.links[&component].unsettled.is_empty(), "{case}");
+        // Nothing is left to tell the next time.
+        let again = run(&mut s, "component.update_links", json!({"realign": "names"}));
+        assert_eq!((&again["refused"], &again["realigned"]), (&Value::Null, &Value::Null), "{case}: {again}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn realign_names_follows_a_body_renamed_and_resized_while_another_is_added() {
+    let (dir, file, mut s, component) = with_a_hole("renamed-resized");
+    edited(&file, |c| {
+        let first = c.doc.features[0].id;
+        run(c, "body.rename", json!({"body": "Plate", "name": "Base"}));
+        run(c, "timeline.edit", json!({"feature": first, "set": {"length": 12, "width": 12, "height": 12}}));
+        new_box(c, "Extra", 16, 200);
+    });
+    let updated = run(&mut s, "component.update_links", json!({"realign": "names"}));
+    let bodies = [("Base", 12 * 12 * 12 - 2 * 2 * 12, "Copper"), ("Extra", 4096, "Steel"), ("Lid", 8000, "Aluminum"), ("Post", 27000, "Brass")];
+    assert_eq!(bodies_of(&s, component), want(bodies), "{updated}");
+    assert_eq!(updated["warnings"], json!([]), "{updated}");
+    assert_eq!(updated["refused"], Value::Null, "{updated}");
+    let followed = change_of(&updated, "identity");
+    assert_eq!((&followed["from"], &followed["to"], &followed["matched_by"]), (&json!("Plate"), &json!("Base"), &json!("faces")), "{updated}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Deleting the first of four same-named bodies passes its name on (`Pin (2)` is `Pin` then): with
+/// `realign: names` too, a material stays on the body it was given to, as without.
+#[test]
+fn realign_names_does_not_follow_a_number_that_passed_to_another_body() {
+    for realign in [Value::Null, json!("names")] {
+        let (dir, file, mut s, component) =
+            linked("pins", &[("Pin", 10, 0, "Steel"), ("Pin", 20, 50, "Steel"), ("Pin", 30, 100, "Steel"), ("Pin", 40, 150, "Steel")]);
+        let third = bodies_of(&s, component).into_iter().find(|(_, (volume, _))| *volume == 27000).map(|(name, _)| name).unwrap();
+        run(&mut s, "material.assign", json!({"bodies": [third], "material": "Copper"}));
+        edited(&file, |c| {
+            let first = c.doc.features[0].id;
+            run(c, "timeline.delete", json!({"feature": first}));
+        });
+        let updated = run(&mut s, "component.update_links", json!({"realign": realign}));
+        let copper: Vec<i64> =
+            bodies_of(&s, component).into_values().filter(|(_, material)| material == "Copper").map(|(volume, _)| volume).collect();
+        assert_eq!(copper, [27000], "realign {realign}: {updated}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn links_check_reads_a_file_once_for_all_its_components() {
+    let (dir, file, mut s, _) = linked("shared-file", &V1);
+    for name in ["Sub2", "Sub3"] {
+        run(&mut s, "component.insert_design", json!({"path": file, "name": name}));
+    }
+    let mut calls = |params: Value| {
+        let before = solidcraft_io::vfs::file_calls();
+        let checked = run(&mut s, "component.links_check", params);
+        (solidcraft_io::vfs::file_calls() - before, checked["links"].as_array().map(Vec::len))
+    };
+    calls(json!({}));
+    let (one, three) = (calls(json!({"component": "Sub"})), calls(json!({})));
+    assert_eq!((one.1, three.1), (Some(1), Some(3)));
+    assert!(one.0 > 0, "the check reads the file");
+    assert_eq!(one.0, three.0, "three components read their one file as often as one does");
     let _ = std::fs::remove_dir_all(dir);
 }

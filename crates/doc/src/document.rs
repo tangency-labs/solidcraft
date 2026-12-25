@@ -5882,10 +5882,13 @@ impl PhysicalOverride {
     /// The largest mass one can hold (kg).
     pub const MAX_MASS: f64 = 1e9;
 
-    /// Whether the inertia tensor `[xx, yy, zz, xy, xz, yz]` has finite usable entries, strictly
-    /// positive principal moments, and no negative moment about any axis.
-    pub fn inertia_is_sane(i: [f64; 6]) -> bool {
-        i.iter().all(|x| x.is_finite()) && i[..3].iter().all(|x| *x > 0.0) && no_negative_moment(i)
+    /// Whether a body can have the saved inertia: it gives no negative moment about any axis (none
+    /// saved: yes). The values may be rounded to three digits, as a datasheet or a table gives them:
+    /// a thin rod's, whose moment along its length is nearly 0, then come out slightly below 0. A
+    /// saved inertia no body can have still counts, with its mass, and is warned about
+    /// ([`Document::impossible_inertias`]); `component.physical_override` refuses a new one.
+    pub fn inertia_is_possible(&self) -> bool {
+        self.inertia.is_none_or(no_negative_moment)
     }
 
     /// Whether these are numbers a command accepts, unlike what a hand-edited file could hold.
@@ -5897,21 +5900,23 @@ impl PhysicalOverride {
             && self.mass > 0.0
             && self.mass <= Self::MAX_MASS
             && self.com.is_none_or(|c| c.iter().all(held))
-            && self.inertia.is_none_or(|i| i.iter().all(held) && Self::inertia_is_sane(i))
+            && self.inertia.is_none_or(|i| i.iter().all(held) && i[..3].iter().all(|x| *x > 0.0))
     }
 }
 
-/// Whether the inertia tensor `[xx, yy, zz, xy, xz, yz]` gives no negative moment about any axis
-/// (positive semidefinite within rounding: no principal minor below 0, within rounding). Each
-/// minor is scaled by the product of the axes it spans so anisotropic slender parts cannot hide
-/// behind a larger axis.
+/// Whether the inertia tensor `[xx, yy, zz, xy, xz, yz]` gives no negative moment about any axis,
+/// for values rounded to three digits: with the first three raised by 2 % it is positive
+/// semidefinite (no principal minor below 0). Rounding changes a value by at most 0.5 %, so an
+/// off-diagonal value against the two moments it lies between by at most 1 %, and a row has two of
+/// them. The slack is a share of each axis' own moment, so a small axis of a slender part cannot
+/// hide behind a larger one.
 fn no_negative_moment([xx, yy, zz, xy, xz, yz]: [f64; 6]) -> bool {
-    let rel = 1e-5;
+    let [xx, yy, zz] = [xx, yy, zz].map(|moment| moment * 1.02);
     let d_xy = xx * yy - xy * xy;
     let d_xz = xx * zz - xz * xz;
     let d_yz = yy * zz - yz * yz;
     let det = xx * d_yz - xy * (xy * zz - yz * xz) + xz * (xy * yz - yy * xz);
-    d_xy >= -rel * (xx * yy) && d_xz >= -rel * (xx * zz) && d_yz >= -rel * (yy * zz) && det >= -rel * (xx * yy * zz)
+    [xx, yy, zz, d_xy, d_xz, d_yz, det].iter().all(|minor| *minor >= 0.0)
 }
 
 /// Why a body's mass is not to be trusted in a total ([`Document::mass_gaps`]).
@@ -8330,6 +8335,12 @@ impl Document {
     /// refuses to save one; one saved before is left out, and the reports that can say so do.
     pub fn mass_values_of(&self, c: &Component) -> Option<(PhysicalOverride, OverrideMode)> {
         c.mass_values().filter(|(_, mode)| !(*mode == OverrideMode::Replace && self.keeps_linked_components(c.id)))
+    }
+
+    /// The components whose saved mass values count ([`Self::mass_values_of`]) with an inertia no
+    /// body can have ([`PhysicalOverride::inertia_is_possible`]): the reports that use it say so.
+    pub fn impossible_inertias(&self) -> impl Iterator<Item = &Component> + '_ {
+        self.components.iter().filter(|c| self.mass_values_of(c).is_some_and(|(values, _)| !values.inertia_is_possible()))
     }
 
     /// The components whose replacing mass values [`Self::mass_values_of`] leaves out.

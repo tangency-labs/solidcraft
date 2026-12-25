@@ -11,7 +11,7 @@ use solidcraft_doc::{
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::inertia::{self, Tensor3};
 
-use super::super::mass_properties::{MassBody, gap_reason, ignored_override, overridden};
+use super::super::mass_properties::{MassBody, gap_reason, ignored_override, impossible_inertia, overridden};
 use crate::params::bad;
 use crate::schema::component::{
     BodyProperties, BoundingBox, InertiaAbout, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties,
@@ -548,14 +548,24 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
     let saved = match crate::params::num(p, "mass") {
         Some(mass) => {
             let o = PhysicalOverride { mass, com, inertia };
-            if !o.is_sane() {
+            // Which of the values is wrong: each is judged with the others in order.
+            let held = PhysicalOverride { mass: 1.0, com: None, inertia: None };
+            if !(PhysicalOverride { mass, ..held }).is_sane() {
+                return Err(bad(cmd, format!("`mass` must be above 0 and at most {}", PhysicalOverride::MAX_MASS)));
+            }
+            if !(PhysicalOverride { com, ..held }).is_sane() {
+                return Err(bad(cmd, format!("`com` must be usable numbers of at most {} either way", solidcraft_doc::format::MAX_REAL)));
+            }
+            if !(PhysicalOverride { inertia, ..held }).is_sane() {
                 return Err(bad(
                     cmd,
-                    format!(
-                        "`mass` must be above 0 and at most {}, and `com` and `inertia` usable numbers of at most {} either way, with the inertia's first three above 0 and no negative moment about any axis",
-                        PhysicalOverride::MAX_MASS,
-                        solidcraft_doc::format::MAX_REAL
-                    ),
+                    format!("`inertia` must be usable numbers of at most {} either way, the first three above 0", solidcraft_doc::format::MAX_REAL),
+                ));
+            }
+            if !o.inertia_is_possible() {
+                return Err(bad(
+                    cmd,
+                    "`inertia` is not one a body can have: it gives a negative moment about some axis. Check `xy`, `xz` and `yz` against `xx`, `yy` and `zz`",
                 ));
             }
             // A linked subassembly's parts are weighed on their own: a mass standing for all of it
@@ -994,6 +1004,7 @@ fn measure_together(
         let counted: HashSet<u64> = active_placements.iter().map(|(component, _)| *component).collect();
         // A linked subassembly's component counted here whose saved replacing mass is left out.
         warnings.extend(doc.ignored_replacing_masses().filter(|c| counted.contains(&c.id)).map(|c| ignored_override(&c.name)));
+        warnings.extend(doc.impossible_inertias().filter(|c| counted.contains(&c.id)).map(|c| impossible_inertia(&c.name)));
         mass_gaps = doc
             .mass_gaps(&state, |component| counted.contains(&component))
             .into_iter()

@@ -65,6 +65,9 @@ pub enum IssueKind {
     /// A body that is not a closed solid, was not measured, or weighs 0 kg (error), or has the
     /// Default material's guessed density (warning), and no physical override covers it.
     DoubtfulMass,
+    /// A component's saved inertia is one no body can have (warning): it gives a negative moment
+    /// about some axis. Its mass and centre count.
+    ImpossibleInertia,
     /// A part that is not grounded, has no joint and sits at the top of an assembly: nothing
     /// holds it.
     UnconstrainedOccurrence,

@@ -57,3 +57,17 @@ fn an_addition_weighs_the_bodies_plus_the_addition() {
     assert!((b_link.inertial.unwrap().mass - (base_mass + 0.5)).abs() < 1e-12);
     assert!(pkg.warnings.iter().any(|w| w.contains("replacement and an addition")), "{:?}", pkg.warnings);
 }
+
+/// An added inertia no body can have, saved in a design, hides in the sum with the bodies': it is
+/// told on its own, and the added mass counts.
+#[test]
+fn an_added_impossible_inertia_keeps_the_mass_and_warns() {
+    let mut s = two_cubes();
+    let before = inertial_of(&s, "B").mass;
+    let odd = solidcraft_doc::PhysicalOverride { mass: 0.5, com: None, inertia: Some([1e-9, 1e-9, 1e-9, 2e-9, 0.0, 0.0]) };
+    let b = s.doc_mut().components.iter_mut().find(|c| c.name == "B").unwrap();
+    b.physical_note = Some(solidcraft_doc::PhysicalNote { addition: Some(odd), ..Default::default() });
+    assert!((inertial_of(&s, "B").mass - (before + 0.5)).abs() < 1e-12);
+    let pkg = solidcraft_io::urdf(&s.doc, &s.doc.painted(&s.model.state()), "t", &UrdfOptions::default()).unwrap();
+    assert!(pkg.warnings.iter().any(|w| w.contains("inertia added to `B` is not physically possible")), "{:?}", pkg.warnings);
+}

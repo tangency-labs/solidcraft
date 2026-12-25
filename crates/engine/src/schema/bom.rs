@@ -554,7 +554,8 @@ pub struct Bom {
     pub incomplete_mass_bodies: Vec<super::mass_properties::IncompleteMassBody>,
     /// Whether the view's item numbers are saved.
     pub numbered: bool,
-    /// Older links whose suppressed parts may be counted until Update Links reads the source.
+    /// Older links whose suppressed parts may be counted until Update Links reads the source; with
+    /// `apply_overrides`, parts whose saved inertia no body can have (their mass counts).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

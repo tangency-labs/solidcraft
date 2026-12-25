@@ -76,6 +76,7 @@ fn the_issue_lists_are_closed() {
             "doubtful_mass",
             "floating_group",
             "hidden_child_joints",
+            "impossible_inertia",
             "link_unreadable",
             "missing_dynamics",
             "missing_limits",

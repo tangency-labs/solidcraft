@@ -138,7 +138,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          their bodies where they changed, and their part properties (part number, revision…) where the design changed them and this \
          design did not, as one undo step; → updated, unchanged, failed ([{component, name, error}]), warnings (also \
          features that newly fail and joints whose faces are gone or that no longer solve); a file an importer plugin read is read again by that plugin when its bytes changed, not when they did not, and not at all, with no plugin run, while it is outside the design's folder and its folder is not allowed (Preferences, General); a plugin that is gone, turned off or not the one named keeps the bodies and is named in failed; a KiCad board opened from a .kicad_pcb is read again by SolidCraft with the options it was opened with, replacing the component's bodies, under the same folder rule; \
-         realign?: names|materials|all (also bring each linked design's bodies, as this design holds them, back in line with the file, in the same undo step: names makes a body follow the body it is in the file, told by the same unique name, else by its volume and centre of mass in the file's own frame, one to one (also when the file has more or fewer bodies than before), an ambiguous body refused and left as the update places it, then take the file's name for it, swaps and chains of names included; materials gives each body the file's material, also over a material chosen in this design, and imports the material definitions this design lacks; all: both; only for designs, a STEP or importer link is not realigned) → realigned: [{component, name, kind (identity|name|material|material_definition), body, from?, to, matched_by? (name|geometry)}], refused: [{component, name, bodies, reason}]; dry_run?: bool (default false: change nothing, report what the update and realign would change; dry_run: true in the reply)",
+         realign?: names|materials|all (also bring each linked design's bodies, as this design holds them, back in line with the file, in the same undo step: names makes a body follow the body it is in the file, told by the same unique name, else by its volume and centre of mass in the file's own frame, one to one (also when the file has more or fewer bodies than before), else by its faces and its place as every update tells a renamed body; an ambiguous body is refused and left as the update places it, a deleted body leaves nothing to a new one; then take the file's name for it, swaps and chains of names included; materials gives each body the file's material, also over a material chosen in this design, and imports the material definitions this design lacks; all: both; only for designs, a STEP or importer link is not realigned) → realigned: [{component, name, kind (identity|name|material|material_definition), body, from?, to, matched_by? (name|geometry|faces)}], refused: [{component, name, bodies, reason}]; dry_run?: bool (default false: change nothing, report what the update and realign would change; dry_run: true in the reply)",
     ),
     CommandSpec::new("component.relink", "Relink Source", crate::checked!("component.relink", relink))
         .icon("update")
@@ -5985,16 +5985,9 @@ fn apply_evaluated_link(
         None
     };
     let mut next_unsettled: Option<std::collections::BTreeSet<usize>> = None;
-    let identity_places = if !same && !old_names.is_empty() {
-        match ctx.realign.as_deref_mut() {
-            Some(r) if r.names && link.is_design() => {
-                check::identity_places(r, comp, &cname, old, &import, &file.display().to_string(), &old_names, &eval.body_names, &link.unsettled)
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let identity = (!same && !old_names.is_empty() && link.is_design() && ctx.realign.as_deref().is_some_and(|r| r.names))
+        .then(|| check::Identity::of(old, &import, &file.display().to_string(), &old_names, &eval.body_names))
+        .flatten();
     let new_source_names = eval.body_names.clone();
     // What the file last read made, before the feature takes the new one (#37184).
     if !same
@@ -6046,13 +6039,14 @@ fn apply_evaluated_link(
                     &other_bodies,
                     &f.link_faces,
                     &eval.faces,
-                    identity_places.as_deref(),
+                    identity.as_ref(),
                     link.step_names.is_none().then_some(&same_place),
                 );
-                if identity_places.is_some() {
-                    let unsettled: std::collections::BTreeSet<usize> =
-                        ctx.realign.as_deref().map(|r| r.unsettled.iter().filter(|(c, _)| *c == comp).map(|(_, j)| *j).collect()).unwrap_or_default();
-                    next_unsettled = Some(unsettled);
+                if let Some(identity) = &identity
+                    && let Some(r) = ctx.realign.as_deref_mut()
+                {
+                    identity.note(r, comp, &cname, &out.old_slots, &old_names, &link.unsettled);
+                    next_unsettled = Some(r.unsettled.iter().filter(|(c, _)| *c == comp).map(|(_, j)| *j).collect());
                 } else if !link.unsettled.is_empty() {
                     next_unsettled = Some(
                         out.old_slots
@@ -7695,7 +7689,7 @@ fn realign_linked_bodies_with_records(
     other_bodies: &std::collections::HashSet<String>,
     old_faces: &[Vec<String>],
     new_faces: &[Vec<String>],
-    identity: Option<&[Option<usize>]>,
+    identity: Option<&check::Identity>,
     same_place: Option<&dyn Fn(usize, usize) -> bool>,
 ) -> RealignedBodies {
     let parsed_source: Option<Vec<String>>;
@@ -7705,9 +7699,7 @@ fn realign_linked_bodies_with_records(
         parsed_source = old_source_body_names(old_step, old_records, file, naming, flat_names).filter(|was| was.len() == old_names.len());
         parsed_source.as_deref()
     };
-    // `identity` (`realign: names`) tells which body is which on its own: faces don't override it.
     let same_bodies = old_source
-        .filter(|_| identity.is_none())
         .map(|src| same_bodies_by_faces(old_faces, new_faces, src, new_names, &record_names(old_records), &record_names(new_records)))
         .unwrap_or_default();
     let same_body = |j: usize| same_bodies.get(j).copied().flatten();
@@ -7753,13 +7745,6 @@ fn realign_linked_bodies_with_records(
         };
     }
 
-    let positional_fallback: Option<Vec<Option<usize>>> = identity.filter(|places| places.len() == old_names.len()).map(|places| {
-        let taken: std::collections::HashSet<usize> = places.iter().flatten().copied().collect();
-        let mut free = (0..old_names.len()).filter(|k| !taken.contains(k));
-        places.iter().map(|place| place.or_else(|| free.next())).collect()
-    });
-    let effective_identity = positional_fallback.as_deref().or(identity);
-
     let source = old_source.unwrap_or(old_names);
     let mut old_slots: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
     for (k, name) in source.iter().enumerate() {
@@ -7792,8 +7777,8 @@ fn realign_linked_bodies_with_records(
             matches.push(Some((k, kept_name)));
             continue;
         }
-        let matched = match effective_identity {
-            Some(places) => places.get(j).copied().flatten().filter(|k| claimed.insert(*k)),
+        let matched = match identity {
+            Some(identity) => identity.place(j).filter(|k| claimed.insert(*k)),
             None => {
                 let occ = if name.is_empty() {
                     None
@@ -7823,7 +7808,7 @@ fn realign_linked_bodies_with_records(
     // unmatched slot by the raw solid name stored in the native B-rep records (falling back to
     // `old_names` for legacy STEP-backed links) so the body keeps its assembly name, overrides,
     // and hidden visibility instead of being replaced with the new filename (#28246).
-    // With `identity`, a body it leaves unmatched (refused or ambiguous) stays a new body.
+    // Not with `identity`: such names (`Body3`) can pass to another body, and it tells by geometry.
     if identity.is_none()
         && let Some(new_recs) = new_records.filter(|r| r.bodies.len() == new_names.len())
     {
@@ -7856,7 +7841,6 @@ fn realign_linked_bodies_with_records(
     // were deleted, and no name that went is taken for a renamed one.
     let mut renamed = Vec::new();
     if let Some(same_place) = same_place
-        && identity.is_none()
         && let Some(src) = old_source
         && old_faces.len() == src.len()
         && new_faces.len() == new_names.len()
@@ -7874,9 +7858,24 @@ fn realign_linked_bodies_with_records(
                 claimed.insert(k);
                 claimed_names.insert(old_names[k].clone());
                 matches[j] = Some((k, Some(old_names[k].clone())));
-                if name_family(&old_names[k]) == name_family(&src[k]) {
+                // With `identity`, the bodies take their names after the update, all together.
+                if identity.is_none() && name_family(&old_names[k]) == name_family(&src[k]) {
                     renamed.push((j, new_names[j].clone()));
                 }
+            }
+        }
+    }
+
+    // Pass 1d: with `identity`, bodies that look alike and that nothing above told apart keep what
+    // the lookalikes before them had, in order. A body that is gone leaves nothing to a new one:
+    // with fewer bodies than before, some were deleted, and it is not told which.
+    if let Some(identity) = identity.filter(|_| new_names.len() >= old_names.len()) {
+        for (j, slot) in matches.iter_mut().enumerate().filter(|(_, slot)| slot.is_none()) {
+            if let Some(k) = (0..old_names.len()).find(|k| !claimed.contains(k) && identity.alike(*k, j)) {
+                claimed.insert(k);
+                let kept_name = old_names.get(k).filter(|n| !n.is_empty()).cloned();
+                claimed_names.extend(kept_name.clone());
+                *slot = Some((k, kept_name));
             }
         }
     }

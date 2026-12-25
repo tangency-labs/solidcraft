@@ -589,3 +589,96 @@ fn mixed_provenance_bom_row_omits_misattributed_mass_source_and_reference() {
     let row3 = &bom3["rows"][0];
     assert_eq!((row3["mass_source"].clone(), row3["mass_reference"].clone()), (json!("catalogue"), json!("Cat-A")), "{row3}");
 }
+
+/// A thin rod's inertia rounded to three digits, which rounding alone takes just below 0.
+const ROUNDED_ROD: [f64; 6] = [0.0789, 0.00443, 0.0833, 0.0187, 0.000154, -0.000653];
+
+/// The warnings of a reply about an inertia no body can have.
+fn odd_inertia(reply: &Value) -> Vec<String> {
+    let all = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    all.filter(|w| w.contains("inertia of `Motor` is not physically possible")).map(str::to_string).collect()
+}
+
+/// `mass-override-impossible-inertia-0.72.0.sc` was saved by SolidCraft 0.72.0: a steel block of
+/// 0.0471 kg called `Motor`, on a revolute joint to a grounded base, with a mass override of 2.5 kg
+/// and an inertia no body can have. Every report and export counts the 2.5 kg and says so.
+#[test]
+fn a_design_saved_with_an_impossible_inertia_keeps_its_mass_and_warns() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/mass-override-impossible-inertia-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let motor = s.doc.find_component("Motor").unwrap();
+    let saved = s.doc.components.iter().find(|c| c.id == motor).and_then(|c| c.physical_override).unwrap();
+    assert_eq!((saved.mass, saved.inertia), (2.5, Some([1.0, 1.0, 1.0, 2.0, 0.0, 0.0])));
+
+    let masses = run(&mut s, "assembly.mass_properties", apply());
+    near(num(&of_component(&masses, motor)["mass"]["mass_kg"]), 2.5, 1e-12);
+    let properties = run(&mut s, "component.properties", json!({"component": motor, "apply_overrides": true}));
+    near(num(&properties["total"]["mass_g"]), 2500.0, 1e-12);
+    let bom = run(&mut s, "assembly.bom", json!({"mass": true, "apply_overrides": true}));
+    let row = bom["rows"].as_array().unwrap().iter().find(|r| r["definition"] == "Motor").unwrap();
+    near(num(&row["mass_g"]), 2500.0, 1e-12);
+    let simulate = json!({"duration": 0.002, "output_interval": 0.001, "gravity": [0, 0, 0], "apply_overrides": true});
+    let simulated = run(&mut s, "motion.simulate", simulate);
+    near(num(&simulated["groups"][0]["mass_kg"]), 2.5, 1e-12);
+    for (what, reply) in [("mass report", &masses), ("properties", &properties), ("bill of materials", &bom), ("simulation", &simulated)] {
+        assert_eq!(odd_inertia(reply).len(), 1, "{what}: {reply}");
+    }
+    let twin = run(&mut s, "inspect.twin_readiness", json!({}));
+    let issue = twin["issues"].as_array().unwrap().iter().find(|i| i["kind"] == "impossible_inertia").unwrap_or_else(|| panic!("{twin}"));
+    assert_eq!((&issue["severity"], &issue["where"]["component"]), (&json!("warning"), &json!(motor)), "{twin}");
+    assert!(issue["what"].as_str().unwrap().contains("inertia of `Motor`"), "{twin}");
+
+    // The robot exports take their masses from one place.
+    let robot = solidcraft_io::urdf(&s.doc, &s.doc.painted(&s.model.state()), "t", &solidcraft_io::urdf::UrdfOptions::default()).unwrap();
+    let link = robot.model.links.iter().find(|l| l.name == "Motor").and_then(|l| l.inertial).unwrap();
+    near(link.mass, 2.5, 1e-12);
+    assert!(robot.warnings.iter().any(|w| w.contains("the inertia of `Motor` is not physically possible")), "{:?}", robot.warnings);
+    // Without the flag nothing is said: the bodies alone are weighed.
+    assert!(odd_inertia(&run(&mut s, "assembly.mass_properties", json!({}))).is_empty());
+}
+
+#[test]
+fn a_rounded_thin_rods_inertia_is_taken_and_simulated() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 200, "width": 20, "height": 20, "corner": [-50, 10, 0]}));
+    let (motor, _, _) = block(&mut s, "Motor", [10.0; 3], Some("Steel"));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "ball", "name": "Test joint", "flip": true,
+               "a": {"occurrence": "Frame", "point": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]},
+               "b": {"occurrence": "Motor", "point": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]}}),
+    );
+    for mode in ["replace", "add"] {
+        run(&mut s, "component.physical_override", json!({"component": motor, "mass": 1.0, "inertia": ROUNDED_ROD, "mode": mode}));
+        let simulate = json!({"duration": 0.002, "output_interval": 0.001, "gravity": [0, 0, 0], "apply_overrides": true});
+        for (cmd, params) in [("assembly.mass_properties", apply()), ("motion.simulate", simulate)] {
+            let reply = run(&mut s, cmd, params);
+            assert!(odd_inertia(&reply).is_empty(), "{mode} {cmd}: {reply}");
+        }
+        // The simulation leaves what is saved alone.
+        assert_eq!(s.doc.components.iter().find(|c| c.id == motor).and_then(|c| c.mass_values()).and_then(|(o, _)| o.inertia), Some(ROUNDED_ROD));
+    }
+}
+
+#[test]
+fn a_refused_mass_value_is_named_alone() {
+    let mut s = Session::default();
+    let (motor, _, _) = block(&mut s, "Motor", [10.0; 3], Some("Steel"));
+    let ok = json!([0.001, 0.001, 0.001, 0, 0, 0]);
+    for (wrong, mass, com, inertia) in [
+        ("mass", json!(-1), json!([0, 0, 0]), ok.clone()),
+        ("com", json!(1), json!([1e10, 0, 0]), ok.clone()),
+        ("inertia", json!(1), json!([0, 0, 0]), json!([0, 1, 1, 0, 0, 0])),
+        ("inertia", json!(1), json!([0, 0, 0]), json!([1, 1, 1, 2, 0, 0])),
+    ] {
+        let params = json!({"component": motor, "mass": mass, "com": com, "inertia": inertia});
+        let refused = s.execute("component.physical_override", &params).expect_err("refused").to_string();
+        for key in ["mass", "com", "inertia"] {
+            assert_eq!(refused.contains(&format!("`{key}`")), key == wrong, "{refused}");
+        }
+    }
+    assert!(s.doc.components.iter().all(|c| c.physical_override.is_none()));
+}

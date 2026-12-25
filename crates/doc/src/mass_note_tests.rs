@@ -50,22 +50,43 @@ fn an_addition_wins_and_is_a_mode_of_its_own() {
 }
 
 #[test]
-fn a_saved_inertia_with_a_negative_moment_about_an_axis_counts_as_none() {
+fn a_saved_inertia_with_a_negative_moment_about_an_axis_keeps_its_mass_and_is_told() {
+    let saved = |inertia: [f64; 6]| {
+        let c = decoded(&format!(r#"{{"id": 11, "name": "Bent", "physical_override": {{"mass": 2.5, "inertia": {inertia:?}}}}}"#));
+        let (values, mode) = c.mass_values().expect("the saved values count");
+        assert_eq!((values.mass, values.inertia, mode), (2.5, Some(inertia), OverrideMode::Replace));
+        values.inertia_is_possible()
+    };
     // Its first three are above 0, but about the axis along (1, -1, 0) it gives -1 kg m².
-    let bent = decoded(r#"{"id": 11, "name": "Bent", "physical_note": {"addition": {"mass": 1.0, "inertia": [1.0, 1.0, 1.0, 2.0, 0.0, 0.0]}}}"#);
-    assert_eq!(bent.mass_values(), None, "a tensor with a negative moment is no inertia a report may use");
-    let slender_bent =
-        decoded(r#"{"id": 13, "name": "Slender", "physical_note": {"addition": {"mass": 1.0, "inertia": [1e-4, 1e-4, 100.0, 2e-4, 0.0, 0.0]}}}"#);
-    assert_eq!(slender_bent.mass_values(), None, "an anisotropic tensor with a negative minor must be rejected even when another axis is large");
-    let leaning =
-        decoded(r#"{"id": 12, "name": "Leaning", "physical_note": {"addition": {"mass": 1.0, "inertia": [1.0, 1.0, 1.0, 0.5, 0.0, 0.0]}}}"#);
-    assert_eq!(leaning.mass_values().and_then(|(o, _)| o.inertia), Some([1.0, 1.0, 1.0, 0.5, 0.0, 0.0]));
-    // A rotated slender rod rounded to 6 decimal places has a tiny ~1e-6 relative negative minor
-    // (`0.25 * 0.75 - 0.433013^2 ≈ -2.58e-7`); rounding noise must not discard the whole override.
-    let rounded_rod = decoded(
-        r#"{"id": 14, "name": "SlenderRounded", "physical_override": {"mass": 0.4, "inertia": [0.250000, 0.750000, 1.000000, -0.433013, 0.0, 0.0]}}"#,
-    );
-    assert_eq!(rounded_rod.mass_values().map(|(o, _)| (o.mass, o.inertia)), Some((0.4, Some([0.250000, 0.750000, 1.000000, -0.433013, 0.0, 0.0]))));
+    assert!(!saved([1.0, 1.0, 1.0, 2.0, 0.0, 0.0]));
+    // The same on two small axes beside a large one.
+    assert!(!saved([1e-4, 1e-4, 100.0, 2e-4, 0.0, 0.0]));
+    // Each pair of axes alone is possible, the three together are not.
+    assert!(!saved([1.0, 1.0, 1.0, 0.9, 0.9, -0.9]));
+    assert!(saved([1.0, 1.0, 1.0, 0.5, 0.0, 0.0]));
+    assert!(saved([0.25, 0.75, 1.0, -0.433013, 0.0, 0.0]));
+    assert!(PhysicalOverride { mass: 1.0, com: None, inertia: None }.inertia_is_possible());
+}
+
+/// A rod 100 times as long as it is thick, in many directions, with its inertia rounded to three
+/// digits: rounding alone takes the small moment along it below 0 for about a third of them.
+#[test]
+fn a_thin_rods_inertia_rounded_to_three_digits_is_possible() {
+    let rounded = |x: f64| format!("{x:.2e}").parse::<f64>().unwrap();
+    let mut below = 0;
+    for step in 0..2000 {
+        // Directions spread over the half sphere (a golden angle spiral).
+        let z = (f64::from(step) + 0.5) / 2000.0;
+        let (turn, r) = (f64::from(step) * 2.399963, (1.0 - z * z).sqrt());
+        let u = [r * turn.cos(), r * turn.sin(), z];
+        // Mass 1, length 1: 1/12 across the rod, 1/20000 for its thickness.
+        let along = |i: usize, j: usize| f64::from(u8::from(i == j)) * (1.0 / 12.0 + 5e-5) - u[i] * u[j] / 12.0;
+        let i = [along(0, 0), along(1, 1), along(2, 2), along(0, 1), along(0, 2), along(1, 2)].map(rounded);
+        below += i32::from(i[0] * i[1] < i[3] * i[3]);
+        assert!(PhysicalOverride { mass: 1.0, com: None, inertia: Some(i) }.inertia_is_possible(), "{u:?}: {i:?}");
+    }
+    assert!(below > 0, "none of them needed the slack");
+    assert!(PhysicalOverride { mass: 1.0, com: None, inertia: Some([0.0789, 0.00443, 0.0833, 0.0187, 0.000154, -0.000653]) }.inertia_is_possible());
 }
 
 #[test]

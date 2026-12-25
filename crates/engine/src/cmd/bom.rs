@@ -21,6 +21,7 @@ use solidcraft_doc::metadata::{
 use solidcraft_doc::{BomType, ComponentNameSplit};
 
 use super::CommandSpec;
+use super::mass_properties::{gap_reason, impossible_inertia};
 use crate::params::{bad, str_};
 use crate::schema::bom::{
     BomParams, ComponentMetadataParams, ComponentMetadataResult, ComponentMetadataSetParams, ComponentMetadataSetResult, OccurrenceBomTypeParams,
@@ -586,10 +587,10 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     out.insert("show_purchased_contents".into(), json!(request.purchased_contents));
     out.insert("show_suppressed_parts".into(), json!(request.suppressed_parts));
     out.insert("mass".into(), json!(request.mass));
+    let mut warnings = Vec::new();
     if !request.suppressed_parts && s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.missing_suppressions()) {
         // Only warn for linked parts in this view. A list of another component may have none.
         let listed: std::collections::HashSet<_> = list.rows_deep().into_iter().flat_map(|(_, row)| row.components.iter().copied()).collect();
-        let mut warnings = Vec::new();
         for component in &s.doc.components {
             let Some(tree) = s.doc.links.get(&component.id).and_then(|link| link.tree.as_ref()) else { continue };
             if tree.missing_suppressions() && tree.components.values().any(|id| listed.contains(id)) {
@@ -599,9 +600,13 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
         }
-        if !warnings.is_empty() {
-            out.insert("warnings".into(), json!(warnings));
-        }
+    }
+    if apply && request.mass {
+        let counted = counted_components(s, &request, cmd)?;
+        warnings.extend(s.doc.impossible_inertias().filter(|c| counted.contains(&c.id)).map(|c| impossible_inertia(&c.name)));
+    }
+    if !warnings.is_empty() {
+        out.insert("warnings".into(), json!(warnings));
     }
     if let Some(path) = str_(p, "path") {
         let format = match str_(p, "format").map(str::to_ascii_lowercase) {
@@ -647,19 +652,21 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
 /// assembly is the listed component and what is placed in it, but for a reference placement
 /// and what is inside it, which count nowhere.
 fn mass_gaps(s: &Session, request: &Request, state: &solidcraft_doc::ModelState, cmd: &str) -> Result<Vec<IncompleteMassBody>> {
-    let reference: HashSet<u64> =
-        s.doc.occurrences.iter().zip(s.doc.occurrence_bom_types()).filter(|(_, t)| *t == BomType::Reference).map(|(o, _)| o.id).collect();
-    let placements = s.doc.placements_below(request.source, &[], solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))?;
-    let counted: HashSet<u64> = placements.iter().filter(|(_, path, _)| !path.iter().any(|id| reference.contains(id))).map(|(c, _, _)| *c).collect();
+    let counted = counted_components(s, request, cmd)?;
     Ok(s.doc
         .mass_gaps(state, |component| counted.contains(&component))
         .into_iter()
-        .map(|gap| IncompleteMassBody {
-            component: gap.component,
-            body: gap.body,
-            reason: super::mass_properties::gap_reason(gap.reason).to_string(),
-        })
+        .map(|gap| IncompleteMassBody { component: gap.component, body: gap.body, reason: gap_reason(gap.reason).to_string() })
         .collect())
+}
+
+/// The components a list counts: those placed in the assembly listed, a reference and what is
+/// inside it left out.
+fn counted_components(s: &Session, request: &Request, cmd: &str) -> Result<HashSet<u64>> {
+    let reference: HashSet<u64> =
+        s.doc.occurrences.iter().zip(s.doc.occurrence_bom_types()).filter(|(_, t)| *t == BomType::Reference).map(|(o, _)| o.id).collect();
+    let placements = s.doc.placements_below(request.source, &[], solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(placements.iter().filter(|(_, path, _)| !path.iter().any(|id| reference.contains(id))).map(|(c, _, _)| *c).collect())
 }
 
 /// A whole number from 1 to [`MAX_ITEM`] (`default` when not given).

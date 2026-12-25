@@ -344,7 +344,7 @@ pub enum Unlisted {
 }
 
 impl Bom {
-    /// Every row, each followed by the rows listed under it (1, 1.1, 1.2, 2â€¦), with its item
+    /// Every row, each followed by the rows listed under it (1, 1.1, 1.2, 2…), with its item
     /// numbers from the top (`[1, 2]` reads 1.2).
     pub fn rows_deep(&self) -> Vec<(Vec<u32>, &Row)> {
         let mut out = Vec::new();

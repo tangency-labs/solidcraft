@@ -12,8 +12,9 @@
 //!
 //! `realign` runs inside Update Links: the update replaces the bodies as it always did, except
 //! that, with `names`, a body that changed name in its design (or moved in its list) is found by
-//! that identity or that geometry and keeps what this design says of it (joints, features,
-//! materials) instead of what the place in the list used to carry. Then the bodies take the names
+//! that identity or that geometry, else by its faces and place as every update tells it, and keeps
+//! what this design says of it (joints, features, materials). A body that is gone leaves nothing
+//! to a new one. Then the bodies take the names
 //! the design gives them (through `body.rename`'s own rename), and with `materials` the materials,
 //! importing the definitions this design lacks.
 
@@ -132,6 +133,8 @@ pub(super) enum Via {
     Name,
     /// The same volume and centre of mass, and no other body that fits either.
     Geometry,
+    /// The names the design gives its faces, and its place: a body resized or moved as well.
+    Faces,
 }
 
 impl Via {
@@ -139,6 +142,7 @@ impl Via {
         match self {
             Via::Name => "name",
             Via::Geometry => "geometry",
+            Via::Faces => "faces",
         }
     }
 }
@@ -263,6 +267,7 @@ pub(super) fn links_check(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let s = &*s;
     let validation = s.validation();
+    let mut files = LinkedFiles::default();
     let mut links = Vec::new();
     for (comp, link) in &s.doc.links {
         if only.is_some_and(|c| c != *comp) {
@@ -272,13 +277,62 @@ pub(super) fn links_check(s: &mut Session, p: &Value) -> Result<Value> {
             break;
         }
         let changed = changed_by_comp.get(comp).copied();
-        links.push(check_link(s, *comp, link, changed, validation));
+        links.push(check_link(s, *comp, link, changed, validation, &mut files));
     }
     reply(cmd, LinksCheckResult { links, param_warnings: Vec::new() })
 }
 
+/// What a design file gives a link, as [`compare`] uses it.
+struct FileSide {
+    bodies: Vec<Held>,
+    properties: Vec<SourceProperties>,
+    warnings: Vec<String>,
+}
+
+/// What tells two reads of one design file apart: the file, the configuration row, its creation
+/// identity and the parameters built, and whether the design's components are kept.
+type FileKey = (std::path::PathBuf, Option<u64>, Option<u64>, BTreeMap<String, String>, bool);
+
+/// The design files one check has read, each once for each way it is linked, however many
+/// components link it. A file that can't be read is not tried again either.
+#[derive(Default)]
+struct LinkedFiles(HashMap<FileKey, std::result::Result<std::rc::Rc<FileSide>, String>>);
+
+impl LinkedFiles {
+    /// What the file `link` names (`file`) gives, read as Update Links reads it: a link that keeps
+    /// the design's components holds the bodies of each component's first placement only, so the
+    /// file's bodies are taken the same way.
+    fn read(
+        &mut self,
+        file: &std::path::Path,
+        link: &DesignLink,
+        own: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> std::result::Result<std::rc::Rc<FileSide>, String> {
+        let structure = super::tree::Keep::of(link.tree.as_ref()).structure();
+        let key = (file.to_path_buf(), link.configuration, link.configuration_identity, link.parameters.clone(), structure);
+        self.0
+            .entry(key)
+            .or_insert_with(|| {
+                let bytes = read_link(file, own, false).map_err(|e| e.to_string())?;
+                let ((_, read, _, _, properties, _, notes), ..) =
+                    source_bodies(file, &bytes, link, super::StepImportMode::default(), validation, structure, false).map_err(|e| e.to_string())?;
+                let warnings = read.warnings.iter().cloned().chain(notes).collect();
+                Ok(std::rc::Rc::new(FileSide { bodies: held_of_import(&read.import, read.body_names.clone()), properties, warnings }))
+            })
+            .clone()
+    }
+}
+
 /// One link against its design file.
-fn check_link(s: &Session, comp: u64, link: &DesignLink, changed: Option<bool>, validation: solidcraft_kernel::Validation) -> LinkCheck {
+fn check_link(
+    s: &Session,
+    comp: u64,
+    link: &DesignLink,
+    changed: Option<bool>,
+    validation: solidcraft_kernel::Validation,
+    files: &mut LinkedFiles,
+) -> LinkCheck {
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
     let mut check = LinkCheck {
         component: comp,
@@ -292,7 +346,7 @@ fn check_link(s: &Session, comp: u64, link: &DesignLink, changed: Option<bool>, 
         missing_materials: Vec::new(),
         warnings: Vec::new(),
     };
-    match compare(s, comp, link, validation, &mut check) {
+    match compare(s, comp, link, validation, files, &mut check) {
         Ok(()) => {
             if changed == Some(true) {
                 check.status = LinkCheckStatus::Stale;
@@ -321,6 +375,7 @@ fn compare(
     comp: u64,
     link: &DesignLink,
     validation: solidcraft_kernel::Validation,
+    files: &mut LinkedFiles,
     check: &mut LinkCheck,
 ) -> std::result::Result<(), String> {
     let own = s.path.as_deref();
@@ -340,20 +395,14 @@ fn compare(
         .filter(|names| !names.is_empty())
         .ok_or_else(|| "this design holds none of its bodies (it was saved without them): run component.update_links".to_string())?;
     let held = held_bodies(step, records.as_deref(), held_names);
-    let bytes = read_link(&file, own, false).map_err(|e| e.to_string())?;
-    // Read as Update Links reads it: a link that keeps the design's components holds the bodies of
-    // each component's first placement only, so the file's bodies are taken the same way.
-    let structure = super::tree::Keep::of(link.tree.as_ref()).structure();
-    let ((_, read, _, _, properties, _, notes), ..) =
-        source_bodies(&file, &bytes, link, super::StepImportMode::default(), validation, structure, false).map_err(|e| e.to_string())?;
-    check.warnings.extend(read.warnings.iter().cloned());
-    check.warnings.extend(notes);
-    let file_bodies = held_of_import(&read.import, read.body_names.clone());
+    let given = files.read(&file, link, own, validation)?;
+    let FileSide { bodies: file_bodies, properties, warnings } = &*given;
+    check.warnings.extend(warnings.iter().cloned());
     let (effective, _) = feature_body_context(s, link.feature);
     let assembly = |i: usize| effective.get(i).filter(|n| !n.is_empty()).cloned().or_else(|| held.get(i).map(|b| b.name.clone())).unwrap_or_default();
     let volume = |shape: Option<&Shape>| shape.map(|x| x.volume);
     let center = |shape: Option<&Shape>| shape.map(|x| x.center);
-    let pairing = pair_bodies(&held, &file_bodies);
+    let pairing = pair_bodies(&held, file_bodies);
     let (mut names, mut materials, mut geometry, mut bodies) = (false, false, false, false);
     let mut unmeasured: Vec<String> = Vec::new();
     for &(i, j, via) in &pairing.pairs {
@@ -512,104 +561,148 @@ pub(super) fn realign_request(p: &Value, cmd: &str) -> Result<(RealignState, boo
     Ok((RealignState { names, materials, ..Default::default() }, dry_run))
 }
 
-/// For each body the design gives now (`new_names`, built in `new_import`), the place the body it
-/// is had in `old_names` when the link last read it, told by its name or its geometry
-/// ([`pair_bodies`]); `None` for a body nothing says. Notes what it followed and what it refused.
-/// `None` when the held bodies' names cannot be read, or are not one to each of `old_names`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn identity_places(
-    state: &mut RealignState,
-    comp: u64,
-    cname: &str,
-    old: &ImportSource,
-    new_import: &solidcraft_kernel::StepImport,
-    file: &str,
-    old_names: &[String],
-    new_names: &[String],
-    prior_unsettled: &std::collections::BTreeSet<usize>,
-) -> Option<Vec<Option<usize>>> {
-    let was = old_source_body_names(&old.0, old.1.as_deref(), file, solidcraft_io::StepNames::default(), false)?;
-    if was.len() != old_names.len() {
-        return None;
+/// What `realign: names` knows of the bodies of a link as the update replaces them: which body of
+/// the design file is which body this design holds ([`pair_bodies`]), and which look alike.
+pub(super) struct Identity {
+    /// The bodies this design holds, by their place in the link.
+    held: Vec<Held>,
+    /// The bodies the design file gives now.
+    file: Vec<Held>,
+    /// For each body of `file`, the place of the body of `held` it is, and how that was told.
+    places: Vec<Option<(usize, Via)>>,
+    /// Bodies of `held` that fit several bodies of the file ([`Pairing::ambiguous`]).
+    ambiguous: Vec<(usize, usize, Vec<usize>)>,
+    ambiguous_held: HashSet<usize>,
+    ambiguous_file: HashSet<usize>,
+}
+
+impl Identity {
+    /// `old` is what the link holds, whose bodies this design calls `old_names`; `new_import` what
+    /// the file gives now, with the names `new_names`. `None` when the held bodies' own names
+    /// cannot be read, or are not one to each of `old_names`.
+    pub(super) fn of(
+        old: &ImportSource,
+        new_import: &solidcraft_kernel::StepImport,
+        file: &str,
+        old_names: &[String],
+        new_names: &[String],
+    ) -> Option<Identity> {
+        let was = old_source_body_names(&old.0, old.1.as_deref(), file, solidcraft_io::StepNames::default(), false)?;
+        if was.len() != old_names.len() {
+            return None;
+        }
+        let held = held_bodies(&old.0, old.1.as_deref(), was);
+        let file = held_of_import(new_import, new_names.to_vec());
+        let Pairing { pairs, ambiguous, ambiguous_file, .. } = pair_bodies(&held, &file);
+        let mut places = vec![None; file.len()];
+        for (i, j, via) in pairs {
+            if let Some(place) = places.get_mut(j) {
+                *place = Some((i, via));
+            }
+        }
+        let ambiguous_held = ambiguous.iter().map(|(i, _, _)| *i).collect();
+        Some(Identity { held, file, places, ambiguous, ambiguous_held, ambiguous_file })
     }
-    let old_held = held_bodies(&old.0, old.1.as_deref(), was);
-    let new_held = held_of_import(new_import, new_names.to_vec());
-    let pairing = pair_bodies(&old_held, &new_held);
-    let mut places: Vec<Option<usize>> = vec![None; new_held.len()];
-    let mut carried_unsettled: Vec<String> = Vec::new();
-    for &(i, j, via) in &pairing.pairs {
-        let (Some(before), Some(after)) = (old_held.get(i), new_held.get(j)) else { continue };
-        let local = old_names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| before.name.clone());
-        // Always record the proven old -> new body slot mapping so `realign_linked_bodies_with_records`
-        // preserves `local` and its materials/appearances on `after`'s solid; only mark the slot
-        // unsettled if an earlier update already left `i`'s assembly identity unverified and `local`
-        // does not match `after.name`.
-        if let Some(place) = places.get_mut(j) {
-            *place = Some(i);
+
+    /// The place of the body this design holds that the file's body `j` is, by name or geometry.
+    pub(super) fn place(&self, j: usize) -> Option<usize> {
+        self.places.get(j).copied().flatten().map(|(i, _)| i)
+    }
+
+    /// Whether the held body `i` and the file's body `j` have the same volume and centre of mass
+    /// but others do as well, so that nothing tells whether they are one.
+    pub(super) fn alike(&self, i: usize, j: usize) -> bool {
+        let shape = |bodies: &[Held], k: usize| bodies.get(k).and_then(|b| b.shape);
+        self.ambiguous_held.contains(&i)
+            && self.ambiguous_file.contains(&j)
+            && shape(&self.held, i).zip(shape(&self.file, j)).is_some_and(|(a, b)| a.same(&b))
+    }
+
+    /// Notes in `state` what the update made of the bodies of the component `comp`, called
+    /// `cname`: `slots` has, for each body of the file, the place of the held body it took over.
+    /// `old_names` are the names this design gives the held bodies, `prior_unsettled` the places
+    /// an earlier update could not tell.
+    pub(super) fn note(
+        &self,
+        state: &mut RealignState,
+        comp: u64,
+        cname: &str,
+        slots: &[Option<usize>],
+        old_names: &[String],
+        prior_unsettled: &std::collections::BTreeSet<usize>,
+    ) {
+        let mut refuse = |bodies: Vec<String>, reason: String| {
+            state.events.push(Event::Refused { component: comp, name: cname.to_string(), bodies, reason });
+        };
+        for (i, count, named) in &self.ambiguous {
+            let mut bodies: Vec<String> = self.held.get(*i).map(|b| b.name.clone()).into_iter().collect();
+            let fitting: Vec<String> = named.iter().filter_map(|j| self.file.get(*j)).map(|b| b.name.clone()).collect();
+            bodies.extend(fitting.iter().cloned());
+            let summary = some_of(fitting, *count);
+            refuse(
+                bodies,
+                format!(
+                    "its volume and centre of mass fit several bodies of the design ({summary}), so it is not told which is which; they keep the places the update gave them"
+                ),
+            );
         }
-        if prior_unsettled.contains(&i) && local != after.name {
-            state.unsettled.insert((comp, j));
-            carried_unsettled.push(local);
-            carried_unsettled.push(after.name.clone());
-            continue;
+        let taken: HashSet<usize> = slots.iter().flatten().copied().collect();
+        let gone: Vec<String> = (0..self.held.len())
+            .filter(|i| !taken.contains(i) && !self.ambiguous_held.contains(i))
+            .filter_map(|i| self.held.get(i))
+            .map(|b| b.name.clone())
+            .collect();
+        let came = slots.iter().enumerate().filter(|(j, slot)| slot.is_none() && !self.ambiguous_file.contains(j));
+        let came: Vec<String> = came.filter_map(|(j, _)| self.file.get(j)).map(|b| b.name.clone()).collect();
+        if !gone.is_empty() && !came.is_empty() {
+            let reason = format!(
+                "nothing tells that a body of the design is one of these under another name, so {} is taken as deleted and {} as new",
+                gone.join(", "),
+                came.join(", ")
+            );
+            refuse(gone.into_iter().chain(came).collect(), reason);
         }
-        if i != j || before.name != after.name {
-            state.events.push(Event::Followed {
+        let mut carried: Vec<String> = Vec::new();
+        for (j, slot) in slots.iter().enumerate() {
+            let Some(after) = self.file.get(j) else { continue };
+            let Some((i, before)) = slot.and_then(|i| self.held.get(i).map(|before| (i, before))) else {
+                if self.ambiguous_file.contains(&j) {
+                    state.unsettled.insert((comp, j));
+                }
+                continue;
+            };
+            let local = old_names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| before.name.clone());
+            // It keeps what this design says of the body, but not told for sure: neither is its name.
+            if self.ambiguous_held.contains(&i) || self.ambiguous_file.contains(&j) {
+                state.unsettled.insert((comp, j));
+                continue;
+            }
+            if prior_unsettled.contains(&i) && local != after.name {
+                state.unsettled.insert((comp, j));
+                carried.extend([local, after.name.clone()]);
+                continue;
+            }
+            if i != j || before.name != after.name {
+                let via = self.places.get(j).copied().flatten().filter(|(k, _)| *k == i).map_or(Via::Faces, |(_, via)| via);
+                state.events.push(Event::Followed {
+                    component: comp,
+                    name: cname.to_string(),
+                    body: local,
+                    was: before.name.clone(),
+                    now: after.name.clone(),
+                    via,
+                });
+            }
+        }
+        if !carried.is_empty() {
+            state.events.push(Event::Refused {
                 component: comp,
                 name: cname.to_string(),
-                body: local,
-                was: before.name.clone(),
-                now: after.name.clone(),
-                via,
+                bodies: carried,
+                reason: "an earlier update could not tell which body of the design these were, and nothing since tells which is which".into(),
             });
         }
     }
-    if !carried_unsettled.is_empty() {
-        state.events.push(Event::Refused {
-            component: comp,
-            name: cname.to_string(),
-            bodies: carried_unsettled,
-            reason: "an earlier update could not tell which body of the design these were, and nothing since tells which is which".into(),
-        });
-    }
-    for (i, count, named) in &pairing.ambiguous {
-        let mut bodies: Vec<String> = old_held.get(*i).map(|b| b.name.clone()).into_iter().collect();
-        let fitting: Vec<String> = named.iter().filter_map(|j| new_held.get(*j)).map(|b| b.name.clone()).collect();
-        bodies.extend(fitting.iter().cloned());
-        let summary = some_of(fitting, *count);
-        state.events.push(Event::Refused {
-            component: comp,
-            name: cname.to_string(),
-            bodies,
-            reason: format!(
-                "its volume and centre of mass fit several bodies of the design ({summary}), so it is not told which is which; they keep the places the update gave them"
-            ),
-        });
-    }
-    if !pairing.unmatched_held.is_empty() && !(pairing.unmatched_file.is_empty() && pairing.ambiguous.is_empty()) {
-        let bodies = pairing
-            .unmatched_held
-            .iter()
-            .filter_map(|i| old_held.get(*i))
-            .chain(pairing.unmatched_file.iter().filter_map(|j| new_held.get(*j)))
-            .map(|b| b.name.clone())
-            .collect();
-        state.events.push(Event::Refused {
-            component: comp,
-            name: cname.to_string(),
-            bodies,
-            reason: "no body of the design has the name or the volume and centre of mass of these, so they keep the places the update gave them"
-                .into(),
-        });
-    }
-    // Pure additions (`ambiguous` and `unmatched_held` both empty) introduce new bodies rather than
-    // ambiguous replacements, so only unmatched file slots alongside ambiguity/orphans stay unsettled.
-    let has_ambiguity_or_orphan = !pairing.ambiguous.is_empty() || !pairing.unmatched_held.is_empty();
-    let unmatched = has_ambiguity_or_orphan.then_some(pairing.unmatched_file.iter().copied()).into_iter().flatten();
-    for j in unmatched.chain(pairing.ambiguous_file.iter().copied()) {
-        state.unsettled.insert((comp, j));
-    }
-    Some(places)
 }
 
 /// What `realign` does after the update has replaced the bodies: the bodies take the names and

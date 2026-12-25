@@ -647,3 +647,70 @@ fn scoped_floating_subassembly_still_reports_unjointed_nested_child_as_floating(
     assert_eq!(kinds(&r, "motion"), ["floating_group"], "{r}");
     assert_eq!(r["levels"][0]["motion"]["unconstrained_occurrences"], 1, "{r}");
 }
+
+/// The one link issue of a report, whose file could not be judged.
+fn unread(r: &Value) -> String {
+    assert_eq!(kinds(r, "links"), ["link_unreadable"], "{r}");
+    assert_eq!((&r["levels"][0]["links"]["unchecked"], &r["levels"][0]["links"]["stale"]), (&json!(1), &json!(0)), "{r}");
+    assert_eq!(r["ready"], false, "{r}");
+    issue(r, "link_unreadable")["what"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_link_to_a_network_place_or_a_folder_not_allowed_is_not_looked_at() {
+    let dir = temp("refused");
+    let path = dir.join("plate.sc");
+    save_plate(&path, 10.0, "Default");
+    let (mut s, comp) = linked(&path);
+    let kicad = solidcraft_doc::LinkImporter { format: solidcraft_doc::LinkImporter::KICAD.into(), ..Default::default() };
+    let importer = solidcraft_doc::LinkImporter { format: "vendor".into(), plugin: Some("vendor.reader".into()), ..Default::default() };
+    // A refused network path: a design, an importer's file and a board are all judged by the text.
+    for (file, importer) in [("plate.sc", None), ("plate.vnd", Some(importer.clone())), ("board.kicad_pro", Some(kicad))] {
+        let link = s.doc_mut().links.get_mut(&comp).unwrap();
+        (link.path, link.importer) = (format!(r"\\server.example\share\{file}"), importer);
+        let before = solidcraft_io::vfs::file_calls();
+        let what = unread(&readiness(&mut s));
+        assert_eq!(solidcraft_io::vfs::file_calls() - before, 0, "{file}: a refused network path is not looked for: {what}");
+        assert!(what.contains("not_allowed"), "{file}: {what}");
+    }
+    // An importer's file outside the design's folder, whose folder is not allowed: it is there,
+    // and not read.
+    let outside = dir.join("part.vnd");
+    std::fs::write(&outside, "not read").unwrap();
+    std::fs::create_dir_all(dir.join("designs")).unwrap();
+    s.path = Some(dir.join("designs").join("assembly.sc").to_string_lossy().into_owned());
+    let link = s.doc_mut().links.get_mut(&comp).unwrap();
+    (link.path, link.importer) = (outside.to_string_lossy().into_owned(), Some(importer));
+    let r = readiness(&mut s);
+    let what = unread(&r);
+    assert!(what.contains("not_allowed"), "{what}");
+    assert!(r["notes"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|n| n.contains("folder that is not allowed"))), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link that names a KiCad project stands for the board beside it, as `component.links` has it.
+#[test]
+fn a_link_that_names_a_kicad_project_is_judged_by_its_board() {
+    let dir = temp("kicad-project");
+    let board = |width: u32| {
+        let text = format!(r#"(kicad_pcb (general (thickness 2)) (gr_rect (start 0 0) (end {width} 10) (layer "Edge.Cuts")))"#);
+        std::fs::write(dir.join("amp.kicad_pcb"), text).unwrap();
+    };
+    board(20);
+    std::fs::write(dir.join("amp.kicad_pro"), "{}").unwrap();
+    let mut s = Session::default();
+    let made = run(&mut s, "file.insert_gerber", json!({"set": dir.join("amp.kicad_pcb")}));
+    run(&mut s, "file.save", json!({"path": dir.join("assembly.sc")}));
+    let link = s.doc_mut().links.get_mut(&made["component"].as_u64().unwrap()).unwrap();
+    link.path = dir.join("amp.kicad_pro").to_string_lossy().into_owned();
+    let stale = |s: &mut Session| {
+        let listed = run(s, "component.links", json!({}));
+        let r = readiness(s);
+        assert_eq!(r["levels"][0]["links"]["unchecked"], 0, "{r}");
+        (listed["links"][0]["changed"].clone(), r["levels"][0]["links"]["stale"].clone())
+    };
+    assert_eq!(stale(&mut s), (json!(false), json!(0)));
+    board(25);
+    assert_eq!(stale(&mut s), (json!(true), json!(1)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

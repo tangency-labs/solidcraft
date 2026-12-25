@@ -26,6 +26,7 @@ use solidcraft_doc::{DEFAULT_MATERIAL, DesignLink, Document, MAX_PLACEMENT_DEPTH
 use super::CommandSpec;
 use super::component_link::{content_fingerprint, importer_file_refusal, left_out};
 use super::design_link::{LinkProblem, LinkState, link_presence, link_target, read_linked_file, resolve, same_file};
+use super::mass_properties::impossible_inertia;
 use crate::params::bad;
 use crate::schema::twin_readiness::{
     CapKind, CapReached, Category, IssueCounts, IssueKind, IssueLocation, LevelReport, LinkSummary, MAX_LEVEL_DEPTH, MassSummary, MotionSummary,
@@ -68,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Twin Readiness", 
          occurrences 5000, linked files read 16, joints 10000, levels 500, issues 500, motion link hints 50 (up to 10000 joint pairs checked); the first three leave parts unjudged \
          and add a warning), notes. Mass: a body is doubtful with the \
          Default material or when it adds 0 kg (open or not measured), unless its component has a physical override (not a linked \
-         subassembly's own, whose parts are weighed on their own). Motion: an occurrence \
+         subassembly's own, whose parts are weighed on their own); a component whose saved inertia no body can have is a warning. Motion: an occurrence \
          at the top of an assembly with no joint and not grounded, a group joined to nothing grounded, and a part held only by relation \
          joints or assembly constraints; a moving joint value without limits, or without effort and velocity (joint.dynamics); a hint \
          where a revolute and a slider joint on one base move two parts no other joint chain connects and neither has a motion link (a pinion \
@@ -416,6 +417,15 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
         }
     }
 
+    // A saved inertia no body can have: the mass counts, a simulator may refuse the inertia.
+    for c in doc.impossible_inertias() {
+        let Some(placement) = scoped.iter().find(|o| o.component == c.id) else { continue };
+        let mut f = ctx.found(Category::Mass, IssueKind::ImpossibleInertia, Severity::Warning, placement.parent, impossible_inertia(&c.name));
+        f.location.component = Some(c.id);
+        f.location.occurrence = Some(placement.id);
+        founds.push(f);
+    }
+
     // Which occurrences are held: the groups joints and grounding make, as the mass groups do.
     let all = doc.joints_with_rigid_groups();
     let live_total = all.iter().filter(|j| !j.suppressed).count();
@@ -753,7 +763,17 @@ fn report(s: &Session, params: &TwinReadinessParams, limits: Limits) -> Result<T
             }
             let name = ctx.names.get(&comp).copied().unwrap_or_default().to_string();
             accs.entry(level).or_default().links.linked_components += 1;
-            let file = resolve(own, &link.path);
+            let mut file = resolve(own, &link.path);
+            // A KiCad link is judged by its board, as component.links judges it: a link that names
+            // the project (`.kicad_pro`) is one to the board beside it. A path refused from its text
+            // is not looked for; one the folders do not allow is refused below by its own name.
+            if link.importer.as_ref().is_some_and(solidcraft_doc::LinkImporter::is_kicad)
+                && solidcraft_io::vfs::design_path_refusal(&file.to_string_lossy(), own).is_none()
+                && importer_file_refusal(s, &file).is_none()
+                && let Ok(board) = solidcraft_io::kicad_board_path(&file)
+            {
+                file = board;
+            }
             let shown = file.to_string_lossy().into_owned();
             let unreadable = |why: &LinkProblem| {
                 let mut f = ctx.found(

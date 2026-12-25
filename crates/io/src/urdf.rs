@@ -833,6 +833,9 @@ fn parts(
             .and_then(|x| x.physical_note.as_ref())
             .and_then(|n| n.addition)
             .filter(PhysicalOverride::is_sane);
+        if addition.is_some_and(|o| !o.inertia_is_possible()) {
+            out.warnings.push(format!("the inertia added to `{label}` is not physically possible: check its mass override"));
+        }
         if addition.is_some() && physical_override.is_some() {
             out.warnings.push(format!(
                 "the physical override of `{label}` has both a replacement and an addition: using the addition on top of the bodies, as mass reports do"

@@ -510,8 +510,9 @@ pub struct UpdateLinksKeys {
     /// Also bring the linked designs' bodies, as the design holds them, back in line with the
     /// linked files: `names` makes each body follow the body it is in the linked design (told by
     /// its name when that is the same and unique, else by its volume and centre of mass in the
-    /// design's own frame, one to one, also when the design has more or fewer bodies than before;
-    /// an ambiguous body is refused and left as it is), then take the name the design gives it
+    /// design's own frame, one to one, also when the design has more or fewer bodies than before,
+    /// else by its faces and its place; an ambiguous body is refused and left as it is, and a
+    /// deleted body leaves nothing to a new one), then take the name the design gives it
     /// (swaps and chains of names included); `materials` gives each body its design's material,
     /// also over a material chosen in this design, and imports the material definitions this
     /// design lacks; `all` does both. Only linked designs are realigned, not STEP or importer
@@ -610,7 +611,8 @@ pub struct RealignChange {
     pub from: Option<String>,
     /// What it is, or would be.
     pub to: String,
-    /// How the body was told from the others of its design: `name` or `geometry`.
+    /// How the body was told from the others of its design: `name`, `geometry` or `faces` (its
+    /// faces and its place, for a body renamed and changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_by: Option<String>,
 }

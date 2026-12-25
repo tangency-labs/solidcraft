@@ -240,6 +240,12 @@ pub(crate) fn ignored_override(component: &str) -> String {
     )
 }
 
+/// The warning for a component whose saved inertia no body can have ([`Document::impossible_inertias`]),
+/// as the robot exports word it.
+pub(crate) fn impossible_inertia(component: &str) -> String {
+    format!("the inertia of `{component}` is not physically possible: check its mass override")
+}
+
 /// How a [`MassGapReason`] reads in a reply.
 pub(crate) fn gap_reason(reason: MassGapReason) -> &'static str {
     match reason {
@@ -282,9 +288,6 @@ impl Session {
 /// `mass_scale` is the mass unit asked for in kg (1 for kg and kg·mm², 1000 for the g and g·mm² of
 /// `component.properties`); `computed` is in that unit too.
 pub(super) fn overridden(o: &PhysicalOverride, mode: OverrideMode, computed: Option<MassBody>, world: &Mat, mass_scale: f64) -> Option<MassBody> {
-    if o.inertia.is_some_and(|i| !solidcraft_doc::PhysicalOverride::inertia_is_sane(i)) {
-        return None;
-    }
     let center = match (o.com, computed) {
         (Some([x, y, z]), _) => apply_point(world, Vec3::new(x, y, z)),
         (None, Some(c)) => c.center,
@@ -595,6 +598,8 @@ pub fn assembly_with(doc: &Document, state: &ModelState, options: MassOptions) -
         if options.apply_overrides { doc.components.iter().map(|c| (c.id, c)).collect() } else { HashMap::new() };
     if options.apply_overrides {
         warnings.extend(doc.ignored_replacing_masses().map(|c| ignored_override(&c.name)));
+        let placed: HashSet<u64> = ids.iter().filter_map(|id| occ_by_id.get(id)).map(|o| o.component).collect();
+        warnings.extend(doc.impossible_inertias().filter(|c| placed.contains(&c.id)).map(|c| impossible_inertia(&c.name)));
     }
     let mut occurrences = Vec::with_capacity(ids.len());
     let mut totals: Vec<Option<MassBody>> = Vec::with_capacity(ids.len());
