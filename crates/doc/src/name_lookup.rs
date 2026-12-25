@@ -3715,7 +3715,6 @@ pub(crate) fn several_bodies_have_face(st: &ModelState, name: &str) -> bool {
 /// the name still identifies by the faces around it ([`resuffixed_face`]). `None` when there is none, `p`
 /// is on none of several, or a body that has the name can't say which face of it is meant.
 pub(crate) fn named_face_at<'a>(st: &'a ModelState, on: Option<&str>, name: &str, p: Vec3) -> Option<(&'a ModelBody, usize)> {
-    use solidcraft_kernel::{Members, point_closest};
     if legacy_name(name).is_some() {
         return None;
     }
@@ -3730,12 +3729,19 @@ pub(crate) fn named_face_at<'a>(st: &'a ModelState, on: Option<&str>, name: &str
     let mut nearest: Option<(&ModelBody, usize, f64)> = None;
     for b in with {
         let face = named_face_on(b, name, p)?;
-        let distance = point_closest(p, &b.body, Members::Faces(&[face])).ok()??.distance;
+        let distance = face_distance(b, face, p)?;
         if distance <= pick_reach(b) && nearest.is_none_or(|(.., least)| distance < least) {
             nearest = Some((b, face, distance));
         }
     }
     nearest.map(|(b, face, _)| (b, face))
+}
+
+/// How far `p` is from the face `face` of `b`, trimmed as it is: a point beside it in the plane or on
+/// the cylinder it lies in is not on it.
+pub(crate) fn face_distance(b: &ModelBody, face: usize, p: Vec3) -> Option<f64> {
+    use solidcraft_kernel::{Members, point_closest};
+    Some(point_closest(p, &b.body, Members::Faces(&[face])).ok()??.distance)
 }
 
 /// [`named_face_at`] for a name that no face has now: the face [`locate_in`] finds by the faces left
@@ -4966,6 +4972,23 @@ mod tests {
         }
         assert!(st.bodies.iter().all(|b| b.cached_mesh().is_none()), "a body was meshed");
         assert!(axis("F1:side#[F8:side:l1,F8:side:l2]", 60.0, None).is_err());
+    }
+
+    /// #10998: a plain pick takes the face the point is on, not one whose plane it lies in. The point is
+    /// on the pin's wall and 0.01 mm outside the block, in the plane of the block's side y = 20.
+    #[test]
+    fn a_measured_face_pick_is_ranked_by_the_trimmed_faces() {
+        use crate::construct::{GeoRef, measured_axis};
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        let pin = solidcraft_kernel::cylinder(Vec3::new(45.01, 20.0, 0.0), Vec3::Z, 5.0, 20.0).unwrap();
+        let bodies = [ModelBody::new("Block".into(), block, 1), ModelBody::new("Pin".into(), pin, 2)];
+        let doc = crate::Document::new("Block and pin");
+        for order in [[0, 1], [1, 0]] {
+            let st = ModelState::default().with_bodies(order.map(|i| bodies[i].clone()).into());
+            let pick = GeoRef::Face { at: Vec3::new(40.01, 20.0, 5.0), name: None, body: None };
+            let (origin, _) = measured_axis(&doc, &st, &pick).unwrap();
+            assert!((origin.x - 45.01).abs() < 1e-9 && (origin.y - 20.0).abs() < 1e-9, "{order:?}: {origin}");
+        }
     }
 
     #[test]

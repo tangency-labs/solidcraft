@@ -1317,12 +1317,16 @@ fn measured_named_edge(st: &ModelState, at: Vec3, name: &str) -> Result<(Vec3, V
     oriented_axis(line_of_edge(body, edge)?)
 }
 
-/// [`measured_axis`] for a plain face pick.
+/// [`measured_axis`] for a plain face pick: the nearest face, each measured to as it is trimmed
+/// (`Query::faces_at` gives the distance to the surface a face lies in).
 fn measured_face_axis(st: &ModelState, at: Vec3) -> Result<(Vec3, Vec3)> {
     let (body, face) = bodies(st)
-        .filter_map(|b| {
-            let faces = kernel::query::Query::of(&b.body).faces_at(at, crate::name_lookup::pick_reach(b));
-            faces.first().map(|&(distance, face)| (b, face, distance))
+        .flat_map(|b| {
+            let reach = crate::name_lookup::pick_reach(b);
+            let faces = kernel::query::Query::of(&b.body).faces_at(at, reach);
+            faces.into_iter().filter_map(move |(_, face)| {
+                crate::name_lookup::face_distance(b, face, at).filter(|distance| *distance <= reach).map(|distance| (b, face, distance))
+            })
         })
         .min_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(body, face, _)| (body, face))
