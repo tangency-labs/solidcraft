@@ -12260,6 +12260,13 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         Err(e) => e,
     };
     let one_offset_differs = open_chains_held_stationwise() != before;
+    // the first refusal's words and code, for where it is the answer after another try failed
+    let (noted, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let as_refused = |refused: Error| {
+        crate::session::note_back(noted);
+        crate::session::failure_back(failed);
+        Err(refused)
+    };
     // on a body without a seam that try is the first one again, and may take as long
     if read_body("held_or_one_offset", body, |_, b| has_a_seam(b)).unwrap_or(true) {
         match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
@@ -12271,7 +12278,7 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         }
     }
     if !one_offset_differs {
-        return Err(refused);
+        return as_refused(refused);
     }
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
@@ -12283,7 +12290,7 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 Err(e)
             }
-            Err(_) => Err(refused),
+            Err(_) => as_refused(refused),
         },
         _ => again(),
     }
