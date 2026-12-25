@@ -1086,6 +1086,21 @@ fn slot(r: f64, h: f64, along_x: bool, z: f64, rim: f64) -> (Body, [Vec3; 4]) {
     (body, picks)
 }
 
+/// The largest distance of 8000 points along each boundary of `made` from the outlines it runs
+/// between: a slot along x of radius `r0` and half length `h0`, and one along x or y.
+fn off_slots(made: &Body, (r0, h0): (f64, f64), (r1, h1, along_x): (f64, f64, bool)) -> f64 {
+    let off = |x: f64, y: f64, r: f64, h: f64| ((x - x.clamp(-h, h)).det_hypot(y) - r).abs();
+    let (surf, [[u0, u1], [v0, v1]]) = the_face(made).unwrap();
+    (0..8000)
+        .map(|i| {
+            let u = u0 + (u1 - u0) * f64::from(i) / 8000.0;
+            let (p, q) = (surf.point([u, v0]).unwrap(), surf.point([u, v1]).unwrap());
+            let (x, y) = if along_x { (q.x, q.y) } else { (q.y, q.x) };
+            off(p.x, p.y, r0, h0).max(off(x, y, r1, h1))
+        })
+        .fold(0.0, f64::max)
+}
+
 #[test]
 fn a_blend_refined_between_two_slots_keeps_the_pairing_of_its_first_stations() {
     // The slots of `blend-ending-on-a-slot-0.71.0.sc`. The cubic through 41 stations lies 0.032 off
@@ -1116,7 +1131,6 @@ fn a_refined_blend_between_two_slots_reports_its_gap_and_sews_within_it() {
     // Beside a round's end the boundary strays most between the samples of its gap: read at the
     // samples alone, each of these gaps is 6 to 7 % short, more than the twentieth Stitch is given
     // over it, and the blend stays open. The distances here are from the slots' own outlines.
-    let off = |x: f64, y: f64, r: f64, h: f64| ((x - x.clamp(-h, h)).det_hypot(y) - r).abs();
     for (r0, h0, r1, h1, rise, orders) in [
         (11.35, 18.47, 5.43, 6.08, 9.67, [Continuity::G2, Continuity::G0]),
         (8.23, 18.13, 15.66, 7.79, 27.64, [Continuity::G1, Continuity::G1]),
@@ -1126,16 +1140,27 @@ fn a_refined_blend_between_two_slots_reports_its_gap_and_sews_within_it() {
         let (high, rim_high) = slot(r1, h1, false, 10.0 + rise, 10.0 + rise);
         let blend = |stitch: bool| blend_between(&low, &rim_low, &high, &rim_high, orders, [0.0; 2], None, None, 41, stitch).unwrap();
         let (made, gap) = blend(false);
-        let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
-        let real = (0..8000)
-            .map(|i| {
-                let u = u0 + (u1 - u0) * f64::from(i) / 8000.0;
-                let (p, q) = (surf.point([u, v0]).unwrap(), surf.point([u, v1]).unwrap());
-                off(p.x, p.y, r0, h0).max(off(q.y, q.x, r1, h1))
-            })
-            .fold(0.0, f64::max);
+        let real = off_slots(&made, (r0, h0), (r1, h1, false));
         assert!(gap <= BLEND_FIT && (gap - real).abs() < 0.01 * real, "radius {r0} to {r1}: a gap of {gap}, {real} measured");
         assert!(blend(true).0.is_manifold_solid().unwrap(), "radius {r0} to {r1}: one closed solid");
+    }
+}
+
+#[test]
+fn a_blend_that_cuts_across_the_ends_of_two_narrow_slots_is_left_apart_not_refused() {
+    // Slots 80 x 2 and 80 x 3: 41 stations, 4 apart, cut across their ends, and no fit lies on the
+    // rims. The plain one is kept, 0.834 off at its peak and 0.771 at the largest of 257 even
+    // points. SMLib's check refuses the body sewn within the peak ("Face Near missing Seam").
+    let (low, rim_low) = slot(1.0, 39.0, true, 0.0, 10.0);
+    let (high, rim_high) = slot(1.5, 38.5, true, 15.0, 15.0);
+    for orders in [[Continuity::G0; 2], [Continuity::G1; 2]] {
+        let blend = |stitch: bool| blend_between(&low, &rim_low, &high, &rim_high, orders, [0.0; 2], None, None, 41, stitch).unwrap();
+        let (made, gap) = blend(false);
+        let real = off_slots(&made, (1.0, 39.0), (1.5, 38.5, true));
+        assert!(real > 0.8 && (gap - real).abs() < 0.01 * real, "{orders:?}: a gap of {gap}, {real} measured");
+        let (sewn, said) = blend(true);
+        assert_eq!(said, gap, "{orders:?}: the gap reported");
+        assert_eq!((sewn.shell_count(), sewn.face_count()), (3, 13), "{orders:?}: two slots of six faces and the blend");
     }
 }
 

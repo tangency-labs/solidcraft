@@ -1249,14 +1249,23 @@ const PEAK_READ: f64 = 0.7;
 /// The thirds taken off the stretch round a sample to find its peak: to 1/25 of the stretch.
 const PEAK_THIRDS: usize = 8;
 
-/// The largest distance from the bridge boundary to the chain it was built on: sampled four times
-/// between neighbouring stations (at `params` along the face) and at least 256 times evenly, then
-/// read at the peak beside each sample that may stand next to the largest. Stitch sews within
-/// this distance and a twentieth, and a sample alone can read 8 % short. The first boundary runs
-/// at `v0`, the second at `v1`. Excursions between samples can be missed.
-fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, params: &[f64]) -> Result<f64> {
+/// How far the bridge boundary lies from `line`, the chain it was built on, at a fraction along it.
+/// The first boundary runs at `v0`, the second (`at_end`) at `v1`.
+fn boundary_off<'a>(made: &Body, line: &'a ChainLine, at_end: bool) -> Result<impl Fn(f64) -> Result<f64> + use<'a>> {
     let (surf, [[u0, u1], [v0, v1]]) = the_face(made)?;
     let v = if at_end { v1 } else { v0 };
+    Ok(move |f: f64| {
+        let q = surf.point([u0 + (u1 - u0) * f, v]).ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
+        line.nearest_with_distance(q).1.ok_or_else(|| KernelError::Failed("bridge: no curve point for a boundary gap sample".into()))
+    })
+}
+
+/// The largest distance from the bridge boundary to the chain it was built on: sampled four times
+/// between neighbouring stations (at `params` along the face) and at least 256 times evenly, then
+/// read at the peak beside each sample that may stand next to the largest: a sample alone can read
+/// 8 % short. Excursions between samples can be missed.
+fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, params: &[f64]) -> Result<f64> {
+    let off = boundary_off(made, line, at_end)?;
     let mut at = even((4 * params.len().saturating_sub(1)).max(256) + 1);
     at.extend(params.windows(2).flat_map(|w| {
         let (a, b) = (w.first().copied().unwrap_or(0.0), w.get(1).copied().unwrap_or(1.0));
@@ -1264,10 +1273,6 @@ fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, params: &[f64]) -> 
     }));
     at.sort_by(f64::total_cmp);
     at.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
-    let off = |f: f64| -> Result<f64> {
-        let q = surf.point([u0 + (u1 - u0) * f, v]).ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
-        line.nearest_with_distance(q).1.ok_or_else(|| KernelError::Failed("bridge: no curve point for a boundary gap sample".into()))
-    };
     let sampled = at.into_iter().map(|f| Ok((f, off(f)?))).collect::<Result<Vec<_>>>()?;
     let largest = sampled.iter().fold(0.0_f64, |w, (_, d)| w.max(*d));
     let mut worst = largest;
@@ -1288,6 +1293,42 @@ fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, params: &[f64]) -> 
         worst = worst.max(off(0.5 * (lo + hi))?);
     }
     Ok(worst)
+}
+
+/// `blend`, at most `gap` off the edges `picks_a` of `a` and `picks_b` of `b` it was built between,
+/// sewn to both by `stitch` (bodies and a tolerance): within the gap and a twentieth. SMLib's check
+/// refuses some blends 0.01 mm and more off their edges sewn that way. Those are sewn within the
+/// largest of 257 even readings of the gap instead, up to a quarter short of its peak, where Stitch
+/// sews less of their edges or leaves them apart.
+///
+/// # Errors
+/// The kernel's refusal, where it refuses both.
+pub fn sew_blend(
+    (a, picks_a): (&Body, &[Vec3]),
+    (b, picks_b): (&Body, &[Vec3]),
+    blend: &Body,
+    gap: f64,
+    stitch: impl Fn(&[&Body], f64) -> Result<Body>,
+) -> Result<Body> {
+    let sew = |gap: f64| stitch(&[a, b, blend], gap * 1.05 + 1e-9);
+    let even_reading = || -> Result<f64> {
+        let mut read = 0.0_f64;
+        for (body, picks, at_end) in [(a, picks_a, false), (b, picks_b, true)] {
+            let line = ChainLine::of(body, &chain(body, picks)?)?;
+            let off = boundary_off(blend, &line, at_end)?;
+            for f in even(257) {
+                read = read.max(off(f)?);
+            }
+        }
+        Ok(read)
+    };
+    match sew(gap) {
+        Err(refusal) if !solidcore_ops::cancel::is_cancelled() => match even_reading() {
+            Ok(read) if read < gap => sew(read),
+            _ => Err(refusal),
+        },
+        sewn => sewn,
+    }
 }
 
 /// The least part of a side's leave direction its face's tangent plane must hold (the sine of
@@ -1450,7 +1491,7 @@ const PAIRING_SAMPLES: usize = 2049;
 /// closed chain does not blend to an open one. `align` sets the direction each side leaves in
 /// instead (points in world space, projected into the face); `crown` how full each side is;
 /// `stitch` sews the blend to its two bodies where their
-/// boundaries meet. The reply's `gap`, if any, is the largest distance found from the blend
+/// boundaries meet ([`sew_blend`]). The reply's `gap`, if any, is the largest distance found from the blend
 /// boundaries to the input chains ([`boundary_gap`]). A blend whose boundary strays more than
 /// [`BLEND_FIT`] from its chains at `samples` even stations is rebuilt on more along the same
 /// pairing, up to [`MAX_REFINED_STATIONS`]: between chains paired square they bunch where the
@@ -1590,9 +1631,7 @@ pub fn blend_between(
     if !stitch {
         return Ok((blend, gap));
     }
-    // Use the measured distances at the boundary stations to choose a sewing tolerance.
-    let out = crate::surfaces::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?;
-    Ok((out, gap))
+    Ok((sew_blend((a, picks_a), (b, picks_b), &blend, gap, crate::surfaces::stitch)?, gap))
 }
 
 /// A fit whose boundary strays more than [`BLEND_FIT`] from its chains (`first`, built on

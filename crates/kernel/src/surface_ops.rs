@@ -321,7 +321,7 @@ pub fn blend_between(
             return Ok((blend, gap));
         }
         // Sewn as solidcore's blend is: the stitch asks the same kernel.
-        return Ok((self::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?, gap));
+        return Ok((adapter::sew_blend((a, picks_a), (b, picks_b), &blend, gap, self::stitch)?, gap));
     }
     crate::held_kernel::reran("blend", || adapter::blend_between(a, picks_a, b, picks_b, orders, crown, align, seam, samples, stitch))
 }
@@ -464,6 +464,37 @@ mod tests {
         for body in [&held, &held_a, &held_b, &held_block, &held_low, &held_high] {
             assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
         }
+    }
+
+    /// Slots 80 x 2 and 80 x 3, one 5 above the other: SMLib's check refuses their blend, 0.834 off
+    /// their ends, sewn within that. A registered kernel leaves it apart from them, as solidcore does.
+    #[test]
+    fn a_registered_kernel_sews_a_blend_that_strays_from_its_edges_as_solidcore_does() {
+        use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let slot = |r: f64, z: f64, rim: f64| {
+            let h = 40.0 - r;
+            let segs = vec![
+                Seg2::Line { a: Vec2::new(-h, -r), b: Vec2::new(h, -r) },
+                Seg2::Arc { center: Vec2::new(h, 0.0), radius: r, start: -FRAC_PI_2, sweep: PI },
+                Seg2::Line { a: Vec2::new(h, r), b: Vec2::new(-h, r) },
+                Seg2::Arc { center: Vec2::new(-h, 0.0), radius: r, start: FRAC_PI_2, sweep: PI },
+            ];
+            let body = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], z, z + 10.0).unwrap().remove(0);
+            (body, [(0.0, -r), (40.0, 0.0), (0.0, r), (-40.0, 0.0)].map(|(x, y)| Vec3::new(x, y, rim)))
+        };
+        let ((low, rim_low), (high, rim_high)) = (slot(1.0, 0.0, 10.0), slot(1.5, 15.0, 15.0));
+        let blend = |a: &Body, b: &Body| blend_between(a, &rim_low, b, &rim_high, [Continuity::G0; 2], [0.0; 2], None, None, 41, true).unwrap();
+        let (want, want_gap) = blend(&low, &high);
+        let (held_low, held_high) = (hold(low.clone()), hold(high.clone()));
+        let (got, got_gap) = crate::held_kernel::with(Arc::new(LoopbackKernel), || blend(&held_low, &held_high));
+        assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the result");
+        assert!(got_gap > 0.8, "the gap at its peak: {got_gap}");
+        assert_eq!(got_gap, want_gap);
+        let counts = |b: &Body| (b.shell_count(), b.face_count(), b.edge_count());
+        assert_eq!((want.shell_count(), want.face_count()), (3, 13), "two slots of six faces and the blend");
+        assert_eq!(counts(&got), counts(&want));
     }
 }
 
