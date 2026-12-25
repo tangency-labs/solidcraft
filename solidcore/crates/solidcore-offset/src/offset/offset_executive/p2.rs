@@ -6041,6 +6041,14 @@ fn shell_trying_clearances(
     let refused = {
         let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
         match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
+            // (#24729) An offset face whose trims cannot be implanted refuses the shape this
+            // shell made, not the source: the retries make theirs from the source again.
+            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                Failure::new(OP_SHELL, OffsetFailure::Unsound { what })
+                    .caused_by(e)
+                    .into_error()
+            }
             Err(e) if !e.is_unported_or_cancelled() => e,
             r => return r,
         }
@@ -6124,6 +6132,7 @@ fn shell_with_rim_clearance(
             }
             Ok(made) => return Ok(Ok(made)),
             Err(e) if e.is_cancelled() => return Err(e),
+            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => refusal = Some(e),
             Err(e) if e.is_unported_or_cancelled() => break,
             Err(e) => refusal = Some(e),
         }
