@@ -49,6 +49,7 @@
 //! [`past_corner`]): out of that face, where the face may grow alone with the side running on
 //! free past the corner, or into it, where it may not.
 
+use solidcore::curve::curve::Curve;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::edge_closest_point;
@@ -57,6 +58,7 @@ pub use solidcore::query::edge_turn::PastCorner;
 /// Why the kernel refuses an extension as too far ([`Error::TooFar`]).
 pub use solidcore::surface::extend::ExtendRefusal;
 use solidcore::surface::extend::{Continuity, Extended};
+use solidcore::surface::reach::curves_on_sides;
 use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p1 as brep_p1;
@@ -248,7 +250,8 @@ fn near(b: &Brep) -> f64 {
 }
 
 /// The side of `surf`'s face box `dom` that `picked` runs along all of, each side not collapsed
-/// a side of the face (on its `edges`).
+/// a side of the face (on its `edges`), and each of the `edges` on a side ([`curves_on_sides`]:
+/// a slit running in from a side may pass between the side's samples).
 fn grown_side(
     k: &Kernel,
     b: &Brep,
@@ -259,11 +262,12 @@ fn grown_side(
     on: f64,
 ) -> solidcore::Result<Result<BoxSide>> {
     let mut grow = None;
+    let mut sides = Vec::new();
     for s in BoxSide::ALL {
         match collapsed(k, surf, dom, s, on)? {
             Err(e) => return Ok(Err(e)),
             Ok(true) => continue,
-            Ok(false) => {}
+            Ok(false) => sides.push(s),
         }
         if !on_edges(k, b, surf, dom, s, edges, on)? {
             return Ok(Err(Error::Unsupported(NOT_A_SIDE)));
@@ -271,6 +275,18 @@ fn grown_side(
         if on_edges(k, b, surf, dom, s, &[picked], on)? {
             grow = Some(s);
         }
+    }
+    let mut curves = Vec::new();
+    for &e in edges {
+        let edge = b.edge(e)?;
+        // an edge with no curve is a point, on the sides that meet there
+        if let Some(curve) = edge.curve.as_ref() {
+            let curve: &Curve = curve;
+            curves.push((curve, edge.interval));
+        }
+    }
+    if !curves_on_sides(k, surf, dom, &sides, &curves, on)? {
+        return Ok(Err(Error::Unsupported(NOT_A_SIDE)));
     }
     Ok(grow.ok_or(Error::Unsupported(NOT_ALL_OF_A_SIDE)))
 }
