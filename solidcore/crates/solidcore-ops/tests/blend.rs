@@ -39408,6 +39408,98 @@ mod round_into_wall {
         }
     }
 
+    /// The plate's long edge or the arm's other top edge picked with the arm's edge, in one blend:
+    /// what each takes alone, the plate's `(1 - pi / 4) r^2 60`.
+    #[test]
+    fn a_round_that_stops_on_a_round_hub_leaves_the_other_picked_rounds_whole() {
+        all_fixes();
+        let r = 1.2;
+        let on_arm = [12.0, 6.3, 8.5921];
+        let takes = |picks: &[[f64; 3]]| {
+            let b = arm_over_a_hub(0.0921);
+            let before = volume(&b);
+            let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+            let sizes = vec![r; edges.len()];
+            blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{picks:?}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{picks:?}");
+            before - volume(&b)
+        };
+        let arm = takes(&[on_arm]);
+        let plate = (1.0 - PI / 4.0) * r * r * 60.0;
+        let other = [12.0, -6.3, 8.5921];
+        for (picks, expect) in [
+            (vec![on_arm, [10.0, 20.0, 0.0]], arm + plate),
+            (vec![[10.0, 20.0, 0.0], on_arm], arm + plate),
+            (vec![on_arm, [10.0, -20.0, 0.0]], arm + plate),
+            (vec![on_arm, other], 2.0 * arm),
+            (vec![on_arm, other, [10.0, 20.0, 0.0]], 2.0 * arm + plate),
+        ] {
+            let got = takes(&picks);
+            assert!(
+                rel(got, expect) < 1e-7,
+                "{picks:?}: took {got}, not {expect}"
+            );
+        }
+    }
+
+    /// A round running in under a leaning block whose foot has a groove along it: the leaning wall
+    /// alone cuts it off, as beside the block without the groove. The whole round takes
+    /// `(1 - pi / 4) r^2 24.34`, 0.003 of it under the block.
+    #[test]
+    fn a_round_under_a_leaning_block_with_a_groove_in_its_foot_still_builds() {
+        all_fixes();
+        let corners = [
+            [0.72, 9.55, 0.0],
+            [12.73, 9.55, 0.0],
+            [15.61, 9.55, 9.6],
+            [-3.744514, 9.55, 9.6],
+        ];
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let mut block = extrude(
+            &outline,
+            [0.0, -1.0, 0.0],
+            19.1,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        for y in [9.55, -9.55] {
+            let groove = make_cylinder([0.0, 0.0, 0.0], 1.75, 150.0).unwrap();
+            // its axis turned from z to x
+            groove
+                .transform(&[
+                    [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [-60.0, y, 0.459, 1.0],
+                ])
+                .unwrap();
+            block = boolean(block, groove, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let plate = make_box([0.0, -12.17, -7.79], [17.93, 24.34, 7.79]).unwrap();
+        let b = boolean(plate, block, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&b);
+        let edge = edge_at(&b, [0.0, 11.77, 0.0]);
+        blend(&b, Blend::Round, &[edge], &[0.82], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let whole = (1.0 - PI / 4.0) * 0.82 * 0.82 * 24.34;
+        let left = whole - (before - volume(&b));
+        assert!(
+            (0.0025..0.0035).contains(&left),
+            "{left} left under the block"
+        );
+        assert!((volume(&b) - 6190.1235).abs() < 1e-3, "{}", volume(&b));
+    }
+
     /// A round hub beside one picked edge is not planned because a wall leans over the face of
     /// another: with the edge of [`block_with_an_overhang`] refused for no room in the same pick,
     /// the arm's chamfer takes what it takes alone, `20 c^2 / 2`, and the block's its own,

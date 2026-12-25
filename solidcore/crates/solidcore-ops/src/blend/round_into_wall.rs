@@ -459,12 +459,13 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
 /// planned wall leaves none at any size ([`WallColumn::leaves_no_room`]: one leaning over its
 /// face, T-7242, or one whose foot is left open, ending on the picked edge,
 /// tangency-labs/solidcraft#18424), and not with the loops' columns alone: a refusal beside
-/// walls square to the face on feet that close into loops stands. The columns of round walls
-/// whose axis lies along the face are left out of it: a refusal beside those alone stands too.
+/// walls square to the face on feet that close into loops stands.
 /// `split`: the End split along a notch's line the blends are built with ([`SplitEnds`]).
 /// `square_runs`: the last answer to the refusal, with the open runs of walls all square to the
 /// face planned too; `None` where none is planned (the build without them was tried first).
-/// `pieces`: which edges are blended where the cut parts a picked one ([`Pieces`]).
+/// `round_walls`: the last answer too, with the round walls whose axis lies along the face
+/// planned; `None` where none is. `pieces`: which edges are blended where the cut parts a
+/// picked one ([`Pieces`]).
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -479,6 +480,7 @@ pub(super) fn blend_into_walls(
     no_room: bool,
     split: SplitEnds,
     square_runs: bool,
+    round_walls: bool,
     pieces: Pieces<'_>,
 ) -> Result<Option<IntoWalls>> {
     let Some(&size) = each.first() else {
@@ -511,7 +513,10 @@ pub(super) fn blend_into_walls(
                 return Ok(Ok(None));
             }
         }
-        let mut columns = plan(k, b, &picked, size, square_runs)?;
+        let columns = plan(k, b, &picked, size, square_runs, round_walls)?;
+        if round_walls && !columns.iter().any(WallColumn::round) {
+            return Ok(Ok(None));
+        }
         // walls on a sphere: a round's only, and not where there was no room on a flat face. Not
         // in the last answer either: the call before it tried them
         let spheres = if kind == Blend::Round && !no_room && !square_runs {
@@ -542,24 +547,29 @@ pub(super) fn blend_into_walls(
         // a blend refused for no room on its face is built here only where a planned wall
         // leaves none at any size: one leaning over that face (T-7242), or one whose foot is
         // left open, ending on the picked edge where the face narrows to a point (SolidCraft
-        // #18424). A refusal beside walls square to the face on closed loops, or beside round
-        // ones along it, stands: those columns are left out first, as their cylinder's axis
-        // reads as a slope that leans
-        let round = |c: &WallColumn| {
-            let mut pieces = c.half_spaces.iter().flat_map(|h| &h.pieces);
-            pieces.any(|p| matches!(p, WallPiece::Arc { .. }))
-        };
-        if no_room {
-            columns.retain(|c| !round(c));
-            if !columns.iter().any(WallColumn::leaves_no_room) {
-                return Ok(Ok(None));
-            }
+        // #18424). A refusal beside walls square to the face on closed loops stands
+        if no_room && !columns.iter().any(WallColumn::leaves_no_room) {
+            return Ok(Ok(None));
         }
         // (SolidCraft #18424) the order: the picked edges of the planned faces first, on
         // the part without the walls (each set that meets in corners a blend of its own),
         // and, where a wall's foot is left open, every other picked edge next, on what
         // those left. `None` where no order builds them all
         let order = turns(b, &picked, &columns)?;
+        // material given back in a round wall's column must not undo a blend made before it
+        if let Some(order) = &order {
+            let first: Vec<EdgeId> = order
+                .first
+                .iter()
+                .flatten()
+                .filter_map(|&i| picked.get(i).copied())
+                .collect();
+            for column in columns.iter().filter(|c| c.round()) {
+                if column.holds_above(k, b, &first, size)? {
+                    return Ok(Ok(None));
+                }
+            }
+        }
         let mut mids = Vec::with_capacity(picked.len());
         for &e in &picked {
             match edge_point(k, b, e)? {
@@ -785,7 +795,7 @@ pub(super) fn separate_square_runs(
         if run.iter().all(|&r| r == 0) {
             return Ok(Ok(None));
         }
-        let square = plan(k, b, &picked, size, true)?
+        let square = plan(k, b, &picked, size, true, false)?
             .iter()
             .any(|c| !c.half_spaces.is_empty() && !c.leans());
         Ok(Ok::<_, Error>(square.then_some(run)))
