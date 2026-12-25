@@ -473,18 +473,6 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                     }
                     thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok())
                 }
-                // A shell whose record could not be read back (a face of its hollow is a sliver no
-                // wall can be stored on, #39525): the reason names a face of that record, which
-                // tells nobody what to change.
-                None if !crate::smlib_boolean::stopped(&first) && !crate::validation::is_result_only_check_refusal(&first) => {
-                    if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
-                        crate::rigor::worded_by_rigor();
-                    }
-                    if crate::rigor::certified_retry_follows() {
-                        return Err(crate::failure::remember(first, code));
-                    }
-                    thinner_shell_hint(thickness, &SmError::NotSolid, first, |t| attempt(t).is_ok())
-                }
                 _ => first,
             };
             return Err(crate::failure::remember(error, code));
