@@ -1542,6 +1542,30 @@ fn a_parts_list_over_views_is_listed_and_one_touching_a_view_is_not() {
     assert_eq!(whys(&reply, "overlapping_views"), [("table".to_string(), over.as_str().unwrap().to_string(), why)], "{reply}");
 }
 
+/// The issue's case (#34905): a shaded isometric view with its edges, a note across the plate's long front
+/// edges and a parts list across its back right edge: both are listed. An "A" on the shaded top face, touching no
+/// line, isn't. Shaded without its edges the view is a picture alone, whose rectangle holds blank paper
+/// too, so nothing on it is listed.
+#[test]
+fn a_note_and_a_parts_list_over_a_shaded_views_edges_are_listed() {
+    let (mut s, _) = plate();
+    run(&mut s, "drawing.create", json!({"omit_first_sheet_title_block": true}));
+    let iso = json!({"sheet": "Sheet 1", "view": "iso", "position_mm": [250, 180], "scale": "1:1", "visual_style": "shaded_visible"});
+    let view = run(&mut s, "drawing.view.base", iso)["view"].clone();
+    let add = |s: &mut Session, at: [i32; 2], content: &str| {
+        run(s, "drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": at, "content": content}))["note"].clone()
+    };
+    let note = add(&mut s, [195, 180], "General notes");
+    add(&mut s, [236, 188], "A");
+    let set = json!({"place": {"at": [240, 190]}});
+    let table = run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list", "set": set}))["table"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "overlapping_views"), [named("note", &note), named("table", &table)], "{reply}");
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"visual_style": "shaded"}}));
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_views").is_empty(), "{reply}");
+}
+
 /// A check made on a copy beside the window hands back what it drew: the next one draws nothing,
 /// a changed view is the only one drawn again, and a new dimension draws none. The counts are of
 /// views drawn on this thread; the copy's answer is the session's own.
