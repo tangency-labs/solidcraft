@@ -652,7 +652,7 @@ fn assert_numbers(s: &mut Session, want: &[f64]) {
 #[test]
 fn kept_measurements_follow_an_edit_and_are_saved_with_the_design_but_not_their_numbers() {
     let mut s = plate_pin_and_stop();
-    assert!(!String::from_utf8_lossy(&solidcraft_io::write_design(&s.doc).unwrap()).contains("measurements"), "none kept, nothing written");
+    assert!(serde_json::to_value(&*s.doc).unwrap().get("measurements").is_none(), "none kept, nothing written");
     keep_the_three(&mut s);
     assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
     let rows = kept(&mut s);
@@ -805,7 +805,7 @@ fn a_kept_measurement_stays_with_its_placement_of_a_component() {
     // The part made longer in its own component: both placements' sides move with it.
     let far_side = side(&near, 32.0);
     run(&mut s, "measurement.add", json!({"name": "Part length", "value": "distance", "items": [side(&near, 22.0), far_side]}));
-    run(&mut s, "timeline.edit", json!({"feature": "Cube", "set": {"size.x": "12"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Cube", "set": {"length": "12"}}));
     assert_numbers(&mut s, &[12.0, 47.0, 12.0]);
 
     run(&mut s, "selection.delete", json!({"occurrences": [second]}));
@@ -940,30 +940,47 @@ fn a_kept_measurement_from_a_newer_or_a_broken_file_is_listed_without_a_number()
     assert!(r["id"].as_u64().unwrap() > 1000 + count as u64 - 1, "{r}");
 }
 
-/// 1,000 measurements a design. The cost of 50 is only paid when the list is read: the times are
-/// printed (`--nocapture`), the counts asserted.
+/// Kept measurements cost an edit nothing: they are measured when the list is read, and then only
+/// those whose bodies changed or moved since. 50 of them, each at another place of the pin and the
+/// hole (`--nocapture` prints the times). A design keeps at most 1,000.
 #[test]
-fn fifty_kept_measurements_are_measured_only_when_the_list_is_read() {
+fn fifty_kept_measurements_are_measured_when_asked_and_only_what_changed() {
+    use super::super::measurements::MEASURED;
     let mut s = plate_pin_and_stop();
-    let edit = |s: &mut Session, r: &str| {
+    let measured = || MEASURED.with(std::cell::Cell::take);
+    let timed = |s: &mut Session, id: &str, p: Value| {
         let t = std::time::Instant::now();
-        run(s, "timeline.edit", json!({"feature": "Pin", "set": {"radius": r}}));
-        t.elapsed()
+        let r = run(s, id, p);
+        (t.elapsed(), r)
     };
+    let edit = |s: &mut Session, r: &str| timed(s, "timeline.edit", json!({"feature": "Pin", "set": {"radius": r}})).0;
     let without: Vec<_> = ["4.8", "4.7", "4.9"].iter().map(|r| edit(&mut s, r)).collect();
-    let pin = json!({"type": "face", "body": "Pin", "at": [24.9, 20.0, 5.0]});
-    let hole = json!({"type": "face", "body": "Plate", "at": [25.0, 20.0, 5.0]});
-    for _ in 0..50 {
-        run(&mut s, "measurement.add", json!({"value": "distance", "items": [pin, hole]}));
+    let on = |body: &str, r: f64, i: usize| {
+        let (sin, cos) = (i as f64 * std::f64::consts::TAU / 50.0).sin_cos();
+        json!({"type": "face", "body": body, "at": [20.0 + r * cos, 20.0 + r * sin, 5.0]})
+    };
+    for i in 0..50 {
+        run(&mut s, "measurement.add", json!({"value": "distance", "items": [on("Pin", 4.9, i), on("Plate", 5.0, i)]}));
     }
-    let with: Vec<_> = ["4.8", "4.7", "4.9"].iter().map(|r| edit(&mut s, r)).collect();
-    let t = std::time::Instant::now();
-    assert_numbers(&mut s, &[0.1; 50]);
-    println!("edit without {without:?}, with 50 kept {with:?}; reading the list of 50 {:?}", t.elapsed());
+    assert_eq!(measured(), 50);
+
+    let with: Vec<_> = ["4.7", "4.8"].iter().map(|r| edit(&mut s, r)).collect();
+    assert_eq!(measured(), 0, "an edit measures nothing");
+    let (all, list) = timed(&mut s, "measurement.list", json!({}));
+    assert_eq!(measured(), 50);
+    let rows = list["measurements"].as_array().unwrap();
+    assert!(rows.len() == 50 && rows.iter().all(|m| (m["mm"].as_f64().unwrap() - 0.2).abs() < 1e-6), "{list}");
+    let (again, same) = timed(&mut s, "measurement.list", json!({}));
+    assert_eq!((measured(), &same), (0, &list), "nothing changed");
+    // The stop is none of theirs.
+    run(&mut s, "timeline.edit", json!({"feature": "Stop", "set": {"length": "12"}}));
+    let (_, same) = timed(&mut s, "measurement.list", json!({}));
+    assert_eq!((measured(), &same), (0, &list), "another body changed");
+    println!("edit without {without:?}, with 50 kept {with:?}; list of 50 {all:?}, again {again:?}");
 
     let one = s.doc.measurements[0].clone();
     s.doc_mut().measurements = vec![one; 1000];
-    let e = refusal(&mut s, "measurement.add", json!({"value": "distance", "items": [pin, hole]}));
+    let e = refusal(&mut s, "measurement.add", json!({"value": "distance", "items": [on("Pin", 4.8, 0), on("Plate", 5.0, 0)]}));
     assert!(e.contains("at most 1000"), "{e}");
 }
 

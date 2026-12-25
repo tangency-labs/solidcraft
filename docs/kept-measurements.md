@@ -59,7 +59,7 @@ They are looked up in the body's own component, then measured in the placement t
 
 `measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (in the body's own coordinates), the active configuration and the placement. At most 1,000 a design.
 
-Nothing is measured while the design is edited, only when `measurement.list` is called.
+Nothing is measured while the design is edited, only when `measurement.list` is called, and then only what has changed or moved since the last call. A volume and a number read off the display mesh are measured each time.
 
 ## Tests
 

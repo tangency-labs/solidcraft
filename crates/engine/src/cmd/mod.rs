@@ -362,7 +362,7 @@ mod materials;
 mod measure_exact;
 pub(crate) mod measure_sel;
 mod measure_shape;
-mod measurements;
+pub(crate) mod measurements;
 mod mesh;
 pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;

@@ -6,7 +6,8 @@
 //! geometry. It looks in the bodies as their own components have them, so a moved component keeps
 //! its measurements, and then takes the placement it was picked in, so two placements of one
 //! component stay two things. The numbers are `inspect.measure`'s. Nothing is measured until
-//! `measurement.list` asks, so the measurements cost an edit nothing.
+//! `measurement.list` asks, so the measurements cost an edit nothing, and it measures again only
+//! what changed or moved ([`MeasuredCache`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -211,7 +212,7 @@ fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<Measurement
     if let Some((state, why)) = missing {
         (row.state, row.why) = (state, Some(why));
     } else {
-        match measure(s, scene, &kept.value, items.iter().filter_map(|i| i.pick.clone().ok()).collect()) {
+        match measure_changed(s, scene, kept, &items) {
             Ok(number) => {
                 let into = match number.measure {
                     Measure::Angle => &mut row.deg,
@@ -239,7 +240,71 @@ fn plain(e: &EngineError) -> String {
     }
 }
 
+/// Most numbers a [`MeasuredCache`] holds; it starts over when full.
+const MAX_CACHED: usize = 4 * MAX_MEASUREMENTS;
+
+/// Exact numbers measured before, by what was measured and its bodies' geometry where they stood
+/// ([`ModelBody::geometry_key`]): the same body at the same place gives the same number.
+#[derive(Default)]
+pub(crate) struct MeasuredCache(HashMap<MeasuredKey, Number>);
+
+impl MeasuredCache {
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct MeasuredKey {
+    value: String,
+    /// Each item's kind, lasting name, point picked (its bits) and body's geometry key.
+    items: Vec<(String, String, Option<[u64; 3]>, u64)>,
+}
+
+/// What `kept` found at `items` is remembered by (`None`: it is measured each time). A volume is,
+/// since a sheet's perforations are taken off it and are no part of its body.
+fn measured_key(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Option<MeasuredKey> {
+    if kept.value == "volume" {
+        return None;
+    }
+    let of = |(item, found): (&MeasuredItem, &Stand)| {
+        let geometry = scene.world.body(&found.row.body)?.geometry_key()?;
+        Some((item.kind.clone(), item.name.clone(), item.at.map(|p| p.map(f64::to_bits)), geometry))
+    };
+    Some(MeasuredKey { value: kept.value.clone(), items: kept.items.iter().zip(items).map(of).collect::<Option<_>>()? })
+}
+
+/// Measure `kept`, all of whose `items` were found, unless nothing it measures has changed or
+/// moved since it was measured last. A number read off the display mesh is never remembered: the
+/// mesh is not the body's geometry.
+fn measure_changed(s: &Session, scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Result<Number> {
+    let key = measured_key(scene, kept, items);
+    if let Some(key) = &key
+        && let Ok(cache) = s.measured_cache.lock()
+        && let Some(number) = cache.0.get(key)
+    {
+        return Ok(*number);
+    }
+    let number = measure(s, scene, &kept.value, items.iter().filter_map(|i| i.pick.clone().ok()).collect())?;
+    if let Some(key) = key.filter(|_| number.exact)
+        && let Ok(mut cache) = s.measured_cache.lock()
+    {
+        if cache.0.len() >= MAX_CACHED {
+            cache.0.clear();
+        }
+        cache.0.insert(key, number);
+    }
+    Ok(number)
+}
+
+/// How many numbers this thread measured, for the tests: those the cache gave are not among them.
+#[cfg(test)]
+thread_local! {
+    pub(super) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A number measured, whether it was read off the exact shape, and for a distance its two ends.
+#[derive(Clone, Copy)]
 struct Number {
     measure: Measure,
     value: f64,
@@ -252,6 +317,8 @@ fn measure(s: &Session, scene: &Scene, value: &str, picks: Vec<Value>) -> Result
     let cmd = "measurement.list";
     let measure: Measure =
         serde_json::from_value(Value::from(value)).map_err(|_| bad(cmd, format!("this version can't measure `{value}`: update SolidCraft")))?;
+    #[cfg(test)]
+    MEASURED.with(|c| c.set(c.get() + 1));
     let (out, on_mesh) = measure_items(s, &scene.world, &Value::Array(picks))?;
     let found = figure(measure, &out, on_mesh).filter(|n| n.value.is_finite());
     found.ok_or_else(|| {
