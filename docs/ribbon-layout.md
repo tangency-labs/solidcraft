@@ -116,7 +116,7 @@ Explicit command-id lists override the default placement mapping. Shared command
 | SURFACE / CREATE | SURFACE / CONVERT | `surface.thicken` |
 | SURFACE / CREATE | SURFACE / CREATE | `surface.boundary`, `surface.patch`, `surface.extrude`, `surface.revolve`, `surface.sweep`, `surface.loft`, `surface.offset`, `surface.midsurface`, `surface.ruled`, `surface.blend`, `surface.offset_curve`, `surface.tspline` |
 | SURFACE / INSPECT | INSPECT / SURFACE QUALITY | `inspect.continuity` |
-| SURFACE / MODIFY | SURFACE / EDIT | `surface.stitch`, `surface.extend`, `surface.trim`, `surface.untrim`, `surface.unstitch`, `surface.reverse_normal`, `surface.fair`, `surface.fillet`, `surface.chamfer`, `surface.match` |
+| SURFACE / MODIFY | SURFACE / EDIT | `surface.stitch`, `surface.extend`, `surface.trim`, `surface.untrim`, `surface.unstitch`, `surface.reverse_normal`, `surface.fair`, `surface.fillet`, `surface.chamfer`, `surface.match`, `surface.rebuild` |
 | WELDMENTS / CREATE | WELDMENTS / CREATE | `frame.member` |
 | WELDMENTS / MODIFY | WELDMENTS / MODIFY | `frame.trim` |
 

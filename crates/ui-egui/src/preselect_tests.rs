@@ -3948,6 +3948,44 @@ fn rebuild_surface_reopens_with_its_saved_values() {
     }
 }
 
+/// The distance a Rebuild Surface window shows is for the values it shows: a changed value takes
+/// it away at once, before the preview has even seen the change, and the new preview brings the
+/// new one. The preview's own report stays meanwhile, as other windows read it.
+#[test]
+fn rebuild_surface_hides_its_distance_until_the_preview_has_the_new_values() {
+    use crate::dialogs_surface::{Surf, rebuild_note};
+    fn set(h: &mut crate::scenario::Harness, spans: u32, within: &str) {
+        let Some(Kind::Surface(Surf::Rebuild { spans_u, tolerance, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+            panic!("expected the Rebuild Surface dialog")
+        };
+        *spans_u = spans;
+        *tolerance = within.into();
+    }
+    let before = "The surface moves by at most 0.0533 mm";
+    let after = "The surface moves by at most 0.675 mm";
+    let mut h = crate::scenario::Harness::new();
+    let (app, crest) = wavy_sheet();
+    *h.app = app;
+    let face = crate::dialogs::face_sel(&h.app.session, crest).unwrap();
+    start(&mut h.app, vec![face], "surface.rebuild");
+    set(&mut h, 8, "0.5 mm");
+    wait_feature_preview(&mut h);
+    assert!(h.widget(before).is_some(), "the built preview's distance is shown");
+
+    // As in the frame a value is typed: the window has it, the preview was polled before.
+    set(&mut h, 4, "1 mm");
+    assert!(!h.app.preview.busy && h.app.preview.report.is_some());
+    assert_eq!(rebuild_note(&h.app, h.app.dialog.as_ref().unwrap()), None);
+    // The next frame starts the new preview, whose result can only come in a later one.
+    h.frame();
+    assert!(h.app.preview.busy && h.app.preview.report.is_some());
+    assert!(h.widget(before).is_none(), "the old distance is hidden while the preview is working");
+
+    wait_feature_preview(&mut h);
+    assert!(h.widget(after).is_some(), "the new preview's distance is shown");
+    assert!(h.widget(before).is_none());
+}
+
 /// A Fair tolerance is a length: a bare value follows the design unit on OK, like Stitch's.
 #[test]
 fn fair_surface_tolerance_is_a_length_in_the_design_unit() {
