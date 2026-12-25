@@ -308,3 +308,27 @@ fn a_shared_effect_draws_by_its_name() {
         "shared effect `Housing`: draws the same random values as row 1 `Housing`: give it another `name`"
     );
 }
+
+/// The case of `factors_scale_and_turn_an_effect`, 0.008225 of variance, within five standard errors.
+#[test]
+fn a_drawn_effect_moves_each_part_by_its_factor() {
+    let trials = 100_000;
+    let mut study = gap(ZERO_TO_ONE);
+    study.variables =
+        vec![made("A", 30.0, 0.15, Process::default()), made("B", 20.0, 0.12, Process::default()), made("C", 10.0, 0.09, Process::default())];
+    let terms = [2.0, 1.0, -1.5].iter().enumerate().map(|(variable, &coefficient)| Term { variable, coefficient }).collect();
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+    study.shared_effects = vec![cause(0.02, &[(0, 1.5), (1, -2.0), (2, 0.5)])];
+    let sigma = simulate(&study, &Plan { trials, ..Plan::new(42) }, NEVER).unwrap().closing_dimensions[0].values.unwrap().sigma;
+    assert!((sigma / 0.008_225_f64.sqrt() - 1.0).abs() < 5.0 / (2.0 * trials as f64).sqrt(), "{sigma}");
+}
+
+/// Sizes of 29.7 to 30.3 that share all of their spread are the same in every attempt.
+#[test]
+fn parts_that_share_all_never_differ() {
+    let mut study = gap(Requirement { min: Some(0.0), max: None });
+    let limits = Limits { lower: 29.7 - 30.0, upper: 30.3 - 30.0 };
+    study.variables = vec![Variable::new("A", 30.0, limits), Variable::new("B", 30.0, limits)];
+    study.shared_effects = vec![cause(0.1, &[(0, 1.0), (1, 1.0)])];
+    assert_eq!(simulate(&study, &Plan::new(1), NEVER).unwrap().assembly.good, 10_000);
+}

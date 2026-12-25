@@ -88,6 +88,45 @@ fn all_shares_add_up_to_one() {
     }
 }
 
+/// Factors and coefficients other than 1. Seats of 0.05, 0.04 and 0.03 share 0.02 by 1.5, -2 and 0.5:
+/// 0.03, -0.04 and 0.01 of them. For `2 A + B - 1.5 C` the effect is `0.02 (3 - 2 - 0.75)` = 0.005 and the
+/// rest `4 0.0016 + 0 + 2.25 0.0008`: 0.008225. The covariances say the same: 0.013625 on their own,
+/// less 0.0048 (A B) and 0.0018 (A C), plus 0.0012 (B C).
+#[test]
+fn factors_scale_and_turn_an_effect() {
+    let mut study = seats(0.04, 1.0, vec![effect("Setup", 0.02, &[(0, 1.5), (1, -2.0), (2, 0.5)])]);
+    study.variables = vec![seat("A", 0.05), seat("B", 0.04), seat("C", 0.03)];
+    let terms = [2.0, 1.0, -1.5].iter().enumerate().map(|(variable, &coefficient)| Term { variable, coefficient }).collect();
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+    let spread = result(&study).spread.unwrap();
+    close(spread.sigma, 0.008_225_f64.sqrt());
+    close(spread.effect_shares[0].share, 0.000_025 / 0.008_225);
+    close(spread.shares[1].share, 0.0);
+}
+
+/// Limits given as sizes leave the rounding of the nominal size in the spread: 10.03 less 10 is not
+/// quite 0.03. An effect as large as the spread on paper still fits, and leaves nothing.
+#[test]
+fn the_rounding_of_a_size_is_no_spread() {
+    let sized =
+        |name: &str, nominal: f64, lower: f64, upper: f64| Variable::new(name, nominal, Limits { lower: lower - nominal, upper: upper - nominal });
+    let mut study = seats(0.01, -1.0, vec![clamping(0.01)]);
+    study.variables = vec![sized("A", 10.0, 9.97, 10.03), sized("B", 10.0, 9.97, 10.03)];
+    assert!(study.variables[0].spread().unwrap().unwrap().sigma < 0.01, "the case no longer tests rounding");
+    assert_eq!(result(&study).spread.unwrap().sigma, 0.0);
+
+    // Two sizes that share all of their 0.1 never differ, so none is below 0.
+    study.variables = vec![sized("A", 30.0, 29.7, 30.3), sized("B", 30.0, 29.7, 30.3)];
+    study.shared_effects = vec![clamping(0.1)];
+    study.closing_dimensions[0].requirement = Some(Requirement { min: Some(0.0), max: None });
+    let spread = result(&study).spread.unwrap();
+    assert_eq!((spread.sigma, spread.failures.unwrap().below), (0.0, 0.0));
+
+    // A millionth of a mm more is still too much.
+    study.shared_effects = vec![clamping(0.100_001)];
+    assert!(evaluate(&study).unwrap_err().to_string().contains("larger than its whole spread"));
+}
+
 #[test]
 fn the_worst_case_reads_no_shared_effect() {
     let alone = result(&seats(0.02, -1.0, vec![]));

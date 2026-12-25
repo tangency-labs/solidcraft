@@ -99,6 +99,9 @@ pub struct Spread {
     pub mean: f64,
     /// The standard deviation.
     pub sigma: f64,
+    /// How far `sigma` may be from the exact one. Taken from limits it carries the rounding of the
+    /// sizes: 10.03 less 10 is not quite 0.03.
+    pub sigma_rounding: f64,
     /// The smallest and the largest size made, when there are any.
     pub ends: Option<Range>,
     /// The process was assumed from the limits.
@@ -166,7 +169,15 @@ impl Variable {
         if !mean.is_finite() {
             return Err(ProcessRefusal::Overflow);
         }
-        Ok(Some(Spread { kind, mean, sigma, ends, from_limits: matches!(self.process, Process::FromLimits { .. }), outside_limits }))
+        let from_width = !matches!(self.process, Process::Normal { width: NormalWidth::StdDev(_), .. } | Process::Bounded { .. });
+        let sigma_rounding = if from_width && half > 0.0 {
+            // Each on its own, so that large sizes don't overflow.
+            let sizes: f64 = [self.nominal, self.limits.lower, self.limits.upper].iter().map(|v| f64::EPSILON * v.abs()).sum();
+            sigma * (sizes / half).min(1.0)
+        } else {
+            0.0
+        };
+        Ok(Some(Spread { kind, mean, sigma, sigma_rounding, ends, from_limits: matches!(self.process, Process::FromLimits { .. }), outside_limits }))
     }
 }
 
