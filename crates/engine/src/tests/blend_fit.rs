@@ -3745,3 +3745,72 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
+
+/// #35695: a two-cylinder body with a straight tangent seam cut obliquely by a notch whose inner
+/// corner is rounded `0.5 mm`, then rounding the resulting lip tangent chain through `solid.fillet`
+/// at `0.25 mm` and `0.5 mm`. Exercises both the kernel's straight-tangent-seam rollover and the
+/// adapter's post-fillet `closed` / `crossed_faces` check.
+#[test]
+fn oblique_notch_lip_chain_rounds_across_tangent_seams_in_engine() {
+    let (r_lo, r_hi, tilt_deg, u_floor, r_notch) = (20.0_f64, 18.0_f64, 2.0_f64, 0.05_f64, 0.5_f64);
+    let a_lo = (5.0 / r_lo).min(0.4);
+    let a_hi = (5.0 / r_hi).min(0.5 * PI);
+    let lo_end = [r_lo * (1.0 - a_lo.det_cos()), 8.0 - r_lo * a_lo.det_sin()];
+    let hi_end = [r_hi * (1.0 - a_hi.det_cos()), 8.0 + r_hi * a_hi.det_sin()];
+    let seam_pt = [0.0_f64, 8.0];
+    let tilt = tilt_deg.to_radians();
+    let (st, ct) = (tilt.det_sin(), tilt.det_cos());
+
+    let build_part = || {
+        let mut s = Session::default();
+        // Extrude the two-arc profile along -Y from y = -4 to y = -12 (same geometry as the
+        // solidcore-ops oblique_notch_on_body_round test, shifted in Y).
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -4, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [r_lo, 8.0], "start": seam_pt, "end": lo_end}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [r_hi, 8.0], "start": hi_end, "end": seam_pt}));
+        run(&mut s, "sketch.line", json!({"points": [hi_end, [20.0, hi_end[1]], [20.0, lo_end[1]], lo_end]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 8.0, "operation": "new", "direction": "negative", "body_name": "Main"}));
+
+        // Cut the oblique notch at `tilt_deg` across the straight tangent seam.
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [-st, 0, ct], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [u_floor, -1.5], "p1": [12.0, 6.0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        // Extrude along both sides of the sketch plane (normal = x × y = (-ct, 0, -st)) to cut
+        // cleanly across the front wall.
+        run(&mut s, "solid.extrude", json!({"distance": 24.0, "operation": "cut", "direction": "symmetric"}));
+
+        // Round the inner notch corner at `r_notch = 0.5 mm`, creating a tangent seam on the
+        // notch's planar faces.
+        let p_inner = [-u_floor * st + 10.0 * ct, -1.5, 8.0 + u_floor * ct + 10.0 * st];
+        run(&mut s, "solid.fillet", json!({"edges": [p_inner], "radius": r_notch, "tangent_chain": false}));
+        s
+    };
+
+    let mid_hi = 0.5 * a_hi;
+    let lip_pick = [r_hi * (1.0 - mid_hi.det_cos()), -1.5, 8.0 + r_hi * mid_hi.det_sin()];
+    let mut prev_vol = f64::INFINITY;
+    for r in [0.25_f64, 0.5_f64] {
+        let mut s = build_part();
+        let v0 = volume(&mut s);
+        let faces0 = s.model.state().bodies[0].body.face_count();
+        run(&mut s, "solid.fillet", json!({"edges": [lip_pick], "radius": r, "tangent_chain": true}));
+        let v1 = volume(&mut s);
+        let faces1 = s.model.state().bodies[0].body.face_count();
+        // The 3-edge lip chain rolls across the straight tangent seam between the two cylinders
+        // and splits into 4 round faces (faces1 == faces0 + 4).
+        assert_eq!(faces1, faces0 + 4, "r={r}: expected 4 round faces across the split tangent seam, got {} -> {}", faces0, faces1);
+        assert!(v1 < v0 && v1 < prev_vol, "r={r}: expected monotonic volume reduction, v0={v0} v1={v1} prev={prev_vol}");
+        // Rough geometric lower/upper bound on removed material along the ~9 mm lip chain:
+        // cross-section (1 - pi/4) r^2 ≈ 0.2146 r^2 over length L ∈ [6, 14] mm.
+        let removed = v0 - v1;
+        let section = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+        assert!(removed > 6.0 * section && removed < 14.0 * section, "r={r}: removed={removed}, section={section}");
+        for body in &s.model.state().bodies {
+            assert!(body.body.validity().is_empty(), "r={r}: {:?}", body.body.validity());
+            assert_eq!(body.body.crossed_face_loops().unwrap(), 0, "r={r}: crossed face loops");
+            assert_eq!(body.body.unmeshed_faces(), 0, "r={r}: unmeshed faces");
+        }
+        prev_vol = v1;
+    }
+}

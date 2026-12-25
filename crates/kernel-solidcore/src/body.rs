@@ -4184,17 +4184,62 @@ impl Body {
                 let d = p - o;
                 (d.dot(u), d.dot(v))
             };
+            // A segment of one edge use on this face, with the start/end vertex stubs that have
+            // not yet left their vertex's tolerance ball: in a tolerant B-rep, two edges meeting
+            // at a shared vertex `v` (such as a fillet rail meeting a tangent seam) may have curve
+            // ends up to `v.tolerance` from `v`, so their unclamped start/end segments can cross
+            // inside `v`'s tolerance ball without the face boundary crossing itself.
+            struct BoundarySeg {
+                a: (f64, f64),
+                b: (f64, f64),
+                stubs: [Option<(u32, usize, bool)>; 2],
+            }
+            let vertex_disk = |vi: u32| -> Result<((f64, f64), f64)> {
+                let end = self.record.vertices.get(vi as usize).ok_or_else(|| KernelError::Invalid("vertex reference".into()))?;
+                let r = if end.tolerance.is_finite() && end.tolerance > 0.0 { end.tolerance } else { 0.0 };
+                Ok((flat(v3(end.point)), r))
+            };
+            let in_disk = |p: (f64, f64), c: (f64, f64), r: f64| {
+                if !(r > 0.0) {
+                    return false;
+                }
+                let (dx, dy) = (p.0 - c.0, p.1 - c.1);
+                dx.abs() <= r && dy.abs() <= r && (dx * dx + dy * dy).sqrt() <= r
+            };
             // The face's boundary segments, in its plane: each edge followed at its own chord
             // ([`edge_chord`]) over `fine`, or, where that is more than the cap, at the body's
             // chord. A face too large for either counts as crossed (below).
-            let segments = |fine: f64| -> Result<Option<Vec<((f64, f64), (f64, f64))>>> {
+            let segments = |fine: f64| -> Result<Option<Vec<BoundarySeg>>> {
                 let mut segs = Vec::new();
+                let mut use_id = 0usize;
                 for l in &f.loops {
                     let Loop::Edges { edges } = l else { continue };
                     for use_ in edges {
                         let e = self.record.edges.get(use_.edge as usize).ok_or_else(|| KernelError::Invalid("edge reference".into()))?;
                         let pts = edge_points(e, if fine > 0.0 { edge_chord(e, chord) / fine } else { chord })?;
-                        segs.extend(pts.windows(2).filter_map(|q| Some((flat(*q.first()?), flat(*q.get(1)?)))));
+                        let uv: Vec<(f64, f64)> = pts.into_iter().map(flat).collect();
+                        let n_seg = uv.len().saturating_sub(1);
+                        let (v0_id, v1_id) = (e.vertices[0], e.vertices[1]);
+                        let (pv0, rv0) = vertex_disk(v0_id)?;
+                        let (pv1, rv1) = vertex_disk(v1_id)?;
+                        // Initial stub leaving `v0`: every sample from the start up to the first
+                        // segment that exits `v0`'s tolerance disk. Once the edge leaves the disk,
+                        // later segments are not tagged even if the edge loops back near `v0`.
+                        let mut start_end = 0usize;
+                        while start_end < n_seg && uv.get(start_end).is_some_and(|&p| in_disk(p, pv0, rv0)) {
+                            start_end += 1;
+                        }
+                        // Final stub entering `v1`, symmetrically from the end.
+                        let mut end_start = n_seg;
+                        while end_start > 0 && uv.get(end_start).is_some_and(|&p| in_disk(p, pv1, rv1)) {
+                            end_start -= 1;
+                        }
+                        for (k, q) in uv.windows(2).enumerate() {
+                            let (Some(&a), Some(&b)) = (q.first(), q.get(1)) else { continue };
+                            let stubs = [(k < start_end).then_some((v0_id, use_id, false)), (k >= end_start).then_some((v1_id, use_id, true))];
+                            segs.push(BoundarySeg { a, b, stubs });
+                        }
+                        use_id += 1;
                         if segs.len() > max_segments {
                             return Ok(None);
                         }
@@ -4208,30 +4253,52 @@ impl Body {
                 let len = (dx * dx + dy * dy).sqrt();
                 if len <= tol { 0.0 } else { (dx * (p.1 - a.1) - dy * (p.0 - a.0)) / len }
             };
-            let cross = |s: &((f64, f64), (f64, f64)), t: &((f64, f64), (f64, f64))| {
-                let (d1, d2) = (side(s.0, s.1, t.0), side(s.0, s.1, t.1));
-                let (d3, d4) = (side(t.0, t.1, s.0), side(t.0, t.1, s.1));
-                ((d1 > tol && d2 < -tol) || (d1 < -tol && d2 > tol)) && ((d3 > tol && d4 < -tol) || (d3 < -tol && d4 > tol))
+            let cross = |s: &BoundarySeg, t: &BoundarySeg| -> Option<(f64, f64)> {
+                let (d1, d2) = (side(s.a, s.b, t.a), side(s.a, s.b, t.b));
+                let (d3, d4) = (side(t.a, t.b, s.a), side(t.a, t.b, s.b));
+                if ((d1 > tol && d2 < -tol) || (d1 < -tol && d2 > tol)) && ((d3 > tol && d4 < -tol) || (d3 < -tol && d4 > tol)) {
+                    let frac = d1 / (d1 - d2);
+                    Some((t.a.0 + frac * (t.b.0 - t.a.0), t.a.1 + frac * (t.b.1 - t.a.1)))
+                } else {
+                    None
+                }
+            };
+            let at_shared_vertex = |s: &BoundarySeg, t: &BoundarySeg, x: (f64, f64)| -> Result<bool> {
+                for (v, u_s, end_s) in s.stubs.into_iter().flatten() {
+                    for (w, u_t, end_t) in t.stubs.into_iter().flatten() {
+                        if v == w && (u_s, end_s) != (u_t, end_t) {
+                            let (pv, rv) = vertex_disk(v)?;
+                            if in_disk(x, pv, rv) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                Ok(false)
             };
             // Two segments cross only where their spans in u and in v overlap: sweep them in
             // order of their lowest u, keeping those still open there.
-            let span = |s: &((f64, f64), (f64, f64))| (s.0.0.min(s.1.0), s.0.0.max(s.1.0), s.0.1.min(s.1.1), s.0.1.max(s.1.1));
-            let crosses = |all: &[((f64, f64), (f64, f64))]| {
-                let mut order: Vec<&((f64, f64), (f64, f64))> = all.iter().collect();
+            let span = |s: &BoundarySeg| (s.a.0.min(s.b.0), s.a.0.max(s.b.0), s.a.1.min(s.b.1), s.a.1.max(s.b.1));
+            let crosses = |all: &[BoundarySeg]| -> Result<bool> {
+                let mut order: Vec<&BoundarySeg> = all.iter().collect();
                 order.sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
-                let mut open: Vec<&((f64, f64), (f64, f64))> = Vec::new();
+                let mut open: Vec<&BoundarySeg> = Vec::new();
                 for s in order {
                     let (u0, _, v0, v1) = span(s);
                     open.retain(|t| span(t).1 >= u0 - tol);
                     for t in &open {
                         let (_, _, w0, w1) = span(t);
-                        if w0 <= v1 + tol && v0 <= w1 + tol && cross(s, t) {
-                            return true;
+                        if w0 <= v1 + tol
+                            && v0 <= w1 + tol
+                            && let Some(hit) = cross(s, t)
+                            && !at_shared_vertex(s, t, hit)?
+                        {
+                            return Ok(true);
                         }
                     }
                     open.push(s);
                 }
-                false
+                Ok(false)
             };
             let Some(all) = (match segments(1.0)? {
                 Some(s) => Some(s),
@@ -4257,7 +4324,7 @@ impl Body {
                 crossed.push(sum * (1.0 / k.max(1) as f64));
                 continue;
             };
-            if !crosses(&all) {
+            if !crosses(&all)? {
                 continue;
             }
             // Polylines a chord off their curves can cross where the curves are less than two
@@ -4270,7 +4337,7 @@ impl Body {
             while chord / fine > tol {
                 fine *= 8.0;
                 match segments(fine)? {
-                    Some(closer) if !crosses(&closer) => {
+                    Some(closer) if !crosses(&closer)? => {
                         bad = false;
                         break;
                     }
@@ -4280,7 +4347,7 @@ impl Body {
             }
             if bad {
                 let k = all.len().max(1) as f64;
-                let (su, sv) = all.iter().fold((0.0, 0.0), |acc, s| (acc.0 + s.0.0, acc.1 + s.0.1));
+                let (su, sv) = all.iter().fold((0.0, 0.0), |acc, s| (acc.0 + s.a.0, acc.1 + s.a.1));
                 crossed.push(o + u * (su / k) + v * (sv / k));
             }
         }
