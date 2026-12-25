@@ -17,7 +17,7 @@ fn gap(requirement: Requirement) -> Study {
         variables: vec![made("Housing", 30.0, 0.3, normal), made("Insert", 29.6, 0.4, normal)],
         closing_dimensions: vec![ClosingDimension {
             name: "Gap".into(),
-            equation: Equation::Linear(Linear { terms }),
+            equation: Equation::Linear(Linear { terms, constant: 0.0 }),
             requirement: Some(requirement),
         }],
     }
@@ -119,19 +119,19 @@ fn a_draw_belongs_to_its_variable() {
     moved.variables.swap(0, 1);
     moved.variables.insert(0, made("Lid", 2.0, 0.1, Process::default()));
     let terms = vec![Term { variable: 2, coefficient: 1.0 }, Term { variable: 1, coefficient: -1.0 }];
-    moved.closing_dimensions[0].equation = Equation::Linear(Linear { terms });
+    moved.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
     assert_eq!(of(&moved), first);
     let mut renamed = study.clone();
     renamed.variables[1].name = "Plug".into();
     assert_ne!(of(&renamed), first);
-    renamed.variables[1].draw_number = Some(study.variables[1].draw_column());
+    renamed.variables[1].draw_number = Some(draw_number("Insert"));
     assert_eq!(of(&renamed), first);
 
     // Two variables with the same draws would not be independent.
-    renamed.variables[1].draw_number = Some(renamed.variables[0].draw_column());
+    renamed.variables[1].draw_number = Some(draw_number("Housing"));
     assert_eq!(
         simulate(&renamed, &plan, NEVER).unwrap_err().to_string(),
-        "variables[1] (`Plug`): draws the same random values as variables[0]: give one of them another `draw_number`"
+        "row 2 `Plug`: draws the same random values as row 1: give one of them another `draw_number`"
     );
 }
 
@@ -174,6 +174,17 @@ fn reaching_a_limit_is_good() {
     assert_eq!(r.assembly.good, 10_000);
 }
 
+/// A fixed 11 less a part of exactly 10.
+#[test]
+fn a_fixed_length_counts_in_every_attempt() {
+    let mut study = gap(Requirement { min: Some(1.0), max: Some(1.0) });
+    study.variables[0] = Variable::new("Part", 10.0, Limits::default());
+    let terms = vec![Term { variable: 0, coefficient: -1.0 }];
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 11.0 });
+    let r = simulate(&study, &Plan::new(1), NEVER).unwrap();
+    assert_eq!((r.assembly.good, r.closing_dimensions[0].values.unwrap().mean), (10_000, 1.0));
+}
+
 /// Two bounded parts whose gap is -0.3 to 1.1 at worst never pass it, and come out over most of it.
 #[test]
 fn bounded_parts_never_pass_their_worst_case() {
@@ -202,17 +213,17 @@ fn a_refused_run_says_what_to_change() {
     unknown.variables.push(made("Lid", 2.0, 0.1, Process::LimitsOnly));
     assert!(simulate(&unknown, &plan, NEVER).is_ok());
     unknown.variables[1].process = Process::LimitsOnly;
-    assert_eq!(said(&unknown, plan), "variables[1] (`Insert`): only its limits are known, so no parts can be drawn: give it another `process`");
+    assert_eq!(said(&unknown, plan), "row 2 `Insert`: only its limits are known, so no parts can be drawn: give it another `process`");
 
     // 64 dimensions of 256 terms and two variables: 2e9 / (2 * 20 + 64 * 256).
     let mut large = study;
     let terms = vec![Term { variable: 0, coefficient: 1.0 }; 255].into_iter().chain([Term { variable: 1, coefficient: 1.0 }]).collect();
-    let dimension = ClosingDimension { name: String::new(), equation: Equation::Linear(Linear { terms }), requirement: None };
+    let dimension = ClosingDimension { name: String::new(), equation: Equation::Linear(Linear { terms, constant: 0.0 }), requirement: None };
     large.closing_dimensions = (0..64).map(|i| ClosingDimension { name: format!("Gap {i}"), ..dimension.clone() }).collect();
     assert_eq!(said(&large, Plan { trials: MAX_TRIALS, ..plan }), "`trials`: a study of this size takes at most 121773");
     // 8e6 values kept / 64.
     for dimension in &mut large.closing_dimensions {
-        dimension.equation = Equation::Linear(Linear { terms: vec![Term { variable: 0, coefficient: 1.0 }] });
+        dimension.equation = Equation::Linear(Linear { terms: vec![Term { variable: 0, coefficient: 1.0 }], constant: 0.0 });
     }
     assert_eq!(said(&large, Plan { trials: MAX_TRIALS, ..plan }), "`trials`: a study of this size takes at most 125000");
 }

@@ -3,21 +3,15 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::tolerance_study::{StudyClosingInput, StudyProcessInput, StudyProcessReport, StudyRequirement, StudyVariableInput};
+use super::tolerance_study::{StudyDefinition, StudyProcessReport, StudySides};
 
-/// `tolerance.study.simulate`: draws parts from their processes, builds the closing dimensions from
-/// them and counts how the attempts end. The same request gives the same reply.
+/// `tolerance.study.simulate`: draws parts from their processes, builds the measures from them and counts how the attempts end. The same request gives the same reply.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ToleranceSimulationParams {
-    /// 1 to 256 input dimensions. One that a closing dimension uses cannot have the
-    /// process `limits_only`: limits alone do not say how parts vary.
-    pub variables: Vec<StudyVariableInput>,
-    /// 1 to 64 dimensions to build in each attempt.
-    pub closing_dimensions: Vec<StudyClosingInput>,
-    /// The process of each variable without its own. Default: `from_limits`.
-    #[serde(default)]
-    pub default_process: Option<StudyProcessInput>,
+    /// The study to simulate, as `tolerance.study.evaluate` takes it. Nothing is saved. A variable that
+    /// a measure uses cannot have the process `limits_only`: limits alone do not say how parts vary.
+    pub definition: StudyDefinition,
     /// Attempts to build the assembly. Default: 10000. A very large study takes fewer than 500000;
     /// the refusal says how many.
     #[serde(default)]
@@ -64,7 +58,7 @@ pub struct SimulationCounts {
     pub one_sided: bool,
 }
 
-/// The values a closing dimension took, good or not, in mm.
+/// The values a measure took, good or not, in mm.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SimulationValues {
     /// Mean.
@@ -87,19 +81,20 @@ pub struct SimulationValues {
     pub p99: f64,
 }
 
-/// The attempts at one closing dimension.
+/// The attempts at one measure.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct SimulationClosingReport {
+pub struct SimulationMeasureReport {
+    /// Its id.
+    pub id: String,
     /// Its name.
     pub name: String,
-    /// The requirement it was checked against. Without one every built value is good.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requirement: Option<StudyRequirement>,
+    /// The limits it was checked against, in mm. With none every built value is good.
+    pub required: StudySides,
     /// How its attempts ended.
     pub counts: SimulationCounts,
-    /// Of `counts.outside`: below the requirement's `min`.
+    /// Of `counts.outside`: below the requirement's lower limit.
     pub below: u64,
-    /// Of `counts.outside`: above the requirement's `max`.
+    /// Of `counts.outside`: above the requirement's upper limit.
     pub above: u64,
     /// Absent when no attempt could be built.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +104,9 @@ pub struct SimulationClosingReport {
 /// `tolerance.study.simulate`'s reply. A cancelled run is refused and has none.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ToleranceSimulationReply {
+    /// The definition's name. Absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Attempts asked for.
     pub trials: u64,
     /// Attempts made. The same: a cancelled run has no reply.
@@ -119,14 +117,11 @@ pub struct ToleranceSimulationReply {
     pub generator: String,
     /// The confidence used.
     pub confidence: f64,
-    /// Whole assemblies: good when every closing dimension is. One that fails two counts once.
-    /// One that failed for certain counts as failed even if another of its dimensions is unsolved.
+    /// Whole assemblies: good when every measure is. One that fails two counts once.
+    /// One that failed for certain counts as failed even if another of its measures is unsolved.
     pub assembly: SimulationCounts,
-    /// The closing dimensions in the request's order.
-    pub closing_dimensions: Vec<SimulationClosingReport>,
-    /// The process used for each variable, in the request's order.
+    /// The measures in the definition's order.
+    pub measures: Vec<SimulationMeasureReport>,
+    /// The process used for each variable, in the definition's order.
     pub processes: Vec<StudyProcessReport>,
-    /// In the warn parameter-check mode: what the call's parameters got wrong.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_warnings: Vec<String>,
 }

@@ -1,7 +1,7 @@
 //! A repeatable simulation of a study: draws parts from their processes, builds every closing
 //! dimension from them and counts how the attempts end.
 //!
-//! A draw depends on the seed, the variable's [draw number](super::Variable::draw_column) and the attempt's
+//! A draw depends on the seed, the variable's [draw number](super::Variable::draw_number) and the attempt's
 //! number only. Splitting the attempts into other batches, reordering the variables or adding one
 //! changes no part that is drawn, so two cases can be compared on the same parts.
 
@@ -33,6 +33,12 @@ const MAX_VALUES: u64 = 8_000_000;
 /// Steps one draw takes.
 const DRAW_STEPS: u64 = 20;
 
+/// The draw number made from an id or a name (FNV-1a), so that a variable's place never matters.
+#[must_use]
+pub fn draw_number(id: &str) -> u32 {
+    id.bytes().fold(0x811C_9DC5, |hash: u32, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+}
+
 /// What to simulate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Plan {
@@ -62,12 +68,12 @@ pub enum SimulationRefusal {
     TooMuchWork { most: u64 },
     #[error("`confidence` must be at least 0.5 and at most 0.999999")]
     Confidence,
-    #[error("{}: draws the same random values as variables[{first}]: give one of them another `draw_number`", row("variables", *.index, .name))]
+    #[error("{}: draws the same random values as row {}: give one of them another `draw_number`", row(*.index, .name), .first + 1)]
     SharedDraws { index: usize, name: String, first: usize },
     /// It has no result, however far it got.
     #[error("cancelled")]
     Cancelled,
-    #[error("{}: only its limits are known, so no parts can be drawn: give it another `process`", row("variables", *.index, .name))]
+    #[error("{}: only its limits are known, so no parts can be drawn: give it another `process`", row(*.index, .name))]
     NoProcess { index: usize, name: String },
 }
 
@@ -173,7 +179,7 @@ fn drawn(study: &Study, closings: &[Closing]) -> Result<Vec<Drawn>, SimulationRe
         let name = || variable.name.clone();
         let refused = |why| StudyRefusal::Variable { index, name: name(), why: super::VariableRefusal::Process(why) };
         let spread = variable.spread().map_err(refused)?.ok_or_else(|| SimulationRefusal::NoProcess { index, name: name() })?;
-        let column = variable.draw_column();
+        let column = variable.draw_number.unwrap_or_else(|| draw_number(&variable.name));
         if let Some(first) = columns.insert(column, index) {
             return Err(SimulationRefusal::SharedDraws { index, name: name(), first });
         }
