@@ -6,7 +6,7 @@
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_feature_fabrication::overhang::{Settings, report_body};
-use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb3, prelude::*};
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, direction3, num, num_any, str_, vec3};

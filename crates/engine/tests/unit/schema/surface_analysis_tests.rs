@@ -78,7 +78,7 @@ fn zebra_light_line_takes_its_place_from_the_model_and_keeps_it() {
     // A box from the origin to (12, 16, 21), which is 29 across: its middle is (6, 8, 10.5).
     s.execute("solid.box", &json!({"length": 12, "width": 16, "height": 21})).unwrap();
     s.execute("solid.box", &json!({"length": 500, "width": 5, "height": 5, "operation": "new", "center": [900, 0, 0], "body_name": "Far"})).unwrap();
-    s.execute("browser.visibility", &json!({"bodies": ["Far"], "visible": false})).unwrap();
+    s.execute("browser.visibility", &json!({"items": ["Far"], "visible": false})).unwrap();
     let undo = s.undo.len();
     let (front, above) = ([6.0, -21.0, 10.5], [6.0, 8.0, 39.5]);
     for (light, direction, at) in [
