@@ -468,8 +468,14 @@ impl Build<'_> {
                 )
                 .map_err(|e| EngineError::Other(format!("{key}: {e}")))?;
                 placed.components += below.components;
-                if component == placed.component && below.rigid_group.is_some() {
-                    placed.rigid_group = below.rigid_group;
+                if let Some((group, _)) = below.rigid_group {
+                    if component == placed.component {
+                        placed.rigid_group = below.rigid_group;
+                    } else if assemblies.contains(slot) {
+                        // The import's group holds the parts the XML file places in this assembly: with
+                        // a second group in it, neither could be unlocked before the other.
+                        placed.rigid_group = Some(import::join_rigid_group(s, group, placed.component)?);
+                    }
                 }
                 features.push(id);
                 if keys.len() > 1 || assemblies.contains(slot) {

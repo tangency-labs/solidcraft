@@ -951,6 +951,15 @@ fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
     run(&mut s, "component.unlock", json!({"component": "top"}));
     assert!(groups(&s).is_empty());
 
+    // In an assembly below the top one they join the import's group too: it holds the block there, and
+    // `component.unlock` takes a group only when no other holds something in its component.
+    let sub = [("Sub", "sub.1", cartesian(NO_TURN, "100 0 0"))];
+    let (mut s, r) = import(&[("Top", "", &sub), ("Sub", "unused.stp", &placed), ("Block", "block.stp", &[])], "m1");
+    assert_eq!(shown_boxes(&s), boxes(&[&four(100.0)[..], &[[100.0, 0.0, 0.0, 105.0, 6.0, 7.0]]].concat()));
+    assert_eq!((groups(&s), &r["rigid_members"], &r["subcomponents"]), (vec![("top".into(), 6)], &json!(6), &json!(6)), "{r}");
+    run(&mut s, "component.unlock", json!({"component": "top"}));
+    assert!(groups(&s).is_empty());
+
     // Without the block's file there is nothing below that could be there twice.
     std::fs::remove_file(dir.join("block.stp")).unwrap();
     let (s, r) = import(&[("Top", "unused.stp", &placed), ("Block", "block.stp", &[])], "m0");

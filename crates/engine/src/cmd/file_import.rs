@@ -1282,6 +1282,14 @@ fn add_to_rigid_group(s: &mut Session, component: u64, members: Vec<u64>) -> Res
     Ok(held)
 }
 
+/// Let the rigid group of `component` hold what the rigid group `from` holds, which goes. Returns
+/// what [`add_to_rigid_group`] does.
+pub(super) fn join_rigid_group(s: &mut Session, from: u64, component: u64) -> Result<(u64, usize)> {
+    let groups = &mut s.doc_mut().assembly.rigid_groups;
+    let members = groups.iter().position(|g| g.id == from).map(|at| groups.remove(at).members).unwrap_or_default();
+    add_to_rigid_group(s, component, members)
+}
+
 impl Session {
     /// The component whose contents hold occurrence `occ` where it is: a rigid group holds the
     /// contents of a component it sits in, a rigid joint ties it to a placement of the component
