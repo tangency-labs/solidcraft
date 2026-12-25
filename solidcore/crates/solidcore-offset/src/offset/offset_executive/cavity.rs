@@ -233,6 +233,24 @@ pub(super) fn solid_where_hollow(
     fit: f64,
     cavity: &Brep,
 ) -> Result<Option<Point3>> {
+    solid_at(kernel, body, open, wall, fit, cavity, stepped_points)
+}
+
+/// [`solid_where_hollow`] with the points `points` gives, from a copy of the body, its walls and
+/// how far from the walls a point is to stand.
+///
+/// # Errors
+///
+/// Those of [`solid_where_hollow`] and of `points`.
+pub(super) fn solid_at(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    fit: f64,
+    cavity: &Brep,
+    points: impl FnOnce(&Kernel, &mut Brep, &[FaceId], f64) -> Result<Vec<Point3>>,
+) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
     let walls: Vec<FaceId> = bp1::faces(&body, None)?
         .into_iter()
@@ -245,7 +263,7 @@ pub(super) fn solid_where_hollow(
     if !(wall.is_finite() && wall > 0.0 && margin.is_finite()) {
         return Ok(None);
     }
-    let points = stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?;
+    let points = points(kernel, &mut body, &walls, wall + 2.0 * margin)?;
     let pairs = concave_pairs(kernel, &mut body, &walls)?;
     let points = clear_of_walls(
         kernel,

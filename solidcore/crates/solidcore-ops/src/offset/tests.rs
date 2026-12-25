@@ -1987,6 +1987,40 @@ fn a_hole_that_comes_back_out_past_a_side_that_is_still_there_keeps_its_wall() {
     shells_to(&b, &[open(&b)], 4.1, want, "the side past the hole's wall");
 }
 
+/// solidcraft#37123 beside another pocket: a 70 x 42.01 x 7.2 plate with a hole of radius 5.8 about
+/// (-2.52, -0.57) and two pockets, from (0, 0) to (13.124, 5.2) and from (-7.721, 2.996) to
+/// (5.965, 4.89). Inset by 0.94 the hole's wall comes back out past the second pocket's side, and
+/// between it, the first pocket's side x = -0.94 and the plate's y = 6.07 a sliver of cavity is
+/// left, 0.42 x 0.09. The inset loses it, 0.110 mm³ of the hollow. It is refused, and the part left
+/// as it was.
+#[test]
+fn a_hole_past_the_next_side_beside_a_lost_sliver_of_cavity_is_refused() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = make_box([-35.0, -35.0, 0.0], [70.0, 42.01, 7.2]).unwrap();
+    let b = cut(
+        plate,
+        make_cylinder([-2.52, -0.57, -1.0], 5.8, 9.2).unwrap(),
+    );
+    let b = cut(b, make_box([0.0, 0.0, -1.0], [13.124, 5.2, 9.2]).unwrap());
+    let b = cut(
+        b,
+        make_box([-7.721, 2.996, -1.0], [13.686, 1.894, 9.2]).unwrap(),
+    );
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 7.2).abs() < 1e-6 && (x.max.z - 7.2).abs() < 1e-6
+    });
+    let before = volume(&b);
+    let made = shell(&b, &order(&b), &[top], -0.94);
+    let said = format!("{made:?}");
+    assert!(said.contains("ComesApartAroundHole"), "{said}");
+    assert!(rel(volume(&b), before) < 1e-12, "changed");
+}
+
 /// solidcraft#37123 with a second wall that closes: a 60 x 60 x 12 plate with a hole of radius
 /// 7.84 about (-5.28, -0.33) and a slot, x -13.01 to -7.75 and y 3.03 to 7.48. Inset by 3.87 the
 /// hole's circle, of radius 11.71, comes back out past the slot's side y = 7.48 beside the wall

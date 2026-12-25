@@ -30,7 +30,9 @@
 //!
 //! **Where it declines** (the shell is then refused, as `eliminated_strip::rails` says): other
 //! ends, such as a blind pocket's; a prism that is not made; a cavity that is no solid once the
-//! prism is taken out; or one that still reaches into the grown hole. The last happens where
+//! prism is taken out; one that leaves solid what every correct shell hollows, beside the prism's
+//! round face (`cavity::solid_at`: a sliver between it and another wall, which the inset had lost);
+//! or one that still reaches into the grown hole. The last happens where
 //! another wall the hole runs into closes to nothing in the same inset, and it is read off the
 //! cavity itself: no end, quarter or middle of its edges may lie inside the grown hole between
 //! the prism's ends.
@@ -38,6 +40,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::cancel::privately;
+use super::cavity::solid_at;
 use super::clip::{face_hull, projection};
 use super::consumed::plane;
 use super::eliminated_strip::neighbour;
@@ -75,9 +78,33 @@ struct Grown {
     v: Vec3,
     height: f64,
     r: f64,
+    /// From the axis to the two sides of the prism's round face.
+    arc: [Vec3; 2],
 }
 
+/// How many places along the arc of a prism's round face [`Grown::beside`] gives points at.
+const ALONG_ARC: u32 = 64;
+
 impl Grown {
+    /// Points `off` outside the prism's round face, at [`ALONG_ARC`] places along its arc and a
+    /// quarter, half and three quarters of the way up.
+    fn beside(&self, off: f64) -> Vec<Point3> {
+        let [a, b] = self.arc;
+        let mut points = Vec::new();
+        for i in 0..ALONG_ARC {
+            let part = (f64::from(i) + 0.5) / f64::from(ALONG_ARC);
+            let to = a * (1.0 - part) + b * part;
+            let len = to.length();
+            if !(len > 0.0 && len.is_finite()) {
+                continue;
+            }
+            for up in [0.25, 0.5, 0.75] {
+                points.push(self.from + self.v * (up * self.height) + to * ((self.r + off) / len));
+            }
+        }
+        points
+    }
+
     /// Whether an end, a quarter or the middle of an edge of `cavity` lies deeper inside than
     /// twice the tolerance, between the ends or on one.
     ///
@@ -171,17 +198,18 @@ pub(super) fn pieces(
                 continue;
             };
             let ([x, y, v], [low, high]) = (past.axes, heights);
-            let grown = Grown {
-                from: past.origin + x * at[0] + y * at[1] + v * low,
-                v,
-                height: high - low,
-                r,
-            };
+            let from = past.origin + x * at[0] + y * at[1] + v * low;
             match privately(k, |k| prism(k, b, &past, heights)) {
-                Ok(Some(prism)) => out.push(Piece {
+                Ok(Some((prism, round))) => out.push(Piece {
                     wall: p,
+                    grown: Grown {
+                        from,
+                        v,
+                        height: high - low,
+                        r,
+                        arc: sides(&prism, round, from, v)?,
+                    },
                     prism,
-                    grown,
                 }),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Ok(None) | Err(_) => {}
@@ -256,8 +284,13 @@ fn heights(
 }
 
 /// The prism over the lens of `past` between the heights `low` and `high` (the module notes),
-/// its round face carrying the hole's tags; `None` where it is no solid.
-fn prism(k: &mut Kernel, b: &Brep, past: &PastSide, [low, high]: [f64; 2]) -> Result<Option<Brep>> {
+/// its round face carrying the hole's tags, and that face; `None` where it is no solid.
+fn prism(
+    k: &mut Kernel,
+    b: &Brep,
+    past: &PastSide,
+    [low, high]: [f64; 2],
+) -> Result<Option<(Brep, FaceId)>> {
     let [x, y, v] = past.axes;
     let place = |q: [f64; 2], h: f64| past.origin + x * q[0] + y * q[1] + v * h;
     let way = |n: [f64; 2]| x * n[0] + y * n[1];
@@ -334,7 +367,26 @@ fn prism(k: &mut Kernel, b: &Brep, past: &PastSide, [low, high]: [f64; 2]) -> Re
         EntityRef::Face(f),
         Attribute::long(ids::OFFSET_ROLE, ids::OFFSET_ROLE_COPY, Behavior::Copy),
     )?;
-    Ok(Some(made))
+    Ok(Some((made, f)))
+}
+
+/// From the axis through `from` along the unit `v` to the two sides of `prism`'s round face
+/// `round`: to one of its corners, and to the corner furthest from that one across the axis.
+fn sides(prism: &Brep, round: FaceId, from: Point3, v: Vec3) -> Result<[Vec3; 2]> {
+    let mut out = Vec::new();
+    for u in face4::vertices(prism, round, None, false, None)? {
+        let to = prism.vertex(u)?.point - from;
+        out.push(to - v * to.dot(v));
+    }
+    let first = out.first().copied().unwrap_or_default();
+    let far = out.into_iter().fold(first, |far, to| {
+        if (to - first).length() > (far - first).length() {
+            to
+        } else {
+            far
+        }
+    });
+    Ok([first, far])
 }
 
 /// A copy of `a` for another B-rep, one given by reference staying so.
@@ -351,8 +403,8 @@ fn carried(a: &Attribute) -> Attribute {
 }
 
 /// The private cavity of `source` (`open` kept) with `pieces` taken out of it, not yet
-/// registered with a caller ([`isolated::adopt`]); `None` where it is not made, `source` then
-/// as it came.
+/// registered with a caller ([`isolated::adopt`]), `d` the inset; `None` where it is not made,
+/// `source` then as it came.
 ///
 /// # Errors
 ///
@@ -365,9 +417,11 @@ pub(super) fn cavity(
     recharted_shell_triangles: bool,
     loop_gaps: LoopGaps,
     pieces: Vec<Piece>,
+    d: f64,
 ) -> Result<Option<Brep>> {
     let doing_boolean = k.context.doing_boolean();
     let made: Result<Option<Brep>> = (|| {
+        let part = source;
         let mut source = source.clone_standing_for_self_keeping_definitions()?;
         let walls: Vec<FaceId> = pieces.iter().map(|p| p.wall).collect();
         let mut cavity = isolated::private_cavity(
@@ -389,6 +443,18 @@ pub(super) fn cavity(
         cavity.refresh_cached_topology();
         for hole in holes {
             if hole.is_entered(k, &cavity)? {
+                return Ok(None);
+            }
+            let solid = solid_at(
+                k,
+                part,
+                open,
+                d,
+                part.tolerance(),
+                &cavity,
+                |_, _, _, step| Ok(hole.beside(step - d)),
+            )?;
+            if solid.is_some() {
                 return Ok(None);
             }
         }

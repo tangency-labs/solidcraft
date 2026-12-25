@@ -6625,6 +6625,7 @@ fn run_shell_offset_closing(
                 rim_triangles,
                 gaps,
                 past,
+                t,
             )? {
                 return super::isolated::adopt(cavity, notifications);
             }
