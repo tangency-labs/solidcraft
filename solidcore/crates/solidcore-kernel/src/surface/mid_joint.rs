@@ -2722,7 +2722,8 @@ mod tests {
         // A floor in z = 0 from x = 0 to 10, 10 wide about y = 0, with a half round end of radius 5
         // about (10, 0). A rib on y = 0 from x = 0 to 15 stands across it: a T all the way to the
         // round's end at x = 15, past the chord at x = 10. On y = 3 the round ends at
-        // x = 10 + sqrt(25 - 9) = 14, and so does the T.
+        // x = 10 + sqrt(25 - 9) = 14, and so does the T. On y = 4.99 the round meets the line at a
+        // slope of 1 in 16, at x = 10 + sqrt(25 - 24.9001) = 10.316069612585582.
         let k = kernel();
         let half = TAU / 2.0;
         let floor = [
@@ -2732,7 +2733,7 @@ mod tests {
             v(0.0, 5.0, 0.0),
         ];
         let end = [round(1, (10.0, 0.0), 5.0, -half / 2.0, half)];
-        for (y, to) in [(0.0, 15.0), (3.0, 14.0)] {
+        for (y, to) in [(0.0, 15.0), (3.0, 14.0), (4.99, 10.316_069_612_585_582)] {
             let rib = quad(
                 v(0.0, y, 0.0),
                 v(15.0, y, 0.0),

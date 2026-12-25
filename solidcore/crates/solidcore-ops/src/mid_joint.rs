@@ -916,7 +916,7 @@ mod tests {
     /// A clockwise circle of `r` about `c`: a hole.
     fn hole(c: Vec2, r: f64) -> solidcore_record::Loop2 {
         solidcore_record::Loop2 {
-            segs: vec![solidcore_record::Seg2::Arc {
+            segs: vec![Seg2::Arc {
                 center: c,
                 radius: r,
                 start: 0.0,
