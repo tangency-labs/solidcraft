@@ -65,7 +65,7 @@ fn type_in(h: &mut Harness, row: &str, text: &str) {
     h.frames(2);
 }
 
-fn shown(h: &Harness, row: &str) -> bool {
+fn shown(h: &mut Harness, row: &str) -> bool {
     h.at(&json!({"handle":format!("dialog:{row}")})).is_ok()
 }
 
@@ -117,10 +117,10 @@ fn length(h: &Harness, text: Option<&str>) -> Option<f64> {
 fn surface_extrude_two_sides_adds_a_second_distance_and_one_side_takes_it_off() {
     let mut h = walls(json!({"distance":"10 mm"}));
     open(&mut h);
-    assert!(!shown(&h, "Distance 2") && !shown(&h, "Reverse Direction") && shown(&h, "Taper Angle"));
+    assert!(!shown(&mut h, "Distance 2") && !shown(&mut h, "Reverse Direction") && shown(&mut h, "Taper Angle"));
     choose(&mut h, "Direction", "Two Sides");
     assert_eq!(direction(&h), TWO_SIDES);
-    assert!(shown(&h, "Distance 2") && shown(&h, "Reverse Direction") && !shown(&h, "Taper Angle"));
+    assert!(shown(&mut h, "Distance 2") && shown(&mut h, "Reverse Direction") && !shown(&mut h, "Taper Angle"));
     type_in(&mut h, "Distance 2", "4 mm");
     ok(&mut h);
     assert_eq!(length(&h, extent(&h).distance2.as_deref()), Some(4.0));
@@ -139,7 +139,7 @@ fn surface_extrude_two_sides_adds_a_second_distance_and_one_side_takes_it_off() 
     open(&mut h);
     assert_eq!(direction(&h), TWO_SIDES_REVERSED);
     choose(&mut h, "Direction", "One Side");
-    assert!(!shown(&h, "Distance 2") && !shown(&h, "Reverse Direction") && shown(&h, "Taper Angle"));
+    assert!(!shown(&mut h, "Distance 2") && !shown(&mut h, "Reverse Direction") && shown(&mut h, "Taper Angle"));
     ok(&mut h);
     assert_eq!(extent(&h).distance2, None);
     assert_heights(&h, 0.0, 10.0);
@@ -175,17 +175,65 @@ fn surface_extrude_opened_and_closed_keeps_every_saved_value() {
         (json!({"to":[5,5,20],"distance2":"4 mm"}), TWO_SIDES),
         (json!({"to":[5,5,20],"distance2":"4 mm","direction":"negative"}), TWO_SIDES_REVERSED),
         (json!({"to_next":true,"start_offset":"2 mm"}), 0),
+        (json!({"distance":"10 mm","distance2":"4 mm","direction":"symmetric"}), TWO_SIDES),
+        (json!({"to":[5,5,20],"distance2":"4 mm","direction":"symmetric"}), TWO_SIDES),
+        (json!({"distance":"10 mm","distance2":"4 mm","taper":"0 deg"}), TWO_SIDES),
+        (json!({"distance":"10 mm","direction":"symmetric","taper":"0 deg"}), 1),
+        (json!({"to":[5,5,20],"taper":"0 deg"}), 0),
+        (json!({"to_next":true,"taper":"0 deg"}), 0),
     ] {
         let mut h = walls(params.clone());
         let before = saved(&h);
         open(&mut h);
         assert_eq!(direction(&h), side, "{params}");
-        assert_eq!(shown(&h, "Distance 2"), params.get("distance2").is_some(), "{params}");
-        assert_eq!(shown(&h, "Offset"), params.get("start_offset").is_some(), "{params}: a start in use is open");
-        assert_eq!(shown(&h, "Corners"), params.get("taper").is_some() || params.get("corner").is_some(), "{params}");
+        assert_eq!(shown(&mut h, "Distance 2"), params.get("distance2").is_some(), "{params}");
+        assert_eq!(shown(&mut h, "Offset"), params.get("start_offset").is_some(), "{params}: a start in use is open");
+        assert_eq!(shown(&mut h, "Taper Angle up"), params.get("taper").is_some() || side == 0 && params.get("distance").is_some(), "{params}");
+        let leans = params.get("taper").is_some_and(|t| t != "0 deg");
+        assert_eq!(shown(&mut h, "Corners"), leans || params.get("corner").is_some(), "{params}");
         ok(&mut h);
         assert_eq!(saved(&h), before, "{params}");
     }
+}
+
+/// What a saved feature carries along does not hold the rows back: a symmetric one with a second
+/// distance takes the side chosen, and a zero taper beside a second distance can be cleared.
+#[test]
+fn surface_extrude_saved_symmetric_and_zero_taper_can_be_changed() {
+    let symmetric = json!({"distance":"10 mm","distance2":"4 mm","direction":"symmetric"});
+    for (side, saves) in [("One Side", Direction::Positive), ("Symmetric", Direction::Symmetric), ("Flipped", Direction::Negative)] {
+        let mut h = walls(symmetric.clone());
+        open(&mut h);
+        choose(&mut h, "Direction", side);
+        ok(&mut h);
+        assert_eq!((extent(&h).direction, extent(&h).distance2), (saves, None), "{side}");
+    }
+    let mut h = walls(symmetric);
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Reverse Direction"}})).unwrap();
+    h.frames(3);
+    ok(&mut h);
+    assert_eq!(extent(&h).direction, Direction::Negative);
+    assert_heights(&h, -10.0, 4.0);
+
+    // To Object saved as negative, then a distance with the sides swapped back.
+    let mut h = walls(json!({"to":[5,5,20],"distance2":"4 mm","direction":"negative"}));
+    open(&mut h);
+    choose(&mut h, "Extent Type", "Distance");
+    type_in(&mut h, "Distance", "10 mm");
+    h.step(&json!({"click":{"handle":"dialog:Reverse Direction"}})).unwrap();
+    h.frames(3);
+    ok(&mut h);
+    assert_eq!(extent(&h).direction, Direction::Positive);
+    assert_heights(&h, -4.0, 10.0);
+
+    let mut h = walls(json!({"distance":"10 mm","distance2":"4 mm","taper":"0 deg"}));
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    ok(&mut h);
+    assert_eq!(extent(&h).taper, None);
 }
 
 /// To Object takes a second side too: One Side and Two Sides, the second distance going away from
@@ -200,16 +248,16 @@ fn surface_extrude_to_object_shows_and_drops_its_second_side() {
     assert_heights(&h, -6.0, 20.0);
     open(&mut h);
     pick(&mut h, "Direction", "One Side");
-    assert!(!shown(&h, "Distance 2"));
+    assert!(!shown(&mut h, "Distance 2"));
     ok(&mut h);
     assert_eq!(extent(&h).distance2, None);
     assert_heights(&h, 0.0, 20.0);
     // To Next takes no second side.
     open(&mut h);
     pick(&mut h, "Direction", "Two Sides");
-    assert!(shown(&h, "Distance 2"));
+    assert!(shown(&mut h, "Distance 2"));
     choose(&mut h, "Extent Type", "To Next");
-    assert!(!shown(&h, "Distance 2"));
+    assert!(!shown(&mut h, "Distance 2"));
     ok(&mut h);
     assert_eq!(extent(&h).distance2, None);
     assert_heights(&h, 0.0, 20.0);
@@ -221,20 +269,21 @@ fn surface_extrude_to_object_shows_and_drops_its_second_side() {
 fn surface_extrude_starts_at_an_offset_and_goes_back_to_the_profile_plane() {
     let mut h = walls(json!({"distance":"10 mm"}));
     open(&mut h);
-    assert!(!shown(&h, "Start") && !shown(&h, "Offset"), "Advanced is folded while nothing in it is used");
+    assert!(!shown(&mut h, "Start") && !shown(&mut h, "Offset"), "Advanced is folded while nothing in it is used");
     h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
     h.frames(3);
-    assert!(shown(&h, "Start") && !shown(&h, "Offset"));
-    assert!(!shown(&h, "Start:From Object"));
-    choose(&mut h, "Start", "Offset");
+    assert!(shown(&mut h, "Start") && !shown(&mut h, "Offset"));
+    h.step(&json!({"click":{"handle":"dialog:Start"}})).unwrap();
+    assert!(shown(&mut h, "Start:Offset") && !shown(&mut h, "Start:From Object"));
+    pick(&mut h, "Start", "Offset");
     type_in(&mut h, "Offset", "3 mm");
     ok(&mut h);
     assert_eq!(length(&h, extent(&h).start_offset.as_deref()), Some(3.0));
     assert_heights(&h, 3.0, 13.0);
     open(&mut h);
-    assert!(shown(&h, "Offset"));
+    assert!(shown(&mut h, "Offset"));
     choose(&mut h, "Start", "Profile Plane");
-    assert!(!shown(&h, "Offset"));
+    assert!(!shown(&mut h, "Offset"));
     ok(&mut h);
     assert_eq!(extent(&h).start_offset, None);
     assert_heights(&h, 0.0, 10.0);
@@ -249,10 +298,10 @@ fn surface_extrude_starts_at_an_offset_and_goes_back_to_the_profile_plane() {
 fn surface_extrude_taper_corners_show_with_a_taper() {
     let mut h = walls(json!({"distance":"10 mm"}));
     open(&mut h);
-    assert!(!shown(&h, "Corners"), "no taper, no corners");
+    assert!(!shown(&mut h, "Corners"), "no taper, no corners");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
     h.frames(3);
-    assert!(shown(&h, "Corners"));
+    assert!(shown(&mut h, "Corners"));
     ok(&mut h);
     assert!(extent(&h).taper.is_some());
     assert_eq!(extent(&h).corner, None, "Automatic leaves the rule to the command");
@@ -264,7 +313,7 @@ fn surface_extrude_taper_corners_show_with_a_taper() {
 
     open(&mut h);
     h.step(&json!({"click":{"handle":"dialog:Corners"}})).unwrap();
-    assert!(!shown(&h, "Corners:Automatic") && shown(&h, "Corners:Round"));
+    assert!(!shown(&mut h, "Corners:Automatic") && shown(&mut h, "Corners:Round"));
     pick(&mut h, "Corners", "ui.continuity_tangent");
     ok(&mut h);
     assert_eq!(extent(&h).corner, Some(DraftCorner::Tangent));
@@ -277,7 +326,7 @@ fn surface_extrude_taper_corners_show_with_a_taper() {
     choose(&mut h, "Corners", "Round");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle down"}})).unwrap();
     h.frames(3);
-    assert!(!shown(&h, "Corners"));
+    assert!(!shown(&mut h, "Corners"));
     ok(&mut h);
     assert_eq!(extent(&h).corner, None);
 }
@@ -288,13 +337,13 @@ fn surface_extrude_taper_corners_show_with_a_taper() {
 fn surface_extrude_two_sides_has_a_second_arrow_from_the_start() {
     let mut h = walls(json!({"distance":"10 mm","distance2":"4 mm","start_offset":"3 mm"}));
     open(&mut h);
-    let near = |h: &Harness, handle: &str, z: f64| {
+    let near = |h: &mut Harness, handle: &str, z: f64| {
         let tip = h.at(&json!({"world":[5,5,z]})).unwrap();
         let at = h.at(&json!({"handle":handle})).unwrap_or_else(|_| panic!("{handle} is shown"));
         assert!((at[0] - tip[0]).abs() < 1.0 && (at[1] - tip[1]).abs() < 1.0, "{handle}: {at:?} expected {tip:?}");
     };
-    near(&h, "arrow", 13.0);
-    near(&h, "arrow2", -1.0);
+    near(&mut h, "arrow", 13.0);
+    near(&mut h, "arrow2", -1.0);
     ok(&mut h);
     assert_heights(&h, -1.0, 13.0);
 }
@@ -321,9 +370,9 @@ fn surface_extrude_second_distance_follows_the_designs_unit() {
 fn surface_revolve_two_sides_adds_a_second_angle() {
     let mut h = fan(json!({"angle":"60 deg"}));
     open(&mut h);
-    assert!(!shown(&h, "Angle 2"));
+    assert!(!shown(&mut h, "Angle 2"));
     pick(&mut h, "Direction", "Two Sides");
-    assert!(shown(&h, "Angle 2"));
+    assert!(shown(&mut h, "Angle 2"));
     type_in(&mut h, "Angle 2", "30 deg");
     ok(&mut h);
     assert_eq!(turn(&h), (Some("30 deg".into()), false));
@@ -331,11 +380,11 @@ fn surface_revolve_two_sides_adds_a_second_angle() {
         let mut h = fan(json!({"angle":"60 deg","angle2":"30 deg"}));
         open(&mut h);
         pick(&mut h, "Direction", side);
-        assert!(!shown(&h, "Angle 2"), "{side}");
+        assert!(!shown(&mut h, "Angle 2"), "{side}");
         ok(&mut h);
         assert_eq!(turn(&h), (None, symmetric), "{side}");
         open(&mut h);
-        assert!(!shown(&h, "Angle 2"), "{side} stays");
+        assert!(!shown(&mut h, "Angle 2"), "{side} stays");
         ok(&mut h);
         assert_eq!(turn(&h), (None, symmetric), "{side}");
     }
@@ -354,7 +403,7 @@ fn surface_revolve_opened_and_closed_keeps_every_saved_value() {
         let mut h = fan(params.clone());
         let before = saved(&h);
         open(&mut h);
-        assert_eq!(shown(&h, "Angle 2"), params.get("angle2").is_some(), "{params}");
+        assert_eq!(shown(&mut h, "Angle 2"), params.get("angle2").is_some(), "{params}");
         ok(&mut h);
         assert_eq!(saved(&h), before, "{params}");
     }

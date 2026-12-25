@@ -9541,8 +9541,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis, .. }),
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis: fresh, .. }),
         ) => *axis = fresh.clone(),
-        // The corner rule comes back; that it could not be taken off belonged to the edited feature.
-        (Kind::Surface(crate::dialogs_surface::Surf::Extrude { corner_saved, .. }), _) => *corner_saved = false,
+        // The corner rule and the taper come back; what the edited feature was saved with does not.
+        (Kind::Surface(crate::dialogs_surface::Surf::Extrude { corner_saved, taper_kept, .. }), _) => {
+            (*corner_saved, *taper_kept) = (false, false);
+        }
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;
         }

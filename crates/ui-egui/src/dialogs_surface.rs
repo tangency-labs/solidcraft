@@ -146,6 +146,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// `to_next`: the extent is To Next (each wall runs on until it meets a body).
             /// `taper`: the angle the walls lean by, as typed, sent while it is not zero or the
             /// feature has one (`taper_present`: an authored zero taper is still a parameter).
+            /// `taper_kept`: the edited feature has a zero one beside an extent that takes no other.
             /// `distance2`: Two Sides' second distance. `corner`: how the taper closes a sharp
             /// corner (none: the command chooses); `corner_saved`: the edited feature has a rule,
             /// which the command can change but not take off. `start`: how far from the sketch
@@ -159,6 +160,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 to_offset: String,
                 taper: String,
                 taper_present: bool,
+                taper_kept: bool,
                 corner: Option<DraftCorner>,
                 corner_saved: bool,
                 start: String,
@@ -748,6 +750,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             to_offset: String::new(),
             taper: "0 deg".into(),
             taper_present: false,
+            taper_kept: false,
             corner: None,
             corner_saved: false,
             start: crate::dialogs::length_default(&app.session, "5"),
@@ -929,6 +932,7 @@ pub(crate) fn rows(
             to_offset,
             taper,
             taper_present,
+            taper_kept,
             corner,
             corner_saved,
             start,
@@ -1000,27 +1004,27 @@ pub(crate) fn rows(
                         *direction = if reverse { TWO_SIDES_REVERSED } else { TWO_SIDES };
                     }
                 }
-                // A taper leans the walls of one side, as Extrude's does.
-                if extrude_tapers(*direction) {
-                    let before = taper.clone();
-                    enter |= render(
-                        host,
-                        [Field::step("taper", "Taper Angle", taper, "", "1 deg", &|value, delta| {
-                            crate::dialogs::angle_step(value, delta, 1.0, None)
-                        })],
-                    );
-                    if *taper != before {
-                        *taper_present = !taper.trim().is_empty();
-                    }
-                    if *corner_saved || taper_leans(taper) {
-                        // A saved rule can be changed, not taken off: Automatic is not offered.
-                        let offered: Vec<_> = TAPER_CORNERS.into_iter().filter(|(_, rule)| rule.is_some() || !*corner_saved).collect();
-                        let labels: Vec<_> = offered.iter().map(|(label, _)| *label).collect();
-                        let mut at = offered.iter().position(|(_, rule)| rule == corner).unwrap_or(0);
-                        render(host, [Field::choice("se_corner", "Corners", &mut at, &labels).with_help(tr!("ui.taper_corner_tip"))]);
-                        if let Some((_, rule)) = offered.get(at) {
-                            *corner = *rule;
-                        }
+            }
+            // A taper leans the walls of one side, as Extrude's does. A zero one the feature was
+            // saved with beside another extent shows there too.
+            let tapers = !*to_object && !*to_next && extrude_tapers(*direction);
+            if tapers || *taper_kept {
+                let before = taper.clone();
+                enter |= render(
+                    host,
+                    [Field::step("taper", "Taper Angle", taper, "", "1 deg", &|value, delta| crate::dialogs::angle_step(value, delta, 1.0, None))],
+                );
+                if *taper != before {
+                    *taper_present = !taper.trim().is_empty();
+                }
+                if *corner_saved || (tapers && taper_leans(taper)) {
+                    // A saved rule can be changed, not taken off: Automatic is not offered.
+                    let offered: Vec<_> = TAPER_CORNERS.into_iter().filter(|(_, rule)| rule.is_some() || !*corner_saved).collect();
+                    let labels: Vec<_> = offered.iter().map(|(label, _)| *label).collect();
+                    let mut at = offered.iter().position(|(_, rule)| rule == corner).unwrap_or(0);
+                    render(host, [Field::choice("se_corner", "Corners", &mut at, &labels).with_help(tr!("ui.taper_corner_tip"))]);
+                    if let Some((_, rule)) = offered.get(at) {
+                        *corner = *rule;
                     }
                 }
             }
@@ -1607,6 +1611,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             to_offset,
             taper,
             taper_present,
+            taper_kept,
             corner,
             corner_saved,
             start,
@@ -1627,16 +1632,21 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             } else {
                 p["distance"] = json!(distance);
-                p["direction"] = json!(EXTRUDE_SIDES.get(*direction).map_or("positive", |(_, d)| *d));
+                // A second distance wins over Symmetric: a feature saved with both keeps both.
+                let symmetric = *direction == TWO_SIDES && extra.get("direction").and_then(Value::as_str) == Some("symmetric");
+                let side = if symmetric { "symmetric" } else { EXTRUDE_SIDES.get(*direction).map_or("positive", |(_, d)| *d) };
+                p["direction"] = json!(side);
                 if two_sided(*direction) {
                     p["distance2"] = json!(distance2);
                 }
-                // As Extrude sends its taper: one the feature has, or one that is not zero (a
-                // text that is no angle goes too, so the command says so).
-                let tapered = app.session.doc.eval(taper, ValueKind::Angle).map(|v| v.abs() > 1e-12).unwrap_or(!taper.trim().is_empty());
-                if extrude_tapers(*direction) && (*taper_present || tapered) {
-                    p["taper"] = json!(taper);
-                }
+            }
+            // As Extrude sends its taper: one the feature has, or one that is not zero (a text that
+            // is no angle goes too, so the command says so). Where no taper goes, only the zero one
+            // the feature was saved with there.
+            let tapered = app.session.doc.eval(taper, ValueKind::Angle).map(|v| v.abs() > 1e-12).unwrap_or(!taper.trim().is_empty());
+            let tapers = !*to_object && !*to_next && extrude_tapers(*direction);
+            if (tapers && (*taper_present || tapered)) || (*taper_kept && *taper_present) {
+                p["taper"] = json!(taper);
             }
             // The rule goes with the taper; one the feature has stays with it either way.
             if let Some(rule) = corner
@@ -2492,6 +2502,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 to_offset: extent.to_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0 deg".into()),
                 taper_present: extent.taper.is_some(),
+                taper_kept: extent.taper.is_some() && (extent.to.is_some() || *to_next || !extrude_tapers(direction)),
                 corner: extent.corner,
                 corner_saved: extent.corner.is_some(),
                 start: length_or(extent.start_offset.as_deref(), "5"),
@@ -2515,8 +2526,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 extra.insert("convention".into(), json!(extent.convention));
             }
             // To Object goes toward its object whatever the direction, so the window sends none
-            // there; one saved with it stays. Distance's and To Next's own rows win over it.
-            if extent.to.is_some() && extent.direction != Direction::Positive {
+            // there; one saved with it stays. Distance's and To Next's own rows win over it, but
+            // that Two Sides stays Symmetric where it was saved so, which makes the same shape.
+            let beside_second = extent.direction == Direction::Symmetric && extent.distance2.is_some();
+            if beside_second || extent.to.is_some() && extent.direction != Direction::Positive {
                 extra.insert("direction".into(), json!(extent.direction));
             }
             // The command gives an edit that names neither the ones the feature has. The rows say
