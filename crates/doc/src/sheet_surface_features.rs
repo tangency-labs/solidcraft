@@ -53,7 +53,7 @@ fn trace_tail(region: &Region2, work: &mut crate::sheet::FlatWork) -> bool {
             .outer
             .segs
             .len()
-            .checked_add(2)
+            .checked_add(4)
             .and_then(|n| n.checked_mul(std::mem::size_of::<Option<[Option<solidcraft_feature_sheet_metal::CornerTailParent>; 3]>>()))
             .and_then(|n| n.checked_mul(3)),
     )
@@ -1141,17 +1141,34 @@ impl SurfaceSheet {
     fn joint_along(&self, i: usize, a: Vec2, b: Vec2, rips: bool) -> Option<&Joint> {
         let t = self.sheet.thickness;
         self.sheet.joints.iter().find(|j| {
-            let (band, length) = match &j.kind {
-                JointKind::Bend(bend) => (t, Some(bend.length)),
+            let band = match &j.kind {
+                JointKind::Bend(_) => t,
                 JointKind::Rip(_) if !rips => return false,
-                _ => (0.0, None),
+                _ => 0.0,
             };
             // The `a` anchor's material lies on its left, the `b` anchor's on its right.
-            [(&j.a, 1.0), (&j.b, -1.0)].into_iter().any(|(an, side)| {
+            [(&j.a, 1.0, true), (&j.b, -1.0, false)].into_iter().any(|(an, side, first)| {
                 let off = |p: Vec2| -side * an.dir.cross(p - an.origin);
                 let (oa, ob) = (off(a), off(b));
-                let along = (a.lerp(b, 0.5) - an.origin).dot(an.dir);
-                let beside = length.is_none_or(|l| along >= -1e-6 && along <= l + 1e-6);
+                let at = |p: Vec2| (p - an.origin).dot(an.dir);
+                // A bend runs its length along its anchor, a rip as far as its edge on this panel:
+                // the panel's outline may run on along the same line past a rip's end.
+                let (lo, hi) = match &j.kind {
+                    JointKind::Bend(bend) => (0.0, bend.length),
+                    JointKind::Rip(rip) => {
+                        let edge = if first { &rip.edges.0 } else { &rip.edges.1 };
+                        edge.iter().map(|p| at(*p)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| (lo.min(s), hi.max(s)))
+                    }
+                    _ => (f64::NEG_INFINITY, f64::INFINITY),
+                };
+                let (sa, sb) = (at(a), at(b));
+                let beside = match &j.kind {
+                    JointKind::Rip(_) => lo > hi || (sa.max(sb) > lo + 1e-6 && sa.min(sb) < hi - 1e-6),
+                    _ => {
+                        let along = at(a.lerp(b, 0.5));
+                        along >= lo - 1e-6 && along <= hi + 1e-6
+                    }
+                };
                 an.panel == i && (oa - ob).abs() <= 1e-6 && oa >= -1e-6 && oa <= band + 1e-6 && beside
             })
         })
@@ -4274,6 +4291,130 @@ impl SurfaceSheet {
         [back(a, b), back(b, a)]
     }
 
+    /// How far back from each end of the straight free edge `edge`, at `a` and at `b`, a hem with
+    /// a leg `leg` deep, folded toward the material (`toward`) or away from it, has to stop to
+    /// stay clear of a shorter wall beside that end (#19758).
+    ///
+    /// A wall taller than its neighbour at a corner is set back from the corner only beside the
+    /// neighbour and for the corner's gap above it, and steps out to its own end over that. An
+    /// edge across that end starts over the step, and a hem on it that folds to the neighbour's
+    /// side, with a leg that comes down past the step, would run into the neighbour: it stops at
+    /// the set-back line instead, where the wall itself keeps clear. A leg that stays over the
+    /// step and over the neighbour's top, or a hem folded the other way, keeps the whole edge,
+    /// and 0 is given there.
+    fn hem_setbacks_beside_walls(&self, edge: &FreeEdge, leg: f64, toward: bool) -> [f64; 2] {
+        let Ok((a, b, _)) = straight(edge) else { return [0.0; 2] };
+        let t = self.sheet.thickness;
+        let Some(outline) = self.sheet.panels.get(edge.panel).map(|p| &p.region.outer.segs) else { return [0.0; 2] };
+        let back = |p: Vec2, other: Vec2| {
+            self.sheet
+                .joints
+                .iter()
+                .filter_map(|j| {
+                    let JointKind::Rip(rip) = &j.kind else { return None };
+                    let on_a = if j.a.panel == edge.panel {
+                        true
+                    } else if j.b.panel == edge.panel {
+                        false
+                    } else {
+                        return None;
+                    };
+                    // The neighbour stands on the side the sheet turns to across the rip; a slit
+                    // through a flat panel turns nowhere and has no wall beside it.
+                    if rip.turns.first().is_none_or(|turn| !(turn.abs() > 1e-9) || (*turn > 0.0) != toward) {
+                        return None;
+                    }
+                    let band = lap_band(rip, on_a, t).filter(|band| band.cut.is_finite() && band.cut > ON_LAP)?;
+                    if band.at(p).1 >= band.cut - ON_LAP || band.at(other).1 <= band.cut + ON_LAP {
+                        return None;
+                    }
+                    let along = other - p;
+                    let x = cad_geom::plate_layout::lines_meet(p, along, band.inner(0.0), band.way)?;
+                    // How far a point lies past the rip's end, the one the edge runs over.
+                    let far = band.at(x).0 > band.length;
+                    let past = |q: Vec2| if far { band.at(q).0 - band.length } else { -band.at(q).0 };
+                    if !(past(x) > ON_LAP) {
+                        return None;
+                    }
+                    // The step's corner: the farthest past that end the outline stays on the
+                    // set-back line.
+                    let on_line = |q: Vec2| (band.at(q).1 - band.cut).abs() <= ON_LAP;
+                    let corner = outline
+                        .iter()
+                        .filter_map(|g| match *g {
+                            Seg2::Line { a, b } if on_line(a) && on_line(b) => Some(if past(a) > past(b) { a } else { b }),
+                            _ => None,
+                        })
+                        .filter(|q| past(*q) > ON_LAP)
+                        .max_by(|u, v| past(*u).total_cmp(&past(*v)))?;
+                    // Square to the edge, as the leg runs: where the corner lies under the edge.
+                    let under = |q: Vec2| {
+                        cad_geom::plate_layout::lines_meet(q, along.perp(), p, along).filter(|f| p.dist(*f) + f.dist(other) <= p.dist(other) + ON_LAP)
+                    };
+                    let foot = under(corner)?;
+                    let drop = corner.dist(foot);
+                    // A neighbour that leans in over the base stands higher on its far side, a
+                    // thickness out from the rip's end, than the step's corner over it.
+                    let top = band.start + band.way * if far { band.length } else { 0.0 };
+                    let nearest = [top, top - band.into * t]
+                        .into_iter()
+                        .filter_map(|q| cad_geom::plate_layout::lines_meet(q, along.perp(), p, along).map(|f| q.dist(f)))
+                        .fold(drop, f64::min);
+                    if !(drop > ON_LAP && leg > nearest + 1e-9) {
+                        return None;
+                    }
+                    // Beside a leaning neighbour the set-back line slants: the hem stops where
+                    // the line is farthest in over the leg's depth, at the corner or at the
+                    // leg's own edge (never over the corner, where the line has ended).
+                    let deep = cad_geom::plate_layout::lines_meet(p + (corner - foot) * (leg / drop).max(1.0), along, band.inner(0.0), band.way)
+                        .and_then(under);
+                    Some(p.dist(foot).max(deep.map_or(0.0, |f| p.dist(f))))
+                })
+                .filter(|s| s.is_finite())
+                .fold(0.0, f64::max)
+        };
+        [back(a, b), back(b, a)]
+    }
+
+    /// Whether a hem with a leg `leg` deep on `edge`, folded `toward` the material or away, set
+    /// back `beside` at its ends (see [`SurfaceSheet::hem_setbacks_beside_walls`]), would lie in
+    /// a hem already on the next edge round a corner of the panel: one of the two is on the
+    /// taller wall's top and stops short of the corner to clear a shorter wall, the other is on
+    /// the wall's end over the step, and its leg reaches past where the first one starts. Hems
+    /// that both run to the corner close it between them (see [`close_corners_on`]); these
+    /// two don't meet there.
+    fn hem_lies_in_a_set_back_hem(&self, edge: &FreeEdge, leg: f64, toward: bool, beside: [f64; 2]) -> bool {
+        let Ok((a, b, _)) = straight(edge) else { return false };
+        self.sheet.joints.iter().any(|j| {
+            let JointKind::Bend(bend) = &j.kind else { return false };
+            if !(j.a.panel == edge.panel
+                && bend.datum == Datum::Tangent
+                && bend.angle >= std::f64::consts::PI - 1e-9
+                && bend.toward_material == toward)
+            {
+                return false;
+            }
+            let ends = [j.a.origin, j.a.origin + j.a.dir * bend.length];
+            // The other hem's leg, in its own chart below its bend's line.
+            let other_leg = self.sheet.panels.get(j.b.panel).map_or(0.0, |x| x.region.outer.segs.iter().map(|g| -g.start().y).fold(0.0, f64::max));
+            [(a, beside[0]), (b, beside[1])].into_iter().any(|(p, back)| {
+                // This hem stops short of the corner the other one runs to.
+                if back > ON_LAP && other_leg > back + 1e-9 && ends.iter().any(|e| e.dist(p) <= ON_LAP) {
+                    return true;
+                }
+                // The other one stops short, by its own set-back, of the corner this one runs to.
+                [(ends[0], ends[1]), (ends[1], ends[0])].into_iter().any(|(near, end)| {
+                    let gap = near.dist(p);
+                    let whole = FreeEdge { a: p, b: end, ..*edge };
+                    gap > ON_LAP
+                        && leg > gap + 1e-9
+                        && (p.dist(end) - gap - bend.length).abs() <= ON_LAP
+                        && (self.hem_setbacks_beside_walls(&whole, other_leg, toward)[0] - gap).abs() <= ON_LAP
+                })
+            })
+        })
+    }
+
     /// Diagnostic only: a hem and an edge flange sharing a panel, with at least one
     /// made by the current feature. Contour bends retain their separate stopping rule;
     /// folds already give their flat panels tangent boundaries. No geometry is changed.
@@ -4365,6 +4506,20 @@ impl SurfaceSheet {
         if !(len > 1e-9) {
             return err(format!(
                 "this edge, {:.3} mm long, lies within the bends at its ends: a hem stops where a bend starts and can't follow it",
+                a.dist(b)
+            ));
+        }
+        let beside = self.hem_setbacks_beside_walls(&edge, leg, toward);
+        if self.hem_lies_in_a_set_back_hem(&edge, leg, toward, beside) {
+            return err(
+                "not supported yet: a hem on a taller wall's top that stops short of the corner to clear the shorter wall beside it can't meet a hem on the wall's end there; fold one of the two the other way",
+            );
+        }
+        let inset = (inset.0 + beside[0], inset.1 + beside[1]);
+        let len = len - beside[0] - beside[1];
+        if !(len > 1e-9) {
+            return err(format!(
+                "this edge, {:.3} mm long, lies over the shorter walls beside its ends: a hem this deep would run into them",
                 a.dist(b)
             ));
         }
@@ -4530,6 +4685,7 @@ pub(crate) fn close_corners_on(
         // The line the two flanges' planes meet along, from the corner into the new flange's
         // material (on the right of its anchor), and into the other's too. Flanges in one plane
         // (returns on two walls) meet on the line halving the corner between their bends.
+        let mut level = false;
         let line = match pf.z.cross(pw.z).normalized() {
             Some(line) => line,
             // Two hems' legs over the same face whose metal overlaps in height (their gaps
@@ -4540,6 +4696,7 @@ pub(crate) fn close_corners_on(
                     place.vector(d.extend(0.0))
                 };
                 let Some(half) = (away(pf, &on_f, e1) + away(pw, &on_w, e2)).normalized() else { continue };
+                level = true;
                 half
             }
             None => continue,
@@ -4663,54 +4820,105 @@ pub(crate) fn close_corners_on(
         // Convert reads a rip's turn).
         let (y, into_w) = (pf.z, (-pw.z).cross(way));
         let turn = into_w.dot(y).det_atan2(into_w.dot(way.cross(y)));
-        // The flange that reaches past the other keeps the mitre's gap on up its side: set back
-        // past the rip's end as far as the rip's lap cuts it below, its side stays one line.
+        // The flange that reaches past the other keeps the mitre's gap round the other's far
+        // corner: set back as far as the rip's lap cuts it below, on past the rip's end by the
+        // gap's share of that cut, then out to the edge it had before the corner again (#19758).
         let lap = Lap::Miter { gap };
         let (cut_f, cut_w) = lap.cuts(turn, t);
+        let (run_f, run_w) = lap.cuts(turn, 0.0);
+        // A square step out past the shorter flange's top keeps the gap from it only where the
+        // two flanges are square to each other and the meeting line runs square up from the
+        // shorter one's bend: elsewhere the taller one passes over that top, and keeps the
+        // set-back to its tip.
+        let square = (turn.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9;
+        let upright = |m: Vec2, an: &Anchor| cad_geom::circle_points::off_line(an.origin, an.dir.perp(), an.origin + m).abs() < 1e-9;
+        // A hem already on the shorter flange's top at the corner, folded away from the taller
+        // one, turns over that top where the step would run out: no step there either.
+        let hemmed = |x: usize, top: Vec2| {
+            sheet.joints.iter().any(|q| {
+                matches!(&q.kind, JointKind::Bend(b) if q.a.panel == x
+                    && hem(b)
+                    && (turn > 0.0) != b.toward_material
+                    && dist_to_segment(top, q.a.origin, q.a.origin + q.a.dir * b.length) <= reach)
+            })
+        };
+        let (clear_f, clear_w) = (square && upright(mw, &on_w) && !hemmed(w, cw + mw * h), square && upright(mf, &on_f) && !hemmed(f, cf + mf * h));
         let inward = |m: Vec2, an: &Anchor, end: f64| {
             let along = if end == 0.0 { an.dir } else { -an.dir };
             (along - m * along.dot(m)).normalized()
         };
-        let step_back = |moved: MovedSide, m: Vec2, into: Option<Vec2>, cut: f64| {
+        let step_back = |moved: MovedSide, m: Vec2, into: Option<Vec2>, cut: f64, run: f64, clear: bool| {
             let Some(into) = into.filter(|_| moved.rise > h + 1e-9 && cut > 1e-12) else {
                 return (moved.region, moved.origins);
             };
+            // Which side of the meeting line the panel's own end lay on: inside it (+1), outside (-1) or along it.
+            let inside = moved.own.map_or(0.0, |[near, far]| {
+                let off = |p: Vec2| {
+                    cad_geom::circle_points::off_line(moved.base, m, p) * cad_geom::circle_points::off_line(moved.base, m, moved.base + into)
+                };
+                let (a, b) = (off(near), off(far));
+                if a.min(b) < -1e-9 {
+                    -1.0
+                } else if a.max(b) > 1e-9 {
+                    1.0
+                } else {
+                    0.0
+                }
+            });
+            // Flanges in one plane share the meeting line all the way up, so the longer one stays
+            // set back to its tip, and so does a body's wall that ended short of the line: its
+            // metal never reached there. A flange made beside one already there stands back from
+            // the line too, but only by its own relief, and runs out to the line as it would made
+            // first.
+            let run = if level || !clear || (open_in.is_some() && inside > 0.0) { None } else { Some((run, moved.own.filter(|_| inside < 0.0))) };
+            // Where the step can't be made (beside a leaning flange the set-back line meets the
+            // top before the step would start), the side is set back to its tip, as with none.
             let mut work = crate::sheet::FlatWork::new();
             if trace_tail(&moved.region, &mut work) {
-                match solidcraft_feature_sheet_metal::set_back_past_to_line_with_history(
-                    &moved.region,
-                    moved.base,
-                    m,
-                    moved.rise + moved.base_ext,
-                    h + moved.base_ext,
-                    into,
-                    cut,
-                    moved.collapsed_past,
-                ) {
-                    Some(result) if !crossed(&result.region.outer) => {
+                let set_back = |run| {
+                    solidcraft_feature_sheet_metal::set_back_past_to_line_with_history(
+                        &moved.region,
+                        moved.base,
+                        m,
+                        moved.rise + moved.base_ext,
+                        h + moved.base_ext,
+                        into,
+                        cut,
+                        moved.collapsed_past,
+                        run,
+                    )
+                    .filter(|result| !crossed(&result.region.outer))
+                };
+                match set_back(run).or_else(|| run.and_then(|_| set_back(None))) {
+                    Some(result) => {
                         let source = tail_origins(&result.outer, moved.origins, &mut work);
                         (result.region, source)
                     }
-                    _ => (moved.region, moved.origins),
+                    None => (moved.region, moved.origins),
                 }
             } else {
-                match set_back_past_to_line(
-                    &moved.region,
-                    moved.base,
-                    m,
-                    moved.rise + moved.base_ext,
-                    h + moved.base_ext,
-                    into,
-                    cut,
-                    moved.collapsed_past,
-                ) {
-                    Some(region) if !crossed(&region.outer) => (region, RegionOrigins { outer: Vec::new(), holes: moved.origins.holes }),
-                    _ => (moved.region, moved.origins),
+                let set_back = |run| {
+                    set_back_past_to_line(
+                        &moved.region,
+                        moved.base,
+                        m,
+                        moved.rise + moved.base_ext,
+                        h + moved.base_ext,
+                        into,
+                        cut,
+                        moved.collapsed_past,
+                        run,
+                    )
+                    .filter(|region| !crossed(&region.outer))
+                };
+                match set_back(run).or_else(|| run.and_then(|_| set_back(None))) {
+                    Some(region) => (region, RegionOrigins { outer: Vec::new(), holes: moved.origins.holes }),
+                    None => (moved.region, moved.origins),
                 }
             }
         };
-        let (rf, of) = step_back(moved_f, mf, inward(mf, &on_f, e1), cut_f);
-        let (rw, ow) = step_back(moved_w, mw, inward(mw, &on_w, e2), cut_w);
+        let (rf, of) = step_back(moved_f, mf, inward(mf, &on_f, e1), cut_f, run_f, clear_f);
+        let (rw, ow) = step_back(moved_w, mw, inward(mw, &on_w, e2), cut_w, run_w, clear_w);
         if let Some(x) = sheet.panels.get_mut(f) {
             x.region = rf;
         }
@@ -5655,6 +5863,8 @@ struct MovedSide {
     base: Vec2,
     base_ext: f64,
     collapsed_past: Option<[Vec2; 2]>,
+    /// The side as it was, from the anchor's end, where the edge past it is still in the outline.
+    own: Option<[Vec2; 2]>,
 }
 
 /// A panel's region with its side at a corner moved onto the line where it meets another flange:
@@ -5709,7 +5919,7 @@ fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end
     } else {
         return Ok(None);
     };
-    let (Some(Seg2::Line { a: anchor_a, .. }), Some(Seg2::Line { .. }), Some(past)) =
+    let (Some(Seg2::Line { a: anchor_a, .. }), Some(Seg2::Line { a: side_a, b: side_b }), Some(past)) =
         (segs.get(anchor_at), segs.get(side_at), segs.get(past_at).copied())
     else {
         return Ok(None);
@@ -5835,7 +6045,8 @@ fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end
     if crossed(&outer) {
         return Ok(None);
     }
-    Ok(Some(MovedSide { region: Region2 { outer, holes: region.holes.clone() }, origins, rise, base, base_ext, collapsed_past }))
+    let own = collapsed_past.is_none().then_some(if side_first { [*side_a, *side_b] } else { [*side_b, *side_a] });
+    Ok(Some(MovedSide { region: Region2 { outer, holes: region.holes.clone() }, origins, rise, base, base_ext, collapsed_past, own }))
 }
 
 /// Whether a loop crosses itself: two of its edges, not neighbours, meeting (on their polylines).
@@ -6475,6 +6686,60 @@ mod tests {
         (sheet, [covering, covered])
     }
 
+    /// A flange that reaches past its neighbour keeps the rule's gap from it at any angle and on
+    /// any corner of the base: stepped back out past the neighbour's top where it stands at 90°
+    /// on a square corner, set back to its tip elsewhere (leaning beside one at 90°, or at a
+    /// corner of 60° or 120°, a step out would pass over the neighbour's top nearer than the gap).
+    #[test]
+    fn a_taller_flange_keeps_the_gap_from_a_shorter_one_at_any_angle() {
+        use solidcraft_kernel::{DistanceShape, MeshTolerance, body_distance};
+
+        let chord = 1e-3;
+        // The taller flange's angle, the shorter one's, the base's corner, and whether the taller
+        // one steps back out (its outline then has more than the four corners of a side on one line).
+        for (taller, shorter, corner, steps) in [
+            (90.0_f64, 90.0_f64, 90.0_f64, true),
+            (90.0, 60.0, 90.0, true),
+            (90.0, 120.0, 90.0, true),
+            (60.0, 90.0, 90.0, false),
+            (120.0, 90.0, 90.0, false),
+            (90.0, 90.0, 60.0, false),
+            (90.0, 90.0, 120.0, false),
+            (75.0, 120.0, 90.0, false),
+        ] {
+            for taller_first in [true, false] {
+                let what = format!("{taller} beside {shorter} at a corner of {corner}, taller first {taller_first}");
+                let mut sheet = corner_sheet();
+                sheet.sheet.panels.truncate(1);
+                sheet.sheet.joints.clear();
+                sheet.places = vec![Some(Rigid3::IDENTITY)];
+                let turn = corner.to_radians();
+                let far = Vec2::new(120.0 - 90.0 * cad_geom::det::cos(turn), 90.0 * cad_geom::det::sin(turn));
+                sheet.sheet.panels[0].region =
+                    Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(120.0, 0.0), far, Vec2::new(0.0, far.y)]).ccw(), holes: Vec::new() };
+                let first = FreeEdge { panel: 0, a: Vec2::ZERO, b: Vec2::new(120.0, 0.0), far_face: false };
+                let second = FreeEdge { panel: 0, a: first.b, b: far, far_face: false };
+                let (heights, angles) = if taller_first { ([40.0, 20.0], [taller, shorter]) } else { ([20.0, 40.0], [shorter, taller]) };
+                let joints = [
+                    sheet.add_flange_on(first, heights[0], angles[0].to_radians(), 2.0, "inside", HeightFrom::Outer, true).unwrap(),
+                    sheet.add_flange_on(second, heights[1], angles[1].to_radians(), 2.0, "inside", HeightFrom::Outer, true).unwrap(),
+                ];
+                let panels = joints.map(|joint| sheet.sheet.joints[joint].b.panel);
+                let tall = panels[if taller_first { 0 } else { 1 }];
+                assert_eq!(sheet.sheet.panels[tall].region.outer.segs.len() > 6, steps, "{what}: {:?}", sheet.sheet.panels[tall].region.outer.segs);
+                let solids = sheet.corner_panel_solids(&sheet.develop().unwrap()).unwrap();
+                let (first, second) = (&solids[panels[0]][0], &solids[panels[1]][0]);
+                let (first_mesh, second_mesh) =
+                    (first.mesh(&MeshTolerance::chord(chord)).unwrap(), second.mesh(&MeshTolerance::chord(chord)).unwrap());
+                let nearest = body_distance(&DistanceShape::new(first, &first_mesh, chord), &DistanceShape::new(second, &second_mesh, chord), 10.0)
+                    .unwrap()
+                    .unwrap();
+                assert!(nearest.exact && (nearest.distance - 0.5).abs() < 1e-6, "{what}: {nearest:?}");
+                assert!(sheet.build().unwrap().validity().is_empty(), "{what}");
+            }
+        }
+    }
+
     #[test]
     fn corner_join_keeps_the_gap_between_folded_slanted_flanges() {
         use solidcraft_kernel::{DistanceShape, MeshTolerance, body_distance};
@@ -6505,7 +6770,8 @@ mod tests {
         let mut obstacle = sheet.sheet.panels[index].clone();
         obstacle.name = "third panel".into();
         obstacle.region = Region2 {
-            outer: Loop2::polygon(&[Vec2::new(119.0, -35.0), Vec2::new(119.5, -35.0), Vec2::new(119.5, -34.0), Vec2::new(119.0, -34.0)]),
+            // In the setback beside the shorter flange's far corner, which a full overlap fills.
+            outer: Loop2::polygon(&[Vec2::new(119.0, -20.3), Vec2::new(119.5, -20.3), Vec2::new(119.5, -20.1), Vec2::new(119.0, -20.1)]),
             holes: Vec::new(),
         };
         sheet.sheet.panels.push(obstacle);
@@ -6547,12 +6813,17 @@ mod tests {
                     sheet.set_corner_join(joints, joints[covering], kind, overlap, gap).unwrap();
                     let cut = if kind != CornerJoinKind::Butt && taller != covering { 2.0 + gap.unwrap_or(0.5) } else { cut };
                     let panel = sheet.sheet.joints[joints[taller]].b.panel;
-                    let corner = Vec2::new(if taller == 0 { 120.0 - cut } else { cut }, -40.0);
-                    assert!(
-                        sheet.sheet.panels[panel].region.outer.segs.iter().any(|segment| segment.start().dist(corner) < 1e-9),
-                        "{taller} {covering} {kind:?}: {:?}",
-                        sheet.sheet.panels[panel].region.outer.segs
-                    );
+                    // The taller side is set back from the shorter flange's 20 on by the first
+                    // mitre's clearance, 0.5 / sqrt 2, and keeps its own line from there to its tip.
+                    let across = |x: f64| if taller == 0 { 120.0 - x } else { x };
+                    let step = Vec2::new(across(cut), -20.0 - 0.5 / 2.0_f64.sqrt());
+                    for (corner, there) in [(step, cut != 0.0), (Vec2::new(across(0.0), -40.0), true)] {
+                        assert!(
+                            !there || sheet.sheet.panels[panel].region.outer.segs.iter().any(|segment| segment.start().dist(corner) < 1e-9),
+                            "{taller} {covering} {kind:?}: {:?}",
+                            sheet.sheet.panels[panel].region.outer.segs
+                        );
+                    }
                     let folded = sheet.build().unwrap();
                     assert!(folded.face_count() > 0);
                     let area = sheet.regions.iter().map(Region2::area).sum::<f64>();
@@ -6610,8 +6881,10 @@ mod tests {
         let (mut sheet, joints) = unequal_corner(40.0, 20.0, std::f64::consts::FRAC_PI_2);
         let panel = sheet.sheet.joints[joints[0]].b.panel;
         let segments = &mut sheet.sheet.panels[panel].region.outer.segs;
-        let index =
-            segments.iter().position(|segment| matches!(*segment, Seg2::Line { a, b } if a.y == -40.0 && b.y == -20.0 && a.x == b.x)).unwrap();
+        let index = segments
+            .iter()
+            .position(|segment| matches!(*segment, Seg2::Line { a, b } if a.y < -20.0 && b.y == -20.0 && a.x == b.x && a.x < 120.0))
+            .unwrap();
         let Seg2::Line { a: start, b: end } = segments[index] else { panic!("the tail is straight") };
         let middle = start.lerp(end, 0.5) + Vec2::new(0.25, 0.0);
         segments.splice(index..=index, [Seg2::Line { a: start, b: middle }, Seg2::Line { a: middle, b: end }]);
@@ -7850,6 +8123,7 @@ mod tests {
                     -Vec2::X,
                     1.0,
                     moved.collapsed_past,
+                    None,
                 )
                 .is_some(),
                 "at = {at}: setback should find the snapped side"
