@@ -724,6 +724,9 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         // Flat 3D sketch loops (#32026), `profiles` null or empty beside one.
         solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [0]}, {"sketch": "Hi", "profiles_3d": [1], "profiles": null}]})),
         solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [0], "profiles": []}, {"sketch": "Hi", "profiles_3d": [1]}]})),
+        // The curves of a loop that need not be flat, a list or one closed curve.
+        solid_loft(json!({"sections": [{"sketch": "Lo", "curves": ["w2", "w1"]}, {"sketch": "Hi", "curves": "w1", "profiles": null}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "curves": ["w1"], "profiles": []}, {"sketch": "Top"}]})),
     ] {
         assert!(conforms(schema, schema, &p), "{p}");
         assert!(crate::schema::issues("solid.loft", &p).is_empty(), "{p}");
@@ -744,6 +747,10 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [0], "point": "apex"}, {"sketch": "Top"}]})),
         solid_loft(json!({"sections": [{"face": [1, 2, 3], "profiles_3d": [0]}, {"sketch": "Top"}]})),
         solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": ["first"]}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "curves": [1]}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "curves": ["w1"], "point": "apex"}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"face": [1, 2, 3], "curves": ["w1"]}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "curves": ["w1"], "profiles_3d": [0]}, {"sketch": "Top"}]})),
     ] {
         assert!(!conforms(schema, schema, &p), "{p}");
         assert!(!crate::schema::issues("solid.loft", &p).is_empty(), "{p}");

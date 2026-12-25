@@ -703,8 +703,8 @@ pub(crate) struct SectionRoles<'a> {
 pub(crate) enum SectionCurves<'a> {
     /// The sketch's curves each segment lies along, found there.
     Sketch(&'a SolvedSketch),
-    /// The curve id of each segment, loop after loop: a 3D sketch loop's, whose segments lie in
-    /// the loop's plane rather than the sketch's (#32026).
+    /// The curve id of each segment, loop after loop: a 3D sketch loop's, whose segments do not
+    /// lie in the sketch's plane (#32026), so its loops are not needed beside them.
     Ids(Vec<String>),
 }
 
@@ -726,14 +726,20 @@ impl SectionRoles<'_> {
                     let curves = crate::config::ExactSketchCurves::new(sketch);
                     segments.extend(segs.map(|seg| (k, curves.find_along(seg).map(named))));
                 }
-                SectionCurves::Ids(ids) => segments.extend(segs.enumerate().map(|(i, _)| (k, ids.get(i).cloned().map(named)))),
+                SectionCurves::Ids(ids) => segments.extend(ids.iter().map(|id| (k, Some(named(id.clone()))))),
             }
         }
         let lead = self
             .sections
             .iter()
             .enumerate()
-            .max_by_key(|(k, (_, loops))| (loops.iter().map(|lp| lp.segs.len()).sum::<usize>(), std::cmp::Reverse(*k)))
+            .max_by_key(|(k, (curves, loops))| {
+                let segments = match curves {
+                    SectionCurves::Sketch(_) => loops.iter().map(|lp| lp.segs.len()).sum::<usize>(),
+                    SectionCurves::Ids(ids) => ids.len(),
+                };
+                (segments, std::cmp::Reverse(*k))
+            })
             .map_or(0, |(k, _)| k);
         history
             .faces

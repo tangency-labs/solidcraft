@@ -1175,17 +1175,16 @@ fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
     // A flat 3D sketch loop (#32026) is a section of its own: a face or an apex point beside it
     // would drop it.
     let loop_3d = section.get("profiles_3d").filter(|v| !v.is_null());
-    if loop_3d.is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())) {
-        for other in ["face", "point"] {
-            if section.get(other).is_some_and(|v| !v.is_null()) {
-                return Err(whole(format!("a section takes `{other}` or `profiles_3d`, not both")));
-            }
-        }
-    }
+    crate::cmd::loft_loop_alone(section).map_err(whole)?;
     if let Some(v) = loop_3d
         && !v.as_array().is_some_and(|a| a.iter().all(|i| i.as_u64().is_some()))
     {
         return Err(whole(format!("`sections[{index}].profiles_3d` must be a list of indices")));
+    }
+    // The curves of a 3D loop that need not be flat, one id or a list of them.
+    let curves = section.get("curves").filter(|v| !v.is_null());
+    if curves.is_some_and(|v| !v.is_string() && !v.as_array().is_some_and(|a| a.iter().all(Value::is_string))) {
+        return Err(whole(format!("`sections[{index}].curves` must be a list of curve ids")));
     }
     let face = crate::cmd::loft_face_form(section).map_err(|e| whole(message(e)))?.is_some();
     let tip = section.get("tip").filter(|v| !v.is_null());
@@ -1213,15 +1212,17 @@ fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
             // Beside a 3D loop, `profiles` null says nothing, and beside a loop picked, an empty
             // list says nothing either (the handler refuses any profile there). Alone, an empty
             // list picks nothing and is refused.
-            let picked = loop_3d.and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-            let says_nothing = |v: &Value| (v.is_null() && loop_3d.is_some()) || (picked && v.as_array().is_some_and(Vec::is_empty));
+            let picked = loop_3d.and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+                || curves.is_some_and(|v| v.is_string() || v.as_array().is_some_and(|a| !a.is_empty()));
+            let says_nothing =
+                |v: &Value| (v.is_null() && (loop_3d.is_some() || curves.is_some())) || (picked && v.as_array().is_some_and(Vec::is_empty));
             if let Some(profiles) = section.get("profiles").filter(|v| !says_nothing(v)) {
                 ProfilesParam::deserialize(profiles.clone()).map_err(|e| e.to_string())?;
                 if let Some(i) = profiles.as_array().and_then(|picks| picks.iter().position(|pick| !loft_profile_ids_valid(pick))) {
                     return Err(whole(format!("`sections[{index}].profiles[{i}]` must list curve ids as text")));
                 }
             }
-            &["sketch", "profiles", "profiles_3d", "face", "point", "tip"]
+            &["sketch", "profiles", "profiles_3d", "curves", "face", "point", "tip"]
         }
     };
     if let Some(key) = section.as_object().and_then(|o| o.keys().find(|k| !keys.contains(&k.as_str()))) {
@@ -1269,6 +1270,18 @@ fn solid_loft_sections_schema(generator: &mut SchemaGenerator) -> Schema {
                         "face": absent, "point": absent, "tip": absent
                     },
                     "required": ["sketch", "profiles_3d"],
+                    "additionalProperties": false
+                },
+                {
+                    "description": "The curves of one closed loop of a 3D sketch, in any order. The loop need not be flat: the walls run through its curves where they are, and the end over it is the smooth face through it. A sketch with no profile and no flat 3D loop whose curves make one closed loop is this section without `curves`. With a loop that is not flat: no rails, centerline, connectors, end angles, ends above g0, holes or apex.",
+                    "type": "object",
+                    "properties": {
+                        "sketch": sketch,
+                        "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1000}]},
+                        "profiles": {"anyOf": [{"type": "null"}, {"type": "array", "maxItems": 0}]},
+                        "face": absent, "point": absent, "tip": absent
+                    },
+                    "required": ["sketch", "curves"],
                     "additionalProperties": false
                 },
                 {

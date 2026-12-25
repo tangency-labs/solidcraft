@@ -328,6 +328,7 @@ pub use eval::living_hinge::SLOW_CUT_SLOTS;
 pub use eval::loft_shape::{
     LoftHandleAt, LoftHandleConnector, LoftHandleEnd, LoftHandleLabel, LoftHandlePoint, LoftHandleSection, LoftHandles, loft_handles,
 };
+pub use eval::lone_space_loop;
 pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
@@ -352,6 +353,7 @@ pub use eval::select_profiles;
 pub use eval::shaft_radius_at;
 pub use eval::sketch_hole_direction;
 pub use eval::sketch_line_plane;
+pub use eval::space_loop;
 pub use eval::spline_start_at;
 pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;

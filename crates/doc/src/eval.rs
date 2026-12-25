@@ -25534,6 +25534,29 @@ fn feature_tools_with_constructor(
             measured_ends,
             ..
         } => {
+            // A section on a 3D sketch loop that is not flat: the walls through the loops' own
+            // curves, and an end over each (#32026).
+            if loft_space::any_bent(doc, st, sections)? {
+                let extra = if !rails.is_empty() {
+                    Some("guide rails")
+                } else if centerline.is_some() {
+                    Some("a centerline")
+                } else if !connectors.is_empty() {
+                    Some("connectors")
+                } else if crate::LoftEndLeave::any_set(leave) {
+                    Some("end angles or strengths")
+                } else if *continuity != [kernel::Continuity::G0; 2] {
+                    Some("ends above g0")
+                } else {
+                    None
+                };
+                if let Some(extra) = extra {
+                    return Err(DocError::Invalid(format!(
+                        "not supported yet: {extra} on a loft through a 3D sketch loop that is not flat: remove them, or make the loop flat"
+                    )));
+                }
+                return Ok(vec![loft_space::through_loops(doc, st, f, sections, !*measured_spacing)?]);
+            }
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
             // Which segments come from the drawn curve of the segment before them, outline then
@@ -25551,13 +25574,7 @@ fn feature_tools_with_constructor(
             let mut loop_ids: Vec<Option<Vec<String>>> = Vec::with_capacity(sections.len());
             for (sec, ss) in sections.iter().zip(&mapped) {
                 if !sec.loop_3d.is_empty() {
-                    // A section edited to a profile too (`timeline.edit` sets one field) says
-                    // which it is not.
-                    if !matches!(&sec.profiles, ProfileSel::Indices { indices } if indices.is_empty()) {
-                        return Err(DocError::Invalid(
-                            "a loft section takes a profile or a flat 3D loop, not both: set its `profiles` to [] or its `loop_3d` to []".into(),
-                        ));
-                    }
+                    loft_space::one_kind(sec)?;
                     let raw = require_sketch(doc, st, sec.sketch.0, "sketch")?;
                     let (plane, region, these, ids) = loft_loop_3d(&*path_in_frame(doc, raw, f.component)?, sec)?;
                     joins.extend(these);
@@ -26459,18 +26476,7 @@ fn loft_loop_3d(ss: &SolvedSketch, sec: &crate::LoftSection) -> Result<(Plane, R
             ids.join(", ")
         )));
     }
-    // A linked curve known only as its points (projected onto a face, an iso curve) would be
-    // the chords between them, not its curve: refused unless the points lie on one line.
-    for id in found.outer_curves.iter().chain(found.hole_curves.iter().flatten()) {
-        let Some(w) = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)) else { continue };
-        let points_only = w.arc.is_none() && w.control.is_none() && w.fit.len() < 3 && w.exact.is_empty();
-        if points_only && !cad_geom::space_section::points_on_one_line(&w.pts) {
-            return Err(DocError::Invalid(format!(
-                "not supported yet: a loft section through `{id}` of {}, a curve known only as points (its exact curve is not kept)",
-                ss.name
-            )));
-        }
-    }
+    loft_space::exact_curves(ss, found.outer_curves.iter().chain(found.hole_curves.iter().flatten()))?;
     let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
     let path = |ids: &[String]| -> Result<(kernel::PointPath, Vec<String>)> {
         let (path, order) = path_points_picked(&curves_in(ss, ids), nowhere)?
@@ -35080,6 +35086,9 @@ pub(crate) mod frame_member;
 pub mod living_hinge;
 #[path = "eval_loft_shape.rs"]
 pub(crate) mod loft_shape;
+#[path = "eval_loft_space.rs"]
+mod loft_space;
+pub use loft_space::{lone_space_loop, space_loop};
 #[path = "eval_net_edit.rs"]
 mod net_edit;
 #[path = "eval_release.rs"]
