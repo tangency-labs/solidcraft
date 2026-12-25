@@ -855,30 +855,38 @@ fn ring_faces(b: &Brep, all_eus: &[EdgeuseId]) -> Result<Vec<Option<FaceId>>> {
     Ok(out)
 }
 
-/// Whether three chamfers meet where two convex edges bounding one cylindrical
-/// face meet a concave edge between planes. The chamfers' natural continuations
-/// meet at the mitre, and a facet on the same ring has a curved side.
-pub(crate) fn is_mixed_cylindrical_chamfer_corner(
+/// Three chamfered edges meeting between a cylinder and two planes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CylindricalChamferCorner {
+    /// Three convex edges, as at the top of a step.
+    Convex,
+    /// Two convex edges on the cylinder and a concave edge between the planes.
+    Mixed,
+}
+
+/// Classify the cylindrical ring that can close with a plane through its rail
+/// crossings. The side of that facet on the curved chamfer is a curved trim.
+pub(crate) fn cylindrical_chamfer_corner(
     k: &Kernel,
     b: &mut Brep,
     corner: &FilletCorner,
-) -> Result<bool> {
+) -> Result<Option<CylindricalChamferCorner>> {
     use crate::blend::fillet_solver::p5::is_concave_edge_at;
 
     if !corner.chamfer
         || corner.chamfer_corner.is_some()
         || corner.kind != crate::blend::ids::FilletCornerKind::ConvexNByN
     {
-        return Ok(false);
+        return Ok(None);
     }
     let (Some(vertex), Some([first, second, third])) =
         (corner.filleted_vertex(), corner.all_eus.as_deref())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let faces = ring_faces(b, &[*first, *second, *third])?;
     let [Some(f0), Some(f1), Some(f2)] = faces.as_slice() else {
-        return Ok(false);
+        return Ok(None);
     };
     let cylindrical = |face| -> Result<Option<bool>> {
         Ok(match face2::surface(b, face)?.map(Surface::kind) {
@@ -889,11 +897,12 @@ pub(crate) fn is_mixed_cylindrical_chamfer_corner(
     };
     let [Some(c0), Some(c1), Some(c2)] = [cylindrical(*f0)?, cylindrical(*f1)?, cylindrical(*f2)?]
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if [c0, c1, c2].into_iter().filter(|&c| c).count() != 1 {
-        return Ok(false);
+        return Ok(None);
     }
+    let mut kind = CylindricalChamferCorner::Convex;
     for (&eu, on_cylinder) in [(first, c0 || c1), (second, c1 || c2), (third, c2 || c0)] {
         let edge = eu1::edge(b, eu)?.ok_or_else(|| edge_use_without_edge(OP_CLASSIFY, eu))?;
         let span = edge::interval(b, edge)?;
@@ -902,11 +911,14 @@ pub(crate) fn is_mixed_cylindrical_chamfer_corner(
         } else {
             span.max()
         };
-        if is_concave_edge_at(k, b, edge, at_vertex)? == on_cylinder {
-            return Ok(false);
+        if is_concave_edge_at(k, b, edge, at_vertex)? {
+            if on_cylinder {
+                return Ok(None);
+            }
+            kind = CylindricalChamferCorner::Mixed;
         }
     }
-    Ok(true)
+    Ok(Some(kind))
 }
 
 /// The fit `size` where it is above `lower`, the lower end of the sizes that build (in the

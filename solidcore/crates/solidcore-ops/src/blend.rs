@@ -423,7 +423,7 @@ pub enum ChamferCorner {
     /// The corner is cut off by the plane through the points where the chamfers' rails cross:
     /// a flat facet, a triangle where three chamfers meet. Four or more whose crossings are not
     /// in one plane close as the kernel's corner patch.
-    /// At a cylindrical step's foot, the side on the arc's chamfer is curved.
+    /// At a cylindrical step, a facet side on the arc's chamfer is curved.
     Facet,
 }
 
