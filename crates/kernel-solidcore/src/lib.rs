@@ -68,7 +68,7 @@ pub use prism::extrude_planar_regions;
 /// registered kernel first.
 pub use splitface::{
     split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_body_not_continued, split_faces, split_faces_where_crossed,
-    split_faces_with_map,
+    split_faces_with_map, touch_on_plane,
 };
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
@@ -295,6 +295,7 @@ pub use blend::BlendFit;
 pub use blend::ChamferSide;
 pub use blend::FilletTurn;
 pub use blend::FitSearch;
+pub use blend::MAX_BLEND_EDGES;
 pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
@@ -755,6 +756,7 @@ pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
 pub use step_in::records::records_import_shared_with_workers;
 pub use step_in::records::records_noted;
+pub use step_in::records::records_stating_their_gaps;
 pub use step_in::records::records_text;
 pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
@@ -770,6 +772,7 @@ pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
+pub use step_out::Ap242Edition;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
 pub use step_out::PmiDatum;
@@ -820,6 +823,7 @@ pub use surface_kind::circle_edge_at;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
+pub use surface_kind::extended_rounds;
 pub use surface_kind::face_edge_indices;
 pub use surface_kind::face_label;
 pub use surface_kind::face_neighbours;
