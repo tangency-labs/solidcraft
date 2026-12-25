@@ -62,11 +62,17 @@ const MAX_TRIANGLES: usize = 20_000_000;
 
 /// Meshes of an OBJ file and what could not be read.
 pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Vec<String>)> {
+    read_obj_faces(bytes, default_name, false)
+}
+
+/// [`read_obj`], and with `polygons` each object's faces as the file has them
+/// ([`MeshObject::polygons`]).
+pub(crate) fn read_obj_faces(bytes: &[u8], default_name: &str, polygons: bool) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let text = String::from_utf8_lossy(bytes);
     let mut verts: Vec<Vec3> = Vec::new();
-    // Objects: name, polygons as vertex indices into `verts`, and the fan diagonals
-    // (file-vertex pairs) their splits add inside a face.
-    let mut objects: Vec<(String, Vec<Face>, Vec<[u32; 2]>)> = vec![(default_name.to_string(), Vec::new(), Vec::new())];
+    // Objects: name, polygons as vertex indices into `verts`, the fan diagonals (file-vertex
+    // pairs) their splits add inside a face, and the faces' corners when `polygons` asks.
+    let mut objects: Vec<(String, Vec<Face>, Vec<[u32; 2]>, Vec<Vec<u32>>)> = vec![(default_name.to_string(), Vec::new(), Vec::new(), Vec::new())];
     let mut warnings: Vec<String> = Vec::new();
     let mut bad_lines = 0usize;
     // Elements that are not faces: polylines, points, and free-form curves and surfaces.
@@ -144,8 +150,8 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 named_by_o |= is_o;
                 match objects.last_mut() {
                     // An empty object takes the name instead of starting another.
-                    Some((n, tris, _)) if tris.is_empty() => *n = name,
-                    _ => objects.push((name, Vec::new(), Vec::new())),
+                    Some((n, tris, _, _)) if tris.is_empty() => *n = name,
+                    _ => objects.push((name, Vec::new(), Vec::new(), Vec::new())),
                 }
             }
             Some("f") => {
@@ -166,7 +172,10 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                         if triangles > MAX_TRIANGLES {
                             return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                         }
-                        if let Some((_, tris, diags)) = objects.last_mut() {
+                        if let Some((_, tris, diags, faces)) = objects.last_mut() {
+                            if polygons {
+                                faces.push(p.iter().map(|c| c.vertex).collect());
+                            }
                             for k in 1..p.len() - 1 {
                                 tris.push(Face { corners: [p[0], p[k], p[k + 1]], smoothing });
                             }
@@ -215,7 +224,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
         }
     }
     let mut out = Vec::new();
-    for (name, tris, diags) in objects {
+    for (name, tris, diags, faces) in objects {
         if tris.is_empty() {
             continue;
         }
@@ -237,6 +246,11 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
         // Every face corner is a triangle corner, so the diagonals' vertices are all in
         // `map`; give them the object's own indices like the triangles.
         let fan_diagonals: Vec<[u32; 2]> = diags.iter().filter_map(|&[a, b]| Some([*map.get(&a)?, *map.get(&b)?])).collect();
+        // So are the faces' corners, renumbered in place.
+        let mut polygons = faces;
+        for v in polygons.iter_mut().flatten() {
+            *v = *map.get(v).ok_or_else(|| IoError::Invalid("OBJ face corner outside its triangles".into()))?;
+        }
         let mesh = solidcraft_geom::Mesh { positions, triangles, ..Default::default() };
         let annotated = tris.iter().any(|f| f.smoothing != 0 || f.corners.iter().any(|c| c.normal.is_some()));
         let mut corner_normals = Vec::new();
@@ -251,7 +265,15 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 }
             }
         }
-        out.push(MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, ..Default::default() });
+        out.push(MeshObject {
+            name,
+            positions: mesh.positions,
+            triangles: mesh.triangles,
+            corner_normals,
+            fan_diagonals,
+            polygons,
+            ..Default::default()
+        });
     }
     if out.is_empty() {
         // Faces that were all left out are not a file without faces: say what was wrong with them.

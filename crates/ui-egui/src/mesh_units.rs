@@ -5,7 +5,9 @@
 //! nothing. The design keeps the millimetre mesh and not the unit, so a different unit is tried by
 //! importing the file again. The same dialog offers Move to origin (`origin` of the same
 //! commands, off unless ticked, #12543): the import is moved so its box is centred on X and Y
-//! with its base on Z = 0.
+//! with its base on Z = 0. Import mesh in the Form panel asks the same question before it opens
+//! the file as editable Forms (`units` of `form.mesh.import`); a Form keeps the file's
+//! coordinates, so Move to origin is not offered there.
 //!
 //! Only interactive entry points ask ([`file_load::begin`]): a script, the control channel or MCP
 //! calls the commands with their own `units`, or none for millimetres, and never meets a dialog.
@@ -36,6 +38,8 @@ pub struct Ask {
     pub also: Vec<String>,
     /// Their places in a pick of several files in File > Open, the first's and then `also`'s.
     pub picked: Option<Picked>,
+    /// Open it as editable Forms (`form.mesh.import`) instead of importing it as a mesh body.
+    pub form: bool,
 }
 
 /// Files that state no unit of their own and take one when imported.
@@ -54,7 +58,42 @@ pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
     let tab = insert.then(|| app.docs.active_tab());
     enqueue(
         app,
-        Prompt::Mesh(Ask { path: path.into(), insert, choice: default_choice(), mesh: false, origin: false, tab, also: Vec::new(), picked: None }),
+        Prompt::Mesh(Ask {
+            path: path.into(),
+            insert,
+            choice: default_choice(),
+            mesh: false,
+            origin: false,
+            tab,
+            also: Vec::new(),
+            picked: None,
+            form: false,
+        }),
+    );
+    true
+}
+
+/// Ask for the unit of `path` before Import mesh opens it as editable Forms in the design shown
+/// now. Returns whether the file was held for the answer; a 3MF file states its own unit and goes
+/// on at once.
+pub fn ask_form(app: &mut SolveApp, path: &str) -> bool {
+    if !needs_unit(path) {
+        return false;
+    }
+    let tab = Some(app.docs.active_tab());
+    enqueue(
+        app,
+        Prompt::Mesh(Ask {
+            path: path.into(),
+            insert: false,
+            choice: default_choice(),
+            mesh: false,
+            origin: false,
+            tab,
+            also: Vec::new(),
+            picked: None,
+            form: true,
+        }),
     );
     true
 }
@@ -78,6 +117,7 @@ pub fn ask_ply_as_mesh(app: &mut SolveApp, path: &str) -> bool {
             tab,
             also: Vec::new(),
             picked: None,
+            form: false,
         }),
     );
     true
@@ -108,7 +148,10 @@ fn ask_batch(app: &mut SolveApp, mut paths: Vec<String>) {
         return;
     }
     let tab = Some(app.docs.active_tab());
-    enqueue(app, Prompt::Mesh(Ask { path: first, insert: true, choice: default_choice(), mesh, origin: false, tab, also: paths, picked: None }));
+    enqueue(
+        app,
+        Prompt::Mesh(Ask { path: first, insert: true, choice: default_choice(), mesh, origin: false, tab, also: paths, picked: None, form: false }),
+    );
 }
 
 /// The question about the STL and OBJ files among several picked in File > Open: one unit for all
@@ -116,7 +159,17 @@ fn ask_batch(app: &mut SolveApp, mut paths: Vec<String>) {
 pub(crate) fn question(paths: Vec<String>, picked: Picked) -> Option<Ask> {
     let mut paths = paths.into_iter();
     let path = paths.next()?;
-    Some(Ask { path, insert: false, choice: default_choice(), mesh: false, origin: false, tab: None, also: paths.collect(), picked: Some(picked) })
+    Some(Ask {
+        path,
+        insert: false,
+        choice: default_choice(),
+        mesh: false,
+        origin: false,
+        tab: None,
+        also: paths.collect(),
+        picked: Some(picked),
+        form: false,
+    })
 }
 
 /// The unit chosen when the dialog opens: millimetres, the unit a file is read in without one.
@@ -132,16 +185,30 @@ fn unit_at(choice: usize) -> &'static str {
 /// The dialog, while a file waits for its unit.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut ask) = app.mesh_units.clone() else { return };
+    // Forms open in the design they were asked for: the question waits while another design is
+    // shown, and goes with its design when that is closed.
+    if ask.form
+        && let Some(tab) = ask.tab
+        && tab != app.docs.current_tab()
+    {
+        if !app.docs.tab_open(tab) {
+            app.mesh_units = None;
+        }
+        return;
+    }
     let file = file_label(&ask);
     // The symbols themselves (mm, cm, m, in, ft), as everywhere else units are chosen.
     let names: Vec<&str> = UNITS.iter().map(|(name, _)| *name).collect();
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_mesh_units"), "import", tr!("ui.point_cloud_units")).show(ctx, true, |ui| {
         ui_kit::text(ui, &file, ui_kit::Text::Report("file", false));
         ui_kit::choice_row(ui, tr!("ui.units"), "mesh_units", &mut ask.choice, &names);
-        let origin = ui_kit::checkbox(ui, tr!("ui.mesh_import_origin"), &mut ask.origin).backing_on_hover_text(tr!("ui.mesh_import_origin_tip"));
-        // Named like the dialog's buttons: outside a labelled row the checkbox's own handle
-        // is a bare `dialog:`, which scripts can't tell apart.
-        crate::scenario::publish_handle("mesh_units:origin", origin.rect.center());
+        // A Form keeps the file's coordinates: there is nothing to move.
+        if !ask.form {
+            let origin = ui_kit::checkbox(ui, tr!("ui.mesh_import_origin"), &mut ask.origin).backing_on_hover_text(tr!("ui.mesh_import_origin_tip"));
+            // Named like the dialog's buttons: outside a labelled row the checkbox's own handle
+            // is a bare `dialog:`, which scripts can't tell apart.
+            crate::scenario::publish_handle("mesh_units:origin", origin.rect.center());
+        }
     });
     for (handle, key) in [("mesh_units:ok", "dialog:ok"), ("mesh_units:cancel", "dialog:cancel")] {
         if let Some(at) = crate::scenario::handle_at(key) {
@@ -152,6 +219,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Action::Ok => {
             app.mesh_units = None;
             match &ask.picked {
+                _ if ask.form => crate::forms_prototype::start_mesh_import(app, ask.path.clone(), Some(unit_at(ask.choice))),
                 Some(picked) => answered(app, picked, requests(&ask)),
                 None => {
                     for request in requests(&ask) {
@@ -353,6 +421,68 @@ mod tests {
         assert_eq!(sent.len(), 3);
         assert!(sent.iter().all(|r| r.options.get("units") == Some(&json!("in")) && r.options.get("origin") == Some(&json!(true))));
         assert!(sent[2].mesh, "the PLY is inserted as a mesh");
+    }
+
+    /// Whether the shown design holds a Form opened from a file, once the worker is done.
+    fn form_imported(h: &mut crate::scenario::Harness) -> bool {
+        for _ in 0..500 {
+            if h.app.session.forms_prototype.as_ref().is_some_and(|f| f.imported.is_some()) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.frames(1);
+        }
+        false
+    }
+
+    #[test]
+    fn import_mesh_as_form_asks_the_unit_without_move_to_origin_and_starts_the_form_import() {
+        let mut h = crate::scenario::Harness::new();
+        assert!(!ask_form(&mut h.app, "part.3mf"), "a 3MF states its own unit");
+        let path = ascii_stl("form");
+        assert!(ask_form(&mut h.app, &path.to_string_lossy()));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("mesh_units:ok").is_some());
+        assert!(crate::scenario::handle_at("mesh_units:origin").is_none(), "a Form keeps the file's coordinates");
+        h.step(&json!({"click": {"handle": "mesh_units:ok"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.mesh_units.is_none());
+        assert!(form_imported(&mut h), "OK opens the file as a Form");
+        assert!(h.app.file_load.idle(), "and no mesh body import");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_forms_unit_question_waits_for_its_design_and_goes_with_it() {
+        let mut h = crate::scenario::Harness::new();
+        let path = ascii_stl("tab");
+        let first = h.app.docs.active_tab();
+        assert!(ask_form(&mut h.app, &path.to_string_lossy()));
+        // Another design is shown: the question is not, and nothing can start there.
+        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        let second = h.app.docs.current_tab();
+        assert_ne!(second, first);
+        h.frames(3);
+        assert!(crate::scenario::handle_at("mesh_units:ok").is_none(), "asked for the first design only");
+        assert!(h.app.mesh_units.is_some() && !crate::forms_prototype::interchange_running(&h.app));
+        // Back in its design the question comes back, and OK starts the import there.
+        assert!(crate::documents::select_tab(&mut h.app, first));
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "mesh_units:ok"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.mesh_units.is_none());
+        assert!(form_imported(&mut h), "the Form opens in its design");
+        assert_eq!(h.app.docs.current_tab(), first);
+        // A question whose design is closed is dropped.
+        let mut h = crate::scenario::Harness::new();
+        let first = h.app.docs.active_tab();
+        assert!(ask_form(&mut h.app, &path.to_string_lossy()));
+        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        crate::documents::close_clean_tab(&mut h.app, first, &json!({}), None).unwrap();
+        h.frames(3);
+        assert!(h.app.mesh_units.is_none(), "its design is gone");
+        assert!(!crate::forms_prototype::interchange_running(&h.app) && h.app.session.forms_prototype.is_none());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

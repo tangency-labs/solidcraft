@@ -2825,6 +2825,7 @@ impl SolveApp {
                     | "form.pipe"
                     | "form.extrude"
                     | "form.blend.import"
+                    | "form.mesh.import"
                     | "form.edit_face"
             ) {
                 forms_prototype::opened(self);
@@ -3735,6 +3736,10 @@ impl SolveApp {
         }
         if matches!(id, "form.blend.import" | "form.blend.export") {
             forms_prototype::pick_blend(self, id == "form.blend.import");
+            return;
+        }
+        if id == "form.mesh.import" {
+            forms_prototype::pick_mesh(self);
             return;
         }
         if id == "ui.palette" {

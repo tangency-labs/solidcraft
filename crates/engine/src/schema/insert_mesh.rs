@@ -81,7 +81,7 @@ fn names_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<StepNamesParam>, 
     })
 }
 
-fn units_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MeshUnits>, D::Error> {
+pub(crate) fn units_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MeshUnits>, D::Error> {
     let value = Value::deserialize(d)?;
     match &value {
         Value::Null => Ok(None),

@@ -45,6 +45,12 @@ pub use combine_preview::{BrowserPreview, BrowserPreviewHost, BrowserPreviewOutc
 #[cfg(target_arch = "wasm32")]
 pub use diagnostics::{BrowserCheckHost, BrowserCheckOutcome};
 pub(crate) use interchange::pick as pick_blend;
+pub(crate) use interchange::{pick_mesh, start_mesh_import};
+/// A .blend or mesh file is being read or written on the worker.
+#[cfg(test)]
+pub(crate) fn interchange_running(app: &SolveApp) -> bool {
+    app.forms_prototype.interchange.is_some()
+}
 use surface::Element;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -480,6 +486,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
             | "form.pipe"
             | "form.extrude"
             | "form.blend.import"
+            | "form.mesh.import"
     ) {
         app.forms_prototype.elements.clear();
         app.forms_prototype.selected.clear();
