@@ -221,6 +221,25 @@ fn feature_and_zone_shape_are_validated_together() {
                 }
             }
         }
+        // A diameter takes what a surface takes for runout, and what a derived feature takes for the rest.
+        let on = if matches!(characteristic, CircularRunout | TotalRunout) { S } else { D };
+        for shape in [W, Dia, Sphere] {
+            let mut f = valid_characteristic(characteristic);
+            f.feature = Feature::DiameterOfSize;
+            f.zone.shape = shape;
+            assert_eq!(f.validate().is_ok(), allowed.contains(&(on, shape)), "{characteristic:?} on a diameter, {shape:?}");
+        }
+    }
+    for characteristic in [CircularRunout, TotalRunout] {
+        let mut f = valid_characteristic(characteristic);
+        f.feature = Feature::DerivedFeatureOfSize;
+        assert_eq!(f.validate(), Err(Invalid(RUNOUT_NEEDS_SURFACE)));
+        f.feature = Feature::DiameterOfSize;
+        f.zone.material = Some(MaterialModifier::Maximum);
+        assert_bad(&f);
+        f.zone.material = None;
+        f.datums.clear();
+        assert_bad(&f);
     }
     let mut f = valid_characteristic(Characteristic::Flatness);
     f.zone.shape = ZoneShape::Diameter;
