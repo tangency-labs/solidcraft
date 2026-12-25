@@ -4678,6 +4678,32 @@ impl<'target> FilletSession<'target> {
         })
     }
 
+    /// Not upstream (SolidCraft #38487): whether the one blend prepared here, of the size `asked`
+    /// (a round's radius, a chord blend's chord), adds material along an open edge and is
+    /// larger than the faces beside it allow, by the size a refusal of it names
+    /// ([`FilletExecutive::lone_fill_past_its_faces`]). Asked of a prepared session, before its
+    /// corners: nothing is built. `false` where that is not known, and for a closed edge, whose
+    /// blend also meets itself where the edge closes.
+    ///
+    /// # Errors
+    /// Those of the sizing and the topology lookups.
+    pub fn lone_fill_past_its_faces(&mut self, k: &mut Kernel, asked: f64) -> Result<bool> {
+        for solver in self.objects.solvers.iter().flatten() {
+            let Some(edgeuse) = solver.base().edgeuse(0)? else {
+                return Ok(false);
+            };
+            let Some(edge) = crate::topology::edgeuse::p1::edge(self.objects.target, edgeuse)?
+            else {
+                return Ok(false);
+            };
+            if crate::topology::edge::is_closed(self.objects.target, edge)? {
+                return Ok(false);
+            }
+        }
+        self.executive
+            .lone_fill_past_its_faces(k, &mut self.objects, asked)
+    }
+
     /// The chamfer's first distance (its setback along its first face) at which a chamfer
     /// refused as too large builds: the fit `fit` ([`Self::fit_size`], or a refusal's) read
     /// through the chamfer's definition on its edge ([`FilletSolver::chamfer`]). At the

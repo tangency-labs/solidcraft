@@ -395,7 +395,7 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| None)?;
+        let rounded = super::on_a_carried_face(|| blend(&carried)).map_err(|_| None)?;
         let rolled_onto_other = ops
             .rolled_off_other_face(c, &carried, &rounded)
             .map_err(failed("checking the rolled face"))?;

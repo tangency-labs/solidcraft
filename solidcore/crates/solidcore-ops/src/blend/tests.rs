@@ -488,6 +488,90 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     assert!(coupled.is_ok(), "{coupled:?}");
 }
 
+/// (solidcraft#38487) A blend refused for its pieces missing each other is tried again, at the
+/// looser tolerance, unless a face is carried on and it is known to be too large for its faces,
+/// which is asked once, after the first refusal and of such a refusal only. Counted in tries, each
+/// with the state it ran in.
+#[test]
+fn a_refused_blend_is_tried_looser_unless_it_is_known_not_to_fit() {
+    let tries = |past: bool, refusal: Error| {
+        let ran = std::cell::RefCell::new(Vec::new());
+        let asked = std::cell::Cell::new(0);
+        let made: Result<()> = or_at_a_looser_tolerance(
+            || {
+                ran.borrow_mut().push(tolerance_try());
+                Err(refusal.clone())
+            },
+            || {
+                asked.set(asked.get() + 1);
+                Ok(past)
+            },
+        );
+        assert_eq!(made, Err(refusal.clone()), "the first refusal stands");
+        assert_eq!(tolerance_try(), ToleranceTry::Outside, "put back");
+        (ran.into_inner(), asked.get())
+    };
+    let (first, looser) = (ToleranceTry::First, ToleranceTry::Looser);
+    on_a_carried_face(|| {
+        assert_eq!(tries(false, Error::NotSolid), (vec![first, looser], 1));
+        assert_eq!(tries(true, Error::NotSolid), (vec![first], 1));
+        assert_eq!(tries(true, Error::NoRoom), (vec![first], 0), "no miss");
+        let stopped: Result<()> =
+            or_at_a_looser_tolerance(|| Err(Error::NotSolid), || Err(Error::Cancelled));
+        assert_eq!(stopped, Err(Error::Cancelled), "a stop is a stop");
+    });
+    // on the body itself it is tried again whatever its size, and the question is not asked
+    assert!(!on_a_carried_face_now(), "put back");
+    assert_eq!(tries(true, Error::NotSolid), (vec![first, looser], 0));
+}
+
+/// (solidcraft#38487) What is known not to fit. A floor 5 wide (y 0 to 5, at z 4) at the foot of a
+/// wall 8 tall: a ball touching both has its contacts its radius from the foot, so the floor's far
+/// edge bounds the radius at 5, and a chord blend's chord, `sqrt(2)` times that between square
+/// faces, at 7.071. A size under the bound is not known not to fit; nor is any size of a convex
+/// edge (it takes material off), of a closed one, of two edges, or of a chamfer.
+#[test]
+fn a_lone_fill_is_past_its_faces_only_beyond_the_room_beside_its_edge() {
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let at = |b: &Body, p: [f64; 3]| crate::pick::edges(b, &[p], 1e-6).unwrap().unwrap()[0];
+    let step = cut(
+        crate::make_box([0.0; 3], [20.0, 9.0, 12.0]).unwrap(),
+        crate::make_box([-1.0, -1.0, 4.0], [22.0, 6.0, 9.0]).unwrap(),
+    );
+    let foot = at(&step, [10.0, 5.0, 4.0]);
+    let past = |kind: Blend, edges: &[usize], size: f64| {
+        lone_fill_past_its_faces(&step, None, kind, edges, &vec![size; edges.len()]).unwrap()
+    };
+    for kind in [Blend::Round, Blend::Curvature] {
+        assert!(!past(kind, &[foot], 4.9), "{kind:?} in the room");
+        assert!(past(kind, &[foot], 5.1), "{kind:?} past it");
+    }
+    assert!(!past(Blend::Chord, &[foot], 7.0), "the chord in the room");
+    assert!(past(Blend::Chord, &[foot], 7.2), "the chord past it");
+    let top = at(&step, [10.0, 5.0, 12.0]);
+    assert!(!past(Blend::Curvature, &[top], 5.1), "convex");
+    assert!(!past(Blend::Curvature, &[foot, top], 5.1), "two edges");
+    assert!(!past(Blend::Chamfer, &[foot], 5.1), "a chamfer");
+    // through the body's order too
+    let order = step.own_order();
+    let ordered = lone_fill_past_its_faces(&step, Some(&order), Blend::Curvature, &[foot], &[5.1]);
+    assert_eq!(ordered, Ok(true));
+
+    // a hole of radius 6 sunk 8 into a block 12 tall, its floor's rim one closed concave edge: a
+    // round of 6.5 is past the floor's middle, but its two ends meet, so it is not answered here
+    let sunk = cut(
+        crate::make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 12.0]).unwrap(),
+        crate::make_cylinder([0.0, 0.0, 4.0], 6.0, 9.0).unwrap(),
+    );
+    let rim = at(&sunk, [-6.0, 0.0, 4.0]);
+    let closed = lone_fill_past_its_faces(&sunk, None, Blend::Curvature, &[rim], &[6.5]);
+    assert_eq!(closed, Ok(false));
+}
+
 /// The ledge's concave foot and a convex edge meet at its end. Even when the
 /// blend is refused, separating them would discard their corner construction.
 #[test]
