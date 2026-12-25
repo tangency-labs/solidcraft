@@ -22,6 +22,7 @@ use solidcore::boolean::apart::group_boxes;
 use solidcore::boolean::api_brep as sm;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
+use solidcore::mass::enclosure::{faces_volume_sign, VolumeSign};
 use solidcore::topology::brep::p2::ArenaNotifyState;
 use solidcore::topology::brep::p3::{brep_copy, delete_face, DeleteFaceOptions};
 use solidcore::topology::face::p2::face_side_regions;
@@ -104,13 +105,28 @@ fn near(a: Option<&Extent3d>, b: Option<&Extent3d>) -> bool {
 }
 
 impl Solids {
-    /// Those of `body`, or `None` where they are not bodies of their own.
+    /// Those of `body`, or `None` where they are not bodies of their own, or two touch at faces
+    /// and one of the solids is not proved to face out.
     fn of(body: &Body) -> Result<Option<Self>> {
         read_body("touching_solids", body, |k, b| {
             let Some(faces) = faces_of_solids(b)? else {
                 return Ok(None);
             };
             let (boxes, face_to_face) = group_boxes(k, b, &faces)?;
+            // (#39345) a STEP file's body can hold a solid inside out beside sound ones. The
+            // boolean of the whole body sets it right; taken alone it would be kept as it is,
+            // and its volume taken off the others' in the check of the result
+            if face_to_face {
+                let mut read = brep_copy(k, b)?;
+                for solid in &faces {
+                    if !matches!(
+                        faces_volume_sign(k, &mut read, solid)?,
+                        VolumeSign::Positive(_)
+                    ) {
+                        return Ok(None);
+                    }
+                }
+            }
             Ok(Some(Self {
                 faces,
                 boxes,
