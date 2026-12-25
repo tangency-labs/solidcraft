@@ -5065,6 +5065,15 @@ fn with_end_faces<T>(state: EndFaces, run: impl FnOnce() -> T) -> (T, EndFaces) 
     (made, left)
 }
 
+/// Whether `e` refuses a blend's result as open or as not passing the validity check.
+fn left_open_or_not_valid(e: &Error) -> bool {
+    matches!(e, Error::NotSolid)
+        || matches!(
+            e.not_solid_test(),
+            Some(crate::SolidTest::NotManifold | crate::SolidTest::Invalid)
+        )
+}
+
 /// (not upstream, tangency-labs/solidcraft#40184) `run`, a whole blend of `body` with every way
 /// it has to build it; where all of that is refused as not a valid closed solid after a session
 /// continued a free-form end face (a round running out onto a loft's side), `run` a last time with
@@ -5085,15 +5094,7 @@ fn or_with_short_end_faces<T>(body: &Body, run: impl Fn() -> Result<T>) -> Resul
     // the body as the first try finds it, which a failed one leaves so ([`held_or_one_offset`])
     let edits = body.edits_now();
     let refused = match with_end_faces(EndFaces::Watching(false), &run) {
-        (
-            Err(
-                e @ (Error::NotSolid
-                | Error::NotSolidBecause(
-                    crate::SolidTest::NotManifold | crate::SolidTest::Invalid,
-                )),
-            ),
-            EndFaces::Watching(true),
-        ) => e,
+        (Err(e), EndFaces::Watching(true)) if left_open_or_not_valid(&e) => e,
         (made, _) => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
