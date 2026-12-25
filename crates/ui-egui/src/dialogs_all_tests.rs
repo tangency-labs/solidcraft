@@ -2469,7 +2469,7 @@ form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
 form_case!(surface_trim, "surface.trim", []);
-form_case!(surface_untrim, "surface.untrim", ["Holes", "ui.untrim_outer"]);
+form_case!(surface_untrim, "surface.untrim", ["Holes"]);
 form_case!(split_face, "solid.split_face", []);
 form_case!(flange, "sheet.flange", ["Type", "Rule"]);
 form_case!(path_flange, "sheet.path_flange", ["Bend Radius"]);
@@ -7662,6 +7662,8 @@ fn offset_corners_show_for_several_faces_or_a_chain() {
     assert_ne!(before, expected);
     assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1, expected);
 }
+
+form_case!(surface_untrim_outer_boundary, "surface.untrim", ["Holes", "ui.untrim_outer"]);
 
 /// Untrim offers the full turn on a face that turns round an axis only. The choice changes the
 /// outer boundary alone, and a saved full turn stays in the list whatever is picked then.

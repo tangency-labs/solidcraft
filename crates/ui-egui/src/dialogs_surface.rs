@@ -14,7 +14,7 @@ use solidcraft_engine::doc::{
     AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode, SurfaceFilletType,
 };
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::kernel::{Builds as _, Construction, Continuity, OffsetCorners};
+use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 use solidcraft_ui_intent::continuity::{self, Levels};
 
 use crate::SolveApp;
@@ -34,7 +34,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             distance: String = "2 mm".into() => distance.to_string(),
             chain: bool = false => *chain,
             // Saved before the choice (#32027): each face moves on its own.
-            apart: bool = false => corners.is_none_or(|c| c == OffsetCorners::Apart),
+            apart: bool = false => corners.is_none_or(|c| c == solidcraft_engine::kernel::OffsetCorners::Apart),
             tolerance: String = String::new() => tolerance.as_ref().map(ToString::to_string).unwrap_or_default(),
         } => json!({"distance": distance, "corners": if *apart { "apart" } else { "extended" }});
         Stitch("surface.stitch", "STITCH", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
@@ -550,13 +550,6 @@ const BOUNDARY_OPS: [&str; 2] = ["New Body", "Join"];
 /// Which holes Untrim takes away: every one, the picked ones, or none (the outer boundary only).
 const UNTRIM_HOLES: [&str; 3] = ["All", "Picked", "None"];
 
-/// What Untrim does with the outer boundary: left as it is, put back to the surface's natural
-/// bounds, or (faces that turn round an axis only) all the way round.
-const UNTRIM_OUTER: [&str; 3] = ["ui.untrim_outer_keep", "ui.untrim_outer_restore", "ui.untrim_outer_full"];
-
-/// What the engine's warning of a Stitch that stays open holds, whatever the body is called.
-const STITCH_OPEN: &str = "` remains open (boundary edges: ";
-
 /// How far Extend goes: a distance, up to a picked plane, face or body, or two faces' end edges
 /// at each other.
 const EXTENTS: [&str; 3] = ["ui.distance", "ui.to_object", "ui.extend_each_other"];
@@ -1062,6 +1055,10 @@ pub(crate) fn rows(
     enter
 }
 
+/// What Untrim does with the outer boundary: left as it is, put back to the surface's natural
+/// bounds, or (faces that turn round an axis only) all the way round.
+const UNTRIM_OUTER: [&str; 3] = ["ui.untrim_outer_keep", "ui.untrim_outer_restore", "ui.untrim_outer_full"];
+
 /// Untrim's rows. The full turn is offered on a face that turns round an axis, the only ones it
 /// changes, and stays in the list while it is the choice.
 pub(crate) fn untrim_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Surf, inputs: &[SelInput]) -> bool {
@@ -1110,6 +1107,9 @@ fn turns_round(s: &solidcraft_engine::Session, picks: &[Sel]) -> bool {
         })
     })
 }
+
+/// What the engine's warning of a Stitch that stays open holds, whatever the body is called.
+const STITCH_OPEN: &str = "` remains open (boundary edges: ";
 
 /// What the previewed Stitch warns of, and what to try where it stays open. Said below every row,
 /// so that none moves when it comes or goes.
