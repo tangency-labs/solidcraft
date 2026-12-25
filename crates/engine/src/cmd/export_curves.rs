@@ -9,6 +9,7 @@ use solidcraft_doc::SolvedSketch;
 use solidcraft_doc::export_curves::{FittedCurve, SketchCurveSet, sketch_at_copy, sketch_curve_set, sketch_in_component};
 use solidcraft_io::{ComponentCurves, StepAssemblyRoot};
 use solidcraft_kernel::CurveSet;
+use solidcraft_sketch::WireSpace;
 
 use crate::params::bad;
 use crate::schema::file::SketchCurves;
@@ -101,6 +102,13 @@ impl Request {
                     ss.name
                 ));
             }
+            let placed_again = wanted.hidden_elsewhere || wanted.at.len() > 1;
+            if placed_again && ss.sketch.wires.iter().any(|w| w.space == WireSpace::World && w.pts.len() > 1) {
+                out.warnings.push(format!(
+                    "{}: an assembly has a component's curves at each of its placements, so the 3D curves of this sketch that do not move with the component are at each of them too; `structure: products` writes them once",
+                    ss.name
+                ));
+            }
             out.sets.entry(component).or_default().push(drawn.set);
         }
         Ok(out)
@@ -173,7 +181,8 @@ impl Request {
     }
 
     /// The occurrence paths the bodies given by name are placed at; `None` when none was given, or
-    /// every one, which is the whole design as well.
+    /// every one, which is the whole design as well: the STEP options name every body that way when
+    /// they write the PMI of an assembly.
     fn beside_paths(&self, s: &Session) -> Option<BTreeSet<Vec<u64>>> {
         if self.beside.is_empty() {
             return None;

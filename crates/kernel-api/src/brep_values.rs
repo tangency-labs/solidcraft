@@ -70,7 +70,8 @@ pub fn sketch_record_ellipse(plane: &Plane, center: Vec2, major: Vec2, minor: f6
 
 /// A control point spline drawn on `plane` as the record curve that is it, on its domain: its
 /// degree, its full `knots`, a weight for each point and its control points. All weights alike
-/// make a plain B-spline. `None` where the counts do not fit, a weight is not positive or a number
+/// make a plain B-spline; others are taken with the largest as 1, which leaves the curve as it is
+/// and keeps the weighted points finite. `None` where the counts do not fit, a weight is not positive or a number
 /// is not finite.
 pub fn sketch_record_spline(plane: &Plane, degree: usize, knots: &[f64], weights: &[f64], points: &[Vec2]) -> Option<(brep::Curve, [f64; 2])> {
     let n = points.len();
@@ -82,7 +83,12 @@ pub fn sketch_record_spline(plane: &Plane, degree: usize, knots: &[f64], weights
     let interval = [*knots.get(degree)?, *knots.get(n)?];
     let knots = knots.to_vec();
     let curve = if weights.windows(2).any(|w| matches!(w, [a, b] if a != b)) {
-        let homogeneous = points.iter().zip(weights).map(|(p, w)| cad_geom::sketch::plane_to_world_weighted(plane, *p, *w)).collect();
+        let largest = weights.iter().copied().fold(0.0, f64::max);
+        let homogeneous: Vec<[f64; 4]> =
+            points.iter().zip(weights).map(|(p, w)| cad_geom::sketch::plane_to_world_weighted(plane, *p, *w / largest)).collect();
+        if !homogeneous.iter().all(|q| q.iter().all(|x| x.is_finite()) && q[3] > 0.0) {
+            return None;
+        }
         brep::Curve::RationalSpline { knots, homogeneous }
     } else {
         let on = |p: &Vec2| cad_geom::sketch::plane_to_world(plane, *p);
@@ -196,7 +202,11 @@ mod tests {
         assert_eq!(sketch_record_spline(&plane, 2, &knots, &[1.0; 3], &points), Some((flat, [0.0, 2.0])));
         let homogeneous = vec![[5.0, 0.0, 0.0, 1.0], [2.5, 0.5, 1.0, 0.5], [5.0, 3.0, 0.0, 1.0]];
         let weighted = brep::Curve::RationalSpline { knots: knots.to_vec(), homogeneous };
-        assert_eq!(sketch_record_spline(&plane, 2, &knots, &[1.0, 0.5, 1.0], &points), Some((weighted, [0.0, 2.0])));
+        // The same curve whatever the scale of its weights, also where a weight times a coordinate
+        // is past the largest number.
+        for weights in [[1.0, 0.5, 1.0], [2.0, 1.0, 2.0], [1e308, 5e307, 1e308]] {
+            assert_eq!(sketch_record_spline(&plane, 2, &knots, &weights, &points), Some((weighted.clone(), [0.0, 2.0])), "{weights:?}");
+        }
         for (degree, weights) in [(3, vec![1.0; 3]), (2, vec![1.0; 2]), (2, vec![1.0, 0.0, 1.0]), (usize::MAX, vec![1.0; 3])] {
             assert_eq!(sketch_record_spline(&plane, degree, &knots, &weights, &points), None, "{degree} {weights:?}");
         }

@@ -15,8 +15,9 @@ In a script, pass `sketch_curves` to `file.export`, or to `file.export_step` for
 ```
 
 - `true` writes every sketch the view shows. With `bodies`, only the sketches placed with those
-  bodies.
-- A name, an id or a list of them writes those sketches, also when they are hidden.
+  bodies. Naming every body is the whole design, so every sketch shown is written then.
+- A name, or a list of names and ids, writes those sketches, also when they are hidden. A single id
+  goes in a list too: `[5]`.
 - A design with no bodies exports with it.
 - `"sketch_curves_only": true` in `file.export` leaves the bodies out.
 - `false`, an empty list or no `sketch_curves` leaves the file as it is without curves.
@@ -52,7 +53,9 @@ In STEP the sets of a product are in one `GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_
 a `SHAPE_REPRESENTATION_RELATIONSHIP` links to the product's own `SHAPE_REPRESENTATION`. A STEP
 assembly has a component's sketches once, in the component's product and coordinates, so they are at
 each of its placements. If a sketch is hidden at only some of them, a warning says that the file has
-it there too.
+it there too. The same goes for 3D curves of an older design that stay where they are when the
+component moves: with the component placed more than once, the assembly has them at each placement,
+and a warning says so. `"structure": "products"` writes them once.
 
 A flat STEP file and an IGES file have no component tree. They hold a set for each placement, in the
 coordinates of the whole design. The set at a component's first placement has the sketch's name, and

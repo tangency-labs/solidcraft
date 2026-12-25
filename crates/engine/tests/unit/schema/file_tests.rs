@@ -582,6 +582,8 @@ fn the_export_type_reads_the_curves_of_sketches_as_the_handler_does() {
         (json!({"path": "a.stl", "sketch_curves": true}), "`sketch_curves` is for STEP and IGES"),
         (json!({"path": "a.igs", "sketch_curves": true, "writer": "cadmpeg"}), "not cadmpeg's"),
         (json!({"path": "a.step", "sketch_curves_only": true}), "needs `sketch_curves`"),
+        (json!({"path": "a.step", "sketch_curves_only": true, "writer": "cadmpeg"}), "needs `sketch_curves`"),
+        (json!({"path": "a.urdf", "sketch_curves_only": true}), "needs `sketch_curves`"),
         (json!({"path": "a.step", "sketch_curves": true, "sketch_curves_only": "yes"}), "must be true or false"),
         (json!({"path": "a.step", "sketch_curves": true, "sketch_curves_only": true, "bodies": ["Body1"]}), "leave out `bodies`"),
         (json!({"path": "a.step", "sketch_curves": true, "sketch_curves_only": true, "visible_only": true}), "leave out `bodies`"),

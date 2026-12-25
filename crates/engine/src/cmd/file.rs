@@ -5910,6 +5910,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if visible_only(p, cmd)? && crate::schema::file::refuses_visible_only(format) {
         return Err(bad(cmd, crate::schema::file::VISIBLE_ONLY_NOT_AVAILABLE));
     }
+    // Read before cadmpeg's writer, URDF, MJCF and SDF go their own way, so none drops it silently.
+    let bodies_chosen = !string_list(cmd, p, "bodies")?.is_empty() || visible_only(p, cmd)?;
+    let alone = crate::schema::file::curves_alone(p.get("sketch_curves_only"), sketch_curves.is_some(), bodies_chosen).map_err(|e| bad(cmd, e))?;
     if writer == Some(crate::schema::file::ExportWriter::Cadmpeg) {
         mesh_parts(s, p, cmd, format)?;
         return export_cadmpeg(
@@ -5939,8 +5942,6 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let quality = mesh_quality(p, cmd)?;
     let parts = mesh_parts(s, p, cmd, format)?;
-    let bodies_chosen = !string_list(cmd, p, "bodies")?.is_empty() || visible_only(p, cmd)?;
-    let alone = crate::schema::file::curves_alone(p.get("sketch_curves_only"), sketch_curves.is_some(), bodies_chosen).map_err(|e| bad(cmd, e))?;
     let shown = if alone { None } else { shown_bodies(s, cmd, p)? };
     let only_curves = shown.is_none();
     if only_curves && sketch_curves.is_none() {

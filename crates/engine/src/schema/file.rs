@@ -216,7 +216,7 @@ impl JsonSchema for SketchCurvesParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "True for the sketches the view shows, or one sketch or a list of them by name or id. A number is an id; a string is an exact name, then an id.",
+            "description": "True for the sketches the view shows, the name of one sketch, or a list of names and ids. In the list a number is an id; a string is an exact name, then an id.",
             "anyOf": [
                 {"type": "boolean"},
                 {"type": "string"},

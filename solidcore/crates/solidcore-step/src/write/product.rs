@@ -1486,6 +1486,26 @@ mod tests {
         assert!(refused.contains("Rim line") && refused.contains("c0"), "{refused}");
     }
 
+    /// A spline over an interval that leaves out a span of 1e-13 at one end is without that span's
+    /// 10 mm, and one that misses an end by rounding is the whole spline.
+    #[test]
+    fn a_spline_ends_at_its_interval_beside_a_narrow_span() {
+        use solidcore_record::brep::Curve;
+        let points = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]];
+        let corner = |t: f64| Curve::Spline { knots: vec![0.0, 0.0, t, 1.0, 1.0], points: points.clone() };
+        let ends = |curve: &Curve, interval: [f64; 2]| {
+            let b = curves::bounded(curve, interval, MIN_UNCERTAINTY).unwrap();
+            (b.start, b.end)
+        };
+        let near_end = 1.0 - 1e-13;
+        assert_eq!(ends(&corner(1e-13), [1e-13, 1.0]), (points[1], points[2]));
+        assert_eq!(ends(&corner(near_end), [0.0, near_end]), (points[0], points[1]));
+        let whole = curves::bounded(&corner(0.5), [0.0, 1.0], MIN_UNCERTAINTY).unwrap();
+        for interval in [[1e-14, 1.0], [0.0, 1.0 - 1e-14], [-1e-14, 1.0 + 1e-14]] {
+            assert_eq!(curves::bounded(&corner(0.5), interval, MIN_UNCERTAINTY).unwrap(), whole, "{interval:?}");
+        }
+    }
+
     /// Curves beside a body leave the body's entities as they are, and no curves leave the file as
     /// it is without them.
     #[test]

@@ -3635,6 +3635,30 @@ fn tangent_in_reopened_mixed_space_component_sketch_picks_local_closer_end() {
     assert!(sp0.y.abs() < 1e-6 && sp0.z.abs() < 1e-6 && sp1.y.abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
 }
 
+/// A STEP assembly has a component's curves at each of its placements, also a curve of an older
+/// design that stays where it is in the world: with the component placed twice, the reply says so.
+/// The flat file has that curve once, where it is, and nothing to say.
+#[test]
+fn an_exported_assembly_says_that_a_world_curve_is_at_each_placement() {
+    let (mut s, _, _, _) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[Vec3::new(17.0, 32.0, 45.0), Vec3::new(17.0, 32.0, 55.0)]).unwrap();
+    s.refresh();
+    run(&mut s, "sketch.finish", json!({}));
+    let path = std::env::temp_dir().join(format!("solidcraft-world-curve-{}.step", std::process::id()));
+    let file = path.to_string_lossy().into_owned();
+    let mut export = |mut p: Value| {
+        p["path"] = Value::from(file.as_str());
+        p["sketch_curves"] = Value::from(true);
+        let reply = run(&mut s, "file.export_step", p);
+        let sets = std::fs::read_to_string(&path).unwrap().matches("=GEOMETRIC_CURVE_SET(").count();
+        (sets, reply["warnings"].to_string().contains("do not move with the component"))
+    };
+    assert_eq!(export(json!({})), (1, true));
+    assert_eq!(export(json!({"structure": "products"})), (1, false));
+    let _ = std::fs::remove_file(&path);
+}
+
 fn arc_end_tangent(s: &Session, id: &str, at_end: bool) -> Vec3 {
     let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
     let w = sk.wires.iter().find(|w| w.id == id).unwrap();

@@ -21,7 +21,8 @@ use solidcraft_sketch::{LinkGeom, WireCurve, WireSpace};
 use crate::eval::SolvedSketch;
 use crate::{Document, Mat, Result};
 
-/// How far (mm) taking the joints out of a spline drawn in pieces may move it: rounding.
+/// How far (mm) taking the joints out of a spline drawn in pieces may move it, and how far off a
+/// spline through points needs no word: rounding.
 const JOINT: f64 = 1e-9;
 
 /// The turn (radians) past which two pieces of a curve known by its points meet at a corner, which
@@ -65,7 +66,7 @@ pub fn sketch_curve_set(ss: &SolvedSketch) -> Result<SketchCurveSet> {
         let exact = crate::project::wire_exact_curves(wire)?;
         if exact.is_empty() || exact.iter().any(|c| matches!(c.curve, RecordCurve::SurfaceIntersection { .. })) {
             let (curves, off) = through(&wire.pts)?;
-            if off > 0.0 {
+            if off > JOINT {
                 out.fitted.push(FittedCurve { curve: wire.id.clone(), off });
             }
             add(&wire.id, curves);

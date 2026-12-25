@@ -130,11 +130,22 @@ pub fn split(ctrl: &[HPoint], x: f64) -> (Vec<HPoint>, Vec<HPoint>) {
 /// both inner points lie equally far off on one side of a chord they are beside. The distance to a
 /// segment is convex and is 0 at both ends, so at `x` it is at most `3x(1 - x)² + 3x²(1 - x)`,
 /// itself at most 3/4, of the inner points' larger distance.
+///
+/// The bound holds the rounding of that distance. Any point of the chord is at least as far as the
+/// nearest one, so only the way from the chosen point counts, not where on the chord it is: a
+/// difference, a product and a sum on coordinates of at most `m` and `2m`, 9 roundings of `m` over
+/// the three axes, and a relative part of 6 roundings in the last difference, the length and the
+/// product here. Both are taken with room to spare.
 #[must_use]
 pub fn cubic_off_chord([p0, p1, p2, p3]: [Vec3; 4]) -> f64 {
+    use crate::interval::gamma;
     use crate::vec_geom::Vec3Geom as _;
     let off = |p: Vec3| p.dist_to_segment(p0, p3);
-    0.75 * off(p1).max(off(p2))
+    let m = [p0, p1, p2, p3]
+        .iter()
+        .flat_map(|p| [p.x, p.y, p.z])
+        .fold(0.0, |m: f64, x| m.max(x.abs()));
+    0.75 * (off(p1).max(off(p2)) * (1.0 + gamma(8)) + gamma(16) * m)
 }
 
 /// Rounds of halving [`chain_meets_itself`] tries before it answers that the chain may meet
@@ -542,7 +553,10 @@ mod tests {
     use super::*;
 
     /// A symmetric arch with its inner points 4 off its chord rises to 3 at its middle, which is
-    /// the bound; no cubic goes past the bound, an S and one that overshoots its end among them.
+    /// the bound but for its rounding, 16 units of 2^-53 of the 10 its coordinates reach; no cubic
+    /// goes past the bound, an S and one that overshoots its end among them. Nor does one far from
+    /// the origin whose inner points round onto the chord: at a quarter it is 6.27e-12 off, worked
+    /// out in fractions.
     #[test]
     fn a_cubic_stays_within_its_bound_off_its_chord() {
         use crate::vec_geom::Vec3Geom as _;
@@ -553,7 +567,7 @@ mod tests {
             v(7.0, 0.0, 4.0),
             v(10.0, 0.0, 0.0),
         ];
-        assert_eq!(cubic_off_chord(arch), 3.0);
+        assert!((3.0..3.0 + 1e-13).contains(&cubic_off_chord(arch)));
         let snake = [
             v(0.0, 0.0, 0.0),
             v(3.0, 5.0, 0.0),
@@ -575,10 +589,17 @@ mod tests {
         assert!((farthest(arch) - 3.0).abs() < 1e-12);
         for c in [snake, over] {
             assert!(
-                farthest(c) > 0.0 && farthest(c) <= cubic_off_chord(c) + 1e-12,
+                farthest(c) > 0.0 && farthest(c) <= cubic_off_chord(c),
                 "{c:?}"
             );
         }
+        let straight = [
+            v(1_000_000.0, 1_000_000.0, 0.0),
+            v(1_000_003.0, 1_000_000.9, 0.0),
+            v(1_000_007.0, 1_000_002.1, 0.0),
+            v(1_000_010.0, 1_000_003.0, 0.0),
+        ];
+        assert!((6.27e-12..1e-8).contains(&cubic_off_chord(straight)));
     }
 
     /// The cubic x = 5 (s³ − 3s), y = 5 s² for s in −3…3 crosses itself at (0, 15), at

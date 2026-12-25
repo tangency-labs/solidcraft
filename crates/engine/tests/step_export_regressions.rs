@@ -305,7 +305,7 @@ fn sketch_curves_are_where_the_component_is_placed() {
     // The one occurrence's placement: from the product's own origin to 100 mm along X.
     let [placement] = file.of_kind("ITEM_DEFINED_TRANSFORMATION")[..] else { panic!("one placement") };
     let (a, b) = (file.origin(&placement[2]), file.origin(&placement[3]));
-    assert_eq!([(b[0] - a[0]).abs(), (b[1] - a[1]).abs(), (b[2] - a[2]).abs()], [100.0, 0.0, 0.0]);
+    assert_eq!([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [100.0, 0.0, 0.0]);
 
     s.execute("file.export_step", &json!({"path": path, "sketch_curves": true, "structure": "products"})).unwrap();
     let sets = StepFile::read(&path).sets();
@@ -364,7 +364,8 @@ fn sketch_curves_beside_a_solid_leave_the_solid_as_it_is() {
 
 /// #40200: `sketch_curves_only` writes the sketches asked for and no body, in STEP and IGES and in a
 /// design with components, as a right-click on a sketch exports that one. It takes curves to write,
-/// and no choice of bodies beside them.
+/// and no choice of bodies beside them. Every body named is the whole design, the sketches of a
+/// component without a body among them; one of two bodies takes only the sketches placed with it.
 #[test]
 fn one_sketch_exports_without_the_bodies_beside_it() {
     let mut s = crate::session();
@@ -390,6 +391,15 @@ fn one_sketch_exports_without_the_bodies_beside_it() {
     let file = IgesFile::read(&path);
     assert_eq!([110, 100, 126, 402, 186, 144].map(|kind| file.count(kind)), [1, 1, 1, 1, 0, 0]);
     let _ = std::fs::remove_file(&path);
+    let beside_plate = export_path("beside-plate.step");
+    let sets_beside_plate = |s: &mut Session| {
+        s.execute("file.export_step", &json!({"path": beside_plate, "bodies": ["Plate"], "sketch_curves": true})).unwrap();
+        StepFile::read(&beside_plate).sets().len()
+    };
+    assert_eq!(sets_beside_plate(&mut s), 2);
+    run(&mut s, json!([{"command":"solid.box","params":{"length":5,"width":5,"height":5,"body_name":"Pin"}}]));
+    assert_eq!(sets_beside_plate(&mut s), 0);
+    let _ = std::fs::remove_file(&beside_plate);
     for (p, says) in [
         (json!({"sketch_curves_only": true}), "needs `sketch_curves`"),
         (json!({"sketch_curves": true, "sketch_curves_only": true, "bodies": ["Plate"]}), "leave out `bodies`"),

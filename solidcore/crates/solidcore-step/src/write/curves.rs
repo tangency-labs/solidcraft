@@ -29,8 +29,8 @@ use crate::geom::{Curve, P3, Trim, TrimPreference, norm, sub};
 use crate::p21::Param;
 use crate::read::R;
 
-/// How near to a whole turn (radians) an arc is the whole circle or ellipse, and how near to the
-/// ends of its domain (relative to it) an interval of a spline is all of it: rounding.
+/// How near to a whole turn (radians) an arc is the whole circle or ellipse, and how near to an end
+/// of its domain, in parts of the span there, an interval of a spline reaches it: rounding.
 const WHOLE: f64 = 1e-12;
 
 /// A curve with two ends: a STEP curve over a range of its parameter.
@@ -161,12 +161,19 @@ fn domain(knots: &[f64], count: usize) -> R<[f64; 2]> {
 /// The part of a B-spline on `interval`, its knots and `controls`, exactly
 /// ([`solidcore_nurbs::spline::segment`]); `None` where that is all of a spline that already
 /// starts at its first control point and ends at its last, which is written as it is.
+///
+/// An end is taken as the domain's where it is within [`WHOLE`] of the first or last span: a
+/// spline of degree `p` goes at most `p` legs of its control polygon over that span, so its end
+/// moves by `p * WHOLE` of the longest leg at most. A part of the whole domain has no such bound,
+/// as a span may be narrower than it. Past the domain there is no curve to lose.
 fn cut(knots: &[f64], count: usize, [t0, t1]: [f64; 2], controls: impl Fn() -> Vec<HPoint>) -> R<Option<(Vec<f64>, Vec<HPoint>)>> {
     let p = degree(knots, count)?;
     let [lo, hi] = domain(knots, count)?;
-    let near = WHOLE * (hi - lo);
-    let from = if (t0 - lo).abs() <= near { lo } else { t0 };
-    let to = if (t1 - hi).abs() <= near { hi } else { t1 };
+    let first = knots.iter().copied().find(|k| *k > lo).unwrap_or(hi);
+    let last = knots.iter().rev().copied().find(|k| *k < hi).unwrap_or(lo);
+    let past = WHOLE * (hi - lo);
+    let from = if lo - t0 <= past && t0 - lo <= WHOLE * (first - lo) { lo } else { t0 };
+    let to = if t1 - hi <= past && hi - t1 <= WHOLE * (hi - last) { hi } else { t1 };
     let clamped = knots.iter().take(p + 1).all(|k| *k == lo) && knots.iter().rev().take(p + 1).all(|k| *k == hi);
     if from == lo && to == hi && clamped {
         return Ok(None);

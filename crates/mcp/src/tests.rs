@@ -1067,6 +1067,9 @@ fn export_tool_writes_the_curves_of_sketches() {
     assert_eq!(holds("plain.step"), (true, false));
     tool(&mut s, "export", json!({"path": at("both.step"), "sketch_curves": true}));
     assert_eq!(holds("both.step"), (true, true));
+    // One sketch needs no list, as in `file.export`.
+    tool(&mut s, "export", json!({"path": at("named.step"), "sketch_curves": "Rim line"}));
+    assert_eq!(holds("named.step"), (true, true));
     let alone = json!({"path": at("alone.step"), "sketch_curves": ["Rim line"], "sketch_curves_only": true});
     let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": alone}]}));
     assert_eq!(r["completed"], 1, "{r}");
