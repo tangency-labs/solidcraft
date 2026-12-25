@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
+use solidcraft_doc::clash_review::Found;
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Bvh, Mesh, NearestBoxes};
@@ -39,12 +40,16 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
      min_volume?: mm³ (default 0.01: smaller overlaps count as contact); clearance?: mm (default 0: report pairs closer than this); \
      nearest?: n (each body of `bodies` gets its n nearest others); pairs?: [[body_a, body_b], …] (exactly these pairs, no `bodies` × `against` product: not with `bodies` or `against`; a body paired with itself is refused, a pair listed twice or in both orders is checked once); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \
      \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null; envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope is never paired with a body inside it); tolerance?: mm (default 1e-6: a gap \
-     below it is contact, 0) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}] and near (below) leave out the pairs declared intended, for the session (inspect.interference exclude_pairs with a reason) or saved in the design (assembly.intended_contact.add): those are intended?: [{a, b, reason, volume_mm3? | distance_mm?, saved?: {a, b: {body? | occurrence? | gone_body?}} (the saved contact's sides: pass each one's value, a body's name or an occurrence's id, to assembly.intended_contact.remove; absent for a pair declared for this session only), session?: true (declared for this session, whose reason is shown; removing the saved contact leaves it intended until the session ends)}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
+     below it is contact, 0); review?: bool (default false; true compares with the last saved check, assembly.clash_review.save_check, whose settings count where this call gives none: each pair of overlaps, near and intended then has review: {state: new | changed | open | to_fix | accepted, decision?: accepted | to_fix | open and reason? (what assembly.clash_review.set or assembly.intended_contact.add saved), change?: moved | value, was?: {volume_mm3?, center?, distance_mm?}, moved_mm?}, and the reply has review: {compared_with? (the saved check), counts {new, changed, open, to_fix, accepted, fixed, not_checked}, fixed: [{a, b, was, decision?, reason?, gone?: [names of the bodies the design no longer has]}], not_checked: [{a, b, why, was?, decision?, reason?}]}; changed: the volume or gap differs by more than 1 % and more than min_volume or tolerance, or the overlap or a body moved by more than 0.1 mm as seen from the other body; a finding is fixed only when the pair was measured clear or a body is gone) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}] and near (below) leave out the pairs declared intended, for the session (inspect.interference exclude_pairs with a reason) or saved in the design (assembly.intended_contact.add): those are intended?: [{a, b, reason, volume_mm3? | distance_mm?, saved?: {a, b: {body? | occurrence? | gone_body?}} (the saved contact's sides: pass each one's value, a body's name or an occurrence's id, to assembly.intended_contact.remove; absent for a pair declared for this session only), session?: true (declared for this session, whose reason is shown; removing the saved contact leaves it intended until the session ends)}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
      a contact's shared volume below min_volume, exact?: false when measured on the meshes}], nearest by body (the same for pairs that overlap: 0); \
      nearest: {body: [{body, distance_mm}]} (omits pairs in unchecked); unchecked: [{a, b, reason, distance_mm?, exact?}] (pairs whose overlap could not be worked out, with non-boolean minimum distance when computable and exact: false when measured on the meshes; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; each pair with an open body (surface body or open shell) that touches or lies inside the other is listed with reason \"open body: not checked ...\" (and distance_mm when computable); the result's `bodies` counts the solid bodies only); unchecked_count (length of `unchecked`; non-zero means the check is incomplete); pairs_checked; \
      pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); pairs_tested (the pairs measured or taken from an earlier call, as pairs_checked); truncated (true when more than 200000 pairs have boxes that meet, each box grown by half the clearance: the pairs past 200000 are not measured); ms and elapsed_ms (how long it took); note?: string (when the call makes no pair, so nothing was checked: one body in `bodies` and no `against`, or fewer than two solid bodies, or `bodies`, `against`, `pairs`, `skip_within` or `envelopes` leave none). Distances are measured on the exact faces and edges, the meshes only rule pairs out",
 )];
 
+/// Overlaps below this count as contact unless the call says otherwise (mm³).
+pub(super) const MIN_VOLUME: f64 = 0.01;
+/// Gaps below this are contact unless the call says otherwise (mm).
+pub(super) const TOLERANCE: f64 = 1e-6;
 /// Most bodies one call takes.
 const MAX_BODIES: usize = 20_000;
 /// Most pairs whose grown boxes meet that one call measures.
@@ -95,7 +100,7 @@ impl Drop for KernelFormGuard<'_> {
 }
 
 /// Worker thread cap for `inspect.clearance`, scaled down when host memory headroom is tight.
-fn clearance_worker_limit(items: usize, avail_bytes: Option<u64>) -> usize {
+pub(super) fn clearance_worker_limit(items: usize, avail_bytes: Option<u64>) -> usize {
     let cap = match avail_bytes {
         Some(avail) if avail < (2u64 << 30) => 1,
         Some(avail) if avail < (4u64 << 30) => 2,
@@ -344,8 +349,38 @@ struct PairResult {
     unchecked: Option<String>,
 }
 
+/// What [`check`] found, for a review of it.
+pub(super) struct Checked {
+    pub reply: ClearanceReply,
+    /// Every overlap and every pair closer than the clearance, the ones declared intended among
+    /// them: the two bodies, and how they meet.
+    pub found: Vec<(String, String, Found)>,
+    /// For each pair asked for, what the check says of it.
+    pub answers: Vec<PairAnswer>,
+}
+
+/// What a check says of one pair of bodies.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum PairAnswer {
+    /// They overlap or are closer than the clearance.
+    Found,
+    /// Measured, or ruled out by their boxes, and neither.
+    Clear,
+    /// They could not be measured: why.
+    Unmeasured(String),
+    /// The call leaves the pair out.
+    LeftOut,
+}
+
 pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.clearance";
+    let reply = if super::clash_review::requested(p, cmd)? { super::clash_review::reviewed(s, p, cmd)? } else { check(s, p, cmd, None)?.reply };
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The check itself. With `pairs_asked` (pairs of body names), [`Checked`] also says what it found and
+/// how each of those pairs fared; without, only the reply is made.
+pub(super) fn check(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&[[String; 2]]>) -> Result<Checked> {
     let started = web_time::Instant::now();
     let param = |k: &str, default: f64, max: f64| -> Result<f64> {
         match p.get(k) {
@@ -356,9 +391,9 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             },
         }
     };
-    let min_volume = param("min_volume", 0.01, f64::MAX)?;
+    let min_volume = param("min_volume", MIN_VOLUME, f64::MAX)?;
     let gap = param("clearance", 0.0, MAX_CLEARANCE)?;
-    let tolerance = param("tolerance", 1e-6, 1.0)?;
+    let tolerance = param("tolerance", TOLERANCE, 1.0)?;
     let nearest = param("nearest", 0.0, MAX_NEAREST as f64)?.floor() as usize;
     let skip = read_skip_within(p, cmd)?;
 
@@ -797,6 +832,44 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             evict_body(i, &mut shapes, &mut active_shape_bytes);
         }
     }
+    // What becomes of the pairs asked for. "Clear" is said only of a pair both of whose boxes are
+    // known and far enough apart, or that was measured.
+    let place: HashMap<(usize, usize), usize> = if pairs_asked.is_some_and(|a| !a.is_empty()) {
+        close.iter().enumerate().map(|(k, &(i, j))| ((i.min(j), i.max(j)), k)).collect()
+    } else {
+        HashMap::new()
+    };
+    let answer = |[a, b]: &[String; 2]| -> PairAnswer {
+        let unmeasured = |why: &str| PairAnswer::Unmeasured(why.to_string());
+        let (Some(&i), Some(&j)) = (solid_by_name.get(a.as_str()), solid_by_name.get(b.as_str())) else {
+            return unmeasured(super::interference::MESH_NOT_CHECKED);
+        };
+        if !allowed(i, j) {
+            return PairAnswer::LeftOut;
+        }
+        let Some(&k) = place.get(&(i.min(j), i.max(j))) else {
+            return match (grown.get(i), grown.get(j)) {
+                (Some(x), Some(y)) if has_mesh(i) && has_mesh(j) && !x.is_empty() && !y.is_empty() => {
+                    if box_gap(x, y) > 0.0 {
+                        PairAnswer::Clear
+                    } else {
+                        unmeasured("the check has more pairs than one call measures")
+                    }
+                }
+                _ => unmeasured("a body has no shape to measure"),
+            };
+        };
+        match results.get(k).and_then(Option::as_ref) {
+            None => unmeasured("the check did not reach it"),
+            Some(Err(e)) => PairAnswer::Unmeasured(e.to_string()),
+            Some(Ok(PairResult { unchecked: Some(why), .. })) => unmeasured(why),
+            Some(Ok(r)) if r.overlap.is_some_and(|o| o.0 >= min_volume) || r.distance.is_some_and(|d| d.distance < gap) => PairAnswer::Found,
+            // The meshes stood in for the exact faces: enough to list no gap, not to call it closed.
+            Some(Ok(r)) if r.distance.is_some_and(|d| !d.exact) => unmeasured("the gap could be measured on the display meshes only"),
+            Some(Ok(_)) => PairAnswer::Clear,
+        }
+    };
+    let answers: Vec<PairAnswer> = pairs_asked.unwrap_or_default().iter().map(answer).collect();
     let results = results.into_iter().map(|r| r.unwrap_or_else(|| Ok(PairResult::default())));
 
     // The mesh bodies the call was about (every one without `bodies`, else those named in
@@ -919,6 +992,12 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let near = engaged.sift(summary.near, |n| (n.a.as_str(), n.b.as_str()), ignore_engaged, &mut thread_engagements);
     let thread_hand_mismatches =
         engaged.hand_mismatches(overlaps.iter().map(|o| (o.a.as_str(), o.b.as_str())).chain(near.iter().map(|n| (n.a.as_str(), n.b.as_str()))));
+    let found: Vec<(String, String, Found)> = if pairs_asked.is_some() {
+        let overlaps = overlaps.iter().map(|o| (o.a.clone(), o.b.clone(), Found::Overlap { volume: o.volume_mm3, center: o.center }));
+        overlaps.chain(near.iter().map(|n| (n.a.clone(), n.b.clone(), Found::Gap(n.distance_mm)))).collect()
+    } else {
+        Vec::new()
+    };
     // Pairs declared intended, for the session or saved in the design (#32248), are listed apart.
     let declared = super::interference::Declared::new(s);
     let mut intended = Vec::new();
@@ -976,9 +1055,9 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let reply = ClearanceReply {
-        overlaps,
-        near,
-        intended,
+        overlaps: overlaps.into_iter().map(Into::into).collect(),
+        near: near.into_iter().map(Into::into).collect(),
+        intended: intended.into_iter().map(Into::into).collect(),
         thread_engagements,
         thread_hand_mismatches,
         nearest: summary.nearest,
@@ -994,9 +1073,10 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         ms,
         elapsed_ms: ms,
         note,
+        review: None,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    Ok(Checked { reply, found, answers })
 }
 
 struct PairContext<'a> {

@@ -73,6 +73,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("annotation.list", "lists records"),
     ("annotation.plane.list", "lists records"),
     ("appearance.list", "lists records"),
+    ("assembly.clash_review.list", "lists records"),
     ("assembly.intended_contact.list", "lists records"),
     ("bend_note.list", "lists records"),
     ("browser.find", "searches browser item names in document records, bounded with no geometry computed"),

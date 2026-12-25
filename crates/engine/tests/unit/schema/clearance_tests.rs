@@ -14,7 +14,19 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ClearanceParams>(),
-        &["against", "bodies", "clearance", "envelopes", "ignore_thread_engagement", "min_volume", "nearest", "pairs", "skip_within", "tolerance"],
+        &[
+            "against",
+            "bodies",
+            "clearance",
+            "envelopes",
+            "ignore_thread_engagement",
+            "min_volume",
+            "nearest",
+            "pairs",
+            "review",
+            "skip_within",
+            "tolerance",
+        ],
     );
 }
 
@@ -25,6 +37,7 @@ fn strict_keeps_todays_errors() {
     assert_strict_keeps_todays_errors(&[
         ("inspect.clearance", json!({"envelopes": "yes"})),
         ("inspect.clearance", json!({"ignore_thread_engagement": "yes"})),
+        ("inspect.clearance", json!({"review": "yes"})),
         ("inspect.clearance", json!({"min_volume": -1})),
         ("inspect.clearance", json!({"min_volume": "x"})),
         ("inspect.clearance", json!({"min_volume": 2e9})),
@@ -67,6 +80,42 @@ fn a_clearance_check_replies_with_its_schema() {
     matches(&run(&mut s, "inspect.clearance", json!({"clearence": 3})), true);
 }
 
+/// #39281: a review replies as the schemas say, with every kind of row in it: a changed, an
+/// accepted and a new pair, one that is fixed and one that is not checked.
+#[test]
+fn a_clash_review_replies_with_its_schemas() {
+    use crate::schema::clash_review::{ClashReviewList, ClashReviewSaved, ClashReviewSet};
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let cube = |s: &mut Session, name: &str, x: f64| {
+        let p = json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 5], "body_name": name, "name": format!("{name} box"), "operation": "new"});
+        run(s, "solid.box", p);
+    };
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "body_name": "Plate"}));
+    for (name, x) in [("A", 0.0), ("B", 15.0), ("C", 30.0), ("D", 45.0)] {
+        cube(&mut s, name, x);
+    }
+    let matches = |schema: &schemars::Schema, r: &Value| {
+        let schema = schema.as_value();
+        assert!(conforms(schema, schema, r), "{r} doesn't match {schema}");
+        assert!(r.get("param_warnings").is_none(), "{r}");
+    };
+    for (body, state) in [("A", "accepted"), ("B", "to_fix")] {
+        let set = run(&mut s, "assembly.clash_review.set", json!({"a": body, "b": "Plate", "state": state, "reason": "why"}));
+        matches(&output_schema_for::<ClashReviewSet>(), &set);
+    }
+    let settings = json!({"clearance": 0.5, "min_volume": 0.01, "tolerance": 1e-6, "skip_within": "occurrence", "envelopes": false, "ignore_thread_engagement": true});
+    matches(&output_schema_for::<ClashReviewSaved>(), &run(&mut s, "assembly.clash_review.save_check", settings));
+    matches(&output_schema_for::<ClashReviewList>(), &run(&mut s, "assembly.clash_review.list", json!({})));
+    run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [3, 0, 0]}));
+    run(&mut s, "solid.move", json!({"bodies": ["C"], "translate": [0, 0, 50]}));
+    run(&mut s, "timeline.suppress", json!({"feature": "D box", "suppressed": true}));
+    cube(&mut s, "E", 60.0);
+    let r = run(&mut s, "inspect.clearance", json!({"review": true}));
+    matches(&output_schema_for::<Clearance>(), &r);
+    let counts = json!({"new": 1, "changed": 1, "open": 0, "to_fix": 0, "accepted": 1, "fixed": 1, "not_checked": 1});
+    assert_eq!(r["review"]["counts"], counts, "{r}");
+}
+
 /// #22050: unchecked entries with optional non-boolean `distance_mm` and mesh-derived `exact: false`
 /// match the `inspect.clearance` output schema.
 #[test]
@@ -97,6 +146,7 @@ fn unchecked_distance_and_exact_conform_to_output_schema() {
         ms: 1.0,
         elapsed_ms: 1.0,
         note: None,
+        review: None,
         param_warnings: Vec::new(),
     };
     let v = serde_json::to_value(&reply).unwrap();
