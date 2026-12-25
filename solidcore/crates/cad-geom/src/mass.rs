@@ -212,9 +212,9 @@ mod tests {
             ])
             .unwrap()
         };
-        assert!(at(7.85, 7.85).dist(Vec3::new(50.0, 10.0, 10.0)) < 1e-12);
-        assert!(at(2.7, 5.4).dist(Vec3::new(190.0 / 3.0, 10.0, 10.0)) < 1e-12);
-        assert!(at(1e-307, 2e-307).dist(Vec3::new(190.0 / 3.0, 10.0, 10.0)) < 1e-9);
+        assert!((at(7.85, 7.85) - Vec3::new(50.0, 10.0, 10.0)).len() < 1e-12);
+        assert!((at(2.7, 5.4) - Vec3::new(190.0 / 3.0, 10.0, 10.0)).len() < 1e-12);
+        assert!((at(1e-307, 2e-307) - Vec3::new(190.0 / 3.0, 10.0, 10.0)).len() < 1e-9);
         assert_eq!(weighted_center(&[]), None);
         assert_eq!(weighted_center(&[(0.0, 7.85, Vec3::X)]), None);
         assert_eq!(
