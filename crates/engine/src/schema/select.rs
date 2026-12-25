@@ -441,6 +441,10 @@ pub struct TangentFacesResult {
     pub body: String,
     /// The faces: the ones it started from first, then the ones that run on from them.
     pub faces: Vec<usize>,
+    /// Edges of the body it stopped at because the kernel could not tell whether the two faces meet
+    /// smoothly there: the run may go on past them. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecided_edges: Vec<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

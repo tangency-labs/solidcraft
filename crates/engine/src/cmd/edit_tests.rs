@@ -4699,7 +4699,33 @@ fn select_tangent_faces_runs_round_rounded_walls_and_stops_at_sharp_edges() {
     // Faces of two bodies are refused, as Select Boundary refuses them.
     run(&mut s, "solid.box", json!({"body_name":"Other", "corner":[60,0,0], "length":5, "width":5, "height":5}));
     run(&mut s, "select.set", json!({"items":[{"type":"face","body":"Block","index":wall},{"type":"face","body":"Other","index":0}]}));
+    let selected = s.selection.clone();
     assert!(s.execute("select.tangent_faces", &json!({})).is_err(), "two bodies");
+    assert_eq!(s.selection, selected, "a refusal leaves the selection as it was");
+}
+
+#[cfg(feature = "solidcore")]
+/// #18097: two walls that turn by the chain angle itself, where the kernel can't tell whether they
+/// are smooth: the run stops there and the reply names the edge. Turned half as much they are one
+/// run and turned twice as much they are two, with nothing undecided.
+#[test]
+fn select_tangent_faces_names_the_edges_it_could_not_decide() {
+    let run_from_front = |angle: f64| {
+        let mut s = Session::default();
+        let rise = 10.0 * cad_geom::det::tan(angle);
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[20,rise],[20,12],[0,12]], "closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance":5}));
+        run(&mut s, "select.set", json!({"items":[{"type":"face","body":"Body1","point":[5,0,2.5]}]}));
+        run(&mut s, "select.tangent_faces", json!({}))
+    };
+    let at = run_from_front(solidcraft_geom::TANGENT_CHAIN);
+    assert_eq!((at["selected"].as_u64(), at["undecided_edges"].as_array().map(Vec::len)), (Some(1), Some(1)), "{at}");
+    for (turn, selected) in [(0.5, 2), (2.0, 1)] {
+        let r = run_from_front(turn * solidcraft_geom::TANGENT_CHAIN);
+        assert_eq!((r["selected"].as_u64(), r.get("undecided_edges")), (Some(selected), None), "{turn}: {r}");
+    }
 }
 
 #[cfg(feature = "solidcore")]
