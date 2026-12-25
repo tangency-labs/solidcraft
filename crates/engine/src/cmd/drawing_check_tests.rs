@@ -400,10 +400,15 @@ fn overlapping_views_are_check_only_and_keep_export_and_print_warnings() {
 fn a_revolved_section_over_its_parent_is_no_overlap() {
     let (mut s, front, _) = plate_views();
     let line = json!({"kind": "full", "points": [[50, -10], [50, 20]], "arrows": "right"});
-    run(&mut s, "drawing.view.section", json!({"parent": front, "line": line, "cut_only": "revolved"}));
-    // The plate's upright end, dimensioned 50 mm to either side: one line runs through the section.
-    for offset in [50.0, -50.0] {
-        run(&mut s, "drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [0, 0, 5]}}, "offset_mm": offset}));
+    let revolved = run(&mut s, "drawing.view.section", json!({"parent": front, "line": line, "cut_only": "revolved"}));
+    // The front view is 200..300 mm across on the sheet, the section 220..280. The plate's end is
+    // dimensioned at 250, through the section, and the section's height at 290, through the front view.
+    let of_end = json!({"view": front, "kind": {"length": {"edge": [0, 0, 5]}}, "offset_mm": -50});
+    let of_height = json!({"view": revolved["view"], "kind": {"overall": {"body": "Plate", "direction": "vertical"}}, "offset_mm": -10});
+    for (dimension, at) in [(of_end, 250.0), (of_height, 290.0)] {
+        let reply = run(&mut s, "drawing.dimension.add", dimension);
+        let across = reply["layout"]["dimension_lines"][0][0][0].as_f64().unwrap();
+        assert!((across - at).abs() < 1e-9, "{reply}");
     }
     let reply = checked(&mut s, json!({}));
     assert!(of_kind(&reply, "overlapping_views").is_empty(), "{reply}");

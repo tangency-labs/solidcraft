@@ -12,6 +12,7 @@
 
 use egui::Stroke;
 use serde_json::json;
+use solidcraft_engine::doc::drawing::Drawing;
 use solidcraft_engine::doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
 use solidcraft_engine::doc::drawing::view::CutOnly;
 use solidcraft_engine::doc::ids;
@@ -71,13 +72,14 @@ fn tr(id: &'static str) -> &'static str {
 }
 
 /// The view nearest `point`, within [`NEAR_MM`] of its boundary (inside counts as 0); the topmost
-/// of those as near.
-fn view_near(objects: &[SheetObject], point: Vec2) -> Option<u64> {
+/// of those as near. Never one that shows its cut faces alone, which isn't cut again: a revolved
+/// section lies over the view a second line would cut.
+fn view_near(drawing: Option<&Drawing>, objects: &[SheetObject], point: Vec2) -> Option<u64> {
     let gap = |o: &SheetObject| o.boundary_mm.unwrap_or(o.bounds_mm).distance_to(point);
     objects
         .iter()
         .rev()
-        .filter(|o| o.kind == ObjectKind::View)
+        .filter(|o| o.kind == ObjectKind::View && drawing.is_none_or(|d| d.cut_only(o.object).is_none()))
         .map(|o| (gap(o), o.object))
         .filter(|(gap, _)| *gap <= NEAR_MM)
         .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -171,7 +173,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     match (draft.start, draft.end) {
         (None, _) => {
             if clicked {
-                match draft.parent.or_else(|| view_near(objects, point)) {
+                let drawing = app.session.drawing("drawing.inspect").ok().map(|d| &**d);
+                match draft.parent.or_else(|| view_near(drawing, objects, point)) {
                     Some(view) => draft.start = Some((view, point)),
                     None => app.set_status(tr!("ui.drawing_section.pick_view"), true),
                 }
@@ -429,6 +432,10 @@ mod tests {
             let centre = d.view_centre(sections[0].0).unwrap();
             let expected = if only == CutOnly::Revolved { Vec2::new(150.0, 150.0) } else { Vec2::new(230.0, 160.0) };
             assert!(centre.dist(expected) < 1e-9, "{only:?}: {centre:?}");
+            // A second line begun just below the front view cuts that view, not the section over it.
+            let objects = solidcraft_engine::drawing_scene::build(&h.app.session, &d, sheet).unwrap().objects;
+            assert_eq!(objects.iter().filter(|o| o.kind == ObjectKind::View).count(), 2);
+            assert_eq!(view_near(Some(&d), &objects, Vec2::new(150.0, 144.0)), Some(front), "{only:?}");
         }
     }
 
