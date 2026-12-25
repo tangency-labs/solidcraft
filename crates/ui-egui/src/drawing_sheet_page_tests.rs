@@ -2674,7 +2674,7 @@ fn dimension_tool_takes_the_rim_a_torus_outline_traces_seen_from_above() {
     let arc = outline(&mut h);
     let read = dimension_of(&mut h, &[arc], (105.0, 200.0));
     assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
-    assert_eq!(read["text"], "Ø20.00", "{read}");
+    assert_eq!(read["text"], "⌀20.00", "{read}");
     // Then the straight end: the distance from the rim's centre, 30.
     let (mut h, _) = top_view_dimensioning(&tongue, None);
     let arc = outline(&mut h);
