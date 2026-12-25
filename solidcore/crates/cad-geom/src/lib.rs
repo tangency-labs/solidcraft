@@ -90,6 +90,7 @@ pub mod ribbon;
 pub mod rigid;
 pub mod ring;
 pub mod rolling_circle;
+pub mod round_step;
 pub mod row_layout;
 pub mod run;
 pub mod sheet_crossing;
