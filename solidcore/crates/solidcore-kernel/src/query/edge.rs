@@ -2614,9 +2614,9 @@ mod tests {
                     let formula = radial_sector_by_formula(&a, ea, &la, l).unwrap();
                     assert_eq!(formula, read, "x {x}, step {step}, box in the body");
                     if read.is_some() {
-                        decided += 1
+                        decided += 1;
                     } else {
-                        open += 1
+                        open += 1;
                     }
                 }
                 for l in &la {
@@ -2632,9 +2632,9 @@ mod tests {
                     let formula = radial_sector_by_formula(&b, eb, &lb, l).unwrap();
                     assert_eq!(formula, read, "x {x}, step {step}, body in the box");
                     if read.is_some() {
-                        decided += 1
+                        decided += 1;
                     } else {
-                        open += 1
+                        open += 1;
                     }
                 }
             }
