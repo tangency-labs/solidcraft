@@ -1,6 +1,5 @@
 //! Common symmetric parameters keep reversed neighboring boundary curves identical.
 use super::*;
-use cad_geom::det::DetMath;
 use solidcraft_geom::tess::{nurbs_surface, uv};
 
 /// The loosest CAD fit tolerance, mm.
@@ -129,23 +128,23 @@ fn smoother_with_a_plane(rings: &[StarRing], shared: &Fit, grids: &[Vec<Vec3>]) 
     for ring in rings {
         let with = ring.iter().map(|&(root, _)| shared.patches.get(root).ok_or_else(|| bad("invalid root patch"))).collect::<Result<Vec<_>>>()?;
         let without = ring.iter().map(|&(root, _)| own(root)).collect::<Result<Vec<_>>>()?;
-        if ring_kink(ring, &with, first)? <= ring_kink(ring, &without.iter().collect::<Vec<_>>(), first)? + KINK_NOISE {
+        let (with, without) = (ring_kink(ring, &with, first), ring_kink(ring, &without.iter().collect::<Vec<_>>(), first));
+        if with.is_finite() && with <= without + KINK_NOISE {
             kept.push(ring.clone());
         }
     }
     Ok(kept)
 }
 
-/// A difference between two kinks that is no difference, radians.
-const KINK_NOISE: f64 = 1e-6;
+/// A difference between two kinks that is no difference, degrees.
+const KINK_NOISE: f64 = 1e-4;
 
 /// The widest angle between neighbours of `patches`, those of `ring` in its order, along the half
-/// of each seam at the star point: closely up to the `first` station, where the widest one is.
-fn ring_kink(ring: &[StarRingCorner], patches: &[&NurbsSurface], first: f64) -> Result<f64> {
-    let normal = |patch: &NurbsSurface, uv: [f64; 2]| {
-        let (_, du, dv) = patch.derivs(uv).ok_or_else(|| bad("invalid root patch"))?;
-        Ok::<_, super::super::SubdivisionError>(du.cross(dv))
-    };
+/// of each seam at the star point, in degrees: closely up to the `first` station, where the widest
+/// one is. Infinite where a patch has no normal.
+fn ring_kink(ring: &[StarRingCorner], patches: &[&NurbsSurface], first: f64) -> f64 {
+    use solidcraft_kernel::{angle_between_deg, form_services::form_curves::selection_normal};
+    let normal = |patch: &NurbsSurface, uv: [f64; 2]| patch.derivs(uv).and_then(|(_, du, dv)| selection_normal(du, dv));
     let along: Vec<_> = (0..=16).map(|k| first * f64::from(k) / 16.0).chain((1..=8).map(|k| first + (0.5 - first) * f64::from(k) / 8.0)).collect();
     let mut widest = 0.0_f64;
     let next = ring.iter().zip(patches).cycle().skip(1);
@@ -164,11 +163,11 @@ fn ring_kink(ring: &[StarRingCorner], patches: &[&NurbsSurface], first: f64) -> 
                 2 => [1.0 - t, 1.0],
                 _ => [0.0, 1.0 - t],
             };
-            let (a, b) = (normal(patch, a)?, normal(next_patch, b)?);
-            widest = widest.max(a.cross(b).length().det_atan2(a.dot(b)));
+            let (Some(a), Some(b)) = (normal(patch, a), normal(next_patch, b)) else { return f64::INFINITY };
+            widest = widest.max(angle_between_deg(a.into(), b.into()));
         }
     }
-    Ok(widest)
+    widest
 }
 
 pub(crate) fn fit(
