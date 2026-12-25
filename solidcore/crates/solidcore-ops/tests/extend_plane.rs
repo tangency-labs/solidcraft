@@ -338,3 +338,39 @@ fn a_sub_resolution_extension_of_a_whole_plane_face_has_no_effect() {
         );
     }
 }
+
+/// How much wider than the face, on every side, [`square_in_a_wider_box`]'s plane is boxed: a
+/// STEP reader's box round a face 60 long is this much wider. Six of the body's tolerance.
+const WIDER: f64 = 6e-5;
+
+/// The square 0 to 8 in x and y, its plane's box [`WIDER`] than the face on every side.
+fn square_in_a_wider_box() -> (Body, Order) {
+    let (square, _) = skin(
+        line([0.0, 0.0, 0.0], [8.0, 0.0, 0.0]),
+        line([0.0, 8.0, 0.0], [8.0, 8.0, 0.0]),
+    );
+    let (mut record, _) = square.to_record().unwrap();
+    // 8 mm is the box's span in each parameter
+    record.faces[0].domain = plane_box(&record).map(|[lo, hi]| {
+        let wider = (hi - lo) * WIDER / 8.0;
+        [lo - wider, hi + wider]
+    });
+    Body::from_record(&record, true).unwrap()
+}
+
+/// solidcraft#38597: a plane face trimmed a hair within its box, as a STEP reader leaves it,
+/// grows its trim: the picked side moves 5 mm and every other side stays where it is. Its box
+/// was taken for the face, and all four sides moved out onto it.
+#[test]
+fn a_plane_face_a_hair_within_its_box_keeps_its_other_sides() {
+    grows(
+        "the square in a wider box",
+        square_in_a_wider_box(),
+        &[
+            ([4.0, 0.0, 0.0], [[0.0, -5.0, 0.0], [8.0, 8.0, 0.0]]),
+            ([4.0, 8.0, 0.0], [[0.0, 0.0, 0.0], [8.0, 13.0, 0.0]]),
+            ([0.0, 4.0, 0.0], [[-5.0, 0.0, 0.0], [8.0, 8.0, 0.0]]),
+            ([8.0, 4.0, 0.0], [[0.0, 0.0, 0.0], [13.0, 8.0, 0.0]]),
+        ],
+    );
+}
