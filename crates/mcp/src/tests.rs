@@ -9147,8 +9147,8 @@ fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
 }
 
 /// The in-app Assistant's gate never runs some commands and says so in its `mcp.options` reply:
-/// the command search, the catalog (as a tool, a command, a batch step and a resource) leave them
-/// out, and the command help gives the gate's reason. A client that is told of none, as every
+/// the command search, the catalog (as a tool, a command, a batch step, in a script and a resource)
+/// and the completions leave them out, and the command help gives the gate's reason. A client that is told of none, as every
 /// external one is, still finds them all.
 #[test]
 fn the_assistant_is_not_offered_what_its_gate_refuses() {
@@ -9165,6 +9165,9 @@ fn the_assistant_is_not_offered_what_its_gate_refuses() {
     let offers = |s: &mut Server, id: &str| {
         let batch = json!({"commands": [{"command": "list_commands", "params": {"filter": "validation"}}, {"command": "engine.commands"}]});
         let batched = tool(s, "batch", batch);
+        let script = format!("engine.commands({{}}).some((c: any) => c.id === '{id}')");
+        let template = json!({"ref": {"type": "ref/resource", "uri": "solidcraft://command/{id}"}, "argument": {"name": "id", "value": id}});
+        let completed = call(s, 3, "completion/complete", template);
         [
             has(&catalog(s), id),
             has(&tool(s, "find_commands", json!({"query": id}))["matches"], id),
@@ -9172,20 +9175,102 @@ fn the_assistant_is_not_offered_what_its_gate_refuses() {
             has(&tool(s, "call_command", json!({"id": "engine.commands"})), id),
             has(&batched["results"][0], id),
             has(&batched["results"][1], id),
+            tool(s, "run_script", json!({"source": script}))["value"] == true,
+            completed["result"]["completion"]["values"].as_array().unwrap().iter().any(|v| v == id),
         ]
+    };
+    let described = |s: &mut Server, id: &str| {
+        let read = call(s, 4, "resources/read", json!({"uri": format!("solidcraft://command/{id}")}));
+        serde_json::from_str::<Value>(read["result"]["contents"][0]["text"].as_str().unwrap()).unwrap()
     };
     let id = "diagnostics.validation";
 
     let mut assistant = server(json!({"compact": false, "in_app_assistant": true, "refused_commands": {id: why}}));
-    assert_eq!(offers(&mut assistant, id), [false; 6]);
+    assert_eq!(offers(&mut assistant, id), [false; 8]);
     assert!(has(&catalog(&mut assistant), "solid.box"), "the rest stays");
     assert_eq!(tool(&mut assistant, "describe_command", json!({"id": id}))["refused"], why);
     assert_eq!(tool(&mut assistant, "call_command", json!({"id": "engine.describe", "params": {"command": id}}))["refused"], why);
+    assert_eq!(described(&mut assistant, id)["refused"], why);
     assert!(tool(&mut assistant, "describe_command", json!({"id": "solid.box"})).get("refused").is_none());
 
     let mut external = server(json!({"compact": false}));
-    assert_eq!(offers(&mut external, id), [true; 6]);
+    assert_eq!(offers(&mut external, id), [true; 8]);
     assert!(tool(&mut external, "describe_command", json!({"id": id})).get("refused").is_none());
+    assert!(described(&mut external, id).get("refused").is_none());
+
+    // Neither the resource of one command nor a completion waits for a tool to be listed first.
+    let options = json!({"in_app_assistant": true, "refused_commands": {id: why}});
+    assert_eq!(described(&mut server(options.clone()), id)["refused"], why);
+    let template = json!({"ref": {"type": "ref/resource", "uri": "solidcraft://command/{id}"}, "argument": {"name": "id", "value": id}});
+    assert_eq!(call(&mut server(options), 3, "completion/complete", template)["result"]["completion"]["values"], json!([]));
+}
+
+/// A command search answered on the side, while another call is in flight, leaves out what the
+/// app never runs for this client's agent, as one that waits its turn does.
+#[test]
+fn a_side_call_offers_no_refused_command_either() {
+    solidcraft_engine_app::install();
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let release_open = Arc::new(AtomicBool::new(false));
+    let open_started = Arc::new(AtomicBool::new(false));
+    let release = Arc::clone(&release_open);
+    let started = Arc::clone(&open_started);
+    let (addr, _) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("mcp.options"), _) => {
+            json!({"ok": true, "result": {"compact": false, "in_app_assistant": true, "refused_commands": {"diagnostics.validation": "the reason"}}})
+        }
+        (Some("engine.execute"), Some("doc.open")) => {
+            started.store(true, Ordering::SeqCst);
+            let began = Instant::now();
+            while !release.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            json!({"ok": true, "result": {"opened": true}})
+        }
+        (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null}}),
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut next = || {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+
+    // The listing asks the app for its options; the `open` after it blocks in the app.
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})).unwrap();
+    assert_eq!(next()["id"], 1);
+    let open = json!({"name": "open", "arguments": {"path": "part.solidcraft", "new_tab": true}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": open})).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !open_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(open_started.load(Ordering::SeqCst));
+
+    let find = json!({"name": "find_commands", "arguments": {"query": "diagnostics.validation"}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": find})).unwrap();
+    let found = next();
+    release_open.store(true, Ordering::SeqCst);
+    assert_eq!(found["id"], 3, "answered while `open` is blocked: {found}");
+    assert_ne!(found["result"]["isError"], true, "{found}");
+    let found: Value = serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(found["matches"].as_array().unwrap().iter().all(|c| c["id"] != "diagnostics.validation"), "{found}");
+    assert_eq!(next()["id"], 2);
+
+    drop(to_server);
+    server_thread.join().unwrap();
 }
 
 /// The core instructions name only tools the core listing has (or batch steps), and real commands.
