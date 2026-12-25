@@ -13,6 +13,37 @@ use cad_values::{Seg2, Vec2, Vec3};
 /// Preserve at least 1e-6 mm of each adjoining edge when rounding.
 const EDGE_TOL: f64 = 1e-6;
 
+/// Find the full straight seam in a boundary. The flag is true if traversal
+/// goes from the root to the tip. A partial or curved edge is not the seam.
+#[must_use]
+pub fn seam_segment(
+    boundary: &[Seg2],
+    root: Vec2,
+    tip: Vec2,
+    tolerance: f64,
+) -> Option<(usize, bool)> {
+    boundary.iter().enumerate().find_map(|(index, s)| {
+        let Seg2::Line { a, b } = *s else { return None };
+        if a.dist(root) <= tolerance && b.dist(tip) <= tolerance {
+            Some((index, true))
+        } else if a.dist(tip) <= tolerance && b.dist(root) <= tolerance {
+            Some((index, false))
+        } else {
+            None
+        }
+    })
+}
+
+/// Does the pick fall on either exposed edge at this end of the seam?
+/// Reuse the two trimmed edges for every pick, including picks on both sides.
+#[must_use]
+pub fn hits_end(point: Vec3, edges: &[Option<[Vec3; 2]>; 2], tolerance: f64) -> bool {
+    edges
+        .iter()
+        .flatten()
+        .any(|&[a, b]| point.dist_to_segment(a, b) <= tolerance)
+}
+
 /// A straight boundary leaving the end of a seam, in its plane's coordinates.
 #[derive(Clone, Copy, Debug)]
 pub struct Rim {
@@ -235,6 +266,23 @@ mod tests {
     }
 
     #[test]
+    fn matching_a_seam_requires_both_ends_in_either_direction() {
+        let (root, tip) = (Vec2::ZERO, Vec2::Y);
+        let near = root + Vec2::X * (EDGE_TOL / 2.0);
+        let edges = [
+            Seg2::Line {
+                a: root,
+                b: tip * 0.5,
+            },
+            Seg2::Line { a: tip, b: near },
+        ];
+        assert_eq!(seam_segment(&edges, root, tip, EDGE_TOL), Some((1, false)));
+        assert_eq!(seam_segment(&edges, tip, root, EDGE_TOL), Some((1, true)));
+        assert_eq!(seam_segment(&edges, root, tip, EDGE_TOL / 4.0), None);
+        assert_eq!(seam_segment(&edges, root, tip * 2.0, EDGE_TOL), None);
+    }
+
+    #[test]
     fn pick_the_trimmed_end_through_the_thickness() {
         let a = rim(10.0, 10.0);
         let dir = a.far.normalized().unwrap();
@@ -245,5 +293,11 @@ mod tests {
         assert!(Vec3::new(0.25, 0.25, 1.0).dist_to_segment(start, end) < 1e-12);
         assert!(Vec3::new(0.25, 0.25, 2.5).dist_to_segment(start, end) > 0.49);
         assert!(Vec3::ZERO.dist_to_segment(start, end) > 0.35);
+        let edges = [a.pick_edge(2.0), rim(-10.0, 10.0).pick_edge(2.0)];
+        for x in [-0.25, 0.25] {
+            assert!(hits_end(Vec3::new(x, 0.25, 1.0), &edges, EDGE_TOL));
+        }
+        assert!(!hits_end(Vec3::new(0.0, 0.25, 1.0), &edges, EDGE_TOL));
+        assert!(!hits_end(Vec3::new(0.25, 0.25, 2.5), &edges, EDGE_TOL));
     }
 }

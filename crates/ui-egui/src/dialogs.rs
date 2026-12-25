@@ -9914,6 +9914,9 @@ pub(crate) struct ModeDrafts {
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
     fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
+    /// A saved flange-gap fillet keeps its type while these picks are unchanged,
+    /// even if the sheet is now unfolded. Shared with preview copies.
+    saved_gap_picks: Option<std::sync::Arc<[Sel]>>,
 }
 
 impl ModeDrafts {
@@ -15788,6 +15791,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = edges.iter().enumerate().filter(|(i, _)| !lost.contains(i)).filter_map(|(i, p)| edge_pick(i, p.0)).collect();
                 d.picked_edges = inp.items.clone();
+                if dense::flange_gap(&d.extra) {
+                    d.mode_drafts.saved_gap_picks = Some(inp.items.as_slice().into());
+                }
             }
             // Radii of their own, one per edge (`edge_radii`, set by a command): kept with the point
             // of the pick each belongs to, for OK to send them in the picks' order.

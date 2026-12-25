@@ -2456,7 +2456,7 @@ pub(super) fn round_flange_gaps(
     if !grown.is_empty() {
         let before = st.surface_sheets.get(at).ok_or_else(|| DocError::Invalid("sheet".into()))?;
         let dev = front.sheet.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
-        before.check_corner_neighbours(&front.sheet, &dev, &grown)?;
+        before.check_corner_neighbours(&front.sheet, &dev, crate::sheet_surface_features::CornerChange::InsideRounds(&grown))?;
     }
     front.build(st)
 }

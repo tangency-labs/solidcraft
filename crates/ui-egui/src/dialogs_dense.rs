@@ -1496,8 +1496,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut editing = host.value_has_focus().then_some(0usize);
             let constant = !*chamfer && rtype == FILLET_CONSTANT;
             let selected = flange_gap(&d.extra);
+            let picks = selection::items(&d.inputs, 0);
+            let saved = d
+                .mode_drafts
+                .saved_gap_picks
+                .as_deref()
+                .is_some_and(|original| original.len() == picks.len() && original.iter().zip(picks).all(|(a, b)| selection::same_item(a, b)));
             let mut gap = false;
-            if constant && !between && !d.sheet_corners && sheet_edges(&app.session, selection::items(&d.inputs, 0)) {
+            if constant && !between && !d.sheet_corners && (saved || sheet_edges(&app.session, picks)) {
                 gap = selected;
                 render(
                     host,
@@ -4129,6 +4135,45 @@ mod tests {
         h.step(&json!({"click":{"handle":"dialog:fillet:identify_gap"}})).unwrap();
         h.frames(2);
         assert!(redefined(&h).get("type").is_none());
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn flange_gap_fillet_keeps_its_style_when_the_refold_is_suppressed() {
+        let mut h = flange_gap_tray();
+        // Suppressing Refold later leaves the saved edge on the unfolded sheet.
+        h.app.run("sheet.unfold", json!({})).unwrap();
+        h.app.run("sheet.refold", json!({})).unwrap();
+        let refold = h.app.session.doc.features.last().unwrap().id;
+        pick_gap(&mut h);
+        let mut p = parameters(&h);
+        p["radius"] = json!("10 mm");
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        h.app.run("solid.fillet", p).unwrap();
+        let fillet = h.app.session.doc.features.last().unwrap().id;
+        let saved = h.app.session.doc.to_json();
+        h.app.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&saved).unwrap());
+        h.app.run("timeline.suppress", json!({"feature":refold,"suppressed":true})).unwrap();
+        h.app.edit_feature(fillet);
+        h.frames(4);
+        let picks = selection::items(&h.app.dialog.as_ref().unwrap().inputs, 0);
+        assert_eq!(picks.len(), 1);
+        assert!(!sheet_edges(&h.app.session, picks));
+        assert_eq!(redefined(&h)["type"], "flange_gap");
+        assert!(scenario::handle_at("dialog:fillet:identify_gap").is_some());
+        h.step(&json!({"click":{"handle":"dialog:fillet:identify_gap"}})).unwrap();
+        h.frames(2);
+        assert!(redefined(&h).get("type").is_none());
+        h.step(&json!({"click":{"handle":"dialog:fillet:identify_gap"}})).unwrap();
+        h.frames(2);
+        assert_eq!(redefined(&h)["type"], "flange_gap");
+        // A different edge on this very same unfolded body is a new pick.
+        let other = edge_sel(&h.app.session, Vec3::new(100.0, 80.0, 1.0)).unwrap();
+        h.app.dialog.as_mut().unwrap().take_box(&h.app.session, vec![other], false);
+        h.frames(3);
+        assert!(redefined(&h).get("type").is_none());
+        assert!(scenario::handle_at("dialog:fillet:identify_gap").is_none());
     }
 
     #[test]

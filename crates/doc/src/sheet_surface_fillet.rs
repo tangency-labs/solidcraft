@@ -34,16 +34,7 @@ impl SurfaceSheet {
             let edge = if first { &rip.edges.0 } else { &rip.edges.1 };
             let (root, tip) = (*edge.get(1 - end)?, *edge.get(end)?);
             let segments = &p.region.outer.segs;
-            let (seam, to_tip) = segments.iter().enumerate().find_map(|(i, s)| {
-                let Seg2::Line { a, b } = *s else { return None };
-                if a.dist(root) <= tol && b.dist(tip) <= tol {
-                    Some((i, true))
-                } else if a.dist(tip) <= tol && b.dist(root) <= tol {
-                    Some((i, false))
-                } else {
-                    None
-                }
-            })?;
+            let (seam, to_tip) = seam_round::seam_segment(segments, root, tip, tol)?;
             let rim = if to_tip { (seam + 1) % segments.len() } else { (seam + segments.len() - 1) % segments.len() };
             let Seg2::Line { a, b } = *segments.get(rim)? else { return None };
             let far = if to_tip { b } else { a };
@@ -70,7 +61,7 @@ impl SurfaceSheet {
                 let Some(sides) = self.gap_sides(&frames, j, end, tol) else { continue };
                 let edges = sides.map(|side| side.line.pick_edge(self.thickness));
                 for (&point, hit) in picks.iter().zip(&mut hits) {
-                    if edges.iter().flatten().any(|&[a, b]| point.dist_to_segment(a, b) <= tol) && hit.replace((j, end)).is_some() {
+                    if seam_round::hits_end(point, &edges, tol) && hit.replace((j, end)).is_some() {
                         return Err(DocError::Invalid("select a thickness edge belonging to just one flange gap".into()));
                     }
                 }
