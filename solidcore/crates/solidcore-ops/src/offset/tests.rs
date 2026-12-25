@@ -11264,6 +11264,45 @@ fn a_loft_through_a_small_circle_near_its_end_shells() {
     assert_necked_loft_shells(21.0, 1.0, 2128.4708);
 }
 
+/// solidcraft#36413: the loft (degree 2) of a circle r 10.854865651507716 on z = 0, a slot
+/// (half length 10.495196064510841, half width 6.122197704297989) at z = 11.676442639503 and an
+/// octagon (corners 12.16796493382849 from its centre) at z = 23.3528852790062, its flat top
+/// moved in. Beside the corner of the slot at (-4.373, 6.122) the walls' surfaces cross along
+/// three curves that meet there and two of which meet again at the circle, 1.2 apart between;
+/// the trace of one of them turned at the corner, and the edge below it was joined on along the
+/// wrong one: 0.146 mm^3 short, in a closed solid.
+///
+/// The volumes are the loft's own below the moved plane, each side's height solved on its
+/// quadratic rulings: the section's area by Green's theorem over 400 and 800 chords a knot span
+/// (extrapolated), integrated over the height at 24 Gauss points.
+#[test]
+fn the_flat_top_of_a_loft_moves_in_beside_a_corner_where_three_curves_meet() {
+    all_fixes();
+    let record: solidcore_record::brep::Brep = serde_json::from_str(include_str!(
+        "../../tests/data/issue_36413_circle_slot_octagon_loft.record.json"
+    ))
+    .unwrap();
+    for (inward, expected) in [
+        (0.5, 6291.527184),
+        (0.6, 6251.653129),
+        (0.9, 6134.103234),
+        (0.99, 6099.430956),
+        (1.0, 6095.595058),
+        (1.005, 6093.678346),
+    ] {
+        let (b, o) = Body::from_record(&record, true).unwrap();
+        let top = through(&b, &o, [-2.0, -2.0, 23.3528852790062]);
+        offset_faces_with(&b, &o, &[top], -inward, Contract::Closed).unwrap();
+        assert_eq!(b.counts().unwrap(), [10, 24, 16], "{inward} in");
+        b.check_solid().unwrap();
+        let got = b.volume(1e-9).unwrap();
+        assert!(
+            (got - expected).abs() < 1e-3,
+            "{inward} in: {got}, not {expected}"
+        );
+    }
+}
+
 /// A 90.5 x 52 x 50 box less a tunnel lofted (degree 2) from a circle r 16 about (4, -5) on its
 /// floor, through a circle r 13.5 on the plane through its edges x = 69, z = 0 and
 /// x = -21.5, z = 50, to a circle r 11.07 about y = -4.5, z = 34 on its side x = 69: the body

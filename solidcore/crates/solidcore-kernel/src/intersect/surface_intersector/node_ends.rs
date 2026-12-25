@@ -44,6 +44,11 @@
 //! from a station further back, to where the trace was heading on that side ([`side_ahead`]), under
 //! the same measurement and check. Any other end is left as it is.
 //!
+//! A trace that turned at a node from one branch onto another is split there
+//! (`super::singular_splits`), and each piece keeps the one tangent the trace had at the node over
+//! its last span. [`straighten_hook`] draws that span along the piece's own branch, whatever the
+//! caller's [`NodeEnds`]: the two pieces are not one curve through the node (solidcraft#36413).
+//!
 //! Upstream: none.
 
 use crate::curve::curve::{Curve, CurveKind};
@@ -664,6 +669,138 @@ fn settled_end(
     Ok(None)
 }
 
+/// How far the 3D curve is from the two surfaces' images of its UV curves, at most, over the
+/// [`SAMPLES`] sampled points from the parameter `lo` to `hi`; `None` where a surface does not
+/// evaluate.
+fn span_off(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    [c3, uv @ ..]: [&Curve; 3],
+    lo: f64,
+    hi: f64,
+) -> Result<Option<f64>> {
+    let mut worst = 0.0_f64;
+    for s in 0..=SAMPLES {
+        let t = lo + (hi - lo) * (s as f64) / (SAMPLES as f64);
+        let p = c3.evaluate_point(k, t)?;
+        for (surface, c) in surfaces.iter().zip(uv) {
+            let q = c.evaluate_point(k, t)?;
+            let Some(q) = soft(surface.evaluate_point(k, Point2::new(q.x, q.y)))? else {
+                return Ok(None);
+            };
+            worst = worst.max(p.distance(q));
+        }
+    }
+    Ok(Some(worst))
+}
+
+/// The end `start` names of a piece that a split left at a node
+/// (`super::singular_splits::split_curves_at_singular_points`), where the trace turned there from
+/// one branch onto another (solidcraft#36413): the piece's three curves `curves` with its end span
+/// drawn along its own branch, and the deviation measured on it. `None` where the end is not such
+/// a hook.
+///
+/// A trace has one tangent at a point it runs through. Where it came in on one branch and left on
+/// another, that tangent lies between them, and each piece keeps it at its end over its last span:
+/// the two pieces read as one smooth curve through the node, and an offset joined the edge of a
+/// loft's wall to the branch beside its own. The stations of the trace are on the branch all the
+/// same. So an end is a hook where the last span's chord and the trace's direction at the station
+/// before it agree within [`RUNS_ON`], the end's own direction leaves them by more than that and
+/// twice what the branch itself curves there, and the control point beside it is off the branch by
+/// more than `tol_3d` may hide. The new span ([`span_from`]) must also lie nearer both surfaces
+/// than the traced one: a bend that the surfaces have at the node, where two patches of one join,
+/// is no hook.
+///
+/// # Errors
+///
+/// A cancellation, and an evaluation's failure.
+pub(super) fn straighten_hook(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    tol_3d: f64,
+    curves: [&Curve; 3],
+    start: bool,
+) -> Result<Option<([Curve; 3], f64)>> {
+    let [srf1, srf2] = surfaces;
+    let [c3, u1, u2] = curves;
+    let (Some(p3), Some(q1), Some(q2)) = (pieces(c3)?, pieces(u1)?, pieces(u2)?) else {
+        return Ok(None);
+    };
+    // (a span is kept beside the new one)
+    let n = p3.knots.len();
+    if n < 3 || p3.knots != q1.knots || p3.knots != q2.knots {
+        return Ok(None);
+    }
+    let m = if start { 1 } else { n - 2 };
+    let (Some(end3), Some(e1), Some(e2), Some(t), Some(&t0)) = (
+        p3.end(start),
+        q1.end(start),
+        q2.end(start),
+        p3.end_knot(start),
+        p3.knots.get(m),
+    ) else {
+        return Ok(None);
+    };
+    let (station, along) = point_and_tangent(k, c3, t0, start)?;
+    // the end's own direction, from the control point beside it
+    let beside = if start {
+        p3.points.get(1)
+    } else {
+        p3.points.iter().rev().nth(1)
+    };
+    let Some(leg) = beside.map(|&b| if start { b - end3 } else { end3 - b }) else {
+        return Ok(None);
+    };
+    let chord = if start {
+        station - end3
+    } else {
+        end3 - station
+    };
+    let (Some((_, along)), Some((length, bent)), Some((_, chord))) = (
+        along.length_and_unit(),
+        leg.length_and_unit(),
+        chord.length_and_unit(),
+    ) else {
+        return Ok(None);
+    };
+    let curves_by = chord.cross(along).length();
+    let bend = chord.cross(bent).length();
+    // (a cubic Bézier piece moves by 4/9 of its second control point's move)
+    let hook = chord.dot(along) > 0.0
+        && chord.dot(bent) > 0.0
+        && curves_by <= RUNS_ON
+        && bend > RUNS_ON + 2.0 * curves_by
+        && bend * length * (4.0 / 9.0) > tol_3d;
+    if !hook {
+        return Ok(None);
+    }
+    let to = Target {
+        t,
+        ends: [end3, e1, e2],
+        arriving: None,
+    };
+    let made = span_from(
+        k,
+        srf1,
+        srf2,
+        tol_3d,
+        (c3, u1, u2),
+        [&p3, &q1, &q2],
+        &[],
+        0,
+        start,
+        m,
+        &to,
+    )?;
+    let Some((c3n, u1n, u2n, off)) = made else {
+        return Ok(None);
+    };
+    let was = span_off(k, surfaces, curves, t0.min(t), t0.max(t))?;
+    Ok(was
+        .is_some_and(|was| off < was)
+        .then_some(([c3n, u1n, u2n], off)))
+}
+
 /// The three curves of crossing curve `ii` (`pieces`: as [`Pieces`], on the same knots) with the
 /// run at the end `start` names, from the station at knot `m` on, made one span to `to`, and the deviation
 /// measured on it; `None` where the span leaves a surface by more than `tol_3d`, where the check
@@ -714,20 +851,9 @@ fn span_from(
         (_, Some(&b)) if !start => (t0, b),
         _ => return Ok(None),
     };
-    let mut worst = 0.0_f64;
-    for s in 0..=SAMPLES {
-        let t = lo + (hi - lo) * (s as f64) / (SAMPLES as f64);
-        let p = c3n.evaluate_point(k, t)?;
-        let a = u1n.evaluate_point(k, t)?;
-        let b = u2n.evaluate_point(k, t)?;
-        let (Some(sa), Some(sb)) = (
-            soft(srf1.evaluate_point(k, Point2::new(a.x, a.y)))?,
-            soft(srf2.evaluate_point(k, Point2::new(b.x, b.y)))?,
-        ) else {
-            return Ok(None);
-        };
-        worst = worst.max(p.distance(sa)).max(p.distance(sb));
-    }
+    let Some(worst) = span_off(k, [srf1, srf2], [&c3n, &u1n, &u2n], lo, hi)? else {
+        return Ok(None);
+    };
     if worst.is_nan() || worst > tol_3d {
         return Ok(None);
     }

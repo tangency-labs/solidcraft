@@ -18,6 +18,7 @@
 //! | `runs_along_a_side` (private)      | (solidcore's: a piece along a side of its domain) |
 //! | `null_lines` (private), `branch_lines` (private) | (solidcore's: the branches at the singular point) |
 //! | `piece_branch`, `end_leg`, `end_span`, `put_control_point`, `turn_end`, `curve_move`, `shift_end_leg`, `uv_leg_move`, `leave_along_branch` (private) | (solidcore's: each piece leaves it along its branch) |
+//! | `super::node_ends::straighten_hook` | (solidcore's, solidcraft#36413: a hook past the tolerance follows the trace's stations) |
 //!
 //! Deviations: the curve arrays are `Vec`s whose UV curves are never `NULL` (the fork's
 //! `NULL` skip is the arrays' length check). A failed evaluation in `sm_SingularSine`
@@ -1446,10 +1447,45 @@ pub(crate) fn split_curves_at_singular_points(
             }
             continue;
         };
-        if let Some(d) = deviations.get_mut(ii) {
+        // (solidcraft#36413) a hook past the tolerance, which the turns above leave, onto the
+        // branch as the trace's own stations show it: three branches and more can meet where
+        // the patches of a surface join, and `branch_lines` knows two
+        let straighten = |pieces: [&mut Curve; 3], start: bool, dev: &mut f64| -> Result<()> {
+            let [c3, uv1, uv2] = pieces;
+            let traced = [&*c3, &*uv1, &*uv2];
+            let Some(([n3, n1, n2], off)) =
+                super::node_ends::straighten_hook(k, [srf1, srf2], tol_3d, traced, start)?
+            else {
+                return Ok(());
+            };
+            if inside(Some(&*uv1), Some(&*uv2))? && !inside(Some(&n1), Some(&n2))? {
+                return Ok(());
+            }
+            (*c3, *uv1, *uv2) = (n3, n1, n2);
+            *dev = dev.max(off);
+            Ok(())
+        };
+        if let (Some(c3), Some(uv1), Some(uv2), Some(d)) = (
+            curves_3d.get_mut(ii),
+            uv1_curves.get_mut(ii),
+            uv2_curves.get_mut(ii),
+            deviations.get_mut(ii),
+        ) {
             *d = lead_dev;
+            straighten([c3, uv1, uv2], false, d)?;
         }
-        for ((tail_3, tail_uv1, tail_uv2, ..), tail_dev) in tails.into_iter().zip(tail_devs) {
+        // (the tails are in order from the last: each but that one ends at a node too)
+        let mut last = true;
+        for ((mut tail_3, mut tail_uv1, mut tail_uv2, ..), mut tail_dev) in
+            tails.into_iter().zip(tail_devs)
+        {
+            for start in [true, false] {
+                if start || !last {
+                    let pieces = [&mut tail_3, &mut tail_uv1, &mut tail_uv2];
+                    straighten(pieces, start, &mut tail_dev)?;
+                }
+            }
+            last = false;
             curves_3d.push(tail_3);
             uv1_curves.push(tail_uv1);
             uv2_curves.push(tail_uv2);
@@ -3331,12 +3367,15 @@ mod tests {
         tol: f64,
         points: &[(f64, f64)],
     ) -> Vec<Curve> {
+        split_trace(plane, other, tol, trace(points)).curves_3d
+    }
+
+    /// What `traced`, a trace of `plane` and `other`, is split into.
+    fn split_trace(plane: &Surface, other: &Surface, tol: f64, traced: [Curve; 3]) -> TsectCurves {
         let k = Kernel::default();
-        let [c3, uv1, uv2] = trace(points);
+        let mut out = found(vec![(traced, 1e-8)]);
         let domain = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
-        let (mut c3, mut uv1, mut uv2) = (vec![c3], vec![uv1], vec![uv2]);
-        let mut types = vec![TsectCurveType::Crossing];
-        let mut deviations = vec![1e-8];
+        let [uv1, uv2] = &mut out.uv_curves;
         split_curves_at_singular_points(
             &k,
             plane,
@@ -3344,14 +3383,14 @@ mod tests {
             tol,
             [domain; 2],
             2.0,
-            &mut c3,
-            &mut uv1,
-            &mut uv2,
-            &mut types,
-            &mut deviations,
+            &mut out.curves_3d,
+            uv1,
+            uv2,
+            &mut out.curve_types,
+            &mut out.deviations,
         )
         .unwrap();
-        c3
+        out
     }
 
     /// solidcraft#36413: the saddle z = x y meets the plane z = 0 along both axes, which cross at
@@ -3376,6 +3415,63 @@ mod tests {
         assert!(at(&c3[0], true).distance(Vec3::ZERO) < 1e-9);
         assert!(at(&c3[1], false).distance(Vec3::ZERO) < 1e-9);
         assert!(at(&c3[1], true).distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-12);
+    }
+
+    /// solidcraft#36413: the same saddle, and a trace that runs through the origin itself, in
+    /// along the x axis and out along the y axis, with one tangent there: the axes' bisector,
+    /// over a span of 0.01 to either side. Split at the origin, each piece keeps to its own axis
+    /// up to it: left bent, the two run on into each other there as one smooth curve.
+    #[test]
+    fn the_pieces_of_a_trace_that_turns_end_along_their_own_branches() {
+        let k = Kernel::default();
+        let tol = 1e-6;
+        let [plane, saddle] = over_the_plane([1.0, -1.0, -1.0, 1.0]);
+        let (h, bent) = (0.01, 0.01 / 3.0 * 0.5_f64.sqrt());
+        let third = |a: f64, b: f64| [a + (b - a) / 3.0, a + (b - a) * 2.0 / 3.0];
+        let [a1, a2] = third(1.0, h);
+        let points = [
+            (-1.0, 0.0),
+            (-a1, 0.0),
+            (-a2, 0.0),
+            (-h, 0.0),
+            (-h * 2.0 / 3.0, 0.0),
+            (-bent, -bent),
+            (0.0, 0.0),
+            (bent, bent),
+            (0.0, h * 2.0 / 3.0),
+            (0.0, h),
+            (0.0, a2),
+            (0.0, a1),
+            (0.0, 1.0),
+        ];
+        let t = [0.0, 1.0 - h, 1.0, 1.0 + h, 2.0];
+        let knots: Vec<f64> = t
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &t)| vec![t; if i % 4 == 0 { 4 } else { 3 }])
+            .collect();
+        let out = split_trace(&plane, &saddle, tol, trace_with(&points, 3, &knots));
+        assert_eq!(out.curves_3d.len(), 2);
+        let [uv1, uv2] = &out.uv_curves;
+        for (i, c) in out.curves_3d.iter().enumerate() {
+            let off_axis = |p: Vec3| if i == 0 { p.y.abs() } else { p.x.abs() };
+            let ivl = c.natural_interval();
+            for s in 0..=400 {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(s) / 400.0;
+                let p = c.evaluate_point(&k, t).unwrap();
+                assert!(off_axis(p) < 1e-9, "piece {i} at {t}: {p:?}");
+                for uv in [&uv1[i], &uv2[i]] {
+                    let q = uv.evaluate_point(&k, t).unwrap();
+                    let q = Vec3::new(2.0 * q.x - 1.0, 2.0 * q.y - 1.0, 0.0);
+                    assert!(q.distance(p) < 1e-9, "piece {i} at {t}: {q:?} for {p:?}");
+                }
+            }
+            let end = if i == 0 { ivl.max() } else { ivl.min() };
+            let d = c.evaluate(&k, end, 1, i == 0, false).unwrap();
+            let (_, along) = d[1].length_and_unit().unwrap();
+            assert!(off_axis(along) < 1e-9, "piece {i} ends along {along:?}");
+            assert!(out.deviations[i] <= tol);
+        }
     }
 
     /// solidcraft#36413: z = y^2 - e^2 crosses the plane z = 0 along y = e at the sine 2 e, and
