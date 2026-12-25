@@ -333,23 +333,39 @@ fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source,
 /// point). A point within `on` (the face's own tolerance) of the curve lies on it; the step is
 /// less than the point's distance, so a point near the curve still has its side.
 fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: Vec3, distance: f64, size: f64, on: f64) -> Result<CurveSide> {
-    let nearest = |c: &brep::Curve, r: [f64; 2]| -> Option<f64> {
-        solidcore_ops::curve::closest_point_over(c, r, toward.into(), size * 1e-9).ok().flatten().map(|p| p.distance)
-    };
-    let here = nearest(curve, range).ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
+    let nearest = |c: &brep::Curve, r: [f64; 2]| solidcore_ops::curve::closest_point_over(c, r, toward.into(), size * 1e-9).ok().flatten();
+    let foot = nearest(curve, range).ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
+    let here = foot.distance;
     let on_curve = || KernelError::Invalid("offset curve: the side point lies on the curve; pick a point on the side to offset to".into());
     if here <= on {
         return Err(on_curve());
     }
     let step = (size * 1e-3).min(0.5 * distance).min(0.5 * here);
-    for (probe, toward_is) in [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])] {
-        let Ok(o) = solidcore_ops::curve::offset_on_surface_over(curve, range, sheet, step, probe, step * 1e-2) else { continue };
-        let Some(there) = curve_range(&o.curve).and_then(|r| nearest(&o.curve, r)) else { continue };
-        if (there - here).abs() <= step * 1e-3 {
+    // Keep the whole curve whenever either side fits. At opposite edges both probes can leave
+    // the surface, one at each end. Then pull the ends halfway toward the nearest parameter so
+    // the distance comparison still includes the foot, even for a pick near an end.
+    let [a, b] = range;
+    let local = [a.midpoint(foot.parameter), b.midpoint(foot.parameter)];
+    for span in [range, local] {
+        let mut both_leave = true;
+        for (probe, [nearer, farther]) in
+            [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])]
+        {
+            let offset = solidcore_ops::curve::offset_on_surface_over(curve, span, sheet, step, probe, step * 1e-2);
+            if matches!(&offset, Err(e) if leaves_surface(e)) {
+                continue;
+            }
+            both_leave = false;
+            let Ok(o) = offset else { continue };
+            let Some(there) = curve_range(&o.curve).and_then(|r| nearest(&o.curve, r)) else { continue };
+            if (there.distance - here).abs() <= step * 1e-3 {
+                return Err(on_curve());
+            }
+            return Ok(if there.distance < here { nearer } else { farther });
+        }
+        if !both_leave {
             break;
         }
-        let [nearer, farther] = toward_is;
-        return Ok(if there < here { nearer } else { farther });
     }
     Err(on_curve())
 }
