@@ -498,7 +498,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let args: InspectParams = crate::schema::read(cmd, p)?;
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "no such feature"))?;
-    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, trim_unsupported, direction, .. } = &f.kind else {
+    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, direction, .. } = &f.kind else {
         return Err(bad(cmd, format!("{} is not an Endplate Connector", f.name)));
     };
     let doc_err = |e: solidcraft_doc::DocError| bad(cmd, e.to_string());
@@ -544,17 +544,9 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             Some(InspectCheck { level: "warn".into(), text: line.text, mating: false, kind: None })
         })
         .collect();
-    // What nothing touches from below, on the ends that take a plate (none when the plate can't be
-    // built: its checks say why).
-    let fits = |e: &End| frame_of(e).filter(|fr| end_plate::misfit(variant, &fr.variant).is_none()).map(|fr| (e.number, fr));
-    let on: Vec<_> = ends.iter().filter_map(fits).collect();
-    let bare = end_plate_support::unsupported(&s.doc, &before, f, &on, &ep, fp.as_ref(), &at, *direction).unwrap_or_default();
-    // The holes the cut reaches, and why nothing was cut, while it is asked for.
-    let trimmed = trim_unsupported.then(|| match &bare.why_not {
-        Some(why) => vec![format!("The unsupported areas were not removed: {why}")],
-        None => end_plate_support::holes_reached(&ep, &at, &bare.removed),
-    });
-    let trimmed = trimmed.into_iter().flatten().map(|text| InspectCheck { level: "warn".into(), text, mating: false, kind: None });
+    // What nothing touches from below, and what Remove unsupported areas made of it.
+    let trimmed = end_plate::trimmed(&s.doc, &vals, f, &before, &ep, fp.as_ref(), &at);
+    let trim_checks = trimmed.lines.into_iter().map(|text| InspectCheck { level: "warn".into(), text, mating: false, kind: None });
     let built = plates_built(s, f);
     let profile = match &variant.profile {
         frame::MemberProfile::Library { profile } => profile.resolve(|_, e, kind| s.doc.eval(e, kind)).map_err(doc_err)?.description(),
@@ -592,7 +584,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let checks = mating_checks
         .chain(turned)
-        .chain(trimmed)
+        .chain(trim_checks)
         .chain(end_plate::checks(&ep, fp.as_ref(), &at, d, &unturned).into_iter().map(|c| {
             InspectCheck {
                 level: match c.level {
@@ -634,7 +626,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         checks,
         fitting: fitting(s, variant_fit),
         mating,
-        unsupported: inspect_unsupported(bare),
+        unsupported: inspect_unsupported(trimmed.unsupported),
     };
     serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
 }

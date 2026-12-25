@@ -84,7 +84,7 @@ fn support(doc: &Document, st: &ModelState, f: &Feature, fr: &EndFrame, outer_z:
         });
         for i in touching {
             let face = face_regions(b, &[i], &outer, n, 0.0, near)?;
-            if face.is_empty() {
+            if face.is_empty() || member_end(doc, st, b, i) {
                 continue;
             }
             for edge in rounded_edges(b, i, &face, &outer, n, tol)? {
@@ -93,7 +93,22 @@ fn support(doc: &Document, st: &ModelState, f: &Feature, fr: &EndFrame, outer_z:
             out = combine(&out, &face, BoolOp::Union, tol)?;
         }
     }
-    Ok(out)
+    // Closed in all round is no overhang: a bolt hole or an opening in what lies there is no reason
+    // to cut the plate over it.
+    let mut whole: Vec<Region2> = Vec::new();
+    for r in out {
+        whole = combine(&whole, &[Region2 { holes: Vec::new(), ..r }], BoolOp::Union, tol)?;
+    }
+    Ok(whole)
+}
+
+/// Whether face `i` of `b` is an end of a frame member: a bare end against the plate is the other
+/// half of a splice whose plate isn't there yet (a later connector's), not what the plate bolts to.
+fn member_end(doc: &Document, st: &ModelState, b: &ModelBody, i: usize) -> bool {
+    let Some(source) = doc.feature(b.feature).filter(|s| matches!(s.kind, crate::FeatureKind::FrameMember { .. })) else { return false };
+    let Ok(Some(line)) = crate::frame::member_of_body(doc, st, source, &b.name) else { return false };
+    let axis = crate::end_cap::member_axis(doc, st, &crate::end_cap::Member { feature: source.id.into(), line });
+    axis.is_ok_and(|axis| b.body.planar_face(i).is_some_and(|p| along(Vec3::ZERO, p.normal(), axis).abs() > 1e-3))
 }
 
 /// The outer plate `p` on the type's end `other`, in the plate coordinates of `fr`, when the two
@@ -105,17 +120,14 @@ fn facing_plate(fr: &EndFrame, other: &EndFrame, outer_z: f64, p: &PlateNums, to
     if along(Vec3::ZERO, n, m) > 1e-6 - 1.0 || along(at, n, theirs).abs() > tol {
         return None;
     }
-    let flat = |(x, y): (f64, f64)| {
-        let v = theirs + other.plane.x * x + other.plane.y * y;
-        Vec2::new(along(at, fr.plane.x, v), along(at, fr.plane.y, v))
-    };
-    Some(polygon(&[(p.x0, p.y0), (p.x1, p.y0), (p.x1, p.y1), (p.x0, p.y1)].map(flat)))
+    let theirs = Plane { origin: theirs, ..other.plane };
+    let corners = [Vec2::new(p.x0, p.y0), Vec2::new(p.x1, p.y0), Vec2::new(p.x1, p.y1), Vec2::new(p.x0, p.y1)];
+    Some(polygon(&kernel::projection::project_points(&theirs, &fr.plane, &corners)))
 }
 
 /// The strips beside contact face `i` of `b` (`face`, in `outer`) that its rounded edges cover:
 /// from each line where an outside radius runs into the face, out by the radius.
 fn rounded_edges(b: &ModelBody, i: usize, face: &[Region2], outer: &Plane, n: Vec3, tol: f64) -> kernel::Result<Vec<Region2>> {
-    let flat = |v: Vec3| Vec2::new(along(outer.origin, outer.x, v), along(outer.origin, outer.y, v));
     let mut out = Vec::new();
     for c in kernel::face_neighbours(&b.body, i).into_iter().filter_map(|k| kernel::cylinder_face(&b.body, k)) {
         let axis: Vec3 = *c.axis;
@@ -123,16 +135,17 @@ fn rounded_edges(b: &ModelBody, i: usize, face: &[Region2], outer: &Plane, n: Ve
         if !runs_in {
             continue;
         }
-        let (p, q) = (flat(c.axis_point + axis * c.start), flat(c.axis_point + axis * c.end));
-        let len = p.dist(q);
-        if !(len > tol && len.is_finite()) {
+        if !(c.end - c.start > tol && (c.end - c.start).is_finite()) {
             continue;
         }
-        let side = Vec2::new(p.y - q.y, q.x - p.x) * (c.radius / len);
+        // Across the radius, in the plate's plane.
+        let across = kernel::datum::plane_perpendicular_through_line(outer, (c.axis_point, axis))?.normal();
+        let Some(strips_on) = Plane::new(c.axis_point, axis, across) else { continue };
         // The radius lies on the side the face isn't.
         let mut strips = Vec::new();
-        for s in [side, side * -1.0] {
-            let strip = polygon(&[p, q, q + s, p + s]);
+        for r in [c.radius, -c.radius] {
+            let corners = [Vec2::new(c.start, 0.0), Vec2::new(c.end, 0.0), Vec2::new(c.end, r), Vec2::new(c.start, r)];
+            let strip = polygon(&kernel::projection::project_points(&strips_on, outer, &corners));
             let shared: f64 = combine(std::slice::from_ref(&strip), face, BoolOp::Intersect, tol)?.iter().map(area).sum();
             strips.push((shared, strip));
         }
