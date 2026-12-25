@@ -3820,6 +3820,11 @@ fn a_feature_placed_by_a_body_that_is_left_out_is_an_error() {
         ("solid.scale", json!({"bodies": ["A", "B"], "factor": 2, "about": "centre"}), false),
         ("solid.scale", json!({"bodies": ["A", "B"], "factor": 2, "about": {"vertex": [0, 0, 0]}}), false),
         ("solid.scale", json!({"bodies": ["A", "B"], "factor": 2, "about": {"vertex": [44, 0, 0]}}), true),
+        // Construction geometry on `A` goes to the nearest corner of another body, and says nothing.
+        ("solid.scale", json!({"bodies": ["A", "B"], "factor": 2, "about": {"construct_point": "OnA"}}), false),
+        ("solid.scale", json!({"bodies": ["A", "B"], "factor": 2, "about": {"construct_point": "AtOnA"}}), false),
+        ("solid.scale", json!({"bodies": ["A", "B"], "factor": 2, "about": {"construct_point": "OnC"}}), true),
+        ("solid.align", json!({"bodies": ["A", "B"], "from": [0, 0, 0], "to_plane": "TopOfA"}), false),
         ("solid.move", json!({"bodies": ["A"], "translate": [0, 30, 0], "carry": ["Pole"]}), false),
         ("solid.move", json!({"bodies": ["A", "B"], "translate": [0, 30, 0], "carry": ["Pole"]}), true),
     ] {
@@ -3827,6 +3832,11 @@ fn a_feature_placed_by_a_body_that_is_left_out_is_an_error() {
         let mut s = three_bodies(false);
         let before = places(&s);
         run(&mut s, "construct.axis.two_points", json!({"a": {"point": [10, 10, 0]}, "b": {"point": [10, 10, 5]}, "name": "Pole"}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [4, 4, 4]}, "name": "OnA"}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"construct_point": "OnA"}, "name": "AtOnA"}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [40, 4, 4]}, "name": "OnC"}));
+        let top = json!({"a": {"vertex": [0, 0, 4]}, "b": {"vertex": [4, 0, 4]}, "c": {"vertex": [0, 4, 4]}, "name": "TopOfA"});
+        run(&mut s, "construct.plane.three_points", top);
         let mut asked = params.clone();
         asked["name"] = json!("X");
         run(&mut s, command, asked);

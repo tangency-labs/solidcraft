@@ -27708,11 +27708,24 @@ fn left_out_note(body: &str) -> String {
     format!("`{body}` is left out: the feature that makes it is suppressed")
 }
 
+/// The numbers saved in `text` (JSON) for a key ending in `key`, such as `"feature":12`.
+fn saved_ids(text: &str, key: &str) -> Vec<u64> {
+    text.match_indices(key)
+        .filter_map(|(at, _)| {
+            let rest = text.get(at + key.len()..)?;
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            rest.get(..digits)?.parse().ok()
+        })
+        .collect()
+}
+
 /// Refuses feature `f`, which leaves out some of its `bodies` (`left_out`, their places), where the
 /// geometry it is placed by (`reference`, an edge, a face, a frame on one) was picked on one of
 /// those, or on what another suppressed feature makes. Where that geometry would be isn't known: the
 /// place saved with the pick, or what else lies there now, would put the other bodies wrong with no
-/// error. A pick that names no feature can't be told apart from these, and is refused too.
+/// error. A pick that names no feature can't be told apart from these, and is refused too. So is a
+/// construction or a sketch that rests on such geometry: a construction point at a corner of the body
+/// left out goes to the nearest corner of another body, and says nothing.
 fn placed_by_what_is_there<T: serde::Serialize>(
     doc: &Document,
     f: &Feature,
@@ -27721,24 +27734,37 @@ fn placed_by_what_is_there<T: serde::Serialize>(
     left_out: &[usize],
 ) -> Result<()> {
     let Some(reference) = reference.as_ref().filter(|_| !left_out.is_empty()) else { return Ok(()) };
-    let text = serde_json::to_string(reference).map_err(|e| DocError::Invalid(e.to_string()))?;
-    let on_body = left_out.iter().filter_map(|k| bodies.get(*k)).any(|n| serde_json::to_string(&n.0).is_ok_and(|n| text.contains(&n)));
-    // The features named by its faces and edges (`F12:+z`).
-    let ids: Vec<u64> = text
-        .match_indices('F')
-        .filter(|(at, _)| !text.get(..*at).and_then(|t| t.chars().next_back()).is_some_and(char::is_alphanumeric))
-        .filter_map(|(at, _)| {
-            let rest = text.get(at + 1..)?;
-            let digits = rest.find(|c: char| !c.is_ascii_digit())?;
-            matches!(rest.as_bytes().get(digits), Some(b':' | b'.')).then(|| rest.get(..digits)?.parse().ok())?
-        })
-        .collect();
-    let gone = |id: &u64| doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.id == *id);
-    let picked = ["\"at\":", "\"pick\":"].iter().any(|key| text.contains(key));
-    if on_body || ids.iter().any(gone) || (picked && ids.is_empty()) {
-        return Err(DocError::Invalid(
-            "what the bodies are placed by was picked on a body that isn't there: the feature that makes it is suppressed".into(),
-        ));
+    let json = |e: serde_json::Error| DocError::Invalid(e.to_string());
+    let before = |id: u64| doc.features.iter().take_while(|g| g.id != f.id).find(|g| g.id == id);
+    // What is still to look at, each with whether it is a sketch, and the features looked at.
+    let mut texts = vec![(serde_json::to_string(reference).map_err(json)?, false)];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some((text, sketch)) = texts.pop() {
+        let on_body = left_out.iter().filter_map(|k| bodies.get(*k)).any(|n| serde_json::to_string(&n.0).is_ok_and(|n| text.contains(&n)));
+        // The features named by its faces and edges (`F12:+z`).
+        let ids: Vec<u64> = text
+            .match_indices('F')
+            .filter(|(at, _)| !text.get(..*at).and_then(|t| t.chars().next_back()).is_some_and(char::is_alphanumeric))
+            .filter_map(|(at, _)| {
+                let rest = text.get(at + 1..)?;
+                let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+                matches!(rest.as_bytes().get(digits), Some(b':' | b'.')).then(|| rest.get(..digits)?.parse().ok())?
+            })
+            .collect();
+        // (a sketch has places of its own, of its texts and pictures, which are no picks)
+        let picked = !sketch && ["\"at\":", "\"pick\":"].iter().any(|key| text.contains(key));
+        if on_body || ids.iter().any(|id| before(*id).is_some_and(|g| g.suppressed)) || (picked && ids.is_empty()) {
+            return Err(DocError::Invalid(
+                "what the bodies are placed by was picked on a body that isn't there: the feature that makes it is suppressed".into(),
+            ));
+        }
+        for id in ["\"feature\":", "\"sketch\":"].iter().flat_map(|key| saved_ids(&text, key)) {
+            let Some(g) = before(id).filter(|_| seen.insert(id)) else { continue };
+            let is_sketch = matches!(g.kind, FeatureKind::Sketch { .. });
+            if is_sketch || g.kind.is_construction() {
+                texts.push((serde_json::to_string(&g.kind).map_err(json)?, is_sketch));
+            }
+        }
     }
     Ok(())
 }
