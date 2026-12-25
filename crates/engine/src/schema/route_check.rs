@@ -617,7 +617,9 @@ pub enum RouteWallSample {
     /// where the cable first takes the wall to where it leaves it, the cable's centreline, a
     /// cable radius off the wall's own surface. A touch is a stretch whose ends meet.
     /// `bend_mm` gives the tightest bend radius along the stretch, including its ends.
-    /// Omitted when the cable is straight there.
+    /// Omitted when the cable is straight there. One contact is reported — the loaded one
+    /// when the solve holds the wall, else the longest landing: the cable can also touch
+    /// elsewhere without a reaction.
     Contact {
         sample: usize,
         /// The touch itself, or the point halfway along the cable's contact with the wall.

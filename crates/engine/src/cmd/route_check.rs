@@ -51,7 +51,8 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      The wall moves with its part and can push, never pull, at a touch or along a stretch. \
      Needs `lengths` and `od`; the bends, self-contact and `solved_against` all read the leaned shape (shape.wall \
      says what the cable did at each pose: free | contact {at, from, to, bend_mm?} — `at` is the touch \
-     itself or halfway along the stretch from `from` to `to`; the ends coincide for a touch | unsupported {reason} | \
+     itself or halfway along the stretch from `from` to `to`; the ends coincide for a touch; the cable can also \
+     touch elsewhere without a reaction — one contact is reported | unsupported {reason} | \
      not_solved); \
      guide?: {occurrence: id|name or occurrence path, point: [x,y,z] on the edge before rounding, \
      along: [x,y,z] pointing over the edge, normal: [x,y,z] out of the support face, radius: mm above 0} — \

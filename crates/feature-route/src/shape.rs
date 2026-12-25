@@ -52,6 +52,10 @@ pub struct ShapeOptions {
     pub segments: usize,
     /// Newton steps before the solve gives up.
     pub max_iterations: usize,
+    /// Damp a free spin about the chord once the forces balance: a guide check's unclamped
+    /// leg can otherwise wander, because the spin costs nothing. Off for the plain solves a
+    /// saved cable body rebuilds with, so a rebuild lands where it did.
+    pub chord_spin_damping: bool,
 }
 
 /// The most segments [`ShapeOptions::segments`] may ask for.
@@ -59,7 +63,7 @@ pub const MAX_SEGMENTS: usize = 1024;
 
 impl Default for ShapeOptions {
     fn default() -> Self {
-        Self { segments: 160, max_iterations: 200 }
+        Self { segments: 160, max_iterations: 200, chord_spin_damping: false }
     }
 }
 
@@ -770,6 +774,13 @@ fn supported(
     if anchors.iter().any(|a| surface.clearance(a.point) < -tol) {
         return Err(WallError::Unsupported("the wall passes through an anchor: the clamp is not the cable's to move"));
     }
+    // A guide's unclamped leg can spin about its chord at no cost: damp that
+    // spin here only. A plain solve — a saved cable body's rebuild — must
+    // land where it did.
+    let options = match surface {
+        Support::Guide(_) => ShapeOptions { chord_spin_damping: true, ..options },
+        Support::Wall(_) => options,
+    };
     // A distant wall must not change the installation, even at a symmetric pose.
     let free = shape(anchors, lengths, seed, options).map_err(WallError::Free)?;
     if let Support::Wall(wall @ Wall::Cylinder { .. }) = surface
@@ -1203,29 +1214,58 @@ fn checked(shape: Shape, contact: Option<WallContact>, surface: Support, tol: f6
             }
         }
     }
-    // A straight graze needs no reaction. Check penetration first: a tangent
+    // A straight graze needs no reaction: a second one is no reason to throw
+    // the solved shape away. Report the loaded one when the solve holds the
+    // wall, else the longest landing. Check penetration first: a tangent
     // point cannot excuse a cut through the wall elsewhere on the span.
-    for (span, _) in shape.spans.iter().enumerate().filter(|(_, sp)| sp.pulled_straight()) {
-        let Some(touch) = straight_contact(&shape, span, surface, tol) else { continue };
-        if let Some(prev) = &mut contact {
-            // Split at a tie, a continuous landing is still one interval. So
-            // is a tie a span of no length sits on: that span has no chord to
-            // touch with, and it cannot separate two touches on one face.
-            if let (Some(a), Some(b)) = (&mut prev.straight, touch.straight)
-                && a.end == 1.0
-                && b.start == 0.0
-                && shape.spans.get(a.end_span + 1..span).is_some_and(|between| between.iter().all(|sp| sp.length_mm == 0.0))
-            {
-                a.end_span = span;
-                a.end = b.end;
-                prev.last = touch.last;
-                continue;
+    if contact.is_none() {
+        for (span, _) in shape.spans.iter().enumerate().filter(|(_, sp)| sp.pulled_straight()) {
+            let Some(next) = straight_contact(&shape, span, surface, tol) else { continue };
+            let continues = match (&contact, next.straight) {
+                (Some(prev), Some(b)) => match prev.straight {
+                    // Split at a tie, a continuous landing is still one
+                    // interval. So is a tie a span of no length sits on: that
+                    // span has no chord to touch with, and it cannot separate
+                    // two touches on one face.
+                    Some(a) => {
+                        a.end == 1.0
+                            && b.start == 0.0
+                            && shape.spans.get(a.end_span + 1..span).is_some_and(|between| between.iter().all(|sp| sp.length_mm == 0.0))
+                    }
+                    None => false,
+                },
+                _ => false,
+            };
+            match (&mut contact, continues) {
+                (Some(prev), true) => {
+                    if let (Some(a), Some(b)) = (&mut prev.straight, next.straight) {
+                        a.end_span = span;
+                        a.end = b.end;
+                        prev.last = next.last;
+                    }
+                }
+                (Some(prev), false) => {
+                    // A longer landing wins; a tie keeps the first. The sums
+                    // subtract whole spans, so near-equals are one landing's
+                    // rounding apart.
+                    if straight_length(&next, &shape) - straight_length(prev, &shape) > tol {
+                        *prev = next;
+                    }
+                }
+                (None, _) => contact = Some(next),
             }
-            return Err(WallError::Unsupported("the cable would take the wall at more than one place at once"));
         }
-        contact = Some(touch);
     }
     Ok(WallShape { shape, contact })
+}
+
+/// The length a straight run covers: its spans', less the untouched ends.
+fn straight_length(c: &WallContact, shape: &Shape) -> f64 {
+    let Some(run) = c.straight else { return 0.0 };
+    let Some(spans) = shape.spans.get(c.span..=run.end_span) else { return 0.0 };
+    let first = spans.first().map_or(0.0, |sp| sp.length_mm);
+    let last = spans.last().map_or(0.0, |sp| sp.length_mm);
+    spans.iter().map(|sp| sp.length_mm).sum::<f64>() - run.start * first - (1.0 - run.end) * last
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1276,6 +1316,8 @@ struct Problem {
     constraints: usize,
     scale: f64,
     taut: bool,
+    /// Damp a free chord spin once the forces balance: guide checks only.
+    chord_spin_damping: bool,
 }
 
 struct State {
@@ -1440,6 +1482,7 @@ impl Problem {
             constraints: row,
             scale,
             taut,
+            chord_spin_damping: options.chord_spin_damping,
         })
     }
 
@@ -1852,8 +1895,11 @@ impl Problem {
             let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
             // Rotation about the chord of a free pinned span costs nothing.
             // Round-off can spin an already stationary rod. Damp the next
-            // step as for a singular solve, without relaxing the exit test.
-            if self.wall.is_none()
+            // step as for a singular solve, without relaxing the exit test —
+            // for a guide check only: a plain solve must land a saved cable
+            // body where it did.
+            if self.chord_spin_damping
+                && self.wall.is_none()
                 && spans == 1
                 && self.fixed_start[0].is_none()
                 && self.fixed_end[0].is_none()
@@ -2837,13 +2883,63 @@ mod tests {
         assert!((a - points[0]).len() < 1e-9 && (b - points[3]).len() < 1e-9);
         let mid = c.midpoint_on(&held.shape, Support::Guide(g)).unwrap();
         assert!((mid - (points[0] + points[3]) * 0.5).len() < 1e-9);
-        // A span that leaves the wall between the landings still separates
-        // them: the cable would take the wall at more than one place at once.
+        // Two landings the support does not hold are still one shape: the
+        // longer landing is the contact, and the lifted span between them
+        // costs nothing.
         let off = v(-15.0, 30.0, 0.0);
         let apart = [points[0], points[1], off, v(-14.0, 2.0, 0.0), v(-10.0, 2.0, 0.0)];
         let lengths = [20.0, (off - apart[1]).len(), (apart[3] - off).len(), 4.0];
-        let err = shape_along_guide(&apart.map(tied), &lengths, None, g, opts).unwrap_err();
-        assert!(matches!(err, WallError::Unsupported(_)), "{err:?}");
+        let free = shape(&apart.map(tied), &lengths, None, opts).unwrap();
+        let held = shape_along_guide(&apart.map(tied), &lengths, None, g, opts).unwrap();
+        assert_eq!(free.points(), held.shape.points());
+        let (a, b) = held.contact.unwrap().endpoints(&held.shape).unwrap();
+        assert!((a - apart[0]).len() < 1e-9 && (b - apart[1]).len() < 1e-9);
+    }
+
+    #[test]
+    fn two_landings_on_a_wall_keep_the_shape_and_report_one() {
+        // Eyes along a wall with two spans lifted off it: a second straight
+        // touch is no reason to throw the solved shape away. The landings
+        // being equal, the first is the contact.
+        let opts = ShapeOptions::default();
+        let wall = Wall::Plane { point: Vec3::ZERO, normal: v(0.0, 1.0, 0.0) };
+        let eyes = [v(0.0, 0.0, 0.0), v(50.0, 0.0, 0.0), v(75.0, 30.0, 0.0), v(100.0, 0.0, 0.0), v(150.0, 0.0, 0.0)];
+        let slant = v(25.0, 30.0, 0.0).len();
+        let lengths = [50.0, slant, slant, 50.0];
+        let free = shape(&eyes.map(tied), &lengths, None, opts).unwrap();
+        let held = shape_with_wall(&eyes.map(tied), &lengths, None, &wall, opts).unwrap();
+        assert_eq!(free.points(), held.shape.points());
+        let (a, b) = held.contact.unwrap().endpoints(&held.shape).unwrap();
+        assert!((a - eyes[0]).len() < 1e-9 && (b - eyes[1]).len() < 1e-9);
+        // The same landings on a guide's face read the same way.
+        let g = GuideProfile::over_edge(Vec3::ZERO, Vec3::X, Vec3::Y, 8.0, 2.0).unwrap();
+        let eyes = eyes.map(|p| p + v(-170.0, 2.0, 0.0));
+        let free = shape(&eyes.map(tied), &lengths, None, opts).unwrap();
+        let held = shape_along_guide(&eyes.map(tied), &lengths, None, g, opts).unwrap();
+        assert_eq!(free.points(), held.shape.points());
+        let (a, b) = held.contact.unwrap().endpoints(&held.shape).unwrap();
+        assert!((a - eyes[0]).len() < 1e-9 && (b - eyes[1]).len() < 1e-9);
+    }
+
+    #[test]
+    fn a_loaded_contact_stays_reported_beside_a_straight_landing() {
+        // The hinge's wrap the round holds, with a taut span lying on the
+        // flat before it: the loaded contact is the one reported, and the
+        // shape is the solve's own.
+        let opts = ShapeOptions::default();
+        let g = GuideProfile::over_edge(Vec3::ZERO, Vec3::X, Vec3::Y, 8.0, 2.0).unwrap();
+        let angle = -30.0_f64.to_radians();
+        let eyes = [tied(v(-100.0, 2.0, 12.0)), tied(v(-48.0, 2.0, 12.0)), tied(v(55.0 * angle.det_cos(), 55.0 * angle.det_sin(), 12.0))];
+        let lengths = [52.0, 104.0];
+        let held = shape_along_guide(&eyes, &lengths, None, g, opts).unwrap();
+        let c = held.contact.unwrap();
+        assert_eq!(c.span, 1);
+        for k in c.first..=c.last {
+            let at = held.shape.spans[1].points[k];
+            assert!(g.clearance(at).abs() < 1e-3, "node {k} off the guide");
+        }
+        // The taut landing lies on the flat, unreported.
+        assert!(held.shape.spans[0].points.iter().all(|&p| (p.y - 2.0).abs() < 1e-9));
     }
 
     #[test]
