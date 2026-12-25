@@ -58,19 +58,22 @@ impl Cage {
             let fitted = self.patch_grids(level).and_then(|grids| {
                 let fine = self.patch_grids(level + 1)?;
                 let limit = Limit::SameParameters(tolerance);
-                // One that cannot be made is no refusal: the roots are then fitted on their own.
+                let Some(own) = fit(&grids, &fine, level, limit, &mut last, Some(&exact), &rings)? else { return Ok(None) };
+                // The planes are tried only where the roots fitted on their own reach the tolerance,
+                // so a cage they never reach it for costs nothing more. A fit with planes that
+                // cannot be made is no refusal.
                 let mut worst = f64::INFINITY;
                 let mut shared_at = tried.clone();
                 while !shared_at.is_empty()
                     && let Ok(Some(shared)) = fit(&grids, &fine, level, limit, &mut worst, Some(&exact), &shared_at)
                 {
-                    let smoother = smoother_with_a_plane(&shared_at, &shared, &grids)?;
+                    let smoother = smoother_with_a_plane(&shared_at, &shared, &own)?;
                     if smoother.len() == shared_at.len() {
                         return Ok(Some(shared));
                     }
                     shared_at = smoother;
                 }
-                fit(&grids, &fine, level, limit, &mut last, Some(&exact), &rings)
+                Ok(Some(own))
             });
             match fitted {
                 Ok(Some(fit)) => return Ok(fit),
@@ -105,31 +108,21 @@ impl Cage {
     }
 }
 
-/// The `rings` whose seams kink no more in `shared`, fitted with their tangent planes, than between
-/// the same roots each fitted on its own at the same stations. Where many edges meet, as at a
-/// sphere's pole, the plane holds only at the point itself: just beside it the patches turn away
-/// from each other, further than they do without it.
-fn smoother_with_a_plane(rings: &[StarRing], shared: &Fit, grids: &[Vec<Vec3>]) -> Result<Vec<StarRing>> {
-    let basis = shared.root_basis.as_ref().ok_or_else(|| bad("missing root basis"))?;
-    let parameters = basis.parameters()?;
-    let width = (1_usize << basis.level) + 1;
-    let own = |root: usize| {
-        let grid = grids.get(root).ok_or_else(|| bad("invalid root sample grid"))?;
-        let mut samples = Vec::with_capacity(basis.indices.len() * basis.indices.len());
-        for &i in &basis.indices {
-            for &j in &basis.indices {
-                samples.push(*grid.get(i * width + j).ok_or_else(|| bad("invalid root sample grid"))?);
-            }
-        }
-        fit_grid_parameters(&samples, &parameters, &NO_CORNER_TANGENTS)
-    };
+/// The `rings` whose seams kink no more in `shared`, fitted with their tangent planes, than in `own`,
+/// each root fitted on its own. Where many edges meet, as at a sphere's pole, the plane holds only
+/// at the point itself: just beside it the patches turn away from each other, further than they do
+/// without it.
+fn smoother_with_a_plane(rings: &[StarRing], shared: &Fit, own: &Fit) -> Result<Vec<StarRing>> {
+    let parameters = shared.root_basis.as_ref().ok_or_else(|| bad("missing root basis"))?.parameters()?;
     let first = parameters.get(1).copied().ok_or_else(|| bad("root interpolation requires stations"))?;
+    let kink = |ring: &StarRing, fit: &Fit| {
+        let patches = ring.iter().map(|&(root, _)| fit.patches.get(root).ok_or_else(|| bad("invalid root patch")));
+        Ok::<_, super::super::SubdivisionError>(ring_kink(ring, &patches.collect::<Result<Vec<_>>>()?, first))
+    };
     let mut kept = Vec::with_capacity(rings.len());
     for ring in rings {
-        let with = ring.iter().map(|&(root, _)| shared.patches.get(root).ok_or_else(|| bad("invalid root patch"))).collect::<Result<Vec<_>>>()?;
-        let without = ring.iter().map(|&(root, _)| own(root)).collect::<Result<Vec<_>>>()?;
-        let (with, without) = (ring_kink(ring, &with, first), ring_kink(ring, &without.iter().collect::<Vec<_>>(), first));
-        if with.is_finite() && with <= without + KINK_NOISE {
+        let with = kink(ring, shared)?;
+        if with.is_finite() && with <= kink(ring, own)? + KINK_NOISE {
             kept.push(ring.clone());
         }
     }

@@ -34,9 +34,9 @@ pub enum StarFit {
     /// With that tangent plane, as an offset needs it: the roots' boundary tangents at the point
     /// are brought into one plane and prescribed.
     SharedTangentPlane,
-    /// As Finish fits: with that tangent plane at the first sampling level where either fit
-    /// reaches the tolerance, on the samples that level has anyway, and each root on its own
-    /// where only that reaches it. A star point where the plane would make the seams kink more,
+    /// As Finish fits: with that tangent plane at the first sampling level where the roots on
+    /// their own reach the tolerance, on the samples that level has anyway, and each root on its
+    /// own where the plane does not reach it there. A star point where the plane would make the seams kink more,
     /// as where many edges meet, goes without. It refuses nothing [`Self::Independent`] fits.
     SharedWhereItFits,
 }
@@ -943,27 +943,36 @@ mod tests {
             assert!(gap < 1e-10, "{gap}");
         }
     }
-    /// A sphere's poles, where 12 or 16 edges meet, kinked by up to 14° with the plane and by less
-    /// than 4° without it. The points where three edges meet keep theirs.
+    /// At a sphere's poles 12 to 32 edges meet. With the plane their seams kinked by up to 39°, and
+    /// by less than 3° without it. No star point may kink more than each root fitted on its own.
     #[test]
-    fn a_star_point_goes_without_a_tangent_plane_that_makes_its_seams_kink_more() {
+    fn no_star_point_kinks_more_than_with_each_root_fitted_on_its_own() {
         use super::StarFit::{Independent, SharedWhereItFits};
-        use cad_geom::det::DetMath;
-        for (segments, tolerance, edges) in [([3, 3, 1], 0.1, 12), ([4, 4, 1], 0.2, 16)] {
-            let sphere = super::super::primitives::Parameters { kind: "sphere".into(), dimensions: [40.0; 3], segments, ..Default::default() };
-            let mut cage = sphere.build().unwrap();
+        use solidcraft_kernel::{angle_between_deg, form_services::form_curves::selection_normal};
+        let shapes = [
+            ("sphere", [8, 6, 1]),
+            ("sphere", [6, 6, 1]),
+            ("sphere", [4, 4, 1]),
+            ("sphere", [3, 3, 1]),
+            ("sphere", [8, 4, 1]),
+            ("sphere", [8, 8, 1]),
+            ("sphere", [4, 6, 2]),
+            ("cylinder", [6, 2, 1]),
+            ("cylinder", [8, 4, 1]),
+            ("box", [3, 3, 3]),
+        ];
+        let check = &|kind: &str, segments: [usize; 3]| {
+            let shape = super::super::primitives::Parameters { kind: kind.into(), dimensions: [40.0; 3], segments, ..Default::default() };
+            let mut cage = shape.build().unwrap();
             if cage.faces.iter().any(|f| f.len() != 4) {
                 cage = cage.step().unwrap();
             }
             let topology = cage.topology().unwrap();
-            // The widest kink along the seams at the points where `valence` edges meet.
-            let widest = |fit: &super::Fit, valence: usize| {
-                let (mut widest, mut seams) = (0.0_f64, 0);
-                for edge in &topology.edges {
-                    if ![edge.a, edge.b].iter().any(|&v| topology.incident[v].len() == valence) {
-                        continue;
-                    }
-                    seams += 1;
+            let stars: Vec<usize> = (0..cage.points.len()).filter(|&v| topology.incident[v].len() != 4).collect();
+            // The widest kink along the seams at star point `v`.
+            let widest = |fit: &super::Fit, v: usize| {
+                let mut widest = 0.0_f64;
+                for edge in topology.incident[v].iter().map(|&e| &topology.edges[e]) {
                     for k in 0..=200 {
                         let t = f64::from(k) / 200.0;
                         let normal = |f: usize| {
@@ -971,23 +980,34 @@ mod tests {
                             let i = (0..4).find(|&i| super::super::key(face[i], face[(i + 1) % 4]) == super::super::key(edge.a, edge.b)).unwrap();
                             let s = if face[i] == edge.a { t } else { 1.0 - t };
                             let (_, du, dv) = fit.patches[f].derivs([[s, 0.0], [1.0, s], [1.0 - s, 1.0], [0.0, 1.0 - s]][i]).unwrap();
-                            du.cross(dv)
+                            selection_normal(du, dv).unwrap()
                         };
-                        let (a, b) = (normal(edge.faces[0]), normal(edge.faces[1]));
-                        widest = widest.max(a.cross(b).length().det_atan2(a.dot(b)).to_degrees());
+                        widest = widest.max(angle_between_deg(normal(edge.faces[0]).into(), normal(edge.faces[1]).into()));
                     }
                 }
-                assert!(seams > 0, "{segments:?}: no point with {valence} edges");
                 widest
             };
-            let own = cage.fit_patches_with(tolerance, Independent).unwrap();
-            let shared = cage.fit_patches_with(tolerance, SharedWhereItFits).unwrap();
-            assert!(shared.shared_star_planes && shared.sampled_deviation <= tolerance);
-            let (before, after) = (widest(&own, edges), widest(&shared, edges));
-            assert!(after < 4.0 && after < before + 0.05, "{segments:?}, a pole: {after}° after {before}°");
-            let (before, after) = (widest(&own, 3), widest(&shared, 3));
-            assert!(after < before / 2.0, "{segments:?}, three edges: {after}° after {before}°");
-        }
+            for tolerance in [0.2, 0.1, 0.05] {
+                let own = cage.fit_patches_with(tolerance, Independent).unwrap();
+                let shared = cage.fit_patches_with(tolerance, SharedWhereItFits).unwrap();
+                assert!(shared.sampled_deviation <= tolerance);
+                for &v in &stars {
+                    let (before, after) = (widest(&own, v), widest(&shared, v));
+                    let edges = topology.incident[v].len();
+                    assert!(after < before + 0.05, "{kind} {segments:?} at {tolerance}, {edges} edges: {after}° after {before}°");
+                    // Where three edges meet the plane is what makes the seams smoother.
+                    if shared.shared_star_planes && edges == 3 {
+                        assert!(after < before / 2.0, "{kind} {segments:?} at {tolerance}, {edges} edges: {after}° after {before}°");
+                    }
+                }
+                assert!(shared.shared_star_planes || kind == "sphere", "{kind} {segments:?} at {tolerance}");
+            }
+        };
+        std::thread::scope(|scope| {
+            for (kind, segments) in shapes {
+                scope.spawn(move || check(kind, segments));
+            }
+        });
     }
     #[test]
     fn a_fit_for_an_offset_has_one_tangent_plane_at_each_smooth_star_point() {

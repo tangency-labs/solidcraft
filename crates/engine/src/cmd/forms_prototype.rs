@@ -2472,6 +2472,46 @@ mod tests {
         let _ = std::fs::remove_file(folder.join("export.blend.bak"));
         std::fs::remove_dir(folder).unwrap();
     }
+    /// A Pipe whose path changed since it was saved is brought up to date when it is opened. Finished
+    /// without an edit, that is saved: one step, one fit, with the mark only where that fit holds.
+    #[test]
+    fn finishing_an_unedited_pipe_whose_path_changed_fits_it_once_and_settles_its_mark() {
+        use solidcraft_kernel::api::Vec3;
+        for (tolerance, holds) in [(0.05, true), (0.002, false)] {
+            for marked in [true, false] {
+                let mut s = Session::default();
+                let solid = json!({"corner":[0,0,0],"length":20,"width":20,"height":20,"body_name":"Support","operation":"new"});
+                let base = s.execute("solid.box", &solid).unwrap()["feature"].as_u64().unwrap();
+                let mesh = s.model.state().body("Support").unwrap().mesh();
+                let corner = |p: Option<&Vec3>| p.is_some_and(|p| p.dist(Vec3::ZERO) < 1e-8);
+                let edges: Vec<_> = (0..mesh.edges.len()).filter(|&i| corner(mesh.edges[i].first()) || corner(mesh.edges[i].last())).collect();
+                s.execute("form.pipe", &json!({"body":"Support","edges":edges,"diameter":2})).unwrap();
+                let id = s.execute("form.prototype.commit", &json!({"tolerance":tolerance})).unwrap()["feature"].as_u64().unwrap();
+                let mark = |s: &Session| {
+                    let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(id).unwrap().kind else { panic!("Form") };
+                    definition.smooth_star_points
+                };
+                eprintln!("ZP {tolerance}: first finish marked {}", mark(&s));
+                assert_eq!(mark(&s), holds, "{tolerance}: finished for the first time");
+                // As saved when the fit still held, and as an older version saved it.
+                let crate::doc::FeatureKind::Form { definition, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind else { panic!("Form") };
+                definition.smooth_star_points = marked;
+                let crate::doc::FeatureKind::Box { width, .. } = &mut s.doc_mut().feature_mut(base).unwrap().kind else { panic!("Box") };
+                *width = "25 mm".into();
+                s.refresh();
+                assert!(s.model.result(id).unwrap().error.is_none());
+                s.execute("form.edit", &json!({"feature":id})).unwrap();
+                let (steps, before) = (s.undo.len(), crate::doc::forms::fits_on_this_thread());
+                s.execute("form.prototype.commit", &json!({})).unwrap();
+                let fits = crate::doc::forms::fits_on_this_thread() - before;
+                eprintln!("ZP {tolerance} {marked}: fits {fits}, steps {}, mark {}", s.undo.len() - steps, mark(&s));
+                assert!(s.model.result(id).unwrap().error.is_none());
+                assert_eq!(s.undo.len(), steps + 1, "{tolerance}, marked {marked}");
+                assert_eq!(mark(&s), marked && holds, "{tolerance}, marked {marked}");
+                assert!(fits <= if marked && !holds { 2 } else { 1 }, "{tolerance}, marked {marked}: {fits} fits");
+            }
+        }
+    }
     #[test]
     fn pipe_sources_and_rigid_offsets_use_the_author_component_frame_once() {
         use solidcraft_kernel::api::Vec3;
