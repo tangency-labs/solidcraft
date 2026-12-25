@@ -115,9 +115,10 @@ pub(in crate::cmd) struct Turned {
 }
 
 /// Move the fixed and stated axes of `turned` as their profiles were really moved, now that the
-/// sketches are evaluated where they are. How a sketch goes depends on its plane: one that is not
-/// copied stays, one on a copied face follows it along its normal only. An axis whose profile has
-/// no result is left as it is.
+/// sketches are evaluated where they are. A sketch that is not copied stays. How a copied one goes
+/// depends on its plane: over a construction plane that is not copied it goes as far as the paste
+/// asks, on a copied face it follows the face along its normal only. An axis whose profile has no
+/// result is left as it is.
 pub(in crate::cmd) fn keep_axes_with_profiles(s: &mut Session, turned: &[Turned]) {
     // A profile can lie on what one of these makes, so what a pass changes can move it. It only lies
     // on what comes before it: each pass settles one more of them at least, and the last changes none.
@@ -1817,16 +1818,17 @@ mod tests {
         }
     }
 
-    /// A fixed axis goes only where the profile goes. A profile the paste leaves behind, or whose
-    /// plane it leaves behind, stays, and so does the axis; a paste along the axis keeps it as the
-    /// fixed axis it is.
+    /// A fixed axis goes only where the profile goes. A profile the paste leaves behind stays, and
+    /// so does the axis; one pasted without its plane moves as the paste asks, and the axis with it.
+    /// A paste along the axis keeps it as the fixed axis it is.
     #[test]
     fn a_fixed_axis_stays_with_a_profile_the_paste_does_not_move() {
         let mut s = Session::default();
         run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 0, "name": "Shelf"}));
         let turn = turned_profile(&mut s, "Shelf", "solid.revolve", json!({"sketch": "Profile", "name": "Turn"}), json!("Y"));
         let first = feature_bounds(&s, turn);
-        for (features, by) in [(&["Turn"][..], [0.0; 3]), (&["Profile", "Turn"][..], [0.0; 3]), (&["Shelf", "Profile", "Turn"][..], [30.0, 0.0, 0.0])]
+        for (features, by) in
+            [(&["Turn"][..], [0.0; 3]), (&["Profile", "Turn"][..], [30.0, 0.0, 0.0]), (&["Shelf", "Profile", "Turn"][..], [30.0, 0.0, 0.0])]
         {
             let pasted = copy_paste(&mut s, features, json!({"translate": [30, 0, 0]}));
             assert_moved(first, feature_bounds(&s, *pasted.last().unwrap()), by, &format!("{features:?}"));
