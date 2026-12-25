@@ -20,7 +20,7 @@ pub struct Drift {
 /// half width that is negative or not finite.
 #[must_use]
 pub fn split(half_width: f64, share: f64) -> Option<Drift> {
-    ((0.0..=1.0).contains(&share) && half_width.is_finite() && half_width >= 0.0).then(|| Drift {
+    ((0.0..=1.0).contains(&share) && half_width.is_finite() && half_width >= 0.0).then_some(Drift {
         mean: share * half_width,
         spread: (1.0 - share) * half_width,
     })
