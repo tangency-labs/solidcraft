@@ -1502,6 +1502,16 @@ fn a_rebind_refuses_a_plane_for_a_bore_another_direction_a_boss_and_a_stale_refe
         let no = refused(&mut s, "annotation.rebind", params.clone());
         assert!(no.contains(why), "{params}: {no}");
     }
+    let long = "F1:side|".repeat(20_000);
+    for params in [
+        json!({"id": format!("dimension/{}/k1", "9".repeat(40)), "was": was, "dry_run": true}),
+        json!({"id": size, "was": long, "dry_run": true}),
+        json!({"id": size, "was": was, "to": {"name": long}, "dry_run": true}),
+        json!({"id": size, "was": was, "to": {"face": [1e308, -1e308, 1e308]}, "dry_run": true}),
+        json!({"id": size, "was": was, "to": {"name": was, "path": vec![u64::MAX; 1000]}, "dry_run": true}),
+    ] {
+        assert!(!matches!(s.execute("annotation.rebind", &params), Ok(_) | Err(EngineError::Internal(..))), "a hostile value is refused");
+    }
     assert_eq!((&s.doc, s.undo.len()), (&doc, steps), "a refusal changes nothing");
 }
 
