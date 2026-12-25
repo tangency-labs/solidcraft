@@ -526,25 +526,67 @@ fn a_bend_that_follows_its_leg_over_a_pin_or_a_hole_keeps_it() {
     }
 }
 
-/// A boss whose sharp sides the moved edge crosses keeps its whole length and the round on its top
-/// edge, though the edge passes the round too (#38858): a square boss 10 x 10 x 8 on the side of a
-/// block 40 x 40 x 20, that edge rounded 2, the block's top moved in; and one on the top, the edge
-/// facing the side rounded 1.5, that side moved in. A round adds 10 r^2 (1 - pi/4), the move takes
-/// the block's 40 x 40 or 40 x 20 by its distance.
+/// A block 40 x 40 x 20 with a square boss 10 x 10 x 8 from `corner`, joined to it.
+fn block_with_boss(corner: [i32; 3]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 8, "operation": "join"}));
+    s
+}
+
+/// A square boss whose sharp sides the moved edge crosses keeps its whole length where nothing of it
+/// past the edge is tangent to the face it stands on: a boss on the side of a block, the block's top
+/// moved in, or one on the top, the side it is nearest to moved in. The boss is left sharp, chamfered
+/// 1.5 at that foot, or rounded `r`: at the foot with the round's far side still inside the edge, at
+/// the foot turned away from the edge, or at its own top. A round at a foot adds 10 r^2 (1 - pi/4),
+/// one at the top takes that away, the chamfer adds 10 (1.5^2 / 2), and the move takes the block's
+/// 40 x 40 or 40 x 20 by its distance.
 #[test]
-fn a_square_boss_keeps_its_rounded_edge_past_the_moved_face() {
-    for (corner, edge, r, face, d, area) in [
-        ([40, 15, 8], [40, 20, 16], 2.0, [5, 5, 20], -3.0, 1600.0),
-        ([40, 15, 8], [40, 20, 16], 2.0, [5, 5, 20], -7.0, 1600.0),
-        ([27, 15, 20], [37, 20, 20], 1.5, [40, 5, 5], -4.0, 800.0),
+fn a_square_boss_keeps_its_whole_length_past_the_moved_face() {
+    let (side, top) = ([40, 15, 8], [27, 15, 20]);
+    let round = |r: f64| 10.0 * r * r * (1.0 - PI / 4.0);
+    for (corner, blend, face, d, area, adds) in [
+        (top, None, [40, 5, 5], -2.5, 800.0, 0.0),
+        (top, None, [40, 5, 5], -4.0, 800.0, 0.0),
+        (top, Some(("solid.chamfer", "distance", [37, 20, 20], 1.5)), [40, 5, 5], -2.5, 800.0, 11.25),
+        (top, Some(("solid.chamfer", "distance", [37, 20, 20], 1.5)), [40, 5, 5], -4.0, 800.0, 11.25),
+        (top, Some(("solid.fillet", "radius", [37, 20, 20], 1.5)), [40, 5, 5], -1.0, 800.0, round(1.5)),
+        (top, Some(("solid.fillet", "radius", [27, 20, 20], 1.5)), [40, 5, 5], -4.0, 800.0, round(1.5)),
+        (top, Some(("solid.fillet", "radius", [37, 20, 28], 1.5)), [40, 5, 5], -4.0, 800.0, -round(1.5)),
+        (side, Some(("solid.fillet", "radius", [40, 20, 16], 2.0)), [5, 5, 20], -1.0, 1600.0, round(2.0)),
+        (side, Some(("solid.fillet", "radius", [40, 20, 8], 2.0)), [5, 5, 20], -7.0, 1600.0, round(2.0)),
     ] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "P"}));
-        run(&mut s, "solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 8, "operation": "join"}));
-        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": r}));
+        let mut s = block_with_boss(corner);
+        if let Some((command, size, edge, by)) = blend {
+            run(&mut s, command, json!({"edges": [edge], size: by}));
+        }
         run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": d}));
-        let want = 32000.0 + 800.0 + 10.0 * r * r * (1.0 - PI / 4.0) + area * d;
-        let got = volume(&mut s);
+        let (got, want) = (volume(&mut s), 32000.0 + 800.0 + adds + area * d);
+        assert!((got - want).abs() < 1e-5, "{blend:?}, {face:?} by {d}: {got} against {want}");
+    }
+}
+
+/// #39445: the same boss with the foot edge that faces the moved edge rounded, and the edge moved in
+/// under the round (the first three: it reaches x = 38.5, z = 18 on the side) or past the whole foot.
+/// The edge crosses only the boss's sharp sides, but the round is tangent to the face the boss stands
+/// on: left whole past the edge it thinned to nothing along its far side, 30804.829 where the part
+/// drawn with a 37.5 mm block has 30801.718. The move is refused, says what to do, and the part stays
+/// as it was.
+#[test]
+fn a_square_boss_with_a_rounded_foot_past_the_moved_edge_is_refused() {
+    let (side, top) = ([40, 15, 8], [27, 15, 20]);
+    for (corner, edge, r, face, d) in [
+        (top, [37, 20, 20], 1.5, [40, 5, 5], -2.0),
+        (top, [37, 20, 20], 1.5, [40, 5, 5], -2.5),
+        (side, [40, 20, 16], 2.0, [5, 5, 20], -3.0),
+        (top, [37, 20, 20], 1.5, [40, 5, 5], -4.0),
+        (side, [40, 20, 16], 2.0, [5, 5, 20], -7.0),
+    ] {
+        let mut s = block_with_boss(corner);
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": r}));
+        let e = s.execute("solid.offset_face", &json!({"faces": [face], "distance": d})).unwrap_err().to_string();
+        assert!(e.contains("a round beside the moved face would run on past its edge"), "{face:?} by {d}: {e}");
+        let (got, want) = (volume(&mut s), 32000.0 + 800.0 + 10.0 * r * r * (1.0 - PI / 4.0));
         assert!((got - want).abs() < 1e-5, "{face:?} by {d}: {got} against {want}");
     }
 }

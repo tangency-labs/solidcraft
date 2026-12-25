@@ -45,7 +45,9 @@
 //! at the crossing, and each is split there before the stitch. A round tangent to the face
 //! where the face's moved outer edge meets it is on neither side (solidcraft#38858): kept as
 //! a boss is, it would thin to nothing along its rail, so it is refused unless its wall can be
-//! cut (`round_at_crossing`). Where they leave it on one
+//! cut (`round_at_crossing`). So is a boss whose sharp sides part from the outer edge's wall but
+//! which has such a round between them, past that edge (solidcraft#39445, `round_over_region`).
+//! Where they leave it on one
 //! side (solidcraft#18301: a hole's wall carried up with a moved top, out through the side
 //! that narrows as it goes up), the two walls pass through each other between two
 //! crossings, round a lens the loops wind the other way: each wall is cut along the curve
@@ -2825,6 +2827,13 @@ impl OffsetExecutive {
             if !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
                 continue;
             }
+            // (solidcraft#39445) the local operation cuts no wall over this underside
+            if self.operation() == OffsetOperation::LocalOperation
+                && self
+                    .round_over_region(kernel, original, b, f, &stretches, &uvs, chain, tol_3d)?
+            {
+                return Err(unresolved(LoopCrossing::RoundPastEdge));
+            }
             input.curves_3d = Some(curves_3d);
             input.uv_curves = Some(uv_curves);
             let new_surface =
@@ -3244,8 +3253,9 @@ impl OffsetExecutive {
     /// rounding only. What it bounds past the outer loop, kept with an underside on `f`'s surface
     /// as a boss is, would thin to nothing along the rail. A tangent wall across the outer loop
     /// (a hole's wall moved out under the round at the foot of a wall) is not asked about, nor a
-    /// crossing of two inner loops (a hole's wall under the foot round of a boss), nor a round the outer loop passes only between crossings with walls that rise from `f` (a square
-    /// boss's rounded top edge, the outer loop crossing its sides).
+    /// crossing of two inner loops (a hole's wall under the foot round of a boss). A round the
+    /// outer loop passes between crossings with walls that rise from `f` (one foot edge of a
+    /// square boss, the outer loop crossing its sides) is found by [`Self::round_over_region`].
     ///
     /// # Errors
     ///
@@ -3261,7 +3271,6 @@ impl OffsetExecutive {
         outer: &[EdgeuseId],
         tol_3d: f64,
     ) -> Result<bool> {
-        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
         for crossing in crossings {
             let [x, y] = crossing.edgeuses;
             let inner = match (outer.contains(&x), outer.contains(&y)) {
@@ -3269,17 +3278,81 @@ impl OffsetExecutive {
                 (false, true) => x,
                 _ => continue,
             };
-            let Ok(normal) = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?
-                .evaluate_normal(kernel, crossing.uv, Side::Left, Side::Left)?
-                .unitize()
-            else {
+            let place = (crossing.uv, crossing.point);
+            if self.wall_tangent_at(kernel, original, b, f, inner, place, tol_3d)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// (not in the fork, solidcraft#39445) Whether a wall across a stretch of an inner loop round
+    /// the region `chain` of offset face `f` leaves `f` within the angle tolerance of its surface
+    /// at the stretch's middle. The region lies past the outer loop and is kept as the underside
+    /// of what stands on it ([`Self::floor_is_cavity`]): a round tangent to `f` along that
+    /// stretch would thin to nothing there, whatever walls the outer loop crosses beside it.
+    /// A stretch of the outer loop is not asked about: a tangent wall there falls away from the
+    /// underside (a block's rounded rim under a boss), and nothing solid lies between the two.
+    ///
+    /// # Errors
+    ///
+    /// Those of the closest points, binormals and normals.
+    #[allow(clippy::too_many_arguments)] // the crossing routine's state
+    fn round_over_region(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        f: FaceId,
+        stretches: &[LoopStretch],
+        uvs: &[Curve],
+        chain: &[usize],
+        tol_3d: f64,
+    ) -> Result<bool> {
+        for &ss in chain {
+            let stretch = at(stretches, ss)?;
+            if stretch.loop_index == 0 {
                 continue;
-            };
-            for wall in self.walls_across(original, b, f, inner)? {
-                let into = wall_rise(kernel, b, wall, crossing.point, normal, tol_3d)?;
-                if into.is_some_and(|into| into.abs() <= sine) {
-                    return Ok(true);
-                }
+            }
+            let middle = 0.5 * (stretch.lo + stretch.hi);
+            let uv = at(uvs, stretch.uv)?.evaluate_point(kernel, middle)?;
+            let place = (Point2::new(uv.x, uv.y), stretch.mid);
+            if self.wall_tangent_at(kernel, original, b, f, stretch.edgeuse, place, tol_3d)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a wall across edge use `edgeuse` of offset face `f` leaves `f` within the angle
+    /// tolerance of its surface at the point `p`, which is `uv` on `f`. `false` where no wall
+    /// passes `p` within `tol_3d` or `f` has no normal there.
+    ///
+    /// # Errors
+    ///
+    /// Those of the closest points, binormals and normals.
+    #[allow(clippy::too_many_arguments)] // the crossing routine's state
+    fn wall_tangent_at(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        f: FaceId,
+        edgeuse: EdgeuseId,
+        (uv, p): (Point2, Point3),
+        tol_3d: f64,
+    ) -> Result<bool> {
+        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+        let Ok(normal) = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?
+            .evaluate_normal(kernel, uv, Side::Left, Side::Left)?
+            .unitize()
+        else {
+            return Ok(false);
+        };
+        for wall in self.walls_across(original, b, f, edgeuse)? {
+            let into = wall_rise(kernel, b, wall, p, normal, tol_3d)?;
+            if into.is_some_and(|into| into.abs() <= sine) {
+                return Ok(true);
             }
         }
         Ok(false)
