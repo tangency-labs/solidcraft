@@ -897,6 +897,27 @@ fn normal_rib_side_offset_uses_the_design_unit_and_stays_out_of_in_plane_walls()
 }
 
 #[test]
+fn a_rib_opens_with_the_side_offset_formula_it_was_made_with() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = design("mm");
+        h.app.run("solid.box", json!({"length":40,"width":50,"height":2,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":12,"name":"Route"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[5,10],[35,10]],"ids":["line"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.run("parameters.add", json!({"name":"gap","expression":"1 mm","unit":"mm"})).unwrap();
+        h.app.run(command, json!({"sketch":"Route","curves":["line"],"direction":"normal","side_offset":"gap + 1","thickness":"2 mm"})).unwrap();
+        let feature = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(3);
+        let Kind::Rib { side_offset, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("{command}") };
+        assert_eq!(side_offset, "gap + 1", "{command}");
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(commands[0].1["params"]["side_offset"], json!("gap + 1"), "{command}");
+    }
+}
+
+#[test]
 fn inch_extrude_secondary_lengths_and_unchanged_edit_keep_their_physical_sizes() {
     let mut h = design("mm");
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();

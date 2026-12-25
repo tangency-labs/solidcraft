@@ -344,22 +344,10 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`copies_keep_side` must be true or false"))?,
     };
-    let side_offset = match p.get("side_offset") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(t)) if t.trim().is_empty() => None,
-        _ => {
-            let shift = req_expr(cmd, p, "side_offset")?;
-            check_expr(s, &shift, Kind::Length, cmd, "side_offset")?;
-            // Older editors preserve the new field but only rename references
-            // in dimensions they understand.
-            if solidcraft_doc::expr::references(&shift).iter().any(|name| s.doc.param(name).is_some_and(|p| !p.model)) {
-                let unit = solidcraft_doc::expr::length_unit_or_mm(&s.doc.units).to_owned();
-                Some(s.doc_mut().new_model_param(&shift, &unit)?.into())
-            } else {
-                Some(shift)
-            }
-        }
-    };
+    let side_offset = super::features::optional_expr(p, "side_offset", cmd)?;
+    if let Some(shift) = &side_offset {
+        check_expr(s, shift, Kind::Length, cmd, "side_offset")?;
+    }
     let new_body = match p.get("operation") {
         None => false,
         Some(Value::String(op)) if op.eq_ignore_ascii_case("join") => false,
