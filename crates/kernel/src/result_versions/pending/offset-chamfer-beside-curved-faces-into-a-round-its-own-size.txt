@@ -1,0 +1,1 @@
+offset: a chamfer put back on a straight edge beside a curved face that runs on into a round has its size or is refused (blend-chamfer-beside-curved-faces-into-a-round-its-own-size); the offset put-back shares the crate

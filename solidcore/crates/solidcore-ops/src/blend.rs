@@ -12454,6 +12454,11 @@ fn chamfer_sides_impl_in(
     }
 }
 
+/// What [`held_or_one_offset`] says of a chamfer that failed held to its size.
+const HELD_TO_ITS_SIZE: &str =
+    "beside a curved face its size is held on into the next edge, where \
+     one offset for both edges would make it another size";
+
 /// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain, a creased
 /// closed rim or a single edge station by station (its setback held at every station where its
 /// wedge varies), `attempt` again with those chamfered with one offset for the chain, as before T-7073,
@@ -12464,7 +12469,9 @@ fn chamfer_sides_impl_in(
 /// or a closed rim whose walls meet in creases, where its bands do not close up (the foot of a
 /// loft from a circle to a polygon, solidcraft#38005).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
-/// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+/// refused. Not where one offset would take a straight edge beside a curved face to another size
+/// than its two distances (#37207, #38782): that refusal stands. A cancellation, a fuel limit or a body
+/// changed meanwhile ends it at once.
 ///
 /// Before that, `attempt` runs once more with the seams cleared ([`with_seams_cleared`]): a
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
@@ -12472,9 +12479,11 @@ fn chamfer_sides_impl_in(
 /// rest goes as if it had not run.
 fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
+        chains_held_to_their_size, noting_narrow_rims, open_chains_held_stationwise,
+        with_open_chains_one_offset,
     };
     let before = open_chains_held_stationwise();
+    let to_size = chains_held_to_their_size();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
@@ -12489,6 +12498,21 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
+        // (#38782) one offset would build, at another size: a failed step's words alone do not say
+        // why that is no answer
+        Err(Error::BlendFailed {
+            class,
+            status,
+            phrase,
+        }) if open_chains_held_stationwise() == before
+            && chains_held_to_their_size() != to_size =>
+        {
+            return Err(Error::BlendFailed {
+                class,
+                status,
+                phrase: format!("{phrase}; {HELD_TO_ITS_SIZE}"),
+            });
+        }
         Err(e) if open_chains_held_stationwise() == before => return Err(e),
         Err(e) => e,
     };
@@ -12502,8 +12526,9 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
-        // is refused too: a size main builds is never refused here. Then the held chamfer's
-        // refusal, naming its own fit, is the answer
+        // is refused too: a size main builds is never refused here, but where one offset
+        // makes it another size (above). Then the held chamfer's refusal, naming its own fit, is
+        // the answer
         Error::TooLarge { .. } => match again() {
             Ok(built) => Ok(built),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
