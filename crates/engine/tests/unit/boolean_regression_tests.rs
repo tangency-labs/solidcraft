@@ -9064,3 +9064,41 @@ fn a_ball_notched_beside_its_poles_is_cut() {
         assert!((got - want).abs() < 1e-9 * want, "{case}: {got} expected {want}");
     }
 }
+
+/// #32271: a ball turned about its centre to be cut beside its poles is still the same ball: it
+/// keeps its place as the target, and each face of the result has the name and the colour it has
+/// where the notch lies 1 mm off the poles and the ball is cut as it is. So does a ball that is
+/// the tool, cut out of the block instead.
+#[test]
+fn a_ball_notched_beside_its_poles_keeps_its_names_and_colours() {
+    let made = |g: f64, target: &str, tool: &str| {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("g = {g}: {command}: {e}"));
+        };
+        run("solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "operation": "new", "body_name": "A"}));
+        run("solid.box", json!({"corner": [0, g, -20], "length": 20, "width": 20.0 - g, "height": 40, "operation": "new", "body_name": "K"}));
+        run("appearance.assign", json!({"body": "A", "faces": [[-10, 0, 0]], "color": "#ff0000"}));
+        run("appearance.assign", json!({"body": "K", "faces": [[0, 5, 0]], "color": "#00ff00"}));
+        run("solid.combine", json!({"target": target, "tools": [tool], "operation": "cut"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "g = {g}");
+        let left = state.body(target).unwrap();
+        let colours = s.doc.face_colors(left);
+        let mut faces: Vec<_> = solidcraft_doc::naming::face_names(left)
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), colours.iter().find(|(at, _)| *at == i).map(|(_, look)| look.color)))
+            .collect();
+        faces.sort();
+        (left.feature, faces)
+    };
+    for (target, tool) in [("A", "K"), ("K", "A")] {
+        let plain = made(1.0, target, tool);
+        // the target's painted face; a cut leaves the tool's colour behind
+        assert_eq!(plain.1.iter().filter(|(_, colour)| colour.is_some()).count(), 1, "{plain:?}");
+        for g in [0.00002, -0.00002] {
+            assert_eq!(made(g, target, tool), plain, "g = {g}, target {target}");
+        }
+    }
+}

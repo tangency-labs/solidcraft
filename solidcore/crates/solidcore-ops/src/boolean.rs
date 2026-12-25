@@ -193,21 +193,34 @@ fn read_balls(b: &mut Brep, reading: BallReading) -> KernelResult<()> {
     Ok(())
 }
 
-/// Turns `b` about its centre by `turn` where it is one whole ball: a solid whose only face is
-/// spherical. The body stays the same, its poles and its seam go elsewhere. Any other body is
-/// left as it is.
-fn turn_whole_ball(k: &mut Kernel, b: &mut Brep, turn: BallTurn) -> KernelResult<()> {
-    let &[face] = b.face_list() else {
-        return Ok(());
-    };
-    let turned = match b.face(face)?.surface.as_ref().map(Surface::kind) {
-        Some(SurfaceKind::Sphere(ball)) => ball.turn_about_centre(turn),
-        _ => return Ok(()),
-    };
-    if !is_manifold_solid(b)? {
-        return Ok(());
+/// A copy of `ball` turned about its centre by `turn`, for [`crate::session::settling_turned_balls`]:
+/// the same body in the same place, its faces and edges in the same order with the attributes they
+/// carry, only its poles and its seam elsewhere. `None` where `ball` is not one whole ball, a solid
+/// whose only face is spherical.
+///
+/// # Errors
+/// Those of [`Body::copy`]; the kernel's status.
+pub fn turned_ball(ball: &Body, turn: BallTurn) -> Result<Option<Body>> {
+    // (a body of more faces is not copied to find that out)
+    if ball.lock().face_list().len() != 1 {
+        return Ok(None);
     }
-    transform(k, b, &turned, None, false)
+    let copy = ball.copy()?;
+    let turned = crate::session::with_body("turned_ball", &copy, |k, b| {
+        let &[face] = b.face_list() else {
+            return Ok(false);
+        };
+        let placement = match b.face(face)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Sphere(ball)) => ball.turn_about_centre(turn),
+            _ => return Ok(false),
+        };
+        if !is_manifold_solid(b)? {
+            return Ok(false);
+        }
+        transform(k, b, &placement, None, false)?;
+        Ok(true)
+    })?;
+    Ok(turned.then_some(copy))
 }
 
 /// `done` with its body's spheres read as every other body's are.
@@ -314,7 +327,6 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
     // kernel failure stays the generic one their fallbacks act on.
     let not_imprinted = std::cell::Cell::new(None);
     let balls = crate::session::ball_reading();
-    let turn = crate::session::ball_turn();
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
@@ -323,10 +335,6 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         if balls != BallReading::USUAL {
             read_balls(&mut ca, balls)?;
             read_balls(&mut cb, balls)?;
-        }
-        if let Some(turn) = turn {
-            turn_whole_ball(k, &mut ca, turn)?;
-            turn_whole_ball(k, &mut cb, turn)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
@@ -1258,7 +1266,6 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
     }
     usable("union_all", &bodies)?;
     let balls = crate::session::ball_reading();
-    let turn = crate::session::ball_turn();
     let d = run_taking("union_all", &operands(&bodies), |k| {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
@@ -1266,11 +1273,6 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         if balls != BallReading::USUAL {
             for b in &mut breps {
                 read_balls(b, balls)?;
-            }
-        }
-        if let Some(turn) = turn {
-            for b in &mut breps {
-                turn_whole_ball(k, b, turn)?;
             }
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;

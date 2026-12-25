@@ -488,7 +488,9 @@ of the ball, yet a cut whose corner line passes 2e-5 beside both poles of a ball
 refused: the arcs' ends were taken for the poles, and an arc within the tolerance of the seam for
 the seam. Where an operand is one whole ball and the operation does not stand as the ball lies, it
 runs again with the ball turned about its centre, to two fixed positions in the ball's own axes, and
-the first result that stands is taken (`session::settling_turned_balls`, `solidcore-ops`). A ball
+the first result that stands is taken (`session::settling_turned_balls`, `solidcore-ops`). The
+caller turns a copy of the ball (`boolean::turned_ball`) and hands it to the same boolean, which
+knows nothing of the turn; the copy keeps its face, edges and attributes in their order. A ball
 that has been cut already is not turned: its seam ends on edges that stay.
 
 **A face on the surface of the other body's face.** A tool face T that lies on the surface of

@@ -1377,7 +1377,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
 #[test]
 fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
     use crate::body::make_sphere;
-    use crate::boolean::boolean;
+    use crate::boolean::{boolean, turned_ball};
     use crate::{BooleanOp, CheckLevel};
     use solidcore_record::brep::Surface;
     let (centre, r) = ([1000.0, -2000.0, 500.0], 10.0);
@@ -1403,12 +1403,19 @@ fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
     let all = 32.0 * cap / 5.0;
     let tried = |ball: &Body, op: BooleanOp, stands_at: usize| {
         turns.take();
-        let attempt = || {
-            turns.borrow_mut().push(ball_turn());
-            met(ball, op)
+        let attempt = |turn: Option<BallTurn>| {
+            turns.borrow_mut().push(turn);
+            match turn {
+                Some(turn) => met(&turned_ball(ball, turn).unwrap().unwrap(), op),
+                None => met(ball, op),
+            }
         };
-        let first = attempt();
-        settling_turned_balls(first, attempt, |_| turns.borrow().len() >= stands_at)
+        let first = attempt(None);
+        settling_turned_balls(
+            first,
+            |turn| attempt(Some(turn)),
+            |_| turns.borrow().len() >= stands_at,
+        )
     };
     let (first, second) = (Some(BallTurn::First), Some(BallTurn::Second));
     for (op, want) in [
@@ -1453,14 +1460,14 @@ fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
         assert_eq!(turns.take(), [None, first, second]);
         assert_eq!(axes(&made), axes(&whole));
     }
-    // a ball already cut stays as it lies
+    // the turned ball is the same body: its size, place and record order are the ball's
+    let turned = turned_ball(&whole, BallTurn::First).unwrap().unwrap();
+    assert_eq!(turned.counts().unwrap(), whole.counts().unwrap());
+    let got = turned.volume(1e-9).unwrap();
+    assert!((got - all).abs() < 1e-9 * all, "{got} for {all}");
+    // a ball already cut is not turned, nor a body that is no ball
     let dome = met(&whole, BooleanOp::Subtract);
-    let block = || make_box([1000.0, -2020.0, 480.0], [40.0, 40.0, 40.0]).unwrap();
-    let cut = |turn: Option<BallTurn>| {
-        BALL_TURN.with(|b| b.set(turn));
-        let made = boolean(dome.copy().unwrap(), block(), BooleanOp::Subtract);
-        BALL_TURN.with(|b| b.set(None));
-        axes(&made.unwrap().unwrap())
-    };
-    assert_eq!(cut(first), cut(None));
+    assert!(turned_ball(&dome, BallTurn::First).unwrap().is_none());
+    let block = make_box([0.0; 3], [1.0; 3]).unwrap();
+    assert!(turned_ball(&block, BallTurn::First).unwrap().is_none());
 }
