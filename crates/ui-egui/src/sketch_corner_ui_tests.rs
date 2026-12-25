@@ -623,24 +623,28 @@ fn a_corners_arrow_points_into_it_and_drags_the_shared_size() {
     assert!(at.dist(Vec3::new(20.0, 0.0, 0.0)) < 1e-6 && into.x < -0.7 && into.y > 0.7, "{at:?} {into:?}");
     assert!(handle(&mut h, ["b", "c"]).is_none(), "lines that run straight on make no corner to point into");
 
-    // Two arcs that meet at both ends: the command rounds the first arc's first end, so the arrow is there.
+    // An arc and a line that meet at both ends: the arrow is at the corner the command rounds, which
+    // depends on the one picked first.
     let mut h = crate::scenario::Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-    let arcs = [[10, 5], [10, -5]].map(|through| {
-        let drawn = h.app.run("sketch.arc.three_point", json!({"start":[0,0],"through":through,"end":[20,0]})).unwrap();
-        drawn["curves"][0].as_str().unwrap().to_string()
-    });
-    let [upper, lower] = arcs.each_ref().map(String::as_str);
+    let arc = h.app.run("sketch.arc.three_point", json!({"start":[0,0],"through":[10,5],"end":[20,0]})).unwrap();
+    let arc = arc["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"ids":["chord"]})).unwrap();
     h.step(&json!({"start":"sketch.fillet"})).unwrap();
     h.frames(2);
-    for ids in [[upper, lower], [lower, upper]] {
-        let (at, _) = handle(&mut h, ids).expect("the corner of two arcs");
+    let corners = [[arc.as_str(), "chord"], ["chord", arc.as_str()]].map(|ids| {
+        let (at, _) = handle(&mut h, ids).expect("the corner of an arc and a line");
+        h.app.session.execute("sketch.fillet", &json!({"a":ids[0],"b":ids[1],"radius":0.5})).unwrap();
         let world = crate::open_meshing::session_world(&h.app.session);
         let sk = &world.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
-        let (first, _) = sk.curves[sk.curve_index(ids[0]).unwrap()].kind.ends().unwrap();
-        let end = sk.point(first).unwrap();
-        assert!(at.dist(Vec3::new(end.x, end.y, 0.0)) < 1e-6, "{ids:?}: {at:?}");
-    }
+        let (a, b) = sk.curves[sk.curve_index("chord").unwrap()].kind.ends().unwrap();
+        let cut = |x: f64| [a, b].iter().all(|p| (sk.point(*p).unwrap().x - x).abs() > 1e-3);
+        assert!(cut(at.x) && at.y.abs() < 1e-6, "{ids:?}: {at:?}");
+        drop(world);
+        h.app.session.execute("edit.undo", &json!({})).unwrap();
+        at.x
+    });
+    assert!((corners[0] - corners[1]).abs() > 19.0, "{corners:?}");
 }
 
 /// #38923: the arrow leaves the corner's point free in a slanted view too, where its shortest length
