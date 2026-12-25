@@ -261,6 +261,9 @@ pub struct OffsetExecutive {
 
     /// (not upstream, solidcraft#37182) Which gaps in the offset faces' loops are closed.
     pub(super) loop_gaps: super::step_gaps::LoopGaps,
+    /// (not upstream, #34749) Whether a corner's tolerance was grown over a short gap in a loop
+    /// instead of a bridge across it (`close_loop_gap`).
+    pub(super) corner_grown_over_gap: bool,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -467,6 +470,7 @@ impl OffsetExecutive {
             shell_cavity: false,
 
             loop_gaps: super::step_gaps::LoopGaps::default(),
+            corner_grown_over_gap: false,
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),

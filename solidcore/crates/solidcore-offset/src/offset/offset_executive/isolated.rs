@@ -20,6 +20,7 @@ use crate::kernel::Kernel;
 use crate::topology::brep::p3;
 use crate::topology::{Brep, BrepId, FaceId, NamingScheme};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn shell_offset(
     kernel: &mut Kernel,
     source: &mut Brep,
@@ -28,6 +29,7 @@ pub(super) fn shell_offset(
     recharted_shell_triangles: bool,
     splits: &super::closing_strips::Splits,
     loop_gaps: LoopGaps,
+    grown: &mut bool,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
     let cavity = private_cavity(
@@ -38,17 +40,21 @@ pub(super) fn shell_offset(
         recharted_shell_triangles,
         splits,
         loop_gaps,
+        grown,
     )?;
     adopt(cavity, caller)
 }
 
 /// The cavity of `source` (`open` kept) under private notifications: it carries the
 /// source's attributes and names its geometry by its own private identities, and is not
-/// yet registered with any caller ([`adopt`]).
+/// yet registered with any caller ([`adopt`]). `grown` is set where a corner was grown over a
+/// short gap ([`OffsetExecutive::corner_grown_over_gap`](super::OffsetExecutive)), also where the
+/// offset is then refused.
 ///
 /// # Errors
 ///
 /// Those of the offset and of the attribute stores.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn private_cavity(
     kernel: &mut Kernel,
     source: &mut Brep,
@@ -57,6 +63,7 @@ pub(super) fn private_cavity(
     recharted_shell_triangles: bool,
     splits: &super::closing_strips::Splits,
     loop_gaps: LoopGaps,
+    grown: &mut bool,
 ) -> Result<Brep> {
     let wall = -options.offset.distance;
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
@@ -101,13 +108,14 @@ pub(super) fn private_cavity(
         executive.loop_gaps = loop_gaps;
         executive.use_creator_tangency_tol(kernel);
         executive.set_closed_strips(splits);
-        let cavity = executive.do_solid_offset(
+        let made = executive.do_solid_offset(
             kernel,
             Some(&mut *source),
             SolidOffsetOptions::default(),
             &mut private,
-        )?;
-        Ok(cavity)
+        );
+        *grown |= executive.corner_grown_over_gap;
+        made
     })();
     source.set_key(saved_key);
     let mut cavity = outcome?;

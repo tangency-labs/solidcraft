@@ -407,6 +407,7 @@ fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Opti
             false,
             &Splits::default(),
             LoopGaps::default(),
+            &mut false,
         )
     }))
 }
