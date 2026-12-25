@@ -815,6 +815,7 @@ pub(super) fn under_posts(
         return Ok(None);
     }
     let note = crate::session::note();
+    let failed = crate::session::failed_so_far();
     let planned = (|| {
         let (part, mapped) = match order {
             Some(o) => {
@@ -858,9 +859,47 @@ pub(super) fn under_posts(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Err(_) => {
             crate::session::note_back(note);
+            crate::session::failure_back(failed);
             Ok(None)
         }
         planned => planned,
+    }
+}
+
+/// Chamfers `body` by `chamfer` and gives it back what stands under the posts of `under`
+/// ([`give_back_under_posts`]), both on a copy that `body` takes at the end: an error, a cancellation
+/// between the two too, leaves `body` as it was. `chamfer` gets the copy and `order` of it;
+/// `faces` gives the faces its answer says it made, by index in the face list, where it says so.
+///
+/// # Errors
+/// Those of `chamfer` and of [`give_back_under_posts`]; [`Error::ChangedMeanwhile`] where `body`
+/// changed meanwhile.
+pub(super) fn chamfered_under_posts<T>(
+    body: &Body,
+    order: Option<&crate::Order>,
+    under: &UnderPosts,
+    contract: crate::Contract,
+    chamfer: impl FnOnce(&Body, Option<&crate::Order>) -> Result<T>,
+    faces: impl FnOnce(&mut T) -> Option<&mut Vec<usize>>,
+) -> Result<T> {
+    let (work, order, seen) = if let Some(o) = order {
+        let (work, order, seen) = body.copy_counted_with_order(o)?;
+        (work, Some(order), seen)
+    } else {
+        let (work, seen) = body.copy_counted()?;
+        (work, None, seen)
+    };
+    let mut made = chamfer(&work, order.as_ref())?;
+    let listed = faces(&mut made);
+    let before = listed.as_ref().map_or(&[][..], |f| f.as_slice());
+    let after = give_back_under_posts(&work, under, before, contract)?;
+    if let (Some(listed), Some(after)) = (listed, after) {
+        *listed = after;
+    }
+    if body.take_from_unchanged(&work, seen) {
+        Ok(made)
+    } else {
+        Err(Error::ChangedMeanwhile)
     }
 }
 
@@ -873,13 +912,14 @@ pub(super) fn under_posts(
 /// # Errors
 /// The cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`] where
 /// `body` changed meanwhile.
-pub(super) fn give_back_under_posts(
+fn give_back_under_posts(
     body: &Body,
     under: &UnderPosts,
     made: &[usize],
     contract: crate::Contract,
 ) -> Result<Option<Vec<usize>>> {
     let note = crate::session::note();
+    let failed = crate::session::failed_so_far();
     let given = (|| {
         let (mut out, seen) = body.copy_counted()?;
         mark_made(&out, made, 0)?;
@@ -921,6 +961,7 @@ pub(super) fn give_back_under_posts(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(_) | Ok(None) => {
             crate::session::note_back(note);
+            crate::session::failure_back(failed);
             Ok(None)
         }
         given => given,

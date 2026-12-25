@@ -38189,6 +38189,71 @@ mod round_into_wall {
         assert!(rel(got, want) < 1e-7, "took {got} for {want}");
     }
 
+    /// A plate 30 wide with a square post by its edge along `y = 0`, that edge and the one below it
+    /// chamfered at 45 degrees. What is under the post reaches the lower chamfer, so both chamfers
+    /// are whole prisms, wherever along the edge the post stands. Each row: the plate's length and
+    /// height, the chamfer, the post's width, its middle along the edge, and its near side's `y`.
+    #[test]
+    fn a_chamfer_under_a_narrow_post_leaves_the_chamfer_below_it() {
+        use solidcore_ops::blend::{chamfer_sides_facing, ChamferSecond};
+        all_fixes();
+        for [long, thick, d, post, at, y] in [
+            [400.0, 6.0, 2.0, 1.0, 256.25, 0.67],
+            [400.0, 6.0, 2.0, 1.0, 250.0, 0.67],
+            [400.0, 5.2, 2.0, 1.0, 318.75, 0.617],
+            [400.0, 6.0, 2.0, 2.0, 143.75, 0.361],
+            [200.0, 3.0, 1.0, 1.5, 96.875, 0.201],
+            [400.0, 2.2, 1.0, 5.0, 281.25, 0.118],
+        ] {
+            let case = format!("{long} x {thick}, {d}, a post {post} wide at {at}, {y}");
+            let plate = make_box([0.0, 0.0, -thick], [long, 30.0, thick]).unwrap();
+            let post = make_box([at - post / 2.0, y, 0.0], [post, post, 5.0]).unwrap();
+            let b = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+            let before = volume(&b);
+            let both = [0.0, -thick].map(|z| edge_at(&b, [0.9 * long, 0.0, z]));
+            let second = ChamferSecond::Angle(std::f64::consts::FRAC_PI_4);
+            chamfer_sides_facing(&b, &both, d, second, [0.0, 0.0, 1.0]).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let got = before - volume(&b);
+            assert!(rel(got, d * d * long) < 1e-7, "{case}: took {got}");
+        }
+    }
+
+    /// A chamfer in under a post stopped anywhere, between the chamfer and what is given back to
+    /// it too, leaves the body as it was; not stopped, it takes the same as without a token.
+    #[test]
+    fn a_stopped_chamfer_in_under_a_post_changes_nothing() {
+        use solidcore_ops::cancel::{within, CancelToken};
+        all_fixes();
+        let plate = make_cylinder([0.0, 0.0, -4.0], DISC, 4.0).unwrap();
+        let post = make_cylinder([-7.0, 0.0, 0.0], 2.5, 3.0).unwrap();
+        let whole = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+        let (before, d) = (volume(&whole), 0.8);
+        let mut stopped = 0;
+        let mut polls = 1_u64;
+        loop {
+            let b = whole.copy().unwrap();
+            let rim = edge_at(&b, [0.0, -DISC, 0.0]);
+            let made = within(&CancelToken::after_polls(polls), || {
+                blend(&b, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled)
+            });
+            let took = before - volume(&b);
+            match made {
+                Ok(_) => {
+                    assert!(rel(took, chamfer_beside_a_post(DISC, 7.0, 2.5, d, d)) < 1e-7);
+                    break;
+                }
+                Err(e) => {
+                    assert!(matches!(e, Error::Cancelled), "{e:?}");
+                    assert!(took.abs() < 1e-9 * before, "after {polls}: took {took}");
+                    stopped += 1;
+                }
+            }
+            polls += 1 + polls / 12;
+        }
+        assert!(stopped > 5, "{stopped}");
+    }
+
     /// Where the bottom face is wider than the round everywhere, the round is the whole ring's,
     /// as before (the oracle there is Pappus's: the section `(1 - pi/4) r^2` about its centroid
     /// `r (5/6 - pi/4) / (1 - pi/4)` in from the rim).

@@ -3897,26 +3897,26 @@ fn blend_impl(
             &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
         );
     }
-    let made = blend_impl_tried(
-        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-    );
-    op.end(&made);
+    let tried = |body: &Body, order: Option<&crate::Order>| {
+        blend_impl_tried(
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+        )
+    };
     // (#39562) a chamfer built through what stands under a post beside its edge stops at the
     // post's side
-    match (made, under) {
-        (Ok(mut blended), Some(under)) => {
-            if let Some(faces) = round_into_wall::give_back_under_posts(
-                body,
-                &under,
-                &blended.made,
-                options.contract,
-            )? {
-                blended.made = faces;
-            }
-            Ok(blended)
-        }
-        (made, _) => made,
-    }
+    let made = match under {
+        Some(under) => round_into_wall::chamfered_under_posts(
+            body,
+            order,
+            &under,
+            options.contract,
+            tried,
+            |blended| Some(&mut blended.made),
+        ),
+        None => tried(body, order),
+    };
+    op.end(&made);
+    made
 }
 
 /// What `run` makes. Where it is refused and the curve of two surfaces was stopped on a `C0` knot
@@ -12134,7 +12134,7 @@ fn chamfer_sides_impl(
     } else {
         None
     };
-    let made = match or_refused_at_the_wall(|| {
+    let tried = |body: &Body, order: Option<&crate::Order>| match or_refused_at_the_wall(|| {
         chamfer_sides_by_executives(
             body, order, edges, along, distance, second, contract, in_turn,
         )
@@ -12146,10 +12146,12 @@ fn chamfer_sides_impl(
         made => made,
     };
     // (#39562) as in [`blend_impl`]
-    if let (Ok(()), Some(under)) = (&made, &under) {
-        round_into_wall::give_back_under_posts(body, under, &[], contract)?;
+    match under {
+        Some(under) => {
+            round_into_wall::chamfered_under_posts(body, order, &under, contract, tried, |()| None)
+        }
+        None => tried(body, order),
     }
-    made
 }
 
 /// (not upstream) An equal chamfer of `edges` (distances `each`) that everything else has `refused`,

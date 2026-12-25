@@ -135,6 +135,13 @@ pub const CHAMFER_DEEP: f64 = 1.25;
 /// planned that the blend does not reach gives back nothing).
 const SAMPLES: u32 = 16;
 
+/// How much farther from its middle than its ends are a short piece of an edge may reach.
+const BENDS: f64 = 1.1;
+
+/// How long, to a chamfer's setback, a piece of an edge is that is not halved again
+/// ([`WallColumn::reaches_another`]).
+const SHORT: f64 = 1e-3;
+
 /// One piece of a wall loop in the face's plane, oriented along the loop.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WallPiece {
@@ -313,12 +320,28 @@ impl WallColumn {
             if edge::faces(b, e, None)?.contains(&self.face) {
                 continue;
             }
-            for i in 0..=2 * SAMPLES {
-                let p = edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?;
+            // pieces of the edge, each within `far` of its middle: halved until clear of the column
+            // or so short that they count as reaching it
+            let step = f64::from(2 * SAMPLES).recip();
+            let mut pieces: Vec<(f64, f64)> = (0..2 * SAMPLES)
+                .map(|i| (f64::from(i) * step, f64::from(i + 1) * step))
+                .collect();
+            while let Some((s, t)) = pieces.pop() {
+                let m = f64::midpoint(s, t);
+                let p = edge_point(k, b, e, m)?;
+                let ends = [edge_point(k, b, e, s)?, edge_point(k, b, e, t)?];
+                let far = BENDS * ends.iter().map(|q| (*q - p).length()).fold(0.0, f64::max);
                 let deep = (c0 - p).dot(self.up);
-                if deep < self.above + size && self.covers(p, size) {
+                if deep - far >= self.above + size || !self.covers(p, size + far) {
+                    continue;
+                }
+                if far.is_nan()
+                    || far <= SHORT * size
+                    || (deep < self.above + size && self.covers(p, size))
+                {
                     return Ok(true);
                 }
+                pieces.extend([(s, m), (m, t)]);
             }
         }
         Ok(false)
