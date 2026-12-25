@@ -3862,20 +3862,34 @@ mod tests {
     }
 
     /// An agent's measure of a cut face runs on a copy, alone and in a dry run's batch, and the
-    /// copy cuts where the window does: a 40 x 30 x 20 mm box cut at Y 15 has one of 40 x 20 mm.
+    /// copy cuts where the window does: a 40 x 30 x 20 mm box cut at Y 15 has one of 40 x 20 mm,
+    /// also while a drag shows the box 50 mm further on.
     #[test]
     fn a_cut_face_is_measured_on_a_copy() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
+        h.app.run("component.create", json!({"name": "Slider"})).unwrap();
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
         h.app.run("inspect.section", json!({"plane": "XZ", "at": 15})).unwrap();
         h.app.session.settle_feature_checks(true);
         h.app.apply_off_thread = Some(std::time::Duration::ZERO);
         h.app.preferences.agent_off_thread = true;
-        let face = json!({"type": "cut_face", "body": "Block", "plane": h.app.session.section[0].id, "point": [10, 15, 10]});
-        let measure = json!({"command": "inspect.measure", "params": {"items": [face]}});
-        let dry = json!({"commands": [measure], "rollback": true, "discard": true});
-        for (method, params) in [("engine.execute", measure.clone()), ("engine.batch", dry)] {
+        let plane = h.app.session.section[0].id;
+        let measure = |x: f64| {
+            let face = json!({"type": "cut_face", "body": "Block", "plane": plane, "point": [x, 15, 10]});
+            json!({"command": "inspect.measure", "params": {"items": [face]}})
+        };
+        let dry = json!({"commands": [measure(10.0)], "rollback": true, "discard": true});
+        for (method, params, dragged) in
+            [("engine.execute", measure(10.0), false), ("engine.batch", dry, false), ("engine.execute", measure(80.0), true)]
+        {
+            if dragged {
+                let part = &h.app.session.doc.occurrences[0];
+                let mut pose = part.transform;
+                pose[3][0] += 50.0;
+                let moves = [(part.id, pose)].into();
+                h.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: h.app.session.doc.clone(), moves });
+            }
             let (req, reply) = ControlRequest::new(method, params);
             assert!(req.ticket.take());
             assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "{method}: answered on a copy");
@@ -4178,16 +4192,13 @@ mod tests {
         h.frames(1);
     }
 
-    /// A reading on a copy sees the parts where a drag shows them, as the window does: a body's
-    /// edges and faces, and what the section on show cuts of it (#6620), 10 x 10 mm at Y 5.
     #[test]
-    fn copy_reads_of_the_model_reflect_a_drag_preview() {
+    fn model_edges_and_model_faces_copy_reads_reflect_drag_preview() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.apply_off_thread = Some(std::time::Duration::ZERO);
         h.app.run("component.create", json!({"name": "Slider"})).unwrap();
         h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"})).unwrap();
-        h.app.run("inspect.section", json!({"plane": "XZ", "at": 5})).unwrap();
         let occ = h.app.session.doc.occurrences[0].clone();
         let mut moved = occ.transform;
         moved[3][0] += 25.0;
@@ -4195,33 +4206,34 @@ mod tests {
             design: std::sync::Arc::clone(&h.app.session.doc),
             moves: [(occ.id, moved)].into_iter().collect(),
         });
-        let cut = json!({"type": "cut_face", "body": "Body1", "plane": h.app.session.section[0].id, "point": [30, 5, 5]});
-        let reads =
-            [("model.edges", json!({"body": "Body1"})), ("model.faces", json!({"body": "Body1"})), ("inspect.measure", json!({"items": [cut]}))];
-        let expected = reads.clone().map(|(command, params)| h.app.run(command, params).unwrap());
-        assert!(expected[1]["faces"][0]["centroid"][0].as_f64().unwrap() >= 25.0, "preview shift applied: {}", expected[1]);
-        assert!((expected[2]["items"][0]["area_mm2"].as_f64().unwrap_or(0.0) - 100.0).abs() < 1e-6, "{}", expected[2]);
+        let expected_edges = h.app.run("model.edges", json!({"body": "Body1"})).unwrap();
+        let expected_faces = h.app.run("model.faces", json!({"body": "Body1"})).unwrap();
+        assert!(expected_faces["faces"][0]["centroid"][0].as_f64().unwrap() >= 25.0, "preview shift applied: {expected_faces}");
 
         let (tx, rx) = std::sync::mpsc::channel();
         h.app.control_rx = Some(rx);
-        let replies = reads.map(|(command, params)| {
-            let (req, reply) = ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
-            tx.send(req).unwrap();
-            reply
-        });
+        let (req_edges, reply_edges) = ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+        let (req_faces, reply_faces) = ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+        tx.send(req_edges).unwrap();
+        tx.send(req_faces).unwrap();
         h.frames(1);
-        let mut got = [None, None, None];
-        for _ in 0..200 {
-            for (got, reply) in got.iter_mut().zip(&replies).filter(|(got, _)| got.is_none()) {
-                *got = reply.try_recv().ok();
+        let mut got_edges = None;
+        let mut got_faces = None;
+        for _ in 0..100 {
+            if got_edges.is_none() {
+                got_edges = reply_edges.try_recv().ok();
             }
-            if got.iter().all(Option::is_some) {
+            if got_faces.is_none() {
+                got_faces = reply_faces.try_recv().ok();
+            }
+            if got_edges.is_some() && got_faces.is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
             h.frames(1);
         }
-        assert_eq!(got.map(|reply: Option<Value>| reply.expect("an answer")["result"].clone()), expected);
+        assert_eq!(got_edges.expect("edges")["result"], expected_edges);
+        assert_eq!(got_faces.expect("faces")["result"], expected_faces);
     }
 
     /// The desktop app (`apply_off_thread` set) with a box the user made, its checks ended. Each
