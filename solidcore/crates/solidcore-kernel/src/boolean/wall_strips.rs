@@ -6,35 +6,42 @@
 //! between them each wall lies inside the other cylinder, within `δ` of its wall, along a thin
 //! strip (docs/booleans.md §6, "Circles a hair less than tangent"). Up to the contact tolerance
 //! ([`contact_tol_3d`]) the walls touch along one line and there is no strip. Past it and up to
-//! the intersection tolerance ([`xsect_tol_3d`], twice it) the walls cross, the strips are
-//! imprinted, and every point the classification of the remaining faces takes on a strip's
-//! edges (the crossing lines on the other wall, the rim arcs on the other's end faces) lies on
-//! the other operand's boundary, which gives no class (`classify_remaining`, `merge/p4.rs`,
-//! #6472), and the radial sector at a crossing line, stepped off it within the tolerance of
-//! the other wall, reads either side (`classify_edge_faces`, at 1.99e-5): the strips were kept
-//! or dropped as the flood left them, and the union was not a closed solid. The overlap past the contact tolerance is a real overlap, so the strips are
-//! merged: each is classified as what lies just inside the other wall, where the other
-//! operand's material is (a union drops both strips and joins the walls along the crossing
-//! lines into one solid; a difference keeps the tool's strip as the groove's floor).
+//! twice the intersection tolerance (`2 * xsect_tol_3d`, as [`band_witness`] reads a crossing
+//! band) the walls cross, the strips are imprinted, and every point the classification of the
+//! remaining faces takes on a strip's edges (the crossing lines on the other wall, the rim arcs
+//! on the other's end faces) lies on the other operand's boundary, which gives no class
+//! (`classify_remaining`, `merge/p4.rs`, #6472), while the radial sector at a crossing line
+//! steps off to the sum of the two edges' tolerances (`xsect_tol_3d`), so an overlap at or just
+//! past `xsect_tol_3d` (including a nominal `xsect_tol_3d` overlap nudged past it by coordinate
+//! rounding before the temporary origin shift, SolidCraft #34643) still leaves the two walls
+//! within or barely past the step-off threshold and reads either side (`classify_edge_faces`):
+//! the strips were kept or dropped as the flood left them, and the result was not a closed
+//! solid. The overlap past the contact tolerance is a real overlap, so the strips are merged:
+//! each is classified as what lies just inside the other wall, where the other operand's
+//! material is (a union drops both strips and joins the walls along the crossing lines into one
+//! solid; a difference keeps the tool's strip as the groove's floor).
 //!
 //! **The proof** ([`strip_witness`]). The strip is merged only where the distance between it
-//! and the other wall is proved within the intersection tolerance over the whole strip, from
-//! the definitions, not from samples. Let face `f` lie on the cylinder of radius `r₁` about an
-//! axis, and the other operand's face `g` on a cylinder of radius `r₂` about a parallel axis at
-//! distance `d`. A point of `f`'s cylinder at angle `φ` from the direction towards `g`'s axis
-//! lies at distance `ρ(φ) = √(d² + r₁² − 2 d r₁ cos φ)` from `g`'s axis, increasing in `|φ|`
-//! on `[0, π]`; so every point of `f`'s cylinder lies at least `d − r₁ = r₂ − δ` from it, within
-//! `δ` inside `g`'s wall. `f`'s edges must be lines along the axis (rulings) and circles on
-//! `f`'s cylinder (cross sections), and each end and the middle of each edge must lie within
-//! `r₂ + t` of `g`'s axis, `t` the intersection tolerance, read as every contact site reads a
-//! distance ([`within_contact_tol`]). Those points lie in the window `|φ| ≤ α`,
-//! `cos α = (d² + r₁² − (r₂ + t)²) / (2 d r₁)`, and `α` must be under `π / 4`: an arc whose
-//! ends and middle lie in such a window lies in it (one that left it through `φ = π` would turn
-//! more than `2π − 2α`, and its middle would lie more than `π − 2α > α` from the window's
-//! middle), and so does a ruling, and so does the face they bound (its rims are its edges).
-//! Over the face, then, `r₂ − δ ≤ ρ ≤ r₂ + t`: within `max(δ, t)` of `g`'s wall, both sides
-//! proved. The face's rulings must lie on `g`'s wall (the crossing lines) and its heights
-//! within `g`'s, so `g` is the wall the strip lies along, not one beyond its ends.
+//! and the other wall is proved within twice the intersection tolerance over the whole strip,
+//! from the definitions, not from samples. Let face `f` lie on the cylinder of radius `r₁` about
+//! an axis, and the other operand's face `g` on a cylinder of radius `r₂` about a parallel axis
+//! at distance `d`. A point of `f`'s cylinder at angle `φ` from the direction towards `g`'s
+//! axis lies at distance `ρ(φ) = √(d² + r₁² − 2 d r₁ cos φ)` from `g`'s axis, increasing in
+//! `|φ|` on `[0, π]`; so every point of `f`'s cylinder lies at least `d − r₁ = r₂ − δ` from it,
+//! within `δ` inside `g`'s wall. `f`'s edges must be lines along the axis (rulings) and circles
+//! on `f`'s cylinder (cross sections), evaluated at the edge curves' own endpoints and midpoints
+//! (a shared seam vertex may sit off `f`'s cylinder within its vertex tolerance), and each curve
+//! endpoint and midpoint must lie within `r₂ + t` of `g`'s axis, `t` the intersection tolerance,
+//! read as every contact site reads a distance ([`within_contact_tol`]). Those points lie in the
+//! window `|φ| ≤ α`, `cos α = (d² + r₁² − (r₂ + t)²) / (2 d r₁)`, and `α` must be under `π / 4`:
+//! an arc whose ends and middle lie in such a window lies in it (one that left it through
+//! `φ = π` would turn more than `2π − 2α`, and its middle would lie more than `π − 2α > α` from
+//! the window's middle), and so does a ruling, and so does the face they bound (its rims are
+//! its edges). Over the face, then, `r₂ − δ ≤ ρ ≤ r₂ + t`: within `max(δ, t)` of `g`'s wall,
+//! both sides proved. Every cross-section arc's midpoint must lie strictly inside `g`'s cylinder
+//! (`ρ < r₂`), excluding an outside sliver between a crossing line and a nearby seam edge; at
+//! least one ruling must lie on `g`'s wall (a crossing line); and `f`'s heights must lie within
+//! `g`'s, so `g` is the wall the strip lies along, not one beyond its ends.
 //!
 //! **The class.** The strip lies within the tolerance of `g`'s wall on the side of `g`'s axis,
 //! so it takes the class of the point `w` a hundred intersection tolerances (and under half
@@ -172,16 +179,30 @@ impl Cylinder {
     }
 }
 
-/// What the edges of a face on a cylinder are: the ends and middles of all of them, and the
-/// ends of its rulings.
+/// What the edges of a face on a cylinder are: the curve endpoints and middles of all of them,
+/// the endpoint pairs of its rulings, and the curve midpoints of its cross-section arcs.
 struct Boundary {
     points: Vec<Point3>,
-    rulings: Vec<Point3>,
+    rulings: Vec<[Point3; 2]>,
+    arc_middles: Vec<Point3>,
+}
+
+/// Whether `b` has at least one non-infinite solid region. An open sheet (such as a cylinder
+/// wall used to split a solid) has none, so "the material just inside the other wall" does not
+/// exist on `opposite` (PR #35423).
+fn has_solid_region(b: &Brep) -> Result<bool> {
+    let infinite = b.infinite_region();
+    for r in bp1::regions(b, None)? {
+        if Some(r) != infinite && b.region(r)?.is_void() == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Where face `f` of `source` is a strip of a wall of `opposite` (the module's proof): the
 /// point whose class it takes, a hundred intersection tolerances inside that wall from the
-/// strip's middle; `None` where it is not proved to be one.
+/// strip's middle; `None` where it is not proved to be one or `opposite` is not a solid.
 ///
 /// # Errors
 ///
@@ -192,6 +213,9 @@ pub(crate) fn strip_witness(
     f: FaceId,
     opposite: &Brep,
 ) -> Result<Option<Point3>> {
+    if !has_solid_region(opposite)? {
+        return Ok(None);
+    }
     if let Some(witness) = band_witness(k, source, f, opposite)? {
         return Ok(Some(witness));
     }
@@ -208,6 +232,7 @@ pub(crate) fn strip_witness(
     // evaluation); the band is read exactly below
     let mut walls = Vec::new();
     for g in bp1::faces(opposite, None)? {
+        k.check_cancelled("boolean::wall_strips::strip_witness")?;
         let Some(wall) = cylinder(opposite, g)? else {
             continue;
         };
@@ -216,7 +241,7 @@ pub(crate) fn strip_witness(
         }
         let distance = wall.off_axis(own.origin);
         let overlap = own.radius + wall.radius - distance;
-        if distance > 0.0 && overlap > 0.0 && overlap <= 2.0 * reach {
+        if distance > 0.0 && overlap > 0.0 && overlap <= 3.0 * reach {
             walls.push((g, wall, distance, overlap));
         }
     }
@@ -233,7 +258,14 @@ pub(crate) fn strip_witness(
             .fold(own.origin.max_dimension(), |m, p| m.max(p.max_dimension()))
             .max(wall.origin.max_dimension())
             + own.radius.max(wall.radius);
-        if within_contact_tol(overlap, contact, size) || !within_contact_tol(overlap, reach, size) {
+        // Past the contact tolerance and up to twice the intersection tolerance, as `band_witness`
+        // reads a crossing band: the radial sector at a crossing line steps off to the sum of the
+        // two edges' tolerances (`reach`), so an overlap at or just past `reach` (including a
+        // nominal `reach` overlap nudged past it by coordinate rounding before the temporary origin
+        // shift) still leaves the two walls within or barely past the step-off threshold.
+        if within_contact_tol(overlap, contact, size)
+            || !within_contact_tol(overlap, 2.0 * reach, size)
+        {
             continue;
         }
         // the window the edges' points must lie in is under a quarter turn
@@ -250,7 +282,18 @@ pub(crate) fn strip_witness(
         };
         let on_wall =
             |p: &Point3| within_contact_tol((wall.off_axis(*p) - wall.radius).abs(), reach, size);
-        if !boundary.points.iter().all(inside) || !boundary.rulings.iter().all(on_wall) {
+        // Each cross-section arc of a strip inside `wall` connects points with |φ| ≤ φ_cross and
+        // distinct angles, so its midpoint has |φ_mid| < φ_cross and lies strictly inside `wall`
+        // (ρ < wall.radius), whereas an outside sliver between a crossing line and a nearby edge
+        // has its arc midpoint outside `wall` (ρ > wall.radius).
+        let strictly_inside = |p: &Point3| wall.off_axis(*p) < wall.radius;
+        if !boundary.points.iter().all(inside)
+            || !boundary.arc_middles.iter().all(strictly_inside)
+            || !boundary
+                .rulings
+                .iter()
+                .any(|[a, b]| on_wall(a) && on_wall(b))
+        {
             continue;
         }
         let Some((low, high)) = vertex_heights(opposite, g, &wall)? else {
@@ -966,52 +1009,63 @@ fn cylinder(b: &Brep, f: FaceId) -> Result<Option<Cylinder>> {
     }))
 }
 
-/// The ends and middles of face `f`'s edges and the ends of its rulings, where every edge is
-/// a ruling of `own` (a line along its axis) or a cross section of it (a circle on it), and
-/// there is a ruling; `None` otherwise.
+/// The curve endpoints and middles of face `f`'s edges, the endpoint pairs of its rulings, and
+/// the midpoints of its cross-section arcs, where every edge is a ruling of `own` (a line along
+/// its axis) or a cross section of it (a circle on it), and there is at least one ruling and one
+/// cross-section arc; `None` otherwise.
+///
+/// The edge curves' own endpoints are evaluated rather than the vertex points, because an
+/// imprinted vertex shared with a neighbouring cylinder's seam can stand off `own`'s surface
+/// within its vertex tolerance even though the edge curve lies exactly on `own`.
 ///
 /// # Errors
 ///
-/// Those of the queries of the face's edges, their vertices and curves.
+/// Those of the queries of the face's edges and curves.
 fn boundary(k: &Kernel, b: &Brep, f: FaceId, own: &Cylinder) -> Result<Option<Boundary>> {
     let mut out = Boundary {
         points: Vec::new(),
         rulings: Vec::new(),
+        arc_middles: Vec::new(),
     };
+    let contact = contact_tol_3d(k);
     for e in face4::edges(b, f, None, false, None)? {
-        let (Some(s), Some(z)) = edge::start_end_vertices(b, e)? else {
-            return Ok(None);
-        };
-        let (s, z) = (b.vertex(s)?.point, b.vertex(z)?.point);
+        k.check_cancelled("boolean::wall_strips::boundary")?;
         let data = b.edge(e)?;
         let Some(curve) = data.curve.as_ref() else {
             return Ok(None);
         };
+        let c0 = curve.evaluate_point(k, data.interval.min())?;
+        let c1 = curve.evaluate_point(k, data.interval.max())?;
         let middle = curve.evaluate_point(k, data.interval.evaluate(0.5))?;
+        let on_tol = (PARALLEL * own.radius).max(contact.min(data.tolerance));
+        let on = |p: Point3| (own.off_axis(p) - own.radius).abs() <= on_tol;
         match curve.kind() {
             CurveKind::Line(_) => {
-                let along = z - s;
+                let along = c1 - c0;
                 let length = along.length();
                 if length.is_nan()
                     || length <= 0.0
                     || along.cross(own.axis).length() > PARALLEL * length
+                    || !(on(c0) && on(c1))
                 {
                     return Ok(None);
                 }
-                out.rulings.extend([s, z]);
+                out.rulings.push([c0, c1]);
             }
             CurveKind::Ellipse(ellipse) if ellipse.is_circle() => {
                 // a circle on the cylinder is a cross section of it
-                let on = |p: Point3| (own.off_axis(p) - own.radius).abs() <= PARALLEL * own.radius;
-                if !(on(s) && on(z) && on(middle)) {
+                if ellipse.position().z_axis().cross(own.axis).length() > PARALLEL
+                    || !(on(c0) && on(c1) && on(middle))
+                {
                     return Ok(None);
                 }
+                out.arc_middles.push(middle);
             }
             _ => return Ok(None),
         }
-        out.points.extend([s, z, middle]);
+        out.points.extend([c0, c1, middle]);
     }
-    Ok((!out.rulings.is_empty()).then_some(out))
+    Ok((!out.rulings.is_empty() && !out.arc_middles.is_empty()).then_some(out))
 }
 
 /// The lowest and highest heights along `wall`'s axis of face `g`'s vertices; `None` for a
@@ -1035,9 +1089,15 @@ fn vertex_heights(b: &Brep, g: FaceId, wall: &Cylinder) -> Result<Option<(f64, f
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::*;
-    use crate::boolean::api_brep::boolean;
+    use crate::boolean::api_brep::{
+        boolean, boolean_difference, boolean_intersection, boolean_union,
+    };
     use crate::geom::a_object::BooleanOperation;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::primitive::api_primitives as api;
     use crate::primitive::api_primitives::create_cylinder;
     use crate::topology::brep::mirror::transform_matrix;
     use crate::topology::brep::p2::is_manifold_solid;
@@ -1087,6 +1147,118 @@ mod tests {
             assert!(check_brep(&mut k, &mut res, CheckLevel::Level2)
                 .unwrap()
                 .is_valid());
+        }
+    }
+
+    #[test]
+    fn wall_strip_holes_at_2e_5_overlap_succeed_far_from_origin() {
+        let make_cyl = |k: &mut Kernel, base: Point3, rad: f64, ht: f64, rot: f64| {
+            let mut c = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), rad, ht).unwrap();
+            let (c_ang, s_ang) = (det::cos(rot), det::sin(rot));
+            let place = Axis2Placement::new(
+                base,
+                Vec3::new(c_ang, s_ang, 0.0),
+                Vec3::new(-s_ang, c_ang, 0.0),
+            );
+            crate::topology::brep::p5::transform(k, &mut c, &place, None, false).unwrap();
+            c
+        };
+
+        // 1. lin10k_seam0 (c+b)+s — previously failed with 4x Bad Gap (1.9999999e-5) + non-manifold
+        for rot in [0.0, 0.6131] {
+            for corner in [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10_000.0, -20_000.0, 5_000.0),
+                Point3::new(100_000.0, -200_000.0, 50_000.0),
+            ] {
+                let mut k = Kernel::default();
+                let mut body = api::create_box(&mut k, corner, 120.0, 40.0, 10.0).unwrap();
+                let base0 = Vec3::new(44.00004, 20.0, 0.0);
+                let step = Vec3::new(7.99998, 0.0, 0.0);
+                for i in 0u32..5 {
+                    let pos = if i == 1 {
+                        corner + base0 + step
+                    } else {
+                        corner + base0 + f64::from(i) * step
+                    };
+                    let h = make_cyl(&mut k, pos, 4.0, 10.0, rot);
+                    body = boolean_difference(&mut k, body, h).unwrap();
+                    let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                    assert!(
+                        check.is_valid(),
+                        "lin rot={rot} corner={corner:?} i={i}: {:?}",
+                        check.lines()
+                    );
+                    assert!(
+                        crate::topology::brep::is_outward_touching_solids(&mut k, &mut body)
+                            .unwrap(),
+                        "lin rot={rot} corner={corner:?} i={i}: not manifold"
+                    );
+                }
+            }
+        }
+
+        // 2. circ 0, 1k, 100k with both seam=0 and seam=0.6131 (all 6 holes)
+        for rot in [0.0, 0.6131] {
+            for center in [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1_000.0, -2_000.0, 500.0),
+                Point3::new(100_000.0, -200_000.0, 50_000.0),
+            ] {
+                let mut k = Kernel::default();
+                let mut body = make_cyl(&mut k, center, 0.4, 0.1, rot);
+                for i in 0u32..6 {
+                    let ang = f64::from(i) * PI / 3.0;
+                    let p = Point3::new(
+                        center.x + 0.09998 * det::cos(ang),
+                        center.y + 0.09998 * det::sin(ang),
+                        center.z,
+                    );
+                    let hole = make_cyl(&mut k, p, 0.05, 0.1, rot);
+                    body = boolean_difference(&mut k, body, hole).unwrap();
+                    let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                    assert!(
+                        check.is_valid(),
+                        "circ rot={rot} center={center:?} i={i}: {:?}",
+                        check.lines()
+                    );
+                    assert!(
+                        crate::topology::brep::is_outward_touching_solids(&mut k, &mut body)
+                            .unwrap(),
+                        "circ rot={rot} center={center:?} i={i}: not manifold"
+                    );
+                }
+            }
+        }
+
+        // 3. Direct cylinder-cylinder union, difference, intersection at 2e-5 and 3e-5 overlap
+        for delta in [2.0e-5, 3.0e-5] {
+            for rot in [0.0, 0.6131] {
+                let base = Point3::new(100_000.0, -200_000.0, 50_000.0);
+                let step = Vec3::new(8.0 - delta, 0.0, 0.0);
+                for op in ["union", "diff", "inter"] {
+                    let mut k = Kernel::default();
+                    let a = make_cyl(&mut k, base, 4.0, 10.0, rot);
+                    let b = make_cyl(&mut k, base + step, 4.0, 10.0, rot);
+                    let mut out = match op {
+                        "union" => boolean_union(&mut k, a, b),
+                        "diff" => boolean_difference(&mut k, a, b),
+                        _ => boolean_intersection(&mut k, a, b),
+                    }
+                    .unwrap();
+                    let check = check_brep(&mut k, &mut out, CheckLevel::Level2).unwrap();
+                    assert!(
+                        check.is_valid(),
+                        "direct {op} delta={delta:e} rot={rot}: {:?}",
+                        check.lines()
+                    );
+                    assert!(
+                        crate::topology::brep::is_outward_touching_solids(&mut k, &mut out)
+                            .unwrap(),
+                        "direct {op} delta={delta:e} rot={rot}: not manifold"
+                    );
+                }
+            }
         }
     }
 }
