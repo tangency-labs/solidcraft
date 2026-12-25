@@ -779,7 +779,7 @@ fn color_regions(s: &mut Session, c: &compare::Comparison, names: [&String; 2], 
         if a.faces.len() >= 100_000 {
             return Err(bad("inspect.compare", "too many face appearances"));
         }
-        a.faces.push(FaceLook { body, point, look, name, strict_name: false, certificate: None });
+        a.faces.push(FaceLook { body, point, look, name, strict_name: false, name_only: false, certificate: None });
         n += 1;
     }
     Ok(n)

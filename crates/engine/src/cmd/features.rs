@@ -1969,6 +1969,7 @@ pub(crate) fn transfer_appearance(s: &mut Session, id: u64, new_copies: Option<&
                 look,
                 name: Some(name.clone()),
                 strict_name: false,
+                name_only: true,
                 certificate: None,
             });
         }
@@ -7355,6 +7356,7 @@ fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[String]) -> Resu
                 look,
                 name: Some(name),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             });
         }

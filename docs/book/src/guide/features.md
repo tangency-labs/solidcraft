@@ -17,7 +17,8 @@ clear the checkbox for that operation or pass `transfer_appearance: false`.
 
 - With **Combine**, join a blue tool to an orange plate. The exposed tool faces stay
   blue. With **Cut**, the pocket walls and floor turn blue. A painted tool face takes
-  priority over the tool body.
+  priority over the tool body. If a later size leaves no pocket, the other faces keep
+  their own paint, and the blue returns with the pocket.
 - **Extrude**, **Revolve** or **Sweep** a red face to make red faces. **Loft** carries
   the paint when the source faces agree.
 - Select a blue face in **Fillet** to get blue rounds. Pick an edge in **Fillet** or

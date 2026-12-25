@@ -10889,6 +10889,40 @@ fn transfer_appearance_body_copies_keep_only_explicit_face_paint() {
     }
 }
 
+/// A pocket cut 4 mm deep into the top has the tool's colour on its floor and three walls. Once the
+/// part is lower than the tool, the pocket is gone: the top 0.6 mm below the old floor keeps the
+/// paint it has, or none, and clearing it leaves the pocket's colours, which return with the pocket.
+#[test]
+fn transfer_appearance_waits_while_the_pocket_is_gone() {
+    for painted in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"D","expression":"17.29 mm"}));
+        run(&mut s, "solid.box", json!({"length":46,"width":22,"height":"D","body_name":"Part"}));
+        if painted {
+            run(&mut s, "appearance.assign", json!({"body":"Part","faces":[[5,5,17.29]],"color":"#297acd"}));
+        }
+        let tool = json!({"corner":[10,-5,13.29],"length":8,"width":20,"height":12,"operation":"new","body_name":"Tool"});
+        run(&mut s, "solid.box", tool);
+        run(&mut s, "appearance.assign", json!({"bodies":["Tool"],"color":"#29cd7a"}));
+        run(&mut s, "solid.combine", json!({"target":"Part","tools":["Tool"],"operation":"cut"}));
+        let colors = |s: &mut Session| ["#297acd", "#29cd7a"].map(|color| face_count_in_color(s, "Part", color));
+        let top = usize::from(painted);
+        assert_eq!(colors(&mut s), [top, 4], "with the pocket");
+        run(&mut s, "parameters.change", json!({"name":"D","expression":"12.66 mm"}));
+        assert_eq!(colors(&mut s), [top, 0], "without the pocket");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(colors(&mut reopened), [top, 0], "without the pocket, opened again");
+        run(&mut reopened, "parameters.change", json!({"name":"D","expression":"17.29 mm"}));
+        assert_eq!(colors(&mut reopened), [top, 4], "with the pocket again");
+        run(&mut s, "appearance.assign", json!({"body":"Part","faces":[[5,5,12.66]]}));
+        assert_eq!(colors(&mut s), [0, 0], "the top cleared");
+        run(&mut s, "parameters.change", json!({"name":"D","expression":"17.29 mm"}));
+        assert_eq!(colors(&mut s), [0, 4], "the pocket is back, the top stays cleared");
+        run(&mut s, "appearance.assign", json!({"body":"Part","faces":[[14,7,13.29]]}));
+        assert_eq!(colors(&mut s), [0, 3], "the pocket's floor cleared");
+    }
+}
+
 #[test]
 fn transfer_appearance_redefine_changes_only_an_explicit_pattern_choice() {
     let mut s = plate_with_painted_top();

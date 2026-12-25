@@ -1179,6 +1179,7 @@ fn a_colour_on_a_merged_face_keeps_the_saved_body() {
                 look: solidcraft_doc::appearance::Look::imported([204, 51, 0], 1.0, None),
                 name: Some(face.into()),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             });
         });

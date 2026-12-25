@@ -148,6 +148,7 @@ fn scalar_export_refuses_pbr_in_every_design_owned_appearance_location() {
                 look: look.clone(),
                 name: None,
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             }),
             _ => doc.user_materials.push(UserMaterial {
