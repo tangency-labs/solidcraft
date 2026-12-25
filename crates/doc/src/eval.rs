@@ -23717,18 +23717,21 @@ enum Again {
 }
 
 /// What a feature's tools are being built again with ([`built_again`]), and whether there was any.
+/// `two` says that the last picked areas had a second outline.
 struct Retry {
     wanted: std::cell::Cell<Option<Again>>,
     taken: std::cell::Cell<bool>,
+    two: std::cell::Cell<bool>,
 }
 
 thread_local! {
-    static BUILT_AGAIN: Retry = const { Retry { wanted: std::cell::Cell::new(None), taken: std::cell::Cell::new(false) } };
+    static BUILT_AGAIN: Retry = const { Retry { wanted: std::cell::Cell::new(None), taken: std::cell::Cell::new(false), two: std::cell::Cell::new(false) } };
 }
 
 /// The regions the picked `profiles` of `ss` make together ([`solidcraft_sketch::merge_picked`]).
 fn picked_regions(ss: &SolvedSketch, profiles: &ProfileSel) -> Result<Vec<Region2>> {
     let (regions, other) = solidcraft_sketch::merge_picked(&ss.profiles, &select_profiles(ss, profiles)?);
+    BUILT_AGAIN.with(|s| s.two.set(other.is_some()));
     Ok(match other {
         Some(other) if BUILT_AGAIN.with(|s| s.wanted.get()) == Some(Again::Outline) => {
             BUILT_AGAIN.with(|s| s.taken.set(true));
@@ -23736,6 +23739,17 @@ fn picked_regions(ss: &SolvedSketch, profiles: &ProfileSel) -> Result<Vec<Region
         }
         _ => regions,
     })
+}
+
+/// SMLib's check of `tools`, at once, where their picked areas have a second outline: a feature's
+/// own check comes after its last step, too late to build the other one ([`built_again`]).
+fn check_with_two_outlines(tools: &[Traced]) -> Result<()> {
+    if BUILT_AGAIN.with(|s| s.two.replace(false)) {
+        for t in tools {
+            check_feature_body(&t.body)?;
+        }
+    }
+    Ok(())
 }
 
 /// An extrude or a revolve that failed in the kernel, built again with the other outline of its
@@ -23771,8 +23785,10 @@ fn built_again(
         BUILT_AGAIN.with(|s| {
             s.wanted.set(Some(with));
             s.taken.set(false);
+            s.two.set(false);
         });
-        let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning, true);
+        let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning, true)
+            .and_then(|tools| check_with_two_outlines(&tools).map(|()| tools));
         let taken = BUILT_AGAIN.with(|s| {
             s.wanted.set(None);
             s.taken.replace(false)
@@ -37370,8 +37386,23 @@ fn eval_feature_kind(
             refuse_ambiguous_targets(doc, st, f, targets)?;
             let mut constructor = None;
             let mut to_body = Vec::new();
-            let tools = match feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true) {
-                Ok(tools) => tools,
+            BUILT_AGAIN.with(|s| s.two.set(false));
+            let tools = feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true);
+            let tools = match tools {
+                Ok(tools) => match check_with_two_outlines(&tools) {
+                    Ok(()) => tools,
+                    // Where the other outline is no better, these go on as they are.
+                    Err(e) => {
+                        let ends = to_body.clone();
+                        match built_again(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
+                            Some(Ok(other)) => other,
+                            _ => {
+                                to_body = ends;
+                                tools
+                            }
+                        }
+                    }
+                },
                 Err(e) => match built_again(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
                     Some(tools) => tools?,
                     None => return Err(e),
