@@ -2485,15 +2485,10 @@ impl GeoRef {
             GeoRef::Edge { at, name: name @ None } => {
                 let on_picked = picked.and_then(|p| bodies(st).find(|b| b.name == p)).and_then(|b| edge_name_on(b, *at)).map(|(_, n)| n);
                 *name = on_picked.or_else(|| {
-                    let mut best: Option<(f64, f64, String)> = None;
-                    for b in bodies(st) {
-                        let Some((d, n)) = edge_name_on(b, *at) else { continue };
-                        let tie = crate::name_lookup::on_tolerance(b);
-                        if best.as_ref().is_none_or(|(bd, bt, _)| bd - d > bt.max(tie)) {
-                            best = Some((d, tie, n));
-                        }
-                    }
-                    best.map(|(_, _, n)| n)
+                    let found: Vec<(f64, f64, String)> =
+                        bodies(st).filter_map(|b| edge_name_on(b, *at).map(|(d, n)| (d, crate::name_lookup::on_tolerance(b), n))).collect();
+                    let (nearest, nearest_tie) = found.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(d, tie, _)| (*d, *tie))?;
+                    found.into_iter().find(|(d, tie, _)| d - nearest <= nearest_tie.max(*tie)).map(|(_, _, n)| n)
                 });
             }
             GeoRef::Vertex { at, edges: edges @ None } => {

@@ -668,6 +668,18 @@ fn a_round_edge_beside_another_body_keeps_its_own_centre() {
     assert!(near(point(&s, "Follow"), Vec3::new(105.5, 50.0, 10.0)), "before edit: {:?}", point(&s, "Follow"));
     run(&mut s, "parameters.change", json!({"name": "H", "expression": "25"}));
     assert!(near(point(&s, "Follow"), Vec3::new(105.5, 50.0, 25.0)), "after edit: {:?}", point(&s, "Follow"));
+
+    // 6. Three bodies: a farther earlier body (1.8 * tol) must not mask a second body (0.9 * tol)
+    //    that ties the global nearest (0) within body tolerance.
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [0, 0, 0]}));
+    let tol = s.model.state().bodies[0].body.tolerance().max(1e-7);
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [-5.0 - 1.8 * tol, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [0, 5.0 + 0.9 * tol, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [5.0, 0, 0]}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [0, 0, 10]}, "name": "GlobalTie"}));
+    assert!(near(point(&s, "GlobalTie"), Vec3::new(0.0, 5.0, 10.0)), "GlobalTie: {:?}", point(&s, "GlobalTie"));
 }
 
 /// In a moved component, an edit of a point along a path takes the new edge where it is shown.
