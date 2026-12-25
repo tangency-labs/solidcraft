@@ -6895,6 +6895,45 @@ fn letters_with_a_short_side_drawn_twice_are_one_area_each() {
     }
 }
 
+/// Texts drawn twice 0.0001 mm apart, where the corners of the two drawings are as near each other
+/// as ends that meet: every letter and every hole is an area, as drawn once. The ring of the `q`
+/// was left out with its hole still there, and the `z`, with straight sides only, altogether.
+#[test]
+fn every_letter_drawn_twice_a_tenth_of_a_micron_apart_is_an_area() {
+    let mut wrong = Vec::new();
+    for text in ["q", "Z3f", "Sz", "z", "V", "L", "%", "SolidCraft", "1qOzI", "I4", "F", "IM", "adegop", "NKWX", "&@R$"] {
+        for (height, angle) in [(20.0, 0.0), (20.0, 30.0), (5.0, 0.0), (60.0, 30.0)] {
+            let areas = |places: &[Vec2]| {
+                let mut sk = Sketch::new();
+                for at in places {
+                    let source = LinkSource::Text {
+                        text: text.into(),
+                        at: *at,
+                        height,
+                        angle,
+                        font: None,
+                        color: None,
+                        style: Default::default(),
+                        exprs: Default::default(),
+                    };
+                    sk.add_link(LinkKind::Text, source, &text_geometry(text, *at, height, angle).unwrap()).unwrap();
+                }
+                sorted_areas(&find_profiles(&sk)).into_iter().filter(|a| *a > 0.02).collect::<Vec<f64>>()
+            };
+            let once = areas(&[v(0.0, 0.0)]);
+            for at in [v(0.0001, 0.0), v(0.0, 0.0001), v(0.0001, 0.0001), v(-5.1822771587611484e-05, 8.552426757931487e-05)] {
+                let twice = areas(&[v(0.0, 0.0), at]);
+                // The width between the two drawings along no more than 60 times the height.
+                let near = |(a, b): (&f64, &f64)| (a - b).abs() < 0.00015 * 60.0 * height;
+                if twice.len() != once.len() || !twice.iter().zip(&once).all(near) {
+                    wrong.push(format!("{text} {height} mm at {angle} deg, {at:?}: {twice:?} for {once:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #38512: outlines of three to five splines drawn twice, up to 0.005 mm apart: rounded to three,
 /// four or six decimals, or each point moved a little, with one side split at another place, the
 /// other way round in every second one. Each is its own area, whole.
@@ -6994,7 +7033,7 @@ fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner(
         }
     }
     let curves: Vec<usize> = (0..sk.curves.len()).collect();
-    let mut drawings = crate::drawn_twice::Drawings::new(&sk, &curves).expect("the short conic runs along the long one");
+    let mut drawings = crate::drawn_twice::Drawings::new(&sk, &curves, false).expect("the short conic runs along the long one");
     for leave_out in [crate::drawn_twice::LeaveOut::Crossing, crate::drawn_twice::LeaveOut::Any] {
         assert!(drawings.once(leave_out).is_none_or(|once| once.contains(&short)));
     }

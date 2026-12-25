@@ -2048,21 +2048,25 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
     let free_form = |ci: &&usize| {
         sk.curves.get(**ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
     };
-    if curves.iter().filter(free_form).nth(1).is_none() {
+    // Lines and arcs drawn twice next to nothing apart can still lose an area: their corners are
+    // then too near each other to be told apart. Only where the search met a loose end or missed a
+    // region.
+    let straight = curves.iter().filter(free_form).nth(1).is_none();
+    if straight && all.whole && !all.loose {
         return all;
     }
     let area = |i: &Island| i.loops.iter().map(|l| l.area).sum::<f64>();
     // The most that a strip between two drawings of the same outline can hold.
     let strip = |i: &Island| i.loops.iter().flat_map(|l| &l.lp.segs).map(Seg2::length).sum::<f64>() * APART;
-    let by_pieces = if all.whole { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
+    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
-    let Some(mut drawings) = Drawings::new(sk, curves) else { return all };
+    let Some(mut drawings) = Drawings::new(sk, curves, straight) else { return all };
     let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
         let one = island_loops(sk, &drawings.once(leave_out)?, max_edges, Turns::ByPieces);
         let strip = strip(&one);
         let found_again = area(&one) > area(&all) + strip;
-        let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(&one) >= area(&all) - strip;
+        let without_crumbs = !straight && leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(&one) >= area(&all) - strip;
         (!one.incomplete && (found_again || without_crumbs)).then_some(one)
     });
     let Some(mut one) = found else { return all };
@@ -2090,6 +2094,8 @@ struct Island {
     /// Whether the walk went round every region its curves enclose ([`walks_every_region`]), with
     /// no sliver dropped.
     whole: bool,
+    /// Whether an edge was left out because it leads nowhere.
+    loose: bool,
 }
 
 struct IslandLoop {
@@ -3271,7 +3277,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         }
     }
     let unambiguous_splits = edges.len() == edge_count && alive.iter().all(|&kept| kept);
+    let before = alive.iter().filter(|a| **a).count();
     let degree = prune_dangling_edges(n, &edges, &mut alive);
+    let loose = alive.iter().filter(|a| **a).count() < before;
     // A split within an analytic curve is transparent to boundary identity only when its
     // other incident edges were dangling. Collapsed or overlapping edges cannot supply
     // that proof. Complete loop coverage still checks every piece in order.
@@ -3431,7 +3439,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         }
         break whole;
     };
-    Island { loops, incomplete, whole }
+    Island { loops, incomplete, whole, loose }
 }
 
 /// Prune dangling edges (any alive edge with an endpoint of degree < 2) in O(N + E) via
@@ -5965,6 +5973,7 @@ mod tests {
                 loops: vec![IslandLoop::new(lp, vec![cid.clone()], comp, Some(vec![cid.clone()]), key)],
                 incomplete: false,
                 whole: true,
+                loose: false,
             }));
             curve_seq += 1;
             cid
@@ -6016,7 +6025,7 @@ mod tests {
         let mut with_nan = islands.clone();
         let mut nan_loop = IslandLoop::new(rect_loop(500.0, 0.0, 510.0, 10.0), vec!["nan".into()], 0, None, (1, curve_seq, 0));
         nan_loop.area = f64::NAN;
-        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false, whole: true }));
+        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false, whole: true, loose: false }));
         assert_same(&assemble(&sk, &with_nan), &assemble_naive(&sk, &with_nan));
     }
 
@@ -6954,7 +6963,7 @@ mod tests {
         fn island_of(weight: usize) -> Arc<Island> {
             let corners: Vec<Vec2> = (0..weight / 2 - 1).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect();
             let lp = IslandLoop::new(Loop2::polygon(&corners), Vec::new(), 0, None, (1, 0, 0));
-            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true })
+            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true, loose: false })
         }
 
         /// A drag over circles of one weight: `held` stay put, `moved` follow the drag. They fit in

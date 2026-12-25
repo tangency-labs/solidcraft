@@ -17,6 +17,9 @@ const PAIR_BUDGET: usize = 20_000_000;
 /// Pairs of pieces whose boxes meet, kept before giving up.
 const NEAR_BUDGET: usize = 1_000_000;
 
+/// Ends no further from each other than this are at one point, but for rounding.
+const SAME_POINT: f64 = 1e-9;
+
 /// One segment of a curve.
 struct Piece {
     seg: Seg2,
@@ -75,12 +78,13 @@ pub(crate) struct Drawings {
 
 impl Drawings {
     /// Finds the curves that run along the others within [`APART`]. Lines and arcs without a
-    /// free-form curve among them don't count: they are cut exactly where they cross. `None` where
-    /// nothing is drawn twice.
-    pub(crate) fn new(sk: &Sketch, curves: &[usize]) -> Option<Drawings> {
+    /// free-form curve among them count only when `straight`: they are cut exactly where they
+    /// cross, so their areas are mostly found with both drawings. `None` where nothing is drawn
+    /// twice.
+    pub(crate) fn new(sk: &Sketch, curves: &[usize], straight: bool) -> Option<Drawings> {
         let mut drawn: Vec<Drawn> = curves.iter().map(|&ci| Drawn::new(sk, ci)).collect();
         let finite = |d: &Drawn| d.pieces.iter().all(|s| s.bounds.min.is_finite() && s.bounds.max.is_finite());
-        if drawn.len() < 2 || !drawn.iter().any(Drawn::free_form) || !drawn.iter().all(finite) {
+        if drawn.len() < 2 || !(straight || drawn.iter().any(Drawn::free_form)) || !drawn.iter().all(finite) {
             return None;
         }
         note_neighbours(&mut drawn)?;
@@ -100,7 +104,7 @@ impl Drawings {
                 keep(&mut drawn, &[i], false);
             }
         }
-        let free = |i: &usize| drawn.get(*i).is_some_and(Drawn::free_form);
+        let free = |i: &usize| straight || drawn.get(*i).is_some_and(Drawn::free_form);
         let again: Vec<(Vec<usize>, bool)> = outlines(&drawn, |d| !d.kept)
             .into_iter()
             .filter(|group| group.iter().any(free))
@@ -181,13 +185,23 @@ fn keep(drawn: &mut [Drawn], which: &[usize], kept: bool) {
 }
 
 /// The `wanted` curves that end at each other, in groups, in the order of each group's last curve.
+/// Each end meets only the nearest ones: two drawings no further apart than [`ENDPOINT_JOIN_TOL`]
+/// would be one group otherwise, with no whole outline to leave out.
 fn outlines(drawn: &[Drawn], wanted: impl Fn(&Drawn) -> bool) -> Vec<Vec<usize>> {
     let mut group: Vec<usize> = (0..drawn.len()).collect();
     for (i, d) in drawn.iter().enumerate() {
-        for &j in d.near.iter().filter(|j| **j < i) {
-            let meet = |o: &Drawn| d.ends.iter().any(|p| o.ends.iter().any(|q| p.dist(*q) <= ENDPOINT_JOIN_TOL));
-            if wanted(d) && drawn.get(j).is_some_and(|o| wanted(o) && meet(o)) {
-                union(&mut group, i, j);
+        if !wanted(d) {
+            continue;
+        }
+        for (k, p) in d.ends.iter().enumerate() {
+            let away = |ends: &[Vec2]| ends.iter().map(|q| p.dist(*q)).fold(f64::INFINITY, f64::min);
+            // A closed curve ends at itself.
+            let own = d.ends.iter().enumerate().filter(|(m, _)| *m != k).map(|(_, q)| p.dist(*q)).fold(ENDPOINT_JOIN_TOL, f64::min);
+            let others: Vec<(usize, f64)> =
+                d.near.iter().filter(|j| **j != i).filter_map(|&j| drawn.get(j).filter(|o| wanted(o)).map(|o| (j, away(&o.ends)))).collect();
+            let nearest = others.iter().map(|(_, a)| *a).fold(own, f64::min);
+            for (j, _) in others.iter().filter(|(_, a)| *a <= nearest + SAME_POINT) {
+                union(&mut group, i, *j);
             }
         }
     }
