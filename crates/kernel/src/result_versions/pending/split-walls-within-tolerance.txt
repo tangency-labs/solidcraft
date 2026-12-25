@@ -1,0 +1,1 @@
+split: a boolean inside the operation keeps a curve beside an edge both bodies share where two walls run within the tolerance of each other, and drops one that stops inside both walls (#39489)
