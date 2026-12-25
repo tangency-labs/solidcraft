@@ -1,0 +1,1 @@
+blend: a radius spline whose end knot repeats more than degree + 1 times gives the radius it describes: the control radii without effect are left out, not the ones inside them (#38536)
