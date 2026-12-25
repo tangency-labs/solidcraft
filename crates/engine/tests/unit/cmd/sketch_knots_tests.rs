@@ -571,25 +571,30 @@ fn a_closed_weighted_span_cuts_a_sheet() {
 }
 
 /// #34064: a plate whose outline is one closed spline with a corner where it closes converts to
-/// sheet metal the same whether the spline is weighted or plain. The conversion folds each smooth
-/// run of an outline as one edge, and here that run is the whole outline: one wall and two caps, so
-/// both are refused, the plain one as in 0.72.0. (Drawn as chords, the weighted one had a wall for
-/// each of its 24.) Where the conversion takes such an outline, it has to take both.
+/// sheet metal, weighted or plain. The conversion folds each smooth run of an outline as one edge,
+/// and here that run is the whole outline: one wall and two caps, one face fewer than a sewn solid
+/// needs, so 0.72.0 refused the plain one (it had the weighted one as 24 chords). That wall is two
+/// now. A converted body takes the default rule's 2.5 mm. The weighted drop's area is
+/// [`a_closed_weighted_span_cuts_a_sheet`]'s; the plain one's is 390, half the integral of
+/// x dy - y dx over its two cubic pieces.
 #[test]
-fn a_plate_of_one_closed_spline_converts_alike_weighted_or_plain() {
-    let converted = |insert: &dyn Fn(&mut Session)| {
+fn a_plate_of_one_closed_spline_converts_weighted_or_plain() {
+    let converted = |insert: &dyn Fn(&mut Session), area: f64| {
         let mut s = crate::session();
         insert(&mut s);
         run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 2, "body_name": "Plate"}));
-        match s.execute("sheet.convert", &json!({"body": "Plate", "face": [0, 8, 2]})) {
-            Ok(_) => Ok(s.model.state().bodies[0].body.face_count()),
-            Err(e) => Err(e.to_string()),
-        }
+        run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [0, 8, 2]}));
+        let body = &s.model.state().bodies[0].body;
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - 2.5 * area).abs() < 1e-6 * area, "volume {volume}, by hand {}", 2.5 * area);
+        assert_eq!(body.face_count(), 4);
     };
+    let r = 21f64.sqrt();
+    converted(&insert_weighted_drop, 4800.0 / 7.0 * (3.0 - 8.0 / r * ((5.0 + r) / 2.0).det_ln()));
     // Two knot spans, so two pieces, as the weighted one is.
-    let plain = converted(&|s| {
+    let plain = |s: &mut Session| {
         let points = [[0.0, 0.0], [20.0, 20.0], [0.0, 30.0], [-20.0, 20.0], [0.0, 0.0]];
         insert_drop(s, &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], &points, &[]);
-    });
-    assert_eq!(converted(&insert_weighted_drop), plain);
+    };
+    converted(&plain, 390.0);
 }

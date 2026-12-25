@@ -498,8 +498,21 @@ fn solid_of(
     let mut names = Vec::new();
     for (ci, c) in cells.iter().enumerate() {
         // Each run at both depths, once.
-        let runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> =
+        let mut runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> =
             c.loops().enumerate().map(|(li, l)| runs(l, c.origins.loop_at(li).unwrap_or(&[]), work)).collect();
+        // A sheet that is one plate with nothing in it, its outline one run (a closed spline with a
+        // corner where it closes), would be two caps and one wall, and a sewn solid needs four
+        // faces: its wall is two.
+        if cells.len() == 1
+            && forms.is_empty()
+            && c.perforations.is_empty()
+            && let [outline] = runs.as_mut_slice()
+            && let [(run, source)] = outline.as_mut_slice()
+            && run.len() > 1
+        {
+            let rest = (run.split_off(run.len() / 2), source.clone());
+            outline.push(rest);
+        }
         let edges: Vec<Vec<[EdgeSpec; 2]>> =
             runs.iter().map(|l| l.iter().map(|(r, _)| f.edges(c.piece, r)).collect::<Result<_>>()).collect::<Result<_>>()?;
         let samples: Vec<Vec2> = c.loops().flatten().flat_map(|e| (0..SAMPLES).map(|k| e.point_at(k as f64 / SAMPLES as f64))).collect();
