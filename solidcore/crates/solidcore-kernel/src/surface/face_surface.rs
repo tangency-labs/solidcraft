@@ -30,7 +30,9 @@ use crate::eval::Surface as Record;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::srf_tool::p1::PATCH_SNAP_TOL;
 use crate::surface::ball_patch::BallPatch;
 use crate::surface::from_parameters::{from_parameters, square_plane_axis};
 use crate::surface::implicit::{AnalyticSupport, SupportKind};
@@ -171,6 +173,244 @@ pub fn face_surface(
         trims: true,
         scale: [1.0, 1.0],
     })
+}
+
+/// `made`, a spline face's surface, kept to the piece of it between the knots nearest the
+/// face on either side across which the surface is not tangent continuous (the kernel's own
+/// [`Surface::calculate_continuities`], which the check's `SmSurface` Test #4 reads). `within`
+/// is a box the face's loops lie in, `[[u0, u1], [v0, v1]]` (the hull of its pcurves' control
+/// points). The piece's points and parameters are the surface's
+/// ([`BSplineSurface::copy_sub_patch`], by knot insertion), so the face's pcurves stand as they
+/// are, and its box is cut to the piece. A surface tangent continuous across every knot, one
+/// whose crease runs inside the face, one the loops leave (a closed surface's loops lifted past
+/// its range, which need it closed on itself), one whose piece has a second knot within the
+/// extraction's snap of a bound ([`extracted_as_asked`]), one that is not a B-spline, and one
+/// whose continuities the kernel cannot read, are returned as they are.
+///
+/// A crease at knot `t` is at the face's edge where the box reaches past `t` by no more than
+/// `100 SM_EFF_ZERO (1 + |t|)`: the distance within which [`BSplineSurface::split_at`] takes a
+/// parameter for the knot `t` itself, so a pcurve ending on the knot to the rounding of its
+/// coordinates ends on it.
+///
+/// Not upstream. A STEP face may lie on one span of a spline whose spans beyond the face meet it
+/// at a crease: a corner's surface written with the sides it continues into. The crease is no
+/// part of the face, but a surface creased in its own domain fails the check's Test #4, and an
+/// offset of the face read the surface's normal on the far side of the crease at the face's
+/// edge (an offset evaluates at a knot from the span past it), which left a gap between the
+/// offset face and its neighbour's: a block whose cubic corners are written that way was
+/// refused by Shell.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from reading the continuities; those of the
+/// extraction.
+pub fn on_smooth_piece(
+    k: &Kernel,
+    made: FaceSurface,
+    within: [[f64; 2]; 2],
+) -> Result<FaceSurface> {
+    let SurfaceKind::BSpline(net) = made.surface.kind() else {
+        return Ok(made);
+    };
+    let Some(piece) = smooth_piece(k, &made.surface, within)? else {
+        return Ok(made);
+    };
+    let surface = Surface::from(net.copy_sub_patch(&piece)?);
+    let uv_domain = made.uv_domain.intersect(&piece)?;
+    Ok(FaceSurface {
+        surface,
+        uv_domain,
+        ..made
+    })
+}
+
+/// A record spline `label` kept to the piece of it between the knots nearest a face on either
+/// side across which it is not tangent continuous, as [`on_smooth_piece`] keeps a face's
+/// surface, as the record's spline again ([`spline_record`]): `None` where it is kept as it is
+/// (no crease beside the face, a crease inside it, not a spline). `domain` is the face's box,
+/// within the spline's knots; `within` the box the face's loops lie in (the hull of its pcurves'
+/// control points). For a reader writing a face's record, so that every consumer of the record
+/// reads the piece.
+///
+/// # Errors
+///
+/// Those of [`from_parameters`] and [`on_smooth_piece`].
+pub fn spline_on_smooth_piece(
+    k: &Kernel,
+    label: &Record,
+    domain: [[f64; 2]; 2],
+    within: [[f64; 2]; 2],
+) -> Result<Option<Record>> {
+    if !matches!(label, Record::Spline { .. } | Record::RationalSpline { .. }) {
+        return Ok(None);
+    }
+    let (net, _) = spline(k, label, domain)?;
+    let whole = Surface::from(net.copy());
+    let Some(piece) = smooth_piece(k, &whole, within)? else {
+        return Ok(None);
+    };
+    spline_record(&net.copy_sub_patch(&piece)?).map(Some)
+}
+
+/// The box of the piece of B-spline `surface` between the knots nearest the box `within` on
+/// either side across which the surface is below tangent continuity
+/// ([`Surface::calculate_continuities`]), a crease within `100 SM_EFF_ZERO (1 + |t|)` of
+/// `within` counting as beyond it; `None` where there is no such crease beside `within`, one
+/// lies inside it, `within` reaches past the surface's knots, a bound of the piece has a second
+/// knot beside it ([`extracted_as_asked`]), or the knots or continuities cannot be read
+/// ([`on_smooth_piece`]).
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from reading the continuities.
+fn smooth_piece(k: &Kernel, surface: &Surface, within: [[f64; 2]; 2]) -> Result<Option<Extent2d>> {
+    let Some(creases) = creases_of(k, surface)? else {
+        return Ok(None);
+    };
+    let mut piece = [[0.0; 2]; 2];
+    let mut cut = false;
+    for ((([first, last], at), [lo, hi]), out) in creases.iter().zip(within).zip(piece.iter_mut()) {
+        let snap = |t: f64| 100.0 * EFF_ZERO * (1.0 + t.abs());
+        if lo < first - snap(*first) || hi > last + snap(*last) {
+            // loops past a closed surface's range, not yet divided at its seam (the STEP reader's
+            // seam completion reads such a record through this import): they need it closed
+            return Ok(None);
+        }
+        let (mut from, mut to) = (*first, *last);
+        for &t in at {
+            if t <= lo + snap(t) {
+                from = from.max(t);
+            } else if t >= hi - snap(t) {
+                to = to.min(t);
+            } else {
+                // a crease inside the face is the face's own
+                return Ok(None);
+            }
+        }
+        cut |= from > *first || to < *last;
+        *out = [from, to];
+    }
+    let [[u0, u1], [v0, v1]] = piece;
+    if !cut || !extracted_as_asked(k, surface, piece)? {
+        return Ok(None);
+    }
+    Ok(Some(Extent2d::from_bounds(u0, v0, u1, v1)))
+}
+
+/// Whether [`BSplineSurface::copy_sub_patch`] keeps `piece` (`[[u0, u1], [v0, v1]]`, on knots of
+/// B-spline `surface`) as it is asked: no knot of the surface but the bound itself lies within
+/// [`PATCH_SNAP_TOL`] of a bound. The extraction (`N_SrfExtractPatch`) moves each bound to the
+/// first knot it finds within that distance and then scales the patch it cut back to the asked
+/// box, so a bound with a second knot beside it would give a piece with other points at the
+/// asked parameters. `false` too where the knots cannot be read.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from reading the knots.
+fn extracted_as_asked(k: &Kernel, surface: &Surface, piece: [[f64; 2]; 2]) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    for (dir, bounds) in [SurfParamType::U, SurfParamType::V].into_iter().zip(piece) {
+        let knots = match surface.knots_with_nurb(k, dir, None) {
+            Ok((knots, _)) => knots,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let beside = |b: f64| {
+            knots
+                .iter()
+                .any(|&t| t != b && (t - b).abs() < PATCH_SNAP_TOL)
+        };
+        if bounds.into_iter().any(beside) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Where a B-spline surface is below tangent continuity, in u and in v: each direction's knot
+/// range `[first, last]` and its inner knots across which the surface is not tangent continuous
+/// ([`Surface::calculate_continuities`], which the check's `SmSurface` Test #4 reads).
+pub type Creases = [([f64; 2], Vec<f64>); 2];
+
+/// The creases of `surface` ([`Creases`]); `None` where its knots or continuities cannot be read.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from reading the continuities.
+fn creases_of(k: &Kernel, surface: &Surface) -> Result<Option<Creases>> {
+    use crate::geom::geom_utility::p2::ContinuityType;
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let mut out: Creases = [([0.0; 2], Vec::new()), ([0.0; 2], Vec::new())];
+    for (dir, slot) in [SurfParamType::U, SurfParamType::V]
+        .into_iter()
+        .zip(out.iter_mut())
+    {
+        let read = surface
+            .knots_with_nurb(k, dir, None)
+            .and_then(|(knots, _)| Ok((knots, surface.calculate_continuities(k, dir)?.1)));
+        let (knots, at_knots) = match read {
+            Ok(read) => read,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+            return Ok(None);
+        };
+        if knots.len() != at_knots.len() {
+            return Ok(None);
+        }
+        let inner = knots
+            .iter()
+            .zip(&at_knots)
+            .skip(1)
+            .take(knots.len().saturating_sub(2));
+        let creased = inner
+            .filter(|(_, c)| (**c as i32) < ContinuityType::G1 as i32)
+            .map(|(t, _)| *t)
+            .collect();
+        *slot = ([first, last], creased);
+    }
+    Ok(Some(out))
+}
+
+/// The creases of record spline `label` over `domain` ([`Creases`]), for a reader that decides
+/// itself where a face's loops end; `None` for any other surface, and where they cannot be read.
+///
+/// # Errors
+///
+/// Those of [`from_parameters`] and of reading the continuities.
+pub fn spline_creases(
+    k: &Kernel,
+    label: &Record,
+    domain: [[f64; 2]; 2],
+) -> Result<Option<Creases>> {
+    if !matches!(label, Record::Spline { .. } | Record::RationalSpline { .. }) {
+        return Ok(None);
+    }
+    let (net, _) = spline(k, label, domain)?;
+    creases_of(k, &Surface::from(net.copy()))
+}
+
+/// Record spline `label` over `domain` kept to `piece` (`[[u0, u1], [v0, v1]]`, on its knots),
+/// as the record's spline again: the same points and parameters
+/// ([`BSplineSurface::copy_sub_patch`], by knot insertion). `None` where the extraction would
+/// not keep the piece as asked, a bound with a second knot beside it ([`extracted_as_asked`]).
+///
+/// # Errors
+///
+/// Those of [`from_parameters`], of reading the knots and of the extraction.
+pub fn spline_piece(
+    k: &Kernel,
+    label: &Record,
+    domain: [[f64; 2]; 2],
+    piece: [[f64; 2]; 2],
+) -> Result<Option<Record>> {
+    let (net, _) = spline(k, label, domain)?;
+    if !extracted_as_asked(k, &Surface::from(net.copy()), piece)? {
+        return Ok(None);
+    }
+    let [[u0, u1], [v0, v1]] = piece;
+    spline_record(&net.copy_sub_patch(&Extent2d::from_bounds(u0, v0, u1, v1))?).map(Some)
 }
 
 /// A plane label's surface ([`from_parameters`]), its record pcurves its trims scaled by its
