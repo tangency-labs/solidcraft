@@ -4441,6 +4441,10 @@ fn surface_distances_of_many_points_keep_their_order() {
     }
     assert!(block.surface_distances(&points, -1.0).is_err());
     assert!(block.surface_distances(&[], 0.0).unwrap().is_empty());
+    for slack in [-1.0, f64::NAN, f64::INFINITY] {
+        let refused = block.surface_distances(&[], slack);
+        assert!(matches!(refused, Err(KernelError::Invalid(_))), "{slack}: {refused:?}");
+    }
     let mesh = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y], &[[0, 1, 2]]).unwrap();
     assert!(mesh.surface_distances(&points, 0.0).is_err());
     let stop = Stop::new();
