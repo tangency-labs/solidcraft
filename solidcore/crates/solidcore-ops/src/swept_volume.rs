@@ -3273,7 +3273,9 @@ mod tests {
         let solid = crate::body::make_box([0.0; 3], [4.0; 3]).unwrap();
         let swept = solid.copy().unwrap();
         if at_end {
-            swept.transform(&crate::affine::translation(by)).unwrap();
+            swept
+                .transform(&crate::affine::translation(by).unwrap())
+                .unwrap();
         }
         let (record, order) = swept.to_record().unwrap();
         let up = if at_end { -1.0 } else { 1.0 };
