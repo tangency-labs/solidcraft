@@ -4870,6 +4870,11 @@ pub struct FeatureResult {
     /// certified preview or OK run may still build the feature (#29568).
     #[serde(skip)]
     pub unretried: bool,
+    /// Where the mesh stood when Convert Mesh refused it ([`refusal_placement`]), as the error may
+    /// name places there. The fingerprint leaves that out, so the refusal stands only while the
+    /// mesh is there: it is evaluated again once the part moved, and neither cached nor saved.
+    #[serde(skip)]
+    pub(crate) refused_at: Option<u64>,
 }
 
 impl FeatureResult {
@@ -10072,6 +10077,16 @@ fn resolve_migrated_placement<'a>(
     }
 }
 
+/// Where the mesh a repairing Convert Mesh reads from `st` stands in the design: a refusal of it
+/// names places there (#29487), and nothing else of its result depends on it. `None` for any
+/// other feature.
+fn refusal_placement(doc: &Document, f: &Feature, st: &ModelState) -> Option<u64> {
+    let FeatureKind::MeshConvert { body, repair: true, .. } = &f.kind else { return None };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_placement(&body_world(doc, st.body(body)?), &mut h);
+    Some(h.finish())
+}
+
 /// Whether only the bodies `f` makes follow where parts are placed: a mirror of placed bodies
 /// into new bodies, or a cable's body laid through its route's anchors. A feature after it
 /// reads those bodies only by naming them, so a pose change need not evaluate features that
@@ -12695,6 +12710,7 @@ impl Model {
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
             prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions, &components);
             let posed = !pose_only(f) || self.poses.get(&f.id) == Some(&placement_digest(eval_doc, f, Some(&state), &components));
+            let posed = posed && r.refused_at.is_none_or(|at| refusal_placement(eval_doc, f, &state) == Some(at));
             if !r.skipped {
                 let prev_state = state.clone();
                 state = r.state.clone();
@@ -13144,8 +13160,14 @@ impl Model {
                     poses.insert(f.id, pose);
                 }
                 let posed = pose.is_none_or(|pose| self.poses.get(&f.id) == Some(&pose));
+                let mesh_at = refusal_placement(eval_doc, f, &state);
                 let current = |old: &&FeatureResult| {
-                    old.id == f.id && old.fingerprint == fp && !old.stale && posed && !(old.unretried && self.preview != PreviewRigor::FastOnly)
+                    old.id == f.id
+                        && old.fingerprint == fp
+                        && !old.stale
+                        && posed
+                        && !(old.unretried && self.preview != PreviewRigor::FastOnly)
+                        && old.refused_at.is_none_or(|at| mesh_at == Some(at))
                 };
                 // A state the saved model did not keep is evaluated again from the one before it; the
                 // results after it that the model did keep still stand (#3220).
@@ -13235,6 +13257,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: None,
                         unretried: false,
+                        refused_at: None,
                     });
                     continue;
                 }
@@ -13267,6 +13290,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: None,
                         unretried: false,
+                        refused_at: None,
                     });
                     continue;
                 }
@@ -13313,7 +13337,7 @@ impl Model {
                         })
                         .filter(|r| r.error.is_some() || legacy_current(eval_doc, f, &state, &r.state))
                 {
-                    if let Some(k) = kept {
+                    if let Some(k) = kept.filter(|_| r.refused_at.is_none()) {
                         k.put(
                             key.whole,
                             &CachedEval {
@@ -13400,6 +13424,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: c.unchecked,
                         unretried: false,
+                        refused_at: None,
                     });
                     if ok && let (Some(s), Some(before_cache)) = (stepper.as_mut(), before_cache.as_ref()) {
                         s.advance(&mut resolved_joints, vals, f, before_cache, &state);
@@ -13528,6 +13553,7 @@ impl Model {
                             state: state.clone(),
                             unchecked: None,
                             unretried: false,
+                            refused_at: None,
                         });
                         if let (Some(s), Some(before_taken)) = (stepper.as_mut(), before_taken.as_ref()) {
                             s.advance(&mut resolved_joints, vals, f, before_taken, &state);
@@ -14029,6 +14055,7 @@ impl Model {
                 {
                     warning = input_warning;
                 }
+                let refused_at = mesh_at.filter(|_| error.is_some());
                 // The kernel call it failed with, when it failed in the kernel; a result taken from the
                 // cache keeps the code it was made with.
                 let error_code = match (&cached, &error) {
@@ -14049,7 +14076,7 @@ impl Model {
                     && !cut_short
                     && !internal
                     && !(unretried && error.is_some())
-                    && !names_design_places(error.as_deref())
+                    && refused_at.is_none()
                     && (!replayed || self.kept.0.is_some())
                 {
                     let whole = CachedEval {
@@ -14109,6 +14136,7 @@ impl Model {
                     state: state.clone(),
                     unchecked,
                     unretried,
+                    refused_at,
                 });
             }
             // Every check still running ends before the results stand, unless they are left to end
@@ -37255,16 +37283,6 @@ fn eval_finger_joint(
     Ok(())
 }
 
-/// What a refusal calls the places it names in the design's coordinates ([`names_design_places`]).
-const DESIGN_PLACES: &str = "in the design's coordinates";
-
-/// Whether a feature's error names places in the design's coordinates. Such an error is not cached:
-/// the cache key does not hold where the feature's component is placed, so the command run again
-/// after the part moved would be refused with the old places.
-fn names_design_places(error: Option<&str>) -> bool {
-    error.is_some_and(|why| why.contains(DESIGN_PLACES))
-}
-
 /// Adapt the one SolidCore converter's record to the document body. Recognition and faceted
 /// construction both live below the record boundary; document replay only restores state.
 /// A mesh repaired for Convert Mesh's Repair option, refused with what is still wrong when the
@@ -37324,7 +37342,7 @@ fn unclosed_mesh(doc: &Document, world: &Mat, report: &solidcraft_feature_mesh_f
             n => format!("{n} edges, the first"),
         };
         return format!(
-            "mesh repair could not close the mesh: it is one closed surface that touches itself along {edges} {} {DESIGN_PLACES}, where four triangles meet; move the two parts apart there before converting",
+            "mesh repair could not close the mesh: it is one closed surface that touches itself along {edges} {} in the design's coordinates, where four triangles meet; move the two parts apart there before converting",
             edge(first)
         );
     }
@@ -37344,7 +37362,7 @@ fn unclosed_mesh(doc: &Document, world: &Mat, report: &solidcraft_feature_mesh_f
             0 => String::new(),
             n => format!(" and {n} more"),
         };
-        format!("; {kind}, {DESIGN_PLACES}: {shown}{more}")
+        format!("; {kind}, in the design's coordinates: {shown}{more}")
     };
     format!(
         "mesh repair could not close the mesh: {} open edges and {} edges of more than two triangles are left{sheets}{}{}",
