@@ -715,6 +715,14 @@ fn a_refused_stack_request_gives_the_reason() {
         (json!({"contributors": rows(1), "trials": 0}), "`trials` must be between 1 and 500000"),
         (json!({"contributors": rows(1), "trials": 500001}), "`trials` must be between 1 and 500000"),
         (json!({"contributors": [{"nominal": 1e308}, {"nominal": 1e308}]}), "stackup values overflowed finite double precision"),
+        // A band too wide for a double, and one whose standard deviation is.
+        (json!({"contributors": [{"nominal": 1, "plus": 1e308, "minus": -1e308}]}), "stackup values overflowed finite double precision"),
+        (json!({"contributors": [{"nominal": 1, "tolerance": 1e308, "sigma_level": 0.1}]}), "stackup values overflowed finite double precision"),
+        // Every row is checked before the sums are.
+        (
+            json!({"contributors": [{"nominal": 1, "plus": 1e308, "minus": -1e308}, {"nominal": 1, "sigma_level": 0}]}),
+            "contributors[1] (`item_2`): `sigma_level` must be in (0, 12]",
+        ),
     ] {
         let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
         assert_eq!(error, format!("invalid parameters for `inspect.tolerance_stack`: {why}"), "{request}");

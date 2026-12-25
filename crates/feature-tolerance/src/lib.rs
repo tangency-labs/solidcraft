@@ -6,7 +6,8 @@
 //! requirements those must meet.
 //!
 //! This crate checks the numbers and calculates. It knows no document, no command and no JSON. The
-//! plain maths lives in [`cad_geom::scatter`] and [`cad_geom::linear_range`].
+//! plain maths lives in [`cad_geom::scatter`], [`cad_geom::process_spread`] and
+//! [`cad_geom::linear_range`].
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
