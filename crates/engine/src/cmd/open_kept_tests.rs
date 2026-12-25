@@ -1479,15 +1479,16 @@ fn shown(s: &Session) -> Vec<String> {
 
 /// #39352: each row of the older version's configurations shows the bodies it showed there, with
 /// the copy or a folder that holds it with other features suppressed, whichever row was active when
-/// the design was saved.
+/// the design was saved. `Stays` is in every row: a version saves no model with no body in it, and
+/// without the older version's model there is nothing to tell the copy by.
 #[test]
 fn a_configuration_shows_the_same_bodies_whichever_row_an_older_version_saved() {
     // What the column suppresses, the bodies of the row that suppresses it, and of the other row.
     let cases: [(&str, &[&str], &[&str]); 4] = [
-        ("the copy", &["Other", "Third"], &["Block", "Other", "Third"]),
-        ("a folder that starts with the copy", &["Third"], &["Block", "Other", "Third"]),
-        ("a folder with the copy after a box", &["Third"], &["Block", "Other", "Third"]),
-        ("a folder with the copy in a folder inside it", &[], &["Block", "Other", "Third"]),
+        ("the copy", &["Other", "Stays", "Third"], &["Block", "Other", "Stays", "Third"]),
+        ("a folder that starts with the copy", &["Stays", "Third"], &["Block", "Other", "Stays", "Third"]),
+        ("a folder with the copy after a box", &["Stays", "Third"], &["Block", "Other", "Stays", "Third"]),
+        ("a folder with the copy in a folder inside it", &["Stays"], &["Block", "Other", "Stays", "Third"]),
     ];
     for (what, bare, full) in cases {
         for bare_active in [false, true] {
@@ -1501,6 +1502,7 @@ fn a_configuration_shows_the_same_bodies_whichever_row_an_older_version_saved() 
                         s.doc.features.last().unwrap().id
                     };
                     let (other, third) = (boxed("Other", 100), boxed("Third", 200));
+                    boxed("Stays", 300);
                     let copy = "Block Saved Model";
                     let columns = match what {
                         "the copy" => json!({"features": [copy]}),
@@ -1564,21 +1566,25 @@ fn a_folder_with_two_copies_of_an_older_version_leaves_both_out() {
         made.execute("sketch.finish", &json!({})).unwrap();
         made.execute("solid.extrude", &json!({"sketch": "Two", "distance": 20, "operation": "new_body"})).unwrap();
         let again = made.doc.features.last().unwrap().kind.clone();
-        let both = shown(&made);
-        assert_eq!(both.len(), 2, "one feature, two bodies");
+        let mut all = shown(&made);
+        assert_eq!(all.len(), 2, "one feature, two bodies");
+        // A body the folder does not hold, so that the older version saves a model in either row.
+        all.push("Stays".into());
         let first = std::cell::RefCell::new(Value::Null);
         let path = saved_without_reading_the_last_feature(dir.path(), &made, again, |s| {
             let copies: Vec<u64> = s.doc.features.iter().filter(|f| f.name.ends_with(" Saved Model")).map(|f| f.id).collect();
             assert_eq!(copies.len(), 2, "a copy of each");
             s.execute("timeline.group", &json!({"name": "Copies", "features": copies})).unwrap();
+            let stays = json!({"body_name": "Stays", "corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"});
+            s.execute("solid.box", &stays).unwrap();
             *first.borrow_mut() = with_a_bare_row(s, &json!({"folders": ["Copies"]}), bare_active);
         });
         for (mut s, said) in opened_both_ways(&path) {
             assert_eq!(said.matches("again, which").count(), 2, "each is said: {said}");
             s.execute("config.activate", &json!({"row": "Bare"})).unwrap();
-            assert!(volumes(&s).is_empty(), "{:?}: {said}", volumes(&s));
+            assert_eq!(shown(&s), ["Stays"], "{said}");
             s.execute("config.activate", &json!({"row": *first.borrow()})).unwrap();
-            assert_eq!(shown(&s), both, "{said}");
+            assert_eq!(shown(&s), all, "{said}");
             let kept = s.kept_as_saved();
             assert!(kept.len() == 2 && kept.iter().all(|k| k.remove.is_some() && k.rebuilt == k.body), "{kept:?}");
             // With the base feature between the Remove features and the other one deleted, the Remove
@@ -1586,12 +1592,12 @@ fn a_folder_with_two_copies_of_an_older_version_leaves_both_out() {
             s.execute("timeline.delete", &json!({"feature": kept[0].base})).unwrap();
             let left = s.kept_as_saved();
             assert!(left.len() == 1 && left[0].base == kept[1].base && left[0].remove.is_none(), "{left:?}");
-            assert_eq!(shown(&s), [kept[1].body.clone()]);
+            assert_eq!(shown(&s), [kept[1].body.clone(), "Stays".into()]);
             s.execute("edit.undo", &json!({})).unwrap();
             s.execute("timeline.use_rebuilt", &json!({})).unwrap();
-            assert_eq!(shown(&s), both, "switched: {said}");
+            assert_eq!(shown(&s), all, "switched: {said}");
             let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
-            assert!(names.len() == 2 && s.kept_as_saved().is_empty(), "the sketch and the extrude: {names:?}");
+            assert!(names.len() == 3 && s.kept_as_saved().is_empty(), "the sketch, the extrude and the box: {names:?}");
         }
     }
     crate::wait_for_kept_designs();
@@ -1608,9 +1614,9 @@ fn a_folder_with_a_copy_stays_after_what_its_features_use() {
         let copy = "Block Saved Model";
         let other = json!({"body_name": "Other", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"});
         s.execute("solid.box", &other).unwrap();
-        let other = s.doc.features.last().unwrap().id;
+        let (other, called) = s.doc.features.last().map(|f| (f.id, f.name.clone())).unwrap();
         s.execute("timeline.reorder", &json!({"feature": other, "before": copy})).unwrap();
-        s.execute("solid.pattern.rectangular", &json!({"features": [other], "dir1": [0, 1, 0], "count1": 2, "spacing1": 40})).unwrap();
+        s.execute("solid.pattern.rectangular", &json!({"features": [called], "dir1": [0, 1, 0], "count1": 2, "spacing1": 40})).unwrap();
         let row = s.doc.features.last().unwrap().id;
         let inner = s.execute("timeline.group", &json!({"name": "Inner", "features": [copy, row]})).unwrap();
         s.execute("timeline.group", &json!({"name": "Outer", "features": [other], "groups": [inner["group"]]})).unwrap();
@@ -1632,15 +1638,18 @@ fn a_folder_with_a_copy_stays_after_what_its_features_use() {
 fn a_kept_model_with_the_body_of_a_suppressed_copy_is_not_taken() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        // A version saves no model with no body in it.
+        let stays = json!({"body_name": "Stays", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"});
+        s.execute("solid.box", &stays).unwrap();
         with_a_bare_row(s, &json!({"features": ["Block Saved Model"]}), true);
     });
     let file = solidcraft_io::read_design_file_to_open(path.to_str().unwrap(), None::<fn(solidcraft_io::DesignPreview)>, false, false).unwrap().0;
     let wrong = Session::opened(file.doc.clone(), None);
-    assert_eq!(shown(&wrong), ["Block"], "the rebuilt body, with nothing to hide it yet");
+    assert_eq!(shown(&wrong), ["Block", "Stays"], "the rebuilt body, with nothing to hide it yet");
     assert!(super::kept_body::holds_both(&wrong.doc, &wrong.model.saved(&wrong.doc).unwrap()));
     let mut right = Session::default();
     right.execute("doc.open", &json!({"path": path})).unwrap();
-    assert!(shown(&right).is_empty());
+    assert_eq!(shown(&right), ["Stays"]);
     assert!(!super::kept_body::holds_both(&right.doc, &right.model.saved(&right.doc).unwrap()));
     crate::wait_for_kept_designs();
 }
