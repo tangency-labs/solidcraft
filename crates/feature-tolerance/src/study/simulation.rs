@@ -190,11 +190,12 @@ struct Drawn {
     spread: Spread,
 }
 
-/// The variables the closing dimensions use, with their processes. What shared effects add is taken
-/// out of the spreads; [`causes`] draws it.
+/// The variables that move a closing dimension, with their processes. One that cancels in each of them
+/// needs none. What shared effects add is taken out of the spreads; [`causes`] draws it.
 fn drawn(study: &Study, closings: &[Closing]) -> Result<Vec<Drawn>, SimulationRefusal> {
     let shared = Shared::of(study)?;
-    let used: BTreeSet<usize> = closings.iter().flat_map(|c| c.influences.iter().map(|i| i.variable)).collect();
+    let moving = closings.iter().flat_map(|c| &c.influences).filter(|i| i.sensitivity != 0.0);
+    let used: BTreeSet<usize> = moving.map(|i| i.variable).collect();
     let mut columns = BTreeMap::new();
     let mut drawn = Vec::with_capacity(used.len());
     for (index, variable) in used.into_iter().filter_map(|index| Some((index, study.variables.get(index)?))) {

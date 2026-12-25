@@ -72,6 +72,36 @@ fn equal_spreads_cancel_or_double() {
     close(r(-1.0, -1.0).sigma, 0.04);
 }
 
+/// Beside C, evenly spread over 10 ±0.1, seats of 0.02 that share everything. In A - B + C the effect
+/// cancels and the sum keeps the ends of C. In A + B + C neither seat has a spread of its own, but the
+/// effect adds 0.04 without ends: `sqrt(0.04^2 + 0.1^2 / 3)`, three times it to each side.
+#[test]
+fn only_an_effect_that_cancels_leaves_the_ends_of_the_others() {
+    let with_c = |sign: f64| {
+        let mut study = seats(0.02, sign, vec![clamping(0.02)]);
+        study.variables[2] = Variable::new("C", 10.0, Limits::symmetric(0.1));
+        study.variables[2].process = Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 };
+        let terms = [1.0, sign, 1.0].iter().enumerate().map(|(variable, &coefficient)| Term { variable, coefficient }).collect();
+        // Less its nominal size, so that it is about 0.
+        study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: -20.0 - 10.0 * sign });
+        study.closing_dimensions[0].requirement = Some(Requirement { min: Some(-0.1), max: Some(0.1) });
+        let spread = result(&study).spread.unwrap();
+        assert_eq!(spread.shares.iter().take(2).map(|s| s.share).collect::<Vec<_>>(), [0.0, 0.0]);
+        spread
+    };
+    let difference = with_c(-1.0);
+    assert_eq!(difference.effect_shares, [EffectShare { effect: 0, share: 0.0 }]);
+    close(difference.range.min, -0.1);
+    close(difference.range.max, 0.1);
+    assert_eq!(difference.failures.unwrap().outside, 0.0);
+
+    let sum = with_c(1.0);
+    let three_sigmas = 3.0 * (0.0016 + 0.01 / 3.0_f64).sqrt();
+    close(sum.range.min, -three_sigmas);
+    close(sum.range.max, three_sigmas);
+    assert!(sum.failures.unwrap().outside > 0.0);
+}
+
 /// Whatever effects share, all shares are positive and make up the whole.
 #[test]
 fn all_shares_add_up_to_one() {

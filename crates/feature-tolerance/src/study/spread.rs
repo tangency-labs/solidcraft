@@ -24,12 +24,12 @@ pub struct ClosingSpread {
     /// [`RANGE_SIGMAS`] standard deviations beyond the mean, and no further than bounded processes
     /// let the dimension get.
     pub range: Range,
-    /// Every variable has a normal process with a fixed mean, so that the failure rates are exact for
-    /// a sum. Otherwise they are the most that drifting means and variables known only by their
-    /// limits allow when all others are normal, and an estimate when another shape takes part, which
-    /// they take as normal.
+    /// Every variable that moves the dimension has a normal process with a fixed mean, so that the
+    /// failure rates are exact for a sum. Otherwise they are the most that drifting means and variables
+    /// known only by their limits allow when all others are normal, and an estimate when another shape
+    /// takes part, which they take as normal.
     pub all_normal: bool,
-    /// The variables without a process.
+    /// The variables without a process that move the dimension.
     pub limits_only: Vec<usize>,
     /// What each variable with a process adds to the variance on its own, in the equation's order.
     pub shares: Vec<VarianceShare>,
@@ -87,33 +87,34 @@ impl ClosingSpread {
         let mut limits_only = Vec::new();
         let mut all_normal = true;
         let mut drift = 0.0;
-        for (at, influence) in closing.influences.iter().enumerate() {
+        for influence in &closing.influences {
             let Some(variable) = variables.get(influence.variable) else { continue };
+            // As `x` in `x - x + y`.
+            let cancels = influence.sensitivity == 0.0;
             // The variables were checked, so only a number past a double is left to go wrong.
             let Some(spread) = variable.spread().map_err(|_| ClosingRefusal::Overflow)? else {
-                limits_only.push(influence.variable);
-                parts.push(Part::Between { low: influence.to_min, high: influence.to_max });
+                if !cancels {
+                    limits_only.push(influence.variable);
+                    parts.push(Part::Between { low: influence.to_min, high: influence.to_max });
+                }
                 continue;
             };
             let moved = |size: f64| influence.sensitivity * (size - variable.nominal);
             drift += (influence.sensitivity * spread.drift).abs();
-            all_normal &= spread.kind == ProcessKind::Normal;
-            varying.push((at, influence.variable));
-            parts.push(Part::Varying {
-                shift: moved(spread.mean),
-                sigma: influence.sensitivity * shared.own(influence.variable, spread.sigma),
-                ends: spread.ends.map(|ends| {
-                    let (a, b) = (moved(ends.min), moved(ends.max));
-                    (a.min(b), a.max(b))
-                }),
+            all_normal &= cancels || spread.kind == ProcessKind::Normal;
+            varying.push((parts.len(), influence.variable));
+            let ends = spread.ends.map(|ends| {
+                let (a, b) = (moved(ends.min), moved(ends.max));
+                (a.min(b), a.max(b))
             });
+            parts.push(part(moved(spread.mean), influence.sensitivity * shared.own(influence.variable, spread.sigma), ends));
         }
         if varying.is_empty() {
             return Ok(None);
         }
         let effects = shared.parts(&closing.influences);
         let first_effect = parts.len();
-        parts.extend(effects.iter().map(|&(_, sigma)| Part::Varying { shift: 0.0, sigma, ends: None }));
+        parts.extend(effects.iter().map(|&(_, sigma)| part(0.0, sigma, None)));
         let sum = spread_sum(closing.nominal, &parts, RANGE_SIGMAS).and_then(|sum| sum.drifting(drift)).ok_or(ClosingRefusal::Overflow)?;
         let failures = requirement.map(|requirement| {
             // Reaching a limit meets it, as in the worst case.
@@ -140,4 +141,10 @@ impl ClosingSpread {
             failures,
         }))
     }
+}
+
+/// What a variable's own spread or a shared effect adds. Without any spread it stays at `shift`, so it
+/// ends there and leaves the sum the ends of its other parts.
+fn part(shift: f64, sigma: f64, ends: Option<(f64, f64)>) -> Part {
+    Part::Varying { shift, sigma, ends: ends.or((sigma == 0.0).then_some((shift, shift))) }
 }
