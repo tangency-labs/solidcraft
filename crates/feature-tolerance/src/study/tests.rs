@@ -297,3 +297,28 @@ fn a_refused_chain_names_its_step() {
     let e = evaluate(&chain(vec![angle("Bend", 719.5, 1.0)], vec![about_z(of(0))], Read::Distance, None)).unwrap_err().to_string();
     assert!(e.ends_with("an angle must stay between -720 and 720 degrees"), "{e}");
 }
+
+/// An eccentricity of 0 to 0.1 mm turned by ±180° passes x = -0.05. Neither does so alone, so both
+/// are named.
+#[test]
+fn variables_that_only_act_together_are_both_blamed() {
+    let variables = vec![angle("Turn", 0.0, 180.0), Variable::new("Offset", 0.0, Limits { lower: 0.0, upper: 0.1 })];
+    let r = only(&chain(variables, vec![about_z(of(0)), along_x(of(1))], READ_X, Some(Requirement { min: Some(-0.05), max: None })));
+    let [v] = r.violations.as_slice() else { panic!("{r:?}") };
+    assert_eq!(v.causes.iter().map(|c| c.variable).collect::<Vec<_>>(), [0, 1]);
+    assert!((v.causes[0].shift + 0.2).abs() < 1e-12 && (v.causes[1].shift + 0.1).abs() < 1e-12);
+}
+
+/// Numbers whose rounding could decide a limit are refused, never called at the limit.
+#[test]
+fn a_chain_too_large_to_compare_is_refused() {
+    let said = |variables, steps| evaluate(&chain(variables, steps, Read::Distance, None)).unwrap_err().to_string();
+    let mut held = angle("Turn", 1.0, 0.0);
+    held.limits = Limits { lower: -1.0, upper: -1.0 };
+    let arm = along_x(Amount::Fixed(10.0));
+    let far = about_z(Amount::Variable(Term { variable: 0, coefficient: 1e16 }));
+    assert_eq!(said(vec![held], vec![arm, far, arm]), "measure `End`: step 2: a turn must stay between -720 and 720 degrees");
+    let long = Variable::new("Long", 0.0, Limits { lower: 1e200, upper: 2e200 });
+    let up = Step::Move([None, Some(Amount::Fixed(1.0)), None]);
+    assert_eq!(said(vec![long], vec![along_x(of(0)), up]), "measure `End`: the lengths are too large to check to a millionth of a millimetre");
+}

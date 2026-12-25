@@ -2,7 +2,7 @@
 
 `tolerance.study.evaluate` works out what the tolerances of single sizes add up to and checks the
 result against a lower and an upper limit. It is read-only: the request holds the whole study, and
-nothing is saved in the design. Replies are in millimetres.
+nothing is saved in the design. Replies are in millimetres and degrees.
 
 A housing of 30 ±0.3 mm takes an insert of 29.6 ±0.4 mm. The gap between them should be 0 to 1 mm:
 
@@ -115,7 +115,8 @@ violated, with long arms at 89°.
   adds these up from `constant`, with angles in radians. For the arms it ends at 5.182 mm and misses the
   worst case, so it never decides a requirement. A distance of 0 has no direction to change in: it has a
   range, but neither of these.
-- **`to_lower` and `to_upper`** are what a variable does alone, so they need not add up to the whole way.
+- **`to_lower` and `to_upper`** say how far the worst value comes back when one variable alone returns to
+  its nominal size. In a chain variables act together, so these need not add up to the whole way.
 
 ## Refusals
 

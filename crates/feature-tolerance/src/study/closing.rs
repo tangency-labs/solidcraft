@@ -52,8 +52,8 @@ pub struct Influence {
     pub min_at: Place,
     /// Where the variable is when the closing dimension is highest.
     pub max_at: Place,
-    /// How far the variable moves the closing dimension from nominal to its minimum: its own part
-    /// of a sum, or what it does alone where the equation is not a sum.
+    /// How far the variable moves the closing dimension from nominal to its minimum: how far
+    /// that minimum is from where it would be with this variable alone back at nominal.
     pub to_min: f64,
     /// The same towards its maximum.
     pub to_max: f64,

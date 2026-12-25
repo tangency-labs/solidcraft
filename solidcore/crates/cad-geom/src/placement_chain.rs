@@ -100,6 +100,8 @@ pub enum ChainError {
     NoDirection,
     /// Not one finite factor for each link; the index is the first bad or missing one.
     BadFactor(usize),
+    /// The numbers are so large that rounding could decide a comparison.
+    TooCoarse,
     /// The numbers are too large for a finite result.
     NotFinite,
 }
@@ -123,6 +125,7 @@ impl std::fmt::Display for ChainError {
                 f.write_str("the chain ends on its start, where a distance has no derivative")
             }
             Self::BadFactor(link) => write!(f, "link {link} has no finite factor"),
+            Self::TooCoarse => f.write_str("the chain's numbers are too large to compare"),
             Self::NotFinite => f.write_str("the chain's numbers are too large"),
         }
     }

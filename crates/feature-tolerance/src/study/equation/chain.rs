@@ -145,8 +145,8 @@ impl Placed<'_> {
                     (Unit::Degree, Unit::Millimetre) => return Err(ClosingRefusal::TurnByLength { step }),
                     _ => {}
                 }
-                for limit in [Limit::Lower, Limit::Upper] {
-                    self.check_turn(step, unit, variable.at(limit) * coefficient)?;
+                for size in [variable.at(Limit::Lower), variable.nominal, variable.at(Limit::Upper)] {
+                    self.check_turn(step, unit, size * coefficient)?;
                 }
                 let input = *self.numbers.entry(index).or_insert_with(|| {
                     self.used.push(index);
@@ -233,13 +233,14 @@ fn part(end: &End, index: usize) -> Option<(Place, f64)> {
         limited_chain::Place::Upper => Place::At(Limit::Upper),
         limited_chain::Place::Inside(size) => Place::Inside(size),
     };
-    Some((place, *end.alone.get(index)?))
+    Some((place, *end.shares.get(index)?))
 }
 
 /// The steps, axes and counts are checked before the maths sees them, so what is left is size.
 fn refusal(why: ChainError) -> ClosingRefusal {
     match why {
         ChainError::TooManyInputs => ClosingRefusal::TooManyChainVariables,
+        ChainError::TooCoarse => ClosingRefusal::TooCoarse,
         _ => ClosingRefusal::Overflow,
     }
 }

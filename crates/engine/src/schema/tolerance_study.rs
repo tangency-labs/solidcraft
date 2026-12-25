@@ -360,8 +360,8 @@ pub struct StudyContribution {
     pub size_at_lower: f64,
     /// Its size where the measure is highest.
     pub size_at_upper: f64,
-    /// How far it moves the measure from nominal to its lowest value, in mm. In a `chain`: what it does
-    /// alone, so these need not add up to the whole way.
+    /// How far it moves the measure from nominal to its lowest value, in mm. In a `chain`: how far
+    /// the lowest value comes back with this variable alone at nominal, so these need not add up.
     pub to_lower: f64,
     /// How far it moves the measure from nominal to its highest value, in mm.
     pub to_upper: f64,
@@ -378,7 +378,7 @@ pub struct StudyCause {
     pub at: StudyPlace,
     /// The variable's size there, in mm or degrees.
     pub size: f64,
-    /// How far it moves the measure from nominal, in mm, with its sign.
+    /// How far it moves the measure towards the limit, in mm, with its sign, as in `contributions`.
     pub shift: f64,
 }
 

@@ -14,6 +14,10 @@ use crate::values::UnitVec3;
 /// The most inputs: the chain's, less one for the fixed moves and one for the fixed turns.
 pub const MAX_LIMITED_INPUTS: usize = MAX_INPUTS - 2;
 
+/// The most [`Evaluation::rounding`] a chain may have, in mm. Rounding counts in favour of a limit
+/// that is reached, so it must stay far below what anyone measures.
+const MAX_ROUNDING: f64 = 1e-6;
+
 /// What an input's numbers are in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Unit {
@@ -76,9 +80,10 @@ pub struct End {
     pub reached: f64,
     /// Where each input is there, to within the rounding.
     pub at: Vec<Place>,
-    /// How far each input alone, moved from nominal to that place, moves the result, in mm. The
-    /// result need not be linear, so these need not add up to its whole way.
-    pub alone: Vec<f64>,
+    /// How far the result comes from nominal's side to this end by each input: this end less the
+    /// result with that input alone put back to nominal, in mm. In a sum these add up to the whole
+    /// way; turns make them depend on each other.
+    pub shares: Vec<f64>,
 }
 
 /// The straight-line estimate near nominal: `constant` plus each input times its effect. It can
@@ -154,6 +159,17 @@ impl Enclosed {
 
     fn range(&self) -> Ivl {
         Ivl::new(self.lower.lo, self.upper.hi)
+    }
+
+    /// The nominal value, or the limit next to it where the limits leave it out.
+    fn nearest_nominal(&self) -> f64 {
+        if self.nominal < self.lower.lo {
+            self.lower.mid()
+        } else if self.nominal > self.upper.hi {
+            self.upper.mid()
+        } else {
+            self.nominal
+        }
     }
 
     fn place(&self, at: f64, unit: Unit) -> Place {
@@ -305,7 +321,8 @@ fn estimate(nominal: f64, effects: &[f64], inputs: &[Input]) -> Option<Estimate>
 /// angle and a move a length; the caller sees to it.
 ///
 /// # Errors
-/// [`ChainError`]: too many steps or inputs, an input there is not, or numbers too large.
+/// [`ChainError`]: too many steps or inputs, an input there is not, or numbers too large, also
+/// where rounding could then move the result by more than a millionth of a mm.
 pub fn evaluate(
     steps: &[Step],
     measure: Measure,
@@ -323,6 +340,9 @@ pub fn evaluate(
     let nominal = value_at(chain, measure, &nominal_at)?.mid();
     if !rounding.is_finite() || !nominal.is_finite() {
         return Err(ChainError::NotFinite);
+    }
+    if rounding > MAX_ROUNDING {
+        return Err(ChainError::TooCoarse);
     }
     let effects = match chain.effects(measure, &nominal_at) {
         _ if measure == Measure::Distance && nominal <= rounding => None,
@@ -354,6 +374,32 @@ pub fn evaluate(
         work,
     };
     let mut range = chain.range(measure, &ranges, search)?;
+    // The search tries the middles of what it divides. The nominal sizes, where the limits allow
+    // them, and the ends the effects point to are real builds as well, and may go farther.
+    let effect = |i: usize| {
+        let effects = effects.as_deref();
+        effects.and_then(|e| e.get(i).copied()).unwrap_or(0.0)
+    };
+    let nominals: Vec<f64> = taken.iter().map(Enclosed::nearest_nominal).collect();
+    for (end, way) in [(&mut range.lowest, -1.0), (&mut range.highest, 1.0)] {
+        let towards = taken.iter().zip(&nominals).enumerate();
+        let corner = towards.map(|(i, (input, nominal))| match effect(i) * way {
+            e if e > 0.0 => input.upper.mid(),
+            e if e < 0.0 => input.lower.mid(),
+            _ => *nominal,
+        });
+        for at in [nominals.clone(), corner.collect()] {
+            let value = value_at(chain, measure, &at)?;
+            let (reached, farther) = if way < 0.0 {
+                (value.hi, value.hi < end.reached)
+            } else {
+                (value.lo, value.lo > end.reached)
+            };
+            if farther {
+                (end.reached, end.at) = (reached, at);
+            }
+        }
+    }
     let reach = reach(chain, factors, &ranges);
     let least = if measure == Measure::Distance {
         0.0
@@ -398,16 +444,19 @@ pub fn evaluate(
                 }
             }
         }
-        let mut alone = Vec::with_capacity(at.len());
-        for (i, value) in at.iter().enumerate() {
-            let mut moved = nominal_at.clone();
-            if let Some(input) = moved.get_mut(i) {
-                *input = *value;
+        let here = value_at(chain, measure, &at)?.mid();
+        let mut shares = Vec::with_capacity(given.len());
+        for (i, input) in taken.iter().enumerate().take(given.len()) {
+            let mut back = at.clone();
+            if let Some(value) = back.get_mut(i) {
+                *value = input.nominal;
             }
-            let shift = value_at(chain, measure, &moved)?.mid() - nominal;
-            alone.push(if shift.abs() <= rounding { 0.0 } else { shift });
+            let share = here - value_at(chain, measure, &back)?.mid();
+            shares.push(if share.abs() <= rounding { 0.0 } else { share });
         }
-        alone.truncate(given.len());
+        if !reached.is_finite() || !shares.iter().all(|share| share.is_finite()) {
+            return Err(ChainError::NotFinite);
+        }
         let place = |((input, given), value): ((&Enclosed, &Input), &f64)| match given.limits {
             Limits {
                 nominal,
@@ -420,7 +469,7 @@ pub fn evaluate(
             proved: bound,
             reached,
             at: taken.iter().zip(given).zip(&at).map(place).collect(),
-            alone,
+            shares,
         })
     };
     Ok(Evaluation {
@@ -494,9 +543,9 @@ mod tests {
         assert_closed(&x);
         assert!((x.highest.proved - 100.0).abs() < 1e-11);
         assert_eq!(x.highest.at[0], Place::Inside(0.0));
-        assert_eq!(x.highest.alone, [0.0, 0.0]);
+        assert_eq!(x.highest.shares, [0.0, 0.0]);
         assert!((x.lowest.proved - 99.984_769_515_639_12).abs() < 1e-11);
-        assert!((x.lowest.alone[0] + 0.015_230_484_360_88).abs() < 1e-11);
+        assert!((x.lowest.shares[0] + 0.015_230_484_360_88).abs() < 1e-11);
         let y = run(&links, Measure::Along(UnitVec3::Y), &inputs);
         assert_closed(&y);
         assert!((y.lowest.proved + 1.745_240_643_728_351).abs() < 1e-11);
@@ -643,6 +692,64 @@ mod tests {
         assert_near(moved.nominal, alone.nominal);
         assert_near(moved.lowest.proved, alone.lowest.proved);
         assert_near(moved.highest.proved, alone.highest.proved);
+    }
+
+    /// Twelve arms of 10 mm at 0° -1°/+5° lie straight at nominal, 120 mm along x, which is the
+    /// farthest there is: found, though it is not in the middle of the limits.
+    #[test]
+    fn the_nominal_sizes_are_always_tried() {
+        let mut inputs = vec![degrees(0.0, 0.0); 12];
+        for input in &mut inputs {
+            (input.limits.lower, input.limits.upper) = (-1.0, 5.0);
+        }
+        let arm = Step::Move(UnitVec3::X, Amount::Fixed(10.0));
+        let steps: Vec<Step> = (0..12).flat_map(|i| [turn(UnitVec3::Z, i), arm]).collect();
+        let e = run(&steps, Measure::Along(UnitVec3::X), &inputs);
+        assert_near(e.highest.reached, 120.0);
+        assert_near(e.highest.proved, 120.0);
+        assert_eq!(e.highest.at, vec![Place::Inside(0.0); 12]);
+    }
+
+    /// An eccentricity of 0 to 0.1 mm turned by ±180° reaches x = -0.1, which takes both: put back
+    /// to nominal, the turn leaves +0.1 and the eccentricity 0.
+    #[test]
+    fn inputs_that_only_act_together_both_have_a_share() {
+        let mut offset = mm(0.0, 0.1);
+        offset.limits.lower = 0.0;
+        let steps = [turn(UnitVec3::Z, 0), shift(UnitVec3::X, 1)];
+        let e = run(
+            &steps,
+            Measure::Along(UnitVec3::X),
+            &[degrees(0.0, 180.0), offset],
+        );
+        assert_near(e.lowest.reached, -0.1);
+        assert_near(e.lowest.shares[0], -0.2);
+        assert_near(e.lowest.shares[1], -0.1);
+    }
+
+    /// Rounding speaks for a limit that is reached, so it may not grow with the numbers: 10 mm,
+    /// 1e16 turns of a nominal 1° held to 0°, 10 mm is refused, and so is a length of 1e200 mm.
+    #[test]
+    fn numbers_too_large_to_compare_are_refused() {
+        let mut held = degrees(1.0, 0.0);
+        (held.limits.lower, held.limits.upper) = (-1.0, -1.0);
+        let arm = Step::Move(UnitVec3::X, Amount::Fixed(10.0));
+        let far = Amount::Input {
+            input: 0,
+            factor: 1e16,
+        };
+        let ask = |steps: &[Step], input| {
+            evaluate(steps, Measure::Distance, &[input], 1_000).map(|e| e.nominal)
+        };
+        let refused = ask(&[arm, Step::Turn(UnitVec3::Z, far), arm], held);
+        assert_eq!(refused, Err(ChainError::TooCoarse));
+        let mut long = mm(0.0, 0.0);
+        (long.limits.lower, long.limits.upper) = (1e200, 2e200);
+        let up = Step::Move(UnitVec3::Y, Amount::Fixed(1.0));
+        assert_eq!(
+            ask(&[shift(UnitVec3::X, 0), up], long),
+            Err(ChainError::TooCoarse)
+        );
     }
 
     /// One input at two scales is one quantity: 2 a - a / 2 over 10 ± 1 is 15 ± 1.5.
