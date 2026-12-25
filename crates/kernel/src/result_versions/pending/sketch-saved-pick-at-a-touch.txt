@@ -1,0 +1,1 @@
+sketch: a saved pick of a disc and the plate beside it keeps the disc where the plate alone has the same curves, and a touch no longer runs two regions into one (#40652)
