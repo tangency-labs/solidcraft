@@ -4957,14 +4957,26 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
     }
 }
 
-/// Run `read` on the file at `path`, which `b` has just written and confirmed. An app a server
-/// follows without `--allow-path` judges the write with its open design's folder, which this
-/// server does not know (`Backend::design_path`), so for this one read that file counts too
-/// (#39798). Its folder does not, and a server with `--allow-path` keeps to its own folders.
-pub(crate) fn reading_back<T>(b: &dyn Backend, path: &str, read: impl FnOnce() -> T) -> T {
-    match vfs::current_scope().filter(|s| !b.in_process() && s.follows_open_design()) {
-        Some(scope) => vfs::scoped(Some(scope.with_file_to_read(path)), read),
-        None => read(),
+/// Reading back a file the app writes for this server. An app a server follows without
+/// `--allow-path` judges the write with its open design's folder, which this server does not know
+/// (`Backend::design_path`), so for the reads made through this the file counts too (#39798). Its
+/// folder does not, and a server with `--allow-path` keeps to its own folders.
+///
+/// Where the path leads is taken before the app is asked to write, and only a file there counts: a
+/// link put in its place afterwards is refused, not followed. Read only what the app confirmed.
+pub(crate) struct ReadBack(Option<std::path::PathBuf>);
+
+impl ReadBack {
+    pub(crate) fn before_writing(b: &dyn Backend, path: &str) -> ReadBack {
+        let follows = !b.in_process() && vfs::current_scope().is_some_and(|s| s.follows_open_design());
+        ReadBack(follows.then(|| vfs::destination(path)).flatten())
+    }
+
+    pub(crate) fn run<T>(&self, read: impl FnOnce() -> T) -> T {
+        match (vfs::current_scope(), &self.0) {
+            (Some(scope), Some(file)) => vfs::scoped(Some(scope.with_file_to_read(file)), read),
+            _ => read(),
+        }
     }
 }
 
@@ -5038,6 +5050,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         let dir = crate::scratch_dir().unwrap_or_else(vfs::temp_dir);
         dir.join(format!("shot-{n}.png")).to_string_lossy().to_string()
     });
+    let back = ReadBack::before_writing(b, &path);
     let size = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d).clamp(16, 4096);
     let render = |b: &mut dyn Backend| {
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
@@ -5074,7 +5087,8 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     } else {
         (render(b)?, "model")
     };
-    let read = reading_back(b, &path, || vfs::read(&path, MAX_IMAGE_BYTES))
+    let read = back
+        .run(|| vfs::read(&path, MAX_IMAGE_BYTES))
         .map_err(|e| format!("{path}: {e} (is the app on another machine?)"))
         // The path may name another file here than it does for an app on another machine.
         .and_then(

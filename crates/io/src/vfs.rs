@@ -791,19 +791,14 @@ impl PathScope {
         self.with_design_root(dir)
     }
 
-    /// Also the one file at `path` (given in full), to read and never to write: a file the app
-    /// wrote for a bridged server and confirmed. Its folder does not join. Anything else (a
-    /// folder, a missing file, a relative path) adds nothing.
-    pub fn with_file_to_read(mut self, path: &str) -> PathScope {
-        if (cfg!(windows) && windows_refusal(path).is_some()) || !std::path::Path::new(path).is_absolute() {
-            return self;
-        }
-        if let Some(file) = canonical(std::path::Path::new(path))
-            && file.is_file()
-            && !self.contains(&file)
-        {
-            self.roots.push(file.clone());
-            self.read_only.push(file);
+    /// Also the one file at `file`, to read and never to write: where [`destination`] found the
+    /// path of a file led before the app wrote it for a bridged server. Its folder does not join.
+    /// `file` is taken as it is, never resolved again, so a link put in its place since leads out
+    /// of the scope and is refused. Anything but a file there adds nothing.
+    pub fn with_file_to_read(mut self, file: &std::path::Path) -> PathScope {
+        if std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()) && !self.contains(file) {
+            self.roots.push(file.to_path_buf());
+            self.read_only.push(file.to_path_buf());
         }
         self
     }
@@ -1496,6 +1491,16 @@ fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// Where a file written to `path` (given in full) goes, links resolved: the file there now, or a
+/// new one in a folder that exists. `None` for a relative path, one Windows refuses to an agent,
+/// or one that leads nowhere. It says nothing about whether the caller may read or write there.
+pub fn destination(path: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") || (cfg!(windows) && windows_refusal(path).is_some()) || !std::path::Path::new(path).is_absolute() {
+        return None;
+    }
+    resolve(std::path::Path::new(path)).ok()
 }
 
 /// Resolve a future destination without following a dangling symlink or normalizing missing `..`.
@@ -2911,7 +2916,8 @@ mod tests {
     }
 
     /// #39798: a file added to read is read and never written, and nothing beside it is
-    /// reached; a folder, a missing file and a relative path add nothing.
+    /// reached; a folder and a missing file add nothing, and a link put in the file's place after
+    /// its destination was taken is not followed.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_file_added_to_read_brings_nothing_else_into_reach() {
@@ -2925,16 +2931,35 @@ mod tests {
         let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
         let scope = super::PathScope::new([mine.clone()]).without_hidden();
         let shot = text(&design.join("shot.png"));
-        super::scoped(Some(scope.clone().with_file_to_read(&shot)), || {
+        let at = super::destination(&shot).unwrap();
+        super::scoped(Some(scope.clone().with_file_to_read(&at)), || {
             assert_eq!(super::read(&shot, 16).unwrap(), b"keep");
             assert!(super::write(&shot, b"lost").is_err() && super::remove(&shot).is_err());
             assert!(super::read(&text(&design.join("beside.txt")), 16).is_err());
             super::write(&text(&mine.join("out.txt")), b"ok").unwrap();
         });
         assert_eq!(std::fs::read(design.join("shot.png")).unwrap(), b"keep");
-        for nothing in [text(&design), text(&design.join("missing.png")), "shot.png".into()] {
+        assert!(super::destination("shot.png").is_none(), "a relative path has no destination");
+        let missing = super::destination(&text(&design.join("missing.png"))).unwrap();
+        for nothing in [super::destination(&text(&design)).unwrap(), missing] {
             let same = scope.clone().with_file_to_read(&nothing);
-            assert!(same.check(&shot).is_err() && same.check(&text(&design.join("beside.txt"))).is_err(), "{nothing}");
+            assert!(same.check(&shot).is_err() && same.check(&text(&design.join("beside.txt"))).is_err(), "{nothing:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(design.join("shot.png")).unwrap();
+            std::os::unix::fs::symlink(design.join("beside.txt"), design.join("shot.png")).unwrap();
+            // Swapped before the file joins, and after.
+            let joined_before = {
+                std::fs::rename(design.join("shot.png"), design.join("link")).unwrap();
+                std::fs::write(design.join("shot.png"), b"keep").unwrap();
+                let joined = scope.clone().with_file_to_read(&at);
+                std::fs::rename(design.join("link"), design.join("shot.png")).unwrap();
+                joined
+            };
+            for swapped in [scope.clone().with_file_to_read(&at), joined_before] {
+                assert!(super::scoped(Some(swapped), || super::read(&shot, 16)).is_err());
+            }
         }
     }
 

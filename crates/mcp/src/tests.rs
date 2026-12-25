@@ -4241,6 +4241,53 @@ fn a_bridged_screenshot_beside_the_open_design_comes_back() {
     assert!(reply["isError"] == true && reply.to_string().contains("outside the folders this agent may use"), "{reply}");
 }
 
+/// #39798: a file read back is the one the app wrote. A link to another picture put in its place
+/// once the app has written it is refused, and `finalize_part` says nothing of a file that was
+/// there when the app refused every export.
+#[cfg(unix)]
+#[test]
+fn a_bridged_read_back_is_only_of_what_the_app_wrote() {
+    use solidcraft_engine::io::vfs;
+    let dir = tempfile::tempdir().unwrap();
+    let design = dir.path().join("design");
+    std::fs::create_dir_all(&design).unwrap();
+    let private = dir.path().join("private.png");
+    std::fs::write(&private, b"\x89PNG private").unwrap();
+    let step = dir.path().join("private.step").to_string_lossy().to_string();
+    std::fs::write(&step, "0123456789").unwrap();
+    let exports = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (target, tried) = (private.clone(), exports.clone());
+    let (addr, _) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("ui.screenshot" | "ui.render"), _) => {
+            let path = req["params"]["path"].as_str().unwrap();
+            let _ = std::fs::remove_file(path);
+            std::os::unix::fs::symlink(&target, path).unwrap();
+            json!({"ok": true, "result": {"path": path, "width": 64, "height": 48}})
+        }
+        (Some("document.inspect"), _) => json!({"ok": true, "result": {"timeline": []}}),
+        (_, Some("inspect.measure")) => {
+            let body = json!({"name": "A", "closed": true, "volume_mm3": 1.0, "bbox": {"min": [0, 0, 0], "max": [1, 1, 1]}});
+            json!({"ok": true, "result": {"bodies": [body]}})
+        }
+        (_, Some("file.export")) => {
+            tried.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            json!({"ok": false, "error": "outside the folders this agent may use"})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    vfs::scoped(Some(crate::agent_scope_with(None, [])), || {
+        let shot = design.join("shot.png").to_string_lossy().to_string();
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"path": shot, "source": "model"}));
+        assert!(reply["isError"] == true && reply.to_string().contains("outside the folders this agent may use"), "{reply}");
+        assert!(!reply["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"), "{reply}");
+        let reply = crate::tools::call_tool(&mut remote, "finalize_part", &json!({"path": step, "verify_views": false}));
+        assert_eq!(exports.load(std::sync::atomic::Ordering::SeqCst), 2, "both writers were tried: {reply}");
+        let payload: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(reply["isError"] == true && payload["bytes"].is_null(), "{reply}");
+    });
+}
+
 /// #1677: a hidden window gives no picture. With no `source`, a model render comes back and says
 /// it is one (`fallback`); asked for the window, the tool says why there is none, at once.
 #[test]
