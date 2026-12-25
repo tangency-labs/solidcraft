@@ -45,9 +45,11 @@ use solidcore::math::det;
 mod extend;
 mod exterior_voids;
 mod frames;
+mod inward;
 mod reseam;
 pub(crate) mod seams;
 mod slivers;
+mod stacked;
 mod touching;
 mod tracked;
 mod walls;
@@ -1656,6 +1658,15 @@ impl<'t> Assembly<'t> {
                 "face #{origin}: its loops touch at ({x}, {y}, {z}) mm and are left as written{more}: they make no single loop through that point (three or more of their edges' ends meet there, or the loops touch at another point as well). A face whose loops share a vertex fails the body's check, so features on the body are refused until the loops are moved apart in the source model"
             ));
         }
+        let mut parted = 0;
+        if matches!(kind, Kind::Surface | Kind::Model) {
+            parted = self.part_stacked_faces(&shells, &pcs, &face_forms)?;
+            if parted > 0 {
+                notes.push(format!(
+                    "{parted} edges shared by faces that lie on each other copied, so that each such face, or each closed shell with such a wall, has its own there and is separate along it"
+                ));
+            }
+        }
         let flipped = turned.iter().filter(|t| **t).count();
         if flipped > 0 {
             notes.push(format!("{flipped} faces turned over: their loops disagree with their same_sense"));
@@ -2075,6 +2086,24 @@ impl<'t> Assembly<'t> {
             }
             disagreement(&e, &face_origin)
         })?;
+        if kind == Kind::Model && parted > 0 {
+            let (solids, left) = inward::turn_solids_outward(&mut brep)?;
+            if solids > 0 {
+                // Face order is unchanged; shell sides also determine the edge/vertex walk.
+                let part = brep.canonical().map_err(|e| e.to_string())?;
+                if !edge_origin.is_empty() {
+                    edge_origin =
+                        part.edges.iter().map(|&e| edge_origin.get(e as usize).copied().ok_or("edge reference")).collect::<Result<_, _>>()?;
+                }
+                brep = part.brep;
+                notes.push(format!("{solids} closed shells turned outward: their faces faced inward"));
+            }
+            if left > 0 {
+                notes.push(format!(
+                    "{left} closed shells whose faces face inward left as written: whether each is a cavity or a solid was not found, so the volume may be wrong"
+                ));
+            }
+        }
         let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
         Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
     }

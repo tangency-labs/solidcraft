@@ -1,0 +1,1 @@
+exchange: a STEP surface model whose closed shells share a wall, or whose faces lie on each other, comes in with every face and the right volume, where it could come in with one solid taken away from the other (#39016, #39035)

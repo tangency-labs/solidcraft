@@ -5111,6 +5111,291 @@ fn a_void_of_no_volume_is_left_out() {
     }
 }
 
+/// A surface model of three rectangles on one edge, two of them in the plane z = 0 on the same side
+/// of it (10 by 10, and 10 by 10 or 10 by 5) and the third a wall standing on it. The two have no
+/// radial order, and where they are alike the surface was left out whole. The first and the wall
+/// share the edge, and the second has its own: 4 + 4 + 4 edge uses, two of them on one edge, are 11
+/// edges.
+#[test]
+fn faces_of_a_surface_that_lie_on_each_other_are_separate_along_their_edge() {
+    for depth in [10.0, 5.0] {
+        let mut w = W::default();
+        let (a, b): (V, V) = ([0.0; 3], [10.0, 0.0, 0.0]);
+        let (a, b) = ((w.vertex(a), a), (w.vertex(b), b));
+        let shared = w.line_edge(a, b, true, 1.0);
+        // each rectangle: the edge, run `forward`, then over the two far corners back
+        let rectangle = |w: &mut W, far: [V; 2], forward: bool, z: V| {
+            let far = far.map(|p| (w.vertex(p), p));
+            let (start, end) = if forward { (a, b) } else { (b, a) };
+            let edges = [w.line_edge(end, far[0], true, 1.0), w.line_edge(far[0], far[1], true, 1.0), w.line_edge(far[1], start, true, 1.0)];
+            let mut uses = vec![w.oe(shared, forward)];
+            uses.extend(edges.map(|e| w.oe(e, true)));
+            let bound = w.bound(&uses, true, true);
+            let plane = w.plane([0.0; 3], z, [1.0, 0.0, 0.0]);
+            w.face(&[bound], plane, true)
+        };
+        let up = [0.0, 0.0, 1.0];
+        let faces = [
+            rectangle(&mut w, [[10.0, 10.0, 0.0], [0.0, 10.0, 0.0]], true, up),
+            rectangle(&mut w, [[10.0, depth, 0.0], [0.0, depth, 0.0]], true, up),
+            rectangle(&mut w, [[0.0, 0.0, 6.0], [10.0, 0.0, 6.0]], false, [0.0, 1.0, 0.0]),
+        ];
+        let shell = w.add(format!("OPEN_SHELL('',({}))", list(&faces)));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))"));
+        let s = one_solid(&w.file(&[model]));
+        assert!(s.sheet, "{depth} deep");
+        assert_eq!(counts(&s.brep), [1, 1, 3, 11, 8], "{depth} deep");
+        let mut uses: Vec<usize> = s.brep.edges.iter().map(|e| e.uses.len()).collect();
+        uses.sort_unstable();
+        assert_eq!(uses, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2]);
+        assert!(s.notes.iter().any(|n| n.starts_with("1 edges shared by faces that lie on each other")), "{:?}", s.notes);
+    }
+}
+
+/// Boxes standing on one another, each a closed shell: `side` by `side` from the corner `low` in x
+/// and y, between the heights `zs`. Neighbours list the wall between them each, on the same four
+/// edges. A box that is `inward` is written inside out.
+fn stacked_boxes(w: &mut W, low: [f64; 2], side: f64, zs: &[f64], inward: &[bool]) -> Vec<u64> {
+    let at = |i: usize| [low[0] + if i & 1 == 0 { 0.0 } else { side }, low[1] + if i & 2 == 0 { 0.0 } else { side }, zs[i >> 2]];
+    let corners: Vec<(u64, V)> = (0..4 * zs.len()).map(|i| (w.vertex(at(i)), at(i))).collect();
+    let mut edges: std::collections::HashMap<(usize, usize), u64> = Default::default();
+    let mut shells = Vec::new();
+    for (storey, &inward) in inward.iter().enumerate() {
+        let mut faces = Vec::new();
+        // each face's corners, counter-clockwise seen from outside, and its normal
+        for (ring, z, x) in [
+            ([0, 2, 3, 1], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+            ([4, 5, 7, 6], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0, 1, 5, 4], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([2, 6, 7, 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0, 4, 6, 2], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([1, 3, 7, 5], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ] {
+            let mut ring = ring.map(|i| i + 4 * storey);
+            let mut z = z;
+            if inward {
+                ring.reverse();
+                z = z.map(|c: f64| -c);
+            }
+            let mut uses = Vec::new();
+            for (k, &p) in ring.iter().enumerate() {
+                let q = ring[(k + 1) % 4];
+                let key = (p.min(q), p.max(q));
+                let e = *edges.entry(key).or_insert_with(|| w.line_edge(corners[key.0], corners[key.1], true, 1.0));
+                uses.push(w.oe(e, p == key.0));
+            }
+            let bound = w.bound(&uses, true, true);
+            let plane = w.plane(at(ring[0]), z, x);
+            faces.push(w.face(&[bound], plane, true));
+        }
+        shells.push(closed_shell(w, &faces));
+    }
+    shells
+}
+
+/// The one body of a surface model of `shells`, and its volume.
+fn model_of(mut w: W, shells: &[u64]) -> (Solid, f64) {
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',({}))", list(shells)));
+    let s = one_solid(&w.file(&[model]));
+    // As the app imports it: the record as read. The healer may change where one solid fills
+    // another's cavity, and then names no face.
+    let (body, _) = solidcore_ops::Body::from_record(&s.brep, true).unwrap();
+    let volume = body.volume(1e-9).unwrap();
+    (s, volume)
+}
+
+/// Two boxes 10 by 10, one 5 and one 7 high, the second on the first, as two closed shells of one
+/// surface model: the wall between them is listed in each, on the same four edges. Each edge of
+/// the wall had four faces with no order round it, so the model was refused, and read face by face
+/// it lost one copy of the wall. Each shell is a solid of its own now, whichever way round the file
+/// writes it: 500 + 700 mm3, 12 + 12 edges, on 12 corners.
+#[test]
+fn two_closed_shells_that_share_a_wall_are_two_solids() {
+    for inward in [[false, false], [true, false], [false, true], [true, true]] {
+        let mut w = W::default();
+        let shells = stacked_boxes(&mut w, [0.0, 0.0], 10.0, &[0.0, 5.0, 12.0], &inward);
+        let (s, volume) = model_of(w, &shells);
+        assert!(!s.sheet, "{inward:?}");
+        assert_eq!(counts(&s.brep), [3, 2, 12, 24, 12], "{inward:?}");
+        assert!(s.brep.edges.iter().all(|e| e.uses.len() == 2), "{inward:?}");
+        assert!(s.notes.iter().any(|n| n.starts_with("4 edges shared by faces that lie on each other")), "{:?}", s.notes);
+        let turned = inward.iter().filter(|i| **i).count();
+        assert_eq!(s.notes.iter().any(|n| n.starts_with(&format!("{turned} closed shells turned outward"))), turned > 0, "{:?}", s.notes);
+        assert!((volume - 1200.0).abs() < 1e-6, "{inward:?}: {volume}");
+    }
+}
+
+/// The two boxes with a third shell written inside out: 2 by 2 by 2 inside the lower box it is a
+/// cavity and stays one, 1200 - 8 mm3, and 5 by 5 by 4 beside them it is a solid, 1200 + 100 mm3.
+#[test]
+fn a_cavity_beside_a_shared_wall_stays_a_cavity() {
+    for (low, side, zs, want) in [([4.0, 4.0], 2.0, [1.0, 3.0], 1192.0), ([20.0, 0.0], 5.0, [0.0, 4.0], 1300.0)] {
+        let mut w = W::default();
+        let mut shells = stacked_boxes(&mut w, [0.0, 0.0], 10.0, &[0.0, 5.0, 12.0], &[false, false]);
+        shells.extend(stacked_boxes(&mut w, low, side, &zs, &[true]));
+        let (_, volume) = model_of(w, &shells);
+        assert!((volume - want).abs() < 1e-6, "{volume} against {want}");
+    }
+}
+
+/// The vertices and edges [`prism`] has written, for the next one to use again.
+#[derive(Default)]
+struct Written {
+    vertices: Vec<(V, u64)>,
+    edges: std::collections::HashMap<(u64, u64), u64>,
+}
+
+/// A prism as a closed shell: the counter-clockwise `outline`, from the height `zs[0]` to `zs[1]`,
+/// written inside out where it is `inward`. Vertices and edges already `written` are used again.
+fn prism(w: &mut W, written: &mut Written, outline: &[[f64; 2]], zs: [f64; 2], inward: bool) -> u64 {
+    let n = outline.len();
+    let at = |i: usize| [outline[i % n][0], outline[i % n][1], zs[i / n]];
+    let corners: Vec<(u64, V)> = (0..2 * n)
+        .map(|i| {
+            let known = written.vertices.iter().find(|(p, _)| *p == at(i)).map(|(_, v)| *v);
+            let v = known.unwrap_or_else(|| {
+                let v = w.vertex(at(i));
+                written.vertices.push((at(i), v));
+                v
+            });
+            (v, at(i))
+        })
+        .collect();
+    // each face's corners, counter-clockwise seen from outside, its normal and a direction in it
+    let mut sides: Vec<(Vec<usize>, V, V)> =
+        vec![((0..n).rev().collect(), [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]), ((n..2 * n).collect(), [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])];
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let along = sub3(at(j), at(i));
+        let along = along.map(|c| c / len3(along));
+        sides.push((vec![i, j, n + j, n + i], [along[1], -along[0], 0.0], along));
+    }
+    let mut faces = Vec::new();
+    for (mut ring, mut z, x) in sides {
+        if inward {
+            ring.reverse();
+            z = neg(z);
+        }
+        let mut uses = Vec::new();
+        for (k, &p) in ring.iter().enumerate() {
+            let (p, q) = (corners[p], corners[ring[(k + 1) % ring.len()]]);
+            let (a, b) = if p.0 < q.0 { (p, q) } else { (q, p) };
+            let e = *written.edges.entry((a.0, b.0)).or_insert_with(|| w.line_edge(a, b, true, 1.0));
+            uses.push(w.oe(e, p.0 == a.0));
+        }
+        let bound = w.bound(&uses, true, true);
+        let plane = w.plane(at(ring[0]), z, x);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    closed_shell(w, &faces)
+}
+
+/// The rectangle from `low` to `high`, counter-clockwise.
+fn rectangle(low: [f64; 2], high: [f64; 2]) -> [[f64; 2]; 4] {
+    [low, [high[0], low[1]], high, [low[0], high[1]]]
+}
+
+/// A ball as a closed shell, one face bounded by its seam out and back, written inside out where it
+/// is `inward`.
+fn ball(w: &mut W, c: V, radius: f64, inward: bool) -> u64 {
+    let (south, north) = (w.vertex([c[0], c[1], c[2] - radius]), w.vertex([c[0], c[1], c[2] + radius]));
+    let k = w.circle(c, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0], radius);
+    let seam = w.add(format!("EDGE_CURVE('',#{south},#{north},#{k},.T.)"));
+    let uses = [w.oe(seam, true), w.oe(seam, false)];
+    let bound = w.bound(&uses, true, !inward);
+    let a = w.axis(c, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{a},{})", real(radius)));
+    let face = w.face(&[bound], sphere, !inward);
+    closed_shell(w, &[face])
+}
+
+/// The volume of a surface model of `shells` with two boxes beside them, 5 by 5 and 4 and 3 high,
+/// that share a wall, less those boxes' 175 mm3.
+fn volume_beside_two_boxes(mut w: W, mut shells: Vec<u64>) -> f64 {
+    shells.extend(stacked_boxes(&mut w, [40.0, 0.0], 5.0, &[0.0, 4.0, 7.0], &[false, false]));
+    model_of(w, &shells).1 - 175.0
+}
+
+/// #39017, review: a ball of radius 10 with a cavity of radius 3, off its middle, is
+/// 4/3 pi (1000 - 27) mm3. The box round the ball's one edge, its seam, is flat, so the cavity
+/// seemed to lie outside the ball and was filled. A ball written inside out beside it is a solid.
+#[test]
+fn a_cavity_in_a_ball_stays_a_cavity() {
+    let of_radius = |r: f64| 4.0 / 3.0 * std::f64::consts::PI * r * r * r;
+    let mut w = W::default();
+    let shells = vec![ball(&mut w, [0.0; 3], 10.0, false), ball(&mut w, [-0.6, 0.7, -0.4], 3.0, true), ball(&mut w, [0.0, 20.0, 0.0], 4.0, true)];
+    let (volume, want) = (volume_beside_two_boxes(w, shells), of_radius(10.0) - of_radius(3.0) + of_radius(4.0));
+    assert!((volume - want).abs() < 1e-5, "{volume} against {want}");
+}
+
+/// #39017, review: a box written inside out in the free corner of an L, 20 by 20 with legs 3 wide
+/// and 20 high, lies in the L's box but not in the L. It is a solid: 20 (60 + 51) + 8.5 8.5 11 mm3.
+/// It was taken from the L.
+#[test]
+fn a_solid_written_inside_out_in_the_corner_of_an_l_is_a_solid() {
+    let mut w = W::default();
+    let l = [[0.0, 0.0], [20.0, 0.0], [20.0, 3.0], [3.0, 3.0], [3.0, 20.0], [0.0, 20.0]];
+    let shells = vec![
+        prism(&mut w, &mut Written::default(), &l, [0.0, 20.0], false),
+        prism(&mut w, &mut Written::default(), &rectangle([6.4, 6.4], [14.9, 14.9]), [4.0, 15.0], true),
+    ];
+    let volume = volume_beside_two_boxes(w, shells);
+    assert!((volume - 3014.75).abs() < 1e-6, "{volume}");
+}
+
+/// #39017, review: a block of 20 mm with a cavity of 12 mm, and a cube of 6 mm written inside out
+/// loose in the cavity: two shells contain the cube, so it is a solid, 8000 - 1728 + 216 mm3. It
+/// was taken away as well.
+#[test]
+fn a_loose_solid_written_inside_out_in_a_cavity_is_a_solid() {
+    for block_inward in [false, true] {
+        let mut w = W::default();
+        let shells = [(0.0, block_inward), (4.0, true), (7.0, true)]
+            .map(|(low, inward)| prism(&mut w, &mut Written::default(), &rectangle([low; 2], [20.0 - low; 2]), [low, 20.0 - low], inward));
+        let volume = volume_beside_two_boxes(w, shells.to_vec());
+        assert!((volume - 6488.0).abs() < 1e-6, "block inside out {block_inward}: {volume}");
+    }
+}
+
+/// #39017, review: a block of 20 mm with a cavity of 12 mm that another part fills exactly, its
+/// walls on the cavity's own edges or on copies of them: the cavity stays one and the part fills
+/// it, 8000 mm3, whichever way round the part is written.
+#[test]
+fn a_cavity_that_another_part_fills_stays_a_cavity() {
+    for (shared, inward) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut w = W::default();
+        let mut written = Written::default();
+        let hole = rectangle([4.0; 2], [16.0; 2]);
+        let mut shells = vec![
+            prism(&mut w, &mut Written::default(), &rectangle([0.0; 2], [20.0; 2]), [0.0, 20.0], false),
+            prism(&mut w, &mut written, &hole, [4.0, 16.0], true),
+        ];
+        if !shared {
+            written = Written::default();
+        }
+        shells.push(prism(&mut w, &mut written, &hole, [4.0, 16.0], inward));
+        let volume = volume_beside_two_boxes(w, shells);
+        assert!((volume - 8000.0).abs() < 1e-6, "shared {shared}, inside out {inward}: {volume}");
+    }
+}
+
+/// A closed box with its top face written twice, in a surface model: the second lies on the first
+/// along all four edges. With edges of its own the box would be read as open sheets and its inside
+/// lost without a word, so the faces are not parted.
+#[test]
+fn a_face_doubled_on_a_closed_surface_does_not_open_it() {
+    let mut w = W::default();
+    let mut faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let top = format!("#{}=", faces[5]);
+    let body = w.s.lines().find_map(|l| l.strip_prefix(top.as_str())).unwrap().trim_end_matches(';').to_string();
+    faces.push(w.add(body));
+    let shell = closed_shell(&mut w, &faces);
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))"));
+    let r = read_solids(&w.file(&[model]));
+    assert!(r.solids.iter().all(|s| !s.notes.iter().any(|n| n.contains("lie on each other"))), "the box was opened");
+    assert!(!r.solids.is_empty() || r.failures.len() == 1, "{:?}", r.failures);
+}
+
 /// Sixty faces left out for one reason are one note, naming ten of them; a face with a reason of its
 /// own and the other notes keep their text and order.
 #[test]
