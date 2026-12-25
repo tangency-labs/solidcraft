@@ -320,7 +320,8 @@ star in `library_favorites` (at most 256), by its id; an appearance's in `render
 keeps one, so the Appearance panel and the Render library show one list. A star past either limit
 is refused. An entry that can't be read now (its place is offline, say) still loses a material's
 star; an appearance's can't be found without its look, so that is refused: take it away in the
-Render library, or with `appearance.favorite` and the look. Every entry copied into a design with `entry` goes first in `library_recent` (at most 32).
+Render library, or with `appearance.favorite` and the look. Every entry copied into a design with
+`entry` goes first in `library_recent` (at most 32).
 `library.entry.picks` lists the starred material entries and the recent ones, each with its state as
 `library.entry.status` words it; one that can't be used now (its place is offline, say) is listed
 with why, never left out or forgotten. `library.entry.list` marks a starred material entry
