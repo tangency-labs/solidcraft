@@ -28,7 +28,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::BoolOp;
 
 use crate::sheet::{HeightFrom, WHOLE_EDGE};
-use crate::sheet_surface::{RegionOrigins, charge_sources, compose_regions, entry, split_sources, union_sources};
+use crate::sheet_surface::{ROUNDED_SIZE, RegionOrigins, charge_sources, compose_regions, entry, split_sources, union_sources};
 use crate::sheet_surface_convert::{PanelMade, SheetPart};
 use crate::{DocError, FoldSide, Result, SurfaceSheet};
 
@@ -1778,10 +1778,9 @@ impl SurfaceSheet {
             // On the far edge of a flange, the bend before it took its own setback off the
             // panel's flat: beside it, this bend must start within what is left, or the two
             // overlap (#28156). Only the stretch this bend runs along counts, its ends set back.
-            // A size rounded to a few decimals may fall short by up to a micrometre.
             if check_overlap
                 && let Some(room) = self.flat_past_parallel_bend(edge.panel, (anchor.0 - out * by, anchor.1 - out * by))
-                && start > room + 1e-3
+                && start > room + ROUNDED_SIZE
             {
                 // Rounded up, so that a part made that much wider has room.
                 let lacks = ((start - room) * 1e3 - 1e-6).ceil() / 1e3;

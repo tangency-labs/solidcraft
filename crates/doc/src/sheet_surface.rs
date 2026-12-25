@@ -961,11 +961,15 @@ pub(crate) struct Over {
     pub near: Vec<(Vec2, usize)>,
 }
 
+/// How far a size rounded to a few decimals may fall short of what it has to be (mm).
+pub(crate) const ROUNDED_SIZE: f64 = 1e-3;
+
 /// How much of the flat `dev` lays out as `pieces` lies over the rest of it: what they hold
 /// together, less what `flat`, the pieces joined, holds. `None` where every piece lies clear of the
-/// others but for the edges they share. Two bends that reach into one corner, or a flange laid out
-/// over another, put more metal in the folded sheet than there is in its flat, and no flat piece
-/// folds into it. The pieces are only looked at in pairs once the areas say that some do overlap.
+/// others but for the edges they share and strips no wider than [`ROUNDED_SIZE`]. Two bends that
+/// reach into one corner, or a flange laid out over another, put more metal in the folded sheet than
+/// there is in its flat, and no flat piece folds into it. The pieces are only looked at in pairs once
+/// the areas say that some do overlap.
 pub(crate) fn lies_over_itself(dev: &Development, pieces: &[(Piece, Region2)], flat: &[Region2]) -> Option<Over> {
     let laid: f64 = pieces.iter().map(|(_, r)| r.area()).sum();
     let outline: f64 = pieces.iter().flat_map(|(_, r)| r.loops()).flat_map(|l| &l.segs).map(|s| s.length()).sum();
@@ -981,6 +985,7 @@ pub(crate) fn lies_over_itself(dev: &Development, pieces: &[(Piece, Region2)], f
     };
     let boxes: Vec<Aabb2> = pieces.iter().map(|(_, r)| loop_box(&r.outer)).collect();
     let mut patches: Vec<(Aabb2, f64, usize)> = Vec::new();
+    let mut strips = 0.0;
     for (k, ((x, a), reach)) in pieces.iter().zip(&boxes).enumerate() {
         for ((y, b), other) in pieces.iter().zip(&boxes).skip(k + 1) {
             if boxes_clear(reach, std::slice::from_ref(other)) {
@@ -991,12 +996,20 @@ pub(crate) fn lies_over_itself(dev: &Development, pieces: &[(Piece, Region2)], f
             // A budget of its own: finding the place takes nothing from the build's.
             let mut work = FlatWork::new();
             let Ok(common) = planar_boolean(&[a], &[b], BoolOp::Intersect, &[from_a], &[from_b], &mut work) else { continue };
-            for r in common.geometry.iter().filter(|r| r.area() > rounding) {
+            for r in &common.geometry {
+                let half_round = r.loops().flat_map(|l| &l.segs).map(|s| s.length()).sum::<f64>() / 2.0;
+                if r.area() <= rounding.max(ROUNDED_SIZE * half_round) {
+                    strips += r.area();
+                    continue;
+                }
                 let [p, q] = of(x);
                 let shared = of(y).into_iter().find(|s| *s == p || *s == q);
                 patches.push((loop_box(&r.outer), r.area(), shared.unwrap_or(p)));
             }
         }
+    }
+    if patches.is_empty() && area - strips <= rounding {
+        return None;
     }
     Some(Over { area, near: places(patches) })
 }
