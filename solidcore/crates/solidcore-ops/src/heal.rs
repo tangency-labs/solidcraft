@@ -27,6 +27,7 @@ use solidcore::heal::bad_gaps::{heal_bad_gaps, BadGapHealed, GapRefusal};
 use solidcore::heal::curve_cusps::{
     heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed, CuspRefusal,
 };
+use solidcore::heal::face_loops::{heal_face_loops as core_heal_face_loops, LoopRefusal};
 use solidcore::heal::periodic_seams::{
     heal_periodic_seams as core_heal_periodic_seams, PeriodicSeamHealed, SeamHealKind, SeamRefusal,
 };
@@ -1261,6 +1262,167 @@ pub fn heal_periodic_seams(
         .faces
         .iter()
         .map(|&f| source_index(f))
+        .collect::<Option<Vec<usize>>>()
+        .ok_or(Error::Exception)?;
+    report.kept = true;
+    Ok((
+        Some(HealedBody {
+            body: candidate,
+            record,
+            face_source,
+        }),
+        report,
+    ))
+}
+
+/// What [`heal_face_loops`] found and did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceLoopReport {
+    /// The full check of the body as it came; `None` when no edit was made.
+    pub before: Option<CheckReport>,
+    /// The full check of the healed copy; `None` when no edit was made.
+    pub after: Option<CheckReport>,
+    /// Whether the healed copy is the result.
+    pub kept: bool,
+    /// Loops of no area removed (slits: a loop that runs along each of its edges there and
+    /// back, edges no other face uses).
+    pub dropped_loops: usize,
+    /// Faces whose outer loop was not listed first, and now is.
+    pub reordered_faces: usize,
+    /// Faces whose loops fail the check, left as they were, each with why.
+    pub refused: Vec<String>,
+    /// Why the healed copy was not kept, when it was not.
+    pub why_not: Option<String>,
+}
+
+fn loop_refusal_text(r: LoopRefusal) -> &'static str {
+    match r {
+        LoopRefusal::OrientationUnknown => {
+            "the orientation of a loop of the face could not be computed"
+        }
+        LoopRefusal::ZeroAreaLoopSharesEdges => "a loop of no area shares edges with other faces",
+        LoopRefusal::NoOuterLoop => "no loop of the face runs as an outer loop",
+        LoopRefusal::SeveralOuterLoops => "more than one loop of the face runs as an outer loop",
+    }
+}
+
+/// Heals the face loops the full check refuses as "bad orientation" or "zero area", where an
+/// exact edit does it (`solidcore::heal::face_loops`): a slit loop (no area, its edges run
+/// there and back and bound no other face) is removed, and a face's one outer loop is put
+/// first. No geometry moves and no tolerance changes.
+///
+/// The heal runs on a copy; the copy is the result only when it meets the result contract of
+/// the body as it came, and its full check fails fewer tests than the body's and no kind of test
+/// more often. Otherwise `None`, with why.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for an `order` not matching `body`; [`Error::Cancelled`] when stopped;
+/// those of [`Body::check`], copy, or record conversion.
+pub fn heal_face_loops(body: &Body, order: &Order) -> Result<(Option<HealedBody>, FaceLoopReport)> {
+    let mut report = FaceLoopReport {
+        before: None,
+        after: None,
+        kept: false,
+        dropped_loops: 0,
+        reordered_faces: 0,
+        refused: Vec::new(),
+        why_not: None,
+    };
+    {
+        let g = body.lock();
+        let unique: std::collections::BTreeSet<_> = order.faces.iter().copied().collect();
+        if unique.len() != order.faces.len()
+            || order.faces.len() != g.face_list().len()
+            || order.faces.iter().any(|&f| g.face(f).is_err())
+        {
+            return Err(Error::Argument);
+        }
+    }
+    let made = run_on("heal_face_loops", &[("brep", body)], |k| {
+        let (mut a, copies) = {
+            let g = body.lock();
+            let (a, map) = brep_copy_mapped(k, &g)?;
+            let Some(copies) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
+                EntityRef::Face(f) => Some(f),
+                _ => None,
+            }) else {
+                return Ok(Err(Error::Exception));
+            };
+            (a, copies)
+        };
+        let healed = match core_heal_face_loops(k, &mut a) {
+            Ok(h) => h,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) => return Ok(Ok(Err(format!("the loop heal failed: {e}")))),
+        };
+        if !healed.edited() {
+            return Ok(Ok(Ok((a, healed, copies))));
+        }
+        let mut expect_copy = {
+            let g = body.lock();
+            brep_copy_mapped(k, &g)?.0
+        };
+        let expect = Expect::of(k, &mut expect_copy)?;
+        Ok(Ok(match finish(k, a, expect)? {
+            Ok(a) => Ok((a, healed, copies)),
+            Err(e) => Err(format!("the healed copy fails the result contract: {e:?}")),
+        }))
+    });
+    let (healed_brep, healed, copies) = match made.and_then(|r| r)? {
+        Ok(made) => made,
+        Err(why) => {
+            report.why_not = Some(why);
+            return Ok((None, report));
+        }
+    };
+    report.dropped_loops = healed.dropped_loops.iter().map(|&(_, n)| n).sum();
+    report.reordered_faces = healed.reordered_faces.len();
+    report.refused = healed
+        .refused_faces
+        .iter()
+        .map(|&(_, r)| format!("face left: {}", loop_refusal_text(r)))
+        .collect();
+    if !healed.edited() {
+        report.why_not = Some("no face loop could be healed".into());
+        return Ok((None, report));
+    }
+    let before = body.check(CheckLevel::All)?;
+    report.before = Some(before.clone());
+    if before.is_valid() {
+        report.why_not = Some("the body passes the check".into());
+        return Ok((None, report));
+    }
+    let candidate = Body::new(healed_brep);
+    let after = candidate.check(CheckLevel::All)?;
+    report.after = Some(after.clone());
+    let was = classes(&before);
+    let new: Vec<String> = classes(&after)
+        .into_iter()
+        .filter(|(class, n)| *n > was.get(class).copied().unwrap_or(0))
+        .map(|(class, _)| class)
+        .collect();
+    if !new.is_empty() {
+        report.why_not = Some(format!(
+            "the healed body fails more tests of a kind than the body: {}",
+            new.join(", ")
+        ));
+        return Ok((None, report));
+    }
+    if after.failures >= before.failures {
+        report.why_not = Some(format!(
+            "the healed body fails {} tests, the body {}",
+            after.failures, before.failures
+        ));
+        return Ok((None, report));
+    }
+    let (record, healed_order) = candidate.to_record()?;
+    // the heal removes and creates no face: each face of the copy is one of the body's
+    let source: BTreeMap<_, usize> = copies.iter().enumerate().map(|(ii, &c)| (c, ii)).collect();
+    let face_source = healed_order
+        .faces
+        .iter()
+        .map(|f| source.get(f).copied())
         .collect::<Option<Vec<usize>>>()
         .ok_or(Error::Exception)?;
     report.kept = true;

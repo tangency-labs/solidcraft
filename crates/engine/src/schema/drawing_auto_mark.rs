@@ -10,6 +10,7 @@ use serde_json::Value;
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SetParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     pub enabled: bool,
 }
@@ -18,6 +19,7 @@ pub struct SetParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ViewParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
 }
 
@@ -25,16 +27,29 @@ pub struct ViewParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct ExcludeParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
-    pub edge: EdgeParam,
+    /// A rim picked on the model. Give this or `reference`, not both.
+    #[serde(default)]
+    pub edge: Option<EdgeParam>,
+    /// A rim as the sheet names it (`drawing.scene`'s automatic marks) or as inspect returns an
+    /// exclusion. Give this or `edge`, not both.
+    #[serde(default)]
+    pub reference: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct IncludeParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
-    pub reference: Value,
+    /// One saved exclusion, as inspect returns it. Give this or `all`.
+    #[serde(default)]
+    pub reference: Option<Value>,
+    /// `true` takes every saved exclusion of the view away in one undo step.
+    #[serde(default)]
+    pub all: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

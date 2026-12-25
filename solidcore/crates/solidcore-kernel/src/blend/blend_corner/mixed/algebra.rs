@@ -354,7 +354,7 @@ pub fn breaks_coincide(x: f64, y: f64) -> bool {
 fn union(a: &[f64], b: &[f64]) -> Vec<f64> {
     let mut u = a.to_vec();
     u.extend_from_slice(b);
-    u.sort_by(|x, y| x.partial_cmp(y).unwrap_or(core::cmp::Ordering::Equal));
+    u.sort_by(f64::total_cmp);
     let mut r: Vec<f64> = Vec::new();
     for t in u {
         match r.last() {
@@ -838,6 +838,11 @@ pub fn compose(srf: &Srf, pc: &Crv) -> Result<Crv> {
             }
         }
     }
+    // [`refine`] walks the breaks in order, but the crossings come in one break line at a
+    // time: sort them first, or a crossing before a later-found one is skipped and its piece
+    // is expanded in one patch past that patch's edge.
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
     let pc = refine(pc, &cuts)?;
     let mut out = Crv {
         brk: pc.brk.clone(),
@@ -1643,6 +1648,56 @@ mod tests {
         }
     }
 
+    /// A line in (u, v) crossing a v break before a u break is composed patch by patch. The
+    /// surface is a tent in z over v (0 at v = 0 and 1, 1 at the break v = 0.3), flat in u, so
+    /// each patch's z is linear in v and differs from its neighbour's: a piece expanded in the
+    /// wrong patch is off the surface. The crossings are found u break first (t = 0.5), then v
+    /// break (t = 0.3), unsorted.
+    #[test]
+    fn compose_splits_at_every_crossing_in_order() {
+        let ub = vec![0.0, 0.5, 1.0];
+        let vb = vec![0.0, 0.3, 1.0];
+        let z = |v: f64| if v <= 0.3 { v / 0.3 } else { (1.0 - v) / 0.7 };
+        let mut p = Vec::new();
+        for i in 0..2 {
+            for j in 0..2 {
+                let mut pts = Vec::new();
+                for a in 0..2 {
+                    for b in 0..2 {
+                        let (u, v) = (ub[i + a], vb[j + b]);
+                        pts.push(point(Point3::new(u, v, z(v)), 1.0));
+                    }
+                }
+                p.push(pts);
+            }
+        }
+        let srf = Srf {
+            du: 1,
+            dv: 1,
+            ub,
+            vb,
+            p,
+        };
+        let pc = line([0.0, 0.0, 0.0], [1.0, 1.0, 0.0]);
+        let c = compose(&srf, &pc).unwrap();
+        // The crossings come from Bernstein root finding, not exact arithmetic: v = 0.3 is
+        // found as 0.29999999999999993 (5.6e-17 off). 1e-12 holds that rounding; a skipped or
+        // misplaced crossing is off by at least 0.2 here.
+        let want = [0.0, 0.3, 0.5, 1.0];
+        assert_eq!(c.brk.len(), want.len(), "breaks {:?}", c.brk);
+        for (got, want) in c.brk.iter().zip(want) {
+            assert!((got - want).abs() < 1e-12, "breaks {:?}", c.brk);
+        }
+        for t in [0.1, 0.25, 0.35, 0.45, 0.6, 0.9] {
+            let q = project(eval(&c, t).unwrap());
+            assert!(
+                q.distance(Point3::new(t, t, z(t))) < 1e-12,
+                "t {t}: {q:?} vs z {}",
+                z(t)
+            );
+        }
+    }
+
     #[test]
     fn refine_and_elevate_keep_the_curve() {
         let c = elevate(&line([0.0, 0.0, 0.0], [2.0, 4.0, 6.0]), 3).unwrap();
@@ -1704,5 +1759,16 @@ mod tests {
                 assert!((a[k] - b[k]).abs() < 1e-14);
             }
         }
+    }
+
+    #[test]
+    fn union_does_not_panic_on_nan_breaks() {
+        let mut a: Vec<f64> = (0..24).rev().map(|i| f64::from(i) * 0.1).collect();
+        a.insert(12, f64::NAN);
+        a.insert(5, f64::NAN);
+        let got = union(&a, &[0.5]);
+        let finite: Vec<f64> = got.into_iter().filter(|x| x.is_finite()).collect();
+        assert_eq!(finite.len(), 24);
+        assert!(finite.windows(2).all(|w| w[0] <= w[1]));
     }
 }

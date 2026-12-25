@@ -31,6 +31,7 @@ use super::form::{
     without_double,
 };
 use super::series::{Trunc, VSer};
+use super::shared_profile::SharedProfile;
 use super::station::{
     feet_on_knots, gn_solve_station_with, knot_line_turns, may_kink, smax, surface_partials, vec3,
     GnStation, Nurbs, StationOptions,
@@ -51,7 +52,7 @@ use crate::nurbs::b_spline_surface::p1::CanonicalSurfaceData;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm};
 use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
-use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, StationSize};
 use crate::surface::procedural_blend::{
     count_area_root, BlendCounts, BlendDefinitionInput, ProceduralBlend,
 };
@@ -132,6 +133,65 @@ pub const GN_HALVING_BUDGET: usize = 128;
 /// 16^4 = 65,536 times over its target.
 pub const GN_HALVINGS_PER_SPAN: usize = 15;
 
+/// The spans the halving rounds of a radius law's certificate leave unproved (without a finite
+/// bound: the feet's enclosure failing on every piece), round by round. Not upstream.
+///
+/// Where the enclosure holds once a span is short enough, each round leaves fewer. At a place it
+/// never holds, near a knife edge, the unproved spans around it are halved for minutes until the
+/// budget stops them, so the proof is given up once the rounds show it is not closing in
+/// ([`Self::stuck_after`]). How many the first round leaves says nothing: on 123 variable rounds
+/// on rims, half bores and knife edges (2026-12-23) it was up to 64 for the proofs that close,
+/// and from 5 for those that do not. Counted, not timed, so the same on every machine.
+#[derive(Default)]
+struct UnprovedRounds(Vec<usize>);
+
+impl UnprovedRounds {
+    /// So few unproved spans are left to their halvings: each costs little beside the round.
+    const FEW: usize = 8;
+
+    /// Takes a round that left `now` spans unproved: whether the proof is given up. It is where
+    /// - two rounds in a row proved fewer than a quarter of the halves of the spans the round
+    ///   before left (over 1.5 times as many unproved), or
+    /// - three rounds of halving left no fewer spans unproved than there were.
+    ///
+    /// Of the proofs that close, none measured had two such rounds, and all left fewer three
+    /// rounds on.
+    fn stuck_after(&mut self, now: usize) -> bool {
+        self.0.push(now);
+        let ago = |n: usize| self.0.iter().rev().nth(n).copied();
+        let grew = |n: usize| {
+            ago(n)
+                .zip(ago(n + 1))
+                .is_some_and(|(after, before)| after > Self::FEW && 2 * after > 3 * before)
+        };
+        now > Self::FEW && ((grew(0) && grew(1)) || ago(3).is_some_and(|before| now >= before))
+    }
+}
+
+/// The finest level a short proof ([`GnSectionFsg::proving_shortly`]) cuts a span to: 2^2 = 4
+/// pieces, not the certificate's own 64 ([`super::certificate::SPAN_MAX_LEVEL`]). A span four
+/// pieces do not prove is halved, and its halves start from those pieces. Measured with
+/// 8,000 pieces a proof and [`GN_SHORT_WAIT`] on 503 variable rounds on knife edges, half bores
+/// and rims (#32976, 2026-12-23): a sixth of level 6's time on the refused ones, and every round
+/// level 6 builds, to the same volumes, but one that took it three minutes. Level 0 lost two more.
+pub const GN_SHORT_FINEST: u32 = 2;
+
+/// The pieces the short proofs ([`GnSectionFsg::proving_shortly`]) of one fillet enclose before
+/// they are given up, all its edges and tries together ([`crate::blend::fillet_law::ProofWork`]).
+/// The three-edge chain #32976 reports needs 2,262, its hardest single edge 1,870. Of the 165
+/// rounds in a set of 688 that build since #32976 and were refused before (2026-12-23), 2,000 and
+/// 3,000 both lose the same one, a knife edge asked for with and without its proof. It counts the
+/// proofs' work, not their spans: a long rim starts from many spans, each proved at once, and is no
+/// harder for it. Counted, not timed, so the same on every machine.
+pub const GN_SHORT_PIECES: usize = 2500;
+
+/// The first rounds of a short proof ([`GnSectionFsg::proving_shortly`]) that [`UnprovedRounds`]
+/// does not judge. Its pieces start 16 times longer than the certificate's own, on which that rule
+/// was measured, so its first rounds may leave more spans unproved and still close in: 0.2 to
+/// 0.05 mm on the knife edge of crossing R = 18 cylinders builds with one round's wait and is
+/// refused with none. Two, one to spare.
+const GN_SHORT_WAIT: u32 = 2;
+
 /// The fork's stop: a certificate past this many stations is refused
 /// ([`crate::error::blend::BlendFailure::NotCertified`]), whatever its halvings.
 const GN_MAX_STATIONS: usize = 4096;
@@ -172,6 +232,11 @@ pub struct GnSectionFsg {
     /// The certificate's budget of halvings beyond [`GN_HALVINGS_PER_SPAN`] per first span:
     /// [`GN_HALVING_BUDGET`] (lowered only by this module's tests).
     halving_budget: usize,
+    /// The pieces its certificate enclosed, refused or not ([`SpanReuse::pieces`]). Not upstream.
+    pub pieces: usize,
+    /// The pieces enclosed at most, where the proof is a short one ([`Self::proving_shortly`]).
+    /// Not upstream.
+    short: Option<usize>,
     /// `m_sArcs` (3aae1c4): order 1, how the ball's circles are built.
     pub arcs: ArcSection,
 }
@@ -307,7 +372,7 @@ fn solve_top(
     let series = law_series(law, s, tr.s(), before)?;
     let opts = StationOptions {
         law: series.as_ref(),
-        equal_setback: law.and_then(GnLaw::equal_setback),
+        rule: law.and_then(GnLaw::rule),
         top: n,
         sides,
         pin: None,
@@ -318,16 +383,19 @@ fn solve_top(
         .map(|(st, _)| st)
 }
 
-/// The radius used by the point solve and by the enclosure of the same station.
+/// The radius, or how the station closes, as the point solve and the enclosure of the same
+/// station take it.
 pub(crate) fn section_law(
     curve: Option<&BSplineCurve>,
     chamfer: Option<ChamferDefinition>,
+    shared: Option<SharedProfile>,
 ) -> Result<Option<GnLaw<'_>>> {
     match curve {
         Some(curve) => Ok(Some(GnLaw::of(curve)?)),
         None => Ok(chamfer
-            .and_then(ChamferDefinition::constant_setback)
-            .map(GnLaw::EqualSetback)),
+            .and_then(ChamferDefinition::station_size)
+            .map(GnLaw::from)
+            .or_else(|| shared.map(GnLaw::SharedProfile))),
     }
 }
 
@@ -1313,6 +1381,8 @@ impl GnSectionFsg {
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
+            pieces: 0,
+            short: None,
             arcs: ArcSection {
                 approximate_arcs: true,
                 tol_percent_radius: 0.05,
@@ -1334,6 +1404,8 @@ impl GnSectionFsg {
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
+            pieces: 0,
+            short: None,
             arcs: ArcSection {
                 approximate_arcs: true,
                 tol_percent_radius: 0.05,
@@ -1355,6 +1427,8 @@ impl GnSectionFsg {
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
+            pieces: 0,
+            short: None,
             arcs,
         }
     }
@@ -1576,6 +1650,14 @@ impl GnSectionFsg {
         }))
     }
 
+    /// This generator proving its surface shortly: spans cut to [`GN_SHORT_FINEST`] at the
+    /// finest, and the proof given up past `most` pieces enclosed.
+    #[must_use]
+    pub const fn proving_shortly(mut self, most: usize) -> Self {
+        self.short = Some(most);
+        self
+    }
+
     /// The chord (order 0, a chamfer; solidcore's, #2486) between the feet of the point at
     /// `offsets` off the two faces, as [`Self::build_given_ball`] builds the ball's circle:
     /// the rails and uv curves replaced by the stations' feet, the surface the chamfer by
@@ -1651,8 +1733,6 @@ impl GnSectionFsg {
                 "a radius law is for the ball's circle",
             ));
         }
-        let gn_law = section_law(law_round.map(|l| l.law), chamfer)?;
-        let gn_law = gn_law.as_ref();
         let leader: &BSplineCurve = law_round.map_or(center, |l| l.leader);
         let n = self.order;
         let exact_circle = n == 1 && self.arcs.is_exact_circle();
@@ -1682,11 +1762,16 @@ impl GnSectionFsg {
                 let cp = p.curve_parameter;
                 let w0 = uvs[0].evaluate_point(cp)?;
                 let w1 = uvs[1].evaluate_point(cp)?;
-                let t = p.user_doubles.first().copied().unwrap_or(f64::NAN);
+                let Some(&t) = p.user_doubles.first().filter(|t| t.is_finite()) else {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::SectionDegenerate(SectionDegeneracy::NoLength),
+                    ));
+                };
                 pts.push((t, [w0.x, w0.y, w1.x, w1.y, cp]));
             }
             // (std::sort by `<`)
-            pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
             let (Some(&(t_front, _)), Some(&(t_back, _))) = (pts.first(), pts.last()) else {
                 // "the round's stations have no length"
                 return Err(SolidError::blend(
@@ -1735,7 +1820,7 @@ impl GnSectionFsg {
                     }
                 }
             }
-            at.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+            at.sort_by(f64::total_cmp);
             for &aj in &at {
                 if ss.last().is_some_and(|&b| aj - b <= 1.0e-9 * law_scale) {
                     continue;
@@ -1828,17 +1913,37 @@ impl GnSectionFsg {
                 None => 0.0,
             };
             let rl: [&BSplineCurve; 2] = [&*rail1, &*rail2];
+            // a held distance and angle: the centre may lie on or behind the distance's face
+            // (`HeldAngle`), so a face's side is the other foot's, and its offset may be 0
+            let on_angle = matches!(
+                chamfer.and_then(ChamferDefinition::station_size),
+                Some(StationSize::Angle(_))
+            );
+            let across = [
+                rail2.evaluate_point(s_first)?,
+                rail1.evaluate_point(s_first)?,
+            ];
             let rows = r
                 .iter_mut()
                 .zip(side.iter_mut())
                 .zip(rl)
                 .zip(uvs.iter())
                 .zip(faces)
-                .zip(radii);
-            for (((((rf, sf), rail), uv), face), radius) in rows {
+                .zip(radii)
+                .zip(across);
+            for ((((((rf, sf), rail), uv), face), radius), across) in rows {
                 let rho = rail.evaluate_point(s_first)?;
                 let w = uv.evaluate_point(s_first)?;
                 let nrm = unit_normal(k, face, Point2::new(w.x, w.y))?;
+                if on_angle {
+                    *rf = radius.abs();
+                    *sf = if (across - rho).dot(nrm) >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    continue;
+                }
                 let off = m - rho;
                 // the ball's radius where the solver gives it (its offsets'), else as the
                 // rails stand off
@@ -1860,6 +1965,22 @@ impl GnSectionFsg {
                 }
             }
         }
+
+        // a ball of one radius on supports of one height profile closes on the profiles'
+        // parameters, so that its stations solve up to where its rails meet (with offsets
+        // read from the rails' standoff the two can differ, and then the heights do not agree)
+        let shared = if n == 1 && law_round.is_none() && r[0] == r[1] {
+            let mut feet = Vec::new();
+            for &s in &ss {
+                let (w0, w1) = (uvs[0].evaluate_point(s)?, uvs[1].evaluate_point(s)?);
+                feet.push([w0.x, w0.y, w1.x, w1.y]);
+            }
+            SharedProfile::of(k, faces, side, &feet, tol)?
+        } else {
+            None
+        };
+        let gn_law = section_law(law_round.map(|l| l.law), chamfer, shared)?;
+        let gn_law = gn_law.as_ref();
 
         // every station's feet and their series: values and s-derivatives (sigma order
         // 1), jets to order n (the ball's circle takes the rails and the centre only;
@@ -1895,7 +2016,7 @@ impl GnSectionFsg {
             let series = law_series(gn_law, s, tr.s(), false)?;
             let opts = StationOptions {
                 law: series.as_ref(),
-                equal_setback: gn_law.and_then(GnLaw::equal_setback),
+                rule: gn_law.and_then(GnLaw::rule),
                 top: n,
                 sides: None,
                 pin: None,
@@ -1945,7 +2066,8 @@ impl GnSectionFsg {
         }
 
         // the certificate
-        let (mut stations, bound, spans, [certifications, halvings]) = self.certify(
+        let mut pieces = 0;
+        let certified = self.certify(
             k,
             faces,
             leader,
@@ -1957,7 +2079,10 @@ impl GnSectionFsg {
             equal_area,
             gn_law,
             law_round.is_some(),
-        )?;
+            &mut pieces,
+        );
+        self.pieces = pieces;
+        let (mut stations, bound, spans, [certifications, halvings]) = certified?;
         self.certified_bound = bound;
         self.certified_spans = spans;
         self.certifications = certifications;
@@ -2209,8 +2334,10 @@ impl GnSectionFsg {
         let mut blend = ProceduralBlend::create(k, &surface, &input, |order, w| {
             Self::is_valid(order as usize, w)
         })?;
-        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it
-        if k.uncertified() {
+        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
+        // A chamfer held at every station is proved either way (T-7073): its stations are
+        // solved from the feet's normals, which sampling the rails does not check
+        if k.uncertified() && chamfer.and_then(ChamferDefinition::station_size).is_none() {
             blend.mark_uncertified();
         }
         Ok(Some((Surface::from(blend), new_center)))
@@ -2238,9 +2365,13 @@ impl GnSectionFsg {
         equal_area: bool,
         law: Option<&GnLaw<'_>>,
         net_law: bool,
+        pieces: &mut usize,
     ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
-        let uncertified = k.uncertified();
+        // "Certify geometry" off does not skip the proof of a chamfer held at every station
+        // (T-7073): sampled, its section can stand off its feet's setbacks unseen
+        let uncertified =
+            k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_) | GnLaw::HeldAngle(_)));
         let sampled_sys = StationSystem {
             faces,
             leader: center,
@@ -2580,6 +2711,7 @@ impl GnSectionFsg {
                 inherit: item.inherit,
                 start: item.start,
                 over_is_halved: true,
+                finest: self.short.map(|_| GN_SHORT_FINEST),
                 ..SpanReuse::default()
             };
             let bound = gn_certify_span_reusing(
@@ -2604,6 +2736,7 @@ impl GnSectionFsg {
                 bound,
                 first: reuse.first,
                 kept: reuse.kept,
+                pieces: reuse.pieces,
                 vary: copy,
                 counts: counts_since(before, wk.blend_counts.get()),
             }
@@ -2612,6 +2745,8 @@ impl GnSectionFsg {
         // a span's finest proved level, kept while it is over the target: its halves start
         // from its pieces (not the fork's, which certifies each half afresh)
         let mut levels: Vec<Option<Arc<CertifiedLevel>>> = vec![None; bounds.len()];
+        // the certified spans each round left without a finite bound
+        let mut unproved_rounds = UnprovedRounds::default();
         // the span certifications made, and the spans halved (against the budget)
         let (mut certifications, mut halvings) = (0_usize, 0_usize);
         let budget = bounds
@@ -2627,6 +2762,7 @@ impl GnSectionFsg {
         let mut rounds = 0_u32;
         loop {
             let mut all = true;
+            let mut unproved = 0_usize;
             // a span's first level tried, where it inherits none (not the fork's, which
             // tries every level from 0): one coarser than the span before first proved
             let mut hint = 0_u32;
@@ -2645,6 +2781,20 @@ impl GnSectionFsg {
             };
             let mut ahead: BTreeMap<usize, Vec<(SpanAhead, Counted)>> = BTreeMap::new();
             let mut ahead_here = ahead_on;
+            // "Certify geometry" off: this round's sampled errors worked out ahead, beside
+            // each other ([`sampled_errors_ahead`])
+            let mut sampled_ahead = if uncertified {
+                sampled_errors_ahead(
+                    k,
+                    &sampled_sys,
+                    &sampled_form,
+                    &stations,
+                    &bounds,
+                    &sampled_before,
+                )
+            } else {
+                BTreeMap::new()
+            };
             for (j, (bj, lj)) in bounds.iter_mut().zip(levels.iter_mut()).enumerate() {
                 k.check_cancelled(OP_CERTIFY)?;
                 if *bj < 0.0 {
@@ -2659,14 +2809,22 @@ impl GnSectionFsg {
                         ));
                     };
                     if uncertified {
-                        *bj = sampled_span_error(
-                            k,
-                            &sampled_sys,
-                            &sampled_form,
-                            a,
-                            b,
-                            &mut sampled_before,
-                        )?;
+                        *bj = match sampled_ahead.remove(&j) {
+                            Some(made) => {
+                                k.work_counters.add_counted(&made.counted);
+                                add_counts(k, &made.counts);
+                                sampled_before.extend(made.before);
+                                made.error?
+                            }
+                            None => sampled_span_error(
+                                k,
+                                &sampled_sys,
+                                &sampled_form,
+                                a,
+                                b,
+                                &mut sampled_before,
+                            )?,
+                        };
                         *lj = None;
                         if let (Some(&parent), Some(count)) = (parents.get(j), stalled.get_mut(j)) {
                             let stalled_here = match parent {
@@ -2691,6 +2849,7 @@ impl GnSectionFsg {
                         inherit: lj.as_deref(),
                         start: hint,
                         over_is_halved: true,
+                        finest: self.short.map(|_| GN_SHORT_FINEST),
                         ..SpanReuse::default()
                     };
                     let reads = reuse.reads_start(a.s, b.s);
@@ -2716,6 +2875,7 @@ impl GnSectionFsg {
                         }
                         *bj = made.bound?;
                         reuse.kept = made.kept;
+                        reuse.pieces = made.pieces;
                         made.first
                     } else {
                         *bj = gn_certify_span_reusing(
@@ -2737,6 +2897,19 @@ impl GnSectionFsg {
                         )?;
                         reuse.first
                     };
+                    *pieces = pieces.saturating_add(reuse.pieces);
+                    if self.short.is_some_and(|most| *pieces > most) {
+                        return Err(SolidError::blend(
+                            OP_CERTIFY,
+                            BlendFailure::NotCertified {
+                                halvings,
+                                stations: stations.len(),
+                            },
+                        ));
+                    }
+                    if !bj.is_finite() {
+                        unproved += 1;
+                    }
                     // the next span's first level: one coarser than this one's first proved
                     hint = start_after(first);
                     if let (Some(&parent), Some(count)) = (parents.get(j), stalled.get_mut(j)) {
@@ -2770,6 +2943,17 @@ impl GnSectionFsg {
             }
             if all {
                 break;
+            }
+            let judged = self.short.is_none() || rounds >= GN_SHORT_WAIT;
+            if net_law && judged && unproved_rounds.stuck_after(unproved) {
+                // the budget's refusal, only earlier, so a caller acts on it the same
+                return Err(SolidError::blend(
+                    OP_CERTIFY,
+                    BlendFailure::NotCertified {
+                        halvings,
+                        stations: stations.len(),
+                    },
+                ));
             }
             // the spans this round halves (a bound that is no number is over the target)
             let over = bounds
@@ -2903,7 +3087,7 @@ impl GnSectionFsg {
         let tr = Trunc::new(0, n + 1)?;
         let opts = StationOptions {
             law: None,
-            equal_setback: None,
+            rule: None,
             top: n,
             sides: None,
             pin: None,
@@ -2989,6 +3173,8 @@ struct SpanAhead {
     first: Option<u32>,
     /// [`SpanReuse::kept`].
     kept: Option<CertifiedLevel>,
+    /// [`SpanReuse::pieces`].
+    pieces: usize,
     /// Its copy of the varying thumbweight, where the section's varies.
     vary: Option<GnVarying>,
     /// The blend counts its worker's kernel added while working it out ([`BlendCounts`]).
@@ -3042,7 +3228,9 @@ fn has_ahead(
 /// walk's rule ([`start_after`]) on the span before's latest certificate, or the guess
 /// before where it has none. Whether to go on working spans out ahead this round: not
 /// where the helper declined ([`crate::beside::work_beside`]), which leaves the spans to
-/// the walk.
+/// the walk. Each span's pieces are shared over the same workers once more, taken by those
+/// with no span left ([`crate::beside::work_beside_nesting`]): a round of a few long spans no
+/// longer certifies each one on a single thread.
 #[allow(clippy::too_many_arguments)]
 fn work_ahead(
     k: &Kernel,
@@ -3088,20 +3276,23 @@ fn work_ahead(
     if items.len() < 2 {
         return true;
     }
-    let Some(worked) = crate::beside::work_beside(k, items.len(), |wk, x| match items.get(x) {
-        Some((_, a, b, item)) => certify(wk, a, b, item),
-        None => SpanAhead {
-            start: 0,
-            bound: Err(SolidError::invalid_input(
-                OP_CERTIFY,
-                "a span worked out ahead past the round's",
-            )),
-            first: None,
-            kept: None,
-            vary: None,
-            counts: BlendCounts::default(),
-        },
-    }) else {
+    let Some(worked) =
+        crate::beside::work_beside_nesting(k, items.len(), |wk, x| match items.get(x) {
+            Some((_, a, b, item)) => certify(wk, a, b, item),
+            None => SpanAhead {
+                start: 0,
+                bound: Err(SolidError::invalid_input(
+                    OP_CERTIFY,
+                    "a span worked out ahead past the round's",
+                )),
+                first: None,
+                kept: None,
+                pieces: 0,
+                vary: None,
+                counts: BlendCounts::default(),
+            },
+        })
+    else {
         return false;
     };
     // the blend counts of every span worked out, taken or not: they count the work the
@@ -3112,6 +3303,85 @@ fn work_ahead(
         ahead.entry(*i).or_default().push(made);
     }
     true
+}
+
+/// A span's sampled error worked out ahead ([`sampled_errors_ahead`]): what
+/// [`sampled_span_error`] gave, the end station it solved for its memo, and the work it
+/// counted on its worker's kernel.
+struct SampledAhead {
+    /// The span's sampled error, or the cancel or empty fuel tank that stopped it.
+    error: Result<f64>,
+    /// The memo's entries the span added (its end station's series on the pieces before it).
+    before: std::collections::HashMap<u64, GnStation>,
+    /// The kernel's work counts the span made.
+    counted: Counted,
+    /// The blend counts the span made.
+    counts: BlendCounts,
+}
+
+/// "Certify geometry" off: the sampled errors ([`sampled_span_error`]) of a round's spans
+/// still to decide (`bounds` below 0), worked out ahead on threads beside each other
+/// ([`crate::beside::work_beside`]), by span. Not upstream. A span's error reads only its
+/// two stations, the station system (whose memos cannot change a result) and the memo of
+/// end stations solved before, which a worker is given its span's entry of: so each is the
+/// error the walk would make, bit for bit, and the walk takes them in span order, adding
+/// the work of exactly those it takes. Empty where the spans are not shared (fewer than
+/// two, or the helper declines): the walk then works them out itself.
+fn sampled_errors_ahead(
+    k: &Kernel,
+    sys: &StationSystem<'_>,
+    nf: &NetForm,
+    stations: &[GnStation],
+    bounds: &[f64],
+    memo: &std::collections::HashMap<u64, GnStation>,
+) -> BTreeMap<usize, SampledAhead> {
+    let todo: Vec<usize> = bounds
+        .iter()
+        .enumerate()
+        .filter(|&(_, &bj)| bj < 0.0)
+        .map(|(j, _)| j)
+        .collect();
+    if todo.len() < 2 {
+        return BTreeMap::new();
+    }
+    let worked = crate::beside::work_beside(k, todo.len(), |wk, x| {
+        let start = wk.blend_counts.get();
+        let mut before = std::collections::HashMap::new();
+        let ends = todo
+            .get(x)
+            .and_then(|&j| Some((stations.get(j)?, stations.get(j + 1)?)));
+        let error = match ends {
+            Some((a, b)) => {
+                let key = b.s.to_bits();
+                if let Some(&st) = memo.get(&key) {
+                    before.insert(key, st);
+                }
+                sampled_span_error(wk, sys, nf, a, b, &mut before)
+            }
+            None => Err(SolidError::invalid_input(
+                OP_CERTIFY,
+                "a span sampled ahead past the round's",
+            )),
+        };
+        (error, before, counts_since(start, wk.blend_counts.get()))
+    });
+    let Some(worked) = worked else {
+        return BTreeMap::new();
+    };
+    todo.into_iter()
+        .zip(worked)
+        .map(|(j, ((error, before, counts), counted))| {
+            (
+                j,
+                SampledAhead {
+                    error,
+                    before,
+                    counted,
+                    counts,
+                },
+            )
+        })
+        .collect()
 }
 
 /// The blend counts a worker's kernel added from `before` (its copy of the caller's, as
@@ -3148,6 +3418,44 @@ mod tests {
     use crate::geom::extent2d::Extent2d;
     use crate::math::Vec2;
     use crate::surface::plane::Plane;
+
+    /// #32976: the spans left unproved round by round, as measured on variable rounds. A proof
+    /// that does not close in is given up after three rounds of halving that did not help, or
+    /// two that nearly doubled them; one that closes is not, however many it starts from.
+    #[test]
+    fn a_proof_that_does_not_close_in_is_given_up() {
+        let stops_after = |rounds: &[usize]| {
+            let mut seen = UnprovedRounds::default();
+            rounds.iter().position(|&now| seen.stuck_after(now))
+        };
+        for (stuck, at) in [
+            // knife edges between two bars
+            (&[38, 67, 133, 265, 529][..], 2),
+            (&[36, 65, 116, 230, 460], 2),
+            (&[33, 46, 87, 172, 344], 3),
+            (&[34, 62, 89, 138, 261], 3),
+            (&[5, 6, 7, 13, 25, 48], 3),
+            (&[15, 2, 3, 4, 6, 9, 17, 30], 5),
+            (&[23, 35, 24, 19, 12, 12, 12, 14, 19], 7),
+        ] {
+            assert_eq!(stops_after(stuck), Some(at), "{stuck:?}");
+        }
+        for closes in [
+            // rims cut by notches
+            &[64, 0][..],
+            &[48, 0],
+            // half bores and knife edges
+            &[10, 0, 0, 0],
+            &[22, 28, 30, 0, 0],
+            &[15, 22, 14, 5, 4, 2],
+            &[14, 22, 14, 10, 8, 5],
+            &[17, 14, 14, 6, 4, 2, 0],
+            &[22, 18, 13, 5, 2, 1, 1, 1, 1, 1],
+            &[21, 16, 13, 9, 5, 4, 1, 0],
+        ] {
+            assert_eq!(stops_after(closes), None, "{closes:?}");
+        }
+    }
 
     /// A curved patch: one bicubic span over [0, 1] x [0, 1].
     fn dome() -> Surface {
@@ -3476,6 +3784,43 @@ mod tests {
             .unwrap();
     }
 
+    /// #32976: a short proof builds the round to the same target, and is refused as not certified
+    /// once it has enclosed more pieces than it may.
+    #[test]
+    fn a_short_proof_builds_the_round_or_stops_at_its_pieces() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let k = Kernel::default();
+                let round = |short: Option<usize>| {
+                    let budget = GN_HALVING_BUDGET;
+                    round_at_cylinder_root_proved(&k, 1, 1e-4, 1.0, budget, &[0.0, 1.0], short)
+                };
+                let shortly =
+                    GnSectionFsg::circle(ArcSection::default()).proving_shortly(GN_SHORT_PIECES);
+                assert_eq!(shortly.short, Some(GN_SHORT_PIECES));
+                let (built, g) = round(shortly.short);
+                built.unwrap();
+                assert!(g.certified_bound <= 0.1 * 1e-4);
+                let needed = g.pieces;
+                assert!(needed > 4 && needed <= GN_SHORT_PIECES, "{needed}");
+                assert!(round(Some(needed)).0.is_ok());
+                let (refused, g) = round(Some(needed - 1));
+                assert!(g.pieces >= needed);
+                let error = refused.unwrap_err();
+                assert!(
+                    matches!(
+                        error.blend_failure(),
+                        Some(BlendFailure::NotCertified { .. })
+                    ),
+                    "{error:?}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     /// A round that halves every first span through two full levels builds on the per-span
     /// part of the budget alone ([`GN_HALVINGS_PER_SPAN`], fifteen halvings per first span): the
     /// same ball with 15 knots inserted in its centre line (16 first spans, the same geometry)
@@ -3561,6 +3906,19 @@ mod tests {
         scale: f64,
         budget: usize,
         wall_knots: &[f64],
+    ) -> (Result<Surface>, GnSectionFsg) {
+        round_at_cylinder_root_proved(k, knots, tol, scale, budget, wall_knots, None)
+    }
+
+    /// [`round_at_cylinder_root`] with the short proof's pieces.
+    fn round_at_cylinder_root_proved(
+        k: &Kernel,
+        knots: usize,
+        tol: f64,
+        scale: f64,
+        budget: usize,
+        wall_knots: &[f64],
+        short: Option<usize>,
     ) -> (Result<Surface>, GnSectionFsg) {
         use crate::geom::vector3d::Point3;
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
@@ -3649,6 +4007,7 @@ mod tests {
         });
         assert_eq!(g.halving_budget, GN_HALVING_BUDGET);
         g.halving_budget = budget;
+        g.short = short;
         let built = g.build_with_radius(
             k,
             &center,
@@ -3674,6 +4033,7 @@ mod tests {
                     bound: Ok(bound),
                     first: Some(start + 1),
                     kept: None,
+                    pieces: 0,
                     vary: None,
                     counts: BlendCounts::default(),
                 },
@@ -3702,6 +4062,78 @@ mod tests {
         let mut ahead = two();
         assert_eq!(bound(take_ahead(&mut ahead, 4, 0, false)), None);
         assert_eq!(ahead.len(), 1);
+    }
+
+    /// "Certify geometry" off: a round's sampled span errors worked out ahead, beside each
+    /// other ([`sampled_errors_ahead`]), build what the walk builds sampling them one after
+    /// another: the same stations (the surface), or the same refusal, the same largest error
+    /// to the bit, the same spans, samplings and halvings, for rounds that build after
+    /// halving their spans and for one the budget refuses (16 first spans at 1e-6). The walk
+    /// alone is a kernel whose cancel token counts its polls, for which the helper works
+    /// nothing out beside ([`crate::beside::declines`]).
+    #[test]
+    fn sampled_spans_worked_out_ahead_build_as_the_walk_does() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut alone = Kernel {
+                    certify_geometry: false,
+                    ..Kernel::default()
+                };
+                alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+                assert!(crate::beside::declines(&alone) && alone.uncertified());
+                let beside = Kernel {
+                    certify_geometry: false,
+                    ..Kernel::default()
+                };
+                if solidcore_par::threads() >= 2 {
+                    assert!(!crate::beside::declines(&beside));
+                }
+                let mut built_halved = 0;
+                for (knots, tol) in [(16, 1e-6), (3, 1e-7), (16, 1e-5), (16, 1e-4)] {
+                    let walk = round_at_cylinder_root(
+                        &alone,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let ahead = round_at_cylinder_root(
+                        &beside,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let (sw, gw) = walk;
+                    let (sa, ga) = ahead;
+                    if sw.is_ok() && gw.halvings > 0 {
+                        built_halved += 1;
+                    }
+                    assert_eq!(
+                        (
+                            ga.halvings,
+                            ga.certifications,
+                            ga.certified_spans,
+                            ga.certified_bound.to_bits()
+                        ),
+                        (
+                            gw.halvings,
+                            gw.certifications,
+                            gw.certified_spans,
+                            gw.certified_bound.to_bits()
+                        ),
+                        "{knots} {tol}"
+                    );
+                    assert_eq!(format!("{sa:?}"), format!("{sw:?}"), "{knots} {tol}");
+                }
+                assert!(built_halved > 0, "no round built after halving its spans");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// A round's spans worked out ahead, beside each other ([`SpanAhead`]), build what the

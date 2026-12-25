@@ -17,6 +17,16 @@ pub fn hole_stacks(bodies: &[&Body], o: &Options) -> Result<Stacks, HoleStacksRe
     crate::ops::hole_stacks::hole_stacks(&records, o)
 }
 
+/// [`hole_stacks`] with the bores the caller knows whole: `whole[i]` stands in for the pieces
+/// of it body `i`'s faces give, as a modelled thread leaves them.
+///
+/// # Errors
+/// As [`hole_stacks`].
+pub fn hole_stacks_with(bodies: &[&Body], whole: &[Vec<Bore>], o: &Options) -> Result<Stacks, HoleStacksRefused> {
+    let records = bodies.iter().map(|b| b.try_record().map_err(|e| HoleStacksRefused(e.to_string()))).collect::<Result<Vec<_>, _>>()?;
+    crate::ops::hole_stacks::hole_stacks_with(&records, whole, o)
+}
+
 /// The bores of one `body`: every round hole (a wall a keyway interrupts too) and every
 /// obround slot, each with its diameter and extent and the body's faces and rim edges that
 /// make it.

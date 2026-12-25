@@ -217,6 +217,10 @@ impl JsonSchema for ProfileParam {
                     "unit":{"type":"string"},"angle":{"type":["number","null"]},"ranges":{"type":"array","items":{
                         "type":"object","required":["deviation"],"additionalProperties":false,
                         "properties":{"up_to":{"type":["number","null"]},"deviation":{"type":"number"}}}}}}}}]});
+        let border_zones = json!({"type":["object","null"],"additionalProperties":false,
+            "required":["cap_mm","min_cap_mm","strip_mm","tight_strip_mm"],"properties":{
+                "cap_mm":{"type":"number","minimum":2,"maximum":5000},"min_cap_mm":{"type":"number","minimum":2,"maximum":5000},
+                "strip_mm":{"type":"number","minimum":1,"maximum":5000},"tight_strip_mm":{"type":"number","minimum":1,"maximum":5000}}});
         json_schema!({"oneOf":[{"type":"string","enum":ids},{
         "type":"object","additionalProperties":false,
         "required":["id","version","name","edition","number","length_decimals","angle_decimals","tolerance_decimals","repeat"],
@@ -227,7 +231,8 @@ impl JsonSchema for ProfileParam {
                 "marker":{"enum":["point","comma"]},"groups":{"type":"boolean"},"leading_zero":{"type":"boolean"},
                 "trailing_zeros":{"type":"boolean"},"ties":{"enum":["half_even","half_away_from_zero"]}}},
             "length_decimals":decimals,"angle_decimals":decimals,"tolerance_decimals":decimals,
-            "repeat":{"enum":["times","x"]},"general_tolerance":general,"trailing_zeros_outside_mm":{"type":"boolean"}
+            "repeat":{"enum":["times","x"]},"general_tolerance":general,"trailing_zeros_outside_mm":{"type":"boolean"},
+            "border_zones":border_zones
         }}]})
     }
 }

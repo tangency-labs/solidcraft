@@ -118,6 +118,70 @@ Modules change the model only through `cx.run(id, params)`. Command *state* (`ch
 ### D7. Canvas is the only escape hatch, and it is fenced
 Inherently drawn things (horizontal timeline strip, motion plot, material spheres, navigator/compass, preference figures, hole/weld figures, sketch dimension boxes in model space) become `Canvas { kind, data, fallback }`: a closed `CanvasKind` with typed serde data, a mandatory semantic `fallback` node (the timeline strip falls back to a `Collection`), and `canvas-kinds.txt` that grows only by amendment. The ~40 single-tool `Accessory` variants are collapsed into `Value` types, `Group`s and a few canvas kinds.
 
+#### Viewport controls and dimensions
+
+The [viewport inventory](viewport-controls.json) records the existing paths for
+[85 interactions](https://github.com/tangency-labs/solidcraft/issues/33761).
+Run `cargo xtask viewport-controls` to check the case numbers and command IDs
+against the current registry. The report groups cases by route, calls out known
+gaps and lists commands outside the sample. Those commands include operations
+without a viewport interaction. A reference to a command does not establish
+coverage of every input, mode or device.
+
+Each row names the mode, input, current owner and handler, candidate operation
+or exclusion, preview and fallback. Source paths start in `crates/ui-egui/src`
+unless they begin with `crates/`. An empty command list denotes shared behavior.
+`test` points to existing evidence or the area to extend. `acceptance` records
+what a migration must demonstrate. Treat the case and handler pairs as the frozen
+legacy baseline. The existing `ui-modules` gate rejects additions to that list.
+When converting a mode, remove its old handler in the same change.
+Do not grant new tools a legacy exception. Keep ordinary selection, inspection,
+navigation, freehand input and passive feedback with their existing owners.
+
+**Ownership.** The active ToolPanel describes each writable field once. The D17
+adapter keeps the same draft and field identities through folds and reflow.
+The viewport indexes descriptions even for hidden cards. A selection measurement
+belongs to ViewportOverlay only when the tool has no matching binding. Deduplicate
+by semantic owner and binding key. Presenters share one accessible target and
+one edit lock for overlapping write sets.
+
+**Schema.** The 18 node kinds include Canvas. Its eleventh kind is
+`CanvasKind::ManipulationSet` with closed operations referencing canonical
+fields. See [the canvas inventory](../../crates/ui-intent/canvas-kinds.txt). Version 1
+supports Span (one length), Turn (one angle), and Translate (two independent
+lengths). Each operation names its evaluated datum and frame. The module
+resolves the reference and checks feasibility. Fallback fields carry the value,
+revision, availability and commit policy. Bindings declare millimetres or
+radians, limits and write authority. Linked and result fields remain disabled.
+A linked chain ends at an independent driver. A field has at most one spatial
+writer in this version. Keep formulas outside that write set.
+
+**Compatibility.** Validate the snapshot before projecting it. The wire host
+calls `Node::for_manipulation_version` before serialization with the negotiated
+version, or `None` if absent. An unsupported canvas becomes an unlabelled
+section around its fallback. The section keeps the canvas ID and hints so the
+module root, reveal and pulse targets and split defaults remain addressable.
+The fallback and its fields retain their own IDs. Version 1 requires directly contained,
+labelled Value nodes. Use `manipulation_schema()` for the canvas data schema
+and `ManipulationSet::decode` for field and operation integrity checks.
+Report fallback-only support separately from direct interaction.
+
+**Editing.** Queue exact input on the original node. Direct input uses D2 phases
+with a typed Begin inside Live, absolute updates, a final value on Commit and
+a capture ID on Cancel. Preserve Begin and terminal events in queue order.
+Coalesce only intermediate updates to the same capture. Resolve targets from
+the operation on the receiver.
+Reject stale epochs, revisions and captures. The same validator handles both
+routes. Discard superseded previews. For tool drafts, Cancel restores the starting
+draft and only Apply records document history. Direct document edits retain
+their existing command and undo boundary. Verify live contact behavior
+separately from scratch previews (case 45).
+
+The [panel adapter](https://github.com/tangency-labs/solidcraft/pull/31874)
+must preserve the same field IDs. Connect capability negotiation and projection
+to each wire host before exposing a production tool. Keep new operation and
+intent variants subject to D8.
+
 ### D8. Vocabulary governance
 Node kinds, value types, hints, roles, presenter variants and canvas kinds change only by amending this document in the same PR (label `vocabulary`, owner review). The counts are stated here (18 node kinds; their purpose sub-enums count as vocabulary too) so drift is visible.
 

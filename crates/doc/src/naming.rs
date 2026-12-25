@@ -205,6 +205,10 @@ impl NameCell {
     pub(crate) fn saved_at(&mut self, depth: usize) {
         self.saved_depth = Some(depth);
     }
+    /// What the body's faces came from, where the feature that made it said so.
+    pub(crate) fn lineage(&self) -> Option<&Arc<Lineage>> {
+        self.lineage.as_ref()
+    }
     /// Identity of the names: clones of a cell share them.
     pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.names) as usize
@@ -467,6 +471,20 @@ pub fn face_names(b: &ModelBody) -> Arc<Vec<String>> {
     names(b).faces.clone()
 }
 
+/// Names of a body's faces when they are already worked out, else `None`. It computes nothing, so
+/// the pointer passing over a face can ask without walking the history of a body nobody has
+/// named yet (that takes seconds on a large assembly opened just now). A moved copy has its
+/// source's names.
+pub fn face_names_ready(b: &ModelBody) -> Option<Arc<Vec<String>>> {
+    let mut at = b;
+    loop {
+        if let Some(known) = at.names.names.get() {
+            return Some(known.faces.clone());
+        }
+        at = at.names.copy_of.as_deref()?;
+    }
+}
+
 /// Whether face `index`'s name follows exact history (`false`: worked out from geometry, which an
 /// upstream edit can fool).
 pub fn face_name_exact(b: &ModelBody, index: usize) -> bool {
@@ -562,6 +580,45 @@ pub(crate) fn blend_sides(name: &str) -> Option<(&str, &str)> {
     edge_sides(edge)
 }
 
+/// Which of a blend's picked edges, saved as `edge_names`, the round at `point` on body `b` was
+/// made from: the one whose two faces the round runs into tangentially. `None` when no edge or
+/// more than one is. The round's own name cannot tell: rounds that meet are named after one edge.
+pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Option<usize> {
+    if b.body.is_mesh() || !point.is_finite() {
+        return None;
+    }
+    let face = b.body.face_at(point, (b.body.size() * 1e-3).max(1e-3))?;
+    let names = face_names(b);
+    // A face as the pick named it, whatever later split or copied it.
+    let plain = |n: &str| strip_piece(&crate::piece_names::strip_qualifiers(split_instance(n).0)).to_string();
+    let topology = b.body.topology();
+    // Whether the face and `other` share a tangent plane half way along `edge`.
+    let tangent = |edge: usize, other: usize| {
+        let Some(curve) = b.body.edge_curve(edge) else { return false };
+        let [t0, t1] = curve.interval();
+        let Some(at) = curve.point(0.5 * (t0 + t1)) else { return false };
+        let normal = |f: usize| b.body.face_normal_at(f, at).ok().flatten();
+        // Parallel within about half a degree.
+        matches!((normal(face), normal(other)), (Some(m), Some(n)) if m.dot(n).abs() > 0.999_96)
+    };
+    let beside: Vec<String> = topology
+        .face_edge_loops(face)?
+        .into_iter()
+        .flatten()
+        .map(|(e, _)| e as usize)
+        .flat_map(|e| topology.edge_faces(e).into_iter().map(move |f| (e, f)))
+        .filter(|(e, f)| *f != face && tangent(*e, *f))
+        .filter_map(|(_, f)| names.get(f))
+        .map(|n| plain(n))
+        .collect();
+    let mut found = edge_names
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| edge_sides(edge).is_some_and(|(c, d)| beside.contains(&plain(c)) && beside.contains(&plain(d))));
+    let (i, _) = found.next()?;
+    found.next().is_none().then_some(i)
+}
+
 /// The blend face a name names, whole again since: the blend of the edge's sides without their
 /// qualifiers (`F3:blend(side|start)` for `F3:blend(side#[start]|start)`), in the name's own form.
 pub(crate) fn blend_stem(name: &str) -> Option<String> {
@@ -571,6 +628,37 @@ pub(crate) fn blend_stem(name: &str) -> Option<String> {
     let (at, _) = blend_mark(name)?;
     let prefix = name.get(..at)?;
     if name.get(at..)?.starts_with(":blend(") { Some(format!("{prefix}:blend({sides})")) } else { Some(format!("{prefix}:blend:{sides}")) }
+}
+
+/// A shell's inner wall's name split at the face the wall offsets: the text up to that face
+/// (`F4:inner(`) and the face (`F1:side#[F1:top]` for `F4:inner(F1:side#[F1:top])`). `None` for a
+/// name of another kind, in the older form, or with a suffix after the wall's own `)` (a piece or
+/// a copy of the wall).
+pub(crate) fn inner_offset(name: &str) -> Option<(&str, &str)> {
+    const MARK: &str = ":inner(";
+    let at = name.find(MARK)?;
+    // The role right before the mark is the shell that made the wall (`F4`).
+    let feature = name.get(..at)?;
+    if !feature.strip_prefix('F').is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let open = at + MARK.len();
+    let rest = name.get(open..)?;
+    let close = matching_close(rest)?;
+    if close + 1 != rest.len() {
+        return None;
+    }
+    Some((name.get(..open)?, rest.get(..close)?))
+}
+
+/// The inner wall over the whole face that a shell's inner wall over a piece of it offsets
+/// (`F4:inner(F1:side)` for `F4:inner(F1:side#[F1:top])`: an earlier feature split `F1:side`, and the
+/// shell offset one of its pieces). `None` for a wall over a whole face, and for a name
+/// [`inner_offset`] does not read.
+pub(crate) fn inner_stem(name: &str) -> Option<String> {
+    let (wall, offsets) = inner_offset(name)?;
+    let whole = strip_piece(offsets);
+    (whole.len() != offsets.len()).then(|| format!("{wall}{whole})"))
 }
 
 /// The edge a blend face's name holds, and where its mark is: inside its parentheses in today's
@@ -725,11 +813,11 @@ pub(crate) fn rigid_predecessor(b: &ModelBody) -> Option<&ModelBody> {
     use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin};
 
     let origin = b.names.origin.as_ref()?;
-    let bodies = match &origin.feature.kind {
-        FeatureKind::Move { bodies, copy: false, .. } | FeatureKind::Align { bodies, .. } => bodies,
+    let (bodies, body_features) = match &origin.feature.kind {
+        FeatureKind::Move { bodies, body_features, copy: false, .. } | FeatureKind::Align { bodies, body_features, .. } => (bodies, body_features),
         _ => return None,
     };
-    if !bodies.iter().any(|name| *name == b.name) {
+    if !bodies.iter().any(|name| *name == b.name) && !body_features.iter().any(|id| origin.before.feature_has_body(id.0, &b.name)) {
         return None;
     }
     let lineage = b.names.lineage.as_ref()?;
@@ -1042,7 +1130,10 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
     if matches!(o.feature.kind, FeatureKind::Combine { offset_edges: crate::OffsetEdges::Round, .. }) {
         let bounds = b.body.exact_bounds().ok();
         for (fi, name) in names.iter_mut().enumerate() {
-            let (Some(proposed), Some(surface)) = (name.as_ref(), solidcraft_kernel::face_surface(&b.body, fi)) else { continue };
+            // A lemon (a turned barrel's side, #34092) keeps its name, as before it was read as a torus.
+            let (Some(proposed), Some(surface)) = (name.as_ref(), solidcraft_kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon())) else {
+                continue;
+            };
             let inherited = inputs.iter().any(|(input, _, source_names)| {
                 source_names.iter().enumerate().any(|(source, source_name)| {
                     source_name == proposed
@@ -1238,14 +1329,31 @@ fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
 /// whatever order the kernel gives them in.
 pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
     let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
-    let key = |c: Vec3| {
-        if ext.x >= ext.y && ext.x >= ext.z {
-            (c.x, c.y, c.z)
-        } else if ext.y >= ext.z {
-            (c.y, c.z, c.x)
-        } else {
-            (c.z, c.x, c.y)
-        }
+    let axis = if ext.x >= ext.y && ext.x >= ext.z {
+        Axis::X
+    } else if ext.y >= ext.z {
+        Axis::Y
+    } else {
+        Axis::Z
+    };
+    along_axis(cs, axis)
+}
+
+/// The axis pieces are sorted along first (see [`along_spread`]).
+#[derive(Clone, Copy)]
+enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+/// The items of `cs` (index, centre) ordered along `axis`, then the next two.
+fn along_axis(cs: Vec<(usize, Vec3)>, axis: Axis) -> Vec<usize> {
+    let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
+    let key = |c: Vec3| match axis {
+        Axis::X => (c.x, c.y, c.z),
+        Axis::Y => (c.y, c.z, c.x),
+        Axis::Z => (c.z, c.x, c.y),
     };
     let mut order = cs;
     // Pieces lying almost level along the sort axis differ only in the last bits of their centre:
@@ -1267,10 +1375,43 @@ pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
     order.into_iter().map(|(j, _)| j).collect()
 }
 
-/// Each face's centre: the area-weighted centroid from the kernel.
+/// The edges the numbered edge name `name` (`…~k`) finds when its pieces are sorted along each
+/// axis in turn: the axis of their widest spread changes with a design's proportions (#37144),
+/// so the edge a saved number meant is one of these. Empty for a name without a number and for
+/// a mesh body.
+pub(crate) fn edges_numbered_along_any_axis(b: &ModelBody, name: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    if b.body.is_mesh() {
+        return out;
+    }
+    let Some((stem, number)) = name.rsplit_once('~') else { return out };
+    let Some(k) = number.parse::<usize>().ok().and_then(|k| k.checked_sub(1)) else { return out };
+    let names = edge_name_index(b);
+    let edges = b.body.edge_faces_and_points();
+    let pieces: Vec<(usize, Vec3)> = names
+        .names
+        .iter()
+        .zip(&edges)
+        .enumerate()
+        .filter(|(_, (n, _))| n.rsplit_once('~').is_some_and(|(s, _)| s == stem))
+        .map(|(i, (_, (_, ps)))| (i, ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)))
+        .collect();
+    for axis in [Axis::X, Axis::Y, Axis::Z] {
+        if let Some(&i) = along_axis(pieces.clone(), axis).get(k)
+            && !out.contains(&i)
+        {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Each face's centre on its mesh, which only orders the pieces of a face ([`along_spread`]). Saved
+/// designs hold the numbers these centres gave, and where two axes tie the last bits decide them, so
+/// they stay the mesh's: the exact centroids ([`solidcraft_kernel::Body::faces`]) would renumber the
+/// pieces and move a saved feature to another one (#34710).
 pub(crate) fn face_centres(b: &ModelBody) -> solidcraft_kernel::Result<Vec<Vec3>> {
-    let fs = b.body.faces(0.01)?;
-    Ok(fs.into_iter().map(|f| f.centroid).collect())
+    b.body.mesh_face_centres(0.01)
 }
 
 /// The name of a face new to `f` (a feature that went through `eval::naming_feature`).
@@ -1339,7 +1480,9 @@ fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usi
         FeatureKind::Sweep { .. } | FeatureKind::Loft { .. } => {
             let sk = match &f.kind {
                 FeatureKind::Sweep { sketch, .. } => Some(*sketch),
-                FeatureKind::Loft { sections, .. } => sections.first().map(|x| x.sketch),
+                // A first section on a flat 3D sketch loop is not in its sketch's plane: its faces
+                // are not found from that plane (#32026).
+                FeatureKind::Loft { sections, .. } => sections.first().filter(|x| x.loop_3d.is_empty()).map(|x| x.sketch),
                 _ => None,
             };
             let Some(ss) = sk.and_then(|k| before.sketch(k.0)) else { return format!("F{fid}:face:{fi}") };
@@ -1564,6 +1707,11 @@ pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u3
 /// Index in `b.body.record().vertices` of the vertex at `at`, within the body's pick reach.
 /// `None` for a mesh body, an orphan vertex with no incident faces, or a non-finite point.
 pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
+    vertex_near(b, at).map(|(i, _)| i)
+}
+
+/// [`vertex_index_at`] with how far that vertex is from `at`, for callers that rank bodies by it.
+pub fn vertex_near(b: &ModelBody, at: Vec3) -> Option<(usize, f64)> {
     if b.body.is_mesh() || !at.is_finite() {
         return None;
     }
@@ -1574,7 +1722,7 @@ pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
         .filter_map(|i| Some((b.body.vertex_point(i)?.dist(at), i)))
         .filter(|(d, _)| d.is_finite() && *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, i)| i)
+        .map(|(d, i)| (i, d))
 }
 
 /// Names of the faces holding each point within modelling tolerance (any body; empty when none

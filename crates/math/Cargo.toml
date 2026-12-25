@@ -25,13 +25,14 @@ serde = { workspace = true, features = ["alloc"] }
 # above them, solidcore-kernel included, were compiled a second time in the same target directory.
 # The app and the CLI build exactly what they did before. Math has no build script, so nothing is
 # compiled for the build dependencies; they only line up the features.
-either = { version = "1", default-features = false, features = ["use_std"] }
-memchr = { version = "2" }
-num-traits = { version = "0.2", features = ["i128", "libm"] }
-smallvec = { version = "1", features = ["const_generics", "const_new", "serde", "union", "write"] }
+either = { workspace = true, default-features = false, features = ["use_std"] }
+memchr = { workspace = true }
+num-traits = { workspace = true, features = ["i128", "libm"] }
+smallvec = { workspace = true, features = ["const_generics", "const_new", "serde", "union", "write"] }
 
 [build-dependencies]
-# The app's build scripts get serde without `rc` (that is the window's, on the target side).
+# The app's build scripts get serde without `rc` (that is the window's, on the target side), so
+# this one stays off `workspace = true`: the workspace entry turns `rc` on.
 serde = { version = "1", features = ["alloc", "derive"] }
-syn2 = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-syn3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit-mut"] }
+syn2 = { workspace = true, features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn3 = { workspace = true, features = ["extra-traits", "fold", "full", "visit-mut"] }

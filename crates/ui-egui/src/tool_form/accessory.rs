@@ -95,8 +95,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return kit::row(ui, label, |ui| if expression { kit::focused_field(ui, text) } else { kit::focused_text_field(ui, text, "") });
         }
         Accessory::GeometryPick(pick, outcome) => super::geometry_pick::show(ui, id, pick, outcome),
-        Accessory::Readouts { namespace, wrapped, rows, chosen, hovered } => {
-            super::readouts::show(ui, id, namespace, wrapped, &rows, chosen, hovered)
+        Accessory::Readouts { namespace, secondary_label, wrapped, rows, chosen, hovered } => {
+            super::readouts::show(ui, id, namespace, secondary_label, wrapped, &rows, chosen, hovered)
         }
         Accessory::ValidatedExpression { label, value, placeholder, warning, focused } => {
             let (entered, response) = kit::checked_row(ui, label, value, placeholder, warning);
@@ -221,6 +221,19 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             *activated = response.clicked();
             *control_rect = Some(response.rect);
         }
+        Accessory::ColorWheelToggle { label, caption, rgb, automatic, activated } => {
+            let size = egui::Vec2::splat(solidcraft_theme::Tokens::get().control_height);
+
+            kit::row(ui, label, |ui| {
+                ui.add_enabled_ui(!*automatic, |ui| {
+                    let response = kit::color_wheel_field(ui, size, rgb, solidcraft_ui_text::tr_by_id("sketch.brush_3d.custom_color"));
+                    crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+                    *activated = response.clicked();
+                });
+
+                kit::checkbox(ui, caption, automatic);
+            });
+        }
         Accessory::Paint { rgb, alpha, label, caption } => {
             kit::row(ui, label, |ui| {
                 if let Some(alpha) = alpha {
@@ -234,16 +247,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::Swatches { items, chosen, dragged } => {
             use kit::BackingTooltipExt as _;
             kit::swatch_grid(ui, &items, |ui, item| {
-                let [r, g, b, a] = item.rgba;
                 ui.add_enabled_ui(item.enabled, |ui| {
-                    let response = kit::color_swatch(
-                        ui,
-                        ui.make_persistent_id(&item.key),
-                        egui::Color32::from_rgba_unmultiplied(r, g, b, a),
-                        item.selected,
-                        &item.tip,
-                        item.key.clone(),
-                    );
+                    let response =
+                        kit::color_swatch(ui, ui.make_persistent_id(&item.key), swatch_colour(item.rgba), item.selected, &item.tip, item.key.clone());
                     if let Some(target) = &item.target {
                         crate::scenario::publish_target(target, response.rect);
                     }
@@ -258,10 +264,27 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 .backing_on_hover_text(&item.tip);
             });
         }
+        Accessory::ColourGrid { items, chosen, own, own_selected, own_tip } => {
+            kit::centred_swatch_grid(ui, items.len() + 1, |ui, place| {
+                let Some(item) = items.get(place) else {
+                    kit::color_field_swatch(ui, own, own_selected, own_tip);
+                    return;
+                };
+                let response =
+                    kit::color_swatch(ui, ui.make_persistent_id(&item.key), swatch_colour(item.rgba), item.selected, &item.tip, item.key.clone());
+                if let Some(target) = &item.target {
+                    crate::scenario::publish_target(target, response.rect);
+                }
+                if response.clicked() {
+                    *chosen = Some(item.key.clone());
+                }
+            });
+        }
         Accessory::Checked { label, value, hint, flagged } => return kit::checked_expr_row(ui, label, value, hint, flagged),
         Accessory::WeldSize(section) => super::weld::size(ui, section),
         Accessory::WeldTexture { label, pattern, note } => super::weld::texture_row(ui, label, pattern, note),
         Accessory::SpotLooks { labels, selected } => super::weld::spot_looks(ui, labels, selected),
+        Accessory::WeldReferenceLine { dashed_below } => super::weld::reference_line(ui, dashed_below),
         Accessory::GroupHeading(label) => {
             kit::section_heading(ui, label);
         }
@@ -337,4 +360,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         }
     }
     false
+}
+
+/// A swatch's colour: the design's or the library's own RGBA, drawn as it is.
+fn swatch_colour([r, g, b, a]: [u8; 4]) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(r, g, b, a)
 }
