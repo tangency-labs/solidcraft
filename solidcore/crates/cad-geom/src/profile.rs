@@ -1706,6 +1706,135 @@ pub enum TextCorner {
     Flat,
 }
 
+/// Where a text cubic's bounding box is largest, of all the ways its plane can lie in space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidestPlacement {
+    /// The box's diagonal there, never less than it is, and a thousandth for the directions the
+    /// search leaves out between its steps. It says how much of a curve to cut; whether the cut
+    /// letter is sound is the kernel's check to say.
+    pub diagonal: f64,
+    /// The direction of the cubic's x axis there, a unit vector.
+    pub x: cad_values::Vec3,
+    /// The direction of its y axis, square to `x`.
+    pub y: cad_values::Vec3,
+}
+
+/// The images of the x and y axes under a turn by `turn` about z, then by `tilt` about x, then by
+/// `about` about z again.
+fn text_plane_axes([turn, tilt, about]: [f64; 3]) -> (cad_values::Vec3, cad_values::Vec3) {
+    let (turn_sin, turn_cos) = det::sin_cos(turn);
+    let (tilt_sin, tilt_cos) = det::sin_cos(tilt);
+    let (about_sin, about_cos) = det::sin_cos(about);
+    let place = |u: f64, v: f64| {
+        let flat = tilt_cos * v;
+        cad_values::Vec3::new(
+            about_cos * u - about_sin * flat,
+            about_sin * u + about_cos * flat,
+            tilt_sin * v,
+        )
+    };
+    (place(turn_cos, turn_sin), place(-turn_sin, turn_cos))
+}
+
+/// The squared diagonal of the box round `samples` in the plane with the axes `x` and `y`.
+fn text_box_diagonal2(samples: &[Vec2], (x, y): (cad_values::Vec3, cad_values::Vec3)) -> f64 {
+    let width = |along_x: f64, along_y: f64| {
+        let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in samples {
+            let at = p.x * along_x + p.y * along_y;
+            least = least.min(at);
+            most = most.max(at);
+        }
+        let width = most - least;
+        width * width
+    };
+    width(x.x, y.x) + width(x.y, y.y) + width(x.z, y.z)
+}
+
+/// Where the box of the cubic `points` is largest, for a cubic that may turn too tightly for the
+/// kernel there; `None` for one that turns widely enough wherever it lies.
+///
+/// The kernel's smallest radius is a share of the diagonal of the curve's box along the world's
+/// axes. That box changes when the text is turned, or its sketch plane leans, and the curve's own
+/// radius does not, so a letter it takes in one direction can be refused in another.
+pub fn cubic_widest_placement(points: [Vec2; 4]) -> Option<WidestPlacement> {
+    use crate::interval::Interval as I;
+    if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    let original = points.map(TextHullPoint::point);
+    // The width along an axis is at most the curve's diameter times the length of the axis's
+    // shadow on the plane, and the squares of the three shadows add up to 2. So no box has a
+    // diagonal above the root of 2 times that of any box the curve fits in.
+    let hull = text_hull_box(original);
+    let width = |i: I| I::point(i.hi).sub(I::point(i.lo)).square();
+    let most = width(hull.0).add(width(hull.1)).scale(2.0);
+    if !most.is_finite() || most.lo <= 0.0 {
+        return None;
+    }
+    let threshold = most.scale(1e-8);
+    if text_tight_ranges(original, threshold).is_some_and(|ranges| ranges.is_empty()) {
+        return None;
+    }
+    let [origin, ..] = points;
+    let [p0, p1, p2, p3] = points.map(|p| p - origin);
+    let samples: Vec<Vec2> = (0..=64_u8)
+        .map(|i| {
+            let t = f64::from(i) / 64.0;
+            let s = 1.0 - t;
+            p0 * (s * s * s) + p1 * (3.0 * s * s * t) + p2 * (3.0 * s * t * t) + p3 * (t * t * t)
+        })
+        .collect();
+    // Every 15 degrees, then downhill from the best in halved steps.
+    let mut step = TAU / 24.0;
+    let mut best = [0.0; 3];
+    let mut largest = text_box_diagonal2(&samples, text_plane_axes(best));
+    for turn in 0..12_u8 {
+        for tilt in 0..=6_u8 {
+            for about in 0..6_u8 {
+                let angles = [turn, tilt, about].map(|n| f64::from(n) * step);
+                let size = text_box_diagonal2(&samples, text_plane_axes(angles));
+                if size > largest {
+                    (largest, best) = (size, angles);
+                }
+            }
+        }
+    }
+    for _ in 0..10 {
+        step *= 0.5;
+        // Each step is taken at most a few times: the next one is half as long.
+        for _ in 0..4 {
+            let [turn, tilt, about] = best;
+            let before = largest;
+            for angles in [
+                [turn + step, tilt, about],
+                [turn - step, tilt, about],
+                [turn, tilt + step, about],
+                [turn, tilt - step, about],
+                [turn, tilt, about + step],
+                [turn, tilt, about - step],
+            ] {
+                let size = text_box_diagonal2(&samples, text_plane_axes(angles));
+                if size > largest {
+                    (largest, best) = (size, angles);
+                }
+            }
+            if largest <= before {
+                break;
+            }
+        }
+    }
+    let (x, y) = text_plane_axes(best);
+    // Between two samples the curve leaves their chord by at most an eighth of the step squared
+    // times its second derivative, which is at most 6 times the larger second difference of its
+    // control points. A box can be wider by that at both sides, along each axis times the length
+    // of the axis's shadow, and those shadows' squares add up to 2.
+    let bend = (p2 - p1 * 2.0 + p0).len().max((p3 - p2 * 2.0 + p1).len());
+    let past = 6.0 * bend / (8.0 * 64.0 * 64.0);
+    let diagonal = (det::sqrt(largest) + 2.0 * std::f64::consts::SQRT_2 * past) * 1.001;
+    (diagonal.is_finite() && diagonal > 0.0).then_some(WidestPlacement { diagonal, x, y })
+}
+
 /// Replace certified enclosures of sub-minimum-radius portions of a text cubic
 /// by sharp corners. `tolerance` is the caller's text height / 500, in model units.
 /// Points within `join` of each other are one point to the caller: every piece made here has its
@@ -1723,21 +1852,32 @@ pub fn cubic_cleanup_corners(
     others: &[Vec<Seg2>],
     corner: TextCorner,
 ) -> Option<Vec<Seg2>> {
+    let threshold = text_radius_threshold(points.map(TextHullPoint::point));
+    text_cleanup_corners(points, threshold, tolerance, join, others, corner)
+}
+
+/// [`cubic_cleanup_corners`] with the kernel's smallest radius for a box of the given `diagonal`
+/// in place of the cubic's own, as [`cubic_widest_placement`] finds it.
+pub fn cubic_cleanup_corners_for_diagonal(
+    points: [Vec2; 4],
+    diagonal: f64,
+    tolerance: f64,
+    join: f64,
+    others: &[Vec<Seg2>],
+    corner: TextCorner,
+) -> Option<Vec<Seg2>> {
     use crate::interval::Interval as I;
-    if !tolerance.is_finite()
-        || tolerance <= 0.0
-        || !join.is_finite()
-        || join < 0.0
-        || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
-    {
-        return None;
-    }
-    let [first_point, _, _, last_point] = points;
-    let original = points.map(TextHullPoint::point);
-    let threshold = text_radius_threshold(original).square();
-    if !threshold.is_finite() || threshold.lo <= 0.0 {
-        return None;
-    }
+    let threshold = I::point(diagonal).div(I::point(10_000.0));
+    text_cleanup_corners(points, threshold, tolerance, join, others, corner)
+}
+
+/// The stretches of the cubic, by parameter, that turn within the root of `threshold`: each with
+/// whether some of it is proved to. `None` when the work ran out.
+fn text_tight_ranges(
+    original: [TextHullPoint; 4],
+    threshold: crate::interval::Interval,
+) -> Option<Vec<(f64, f64, bool)>> {
+    use crate::interval::Interval as I;
     let mut stack = vec![(0.0, 1.0, 0_u8)];
     let mut ranges: Vec<(f64, f64, bool)> = Vec::new();
     let mut visits = 0;
@@ -1769,6 +1909,34 @@ pub fn cubic_cleanup_corners(
             stack.push((lo, mid, depth + 1));
         }
     }
+    Some(ranges)
+}
+
+/// The work of [`cubic_cleanup_corners`], for the smallest radius `threshold`.
+fn text_cleanup_corners(
+    points: [Vec2; 4],
+    threshold: crate::interval::Interval,
+    tolerance: f64,
+    join: f64,
+    others: &[Vec<Seg2>],
+    corner: TextCorner,
+) -> Option<Vec<Seg2>> {
+    use crate::interval::Interval as I;
+    if !tolerance.is_finite()
+        || tolerance <= 0.0
+        || !join.is_finite()
+        || join < 0.0
+        || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
+    {
+        return None;
+    }
+    let [first_point, _, _, last_point] = points;
+    let original = points.map(TextHullPoint::point);
+    let threshold = threshold.square();
+    if !threshold.is_finite() || threshold.lo <= 0.0 {
+        return None;
+    }
+    let ranges = text_tight_ranges(original, threshold)?;
     if ranges.is_empty() || ranges.iter().any(|r| !r.2) {
         return None;
     }
@@ -1992,6 +2160,59 @@ pub fn boundary_area_and_probes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Our own arch, 720 units high: its curve is tightest at its top, where v = (24, 0) and
+    /// a = (0, -5760), so the radius is 0.1. Upright its box is 600 by 720, a diagonal of 937.23,
+    /// and the smallest radius allowed is 0.0937: the curve stays. Turned 45 degrees the box is
+    /// 1020 across and the radius is too small.
+    #[test]
+    fn a_text_curve_is_measured_where_its_box_is_largest() {
+        let arch = [
+            Vec2::ZERO,
+            Vec2::new(584.0, 960.0),
+            Vec2::new(16.0, 960.0),
+            Vec2::new(600.0, 0.0),
+        ];
+        let widest = cubic_widest_placement(arch).unwrap();
+        assert!((1020.0..1030.0).contains(&widest.diagonal), "{widest:?}");
+        assert!((widest.x.dot(widest.x) - 1.0).abs() < 1e-12, "{widest:?}");
+        assert!((widest.y.dot(widest.y) - 1.0).abs() < 1e-12, "{widest:?}");
+        assert!(widest.x.dot(widest.y).abs() < 1e-12, "{widest:?}");
+        for kind in [TextCorner::Pointed, TextCorner::Flat] {
+            assert_eq!(cubic_cleanup_corners(arch, 1.44, 0.01, &[], kind), None);
+            let cut =
+                cubic_cleanup_corners_for_diagonal(arch, widest.diagonal, 1.44, 0.01, &[], kind)
+                    .unwrap();
+            assert_eq!(cut.first().unwrap().start(), arch[0]);
+            assert_eq!(cut.last().unwrap().end(), arch[3]);
+        }
+        // The answer is the same however the letter is turned.
+        for degrees in [15.0_f64, 45.0, 90.0, 200.0] {
+            let (sin, cos) = det::sin_cos(degrees.to_radians());
+            let turned = arch.map(|p| Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos));
+            let again = cubic_widest_placement(turned).unwrap();
+            assert!(
+                (again.diagonal - widest.diagonal).abs() < 1e-3 * widest.diagonal,
+                "{degrees}: {again:?}"
+            );
+        }
+        // A curve that runs out and back along a line turns at t = 0.2109 and 0.7891, between the
+        // samples. x = 8181 t - 24576 t^2 + 16384 t^3 is 1582.90625 apart there.
+        let back = [0.0, 2727.0, -2738.0, -11.0].map(|x| Vec2::new(x, 0.0));
+        let widest = cubic_widest_placement(back).unwrap();
+        assert!(
+            (1582.90625..1590.0).contains(&widest.diagonal),
+            "{widest:?}"
+        );
+        // A quarter of a circle, near enough, turns nowhere near that tightly.
+        let round = [
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 0.55),
+            Vec2::new(0.55, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        assert_eq!(cubic_widest_placement(round), None);
+    }
 
     #[test]
     fn text_curvature_corners_have_a_certified_height_bound() {
