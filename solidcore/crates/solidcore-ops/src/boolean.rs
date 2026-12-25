@@ -48,7 +48,7 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points_with_tolerances, Located};
+use crate::measure::{locate_points_with_tolerances, points_meet, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, Order, PointLocation, Result};
 
@@ -864,9 +864,8 @@ impl Witnesses {
         // a result that cannot be read is no evidence
         let mut kept = vertices(k, result).ok()?;
         kept.truncate(MAX_OUTSIDE_KEPT);
-        let near = |p: &[f64; 3], q: &[f64; 3]| {
-            solidcore::Vec3::from(*p).distance(solidcore::Vec3::from(*q)) <= 1e-6
-        };
+        // a corner that the merge moved further than this is not looked at
+        let near = |p: &[f64; 3], q: &[f64; 3]| points_meet(*p, *q, 1e-6).unwrap_or(false);
         for check in &self.0 {
             let own: Vec<_> = kept
                 .iter()
