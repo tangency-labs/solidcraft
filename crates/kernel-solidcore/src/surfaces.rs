@@ -3631,17 +3631,6 @@ fn lofted_sheet(
 /// The sheet a planar loft's skin `r` makes, each face named by the section curves `sources` says
 /// it is skinned from, and faced as [`lofted_sheet`] faces it.
 fn named_sheet(r: Brep, sources: Option<Vec<Vec<usize>>>, matched: &[crate::loft_rails::Section], all_closed: bool, faced: bool) -> Result<Body> {
-    // A curve whose strip has no area made no wall (#32998), so it says nothing of which way the
-    // walls face: what lies at its middle is the edge of another one.
-    let first = matched.first().map(|first| {
-        let mut first = first.clone();
-        if let Some(faces) = &sources {
-            let n = first.curves.len();
-            let walled: BTreeSet<usize> = faces.iter().flatten().filter_map(|c| c.checked_rem(n)).collect();
-            first.curves = first.curves.into_iter().enumerate().filter(|(k, _)| walled.contains(k)).map(|(_, c)| c).collect();
-        }
-        first
-    });
     let h = match sources {
         // each face named by the curves of every section in the columns of its curves (curve k
         // of a section of n is any s n + k)
@@ -3659,8 +3648,8 @@ fn named_sheet(r: Brep, sources: Option<Vec<Vec<usize>>>, matched: &[crate::loft
         None => vec![record::generated(Vec::new()); r.faces.len()],
     };
     let sheet = sheet_of(vec![(r, h)], false, &[])?;
-    match first {
-        Some(first) if faced => faced_at_section(sheet, &first, all_closed),
+    match matched.first() {
+        Some(first) if faced => faced_at_section(sheet, first, all_closed),
         _ => Ok(sheet),
     }
 }
