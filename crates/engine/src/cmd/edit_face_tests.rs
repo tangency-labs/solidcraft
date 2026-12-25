@@ -173,8 +173,8 @@ fn a_ruled_strip_that_would_cross_itself_keeps_a_smoother_far_edge() {
     run(&mut s, "surface.extrude", json!({"sketch": "K", "curves": ["s1"], "distance": 20, "body_name": "Shoe"}));
     run(&mut s, "surface.ruled", json!({"body": "Shoe", "edges": [[0, -12, 20]], "distance": 6, "flip": true, "body_name": "Lip"}));
     let st = s.world_state().unwrap();
-    let lip = &st.body("Lip").unwrap().body;
-    assert_eq!((lip.face_count(), lip.crossed_face_loops().unwrap()), (1, 0));
+    let lip = st.body("Lip").unwrap();
+    assert_eq!((lip.body.face_count(), lip.body.crossed_face_loops().unwrap()), (1, 0));
     let area = lip.measure().unwrap().area;
     assert!((area - 489.780).abs() < 1e-2, "{area} mm²");
 }
