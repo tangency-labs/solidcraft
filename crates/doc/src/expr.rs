@@ -709,7 +709,7 @@ fn leading_decimal_comma(cs: &[(usize, char)], i: usize, in_call: bool, prev: Op
         && cs.get(i).is_some_and(|(_, c)| *c == ',')
         && cs.get(i + 1).is_some_and(|(_, c)| c.is_ascii_digit())
         && operand_expected(prev)
-        && !matches!(prev, Some((Tok::Op(','), _, _)))
+        && !matches!(prev, Some((Tok::Op(',' | '%'), _, _)))
 }
 
 /// Whether a value comes after the token `prev`: at the start, and after an operator, an opening
@@ -717,7 +717,7 @@ fn leading_decimal_comma(cs: &[(usize, char)], i: usize, in_call: bool, prev: Op
 fn operand_expected(prev: Option<&(Tok, usize, usize)>) -> bool {
     match prev {
         None => true,
-        Some((Tok::Op(op), _, _)) => "(,+-*/^".contains(*op),
+        Some((Tok::Op(op), _, _)) => "(,+-*/^%".contains(*op),
         Some(_) => false,
     }
 }
@@ -2264,6 +2264,7 @@ mod tests {
         assert_eq!(ev("-,5", Kind::Unitless).unwrap(), -0.5);
         assert_eq!(ev("2*,5", Kind::Unitless).unwrap(), 1.0);
         assert_eq!(ev("width - ,25", Kind::Length).unwrap(), 39.75);
+        assert!(ev("7 % ,5", Kind::Unitless).is_err(), "after `%` a comma keeps its meaning");
         // Function arguments are still separated by commas.
         assert_eq!(ev("max(1,5)", Kind::Unitless).unwrap(), 5.0);
         assert_eq!(ev("max(,5; 2)", Kind::Unitless).ok(), None, "inside parentheses a comma is a separator");
@@ -2484,7 +2485,12 @@ mod tests {
                 let text = text.replace('~', &dash.to_string());
                 assert_eq!(ev(&text, Kind::Length).unwrap(), mm, "{text}");
             }
-            for text in ["10~20 mm", "10 mm ~ 20 mm", "width~5 mm", "(10 mm)~5 mm", "50%~5"] {
+            // `%` is modulo, an operator like the others, in its full-width form too.
+            for text in ["7 % ~4", "7%~4", "7％~4"] {
+                let text = text.replace('~', &dash.to_string());
+                assert_eq!(ev(&text, Kind::Unitless).unwrap(), ev("7 % -4", Kind::Unitless).unwrap(), "{text}");
+            }
+            for text in ["10~20 mm", "10 mm ~ 20 mm", "width~5 mm", "(10 mm)~5 mm"] {
                 let text = text.replace('~', &dash.to_string());
                 let err = ev(&text, Kind::Length).unwrap_err().to_string();
                 assert!(err.contains(&format!("unexpected `{dash}`")), "{text}: {err}");
