@@ -2258,6 +2258,23 @@ fn a_ball_written_as_a_turned_half_circle_with_two_cuts_at_a_right_angle_imports
     }
 }
 
+/// #38773: `ball_hole_by_the_pole_with_its_seam.step`, a ball of radius 10 less a hole of radius
+/// 2.652 tilted 15.3° from −z, whose rim passes about 0.03° from the sphere's south pole, and a hole
+/// of radius 2.862 along +z round the north pole, as SolidCraft 0.71.0 exports it: the sphere face
+/// with its seam. Its loops' turns round the axis are counted as written; counted from the proved
+/// sweep, which passes over seam edges, the face got no seam to the pole and the ball came in open,
+/// with no volume. It is the ball 0.71.0 built, 3958.933362 mm³ by its own measure, 5 faces.
+#[test]
+fn a_ball_with_a_hole_by_its_pole_written_with_its_seam_imports_whole() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/ball_hole_by_the_pole_with_its_seam.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && body.refused.is_none(), "{:?}", imp.warnings);
+    let m = measure(&body.body).unwrap();
+    assert_eq!(m.faces, 5, "{:?}", imp.warnings);
+    assert!(rel(m.volume, 3958.933361820011) < 1e-6, "volume {}", m.volume);
+}
+
 /// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
 /// the hole. A seam joins the hole's two rims into one loop, and which side of it the face is on
 /// was not found: the solid came in closed as the rest of the ball, 24,086 of 41,364 mm³ where the

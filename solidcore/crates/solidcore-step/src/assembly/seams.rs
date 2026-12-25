@@ -1290,9 +1290,13 @@ impl Assembly<'_> {
     /// Sampled, a loop that passes close by a pole can step across most of a turn between two of
     /// its points, and its turn is lost: the face was then taken for the outside of a patch, and
     /// the ball came in wrong (#38773). A loop within the tolerance of the axis (through a pole)
-    /// has no such proof, and is counted as [`Self::winding`] counts it.
+    /// has no such proof, and is counted as [`Self::winding`] counts it. So is a loop that runs an
+    /// edge both ways, the sphere's seam: [`Self::sweep`] passes over such an edge, so the loop's
+    /// count could change from what the face's seam was written for, and a ball written with its
+    /// seam and a hole close by a pole came in open.
     fn sphere_winding(&self, eval: &SurfaceEval, es: &[(u32, bool)], ax: &Axis, poles: &[Vec3]) -> R<[i64; 2]> {
-        match self.sweep(es, &Perpendicular::new(ax)) {
+        let seamed = es.iter().any(|&(e, forward)| es.contains(&(e, !forward)));
+        match (!seamed).then(|| self.sweep(es, &Perpendicular::new(ax))).flatten() {
             Some(swept) => Ok([swept.turns, 0]),
             None => self.winding(eval, es, [Some(TAU), None], poles),
         }
