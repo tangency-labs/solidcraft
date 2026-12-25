@@ -354,6 +354,11 @@ const OP_ANALYTICS_EXACT: &str = "offset::offset_geometry_creation::make_edges_o
 /// rail; a loop longer than this is no round of two supports and has none.
 const MAX_COLLAPSED_ROUND_SIDES: usize = 64;
 
+/// (not upstream, #40370) A stretch of a curve within the tolerance of an extended surface: the
+/// surface, its domain, the tolerance, and both ends of the stretch as the curve's parameter and
+/// the surface's.
+type Stretch<O> = (O, Extent2d, f64, [(f64, Point2); 2]);
+
 /// (not upstream, solidcraft#16983) An extended edge's trim interval on its curve, and
 /// whether its offset is inverted: the trim point of the base edge use's start vertex
 /// lies past the one of its end vertex, as the edge use runs. The two faces' offsets
@@ -7396,7 +7401,7 @@ impl OffsetGeometryCreation {
             let mut uncut: Vec<(O, Extent2d, f64)> = Vec::new();
             // (not upstream, #40370) the stretches of the curve within the tolerance of an
             // adjacent face's extended surface
-            let mut stretches: Vec<(O, Extent2d, f64, [(f64, Point2); 2])> = Vec::new();
+            let mut stretches: Vec<Stretch<O>> = Vec::new();
             for &off_adj_eu in &off_adj_eus {
                 let f = brep
                     .edgeuse_face(off_adj_eu)?
