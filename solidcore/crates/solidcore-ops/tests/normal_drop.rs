@@ -391,29 +391,12 @@ fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
     (square(0) + square(1) + square(2)).sqrt()
 }
 
-/// `made` with each curve once: one right on a seam comes from either side of it.
-fn once(made: &[(Curve, [f64; 2])]) -> Vec<&(Curve, [f64; 2])> {
-    let mut out: Vec<&(Curve, [f64; 2])> = Vec::new();
-    for one in made {
-        let ends = |(c, [a, b]): &(Curve, [f64; 2])| [at(c, *a), at(c, *b)];
-        let these = ends(one);
-        let same = |other: &&(Curve, [f64; 2])| {
-            let those = ends(other);
-            (0..2).all(|i| (0..3).all(|x| (those[i][x] - these[i][x]).abs() < 1e-9))
-        };
-        if !out.iter().any(same) {
-            out.push(one);
-        }
-    }
-    out
-}
-
 /// The length of the curves on their intervals, by chords; each point is asserted to be on the
 /// upright wall of radius `r` round the z axis, within the ten tolerances (of 5e-5) the drop takes a
 /// point as on a curve for, and is given to `look`.
 fn length_on_wall(made: &[(Curve, [f64; 2])], r: f64, mut look: impl FnMut([f64; 3])) -> f64 {
     let mut sum = 0.0;
-    for (c, [a, b]) in once(made) {
+    for (c, [a, b]) in made {
         let mut last: Option<[f64; 3]> = None;
         for i in 0..=2000 {
             let q = at(c, a + (b - a) * f64::from(i) / 2000.0);
@@ -566,7 +549,7 @@ fn a_line_through_the_middle_of_a_toruss_tube_drops_no_further_than_its_feet() {
                 }
             }
             let mut length = 0.0;
-            for (c, [a, b]) in once(&made) {
+            for (c, [a, b]) in &made {
                 let place = |i: i32| at(c, a + (b - a) * f64::from(i) / 4000.0);
                 for i in 1..=4000 {
                     let q = place(i);
@@ -580,5 +563,152 @@ fn a_line_through_the_middle_of_a_toruss_tube_drops_no_further_than_its_feet() {
                 "{major} {d:?}: {length} against {want}"
             );
         }
+    }
+}
+
+/// The way of the feet of the line from `start` to `end`, by chords ever shorter where they move
+/// fast; a jump of them, over less than 1e-8 of the line, is left out.
+fn way_of_feet(foot: impl Fn([f64; 3]) -> [f64; 3], start: [f64; 3], end: [f64; 3]) -> f64 {
+    let on = |t: f64| foot(std::array::from_fn(|x| start[x] + t * (end[x] - start[x])));
+    let mut way = 0.0;
+    let mut runs: Vec<(f64, f64)> = (0..400)
+        .map(|i| (f64::from(i) / 400.0, f64::from(i + 1) / 400.0))
+        .collect();
+    while let Some((a, b)) = runs.pop() {
+        let far = apart(on(a), on(b));
+        if far < 0.02 {
+            way += far;
+        } else if b - a > 1e-8 {
+            let m = 0.5 * (a + b);
+            runs.extend([(a, m), (m, b)]);
+        }
+    }
+    way
+}
+
+/// The length of the curves `line` drops to on the wall of `body`, each point on it within ten
+/// tolerances; `None` where it is refused.
+fn dropped_length(
+    body: &Body,
+    line: [[f64; 3]; 2],
+    foot: impl Fn([f64; 3]) -> [f64; 3],
+    tolerance: f64,
+) -> Option<f64> {
+    let (_, order) = body.to_record().unwrap();
+    let wall = face(body, &order, None);
+    let line = Curve::Line {
+        start: line[0],
+        end: line[1],
+    };
+    let DroppedPath::Whole(made) = drop_path(body, &order, wall, &[line], tolerance).unwrap()
+    else {
+        return None;
+    };
+    let mut length = 0.0;
+    for (c, [a, b]) in &made {
+        let place = |i: i32| at(c, a + (b - a) * f64::from(i) / 20000.0);
+        for i in 1..=20000 {
+            let q = place(i);
+            assert!(apart(q, foot(q)) < 10.0 * tolerance, "off the wall: {q:?}");
+            length += apart(q, place(i - 1));
+        }
+    }
+    Some(length)
+}
+
+/// Three lines that pass an axis by 7e-5 to 4e-4 mm. Their curves held every foot and lay on the
+/// wall, and still ran on round it and back by 1 to 3 mm. Each is as long as the way of its feet,
+/// or refused.
+#[test]
+fn a_line_that_all_but_meets_an_axis_drops_no_further_than_its_feet() {
+    let can = make_cylinder(
+        [-210.7935728505949, 43.293611135174785, 0.0],
+        65.64986347024869,
+        295.0,
+    )
+    .unwrap();
+    let on_can = |p: [f64; 3]| {
+        let (x, y) = (p[0] + 210.7935728505949, p[1] - 43.293611135174785);
+        let out = 65.64986347024869 / apart([x, y, 0.0], [0.0; 3]);
+        [
+            x * out - 210.7935728505949,
+            y * out + 43.293611135174785,
+            p[2],
+        ]
+    };
+    let line = [
+        [-142.63193097055878, 0.17715075111225714, 159.27882386151722],
+        [-243.9263357542174, 64.251401364414, 141.80081646380424],
+    ];
+    let way = way_of_feet(on_can, line[0], line[1]);
+    if let Some(length) = dropped_length(&can, line, on_can, 7e-5) {
+        assert!(
+            (length - way).abs() < 0.05,
+            "the wall: {length} against {way}"
+        );
+    }
+    for (center, major, minor, line) in [
+        (
+            [-279.14409925438366, 129.5440850969319, 225.91431727838346],
+            91.5443010874138,
+            26.493730399738446,
+            [
+                [-370.17999312816437, 116.64116352117223, 196.39740589281695],
+                [-369.22871932237666, 114.88780824046246, 246.72629656290334],
+            ],
+        ),
+        (
+            [-11.014118117203736, 0.0, 0.0],
+            19.90065782791553,
+            5.778772248510476,
+            [
+                [-36.344021668856186, 3.142313905209546, 3.8048241426127714],
+                [-29.076060490418612, 3.1226377782660233, -1.0663684322064226],
+            ],
+        ),
+    ] {
+        let ring = make_torus(center, major, minor).unwrap();
+        let on_ring = |p: [f64; 3]| {
+            let q = foot_on_torus(std::array::from_fn(|x| p[x] - center[x]), major, minor);
+            std::array::from_fn(|x| q[x] + center[x])
+        };
+        let way = way_of_feet(on_ring, line[0], line[1]);
+        if let Some(length) = dropped_length(&ring, line, on_ring, 1e-6 * major) {
+            assert!(
+                (length - way).abs() < 0.05,
+                "{major}: {length} against {way}"
+            );
+        }
+    }
+}
+
+/// A line many times longer than the wall is round: its feet go half round it between two of the
+/// places looked at along the line, which move further than they do. Through the axis they are 15 mm
+/// of upright line on two sides; beside it each curve is as long as the way of its feet, or refused.
+#[test]
+fn a_long_line_past_a_thin_cylinder_drops_no_further_than_its_feet() {
+    for r in [10.0, 1.0] {
+        let rod = make_cylinder([0.0; 3], r, 50.0).unwrap();
+        let on_rod = |p: [f64; 3]| {
+            let out = r / apart([p[0], p[1], 0.0], [0.0; 3]);
+            [p[0] * out, p[1] * out, p[2]]
+        };
+        let mut through = false;
+        for e in [0.0, 0.001, 0.01, 0.1, 1.0] {
+            let line = [[100.0, e, 35.0], [-100.0, e, 20.0]];
+            let way = if e == 0.0 {
+                15.0
+            } else {
+                way_of_feet(on_rod, line[0], line[1])
+            };
+            if let Some(length) = dropped_length(&rod, line, on_rod, 5e-5) {
+                assert!(
+                    (length - way).abs() < 0.02,
+                    "{r} {e}: {length} against {way}"
+                );
+                through |= e == 0.0;
+            }
+        }
+        assert!(through, "{r}: through the axis is refused");
     }
 }

@@ -10,7 +10,7 @@ use crate::curve::line::Line;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
-use crate::geom::vector3d::Point3;
+use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::query::face::p1::point_on_face;
 use crate::surface::surface::p4::NoObject;
@@ -36,6 +36,14 @@ const SHORT: f64 = 100.0;
 /// between are looked at too: beside a cylinder's axis they run round the wall while the curve
 /// hardly moves.
 const FAST: f64 = 4.0;
+/// The cosine of the angle between the normals of two feet over which the ones between are looked at
+/// too, however far the curve moves (20 degrees): a long line past a thin body has the whole way
+/// round it, or a jump over its axis, between two places far apart.
+const TURNED: f64 = 0.94;
+/// How much longer than the way of its feet a piece may be, over its length and [`NEAR`] tolerances.
+/// The drop holds a curve to its feet's normals: right beside an axis those let it run on round the
+/// wall and back.
+const LONGER: f64 = 5e-4;
 /// How finely such a run is looked at, over the distance of its first two feet.
 const PART: f64 = 1.0 / 16.0;
 /// Where the feet are still apart when the curve has moved no more than this, in tolerances, they
@@ -142,6 +150,8 @@ struct Foot {
     t: f64,
     from: Point3,
     at: Point3,
+    /// The surface's unit normal there, where it has one.
+    normal: Option<Vec3>,
     of: Vec<usize>,
 }
 
@@ -224,18 +234,18 @@ impl Onto {
             pieces,
             ..Dropped::default()
         };
-        let mut last: Option<Foot> = None;
+        let mut feet: Vec<Foot> = Vec::new();
         for at in places(spans, beside) {
             let t = interval.evaluate(at);
             let Some(foot) = self.foot(k, b, c, t, &out.pieces)? else {
                 out.off = true;
-                last = None;
+                feet.clear();
                 continue;
             };
             out.on = true;
             out.lost |= foot.of.is_empty();
-            if let Some(before) = last.filter(|_| !out.lost) {
-                match self.joined(k, b, c, before, &foot, &out.pieces)? {
+            if let Some(before) = feet.last().filter(|_| !out.lost) {
+                match self.joined(k, b, c, before.clone(), &foot, &out.pieces)? {
                     Joined::Yes => {}
                     Joined::Off => out.off = true,
                     Joined::Lost => out.lost = true,
@@ -244,11 +254,16 @@ impl Onto {
             if out.on && out.off {
                 return Ok(out);
             }
-            last = Some(foot);
+            feet.push(foot);
         }
-        out.lost |= out.on && !self.all_on_surface(k, b, &out.pieces)?;
+        out.lost |= out.on
+            && !(self.all_on_surface(k, b, &out.pieces)?
+                && (out.lost
+                    || out.off
+                    || self.no_longer_than_feet(k, b, c, &feet, &out.pieces)?));
         // (off as well: the last foot looked at)
         if !out.lost || out.off {
+            out.pieces = self.each_once(k, &feet, out.pieces)?;
             return Ok(out);
         }
         if let Some(chord) = self.short(k, b, c, &interval, spans)? {
@@ -402,14 +417,18 @@ impl Onto {
         let at = self.surface.evaluate_point(k, dropped.result_uv)?;
         let away = from - at;
         // (a point with no normal, an apex, is under every point round it)
-        match self
-            .surface
-            .evaluate_normal_at_singularity(k, dropped.result_uv, self.tolerance)
-        {
-            Ok(normal) if (away - normal * away.dot(normal)).length() > near => return Ok(None),
-            Err(e) if e.is_cancelled() => return Err(e),
-            _ => {}
-        }
+        let normal =
+            match self
+                .surface
+                .evaluate_normal_at_singularity(k, dropped.result_uv, self.tolerance)
+            {
+                Ok(normal) if (away - normal * away.dot(normal)).length() > near => {
+                    return Ok(None)
+                }
+                Ok(normal) => Some(normal),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => None,
+            };
         if point_on_face(k, b, self.face, at, near)?.is_none() {
             return Ok(None);
         }
@@ -428,7 +447,13 @@ impl Onto {
                 of.push(i);
             }
         }
-        Ok(Some(Foot { t, from, at, of }))
+        Ok(Some(Foot {
+            t,
+            from,
+            at,
+            normal,
+            of,
+        }))
     }
 
     /// Whether one of `pieces` is more than a point.
@@ -443,6 +468,89 @@ impl Onto {
             }
         }
         Ok(false)
+    }
+
+    /// `pieces` without the ones that run along another the same way: a stretch within the tolerance
+    /// of a closed surface's seam is given from either side of it. Of two that run along each other
+    /// the one nearer the `feet` is kept, which its neighbours meet.
+    fn each_once(&self, k: &Kernel, feet: &[Foot], mut pieces: Vec<Curve>) -> Result<Vec<Curve>> {
+        let mut i = 0;
+        while let Some(piece) = pieces.get(i) {
+            let mut again = false;
+            for (j, other) in pieces.iter().enumerate() {
+                if i == j || !self.runs_along(k, piece, other)? {
+                    continue;
+                }
+                again = !self.runs_along(k, other, piece)?
+                    || self.away_from_feet(k, feet, piece)?
+                        >= self.away_from_feet(k, feet, other)?;
+                if again {
+                    break;
+                }
+            }
+            if again {
+                pieces = pieces
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(j, piece)| (j != i).then_some(piece))
+                    .collect();
+            } else {
+                i += 1;
+            }
+        }
+        Ok(pieces)
+    }
+
+    /// Whether all of `piece` runs along `other`, the same way: places along it lie within [`NEAR`]
+    /// tolerances of ones on `other` that are as far apart. (One that goes on from the end of `other`
+    /// has that end for all its nearest places; the way back over a cusp runs the other way.)
+    fn runs_along(&self, k: &Kernel, piece: &Curve, other: &Curve) -> Result<bool> {
+        let (over, along) = (piece.natural_interval(), other.natural_interval());
+        let mut last: Option<(Point3, Point3, f64)> = None;
+        for i in 0..=4_u32 {
+            let at = piece.evaluate_point(k, over.evaluate(0.25 * f64::from(i)))?;
+            let on = other.drop_point(
+                k,
+                &along,
+                at,
+                None,
+                self.tolerance,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if !on.success || on.distance > NEAR * self.tolerance {
+                return Ok(false);
+            }
+            let foot = other.evaluate_point(k, on.parameter)?;
+            if let Some((before, foot_before, t)) = last {
+                if on.parameter <= t || (foot - foot_before).length() < 0.5 * (at - before).length()
+                {
+                    return Ok(false);
+                }
+            }
+            last = Some((at, foot, on.parameter));
+        }
+        Ok(true)
+    }
+
+    /// How far the `feet` that lie on `piece` are from it, the furthest of them.
+    fn away_from_feet(&self, k: &Kernel, feet: &[Foot], piece: &Curve) -> Result<f64> {
+        let mut far: f64 = 0.0;
+        for foot in feet {
+            let on = piece.drop_point(
+                k,
+                &piece.natural_interval(),
+                foot.at,
+                None,
+                self.tolerance,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if on.success && on.distance <= NEAR * self.tolerance {
+                far = far.max(on.distance);
+            }
+        }
+        Ok(far)
     }
 
     /// Whether every one of `pieces` lies on the surface. One fitted across a jump of the feet runs
@@ -569,9 +677,92 @@ impl Onto {
         Ok(None)
     }
 
-    /// Whether the feet move much further from `a` to `b` than the curve does.
+    /// Whether the feet move much further from `a` to `b` than the curve does, or the surface turns
+    /// between them.
     fn fast(a: &Foot, b: &Foot) -> bool {
         (b.at - a.at).length() > FAST * (b.from - a.from).length()
+            || a.normal
+                .zip(b.normal)
+                .is_some_and(|(a, b)| a.dot(b) < TURNED)
+    }
+
+    /// The way of the feet from `a` to `b`, a jump of them left out; `None` where it is not found.
+    fn way(
+        &self,
+        k: &Kernel,
+        brep: &mut Brep,
+        c: &Curve,
+        a: &Foot,
+        b: &Foot,
+    ) -> Result<Option<f64>> {
+        let mut way = 0.0;
+        let mut runs = vec![(a.clone(), b.clone())];
+        for _ in 0..MOST_IN_RUN {
+            let Some((a, b)) = runs.pop() else {
+                return Ok(Some(way));
+            };
+            let straight = (b.at - a.at).length();
+            if straight > self.tolerance && (b.from - a.from).length() <= JUMP * self.tolerance {
+                continue;
+            }
+            let Some(middle) = self.foot(k, brep, c, 0.5 * (a.t + b.t), &[])? else {
+                return Ok(None);
+            };
+            let (one, other) = ((middle.at - a.at).length(), (b.at - middle.at).length());
+            let both = one + other;
+            // (a jump lies in one of the halves, however near the two are to the straight way)
+            let even = one.min(other) > 0.25 * both;
+            if both <= JUMP * self.tolerance || (even && both - straight <= 0.2 * LONGER * both) {
+                // (the rest falls to a quarter with each halving)
+                way += both + (both - straight) / 3.0;
+                continue;
+            }
+            runs.push((a, middle.clone()));
+            runs.push((middle, b));
+        }
+        Ok(None)
+    }
+
+    /// Whether no piece is longer than the way of the feet on it ([`LONGER`]). One that runs on
+    /// round the wall and back lies on the surface and holds every foot all the same.
+    fn no_longer_than_feet(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        c: &Curve,
+        feet: &[Foot],
+        pieces: &[Curve],
+    ) -> Result<bool> {
+        for (i, piece) in pieces.iter().enumerate() {
+            let slack = NEAR * self.tolerance;
+            let length = piece.length(k, &piece.natural_interval(), self.tolerance)?;
+            // The way between two feet counts whole where the piece holds one of them. First by the
+            // straight way between them, which is no longer.
+            let mut most = 0.0;
+            for closely in [false, true] {
+                most = 0.0;
+                for (one, other) in feet.iter().zip(feet.iter().skip(1)) {
+                    if !one.of.contains(&i) && !other.of.contains(&i) {
+                        continue;
+                    }
+                    most += if closely || Self::fast(one, other) {
+                        match self.way(k, b, c, one, other)? {
+                            Some(way) => way,
+                            None => return Ok(false),
+                        }
+                    } else {
+                        (other.at - one.at).length()
+                    };
+                }
+                if length <= most * (1.0 + LONGER) + slack {
+                    break;
+                }
+            }
+            if length > most * (1.0 + LONGER) + slack {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the feet between `a` and `b`, where they move fast, all lie on pieces. A piece
