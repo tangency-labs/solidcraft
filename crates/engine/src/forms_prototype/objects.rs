@@ -122,6 +122,7 @@ impl Form {
         candidate.finish_revision = self.finish_revision;
         candidate.tool_original = self.tool_original.clone();
         candidate.edit_face = self.edit_face.clone();
+        candidate.driven = self.driven.clone();
         candidate.revision = self.revision.wrapping_add(1);
         *self = candidate;
         Ok(())

@@ -24,6 +24,7 @@ pub use solidcore_kernel::blend::definition_check;
 pub mod edge_support;
 pub mod exact_round;
 pub mod feature_executive;
+pub mod fill_past_flat;
 pub mod fill_past_rim;
 pub use solidcore_kernel::blend::fillet_classification;
 pub use solidcore_kernel::blend::fillet_cliff_overflow;
