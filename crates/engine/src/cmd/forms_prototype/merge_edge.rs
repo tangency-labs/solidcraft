@@ -668,18 +668,14 @@ mod tests {
         assert!(!form(&s).consumes(surface));
     }
 
+    const LOST: &str = "the other Form has an opening matched to a support, and that opening would stay open without its match; join the whole matched opening, or select a Form without a match ";
+
     /// A box of 4 x 6 x 8 mm around the z axis and a saved Form on its top face, whose opening is
     /// matched to the boundary of that face.
     fn matched_patch(s: &mut Session) -> u64 {
         s.execute("solid.box", &json!({"length":4,"width":6,"height":8,"corner":[-2,-3,0],"operation":"new","body_name":"Support"})).unwrap();
-        let body = s.model.state().bodies[0].clone();
-        let top = (0..body.body.face_count()).find(|&i| body.body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
         s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[4,6,1],"segments":[2,2,2],"levels":2})).unwrap();
-        let rim = form(s).cage.boundary_loops().unwrap().remove(0);
-        s.execute("form.prototype.match", &json!({"body":body.name,"face":top,"edge":[rim[0], rim[1]],"order":1})).unwrap();
-        let feature = s.execute("form.prototype.commit", &json!({"operation":"new","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
-        assert!(definition(s, feature).matching.is_some());
-        feature
+        matched_to_the_top(s, 0.0, 1)
     }
 
     #[test]
@@ -688,39 +684,225 @@ mod tests {
         let matched = matched_patch(&mut s);
         // A plane moved to the height of the top face, beyond its side y = 3: its edge at y = -5
         // in its own cage is shown at y = 5.
+        // The merge would close two of the eight edges of the matched opening and take the
+        // point between them off every rim; the other six edges stay open.
         plane(&mut s, [20.0, 10.0], [2, 1]);
         moved(&mut s, [0.0, 10.0, 8.0]);
-        let first = edges(&s, &[[-10.0, -5.0], [0.0, -5.0]]);
+        let first = edges(&s, &[[-10.0, -5.0], [0.0, -5.0], [10.0, -5.0]]);
         let source = form(&s).definition();
         let request = json!({"first":first,"other":{"kind":"feature","feature":matched}});
-        assert_eq!(
-            message(s.execute("form.prototype.merge_edge", &request)),
-            "the other Form has an opening matched to a support and would lose that match as part of this Form; select a Form without a match to \
-             merge with"
-        );
+        assert_eq!(message(s.execute("form.prototype.merge_edge", &request)), format!("{LOST}to merge with"));
         assert_eq!(form(&s).definition(), source);
         assert!(!form(&s).consumes(matched));
     }
 
+    /// The rim of the opening of `cage` whose points all lie at this height, as its edges in order.
+    fn rim_at(cage: &Cage, z: f64) -> Vec<[usize; 2]> {
+        let ring = cage.boundary_loops().unwrap().into_iter().find(|ring| ring.iter().all(|&v| (cage.points[v].z - z).abs() < 1e-9));
+        let ring = ring.unwrap_or_else(|| panic!("no opening at z = {z} in {:?}", cage.points));
+        ring.iter().copied().zip(ring.iter().copied().cycle().skip(1)).take(ring.len()).map(|(a, b)| [a, b]).collect()
+    }
+    /// Opens a new Form for editing: a box of the given size around the z axis with its lower end
+    /// at `z`, one face a side, every edge sharp, without its lower face and, when `both`, without
+    /// the upper one. In its own cage the lower rim is at -height / 2.
+    fn open_box(s: &mut Session, [x, y, height]: [f64; 3], z: f64, both: bool) {
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[x,y,height],"segments":[1,1,1],"levels":2})).unwrap();
+        let cage = form(s).cage.clone();
+        let half = height / 2.0;
+        let ends: Vec<usize> = (0..cage.faces.len())
+            .filter(|&f| {
+                cage.faces[f].iter().all(|&v| cage.points[v].z == -half) || (both && cage.faces[f].iter().all(|&v| cage.points[v].z == half))
+            })
+            .collect();
+        s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":ends})).unwrap();
+        let edges = form(s).cage.edges().unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"crease","edges":edges,"distance":10})).unwrap();
+        moved(s, [0.0, 0.0, z + half]);
+    }
+    /// Opens a new Form for editing: one face around the z axis at `z`, turned over to face down.
+    /// It closes the lower opening of a box whose sides face outwards, as Weld wants it: Weld
+    /// pairs two openings as the rims of one surface that faces one way.
+    fn floor(s: &mut Session, [x, y]: [f64; 2], z: f64) {
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[x,y,1],"segments":[1,1,1],"levels":2})).unwrap();
+        s.execute("form.prototype.transform", &json!({"matrix":[[1, 0, 0, 0], [0, -1, 0, 0], [0, 0, -1, 0], [0, 0, z, 1]]})).unwrap();
+    }
+    /// Matches the opening of the edited Form at `z` in its own cage to the rim of the top face of
+    /// the body Support in this order, and finishes the Form as a new body.
+    fn matched_to_the_top(s: &mut Session, z: f64, order: usize) -> u64 {
+        let body = s.model.state().body("Support").unwrap().body.clone();
+        let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        let edge = rim_at(&form(s).cage, z)[0];
+        s.execute("form.prototype.match", &json!({"body":"Support","face":top,"edge":edge,"order":order})).unwrap();
+        let feature = s.execute("form.prototype.commit", &json!({"operation":"new","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        assert!(definition(s, feature).matching.is_some());
+        feature
+    }
+    /// A box of 57.6 x 39.8 mm around the z axis, `top` high, with its lower face in z = 0, and a
+    /// saved Form of one face on its top, facing down and matched to the rim of the top.
+    fn matched_floor(s: &mut Session, top: &str) -> u64 {
+        s.execute("parameters.change", &json!({"name":"top","expression":top})).unwrap();
+        let support = json!({"length":57.6,"width":39.8,"height":"top","corner":[-28.8,-19.9,0],"operation":"new","body_name":"Support"});
+        s.execute("solid.box", &support).unwrap();
+        floor(s, [57.6, 39.8], 10.0);
+        matched_to_the_top(s, 0.0, 0)
+    }
+    /// The cage of a saved Form where its record places it.
+    fn placed(s: &Session, feature: u64) -> Cage {
+        let saved = definition(s, feature);
+        let mut cage = saved.cage.clone();
+        for p in &mut cage.points {
+            *p = saved.placement.point(*p);
+        }
+        cage
+    }
+    /// The heights at which the edited Form shows its points, in thousandths of a millimetre,
+    /// sorted.
+    fn heights(s: &Session) -> Vec<i64> {
+        let mut heights: Vec<_> = form(s).control_positions().iter().map(|p| (p.z * 1000.0).round() as i64).collect();
+        heights.sort_unstable();
+        heights
+    }
+    /// Finishes the box that the floor on a support 10 mm high closed: one solid of 57.6 x 39.8 mm
+    /// from z = 11.5 to 33, without a match, also after saving and opening again, that no longer
+    /// follows the support. Undoing Finish brings the floor back as it was saved.
+    fn the_closed_box_finishes(s: &mut Session, floor: u64) {
+        let record = s.doc.feature(floor).unwrap().clone();
+        let joined = s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        // The match named a face of the support, and that is gone with the floor.
+        let check = |s: &Session| {
+            assert!(s.doc.feature(floor).is_none() && definition(s, joined).matching.is_none());
+            assert!(s.model.result(joined).unwrap().error.is_none(), "{:?}", s.model.result(joined).unwrap().error);
+            assert_eq!(s.model.state().bodies.len(), 2);
+            let state = s.model.state();
+            let made = state.bodies.iter().find(|b| b.feature == joined).unwrap();
+            assert!(!made.body.is_surface() && made.body.validity().is_empty());
+            // 57.6 * 39.8 * 21.5 = 2292.48 * 21.5
+            let volume = made.volume().unwrap();
+            assert!((volume - 49_288.32).abs() < 0.5, "{volume}");
+            let bounds = made.body.exact_bounds().unwrap();
+            assert!((bounds.min.z - 11.5).abs() < 1e-6 && (bounds.max.z - 33.0).abs() < 1e-6, "{bounds:?}");
+        };
+        check(s);
+        let mut reopened = Session::new(crate::doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.refresh();
+        check(&reopened);
+        reopened.execute("parameters.change", &json!({"name":"top","expression":"4 mm"})).unwrap();
+        check(&reopened);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.feature(floor), Some(&record));
+        assert!(s.model.result(floor).unwrap().error.is_none());
+    }
+
     #[test]
-    fn weld_refuses_another_form_with_a_matched_opening() {
+    fn weld_closes_the_matched_opening_of_another_form_and_its_match_goes_with_it() {
         let mut s = Session::default();
-        let matched = matched_patch(&mut s);
-        let rim = definition(&s, matched).cage.boundary_loops().unwrap().remove(0);
-        // A plane of 4 x 6 mm in two by two faces, moved 4 mm above the top face: eight edges
-        // round, like the matched opening.
-        assert_eq!(rim.len(), 8);
-        plane(&mut s, [4.0, 6.0], [2, 2]);
-        moved(&mut s, [0.0, 0.0, 12.0]);
-        let first = edges(&s, &[[-2.0, -3.0], [0.0, -3.0]])[0];
+        let saved = matched_floor(&mut s, "10 mm");
+        let second = rim_at(&placed(&s, saved), 10.0)[0];
+        // An open box of the same size, 3 mm above the floor: its lower rim is at z = 13 and its
+        // upper end at 33. The four pairs of corners meet at 11.5.
+        open_box(&mut s, [57.6, 39.8, 20.0], 13.0, false);
+        let first = rim_at(&form(&s).cage, -10.0)[0];
+        let request = json!({"other":{"kind":"feature","feature":saved},"first_edge":first,"second_edge":second});
+        s.execute("form.prototype.weld", &request).unwrap();
+        // The eight corners and five faces of the box, and the floor's one face.
+        assert_eq!((form(&s).cage.points.len(), form(&s).cage.faces.len()), (8, 6));
+        assert!(form(&s).cage.boundary_loops().unwrap().is_empty());
+        assert_eq!(heights(&s), [11_500, 11_500, 11_500, 11_500, 33_000, 33_000, 33_000, 33_000]);
+        assert!(form(&s).consumes(saved) && form(&s).matching.is_none());
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert!(!form(&s).consumes(saved));
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        the_closed_box_finishes(&mut s, saved);
+    }
+
+    #[test]
+    fn merging_a_whole_matched_opening_closes_it_and_its_match_goes_with_it() {
+        // With one edge left out of each rim the two edges left have the same ends once the rims
+        // are merged: they are one edge too, and the opening is closed as well.
+        for taken in [4, 3] {
+            let mut s = Session::default();
+            let saved = matched_floor(&mut s, "10 mm");
+            open_box(&mut s, [57.6, 39.8, 20.0], 13.0, false);
+            // The first `taken` edges of the rim of 57.6 x 39.8 mm at `z`, from corner to corner.
+            let place = |cage: &Cage, z: f64| -> Vec<[usize; 2]> {
+                let corner = |x: f64, y: f64| at(cage, [x, y, z]);
+                let ring = [corner(-28.8, -19.9), corner(28.8, -19.9), corner(28.8, 19.9), corner(-28.8, 19.9)];
+                (0..taken).map(|i| [ring[i], ring[(i + 1) % 4]]).collect()
+            };
+            let first = place(&form(&s).cage, -10.0);
+            let second = place(&placed(&s, saved), 10.0);
+            let request = json!({"first":first,"second":second,"other":{"kind":"feature","feature":saved}});
+            let reply = s.execute("form.prototype.merge_edge", &request).unwrap();
+            assert_eq!(reply["merge_edge"]["merged"], 4);
+            assert!((reply["merge_edge"]["gap"].as_f64().unwrap() - 3.0).abs() < 1e-9, "{}", reply["merge_edge"]);
+            assert_eq!((form(&s).cage.points.len(), form(&s).cage.faces.len()), (8, 6));
+            assert_eq!(heights(&s), [11_500, 11_500, 11_500, 11_500, 33_000, 33_000, 33_000, 33_000]);
+            assert!(form(&s).cage.boundary_loops().unwrap().is_empty());
+            assert!(form(&s).consumes(saved) && form(&s).matching.is_none());
+        }
+    }
+
+    #[test]
+    fn a_match_is_not_lost_while_its_opening_is_still_open() {
+        // On a box of 4 x 6 x 8 mm a saved Form of four sides, 5 mm high: its lower opening is
+        // matched to the top of the box at z = 8, its upper one at z = 13 is free.
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":4,"width":6,"height":8,"corner":[-2,-3,0],"operation":"new","body_name":"Support"})).unwrap();
+        open_box(&mut s, [4.0, 6.0, 5.0], 8.0, true);
+        let matched = matched_to_the_top(&mut s, -2.5, 0);
+        let other = json!({"kind":"feature","feature":matched});
+        let (lower, upper) = (rim_at(&placed(&s, matched), 8.0), rim_at(&placed(&s, matched), 13.0));
+        // One face of the same size, 1 mm below the matched opening.
+        floor(&mut s, [4.0, 6.0], 7.0);
+        let first = rim_at(&form(&s).cage, 0.0);
         let source = form(&s).definition();
-        let request = json!({"other":{"kind":"feature","feature":matched},"first_edge":first,"second_edge":[rim[0], rim[1]]});
-        assert_eq!(
-            message(s.execute("form.prototype.weld", &request)),
-            "the other Form has an opening matched to a support and would lose that match as part of this Form; select a Form without a match to weld"
-        );
+        // Weld and Merge Edge at the free opening, and Merge Edge along one edge of the
+        // matched one: the matched opening would still be open, wholly or in part.
+        let weld = |second: &[[usize; 2]]| json!({"other":other,"first_edge":first[0],"second_edge":second[0]});
+        assert_eq!(message(s.execute("form.prototype.weld", &weld(&upper))), format!("{LOST}to weld"));
+        let whole = json!({"first":first,"second":upper,"other":other});
+        assert_eq!(message(s.execute("form.prototype.merge_edge", &whole)), format!("{LOST}to merge with"));
+        let stretch = json!({"first":[first[0]],"second":[lower[0]],"other":other});
+        assert_eq!(message(s.execute("form.prototype.merge_edge", &stretch)), format!("{LOST}to merge with"));
         assert_eq!(form(&s).definition(), source);
         assert!(!form(&s).consumes(matched));
+        // The other opening may stay open: the matched one of the same Form is welded.
+        s.execute("form.prototype.weld", &weld(&lower)).unwrap();
+        assert_eq!(heights(&s), [7_500, 7_500, 7_500, 7_500, 13_000, 13_000, 13_000, 13_000]);
+        assert_eq!((form(&s).cage.faces.len(), form(&s).cage.boundary_loops().unwrap().len()), (5, 1));
+        assert!(form(&s).consumes(matched) && form(&s).matching.is_none());
+    }
+
+    #[test]
+    fn a_form_with_a_matched_opening_joins_where_its_support_is_now() {
+        // The floor is saved on a support 10 mm high, which then grows to 12 mm.
+        let mut s = Session::default();
+        let saved = matched_floor(&mut s, "10 mm");
+        let second = rim_at(&placed(&s, saved), 10.0)[0];
+        s.execute("parameters.change", &json!({"name":"top","expression":"12 mm"})).unwrap();
+        open_box(&mut s, [57.6, 39.8, 20.0], 13.0, false);
+        let first = rim_at(&form(&s).cage, -10.0)[0];
+        let request = json!({"other":{"kind":"feature","feature":saved},"first_edge":first,"second_edge":second});
+        s.execute("form.prototype.weld", &request).unwrap();
+        // Halfway between 12 and 13; the saved cage would give 11.5.
+        assert_eq!(heights(&s), [12_500, 12_500, 12_500, 12_500, 33_000, 33_000, 33_000, 33_000]);
+    }
+
+    #[test]
+    fn a_form_whose_support_is_gone_is_not_welded() {
+        let mut s = Session::default();
+        let saved = matched_floor(&mut s, "10 mm");
+        let second = rim_at(&placed(&s, saved), 10.0)[0];
+        let support = s.doc.features[0].id;
+        s.execute("timeline.suppress", &json!({"feature":support,"suppressed":true})).unwrap();
+        open_box(&mut s, [57.6, 39.8, 20.0], 13.0, false);
+        let first = rim_at(&form(&s).cage, -10.0)[0];
+        let source = form(&s).definition();
+        let request = json!({"other":{"kind":"feature","feature":saved},"first_edge":first,"second_edge":second});
+        let refusal = message(s.execute("form.prototype.weld", &request));
+        assert!(refusal.starts_with("the other Form cannot be rebuilt from its source: "), "{refusal}");
+        assert_eq!(form(&s).definition(), source);
+        assert!(!form(&s).consumes(saved));
     }
 
     #[test]

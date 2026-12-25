@@ -74,7 +74,10 @@ struct Pending {
 struct OtherForm {
     label: String,
     target: solidcraft_engine::schema::forms_prototype::FormObject,
+    /// The openings it can join at.
     openings: Vec<Vec<usize>>,
+    /// Whether that is its matched opening alone.
+    matched: bool,
 }
 impl OtherForm {
     /// The Form as a command names it.
@@ -486,19 +489,30 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
             })
         })
         .unwrap_or(0);
+    // The openings another Form can join at, none when the commands refuse it: a refined Form, and
+    // a Form Surface, which has no body of its own to replace on Finish. A Form with a matched
+    // opening joins only there, since the match is lost with it: Weld closes the opening, and
+    // Merge Edge does when the run is a whole opening with as many edges.
+    let joins_at = |definition: &solidcraft_engine::doc::forms::Definition| {
+        if definition.hierarchy.is_some() || definition.profile.is_some() {
+            return Vec::new();
+        }
+        match definition.matched_opening() {
+            Ok(None) => definition.cage.boundary_loops().unwrap_or_default(),
+            Ok(Some(matched)) if merge.as_ref().is_none_or(|inputs| inputs.whole_opening() == Some(matched.len())) => vec![matched],
+            _ => Vec::new(),
+        }
+    };
     let mut other_forms = Vec::new();
     if mode == Mode::Weld || merge_across {
         for (&id, part) in &form.parts {
-            if let Ok(openings) = part.definition.cage.boundary_loops()
-                && !openings.is_empty()
-                && part.definition.hierarchy.is_none()
-                && part.definition.matching.is_none()
-                && part.definition.profile.is_none()
-            {
+            let openings = joins_at(&part.definition);
+            if !openings.is_empty() {
                 other_forms.push(OtherForm {
                     label: part.name.clone(),
                     target: solidcraft_engine::schema::forms_prototype::FormObject::Draft { part: id },
                     openings,
+                    matched: part.definition.matching.is_some(),
                 });
             }
         }
@@ -507,18 +521,14 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
                 continue;
             }
             if let solidcraft_engine::doc::FeatureKind::Form { definition, operation: solidcraft_engine::doc::Operation::NewBody, .. } = &feature.kind
-                && definition.hierarchy.is_none()
-                // The commands refuse a Form with a matched opening, whose match would be lost,
-                // and a Form Surface, which has no body of its own to replace on Finish.
-                && definition.matching.is_none()
-                && definition.profile.is_none()
-                && let Ok(openings) = definition.cage.boundary_loops()
+                && let openings = joins_at(definition)
                 && !openings.is_empty()
             {
                 other_forms.push(OtherForm {
                     label: feature.name.clone(),
                     target: solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature: feature.id },
                     openings,
+                    matched: definition.matching.is_some(),
                 });
             }
         }

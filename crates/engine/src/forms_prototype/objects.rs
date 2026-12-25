@@ -191,13 +191,24 @@ impl Form {
         for p in &mut cage.points {
             *p = self.placement.local_point(other.placement.point(*p));
         }
-        let cage = self.cage.weld_openings(&cage, first, second).map_err(error)?;
+        let welded = self.cage.weld_openings(&cage, first, second).map_err(error)?;
+        // Weld closes the whole opening of `second`; a match goes only with its own opening.
+        if other.matched_opening()?.is_some_and(|ring| !ring.contains(&second[0])) {
+            return Err(match_would_be_lost("to weld"));
+        }
         let mut definition = self.definition();
         if let Some(pipe) = &mut definition.pipe {
             pipe.follow_path = false;
         }
-        definition.cage = cage;
+        definition.cage = welded;
         definition.symmetry = None;
         self.adopt_definition(definition, true, true)
     }
+}
+/// The refusal of another Form whose matched opening would still be open after it joined.
+pub(super) fn match_would_be_lost(purpose: &str) -> EngineError {
+    error(format!(
+        "the other Form has an opening matched to a support, and that opening would stay open without its match; join the whole matched opening, \
+         or select a Form without a match {purpose}"
+    ))
 }

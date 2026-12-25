@@ -252,10 +252,11 @@ with the Edges filter and choose **Merge Edge** in the topology section:
   Form joins the edited one, and Finish replaces it with the joined result, as
   for Weld: a fin or a canopy shaped on its own becomes part of the fuselage's
   cage. It joins as it is shown: a Form Extrude that follows its sketch joins
-  with the shape the sketch gives it now. A Form with a matched
-  opening is not offered, because it would lose the match, and neither is a
-  Form Surface, which reshapes a face of its support and has no body of its
-  own.
+  with the shape the sketch gives it now. A Form with a matched opening is
+  offered when the run is a whole opening with as many edges: the two are joined
+  and the match goes with the opening. A merge that would leave the matched
+  opening open is refused. A Form Surface is not offered: it reshapes a face of
+  its support and has no body of its own.
 - A run around the tip of a notch or a slit can instead merge with its own
   other half, which zips the notch shut from its tip. **Merge with** offers
   **Its other half** for an even number of edges whose middle point has three
@@ -486,9 +487,9 @@ retain that unresolved state and its history, never an unaccepted replacement.
 Undo/Redo during editing acts on Form actions. A staged tool can be cancelled
 without accepting its preview; finishing publishes the Form to document history.
 Weld/unweld can stage companion Forms, which are published only when finishing.
-Weld and Merge Edge take a saved Form as it is shown, with the shape its path
-or profile gives it now. They refuse one with a matched opening, which would
-lose its match, and a Form Surface, which has no body of its own to replace.
+Weld and Merge Edge take a saved Form as it is shown, with the shape its path,
+profile or matched support gives it now. They take a Form with a matched opening
+only where they close that opening, and refuse a Form Surface.
 Once taken, its cage is part of the edited Form and no longer follows its
 source or the position of its component.
 Welding a saved Form transfers whole-body Move, Scale and Remove consumers to

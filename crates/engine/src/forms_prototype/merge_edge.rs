@@ -113,6 +113,13 @@ impl Form {
         }
         // This Form's points keep their numbers; a frozen one that would move refuses the merge.
         let merged = self.cage.merge_rims(Some(&cage), first, second, keep).map_err(error)?;
+        // A match goes with its opening: refused while any point of that opening is still on a rim.
+        if let Some(matched) = other.matched_opening()? {
+            let open: BTreeSet<usize> = merged.cage.boundary_loops().map_err(error)?.into_iter().flatten().collect();
+            if matched.iter().any(|v| merged.other.get(v).is_none_or(|v| open.contains(v))) {
+                return Err(objects::match_would_be_lost("to merge with"));
+            }
+        }
         let mut definition = self.definition();
         if let Some(pipe) = &mut definition.pipe {
             pipe.follow_path = false;
