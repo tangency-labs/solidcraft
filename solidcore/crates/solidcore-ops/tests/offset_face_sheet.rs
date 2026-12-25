@@ -14,6 +14,7 @@ use common::*;
 
 use std::f64::consts::PI;
 
+use solidcore_ops::boolean::union_all;
 use solidcore_ops::offset::offset_faces_with;
 use solidcore_ops::stitch::sew;
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
@@ -375,12 +376,14 @@ fn free_edges_that_no_longer_meet_are_refused() {
     assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
 }
 
-/// Three strips at one edge: which of the other two would a moved one meet?
+/// Three strips united at one edge (3 x 3 + 1 edges, 2 + 3 x 2 corners): which of the other two would a
+/// moved one meet?
 #[test]
 fn three_faces_at_an_edge_are_refused() {
     all_fixes();
     let arms = [[-30.0, 0.0], [30.0, 0.0], [0.0, 30.0]].map(|to| bent(&[[0.0, 0.0], to]));
-    let b = sew(&[&arms[0], &arms[1], &arms[2]], 1e-6).unwrap().body;
+    let b = union_all(arms.into()).unwrap();
+    assert_eq!(b.counts().unwrap(), [3, 10, 8]);
     let e = refused(&b, [0.0, 25.0, 15.0], [2.0, 0.0, 0.0]);
     assert!(e.to_string().contains("split the body there"), "{e}");
 }

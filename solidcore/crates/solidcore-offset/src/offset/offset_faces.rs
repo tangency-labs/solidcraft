@@ -827,6 +827,7 @@ fn small_end_of_cut_link(k: &Kernel, b: &Brep, round: &Followed, tol: f64) -> Re
 /// face beside it across a tangent edge, not moved itself, that `SmFace::IdentifyFillet`
 /// recognises with that edge as a rail, the two faces it rolls on meeting at an angle.
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)] // what one move was asked and what it met, each on its own
 pub struct OffsetFacesExecutive {
     /// `m_eRefusal`.
     refusal: OffsetFacesRefusal,
