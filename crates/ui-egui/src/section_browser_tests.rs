@@ -1385,3 +1385,98 @@ fn the_dialogs_delete_takes_a_saved_sections_cut_off_the_model() {
     assert_eq!(h.app.session.section.len(), 1, "one plane, the dialog's");
     assert!(!h.app.session.doc.saved_sections.iter().any(|x| x.name == "Cut A"), "the deleted section is not saved back");
 }
+
+/// The box in view with its front half cut away: the cut at y = 15 faces the front.
+fn front_cut() -> Harness {
+    let mut h = box_in_view();
+    h.app.preferences.look_at_anim = false;
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 15, "flip": true})).unwrap();
+    h.frames(3);
+    h
+}
+
+/// Whether the view faces the cut at y = 15 from the front, or from behind, at the zoom `distance`.
+fn faces_the_cut(h: &Harness, front: bool, distance: f64) -> bool {
+    let toward = if front { -cad_values::Vec3::Y } else { cad_values::Vec3::Y };
+    let cam = h.app.cam;
+    cam.back().dist(toward) < 1e-5 && (cam.target.y - 15.0).abs() < 1e-3 && (cam.distance - distance).abs() < 1e-9
+}
+
+/// A click on a section's row picks it and turns nothing; Look At then faces its cut, and from the
+/// other side when asked again (#40153). Selecting something else lets go of it.
+#[test]
+fn look_at_faces_the_section_picked_in_the_browser() {
+    let mut h = front_cut();
+    let home = h.app.cam;
+    click(&mut h, "row:Section 1");
+    assert_eq!(h.app.cam, home, "a click on the row turns nothing");
+    crate::viewport::look_at_selection(&mut h.app);
+    h.frames(2);
+    assert!(faces_the_cut(&h, true, home.distance), "{:?}", h.app.cam);
+    crate::viewport::look_at_selection(&mut h.app);
+    h.frames(2);
+    assert!(faces_the_cut(&h, false, home.distance), "asked again: {:?}", h.app.cam);
+
+    // Its own key works as Ctrl+8 does.
+    crate::keymap::bind(&mut h.app, "view.normal_to", "N", true).unwrap();
+    crate::keymap::press(&mut h.app, "N", false);
+    h.frames(2);
+    assert!(faces_the_cut(&h, true, home.distance), "its key: {:?}", h.app.cam);
+
+    // A body selected takes the pick's place, and the pick doesn't come back with it gone.
+    let body = h.app.session.model.state().bodies[0].name.clone();
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": body}]})).unwrap();
+    h.frames(2);
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.cam = home;
+    h.frames(2);
+    crate::viewport::look_at_selection(&mut h.app);
+    h.frames(2);
+    assert_eq!(h.app.cam, home, "nothing is picked any more");
+}
+
+/// Look At in the row's menu, for a hidden and a saved section too, and in the cut face's menu.
+#[test]
+fn a_sections_menus_look_at_its_cut() {
+    let mut h = front_cut();
+    let home = h.app.cam;
+    let labels = menu_at(&mut h, [20.0, 15.0, 10.0]);
+    assert!(labels.iter().any(|l| l == "Look At"), "{labels:?}");
+    pick(&mut h, "Look At");
+    assert!(faces_the_cut(&h, true, home.distance), "from the cut face: {:?}", h.app.cam);
+
+    h.app.cam = home;
+    click(&mut h, "eye:Section 1");
+    menu(&mut h, 1, "Look At");
+    assert!(faces_the_cut(&h, true, home.distance), "a hidden section: {:?}", h.app.cam);
+    assert!(h.app.session.section.is_empty(), "facing it doesn't show it");
+
+    h.app.cam = home;
+    h.app.run("inspect.section.save", json!({"name": "Middle"})).unwrap();
+    h.app.run("inspect.section", json!({"clear": true})).unwrap();
+    let items = context_menu::items(&h.app, &Target::SavedSection { name: "Middle".into() });
+    let look = items.iter().find(|i| i.label == "Look At").expect("a saved section's menu has Look At").clone();
+    context_menu::run_item(&mut h.app, &look, pos2(0.0, 0.0));
+    h.frames(3);
+    assert!(h.app.session.section.is_empty());
+    // Its only plane was hidden when it was saved.
+    assert!(faces_the_cut(&h, true, home.distance), "a saved section: {:?}", h.app.cam);
+}
+
+/// The keys the row's menu stands for act on the section picked: V its eye, Delete the section.
+#[test]
+fn show_hide_and_delete_act_on_the_picked_section() {
+    let mut h = front_cut();
+    click(&mut h, "row:Section 1");
+    crate::context_menu::toggle_visibility(&mut h.app);
+    h.frames(2);
+    assert_eq!((h.app.session.section.len(), h.app.session.section_hidden.len()), (0, 1), "V hides it");
+    crate::context_menu::toggle_visibility(&mut h.app);
+    h.frames(2);
+    assert_eq!((h.app.session.section.len(), h.app.session.section_hidden.len()), (1, 0), "and shows it");
+    assert!(!crate::delete::nothing_to_delete(&h.app));
+    crate::delete::delete_selection(&mut h.app);
+    h.frames(2);
+    assert!(h.app.session.section.is_empty() && h.app.session.section_hidden.is_empty(), "Delete takes it out");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1, "and nothing of the model");
+}

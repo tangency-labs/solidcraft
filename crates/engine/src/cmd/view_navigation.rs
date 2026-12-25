@@ -229,7 +229,7 @@ CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.
         .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| NORMAL_TO_NEEDS.into()))
         .contract(&NORMAL_TO_CONTRACT)
         .output(output_schema_for::<CameraReply>)
-        .params("camera?: Camera (default: current session camera or home view) → camera; Look At the first selected planar face, plane or profile of a finished sketch, centered on the picked point (a profile: its centroid); repeat while aligned to flip the side; preserves scale and projection"),
+        .params("camera?: Camera (default: current session camera or home view) → camera; Look At the first selected planar face, plane or profile of a finished sketch, centered on the picked point (a profile: its centroid); section?: a plane's id in the Section Analysis, hidden or not, or a saved section's name (its first plane), faced from its open side instead of the selection and centered on what it cuts; repeat while aligned to flip the side; preserves scale and projection"),
 CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("view_front").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("view_back").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("view_left").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
@@ -375,10 +375,21 @@ fn status_details(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.normal_to";
-    let (point, normal) = normal_target(s).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?;
+    let section = p.get("section").filter(|v| !v.is_null()).map(|v| super::section::faced_plane(s, v, cmd)).transpose()?;
+    let picked = match section {
+        Some(_) => None,
+        None => Some(normal_target(s).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?),
+    };
     let cam = given_camera(s, p)?
         .filter(|cam| cam.yaw.abs() <= 1e6 && cam.roll.abs() <= 1e6 && cam.pitch.abs() <= std::f64::consts::FRAC_PI_2)
         .ok_or_else(|| bad(cmd, "invalid camera"))?;
+    // A section hides its normal's side, so its cut is seen from there. A plane that cuts nothing
+    // keeps the view where it looked, on the plane.
+    let faced = section.map(|c| {
+        let middle = crate::view::section_middle(s, &c).unwrap_or_else(|| cam.target - c.normal * c.normal.dot(cam.target - c.origin));
+        (middle, c.normal)
+    });
+    let (point, normal) = faced.or(picked).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?;
     // Promoted from viewport::look_at_selection: asking again from the normal side flips it.
     let direction = if cam.back().dot(normal) > 0.999 { -normal } else { normal };
     let mut to = cam.looking_from(direction);

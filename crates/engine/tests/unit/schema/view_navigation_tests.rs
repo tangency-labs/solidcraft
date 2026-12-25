@@ -18,7 +18,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<super::OriginAxesAcrossViewParams>(), &["enabled"]);
     assert_keys(input_schema_for::<super::ScaleBarParams>(), &["enabled"]);
     assert_keys(input_schema_for::<StandardViewParams>(), &["camera"]);
-    assert_keys(input_schema_for::<NormalToParams>(), &["camera"]);
+    assert_keys(input_schema_for::<NormalToParams>(), &["camera", "section"]);
     assert_keys(input_schema_for::<LayoutParams>(), &["mode"]);
     assert_keys(input_schema_for::<HistoryLayoutParams>(), &["collapsed", "dock", "width"]);
     assert_keys(input_schema_for::<GraphicsPresetParams>(), &["preset"]);

@@ -1761,6 +1761,24 @@ pub fn section_segments(m: &solidcraft_geom::Mesh, o: Vec3, n: Vec3) -> Vec<(Vec
     out
 }
 
+/// The middle of what `plane` cuts, on the plane: of the box, in the plane's axes, around the
+/// outlines of its cut through every body on show, whatever other planes hide. Where Look At
+/// centres the view on a section; none when the plane cuts no body.
+pub fn section_middle(s: &Session, plane: &SectionPlane) -> Option<Vec3> {
+    let on = Plane::from_normal(plane.origin, plane.normal)?;
+    let state = s.world_state().ok()?;
+    let mut span: Option<(Vec2, Vec2)> = None;
+    for (_, body) in visible_body_meshes(s, &state) {
+        for (a, b) in section_segments(&body.mesh(), plane.origin, plane.normal) {
+            for p in [on.to_local(a), on.to_local(b)] {
+                let (lo, hi) = span.unwrap_or((p, p));
+                span = Some((Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y))));
+            }
+        }
+    }
+    span.map(|(lo, hi)| on.to_world(Vec2::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0))).filter(|p| p.is_finite())
+}
+
 /// The part of a cut outline segment `a`–`b` of plane `own` (from [`section_segments`]) that
 /// bounds what the section keeps: where every other plane keeps it too (the section hides what
 /// lies on the positive side of any of its planes). On another plane, the side of the cut face

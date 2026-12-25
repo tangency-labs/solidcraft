@@ -216,8 +216,8 @@ pub struct StandardViewParams {
 /// Look straight at the first selected planar face, plane or profile of a finished sketch, centred
 /// on the point it was picked at (a plane: its origin; a profile: its centroid); asked again while
 /// already facing it, look from the other side. Keeps the camera's distance, projection and up
-/// axis. Needs one of these in the selection. Display only: the design isn't changed and nothing
-/// is added to undo.
+/// axis. Needs one of these in the selection, or a `section`. Display only: the design isn't
+/// changed and nothing is added to undo.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NormalToParams {
@@ -226,6 +226,19 @@ pub struct NormalToParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CameraParam")]
     pub camera: Option<CameraParam>,
+    /// Face this section instead of the selection, from its open side, centred on what its plane
+    /// cuts.
+    pub section: Option<FacedSection>,
+}
+
+/// A section for `view.normal_to` to face.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FacedSection {
+    /// The id of a plane of the Section Analysis, on show or hidden.
+    Plane(u64),
+    /// The name of a saved section: its first plane is faced.
+    Saved(String),
 }
 
 /// What the standard views and `view.normal_to` return: the camera after the turn, which the
