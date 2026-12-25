@@ -2717,6 +2717,7 @@ pub(crate) struct BackgroundSavedEvent {
 /// Window-wide read-only configuration and shared collectors passed to background-tab tool
 /// execution without borrowing the foreground tab's session, camera, or UI state.
 pub(crate) struct BackgroundContext<'a> {
+    pub(crate) worker_wake: Option<&'a crate::WorkerWake>,
     pub(crate) preferences: &'a crate::prefs::Prefs,
     pub(crate) policy: &'a crate::policy::Policy,
     pub(crate) keymap: &'a crate::keymap::Keymap,

@@ -223,7 +223,6 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         copy.path.clone_from(&app.session.path);
         // This is the user's own Save: only this path may sign with the keyring.
         copy.signing_allowed = true;
-        let (tx, rx) = std::sync::mpsc::channel();
         // The design's Also save as files are written after the save, by `also_export`.
         let mut given = params.clone();
         crate::also_export::not_in_the_save(&mut given);
@@ -231,12 +230,19 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         let watching = progress.clone();
         // The save's notices are in the window's language, as an open's are.
         let language = app.preferences.language.clone();
-        let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+        #[cfg(test)]
+        let gate = app.save_worker_gate.take();
+        // A program's request can be waiting behind the window's own Save or Save All.
+        let job = crate::control_job::spawn_worker("save", app.services.worker_wake.as_ref(), move |tx| {
+            #[cfg(test)]
+            if let Some(wait) = gate {
+                wait();
+            }
             let _language = solidcraft_ui_text::scope(&language);
             let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
             let _ = tx.send((copy, result));
         });
-        if job.is_ok() {
+        if let Ok(rx) = job {
             app.saving = Some(Saving { save_as, ..Saving::single(command, rx, progress) });
             return true;
         }
@@ -336,7 +342,6 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
     if let Some(level) = check {
         copy.param_check = level;
     }
-    let (tx, rx) = std::sync::mpsc::channel();
     // An agent's save that names no `also_export` follows the design's: written after it.
     let mut run = params.clone();
     crate::also_export::not_in_the_save(&mut run);
@@ -344,14 +349,15 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
     let watching = progress.clone();
     let language = solidcraft_ui_text::language();
     let files = solidcraft_engine::io::vfs::ThreadContext::current();
-    let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+    let rx = crate::control_job::spawn_worker("save", app.services.worker_wake.as_ref(), move |tx| {
         #[cfg(feature = "usage-stats")]
         let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
         let _language = solidcraft_ui_text::scope(language);
         let result = files.run(|| solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &run)));
         let _ = tx.send((copy, result));
-    });
-    job.ok().map(|_| (rx, progress))
+    })
+    .ok()?;
+    Some((rx, progress))
 }
 
 /// Take up an agent's save and answer it (#29137). On the design still on screen it is taken up
@@ -929,11 +935,16 @@ pub fn start_all(app: &mut SolveApp) -> bool {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let (tx, rx) = std::sync::mpsc::channel();
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let given = params.clone();
-        let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+        #[cfg(test)]
+        let gate = app.save_worker_gate.take();
+        let job = crate::control_job::spawn_worker("save", app.services.worker_wake.as_ref(), move |tx| {
+            #[cfg(test)]
+            if let Some(wait) = gate {
+                wait();
+            }
             let mut outcomes = Vec::with_capacity(targets.len());
             for mut target in targets {
                 watching.next_save();
@@ -965,7 +976,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
             }
             let _ = tx.send(outcomes);
         });
-        if job.is_ok() {
+        if let Ok(rx) = job {
             app.saving = Some(Saving { command: "file.save_all", done: SaveDone::All { done: rx, skipped }, progress, request: None, save_as: None });
             return true;
         }

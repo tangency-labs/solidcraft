@@ -1678,7 +1678,6 @@ fn start(app: &mut SolveApp) {
         progress.hold_at(i);
     }
     let worker_progress = progress.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
     let (preview_tx, preview_rx) = std::sync::mpsc::channel();
     let (command, params) = request.command();
     let scope = request.scope.clone();
@@ -1725,7 +1724,8 @@ fn start(app: &mut SolveApp) {
     let worker_gate = app.file_load.worker_gate.take();
     // A plugin's failure is worded on the worker, in the window's language.
     let language = app.preferences.language.clone();
-    let spawned = std::thread::Builder::new().name("file-load".into()).spawn(move || {
+    // A person's Open can hold up a control request even though it has no reply of its own.
+    let spawned = crate::control_job::spawn_worker("file-load", app.services.worker_wake.as_ref(), move |tx| {
         let _language = solidcraft_ui_text::scope(&language);
         #[cfg(test)]
         if let Some((started, release)) = worker_gate {
@@ -1775,7 +1775,7 @@ fn start(app: &mut SolveApp) {
         let _ = tx.send(result);
     });
     match spawned {
-        Ok(_) => {
+        Ok(rx) => {
             app.file_load.running = Some(Running {
                 request,
                 base,

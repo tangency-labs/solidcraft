@@ -872,6 +872,33 @@ fn label_for(language: &str, command: &str) -> String {
     crate::agent_label::name_in(solidcraft_ui_text::Locale::for_language(language), command)
 }
 
+/// Wake after the worker has published its result, even if it stopped without one (#33305).
+/// The worker owns the sender, so it drops before the guard on both return and unwind. A
+/// single logic pass can then see either the result or a disconnected channel.
+pub(crate) fn spawn_worker<T: Send + 'static>(
+    name: &str,
+    wake: Option<&crate::WorkerWake>,
+    work: impl FnOnce(std::sync::mpsc::Sender<T>) + Send + 'static,
+) -> std::io::Result<Receiver<T>> {
+    struct WakeOnDrop(Option<crate::WorkerWake>);
+
+    impl Drop for WakeOnDrop {
+        fn drop(&mut self) {
+            if let Some(wake) = &self.0 {
+                wake();
+            }
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake = wake.cloned();
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _completion = WakeOnDrop(wake);
+        work(tx);
+    })?;
+    Ok(rx)
+}
+
 /// Run `f` on a worker thread (with the request's folder scope, stopping early once `progress`
 /// is cancelled), answering on the returned channel. `None` without threads (the web).
 pub(crate) fn spawn<T: Send + 'static>(
@@ -879,15 +906,20 @@ pub(crate) fn spawn<T: Send + 'static>(
     progress: Arc<Progress>,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<Receiver<T>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("agent".into())
-        .spawn(move || {
-            let r = solidcraft_engine::io::vfs::scoped(scope, || solidcraft_engine::doc::progress::watch(progress, f));
-            let _ = tx.send(r);
-        })
-        .ok()?;
-    Some(rx)
+    spawn_with_wake(None, scope, progress, f)
+}
+
+pub(crate) fn spawn_with_wake<T: Send + 'static>(
+    wake: Option<&crate::WorkerWake>,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    progress: Arc<Progress>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<Receiver<T>> {
+    spawn_worker("agent", wake, move |tx| {
+        let r = solidcraft_engine::io::vfs::scoped(scope, || solidcraft_engine::doc::progress::watch(progress, f));
+        let _ = tx.send(r);
+    })
+    .ok()
 }
 
 /// How far a request evaluating ahead has got: the step running (from 1) of how many, and
@@ -973,6 +1005,7 @@ type Evaluation = (Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>, Option
 /// ([`reads_ahead`]): what they answer comes back too.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_ahead_for(
+    wake: Option<&crate::WorkerWake>,
     session: &solidcraft_engine::Session,
     language: &str,
     method: &str,
@@ -1003,7 +1036,7 @@ fn evaluate_ahead_for(
     });
     let evaluated = ComputedModel::default();
     let computed = evaluated.clone();
-    let rx = spawn(scope, progress_of(ticket), move || {
+    let rx = spawn_with_wake(wake, scope, progress_of(ticket), move || {
         let mut ok = true;
         if let Some((answers, mut copy, reads)) = reading {
             ok = answers.compute(&mut copy, &reads, &counting.now);
@@ -1030,10 +1063,11 @@ fn begin_ahead(
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
     let reads = reads_ahead(&req.method, &req.params);
-    begin_ahead_for(&app.session, &app.preferences.language, req, commands, reads, tries)
+    begin_ahead_for(app.services.worker_wake.as_ref(), &app.session, &app.preferences.language, req, commands, reads, tries)
 }
 
 fn begin_ahead_for(
+    wake: Option<&crate::WorkerWake>,
     session: &solidcraft_engine::Session,
     language: &str,
     req: &ControlRequest,
@@ -1042,7 +1076,7 @@ fn begin_ahead_for(
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
     let (rx, kept, steps, answers, evaluated) =
-        evaluate_ahead_for(session, language, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands.clone(), reads)?;
+        evaluate_ahead_for(wake, session, language, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands.clone(), reads)?;
     Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, evaluated, answers }, rx, steps))
 }
 
@@ -1050,6 +1084,7 @@ fn begin_ahead_for(
 /// relative linked `.sc` files resolve against the owning design's folder (#35347).
 #[allow(clippy::too_many_arguments)]
 fn start_break_link_worker(
+    wake: Option<&crate::WorkerWake>,
     session: &solidcraft_engine::Session,
     req: &ControlRequest,
     params: Value,
@@ -1070,7 +1105,7 @@ fn start_break_link_worker(
     let warm_progress = progress.clone();
     let reported = progress.clone();
     let work_params = params.clone();
-    let done = spawn(scope, progress, move || {
+    let done = spawn_with_wake(wake, scope, progress, move || {
         #[cfg(test)]
         if let Some(gate) = gate
             && let Ok(guard) = gate.lock()
@@ -1217,7 +1252,8 @@ impl SolveApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn start_form_validation(&mut self, request: FormValidationRequest) {
         let progress = progress_of(&request.req.ticket);
-        self.start_form_validation_with(request, |scope, work| spawn(scope, progress, work));
+        let wake = self.services.worker_wake.clone();
+        self.start_form_validation_with(request, |scope, work| spawn_with_wake(wake.as_ref(), scope, progress, work));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1386,8 +1422,17 @@ impl Ahead {
         tries: u8,
     ) -> Option<Ahead> {
         let label = label(app, &reads.first().or(commands.first())?.0);
-        let (done, kept, steps, answers, evaluated) =
-            evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands.clone(), reads)?;
+        let (done, kept, steps, answers, evaluated) = evaluate_ahead_for(
+            app.services.worker_wake.as_ref(),
+            &app.session,
+            &app.preferences.language,
+            method,
+            request,
+            in_chat_turn,
+            ticket,
+            commands.clone(),
+            reads,
+        )?;
         let (doc, revision) = (app.session.doc.clone(), app.session.revision);
         Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries, answers, evaluated })
     }
@@ -1909,7 +1954,7 @@ impl SolveApp {
             let warm_progress = progress.clone();
             let reported = progress.clone();
             let names = plugin_names(self, &params);
-            let Some(done) = spawn(scope, progress, move || {
+            let Some(done) = spawn_with_wake(self.services.worker_wake.as_ref(), scope, progress, move || {
                 #[cfg(test)]
                 if let Some(gate) = gate {
                     let _ = gate.lock().ok()?.recv();
@@ -1999,6 +2044,7 @@ impl SolveApp {
             #[cfg(test)]
             let gate = self.apply_gate.clone();
             let Some(done) = draw_beside(
+                self.services.worker_wake.as_ref(),
                 render,
                 &req.ticket,
                 #[cfg(test)]
@@ -2076,6 +2122,7 @@ impl SolveApp {
             #[cfg(test)]
             let gate = self.apply_gate.clone();
             let Some((work, done)) = start_break_link_worker(
+                self.services.worker_wake.as_ref(),
                 &self.session,
                 &req,
                 params,
@@ -2135,7 +2182,7 @@ impl SolveApp {
         let inspection = (id == "plugin.inspect").then(|| (self.session.uid, next_plugin_inspection()));
         #[cfg(test)]
         let gate = inspection.and(self.apply_gate.clone());
-        let rx = spawn(scope, progress_of(&req.ticket), move || {
+        let rx = spawn_with_wake(self.services.worker_wake.as_ref(), scope, progress_of(&req.ticket), move || {
             #[cfg(test)]
             if let Some(gate) = gate {
                 let _ = gate.lock().ok()?.recv();
@@ -2191,7 +2238,7 @@ impl SolveApp {
             copy.param_check = level;
         }
         let first = q.commands.first().and_then(crate::control::batch_step_command).unwrap_or("engine.batch").to_string();
-        let rx = spawn(scope, progress_of(&req.ticket), move || {
+        let rx = spawn_with_wake(self.services.worker_wake.as_ref(), scope, progress_of(&req.ticket), move || {
             let mut result =
                 crate::control::batch_on(&mut copy, &q, None, |session, id, params| session.execute(id, &params).map_err(|e| e.to_string()));
             if let Some(o) = result.as_object_mut() {
@@ -2530,6 +2577,7 @@ impl SolveApp {
                 #[cfg(test)]
                 let gate = self.apply_gate.clone();
                 if let Some((work, done)) = start_break_link_worker(
+                    self.services.worker_wake.as_ref(),
                     &self.session,
                     &req,
                     params,
@@ -2689,6 +2737,7 @@ impl SolveApp {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
+                worker_wake: self.services.worker_wake.as_ref(),
                 preferences,
                 policy,
                 keymap,
@@ -2867,7 +2916,8 @@ impl SolveApp {
                 let reads = reads_ahead(&job.req.method, &job.req.params);
                 if (!same || slot.session.revision != revision)
                     && tries < MAX_TRIES
-                    && let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &job.req, commands, reads, tries + 1)
+                    && let Some((work, rx, steps)) =
+                        begin_ahead_for(bg.worker_wake, &slot.session, &bg.preferences.language, &job.req, commands, reads, tries + 1)
                 {
                     job.req.ticket.computing(false);
                     slot.jobs.chat_jobs.job = Some(ControlJob { work, done: rx, steps: Some(steps), ..job });
@@ -2961,6 +3011,7 @@ impl SolveApp {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
+                worker_wake: self.services.worker_wake.as_ref(),
                 preferences,
                 policy,
                 keymap,
@@ -3116,6 +3167,7 @@ impl SolveApp {
             }
             req.started.store(true, Ordering::Relaxed);
             let mut bg = crate::control::BackgroundContext {
+                worker_wake: self.services.worker_wake.as_ref(),
                 preferences,
                 policy,
                 keymap,
@@ -3323,7 +3375,7 @@ fn answer_on_a_copy_for(
     let inspection = (id == "plugin.inspect").then(|| (slot.session.uid, next_plugin_inspection()));
     #[cfg(test)]
     let gate = inspection.and(apply_gate.clone());
-    let rx = spawn(scope, progress_of(&req.ticket), move || {
+    let rx = spawn_with_wake(bg.worker_wake, scope, progress_of(&req.ticket), move || {
         #[cfg(test)]
         if let Some(gate) = gate {
             let _ = gate.lock().ok()?.recv();
@@ -3367,11 +3419,12 @@ fn answer_on_a_copy_for(
 /// Draw `render` on a worker, in the request's folders, stopping once `ticket` is cancelled: the
 /// channel its reply comes on, or `None` when no worker starts (it is drawn here then).
 fn draw_beside(
+    wake: Option<&crate::WorkerWake>,
     mut render: crate::control::RenderBeside,
     ticket: &Ticket,
     #[cfg(test)] gate: Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<Receiver<Option<Value>>> {
-    spawn(render.take_scope(), progress_of(ticket), move || {
+    spawn_with_wake(wake, render.take_scope(), progress_of(ticket), move || {
         #[cfg(test)]
         if let Some(gate) = gate {
             let _ = gate.lock().ok()?.recv();
@@ -3483,7 +3536,7 @@ fn offload_background_chat_control(
         let entry = params.get("entry").and_then(Value::as_str).unwrap_or_default();
         let folder = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         let names = (folder, entry.to_string());
-        let Some(done) = spawn(scope, progress, move || {
+        let Some(done) = spawn_with_wake(bg.worker_wake, scope, progress, move || {
             #[cfg(test)]
             if let Some(gate) = gate {
                 let _ = gate.lock().ok()?.recv();
@@ -3547,6 +3600,7 @@ fn offload_background_chat_control(
     {
         let writes_file = render.writes_file();
         let Some(done) = draw_beside(
+            bg.worker_wake,
             render,
             &req.ticket,
             #[cfg(test)]
@@ -3603,6 +3657,7 @@ fn offload_background_chat_control(
         crate::print_face_ui::sync(&mut slot.session, bg.preferences);
         crate::dialogs_library::sync(&mut slot.session, bg.preferences);
         let Some((work, done)) = start_break_link_worker(
+            bg.worker_wake,
             &slot.session,
             &req,
             params,
@@ -3626,7 +3681,9 @@ fn offload_background_chat_control(
     // on a copy too, and the design changes after them computed ahead.
     let (reads, commands) = ahead_here(&req.method, &req.params);
     let Some(first) = reads.first().or(commands.first()).map(|(c, _)| c.clone()) else { return Some(req) };
-    let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, reads, 0) else { return Some(req) };
+    let Some((work, rx, steps)) = begin_ahead_for(bg.worker_wake, &slot.session, &bg.preferences.language, &req, commands, reads, 0) else {
+        return Some(req);
+    };
     let job = ControlJob { label: label_for(&bg.preferences.language, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
     if within_wait_duration(apply_off_thread, &job.done).is_some() {
         let Work::Ahead { kept, evaluated, answers, .. } = job.work else { return Some(job.req) };
@@ -3687,6 +3744,7 @@ fn finish_background_break_link_job(
             crate::print_face_ui::sync(&mut slot.session, bg.preferences);
             crate::dialogs_library::sync(&mut slot.session, bg.preferences);
             if let Some((work, done)) = start_break_link_worker(
+                bg.worker_wake,
                 &slot.session,
                 &req,
                 params,
@@ -3770,6 +3828,36 @@ fn finish_background_break_link_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_completion_sees_the_result_channel_closed_even_without_a_result() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        let limit = std::time::Duration::from_secs(30);
+        for publish in [true, false] {
+            // Hold the worker inside the callback while the window checks the result channel.
+            let (notify, notified) = mpsc::channel();
+            let wake: crate::WorkerWake = Arc::new(move || {
+                let (release, wait) = mpsc::channel();
+                notify.send(release).unwrap();
+                wait.recv_timeout(limit).unwrap();
+            });
+            let result = spawn_worker("agent", Some(&wake), move |tx| {
+                if publish {
+                    tx.send(42).unwrap();
+                }
+            })
+            .unwrap();
+            drop(wake);
+            let release = notified.recv_timeout(limit).unwrap();
+            if publish {
+                assert_eq!(result.try_recv(), Ok(42));
+            }
+            assert_eq!(result.try_recv(), Err(TryRecvError::Disconnected));
+            release.send(()).unwrap();
+            assert!(matches!(notified.recv_timeout(limit), Err(RecvTimeoutError::Disconnected)));
+        }
+    }
 
     /// A computing batch is one row of the operations panel; its tooltip and `next` list the
     /// steps still to come (at most [`MAX_NEXT_SHOWN`]) and move up as the batch advances.
