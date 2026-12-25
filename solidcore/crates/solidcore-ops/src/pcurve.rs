@@ -562,11 +562,10 @@ pub fn pcurves(
 }
 
 /// [`pcurves`] for a face whose parameter box is known (`domain`, u then v)
-/// ([`solidcore::eval::pcurve::pcurves_within`]), with the token of this thread's ops calls
-/// ([`crate::cancel`]) polled by its proofs.
+/// ([`solidcore::eval::pcurve::pcurves_within`]).
 ///
 /// # Errors
-/// As [`pcurves`]; [`Error::Cancelled`] where the token stopped a proof.
+/// As [`pcurves`].
 pub fn pcurves_within(
     surface: &Surface,
     loops: &[Vec<EdgeUse<'_>>],
@@ -574,14 +573,7 @@ pub fn pcurves_within(
     domain: Option<[[f64; 2]; 2]>,
 ) -> Result<Vec<Vec<Curve2>>> {
     let face = Converted::new(surface, loops)?;
-    let cancel = crate::cancel::current();
-    let out = k::pcurves_within(
-        &face.surface,
-        &face.loops(),
-        tolerance,
-        domain,
-        cancel.as_ref(),
-    )?;
+    let out = k::pcurves_within(&face.surface, &face.loops(), tolerance, domain)?;
     Ok(out
         .into_iter()
         .map(|l| {
@@ -593,12 +585,10 @@ pub fn pcurves_within(
 }
 
 /// For each loop of a face on `surface`, each use's pcurve where it has a closed form (or is
-/// given), else `None` ([`solidcore::eval::pcurve::exact_pcurves`]), with the token of this
-/// thread's ops calls ([`crate::cancel`]) polled by its proofs.
+/// given), else `None` ([`solidcore::eval::pcurve::exact_pcurves`]).
 ///
 /// # Errors
-/// As [`pcurves`], but a use with no closed form is `None`, not an error; [`Error::Cancelled`]
-/// where the token stopped a proof.
+/// As [`pcurves`], but a use with no closed form is `None`, not an error.
 pub fn exact_pcurves(
     surface: &Surface,
     loops: &[Vec<EdgeUse<'_>>],
@@ -606,14 +596,7 @@ pub fn exact_pcurves(
     domain: Option<[[f64; 2]; 2]>,
 ) -> Result<Vec<Vec<Option<Curve2>>>> {
     let face = Converted::new(surface, loops)?;
-    let cancel = crate::cancel::current();
-    let out = k::exact_pcurves(
-        &face.surface,
-        &face.loops(),
-        tolerance,
-        domain,
-        cancel.as_ref(),
-    )?;
+    let out = k::exact_pcurves(&face.surface, &face.loops(), tolerance, domain)?;
     Ok(out
         .into_iter()
         .map(|l| {
@@ -630,12 +613,11 @@ pub fn exact_pcurves(
 /// ([`solidcore::eval::pcurve::boundary_covers`]). `uses` are the face's one loop, each with the
 /// tolerance the importer asks at (the largest of the face's and its edge's), covered `margin`
 /// times within `max_tolerance`; `domain` is the face's parameter box where it has one. The
-/// surface is checked and converted once for the face, each curve once. The token of this
-/// thread's ops calls ([`crate::cancel`]) is polled by the proofs.
+/// surface is checked and converted once for the face, each curve once.
 ///
 /// # Errors
 /// [`Error::Invalid`] for a malformed record, an interval, a tolerance, a margin or a maximum that
-/// is not valid; [`Error::Cancelled`] where the token stopped a proof.
+/// is not valid.
 pub fn boundary_covers(
     surface: &Surface,
     uses: &[EdgeUse<'_>],
@@ -648,15 +630,7 @@ pub fn boundary_covers(
     let Some(converted) = loops.first() else {
         return Ok(None);
     };
-    let cancel = crate::cancel::current();
-    k::boundary_covers(
-        &face.surface,
-        converted,
-        domain,
-        margin,
-        max_tolerance,
-        cancel.as_ref(),
-    )
+    k::boundary_covers(&face.surface, converted, domain, margin, max_tolerance)
 }
 
 /// The line along a whole boundary curve of the spline patch `surface` at the pace of the edge

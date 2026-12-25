@@ -1101,10 +1101,6 @@ impl<'t> Assembly<'t> {
         if matches!(&already, Ok(l) if l.iter().flatten().all(Option::is_some)) {
             return Ok(());
         }
-        // A cancelled read stops, as at every proof the reader asks for.
-        if matches!(already, Err(pcurve::Error::Cancelled)) {
-            return Err(solidcore_ops::Error::Cancelled.to_string());
-        }
         // As `exact_pcurves` takes it: within the larger of the face's and the edge's.
         let mut uses = uses_of(&self.edges, edge_loops, None)?;
         for u in uses.iter_mut().flatten() {
@@ -1113,7 +1109,6 @@ impl<'t> Assembly<'t> {
         let Some(uses) = uses.first() else { return Ok(()) };
         let gaps = match pcurve::boundary_covers(surface, uses, domain, pcurve::SURFACE_GAP_MARGIN, MAX_TOLERANCE) {
             Ok(Some(gaps)) => gaps,
-            Err(pcurve::Error::Cancelled) => return Err(solidcore_ops::Error::Cancelled.to_string()),
             _ => return Ok(()),
         };
         let edges: Vec<u32> = uses.iter().map(|u| u.edge).collect();
@@ -1309,9 +1304,15 @@ impl<'t> Assembly<'t> {
                 // gap the tolerance holds, or one the line does not beat, is kept as made.
                 let (gap, margin) = if !producers && margin * gap > tolerance {
                     match pcurve::boundary_paced(surface, curve, [t0, t1]) {
-                        Ok(Some((line, paced))) if paced < sampled(c)? => {
-                            *c = line;
-                            (paced, PROVED_GAP_FACTOR)
+                        Ok(Some((line, paced))) => {
+                            // The samples' gap: measured above where nothing was proved.
+                            let reached = if proved.is_some() { sampled(c)? } else { gap };
+                            if paced < reached {
+                                *c = line;
+                                (paced, PROVED_GAP_FACTOR)
+                            } else {
+                                (gap, margin)
+                            }
                         }
                         Err(pcurve::Error::Cancelled) => return Err(solidcore_ops::Error::Cancelled.to_string()),
                         _ => (gap, margin),
