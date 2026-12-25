@@ -64,8 +64,8 @@ use crate::nurbs::math::CPoint;
 use super::chain::SETTLE;
 use super::field::{fsum, lin4};
 use super::targets::{
-    base2, eased, invalid, parallel, pull_from, span, End, EndValues, Frame, Functions, PullAt,
-    Rows, SidePlan, CELL_READS, KEPT,
+    base2, eased, invalid, parallel, pull_from, reading, span, End, EndValues, Frame, Functions,
+    PullAt, Rows, SidePlan, CELL_READS, KEPT,
 };
 
 /// The least part of a row's length its part square to the edge counts as, seen from above (module
@@ -173,15 +173,19 @@ impl Share {
 fn ends_of(lean: &Lean, at_end: bool) -> Result<[[f64; 2]; 5]> {
     let mut out = [[0.0; 2]; 5];
     for (slot, f) in out.iter_mut().zip(lean) {
-        let (u, value, side, sign) = if at_end {
-            (f.knots().last(), f.values().last(), Side::Left, -1.0)
+        let (u, value, sign) = if at_end {
+            (f.knots().last(), f.values().last(), -1.0)
         } else {
-            (f.knots().first(), f.values().first(), Side::Right, 1.0)
+            (f.knots().first(), f.values().first(), 1.0)
         };
         let (Some(&u), Some(&value)) = (u, value) else {
             return Err(invalid("an empty function"));
         };
-        let slope = f.derivs(u, side, 1)?.get(1).copied().unwrap_or(0.0);
+        let slope = f
+            .derivs(u, reading(at_end), 1)?
+            .get(1)
+            .copied()
+            .unwrap_or(0.0);
         *slot = [value, sign * slope];
     }
     Ok(out)
@@ -368,14 +372,13 @@ impl<'a> Joined<'a> {
 
 /// The neighbour's bend along the edge at the end `u` of the cell from there to `to`, and how fast it
 /// changes along the edge, both along its normal; `None` where the side has no tangent plane.
-fn bend_at(r: &Rows, [u, to]: [f64; 2]) -> Result<Option<[Vec3; 2]>> {
+pub(super) fn bend_at(r: &Rows, [u, to]: [f64; 2]) -> Result<Option<[Vec3; 2]>> {
     let before = to < u;
-    let side = if before { Side::Left } else { Side::Right };
     let read = |u: f64| -> Result<Option<(Vec3, f64, Vec3)>> {
         let Ok(f) = Frame::of(&r.at(u, before)?) else {
             return Ok(None);
         };
-        let second = r.e.derivs(u, side, 2)?.get(2).copied();
+        let second = r.e.derivs(u, reading(before), 2)?.get(2).copied();
         let bend = second.unwrap_or(Vec3::ZERO).dot(f.n) / (f.nn * f.t.length_squared());
         Ok(Some((f.n * bend, f.t.length(), f.n / f.nn.sqrt())))
     };
@@ -624,8 +627,7 @@ impl SidePlan {
                 let Ok(f) = Frame::of(&e) else {
                     return Ok(None);
                 };
-                let side = if u >= hi { Side::Left } else { Side::Right };
-                let alpha = pull_from(pull, u, side)?[0];
+                let alpha = pull_from(pull, u, reading(u >= hi))?[0];
                 let size = alpha * f.nn.sqrt() / f.t.length_squared();
                 Ok(Some((e, f, [alpha, tan(u, &f)? * size, size])))
             };

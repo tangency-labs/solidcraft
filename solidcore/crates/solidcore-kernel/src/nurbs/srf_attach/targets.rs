@@ -348,6 +348,10 @@
 //! - A row well within its room is not changed by a bit; from [`EASE`] under it on it is eased in
 //!   ([`eased`]), so nothing jumps as an edge is dragged.
 //!
+//! Where two reaches meet, their rows stand out by different lengths (`k` may differ, and the pull where
+//! the two faces make an edge), so both keep the same part of them. A meeting held that way takes room
+//! from the rest of its reach, so the parts of all the meetings are found together ([`settle`]).
+//!
 //! At a vertex the values are those of the sheet's parameter run slower: `T_1` times `m`, `T_2` times
 //! `m²`, so G1 and G2 hold as they did. Every length is a part of another, so a scaled copy is the
 //! same. A corner of two attached sides keeps its values, which are the two edges' own, and so does its
@@ -560,6 +564,16 @@ pub struct SideInput<'a> {
     /// The lines of the sheet's grid along the side, in its parameter and increasing: a fade ends
     /// on one where it ends beside one.
     pub lines: &'a [f64],
+}
+
+/// The [`Side`] that reads a curve at a knot in the span before it (`before`) or in the one after it.
+/// The names say where the knot lies in that span: [`Side::Right`] picks the span that ends at it.
+pub(super) fn reading(before: bool) -> Side {
+    if before {
+        Side::Right
+    } else {
+        Side::Left
+    }
 }
 
 // ---- one piece's rows on the side's parameter -------------------------------------------
@@ -1835,6 +1849,14 @@ struct RoomAt {
 }
 
 impl Room {
+    /// How long the reach is along the edge.
+    fn way(&self) -> f64 {
+        match (self.at.first(), self.at.last()) {
+            (Some(a), Some(b)) => (b.far - a.far).abs(),
+            _ => 0.0,
+        }
+    }
+
     /// The room at `u` and its slope there, on the side before `u` or after it: linear between the
     /// places read, without end where the edge turns nowhere towards the sheet.
     fn read(&self, u: f64, before: bool) -> [f64; 2] {
@@ -1874,6 +1896,65 @@ impl Room {
             } else {
                 p.room.max(room - way)
             };
+        }
+    }
+}
+
+/// The reach that runs from one meeting of two reaches to the next: how far its rows would stand out at
+/// its start and end, and how long it is.
+#[derive(Clone, Copy, Debug)]
+struct Way {
+    pulls: [f64; 2],
+    far: f64,
+}
+
+/// Lowers the `parts` of their pulls the rows keep at the meetings, in order along the side, to the
+/// largest that go together: the room at one end of a reach is at most the room at its other end and the
+/// way between them (module notes, A turn towards the sheet). `ways` holds for each meeting the way to the
+/// next, for the last the one to the first, where a reach runs there.
+///
+/// A part limits another along the ways between them. A walk there and back only adds to the limit, so
+/// going once along the side each way finds every limit. A closed run may be walked round and round: that
+/// takes `x` to `share x + add` each time, and where `share` is below 1 it comes down to
+/// `add / (1 - share)`, which is taken at once.
+fn settle(parts: &mut [f64], ways: &[Option<Way>]) {
+    // `[share, add]` after one more way
+    let on = |[share, add]: [f64; 2], far: f64, [from, to]: [f64; 2]| {
+        [share * from / to, (add * from + far) / to]
+    };
+    if let Some(all) = ways.iter().copied().collect::<Option<Vec<Way>>>() {
+        let forward = all.iter().fold([1.0, 0.0], |x, w| on(x, w.far, w.pulls));
+        let back = all.iter().rev().fold([1.0, 0.0], |x, w| {
+            let [start, end] = w.pulls;
+            on(x, w.far, [end, start])
+        });
+        for [share, add] in [forward, back] {
+            if let (true, Some(part)) = (share < 1.0, parts.first_mut()) {
+                *part = part.min(add / (1.0 - share));
+            }
+        }
+    }
+    let count = parts.len();
+    let mut limit = |from: usize, to: usize, far: f64, pulls: [f64; 2]| {
+        if let Some(&x) = parts.get(from) {
+            let [share, add] = on([x, 0.0], far, pulls);
+            if let Some(part) = parts.get_mut(to) {
+                *part = part.min(share + add);
+            }
+        }
+    };
+    // twice, so a closed run is gone round from every meeting
+    let steps = || (0..count).chain(0..count).zip(ways.iter().chain(ways));
+    let after = |k: usize| if k + 1 < count { k + 1 } else { 0 };
+    for (k, way) in steps() {
+        if let Some(w) = way {
+            limit(k, after(k), w.far, w.pulls);
+        }
+    }
+    for (k, way) in steps().collect::<Vec<_>>().into_iter().rev() {
+        if let Some(w) = way {
+            let [start, end] = w.pulls;
+            limit(after(k), k, w.far, [end, start]);
         }
     }
 }
@@ -2364,18 +2445,15 @@ impl Reach {
         let quintic = |a: [f64; 3], b: [f64; 3]| bezier_at(&quintic_coefficients(h, a, b), h, y);
         let [al, al1, _] = cubic([near.alpha, near.alpha_slope], [far.alpha, far.alpha_slope]);
         // measured from the corner; at a cut, on the side the corner is on
-        let (own, side) = if self.at_end {
-            (
-                self.alpha.iter().find(|c| x >= c.param_bounds().0),
-                Side::Right,
-            )
-        } else {
-            (
-                self.alpha.iter().find(|c| x <= c.param_bounds().1),
-                Side::Left,
-            )
-        };
-        let own = own.and_then(|c| pull_from(c, x, side).ok());
+        let own = self.alpha.iter().find(|c| {
+            let (lo, hi) = c.param_bounds();
+            if self.at_end {
+                x >= lo
+            } else {
+                x <= hi
+            }
+        });
+        let own = own.and_then(|c| pull_from(c, x, reading(!self.at_end)).ok());
         let [al, al1] = own.map_or([al, al1], |[v, s]| [v, if self.at_end { -s } else { s }]);
         let [be, be1, _] = cubic([near.beta, near.slopes[0]], [far.beta, far.slopes[0]]);
         let [rh, rh1, _] = cubic([near.rho, near.slopes[1]], [far.rho, far.slopes[1]]);
@@ -2941,7 +3019,8 @@ impl SidePlan {
                 }
             }
         }
-        // where two reaches meet both are shortened alike, as the one with less room for its row
+        // where two reaches meet both are shortened alike, as the one with less room for its row, or as
+        // a meeting beside it leaves room for
         let mut meetings = Vec::new();
         for i in 0..reaches.len() {
             let next = if i + 1 < reaches.len() { i + 1 } else { 0 };
@@ -2952,22 +3031,37 @@ impl SidePlan {
                 meetings.push((i, next));
             }
         }
-        for &(i, next) in &meetings {
-            let (a, b) = (out(self, known, i, true)?, out(self, known, next, false)?);
-            let part = |i: usize, p: &PullAt, before: bool| {
-                rooms.get(i).map(|r| r.read(p.u, before)[0] / p.pull())
+        // per meeting its two sides, the reach, its end there, the pull and the part of it there is
+        // room for; and the way to the next meeting where one reach runs there
+        let mut sides = Vec::new();
+        let mut ways = Vec::new();
+        for (k, &(i, next)) in meetings.iter().enumerate() {
+            let side = |i: usize, at_end: bool| -> Result<(usize, bool, f64, f64)> {
+                let p = out(self, known, i, at_end)?;
+                let room = rooms
+                    .get(i)
+                    .map_or(f64::INFINITY, |r| r.read(p.u, at_end)[0]);
+                Ok((i, at_end, p.pull(), room / p.pull()))
             };
-            let (Some(l), Some(r)) = (part(i, &a, true), part(next, &b, false)) else {
-                continue;
-            };
-            if l < r {
-                if let Some(room) = rooms.get_mut(next) {
-                    room.hold_at(false, l * b.pull(), true);
-                }
-            } else if r < l {
-                if let Some(room) = rooms.get_mut(i) {
-                    room.hold_at(true, r * a.pull(), true);
-                }
+            sides.push([side(i, true)?, side(next, false)?]);
+            let after = meetings.get(k + 1).or_else(|| meetings.first());
+            ways.push(match (after, rooms.get(next)) {
+                (Some(&(to, _)), Some(room)) if to == next => Some(Way {
+                    pulls: [side(next, false)?.2, side(next, true)?.2],
+                    far: room.way(),
+                }),
+                _ => None,
+            });
+        }
+        let mut parts: Vec<f64> = sides.iter().map(|[l, r]| l.3.min(r.3)).collect();
+        settle(&mut parts, &ways);
+        for (&part, &(i, at_end, pull, own)) in parts
+            .iter()
+            .zip(&sides)
+            .flat_map(|(part, both)| both.iter().map(move |side| (part, side)))
+        {
+            if let (true, Some(room)) = (part < own, rooms.get_mut(i)) {
+                room.hold_at(at_end, part * pull, true);
             }
         }
         let mut shorter = vec![[false; 2]; reaches.len()];
@@ -3073,15 +3167,15 @@ impl SidePlan {
                 }
                 for j in 0..=CELL_READS {
                     let end = j == CELL_READS;
-                    let (u, side) = if end {
-                        (b, Side::Left)
+                    let u = if end {
+                        b
                     } else {
-                        (a + (b - a) * j as f64 / CELL_READS as f64, Side::Right)
+                        a + (b - a) * j as f64 / CELL_READS as f64
                     };
                     let Ok(f) = Frame::of(&r.at(u, end)?) else {
                         continue;
                     };
-                    let d = r.e.derivs(u, side, 2)?;
+                    let d = r.e.derivs(u, reading(end), 2)?;
                     let (Some(bend), Some((_, leave))) = (d.get(2), f.leave().length_and_unit())
                     else {
                         continue;

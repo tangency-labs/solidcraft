@@ -65,16 +65,17 @@ const LENGTH_TOL: f64 = 1e-12;
 /// still is halved more than a few times, and only the half beside that place.
 const HALVINGS: usize = 53;
 
-/// How near the length sought a place's length lies, as a part of the whole, when one more of Newton's
-/// steps, which squares the error, brings it to the lengths' own.
+/// How short one of Newton's steps is, as a part of its stretch, when it is the last: it squares the
+/// error, which leaves the lengths' own. Where the edge stands still at an end of the stretch it takes
+/// away a part of the error only, and leaves about as much as the step.
 const CLOSE: f64 = 1e-9;
 
 /// The most steps the search for one place takes ([`Lengths::at`]): it halves its interval at least
 /// every other step, so this is past an `f64`'s 53 bits.
 const STEPS: usize = 120;
 
-/// A stretch of an edge, on one of its pieces: from `ends[0]` to `ends[1]` in the side's parameter,
-/// where the edge's length from its start is `lengths[0]` and `lengths[1]`.
+/// A stretch of an edge, inside one knot span of one of its pieces: from `ends[0]` to `ends[1]` in the
+/// side's parameter, where the edge's length from its start is `lengths[0]` and `lengths[1]`.
 struct Stretch<'a> {
     curve: &'a Curve,
     ends: [f64; 2],
@@ -85,19 +86,21 @@ struct Stretch<'a> {
 struct Lengths<'a>(Vec<Stretch<'a>>);
 
 impl<'a> Lengths<'a> {
-    /// The edge of `pieces` cut at their ends and at `places` (increasing, on the pieces).
+    /// The edge of `pieces` cut at their ends and knots, and at `places` (on the pieces).
     fn new(pieces: &[&'a Curve], places: &[f64]) -> Result<Self> {
         let mut out: Vec<Stretch<'a>> = Vec::new();
         let mut sum = 0.0;
         for &curve in pieces {
             let (a, b) = curve.param_bounds();
             let mut from = a;
-            for to in places
+            let mut cuts: Vec<f64> = places
                 .iter()
+                .chain(curve.knots())
                 .copied()
                 .filter(|&u| a < u && u < b)
-                .chain([b])
-            {
+                .collect();
+            cuts.sort_by(f64::total_cmp);
+            for to in cuts.into_iter().chain([b]) {
                 if to > from {
                     let before = sum;
                     sum += length(curve, from, to)?;
@@ -130,10 +133,11 @@ impl<'a> Lengths<'a> {
     }
 
     /// The place at the length `l`: Newton's steps on the length from its stretch's start, kept inside
-    /// an interval that holds the place and halved where they do not halve it, and one step more once
-    /// the length is right to [`CLOSE`] of the whole, which leaves the lengths' own error.
+    /// an interval that holds the place and halved where they do not halve it, until one is shorter than
+    /// [`CLOSE`] of the stretch. The step says so and not the length: where the edge almost stands still
+    /// a place far off has almost the length sought. That a short step means a place nearby needs one
+    /// polynomial over the stretch: past a knot the speed may be any part of what it was.
     fn at(&self, l: f64) -> Result<f64> {
-        let whole = self.0.last().map_or(0.0, |x| x.lengths[1]);
         let i = self.0.partition_point(|x| x.lengths[1] < l);
         let x = self
             .0
@@ -151,15 +155,14 @@ impl<'a> Lengths<'a> {
             if !(lo < u && u < hi) {
                 break;
             }
-            let off = before + length(x.curve, from, u)? - l;
+            let off = length(x.curve, from, u)? - (l - before);
+            if off == 0.0 {
+                return Ok(u);
+            }
             let next = u - off / speed(x.curve, u)?;
-            if off.abs() <= CLOSE * whole {
+            if (next - u).abs() <= CLOSE * (to - from) {
                 // a length at a stretch's end, to rounding, has its place there
-                return Ok(if next.is_nan() {
-                    u
-                } else {
-                    next.max(lo).min(hi)
-                });
+                return Ok(next.max(lo).min(hi));
             }
             let was = hi - lo;
             if off < 0.0 {

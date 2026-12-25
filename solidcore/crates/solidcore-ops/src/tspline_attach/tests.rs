@@ -155,6 +155,15 @@ fn spline_wall() -> Brep {
     body.to_record().unwrap().0
 }
 
+/// The angle (radians) between two normals: a half turn where they are opposite.
+fn normals_apart(l: Vec3, r: Vec3) -> f64 {
+    for n in [l, r] {
+        let size = n.length();
+        assert!(size > 0.0 && size.is_finite(), "no normal: {n:?}");
+    }
+    det::atan2(l.cross(r).length(), l.dot(r))
+}
+
 /// The largest angle (radians) between a face's normals on the two sides of each of its
 /// interior knots of full multiplicity, at 5 parameters across each, by the kernel's
 /// derivatives.
@@ -187,8 +196,7 @@ fn joint_normal_jump(face: &SheetFace) -> f64 {
                 } else {
                     (normal(y, x, ys, Span::Left), normal(y, x, ys, Span::Right))
                 };
-                let sin = l.cross(r).length() / (l.length() * r.length());
-                worst = worst.max(sin);
+                worst = worst.max(normals_apart(l, r));
             }
         }
     }
@@ -3761,7 +3769,7 @@ fn attached_to_two_cubics(
     attached_sheet(&cage, &[tie])
 }
 
-/// The sine of the largest angle between the normals of two faces where one ends along the side and
+/// The largest angle (radians) between the normals of two faces where one ends along the side and
 /// the other starts, at 17 parameters across each, by the kernel's derivatives.
 fn strips_normal_jump(faces: &[SheetFace]) -> f64 {
     let mut worst = 0.0f64;
@@ -3776,11 +3784,10 @@ fn strips_normal_jump(faces: &[SheetFace]) -> f64 {
             let across = if j == 16 { Span::Right } else { Span::Left };
             let normal = |net: &Net, along| {
                 let d = net.derivs(u, v, along, across, false, 1, 1).unwrap();
-                let n = d[1][0].cross(d[0][1]);
-                n / n.length()
+                d[1][0].cross(d[0][1])
             };
             let (l, r) = (normal(&a, Span::Right), normal(&b, Span::Left));
-            worst = worst.max(l.cross(r).length());
+            worst = worst.max(normals_apart(l, r));
         }
     }
     worst

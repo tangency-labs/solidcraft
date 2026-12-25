@@ -90,12 +90,13 @@
 use crate::error::{Result, SolidError};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::funcs_basic::CurveFunction;
-use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, CPoint, NOW};
 
 use super::chain::SETTLE;
 use super::field::{coord, fsum, join, knots_of_multiplicity, lin4, ops, xyz};
-use super::targets::{base2, l1, l4, parallel, span, End, EndValues, Frame, Functions, Rows};
+use super::targets::{
+    base2, l1, l4, parallel, reading, span, End, EndValues, Frame, Functions, Rows,
+};
 
 const OP: &str = "nurbs::srf_attach::slopes";
 
@@ -351,11 +352,10 @@ impl Jet {
         let mut fixed = [[CPoint::ZERO; 2]; 2];
         for (sum, curves) in fixed.iter_mut().zip(&s.fixed) {
             for c in curves {
-                let side = if before { Side::Right } else { Side::Left };
                 for (k, slot) in sum.iter_mut().enumerate() {
                     let mut p = [0.0; 4];
                     for (i, x) in p.iter_mut().enumerate() {
-                        let d = coord(c, i)?.derivs(u, side, 1)?;
+                        let d = coord(c, i)?.derivs(u, reading(before), 1)?;
                         *x = d.get(k).copied().unwrap_or(0.0);
                     }
                     let [x, y, z, w] = p;

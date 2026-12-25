@@ -94,6 +94,37 @@ fn the_places_smooth_an_uneven_edge() {
     assert!(got.iter().zip(lines).all(|(a, b)| (a - b).abs() <= 1e-12));
 }
 
+/// The edge `x = u³` stands still at its start, where every place up to a thousandth has its length to
+/// `1e-9` of the whole: a length is still found at its cube root, to the last step's [`CLOSE`] and what it
+/// leaves, and the places run forward. The same from the other end, as far as `1 - x` holds the length.
+#[test]
+fn a_length_is_found_where_the_edge_stands_still() {
+    for k in [1e-2, 1.0, 1e3] {
+        let edge = |x: [f64; 4]| {
+            let points = x.map(|x| CPoint::from_point(Vec3::new(x * k, 0.0, 0.0)));
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            Curve::new(points.to_vec(), 3, knots).unwrap()
+        };
+        let (from, to) = (edge([0.0, 0.0, 0.0, 1.0]), edge([0.0, 1.0, 1.0, 1.0]));
+        let (from, to) = (Lengths::new(&[&from], &[]), Lengths::new(&[&to], &[]));
+        let (from, to) = (from.unwrap(), to.unwrap());
+        let mut last = [0.0, 1.0];
+        for place in [1e-8, 1e-6, 1e-4, 1e-3, 0.1, 0.5, 0.9] {
+            let got = from.at(place * place * place * k).unwrap();
+            assert!((got - place).abs() <= 4.0 * CLOSE, "{got}, not {place}");
+            assert!(got > last[0], "{got} after {}", last[0]);
+            last[0] = got;
+            if place >= 1e-3 {
+                let got = to.at((1.0 - place * place * place) * k).unwrap();
+                let want = 1.0 - place;
+                assert!((got - want).abs() <= 4.0 * CLOSE, "{got}, not {want}");
+                assert!(got < last[1], "{got} before {}", last[1]);
+                last[1] = got;
+            }
+        }
+    }
+}
+
 #[test]
 fn an_edge_that_cannot_be_measured_is_refused() {
     let still = edge(0.0, 2.0, [0.0; 5]);

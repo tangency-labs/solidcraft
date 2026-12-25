@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::nurbs::srf_attach::field::{plane, sphere, Sense};
+use crate::nurbs::srf_attach::loops::closed_side_plan_orders;
 
 /// A straight edge from `a` to `b`, cubic.
 fn line(a: Vec3, b: Vec3) -> Curve {
@@ -850,6 +851,146 @@ fn a_row_stops_short_of_the_centre_the_edge_turns_about() {
     }
 }
 
+/// Beside the edge `y = 0` that runs on from `u = 1` as `y = (u - 1)²`, one curve whose bend jumps from 0
+/// to 2 at an inner knot, each side of the knot is read from its own span: the turn towards the sheet
+/// leaves the rows the room they have where the edge is two curves that meet there, and the bend of a
+/// wall standing on the edge is `2 / (1 + 4 (u - 1)²)^(3/2)` after the knot, level at it, and 0 before.
+#[test]
+fn a_bend_that_jumps_at_a_knot_is_read_on_its_own_side() {
+    use crate::nurbs::srf_attach::field::{ruled, Ruling};
+    let points = [[0.0, 0.0], [0.5, 0.0], [1.5, 0.0], [2.0, 1.0]]
+        .map(|[x, y]| CPoint::from_point(Vec3::new(x, y, 0.0)));
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0];
+    let edge = Curve::new(points.to_vec(), 2, knots).unwrap();
+    let plan = |ends: &[f64], beside: &dyn Fn(&Curve) -> CrossField| {
+        let fields: Vec<CrossField> = ends
+            .windows(2)
+            .map(|w| beside(&edge.extract_seg(w[0], w[1]).unwrap()))
+            .collect();
+        let pieces: Vec<Piece> = fields
+            .iter()
+            .zip(ends.windows(2))
+            .map(|(field, w)| Piece {
+                range: [w[0], w[1]],
+                ..piece(field, [w[0], w[1]])
+            })
+            .collect();
+        let side = SideInput {
+            pieces: &pieces,
+            order: 1,
+            vertices: &vec![vertex(Vec3::Z); ends.len()],
+            corners: [false, false],
+            lines: &[],
+        };
+        side_plan(&side, None).unwrap()
+    };
+    let mut least = f64::INFINITY;
+    for sense in [Sense::Natural, Sense::Reversed] {
+        let rooms = |ends: &[f64]| {
+            let plan = plan(ends, &|e| plane(e, Vec3::Z, sense, 1).unwrap());
+            let reaches: Vec<_> = (0..ends.len() - 1).map(|i| (i, i + 1)).collect();
+            assert_eq!(plan.rows.len(), reaches.len(), "no joint for the targets");
+            let long = |w: &[f64]| {
+                let three = CPoint::new(3.0, 0.0, 0.0, NOW);
+                Curve::new(vec![three; 2], 1, vec![w[0], w[0], w[1], w[1]]).unwrap()
+            };
+            let lengths: Vec<Curve> = ends.windows(2).map(long).collect();
+            plan.rooms(&reaches, &lengths, &|_, _, _| Ok(0.0)).unwrap()
+        };
+        let (one, two) = (rooms(&[0.0, 2.0]), rooms(&[0.0, 1.0, 2.0]));
+        for i in 0..=32 {
+            let u = f64::from(i) / 16.0;
+            let [got, _] = one[0].read(u, true);
+            let [want, _] = two[usize::from(u > 1.0)].read(u, true);
+            assert!(
+                got == want || (got - want).abs() <= 1e-9 * want,
+                "{got} at {u}, not {want}"
+            );
+            least = least.min(got);
+        }
+    }
+    assert!(least < 0.5, "the edge turns towards the sheet: {least}");
+    let up = Ruling::Axis(Vec3::Z);
+    let wall = plan(&[0.0, 2.0], &|e| ruled(e, up, Sense::Natural, 1).unwrap());
+    for (to, want) in [(0.0, 0.0), (2.0, 2.0)] {
+        let [bend, change] = lean::bend_at(&wall.rows[0], [1.0, to]).unwrap().unwrap();
+        assert!((bend.length() - want).abs() <= 1e-12, "{bend:?} to {to}");
+        assert!(change.length() <= 1e-4, "{change:?} to {to}");
+    }
+}
+
+/// Where rows of two orders meet on the inside of a turn, those of G2 stand out twice as far and leave
+/// the rows of G1 half their room, all along a short edge between two meetings: every meeting still
+/// keeps one row for both its sides, wherever the side starts. A unit circle round the sheet, its rows 3
+/// long, in two short edges at G1 and three long ones at G2: as an open side, with the short edges first,
+/// last and in the middle, and as a closed run from each of its vertices. The longest rows are at the
+/// meeting of the two short edges, 0.2 from the next: half the room of 2/3 and that way.
+#[test]
+fn meetings_in_a_row_are_shortened_alike() {
+    let full = 2.0 * std::f64::consts::PI;
+    let ends = [0.0, 0.2, 0.4, 2.4, 4.4, full];
+    let arc = |a: f64, b: f64| {
+        let ((s0, c0), (s1, c1)) = (det::sin_cos(a), det::sin_cos(b));
+        let (m, w) = (0.5 * (a + b), det::cos(0.5 * (b - a)));
+        let (s, c) = det::sin_cos(m);
+        let points = vec![
+            CPoint::new(c0, s0, 0.0, 1.0),
+            CPoint::new(c, s, 0.0, w),
+            CPoint::new(c1, s1, 0.0, 1.0),
+        ];
+        Curve::new(points, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+    };
+    let row = Vec3::Z * 3.0;
+    for closed in [false, true] {
+        for start in 0..5 {
+            let at: Vec<usize> = (0..5).map(|i| (start + i) % 5).collect();
+            let orders: Vec<usize> = at.iter().map(|&i| if i < 2 { 1 } else { 2 }).collect();
+            let fields: Vec<CrossField> = at
+                .iter()
+                .zip(&orders)
+                .map(|(&i, &k)| {
+                    plane(&arc(ends[i], ends[i + 1]), Vec3::Z, Sense::Reversed, k).unwrap()
+                })
+                .collect();
+            let pieces: Vec<Piece> = fields
+                .iter()
+                .enumerate()
+                .map(|(i, f)| piece(f, [i as f64, i as f64 + 1.0]))
+                .collect();
+            let lines = [1.0, 2.0, 3.0, 4.0];
+            let side = SideInput {
+                pieces: &pieces,
+                order: 2,
+                vertices: &[vertex(row); 6],
+                corners: [false, false],
+                lines: &lines,
+            };
+            let mut plan = if closed {
+                closed_side_plan_orders(&side, &orders, None).unwrap()
+            } else {
+                side_plan_orders(&side, &orders, None).unwrap()
+            };
+            plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+            let made = side_rows(&plan, [None, None], None).unwrap().pieces;
+            let mut longest = 0.0_f64;
+            for i in 0..if closed { 5 } else { 4 } {
+                let before = cross(&made[i], i as f64 + 1.0);
+                let next = (i + 1) % 5;
+                let after = cross(&made[next], next as f64);
+                assert!(
+                    (before - after).length() <= 1e-9,
+                    "closed {closed}, from {start}: {before:?} and {after:?} after edge {i}"
+                );
+                longest = longest.max(before.length());
+            }
+            if closed {
+                let want = 3.0 * (1.0 / 3.0 + 0.2);
+                assert!((longest - want).abs() <= 1e-3, "{longest}, not {want}");
+            }
+        }
+    }
+}
+
 /// What a vertex brings does not see the joints of the curve beside it (module notes, Cuts): two
 /// lines along x meeting at the origin, their neighbours' planes a tenth of a radian apart, so the
 /// vertex has a residual in `T_1`, and at G2 a `δ` and a residual in `T_2`, all to be brought to 0.
@@ -1427,6 +1568,10 @@ fn crease(edge: &Curve, beside: Beside, order: usize, lean: f64, cut: bool) -> f
                 &faces[0]
             };
             let (a, b) = (normal(first, Side::Left), normal(second, Side::Right));
+            for n in [a, b] {
+                let size = n.length();
+                assert!(size > 0.0 && size.is_finite(), "no normal at {joint}, {v}");
+            }
             worst = worst.max(det::atan2(a.cross(b).length(), a.dot(b)));
         }
     }
