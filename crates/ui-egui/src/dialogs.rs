@@ -2363,6 +2363,7 @@ impl Dialog {
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (i.accept != AXIS_PICKS || takes_as_axis(s, sel))
+                    && construct_axis_takes(s, &d.kind, sel)
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
@@ -3356,7 +3357,7 @@ impl Dialog {
             snap.and_then(|f| f.planar(body, face))
                 .unwrap_or_else(|| if sketch { sketch_plane_face(s, body, face) } else { planar_face(s, body, face) }.is_some())
         })?;
-        if inp.rejects(&sel) {
+        if inp.rejects(&sel) || !construct_axis_takes(s, &self.kind, &sel) {
             return None;
         }
         let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
@@ -14031,6 +14032,29 @@ pub(crate) fn takes_as_axis(s: &Session, sel: &Sel) -> bool {
         Sel::Face { .. } => round_axis(s, sel).is_some(),
         _ => true,
     }
+}
+
+/// Whether Axis Through Edge or Axis Through Cylinder can use this pick, so that the field does
+/// not hold what the command then refuses (#39315): the first takes a straight edge, the second an
+/// edge or face with an axis. The edge's exact curve decides, as in the command, not its drawn
+/// points. Every other tool answers `true`.
+fn construct_axis_takes(s: &Session, kind: &Kind, sel: &Sel) -> bool {
+    let Kind::Construct { command, .. } = kind else { return true };
+    match (*command, sel) {
+        ("construct.axis.edge", Sel::Edge { .. }) => is_exact_line(s, sel),
+        ("construct.axis.through_cylinder", Sel::Edge { .. }) => is_exact_line(s, sel) || round_axis(s, sel).is_some(),
+        ("construct.axis.through_cylinder", Sel::Face { .. }) => round_axis(s, sel).is_some(),
+        _ => true,
+    }
+}
+
+/// Whether the curve of a picked edge is a line, as the command finds it (`kernel::datum::edge_line`).
+fn is_exact_line(s: &Session, sel: &Sel) -> bool {
+    use solidcraft_engine::kernel;
+    let Sel::Edge { body, index, .. } = sel else { return false };
+    let st = crate::open_meshing::session_world(s);
+    let Some(b) = st.body(body) else { return false };
+    kernel::guard("line of an edge", || kernel::datum::edge_line(&b.body, *index)).is_ok()
 }
 
 /// What the Coil's Axis takes: any axis, and a flat end face, which starts the coil at the face's
