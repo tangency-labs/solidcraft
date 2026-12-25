@@ -236,14 +236,14 @@ fn hostile_lines_are_refused() {
     assert_eq!(refused(Half, &[(0.0, 0.0), (1.0, 0.0), (0.5, 0.0)]), square);
     // It turns away from its arrows, so the quarter it takes is inside its corner: a right turn for arrows on its
     // left, a left turn for arrows on its right. Toward them, it would keep only that quarter.
-    let away = "a half section's cutting line turns away from its arrows";
+    let away = "a half section's cutting line must turn away from its arrows";
     assert_eq!(refused(Half, &[(-5.0, 20.0), (20.0, 20.0), (20.0, 45.0)]), away);
     assert_eq!(line(Half, &[(-5.0, 20.0), (20.0, 20.0), (20.0, -5.0)], ArrowSide::Right).unwrap_err().to_string(), away);
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]), "an offset section's cutting line has an even number of points, 4 or more");
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0)]), "an offset section's cutting line has an even number of points, 4 or more");
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.1, 1.0), (2.0, 1.0)]), "an offset section's cutting line turns only square corners");
     // A leg back the other way, or one off parallel by more than the tolerance (its step square).
-    let along = "an offset section's legs all run the same way as its first";
+    let along = "every leg of an offset section must run the same way as its first one";
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]), along);
     assert!(line(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (2.0, 1.0)], Left).is_ok());
     let aligned = "an aligned section's arms meet at an angle, not straight on or folded back";

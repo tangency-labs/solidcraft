@@ -145,7 +145,7 @@ impl CuttingLine {
                 require(turns().all(|(_, cos)| cos.abs() <= PARALLEL), || "a half section's cutting line turns a square corner".into())?;
                 // Away from its arrows, so that it keeps three quarters: left (a positive sine) for arrows on its right.
                 let turns_left = turns().all(|(sin, _)| sin > 0.0);
-                require(turns_left == (arrows == ArrowSide::Right), || "a half section's cutting line turns away from its arrows".into())?;
+                require(turns_left == (arrows == ArrowSide::Right), || "a half section's cutting line must turn away from its arrows".into())?;
             }
             SectionKind::Offset => {
                 require(points.len() >= 4 && points.len().is_multiple_of(2), || {
@@ -156,7 +156,7 @@ impl CuttingLine {
                 // along it and its ends, carried on, never meet it.
                 let first = segments.first().copied().unwrap_or(Vec2::ZERO);
                 let along = segments.iter().step_by(2).map(|leg| sin_cos(first, *leg)).all(|(sin, cos)| sin.abs() <= PARALLEL && cos > 0.0);
-                require(along, || "an offset section's legs all run the same way as its first".into())?;
+                require(along, || "every leg of an offset section must run the same way as its first one".into())?;
             }
             SectionKind::Aligned => {
                 require(points.len() == 3, || "an aligned section's cutting line has 3 points, the centre in the middle".into())?;

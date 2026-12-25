@@ -12895,7 +12895,7 @@ fn a_refused_cutting_line_drag_sends_nothing_and_says_why() {
     assert_eq!(h.app.session.undo.len(), undo, "nothing sent");
     assert_eq!(section_kept(&h, section).0, before, "the line as it was");
     let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-    assert_eq!(said, crate::friendly_error("drawing.view.edit", "a half section's cutting line turns away from its arrows"));
+    assert_eq!(said, crate::friendly_error("drawing.view.edit", "a half section's cutting line must turn away from its arrows"));
 }
 
 /// While a drag would be refused, all of the reason shows on a plate within the part of the sheet no
