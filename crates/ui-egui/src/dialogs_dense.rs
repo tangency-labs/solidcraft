@@ -2993,10 +2993,47 @@ fn measure_spacing_rows(app: &SolveApp, host: &mut impl ToolBody, sp: &Value, du
     render(host, [Field::content("spacing_results", crate::tool_form::Content::Report(&rows))]);
 }
 
+/// A single circle's size: the lines any item has, its diameter and radius to choose. The chosen
+/// one is drawn on the circle in the view; clicked again, it is put away.
+fn measure_circle_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value, show: &mut Option<Shown>, dual: bool) {
+    let current = crate::dialogs::shown_circle(r, *show).map(|(which, ..)| which);
+    let choices = [("diameter", Shown::Diameter), ("radius", Shown::Radius)];
+    let rows = crate::quick_measure::item_lines_with_units(app, &r["items"][0], dual)
+        .into_iter()
+        .enumerate()
+        .map(|(k, line)| {
+            let choice = choices.get(k);
+            solidcraft_ui_intent::form::Readout {
+                key: choice.map_or_else(|| format!("measure_item_0_{k}"), |(key, _)| (*key).to_owned()),
+                name: if k == 0 { format!("{}  {line}", tr!("measure.item", number = "1")) } else { line },
+                value: String::new(),
+                secondary: None,
+                copy_text: String::new(),
+                selected: choice.map(|(_, which)| Some(*which) == current),
+                copy: false,
+                flagged: false,
+            }
+        })
+        .collect();
+    let (mut chosen, mut hovered) = (None, None);
+    let lines = crate::tool_form::Accessory::Readouts {
+        namespace: "measure",
+        secondary_label: None,
+        wrapped: true,
+        rows,
+        chosen: &mut chosen,
+        hovered: &mut hovered,
+    };
+    render(host, [Field::accessory("measured_items", lines).with_help(tr!("measure.circle_help"))]);
+    if let Some((_, which)) = chosen.and_then(|k| choices.get(k)) {
+        *show = (current != Some(*which)).then_some(*which);
+    }
+}
+
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
-/// for three or more round items, their spacing ([`measure_spacing_rows`]). A single circle's
-/// diameter and radius are rows to choose: the chosen one is drawn on the circle in the view.
+/// for three or more round items, their spacing ([`measure_spacing_rows`]), and for a circle alone,
+/// its size ([`measure_circle_rows`]).
 fn measure_rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
@@ -3034,25 +3071,17 @@ fn measure_rows(
         measure_spacing_rows(app, host, sp, *dual);
         return;
     }
+    if crate::dialogs::measured_circle(r).is_some() {
+        measure_circle_rows(app, host, r, show, *dual);
+        return;
+    }
     let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
     let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
     let mut rows = Vec::new();
     let mut measurements = Vec::new();
-    let circle = crate::dialogs::measured_circle(r).is_some();
-    if circle {
-        for (name, key, choice) in [
-            (solidcraft_engine::doc::tolerance::DIAMETER_SIGN, "diameter", Some(Shown::Diameter)),
-            ("R", "radius", Some(Shown::Radius)),
-            (tr!("Circumference"), "circumference", None),
-        ] {
-            let value = &r["items"][0][key];
-            rows.push((key.to_owned(), name.to_owned(), primary_mm(value), secondary_mm(value), copy_mm(value), choice, false));
-        }
-    }
     for (i, item) in r["items"].as_array().into_iter().flatten().enumerate() {
-        // A single circle's lines are the rows above.
-        for (k, line) in crate::quick_measure::item_lines_with_units(app, item, *dual).into_iter().enumerate().skip(rows.len()) {
+        for (k, line) in crate::quick_measure::item_lines_with_units(app, item, *dual).into_iter().enumerate() {
             // Item descriptions include coordinate triples: keep the complete line wrapping
             // above the comparable results, without widening their value/action columns.
             let text = if k == 0 {
@@ -3066,7 +3095,7 @@ fn measure_rows(
     }
     render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
     let distance = shown_distance(r, *show);
-    let current = crate::dialogs::shown_circle(r, *show).or(distance).map(|(now, ..)| now);
+    let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
         if r.get("center_distance").is_some() {
             for (which, label, key) in [
@@ -3126,25 +3155,22 @@ fn measure_rows(
         })
         .collect();
     let (mut chosen, mut hovered) = (None, None);
-    let mut results = Field::accessory(
-        "measure_results",
-        crate::tool_form::Accessory::Readouts {
-            namespace: "measure",
-            secondary_label,
-            wrapped: false,
-            rows: readouts,
-            chosen: &mut chosen,
-            hovered: &mut hovered,
-        },
+    render(
+        host,
+        [Field::accessory(
+            "measure_results",
+            crate::tool_form::Accessory::Readouts {
+                namespace: "measure",
+                secondary_label,
+                wrapped: false,
+                rows: readouts,
+                chosen: &mut chosen,
+                hovered: &mut hovered,
+            },
+        )],
     );
-    if circle {
-        results = results.with_help(tr!("measure.circle_help"));
-    }
-    render(host, [results]);
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
-        // A pair always shows one of its distances; a circle's size chosen again is put away.
-        let again = circle && current == Some(*selection);
-        *show = (!again).then_some(*selection);
+        *show = Some(*selection);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
 }

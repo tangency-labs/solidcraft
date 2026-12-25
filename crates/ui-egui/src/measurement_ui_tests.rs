@@ -506,7 +506,10 @@ fn assert_span_joins(h: &mut Harness, a: cad_values::Vec3, b: cad_values::Vec3, 
 fn a_circles_diameter_or_radius_row_draws_it_on_the_picked_rim() {
     let mut h = plate_with_a_hole(true);
     // Two rims about one axis: the counterbore's at the top, the hole's at its floor.
-    for (z, radius, across, half) in [(5.0, 4.0, "⌀8.00 mm", "R4.00 mm"), (4.0, 2.0, "⌀4.00 mm", "R2.00 mm")] {
+    for (z, radius, across, half, lines) in [
+        (5.0, 4.0, "⌀8.00 mm", "R4.00 mm", ["Item 1  ⌀  8.00 mm", "R  4.00 mm", "Circumference  25.13 mm"]),
+        (4.0, 2.0, "⌀4.00 mm", "R2.00 mm", ["Item 1  ⌀  4.00 mm", "R  2.00 mm", "Circumference  12.57 mm"]),
+    ] {
         let centre = cad_values::Vec3::new(10.0, 5.0, z);
         let items = vec![rim(&h, centre, radius)];
         measure_only(&mut h, items);
@@ -514,15 +517,15 @@ fn a_circles_diameter_or_radius_row_draws_it_on_the_picked_rim() {
         h.call("ui.view", json!({"view":"fit"}));
         let measured = result(&h).clone();
         let text = painted_text(&mut h);
-        for want in [across.trim_start_matches('⌀'), half.trim_start_matches('R'), "Circumference"] {
-            assert!(text.iter().any(|s| s == want), "{want} in the panel: {text:?}");
-        }
+        assert!(lines.iter().all(|line| text.iter().any(|s| s == line)), "the panel's lines: {text:?}");
         assert!(crate::scenario::handle_at("measure:label").is_none() && painted_spans(&mut h).is_empty(), "nothing chosen, nothing drawn");
 
         choose(&mut h, "diameter");
         let (d, a, b) = circle_ends(&h).unwrap();
-        assert_eq!(d, 2.0 * radius);
-        assert!((a.dist(b) - d).abs() < 1e-12 && ((a + b) * 0.5).dist(centre) < 1e-12, "across the circle: {a:?} {b:?}");
+        assert!(
+            (d - 2.0 * radius).abs() < 1e-12 && (a.dist(b) - d).abs() < 1e-12 && ((a + b) * 0.5).dist(centre) < 1e-12,
+            "across the circle: {a:?} {b:?}"
+        );
         assert!([a, b].iter().all(|p| (p.dist(centre) - radius).abs() < 1e-12 && (p.z - z).abs() < 1e-12), "on the rim: {a:?} {b:?}");
         assert_span_joins(&mut h, a, b, across);
         let text = painted_text(&mut h);
@@ -531,7 +534,10 @@ fn a_circles_diameter_or_radius_row_draws_it_on_the_picked_rim() {
 
         choose(&mut h, "radius");
         let (d, a, b) = circle_ends(&h).unwrap();
-        assert!(d == radius && a.dist(centre) < 1e-12 && (b.dist(centre) - radius).abs() < 1e-12 && (b.z - z).abs() < 1e-12, "{a:?} {b:?}");
+        assert!(
+            (d - radius).abs() < 1e-12 && a.dist(centre) < 1e-12 && (b.dist(centre) - radius).abs() < 1e-12 && (b.z - z).abs() < 1e-12,
+            "{a:?} {b:?}"
+        );
         assert_span_joins(&mut h, a, b, half);
         let text = painted_text(&mut h);
         assert!(text.iter().any(|s| s == half) && !text.iter().any(|s| s == across), "{text:?}");
@@ -618,7 +624,7 @@ fn a_circles_label_follows_the_units() {
     let text = painted_text(&mut h);
     // 4 mm is 0.15748 in, 2 mm 0.07874 in.
     assert!(text.iter().any(|s| s == "⌀4.00 mm [0.1575 in]"), "{text:?}");
-    assert!(text.iter().any(|s| s == "0.0787 in"), "the panel's second column has the radius: {text:?}");
+    assert!(text.iter().any(|s| s == "R  2.00 mm [0.0787 in]"), "the panel has both units too: {text:?}");
     h.app.run("document.units", json!({"units":"in"})).unwrap();
     choose(&mut h, "radius");
     let text = painted_text(&mut h);
@@ -650,7 +656,7 @@ fn only_a_single_whole_circle_can_show_its_size_in_the_view() {
     assert!(crate::scenario::handle_at("dialog:list:radius").is_none(), "an arc has no row to choose");
     measure_only(&mut h, curve(&circle));
     let (d, a, b) = circle_ends(&h).expect("the radius is still chosen");
-    assert!(d == 3.0 && a.dist(cad_values::Vec3::new(40.0, 0.0, 0.0)) < 1e-12 && (a.dist(b) - 3.0).abs() < 1e-12, "{a:?} {b:?}");
+    assert!((d - 3.0).abs() < 1e-12 && a.dist(cad_values::Vec3::new(40.0, 0.0, 0.0)) < 1e-12 && (a.dist(b) - 3.0).abs() < 1e-12, "{a:?} {b:?}");
 }
 
 #[test]
