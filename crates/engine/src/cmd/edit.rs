@@ -2884,7 +2884,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|point| {
                     old.iter().position(|w| w.dist(*point) < 1e-9).filter(|&k| {
                         let mut on = before.bodies.iter().filter(|m| body.as_ref().is_none_or(|named| named.0 == m.name));
-                        f.edge_names.get(k).is_some_and(|n| !n.is_empty() && on.any(|m| solidcraft_doc::naming::find_edge(m, n, *point).is_ok()))
+                        // A name the build does not trust (an older design's, of another body's edge) is made anew.
+                        solidcraft_doc::trusted_edge_name(&f, k, *point)
+                            .is_some_and(|n| on.any(|m| solidcraft_doc::naming::find_edge(m, n, *point).is_ok()))
                     })
                 })
                 .collect();

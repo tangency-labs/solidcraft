@@ -678,6 +678,31 @@ fn a_blends_saved_edge_points_sent_again_keep_it_on_its_edges() {
     }
 }
 
+/// An older build named every edge of a blend over two bodies on the first one. The build does not
+/// trust such a name (its reference box does not hold the pick), and sending the saved point again
+/// still names the edge it lies on.
+#[test]
+fn a_blends_name_of_another_bodys_edge_is_made_anew_when_its_point_is_sent_again() {
+    let mut s = crate::session();
+    for x in [0, 100] {
+        run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 20, "width": 20, "height": 10}));
+    }
+    let (other, pick) = ([10, 0, 10], json!([110, 0, 10]));
+    let meta = |s: &Session, id: u64| s.doc.feature(id).map(|f| (f.edge_names.clone(), f.edge_refs.clone())).unwrap();
+    let id = run(&mut s, "solid.fillet", json!({"edges": [other], "radius": 2}))["feature"].as_u64().unwrap();
+    let wrong = meta(&s, id);
+    run(&mut s, "edit.undo", json!({}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [pick], "radius": 2}))["feature"].as_u64().unwrap();
+    let real = meta(&s, id);
+    assert_ne!(real, wrong);
+    if let Some(f) = s.doc_mut().feature_mut(id) {
+        (f.edge_names, f.edge_refs) = wrong;
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"edges": [pick]}}));
+    assert_eq!(meta(&s, id), real);
+    assert_eq!(shell_error(&s, id), None);
+}
+
 /// Regression (#21380): an edit to a Fillet or Chamfer that omits `edges` (such as changing
 /// `radius` or `distance`) keeps its stored `edge_names` and `edge_refs`, whereas sending `edges`
 /// — even at the exact same coordinates (#16661) — reselects broken edge references now.

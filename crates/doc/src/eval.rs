@@ -19274,7 +19274,7 @@ fn in_ref_box(r: &EdgeRef, p: Vec3) -> bool {
 /// blends over several bodies were split by body named every edge on the first edge's body: the
 /// name of a pick on another body is that body's nearest edge, and the reference's box (that
 /// body's) does not hold the pick. Such a name (and its reference) is not used.
-fn trusted_edge_name(f: &Feature, i: usize, p: Vec3) -> Option<&str> {
+pub fn trusted_edge_name(f: &Feature, i: usize, p: Vec3) -> Option<&str> {
     let n = f.edge_names.get(i).filter(|n| !n.is_empty())?;
     match f.edge_refs.get(i) {
         Some(r) if !in_ref_box(r, p) => None,
