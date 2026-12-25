@@ -4878,12 +4878,13 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
 /// each other, their union is the outline round them ([`Outside`]). Two areas beside curves a hair
 /// apart can have different copies of what is between them: united, they stay apart, or the
 /// outline runs into the gap and back, which the kernel refuses (#39100). Then the outline round
-/// them all is taken instead.
-pub fn merge_picked(profiles: &[Profile], regions: &[Region2]) -> Vec<Region2> {
+/// them all is taken instead. The second list is the other of the two, for a caller to build where
+/// the kernel refuses the first; `None` where there is no other.
+pub fn merge_picked(profiles: &[Profile], regions: &[Region2]) -> (Vec<Region2>, Option<Vec<Region2>>) {
     let merged = merge_regions(regions);
     let free_form = |s: &Seg2| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. });
     if regions.len() < 2 || regions.iter().any(|r| !r.holes.is_empty()) || !regions.iter().flat_map(|r| &r.outer.segs).any(free_form) {
-        return merged;
+        return (merged, None);
     }
     let mut by_area: std::collections::HashMap<u64, Vec<&Profile>> = std::collections::HashMap::new();
     for p in profiles {
@@ -4892,15 +4893,15 @@ pub fn merge_picked(profiles: &[Profile], regions: &[Region2]) -> Vec<Region2> {
     let mut around: Vec<(&Arc<Outside>, usize)> = Vec::new();
     for r in regions {
         let like = by_area.get(&r.area().to_bits());
-        let Some(p) = like.and_then(|ps| ps.iter().find(|p| p.region.outer.segs == r.outer.segs)) else { return merged };
-        let Some(outside) = &p.outside else { return merged };
+        let Some(p) = like.and_then(|ps| ps.iter().find(|p| p.region.outer.segs == r.outer.segs)) else { return (merged, None) };
+        let Some(outside) = &p.outside else { return (merged, None) };
         match around.iter_mut().find(|(o, _)| Arc::ptr_eq(o, outside)) {
             Some((_, n)) => *n += 1,
             None => around.push((outside, 1)),
         }
     }
     if around.iter().any(|(o, n)| o.regions != *n) {
-        return merged;
+        return (merged, None);
     }
     // Two curves a hair apart can meet at a corner a little off one of them.
     let closed = |l: &Loop2| {
@@ -4918,18 +4919,17 @@ pub fn merge_picked(profiles: &[Profile], regions: &[Region2]) -> Vec<Region2> {
         }
         Some(Region2 { outer: Loop2 { segs }, holes: Vec::new() })
     };
-    let Some(whole) = around.iter().flat_map(|(o, _)| &o.loops).map(closed).collect::<Option<Vec<Region2>>>() else { return merged };
+    let Some(whole) = around.iter().flat_map(|(o, _)| &o.loops).map(closed).collect::<Option<Vec<Region2>>>() else { return (merged, None) };
     let length = |rs: &[Region2]| rs.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).map(Seg2::length).sum::<f64>();
     let area = |rs: &[Region2]| rs.iter().map(Region2::area).sum::<f64>();
     let (long, wide) = (length(&whole), area(regions));
     // The outline has to hold what the areas do, but for what is between the drawings.
     if whole.is_empty() || (area(&whole) - wide).abs() > APART * long {
-        return merged;
+        return (merged, None);
     }
-    let folded = length(&merged) > long + 4.0 * APART;
     // More than the outline holds is a strip between the drawings, which the union has kept.
     let lost = area(&whole) - area(&merged) > 1e-4 * long;
-    if merged.len() != whole.len() || folded || lost { whole } else { merged }
+    if merged.len() != whole.len() || lost { (whole, Some(merged)) } else { (merged, Some(whole)) }
 }
 
 /// How thin a region is a hairline sliver to [`with_slivers_between`]: 5 µm (sketch units are

@@ -15415,7 +15415,7 @@ fn refuse_loft_holes(r: &Region2) -> Result<()> {
 /// far each offset curve runs on (or is trimmed), whether the corner cuts in, or why the rule
 /// refuses it. A dialog offers the other rules where the chosen one is a poor fit.
 pub fn draft_corner_options(ss: &SolvedSketch, sel: &ProfileSel, distance: f64, taper: f64) -> Result<Vec<kernel::CornerReport>> {
-    let regions = solidcraft_sketch::merge_picked(&ss.profiles, &select_profiles(ss, sel)?);
+    let (regions, _) = solidcraft_sketch::merge_picked(&ss.profiles, &select_profiles(ss, sel)?);
     let mut out = Vec::new();
     for r in &regions {
         out.extend(kernel::draft_corners(r, distance, taper)?);
@@ -23111,7 +23111,7 @@ fn revolve_profile(
 ) -> Result<(SolvedSketch, Vec<Region2>, Vec2, Vec2)> {
     let mut ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
     revolve_axis_profiles(&mut ss, sketch, axis);
-    let regions = solidcraft_sketch::merge_picked(&ss.profiles, &select_profiles(&ss, profiles)?);
+    let regions = picked_regions(&ss, profiles)?;
     let (o, d) = revolve_axis(
         Some(doc),
         f.component,
@@ -23707,27 +23707,49 @@ fn join_apart_tools(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     Ok(out)
 }
 
-/// Whether an extrude's tools are being built again with the hairline slivers beside its
-/// profiles ([`with_slivers`]), and whether it found any.
-struct SliverRetry {
-    wanted: std::cell::Cell<bool>,
+/// What an extrude or a revolve that failed in the kernel is built again with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// The other outline of its picked areas ([`solidcraft_sketch::merge_picked`]).
+    Outline,
+    /// The hairline slivers beside its profiles.
+    Slivers,
+}
+
+/// What a feature's tools are being built again with ([`built_again`]), and whether there was any.
+struct Retry {
+    wanted: std::cell::Cell<Option<Again>>,
     taken: std::cell::Cell<bool>,
 }
 
 thread_local! {
-    static SLIVERS: SliverRetry = const { SliverRetry { wanted: std::cell::Cell::new(false), taken: std::cell::Cell::new(false) } };
+    static BUILT_AGAIN: Retry = const { Retry { wanted: std::cell::Cell::new(None), taken: std::cell::Cell::new(false) } };
 }
 
-/// An extrude that failed in the kernel, built again with the hairline slivers lying along its
+/// The regions the picked `profiles` of `ss` make together ([`solidcraft_sketch::merge_picked`]).
+fn picked_regions(ss: &SolvedSketch, profiles: &ProfileSel) -> Result<Vec<Region2>> {
+    let (regions, other) = solidcraft_sketch::merge_picked(&ss.profiles, &select_profiles(ss, profiles)?);
+    Ok(match other {
+        Some(other) if BUILT_AGAIN.with(|s| s.wanted.get()) == Some(Again::Outline) => {
+            BUILT_AGAIN.with(|s| s.taken.set(true));
+            other
+        }
+        _ => regions,
+    })
+}
+
+/// An extrude or a revolve that failed in the kernel, built again with the other outline of its
+/// picked areas, where curves a hair apart give two ([`solidcraft_sketch::merge_picked`], #39100).
+/// If that is no help, an extrude is built again with the hairline slivers lying along its
 /// picked profiles taken along ([`solidcraft_sketch::with_slivers_between`], #11924). A circle and
 /// an arc drawn almost on it split the regions beside them into halves with slivers a micron
 /// wide between; picked without them, the extrude would leave walls that thin, which the
 /// kernel refuses ("SMLib failed (status 1005)", "not a closed solid"). Only after a failure,
 /// so a design that builds keeps its result. `None` when that does not apply (not a plain
-/// extrude, a failure outside the kernel, a cancelled evaluation, no sliver beside the
+/// extrude or a revolve, a failure outside the kernel, a cancelled evaluation, no sliver beside the
 /// profiles): the first failure then stands.
 #[allow(clippy::too_many_arguments)]
-fn with_slivers(
+fn built_again(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     f: &Feature,
@@ -23737,23 +23759,31 @@ fn with_slivers(
     warning: &mut Option<String>,
     failure: &DocError,
 ) -> Option<Result<Vec<Traced>>> {
-    if !matches!(&f.kind, FeatureKind::Extrude { thin: None, .. })
+    let extrude = matches!(&f.kind, FeatureKind::Extrude { thin: None, .. });
+    if !(extrude || matches!(&f.kind, FeatureKind::Revolve { .. }))
         || !matches!(failure, DocError::Kernel(_))
         || kernel::watch::cancelled()
         || crate::progress::cancelled()
     {
         return None;
     }
-    SLIVERS.with(|s| {
-        s.wanted.set(true);
-        s.taken.set(false);
-    });
-    let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning, true);
-    let taken = SLIVERS.with(|s| {
-        s.wanted.set(false);
-        s.taken.replace(false)
-    });
-    taken.then_some(tools)
+    let mut again = |with: Again| {
+        BUILT_AGAIN.with(|s| {
+            s.wanted.set(Some(with));
+            s.taken.set(false);
+        });
+        let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning, true);
+        let taken = BUILT_AGAIN.with(|s| {
+            s.wanted.set(None);
+            s.taken.replace(false)
+        });
+        taken.then_some(tools)
+    };
+    match again(Again::Outline) {
+        Some(Ok(tools)) => Some(Ok(tools)),
+        _ if extrude => again(Again::Slivers),
+        _ => None,
+    }
 }
 
 /// Result of checking the host face of a loft end section when end continuity is above G0.
@@ -23831,18 +23861,18 @@ fn feature_tools_with_constructor(
                     closed_walls = closed;
                     regions
                 }
-                None if SLIVERS.with(|s| s.wanted.get()) => {
+                None if BUILT_AGAIN.with(|s| s.wanted.get()) == Some(Again::Slivers) => {
                     let picked = select_profiles(&ss, profiles)?;
                     let all: Vec<Region2> = ss.profiles.iter().map(|p| p.region.clone()).collect();
                     let with = solidcraft_sketch::with_slivers_between(&all, &picked);
                     if with.len() == picked.len() {
-                        // No sliver to take along: the first failure stands ([`with_slivers`]).
+                        // No sliver to take along: the first failure stands ([`built_again`]).
                         return Err(DocError::Invalid("no hairline sliver beside the profiles".into()));
                     }
-                    SLIVERS.with(|s| s.taken.set(true));
+                    BUILT_AGAIN.with(|s| s.taken.set(true));
                     solidcraft_sketch::merge_regions(&with)
                 }
-                None => solidcraft_sketch::merge_picked(&ss.profiles, &select_profiles(&ss, profiles)?),
+                None => picked_regions(&ss, profiles)?,
             };
             // A thin wall's sides are named by the curves they run beside.
             let thin_roles = match thin {
@@ -37342,7 +37372,7 @@ fn eval_feature_kind(
             let mut to_body = Vec::new();
             let tools = match feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true) {
                 Ok(tools) => tools,
-                Err(e) => match with_slivers(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
+                Err(e) => match built_again(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
                     Some(tools) => tools?,
                     None => return Err(e),
                 },
