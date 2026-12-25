@@ -2582,12 +2582,14 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             let released = release_extended_copies(sk, doc, sketch, ids, cmd)?;
             return Ok((extend_pair(sk, ids, *ats, cmd)?, released));
         }
+        // Before the curve is looked up: what is left of a rounded outline is refused as long as its
+        // offset holds it, and the release solves the sketch.
+        let released = match str_(p, "curve") {
+            Some(id) => release_extended_copies(sk, doc, sketch, &[id.to_string()], cmd)?,
+            None => Vec::new(),
+        };
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
-        let id = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
-        let released = release_extended_copies(sk, doc, sketch, std::slice::from_ref(&id), cmd)?;
-        // The release solves the sketch, so the curve is looked up again.
-        let ci = curve_by_id(sk, &id, cmd)?;
         refuse_offset_ends(sk, ci, "extend", cmd)?;
         // An infinite line already reaches across the view: moving one of its two points would
         // move the whole line instead of extending it.
@@ -2704,9 +2706,11 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
 }
 
 /// Give line `ci` a new end at `q` and leave `end` where it is, with whatever holds it and
-/// whichever other curves use it. `None` when the line itself cannot reach `q`.
+/// whichever other curves use it. A distance that places the whole line stays with the line
+/// ([`keep_line_distances`]). `None` when the line itself cannot reach `q`.
 fn detach_line_end(sk: &mut Sketch, ci: usize, end: usize, q: Vec2, stop: Option<usize>, cutter: Option<usize>) -> Result<Option<String>> {
     let mut detached = sk.clone();
+    keep_line_distances(&mut detached, ci, end);
     let new = detached.add_point(q, None)?;
     if let Some(line) = detached.curves.get_mut(ci) {
         line.kind.map_points(&|p| if p == end { new } else { p });
@@ -2733,6 +2737,31 @@ fn detach_line_end(sk: &mut Sketch, ci: usize, end: usize, q: Vec2, stop: Option
         return Ok(Some(moved));
     }
     Ok(None)
+}
+
+/// Whether `k` is a distance from end `e` of line `l` to a line held parallel to `l`. It places the
+/// whole line, not the end: sliding the end along its line keeps it. A released offset line carries
+/// its offset distance this way (#8903).
+fn places_line_by_end(sk: &Sketch, l: usize, e: usize, k: &ConstraintKind) -> bool {
+    match *k {
+        ConstraintKind::PointLineDistance { p, l: from, .. } if p == e && from != l => {
+            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if (a == l && b == from) || (a == from && b == l)))
+        }
+        _ => false,
+    }
+}
+
+/// Before end `e` of line `l` is moved or left behind: the distances that place the whole line
+/// ([`places_line_by_end`]) are measured from its other end instead, which stays.
+fn keep_line_distances(sk: &mut Sketch, l: usize, e: usize) {
+    let Some(CurveKind::Line { a, b }) = sk.curves.get(l).map(|c| &c.kind) else { return };
+    let stays = if *a == e { *b } else { *a };
+    let moved: Vec<usize> = sk.constraints.iter().enumerate().filter(|(_, k)| places_line_by_end(sk, l, e, &k.kind)).map(|(i, _)| i).collect();
+    for i in moved {
+        if let Some(ConstraintKind::PointLineDistance { p, .. }) = sk.constraints.get_mut(i).map(|k| &mut k.kind) {
+            *p = stays;
+        }
+    }
 }
 
 /// Whether `end` is coincident with a point that some curve uses. That point can move with the
@@ -3385,16 +3414,6 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     let (na, nb) = (if t >= 0.5 { a1 } else { a0 }, if u >= 0.5 { b1 } else { b0 });
     // An end already at the meeting point does not move, so what holds it does not matter.
     let at_meet = |sk: &Sketch, e: usize| sk.point(e).is_some_and(|q| q.dist(meet) <= 1e-9 * (1.0 + meet.len()));
-    // A distance from end `e` of line `l` to a line held parallel to `l` places the whole line, not
-    // the end: sliding the end along its line keeps that distance. A released offset line carries
-    // its offset distance this way (#8903), so its end stays free to move to the corner, and the
-    // distance moves to the line's other end, which stays (#24878).
-    let slides = |sk: &Sketch, l: usize, e: usize, k: &ConstraintKind| match *k {
-        ConstraintKind::PointLineDistance { p, l: from, .. } if p == e && from != l => {
-            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if (a == l && b == from) || (a == from && b == l)))
-        }
-        _ => false,
-    };
     for (l, e) in [(la, na), (lb, nb)] {
         if at_meet(sk, e) {
             continue;
@@ -3402,7 +3421,7 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
         let id = sk.curves.get(l).map(|c| c.id.clone()).unwrap_or_default();
         let other_curve = sk.curves.iter().enumerate().any(|(i, c)| i != l && c.kind.uses(e));
         let positioned = sk.points.get(e).is_some_and(|q| q.fixed || q.exprs.is_some() || q.link.is_some());
-        let held = sk.constraints.iter().any(|k| k.kind.refers_to_point(e) && !slides(sk, l, e, &k.kind));
+        let held = sk.constraints.iter().any(|k| k.kind.refers_to_point(e) && !places_line_by_end(sk, l, e, &k.kind));
         if e == 0 || other_curve || positioned || sk.is_linked_curve(l) || held {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its end that would move there is held by other geometry")));
         }
@@ -3414,19 +3433,10 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its length is held: extending or cutting it would change that")));
         }
     }
-    // The distances that slide move to the line's end that stays.
-    let mut moved: Vec<(usize, usize)> = Vec::new();
+    // A distance that places the whole line leaves its end free to move to the corner (#24878).
     for (l, e) in [(la, na), (lb, nb)] {
-        if at_meet(sk, e) {
-            continue;
-        }
-        let Some((x, y)) = ends(l) else { continue };
-        let stays = if x == e { y } else { x };
-        moved.extend(sk.constraints.iter().enumerate().filter(|(_, k)| slides(sk, l, e, &k.kind)).map(|(i, _)| (i, stays)));
-    }
-    for (i, stays) in moved {
-        if let Some(ConstraintKind::PointLineDistance { p, .. }) = sk.constraints.get_mut(i).map(|k| &mut k.kind) {
-            *p = stays;
+        if !at_meet(sk, e) {
+            keep_line_distances(sk, l, e);
         }
     }
     for e in [na, nb] {

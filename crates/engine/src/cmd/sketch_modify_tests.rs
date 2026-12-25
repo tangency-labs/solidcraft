@@ -7631,6 +7631,47 @@ fn extend_releases_an_offsets_copy_keeping_its_distance() {
         assert!(now.0.dist(a) < 1e-7 && now.1.dist(b) < 1e-7, "{id}: {now:?}, was {a:?} {b:?}");
     }
 
+    // At its other end the side leaves the corner it shares, and still follows the parameter with
+    // the other sides.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": "2 mm", "side": [-5, -5]}));
+    let out = ids(&offset["curves"]);
+    run(&mut s, "sketch.line", json!({"points": [[-20, -10], [-20, 10]], "ids": ["stop"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["stop"]}));
+    run(&mut s, "sketch.extend", json!({"curve": out[0], "at": [-1, -2]}));
+    for d in [2.0, 5.0] {
+        run(&mut s, "parameters.change", json!({"name": offset["param"], "expression": format!("{d} mm")}));
+        let (a, b) = line(&s, &out[0]);
+        assert!(near(a, -20.0, -d) && (b.y + d).abs() < 1e-7, "{d}: {a:?} {b:?}");
+        let (a, b) = line(&s, &out[2]);
+        assert!((a.y - 30.0 - d).abs() < 1e-7 && (b.y - 30.0 - d).abs() < 1e-7, "{d}: {a:?} {b:?}");
+    }
+
+    // A side left of a rounded outline, inset past its corner rounds: one click extends it.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": "3 mm"}));
+    let outline: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": outline}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": outline, "distance": "5 mm", "side": [20, 15]}));
+    let side = ids(&offset["curves"])
+        .into_iter()
+        .find(|id| {
+            let sk = sketch(&s);
+            let shape = sk.shape(sk.curve_index(id).unwrap());
+            matches!(shape, Some(solidcraft_sketch::Shape::Line { a, b }) if (a.y - 5.0).abs() < 1e-7 && (b.y - 5.0).abs() < 1e-7)
+        })
+        .expect("the lower side");
+    let r = run(&mut s, "sketch.extend", json!({"curve": side, "at": [34, 5]}));
+    assert!(ids(&r["offset_released"]).contains(&side), "{r}");
+    for d in [5.0, 6.0] {
+        run(&mut s, "parameters.change", json!({"name": offset["param"], "expression": format!("{d} mm")}));
+        let (a, b) = line(&s, &side);
+        assert!((a.y - d).abs() < 1e-7 && (b.y - d).abs() < 1e-7 && (a.x.max(b.x) - 40.0).abs() < 1e-7, "{d}: {a:?} {b:?}");
+    }
+
     // An arc's copy grows along its circle and keeps its gap.
     let mut s = new_sketch();
     let arc = ids(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["curves"])[0].clone();
