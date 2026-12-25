@@ -165,14 +165,20 @@ fn side_now(doc: &Document, st: &ModelState, feature: u64, was: &SideLine, at: V
 /// has the name of the line at its middle, and a change to the sketch can part it.
 pub(crate) fn target_on_a_line(doc: &Document, st: &ModelState, b: &ModelBody, index: usize) -> Result<ConfigFaceTarget> {
     let target = doc.flat_face_target(b, index)?;
-    let names = crate::naming::names(b);
-    if target.certificate == Some(FaceCertificate::Lineage)
-        && let (Some(name), Some(info)) = (names.faces.get(index), names.info.get(index))
-        && std::iter::once(name).chain(&info.synonyms).chain(&info.aliases).any(|name| is_guessed(doc, st, name))
-    {
+    if target.certificate == Some(FaceCertificate::Lineage) && lies_off_its_lines(doc, st, b, index) {
         return Err(DocError::Invalid("this face has no supported construction certificate; choose a fixed plane instead".into()));
     }
     Ok(target)
+}
+
+/// Whether face `index` of `b`, a body of `st`, is, or is made from, a side of an extrusion made from
+/// several sketch lines none of which runs exactly along it.
+pub(crate) fn lies_off_its_lines(doc: &Document, st: &ModelState, b: &ModelBody, index: usize) -> bool {
+    let names = crate::naming::names(b);
+    let (Some(name), Some(info)) = (names.faces.get(index), names.info.get(index)) else { return false };
+    // The other lines of such a side are among its other names.
+    let others = || info.synonyms.iter().chain(&info.aliases);
+    others().next().is_some() && std::iter::once(name).chain(others()).any(|name| is_guessed(doc, st, name))
 }
 
 /// [`target_on_a_line`] of the face picked at `p` (in the body's own coordinates): on a side made

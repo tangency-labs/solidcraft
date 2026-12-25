@@ -1208,13 +1208,22 @@ impl Document {
     /// stays exact.
     ///
     /// On a piece a join split off the attached body ([`Document::anchored_body`]), only the exact
-    /// face counts.
+    /// face counts. A side whose sketch lines an edit left meeting a hair off straight is not one:
+    /// an attachment is not made on it either, and it can have the name of a line that was not
+    /// picked (#35622).
     pub fn anchored_face_indices(&self, state: &ModelState, body: &ModelBody, target: &ConfigFaceTarget) -> Result<(Vec<usize>, Option<String>)> {
+        let exact = |indices: Vec<usize>| {
+            let off = |index: &usize| crate::merged_side_names::lies_off_its_lines(self, state, body, *index);
+            if target.certificate == Some(crate::config::FaceCertificate::Lineage) && indices.iter().any(off) {
+                return Err(DocError::Invalid("this face's history is not exact".into()));
+            }
+            Ok((indices, None))
+        };
         if body.definition_name() != target.body && split_piece_of(body.definition_name(), &target.body) {
-            return self.split_face_indices(body, target).map(|indices| (indices, None));
+            return self.split_face_indices(body, target).and_then(exact);
         }
         let error = match self.configuration_face_indices(body, target) {
-            Ok(indices) => return Ok((indices, None)),
+            Ok(indices) => return exact(indices),
             Err(error) => error,
         };
         let Some(crate::config::FaceCertificate::ExtrudeCap { sketch, high, outer, holes }) = &target.certificate else { return Err(error) };
