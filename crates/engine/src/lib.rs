@@ -1071,6 +1071,18 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
     out
 }
 
+/// The component being worked in, and the placement path to it ([`Session::active_component`]).
+pub(crate) type ActiveComponent = (u64, Option<Vec<u64>>);
+
+/// A step that changed the component being worked in (making a component activates it): where it
+/// went from and to. Undo goes back to `from` and Redo on to `to`, so history leaves the user in
+/// the component the step was made in, not at the top of the design.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActiveSwitch {
+    pub(crate) from: ActiveComponent,
+    pub(crate) to: ActiveComponent,
+}
+
 /// Which undo step a [`Snapshot`] is. Two steps can hold the same state (hiding a body, showing it
 /// and hiding it again), and a full history keeps its length, so neither the contents nor the place
 /// in the history tells one step from another.
@@ -1125,6 +1137,8 @@ pub struct Snapshot {
     pub numbers: Vec<(u64, solidcraft_doc::bom::View)>,
     /// The Section Analysis before a step that changed it (none: the step left it alone).
     pub section: Option<SectionState>,
+    /// The component the step switched to, when it did: see [`ActiveSwitch`].
+    pub(crate) active_switch: Option<ActiveSwitch>,
     /// The model's evaluation at this step, for the newest steps only
     /// ([`Session::trim_step_evaluations`]): taking the step offers it to the evaluation, so
     /// undoing an edit in the middle of a long timeline takes the results the features had
@@ -1157,6 +1171,7 @@ impl Snapshot {
             part: None,
             numbers: Vec::new(),
             section: None,
+            active_switch: None,
             evaluated: None,
         }
     }
@@ -1183,6 +1198,7 @@ impl Snapshot {
             part: None,
             numbers: Vec::new(),
             section: None,
+            active_switch: None,
             evaluated: None,
         }
     }
@@ -1210,6 +1226,7 @@ impl Snapshot {
             part: self.part,
             numbers: self.numbers.clone(),
             section: self.section.clone(),
+            active_switch: self.active_switch.clone(),
             evaluated: None,
         }
     }
@@ -2366,6 +2383,12 @@ fn same_but_for_the_id_counter(a: &Document, b: &Document) -> bool {
 }
 
 impl Session {
+    /// Where the component being worked in went since `from`, as the undo step of what did it keeps it.
+    fn active_switch_since(&self, from: &ActiveComponent) -> Option<ActiveSwitch> {
+        let to = (self.active_component, self.active_occurrence_path.clone());
+        (to != *from).then(|| ActiveSwitch { from: from.clone(), to })
+    }
+
     /// The Section Analysis as an undo step keeps it.
     pub fn section_state(&self) -> SectionState {
         SectionState {
@@ -6689,6 +6712,7 @@ impl Session {
                         // A new step ends what could be redone in its part; the other parts' redo
                         // steps still hold, as undo puts back only the part a step changed.
                         let part = before.part;
+                        before.active_switch = self.active_switch_since(&active_before);
                         self.undo.push(before);
                         self.trim_undo_history();
                         self.redo.retain(|step| step.part != part);
