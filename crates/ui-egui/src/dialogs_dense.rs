@@ -2742,6 +2742,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if d.legacy_closed_sheet {
                 keep_as_surface_row(host, &mut d.extra);
             }
+            if let Kind::Surface(k) = &mut d.kind {
+                enter |= crate::dialogs_surface::offset_advanced(host, k, &d.inputs);
+            }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),
         Kind::Plastic(k) => enter |= crate::dialogs_plastic::rows(app, host, k, &d.inputs),
