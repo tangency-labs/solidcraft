@@ -451,10 +451,22 @@ mod tests {
         assert!(!super::picking(&h.app), "Escape ends the picking");
         assert!(h.app.menu.props.is_some() && shows_centre(&h), "and not the window");
 
+        // The window opened over the block: moved aside by its title, it lets the edge be clicked.
+        let [x, y] = h.at(&json!({"world": [20, 0, 0]})).unwrap();
+        let at = egui::pos2(x as f32, y as f32);
+        let window = crate::scenario::rect_of("dialog:window").unwrap();
+        let title = crate::scenario::handle_at("dialog:title").unwrap();
+        h.step(&json!({"drag": [{"handle": "dialog:title"}, [title.x + at.x - window.right() - 80.0, title.y]]})).unwrap();
+        h.frames(3);
+        let window = crate::scenario::rect_of("dialog:window").unwrap();
+        assert!(!window.contains(at) && h.ctx.layer_id_at(at).is_some_and(crate::ui_kit::container::is_canvas), "{at:?} is free of {window:?}");
+
         choose(&mut h);
+        assert!(super::picking(&h.app));
         h.step(&json!({"click": {"world": [20, 0, 0]}})).unwrap();
         h.frames(3);
-        assert!(!super::picking(&h.app));
+        let d = h.app.dialog.as_ref().map(|d| (d.awaiting_pick, d.pick_refused, d.inputs[0].items.clone()));
+        assert!(d.is_none(), "the click is the pick: {d:?}, {:?}, {:?}", h.app.session.selection, h.app.status);
         near(&about(&h)["moment_g_mm2"], 1720.0);
         for label in ["Picked: Edge of Block", "About this axis", "Radius of gyration"] {
             assert!(h.widget(label).is_some(), "{label}");
