@@ -1435,3 +1435,36 @@ fn an_operation_refused_or_wrong_with_a_step_past_a_side_is_done_again_without()
         assert_eq!(around.any(), step);
     }
 }
+
+/// An operation refused with a step past a side and a lens is done again for the lens, and then once
+/// without the step: not for the lens over again, or the tries would multiply.
+#[test]
+fn an_operation_done_again_without_a_step_is_not_done_over_for_its_lenses() {
+    let stands = |r: &std::result::Result<(), u32>| r.is_ok();
+    let tries = std::cell::RefCell::new(Vec::new());
+    let answer = settling_steps_past_sides(
+        || {
+            settling_lenses(
+                || {
+                    PAST_SIDES.with(|c| c.borrow().note());
+                    let lens = CONTACTS.with(|c| {
+                        let c = c.borrow();
+                        c.lenses().note();
+                        !c.lenses().are_left_out()
+                    });
+                    tries.borrow_mut().push((!done_again_without_steps(), lens));
+                    Err(0)
+                },
+                stands,
+            )
+        },
+        stands,
+        |_| None,
+    );
+    assert_eq!(answer, Err(0));
+    // (each with a step or without, and with the lens or without)
+    assert_eq!(
+        *tries.borrow(),
+        [(true, true), (true, false), (false, true)]
+    );
+}

@@ -257,6 +257,14 @@ fn stepping_past_sides<R>(steps: StepsPastSides, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether this thread's operation is done again without steps past sides
+/// ([`settling_steps_past_sides`]). It has then failed with them every other way it can be done
+/// again, and is not done over for the crossing cylinders' lenses ([`settling_lenses`]) and the
+/// curves in doubt ([`solidcore::kernel::DoubtfulCurves`]) once more: the tries would multiply.
+fn done_again_without_steps() -> bool {
+    PAST_SIDES.with(|c| c.borrow().are_left_out())
+}
+
 /// `attempt`, an operation whose booleans may fail, or come out wrong, because an intersection
 /// stepped past a side of a surface that its curve runs along
 /// ([`solidcore::kernel::StepsPastSides`], tangency-labs/solidcraft#39614). Where one did and the
@@ -272,7 +280,7 @@ pub fn settling_steps_past_sides<T>(
     stands: impl Fn(&T) -> bool,
     refuted: impl Fn(&T) -> Option<T>,
 ) -> T {
-    if PAST_SIDES.with(|c| c.borrow().are_left_out()) {
+    if done_again_without_steps() {
         return attempt();
     }
     let steps = StepsPastSides::default();
@@ -381,7 +389,9 @@ fn settled<T>(
         first = reading_contacts(readings.clone(), &mut *attempt);
     }
     let mut others: Vec<ContactReadings> = readings.others().map(by).collect();
-    let curves = readings.other_curves();
+    let curves = readings
+        .other_curves()
+        .filter(|_| !done_again_without_steps());
     others.extend(curves.map(|c| by(ContactReading::default()).with_doubtful_curves(c)));
     settling(first, others, attempt, stands)
 }
@@ -466,7 +476,7 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
 /// passed on and not tried again.
 pub fn settling_lenses<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let own = CONTACTS.with(|c| c.borrow().clone());
-    if own.lenses().are_left_out() {
+    if own.lenses().are_left_out() || done_again_without_steps() {
         return attempt();
     }
     let lenses = CylinderLenses::default();
