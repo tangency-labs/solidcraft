@@ -177,9 +177,17 @@ enum Of {
 }
 
 /// An operand of a step left unchecked: its record, or the body another kernel holds, whose
-/// record is read only should the step's result fail its check.
+/// record is read only should the step's result fail its check. With where its faces came from,
+/// to tell an imported edge from one made here ([`with_loose_edge_note`]).
 #[derive(Debug)]
-enum Operand {
+struct Operand {
+    form: OperandForm,
+    sources: Option<Arc<Vec<Option<crate::FaceSource>>>>,
+}
+
+/// What an [`Operand`]'s record is read from.
+#[derive(Debug)]
+enum OperandForm {
     Record(Arc<Record>),
     Held(Arc<crate::held::HeldCell>),
 }
@@ -187,9 +195,9 @@ enum Operand {
 impl Operand {
     #[track_caller]
     fn record(&self) -> &Arc<Record> {
-        match self {
-            Operand::Record(r) => r,
-            Operand::Held(h) => h.record(std::panic::Location::caller()),
+        match &self.form {
+            OperandForm::Record(r) => r,
+            OperandForm::Held(h) => h.record(std::panic::Location::caller()),
         }
     }
 }
@@ -198,9 +206,12 @@ impl Unchecked {
     pub(crate) fn new(record: &crate::body::RecordCell, what: &str, operands: &[&Body]) -> Unchecked {
         let operands = operands
             .iter()
-            .map(|b| match &b.record {
-                crate::body::RecordCell::Held(h) => Operand::Held(h.clone()),
-                r => Operand::Record(r.arc().clone()),
+            .map(|b| Operand {
+                form: match &b.record {
+                    crate::body::RecordCell::Held(h) => OperandForm::Held(h.clone()),
+                    r => OperandForm::Record(r.arc().clone()),
+                },
+                sources: b.face_sources.clone(),
             })
             .collect();
         let of = match record {
@@ -433,17 +444,23 @@ const EDGE_TOLERANCE_TEST: &str = "SmBrep::Test #59 Tolerance";
 /// times, and an edge a blend trims comes out up to four times looser than it went in.
 const LOOSE_OPERAND_EDGE: f64 = 250.0;
 
-/// `detail`, the check of a step's result, with the loosest edge an operand (`operands`, their
-/// records) brought in where the check refuses an edge's tolerance ([`EDGE_TOLERANCE_TEST`]) and
-/// that edge is loose enough to be behind it (#39712): an import whose edge lies too far off its
-/// faces passes its own check, then a step raises the edge past the limit. Any other refusal is
-/// `detail` as it is.
-pub(crate) fn with_loose_edge_note<'a>(detail: String, operands: impl Iterator<Item = &'a Record>) -> String {
+/// `detail`, the check of a step's result, with the loosest imported edge an operand brought in
+/// (`operands`: their records, and where their faces came from) where the check refuses an edge's
+/// tolerance ([`EDGE_TOLERANCE_TEST`]) and that edge is loose enough to be behind it (#39712): an
+/// import whose edge lies too far off its faces passes its own check, then a step raises the edge
+/// past the limit. Any other refusal is `detail` as it is, and so is one of parts made here.
+pub(crate) fn with_loose_edge_note<'a>(
+    detail: String,
+    operands: impl Iterator<Item = (&'a Record, Option<&'a [Option<crate::FaceSource>]>)>,
+) -> String {
     if !detail.contains(EDGE_TOLERANCE_TEST) {
         return detail;
     }
     let loosest = operands
-        .filter_map(|r| crate::blend::loosest_edge(r, LOOSE_OPERAND_EDGE, |_, e| !e.uses.is_empty()).map(|(edge, tolerance)| (r, edge, tolerance)))
+        .filter_map(|(r, sources)| {
+            let (edge, tolerance) = crate::blend::loosest_imported_edge(r, sources?, LOOSE_OPERAND_EDGE * r.tolerance, |_, _| true)?;
+            Some((r, edge, tolerance))
+        })
         .max_by(|a, b| a.2.total_cmp(&b.2));
     let note = loosest.and_then(|(r, edge, tolerance)| {
         let at = crate::blend::edge_point(&Body::from_record(r.clone()).ok()?, edge)?;
@@ -971,7 +988,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
                 grazing_cut_face(body, &detail, &checks, target.record().faces.len(), tool.record().faces.len()).map(|face| (id, face))
             });
             let detail = with_fold_note(&detail, &checks);
-            let detail = with_loose_edge_note(detail, operands.iter().map(|o| o.record().as_ref()));
+            let detail = with_loose_edge_note(detail, operands.iter().map(|o| (o.record().as_ref(), o.sources.as_deref().map(Vec::as_slice))));
             let detail = format!("{what}: {}: {detail}", refuses(checks.into_iter()));
             if let Some(fold) = body.and_then(|b| b.unchecked.as_deref()).and_then(|u| u.fold.as_deref()) {
                 return Err(folded(fold, &detail));

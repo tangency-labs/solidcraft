@@ -3289,6 +3289,11 @@ fn a_blend_refused_for_a_loose_edges_tolerance_names_the_edge() {
         assert!(said.contains("SmBrep::Test #59 Tolerance"), "{said}");
         assert_eq!(said.matches("the edge at (10.000, 0.000, 10.000) meets its faces only to within ").count(), 1, "{said}");
     }
+    // Faces not known to come from a file are not put down to one.
+    let made_here = part.with_face_sources(None);
+    let (kept, _) = validating(Validation::EachFeature, || fillet(&made_here, &edge, 1.0));
+    let said = check_kept(&kept.unwrap()).unwrap_err().to_string();
+    assert!(said.contains("SmBrep::Test #59 Tolerance") && !said.contains("meets its faces"), "{said}");
 }
 
 /// A tetrahedron whose spline face's control net steps back 0.5 µm along each of its sides

@@ -420,7 +420,7 @@ mod imp {
             }
             out => out,
         };
-        out.map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden))
+        out.map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden, sizes))
     }
 
     /// The blend of picks where two run on into each other past a step
@@ -623,7 +623,7 @@ mod imp {
             .map(|r| (r, ()))
         })
         .map(|(out, (), _)| out)
-        .map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden))
+        .map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden, sizes))
     }
 
     /// [`super::least_setback`]: the set-back blend asked with a setback of a thousandth of the
@@ -671,7 +671,7 @@ mod imp {
             Some(edge_ids) => b.blend_setback_open_edges(blend_kind(kind), edge_ids, sizes, &corners, &distances, tol),
             None => b.blend_setback_open(blend_kind(kind), &picked.points, sizes, &corners, &distances, tol),
         })
-        .map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden))?;
+        .map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden, sizes))?;
         // SMLib's indices in the sheet's own orders.
         let place = |list: &[usize], i: usize| if list.is_empty() { Some(i) } else { list.get(i).copied() };
         let renumber = |hole: &solidcraft_smlib::Hole| -> Result<Vec<(usize, bool)>> {
@@ -744,6 +744,10 @@ mod imp {
             crate::ChamferSide::Distance(d) => ChamferSecond::Distance(d),
             crate::ChamferSide::Angle(a) => ChamferSecond::Angle(a),
         };
+        let blended = match side {
+            crate::ChamferSide::Distance(d) => vec![d1, d],
+            crate::ChamferSide::Angle(_) => vec![d1],
+        };
         let tol = pick_tolerance(body);
         let dirs: Vec<[f64; 3]> = firsts.iter().map(|f| [f.x, f.y, f.z]).collect();
         run(body, "chamfer", &picked.edges, |b, edge_ids| match (edge_ids, dirs.as_slice()) {
@@ -752,7 +756,7 @@ mod imp {
             (Some(edge_ids), each) => b.chamfer_sides_firsts_edges(edge_ids, d1, second, each),
             (None, each) => b.chamfer_sides_firsts(&picked.points, tol, d1, second, each),
         })
-        .map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden))
+        .map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden, &blended))
     }
 
     pub(super) fn end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
@@ -768,7 +772,7 @@ mod imp {
         }
         let tol = pick_tolerance(body);
         run(body, "two-distance fillet", &picked.edges, |b, _| b.fillet_two_distances(&picked.points, tol, distances, flip))
-            .map_err(|e| crate::blend::noting_loose_edge(e, body, &picked.edges))
+            .map_err(|e| crate::blend::noting_loose_edge(e, body, &picked.edges, &distances))
     }
 
     pub(super) fn variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
@@ -783,7 +787,7 @@ mod imp {
             Some([edge]) => b.fillet_variable_edge(*edge, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
             _ => b.fillet_variable(at, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
         })
-        .map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden))
+        .map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden, &spline.radii))
     }
 
     pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
@@ -797,7 +801,7 @@ mod imp {
             Some(edge_ids) => b.fillet_variable_chain_edges(edge_ids, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
             None => b.fillet_variable_chain(&picked.points, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
         })
-        .map_err(|e| crate::blend::noting_loose_edge(e, body, &picked.edges))
+        .map_err(|e| crate::blend::noting_loose_edge(e, body, &picked.edges, &spline.radii))
     }
 
     /// Maps `edges` (in `body`'s record edge order) into SMLib's edge order for `op` when
@@ -1041,7 +1045,7 @@ mod imp {
                 // on a copy, as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
                 let input = [sb.try_clone().and_then(|c| c.check(CheckLevel::All))];
                 if !crate::validation::accepts_inherited(Some(&out), &detail, &input, &[body]) {
-                    let detail = crate::validation::with_loose_edge_note(detail, std::iter::once(body.record()));
+                    let detail = crate::validation::with_loose_edge_note(detail, std::iter::once((body.record(), body.face_sources())));
                     return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
                 }
             }
