@@ -82,6 +82,7 @@ pub mod plate_layout;
 pub mod plate_samples;
 pub mod polyline;
 pub mod profile;
+pub mod projective;
 pub mod random_shapes;
 pub mod raster;
 pub mod ray_frame;
