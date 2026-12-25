@@ -17,7 +17,8 @@
 //!   quadtree and a certified 2D rational Bézier ray-caster (exact integer ray-direction
 //!   rotation through the same query point, never jittering the query point).
 //!
-//! Unsupported pair kinds (for example B-spline vs. B-spline) return
+//! Unsupported pair kinds (for example B-spline vs. B-spline), and caps across the seam of a
+//! closed B-spline, return
 //! [`CapVerdict::Unsupported`] so callers can explicitly retain the legacy sampled fallback
 //! until general-pair enclosures land. Supported pair kinds distinguish proved crossings
 //! ([`CapVerdict::KeepCrossing`]) from cases the enclosure could not decide
@@ -40,6 +41,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::bezier::MAX_SHORT_DEGREE;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, NOW};
+use crate::nurbs::srf_basic::Direction;
 use crate::nurbs::srf_tool::p1::decompose_to_bez;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -90,7 +92,8 @@ pub(crate) enum CapVerdict {
     /// exhausted, cap height straddles `[tau_upper, tau_lower]`, non-decomposable trim curve,
     /// or failed geometric query). Callers keep the crossing and count the decline.
     Undecided,
-    /// Pair kind (or missing UV curve on a plane/B-spline pair) has no enclosure yet.
+    /// Pair kind has no enclosure yet, or the cap of a plane/B-spline pair lies across the
+    /// B-spline's seam (or its curve is open), where the enclosure proves nothing.
     Unsupported,
 }
 
@@ -444,7 +447,6 @@ pub(crate) fn enclose_cap(
     faces: [FaceId; 2],
     surfaces: [&Surface; 2],
     uv_curves: [Option<&Curve>; 2],
-    curve_3d: &Curve,
     approx_tol_3d: f64,
 ) -> Result<CapVerdict> {
     if !approx_tol_3d.is_finite() || approx_tol_3d <= 0.0 {
@@ -487,7 +489,6 @@ pub(crate) fn enclose_cap(
                 pln,
                 bsp,
                 uv_curves[1],
-                curve_3d,
                 approx_tol_3d,
             )
         }
@@ -500,7 +501,6 @@ pub(crate) fn enclose_cap(
                 pln,
                 bsp,
                 uv_curves[0],
-                curve_3d,
                 approx_tol_3d,
             )
         }
@@ -1921,6 +1921,10 @@ fn max_dist_to_box_hi(b: Ivl3, p: Point3) -> f64 {
 }
 
 /// Proved `#2412` enclosure for Plane vs. B-spline / `ProceduralBlend`.
+///
+/// On a closed skin a cap can lie across the seam. Its UV curve is then no closed loop, or the
+/// search box is cut off at the seam and has no moat on that side, so nothing is proved either
+/// way: [`CapVerdict::Unsupported`], and the caller's sampled check decides.
 #[allow(clippy::too_many_arguments)]
 fn enclose_plane_bspline(
     k: &Kernel,
@@ -1930,8 +1934,40 @@ fn enclose_plane_bspline(
     pln: PlaneData,
     bsp_data: BSplineData<'_>,
     uv_bsp: Option<&Curve>,
-    curve_3d: &Curve,
     tol: f64,
+) -> Result<CapVerdict> {
+    let mut cut_at_seam = false;
+    let verdict = enclose_plane_bspline_in_box(
+        k,
+        breps,
+        faces,
+        sides,
+        pln,
+        bsp_data,
+        uv_bsp,
+        tol,
+        &mut cut_at_seam,
+    )?;
+    Ok(if cut_at_seam && verdict == CapVerdict::Undecided {
+        CapVerdict::Unsupported
+    } else {
+        verdict
+    })
+}
+
+/// [`enclose_plane_bspline`] on the search box about the UV loop. Sets `cut_at_seam` where the
+/// surface is closed in a direction in which the box ends at the surface's domain.
+#[allow(clippy::too_many_arguments)]
+fn enclose_plane_bspline_in_box(
+    k: &Kernel,
+    breps: &mut CapBreps<'_>,
+    faces: [FaceId; 2], // [f_pln, f_bsp]
+    sides: [usize; 2],  // [side_pln, side_bsp]
+    pln: PlaneData,
+    bsp_data: BSplineData<'_>,
+    uv_bsp: Option<&Curve>,
+    tol: f64,
+    cut_at_seam: &mut bool,
 ) -> Result<CapVerdict> {
     if bsp_data.uncertified {
         return Ok(CapVerdict::Undecided);
@@ -1952,22 +1988,9 @@ fn enclose_plane_bspline(
         gap_tube,
     }) = build_closed_uv_loop(&uv_nurb)
     else {
-        // If the 3D curve is also open, it cannot bound a closed cap; if 3D is closed while
-        // UV jumped a periodic seam, keep the crossing rather than falling back to sampling.
-        let ivl = curve_3d.natural_interval();
-        let closed_3d = match (
-            curve_3d.evaluate_point(k, ivl.min()),
-            curve_3d.evaluate_point(k, ivl.max()),
-        ) {
-            (Ok(a), Ok(b)) => a.distance(b) <= tol,
-            (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => return Err(e),
-            _ => false,
-        };
-        return Ok(if closed_3d {
-            CapVerdict::Undecided
-        } else {
-            CapVerdict::KeepCrossing
-        });
+        // No region to enclose: the curve is open, or it runs across the seam of a closed skin
+        // (whole, or as one of the pieces the seam cuts it into).
+        return Ok(CapVerdict::Unsupported);
     };
 
     let Some(srf_nurb) = bsp_data.bsp.gw_nurb() else {
@@ -2063,6 +2086,11 @@ fn enclose_plane_bspline(
     {
         return Ok(CapVerdict::Undecided);
     }
+
+    *cut_at_seam = ((loop_u.lo - pad_u <= dom_u_lo || loop_u.hi + pad_u >= dom_u_hi)
+        && srf_nurb.is_closed(Direction::U))
+        || ((loop_v.lo - pad_v <= dom_v_lo || loop_v.hi + pad_v >= dom_v_hi)
+            && srf_nurb.is_closed(Direction::V));
 
     // Build initial clipped Bézier patches tiling `search_u x search_v`.
     let mut queue: VecDeque<IvlBezierPatch> = VecDeque::new();
@@ -2662,17 +2690,6 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let crv_3d = Curve::from(
-                BSplineCurve::create_circle_segment(
-                    3,
-                    &Axis2Placement::IDENTITY,
-                    r_world,
-                    0.0,
-                    360.0,
-                    NurbCircleParam::Quadratic,
-                )
-                .unwrap(),
-            );
 
             let p_surf = plate
                 .face(pf)
@@ -2689,7 +2706,6 @@ mod tests {
                 [pf, sf],
                 [&p_surf, &surf],
                 [None, Some(&uv_crv)],
-                &crv_3d,
                 tol,
             )
             .unwrap();
@@ -2716,7 +2732,6 @@ mod tests {
                 [pf, sf],
                 [&p_surf, &surf],
                 [None, None],
-                &crv_3d,
                 tol,
             )
             .unwrap();
@@ -2997,17 +3012,6 @@ mod tests {
             )
             .unwrap(),
         );
-        let crv_3d = Curve::from(
-            BSplineCurve::create_circle_segment(
-                3,
-                &Axis2Placement::IDENTITY,
-                r0,
-                0.0,
-                360.0,
-                NurbCircleParam::Quadratic,
-            )
-            .unwrap(),
-        );
 
         let mut breps = CapBreps::Two(&mut plate, &mut sheet);
         let verdict = enclose_cap(
@@ -3016,7 +3020,6 @@ mod tests {
             [pf, sf],
             [&p_surf, &surf],
             [None, Some(&uv_crv)],
-            &crv_3d,
             tol,
         )
         .unwrap();

@@ -804,3 +804,118 @@ fn shallow_sphere_cap_cut_by_rational_ellipse_hole_is_not_collapsed_to_a_touch()
         seam.points_3d
     );
 }
+
+/// A barrel about the Z axis as one closed spline skin: 20 high, every section a circle
+/// through a rational quadratic net that starts and ends `start` radians round from +X. The
+/// profile is the parabola of poles 5, 15, 5, so the belly has the radius (5 + 15) / 2 = 10 and
+/// bends along Z with 4 (15 - 5) / 20^2 = 1 / 10: the same both ways, so that a flat face `h`
+/// inside the belly cuts it in a circle of radius `sqrt(2 * 10 * h)`, to second order.
+fn barrel(start: f64) -> solidcore::surface::surface::Surface {
+    use solidcore::nurbs::b_spline_curve::p1::KnotType;
+    use solidcore::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
+    use solidcore::nurbs::b_spline_surface::BSplineSurface;
+    use solidcore::surface::surface::Surface;
+
+    let (c, s) = (det::cos(start), det::sin(start));
+    let half = 0.5_f64.sqrt();
+    let square = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 0.0),
+    ];
+    let (mut points, mut weights) = (Vec::new(), Vec::new());
+    for (i, (x, y)) in square.into_iter().enumerate() {
+        for (r, z) in [(5.0, -10.0), (15.0, 0.0), (5.0, 10.0)] {
+            points.push(Point3::new(r * (x * c - y * s), r * (x * s + y * c), z));
+            weights.push(if i % 2 == 0 { 1.0 } else { half });
+        }
+    }
+    Surface::from(
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 2,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 2, 2, 2, 3],
+            v_multiplicities: &[3, 3],
+            u_knots: &[0.0, 0.25, 0.5, 0.75, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+        .unwrap(),
+    )
+}
+
+/// A block's flat side reaches a hair into a closed spline skin, on its seam, beside it and
+/// far from it. Half the tolerance deep it touches there, wherever the seam runs: a crossing
+/// kept on the seam hangs two bodies together by a loop far below the tolerance. Four times the
+/// tolerance deep it crosses (#2412).
+#[test]
+fn a_flat_face_grazing_a_closed_spline_skin_on_its_seam_touches_it() {
+    use solidcore::blend::fillet_executive::api::create_face_from_surface;
+    use solidcore::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOptions};
+
+    let mut k = k();
+    let tol = k.tolerances.approx_tol_3d;
+    for (h, touches) in [(0.5 * tol, true), (4.0 * tol, false)] {
+        let loop_radius = (2.0 * 10.0 * h).sqrt();
+        // where the seam runs, in radii of the loop from its middle; the last one is opposite
+        for seam_at in [
+            0.0,
+            0.5,
+            -0.5,
+            1.05,
+            -1.05,
+            1.4,
+            10.0 * std::f64::consts::PI / loop_radius,
+        ] {
+            let skin = barrel(seam_at * loop_radius / 10.0);
+            let mut sheet = solidcore::topology::brep::p3::new_brep(
+                &mut k,
+                solidcore::geom::tol::USE_DEFAULT,
+                solidcore::geom::tol::USE_DEFAULT,
+            )
+            .unwrap();
+            create_face_from_surface(&mut k, &mut sheet, &skin).unwrap();
+            let side = 10.0 - h;
+            let mut plate = block(&mut k, [side, -3.0, -4.0], [5.0, 7.0, 9.0]);
+            let sf = *sheet.face_list().first().unwrap();
+            let pf = face_at(&k, &plate, [side, -3.0, 0.5], [side, 4.0, 0.5]);
+            let opts = FaceIntersectOptions {
+                want_points: true,
+                want_this_classes: true,
+                want_other_classes: true,
+                ..FaceIntersectOptions::default()
+            };
+            let seam = face_intersect_breps(
+                &k,
+                FaceBreps::Two(&mut sheet, &mut plate),
+                sf,
+                pf,
+                tol,
+                k.tolerances.ang_tol_deg,
+                &opts,
+            )
+            .unwrap();
+            let points = seam.points_3d.as_deref().unwrap_or(&[]);
+            let what = format!("{h} deep, seam {seam_at} radii off, points {points:?}");
+            assert_eq!(seam.curves_3d.is_empty(), touches, "{what}");
+            if touches {
+                assert!(!points.is_empty(), "{what}");
+                let contact = Point3::new(side, 0.0, 0.0);
+                assert!(
+                    points.iter().all(|q| q.distance(contact) <= loop_radius),
+                    "{what}"
+                );
+            }
+        }
+    }
+}

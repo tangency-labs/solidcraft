@@ -582,8 +582,8 @@ faces' UV domains with the curve angle tolerance, then for each curve:
   collapse or crossing with outward-rounded interval arithmetic, division-free Bernstein residual
   enclosure over a seeded sign-component outer moat (never trusting a fitted UV pcurve alone to
   clip the cap), certified 2D rational ray-casting, and certified global Bézier trim-boundary
-  clearance (keeping the curve if undecided). All other pair kinds (such as B-spline/B-spline) still
-  use the eight-sample centre-of-curvature check `cap_centre_within_tolerance` until after the SSI
+  clearance (keeping the curve if undecided). All other pair kinds (such as B-spline/B-spline), and
+  caps across the seam of a closed B-spline, still use the eight-sample centre-of-curvature check `cap_centre_within_tolerance` until after the SSI
   switchover (Phase A1). When collapsed, the curve becomes a touch point once per cap. An edge there
   would join faces within tolerance of each other across a band tol / θ wide, wider than the cap,
   which the merge pairs as coincident;
