@@ -50,3 +50,57 @@ fn picks_of_a_shelled_wall_saved_by_0_69_0_under_other_names_are_found() {
     let (edited, now) = (volume(&mut s), volume(&mut picked(0.08)));
     assert!(rel(edited, now) < 1e-7 && edited > saved + 1.0, "{edited} against {now}");
 }
+
+/// `file`, a design one of our releases saved, opened and rebuilt: every step is still there and
+/// the part has the volume `saved` that release gave it.
+fn reopened(file: &str, saved: f64) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut s = Session::default();
+    let said = run(&mut s, "doc.open", json!({"path": path}))["warnings"].to_string();
+    assert!(!said.contains("can't be rebuilt"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(s.doc.features.iter().all(|f| !f.name.contains("Saved Model")), "no step keeps the saved body");
+    let now = volume(&mut s);
+    assert!(rel(now, saved) < 1e-7, "{now} against {saved}");
+    s
+}
+
+/// #30903: 0.72.0 named the rim round a shell's opening, on the block's bottom, after the block's
+/// side `F1:-x`. An edge between that rim and the wall of a pocket, rounded 0.1, is found under
+/// that name. Then the 40 x 40 block, its wall 1 thick, is made 0.5 higher. What it gains is 0.5 of
+/// its ring, 40^2 - (1 - pi / 4) - 38^2 (one upright corner is rounded 1), and of the tube round
+/// the through hole, pi (5.28^2 - 4.28^2).
+#[test]
+fn a_shells_rim_saved_by_0_72_0_under_a_sides_name_is_found() {
+    let saved = 5_401.389_870_369_801;
+    let mut s = reopened("shelled-rim-0.72.0.sc", saved);
+    run(&mut s, "parameters.change", json!({"name": "d3", "expression": "20.5 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let ring = 1600.0 - (1.0 - PI / 4.0) - 38.0 * 38.0;
+    let tube = PI * (5.28 * 5.28 - 4.28 * 4.28);
+    let grown = volume(&mut s) - saved;
+    assert!((grown - 0.5 * (ring + tube)).abs() < 1e-3, "{grown}");
+}
+
+/// #30903: one Offset Faces on both pieces of a shell's inner wall. 0.72.0 saved the one under the
+/// whole wall's name and the other under another wall's. Both are found, and both follow the
+/// distance: at -0.05, 0.72.0 gives the same part, picked anew, 2822.4444795874733 mm^3.
+#[test]
+fn both_pieces_of_a_shelled_wall_saved_by_0_72_0_in_one_offset_are_found() {
+    let mut s = reopened("shelled-wall-both-pieces-0.72.0.sc", 2_804.705_853_799_932_4);
+    run(&mut s, "parameters.change", json!({"name": "d10", "expression": "-0.05 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let now = volume(&mut s);
+    assert!(rel(now, 2_822.444_479_587_473_3) < 1e-7, "{now}");
+}
+
+/// An Offset Faces on the inner wall of a hole, saved by 0.71.0. With that hole suppressed its wall
+/// is gone, and the step says so: it doesn't move the wall of the hole beside it.
+#[test]
+fn a_shelled_wall_whose_hole_is_suppressed_is_not_another_holes_wall() {
+    let mut s = reopened("shelled-hole-gone-0.71.0.sc", 4_464.983_575_340_843);
+    run(&mut s, "timeline.suppress", json!({"features": ["C1"], "suppressed": true}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| e.to_string())).collect();
+    assert!(matches!(errors.as_slice(), [one] if one.contains("no longer exists as it was picked; reselect it")), "{errors:?}");
+}

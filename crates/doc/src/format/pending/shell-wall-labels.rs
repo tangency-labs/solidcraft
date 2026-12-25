@@ -3,9 +3,11 @@
 //! after another wall (`F7:inner(F1:+z)#[...]`) and the other had the whole wall's name, where both
 //! are pieces of `F7:inner(F2:side)` now. This step marks the features of an older design that name
 //! an inner wall, by a picked face or edge (`plain_face_names`, which older formats have too): the
-//! whole wall's name then means the one piece its saved point lies on, and a wrong name the wall
-//! with the same faces around it. An Offset Faces that saved a wall's own name for all its pieces (`offset-faces-whole-split-face.rs`)
-//! is left as it is, as it follows every piece already. The last release warns about the newer format
+//! whole wall's name then means the one piece its saved point lies on, and a wrong name the wall,
+//! or the rim beside it, with the same faces around it. An Offset Faces that saved a wall's own name
+//! for all its pieces (`offset-faces-whole-split-face.rs`) is left as it is, as it follows every
+//! piece already, unless it names a piece at such a wall too: that name may be a wrong one, and a
+//! whole wall's name beside it then stands for the one other piece. The last release warns about the newer format
 //! number, opens what it can read and keeps the rest (`crates/doc/src/newer_file.rs`).
 use serde_json::Value;
 
@@ -17,7 +19,8 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         let names = || feature.get("face_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
         let follows_every_piece = feature.get("type").and_then(Value::as_str) == Some("offset_face")
             && feature.get("piece_face_names").and_then(Value::as_bool) != Some(true)
-            && names().any(|name| !name.is_empty() && !name.contains('#'));
+            && names().any(|name| !name.is_empty() && !name.contains('#'))
+            && !names().any(|name| name.contains('#') && name.contains(":inner("));
         let edges = || feature.get("edge_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
         if names().chain(edges()).any(|name| name.contains(":inner("))
             && !follows_every_piece
@@ -44,10 +47,12 @@ mod tests {
             {"type": "shell", "face_names": ["F1:-z"]},
             {"type": "chamfer", "edge_names": [format!("F1:-z|{wrong}")]},
             {"type": "fillet", "edge_names": ["F1:-z|F1:+x"]},
-            {"type": "box", "corner": [0, 0, 0], "length": 1, "width": 1, "height": 1}
+            {"type": "box", "corner": [0, 0, 0], "length": 1, "width": 1, "height": 1},
+            {"type": "offset_face", "face_names": ["F7:inner(F2:side)", wrong]},
+            {"type": "fillet", "edge_names": ["F1:-x#[F4:side,F7:inner(F2:+x)]|F7:inner(F2:-x)"]}
         ]});
         super::step(&mut v).unwrap();
-        for (i, marked) in [true, true, true, false, false, true, false, false].into_iter().enumerate() {
+        for (i, marked) in [true, true, true, false, false, true, false, false, true, true].into_iter().enumerate() {
             assert_eq!(v["features"][i].get("plain_face_names").is_some(), marked, "{i}");
         }
         let once = v.clone();
