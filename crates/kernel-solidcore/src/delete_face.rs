@@ -25,6 +25,9 @@
 //! cylinder does: its corners slide round it to where the planes across the gap meet it, and
 //! where it closes along one of those planes it meets it in that plane's section of it, an exact
 //! conic ([`cone`]).
+//!
+//! A closed cavity that touched the deleted faces at a point hangs on nothing once they are gone:
+//! whichever heal closed the gap, it gets a shell of its own ([`loose_cavity`]).
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -42,6 +45,7 @@ use crate::{KernelError, Result, guard};
 
 mod cone;
 mod later_round;
+mod loose_cavity;
 use cone::Cone;
 
 fn fail(m: impl Into<String>) -> KernelError {
@@ -1028,9 +1032,10 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
 }
 
 /// [`heal_selection`], the cone run on of a flat pick (`cone`) asked first or left out: the plain
-/// heals alone are what main had.
+/// heals alone are what main had. A cavity that hung on the deleted faces alone has a shell of its
+/// own in the result ([`loose_cavity::parted`]).
 fn heal_selection_with(body: &Body, faces: &[usize], cone: bool) -> Result<Body> {
-    match heal_selection_joining(body, faces, cone, &crate::body::planar_regularize::merge_edges) {
+    let healed = match heal_selection_joining(body, faces, cone, &crate::body::planar_regularize::merge_edges) {
         // Only a refusal asks for the ring, so no selection healed before changes.
         Err(refused) if !stopped() && !matches!(refused, KernelError::Internal(_)) => match guard("delete face", || heal_ring_of_rounds(body, faces))
         {
@@ -1039,7 +1044,8 @@ fn heal_selection_with(body: &Body, faces: &[usize], cone: bool) -> Result<Body>
             Ok(None) | Err(_) => Err(refused),
         },
         outcome => outcome,
-    }
+    }?;
+    guard("delete face", || loose_cavity::parted(body, healed))
 }
 
 /// The rounds all the way round a pocket's floor or a wall's foot, one of whose neighbours is
@@ -6948,5 +6954,77 @@ mod tests {
             assert_eq!(upper_y.len(), 1, "{what}: {upper_y:?}");
             assert_eq!(crate::with_same_surface(&after, &upper_y), upper_y, "{what}: the +Y side's upper piece alone");
         }
+    }
+
+    /// #39627: a ball-shaped cavity under a pocket, whose top touches the pocket's floor, or
+    /// beside it, touching its wall, is in one shell with the plate's outside. With the pocket
+    /// deleted nothing joins them, and the cavity stayed in that shell. Each ball gets a shell
+    /// and a void of its own, as where the plate never had the pocket, also where a second ball
+    /// touches the first; the points where they touched go, and each keeps its two poles.
+    #[test]
+    fn a_cavity_that_touched_a_deleted_pocket_gets_a_shell_of_its_own() {
+        use std::f64::consts::PI;
+        let cut = |a: &crate::Body, b: &crate::Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+        let plate = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 8.0)).unwrap();
+        let pocketed = cut(&plate, &box_solid(Vec3::new(37.74, 37.74, 5.94), Vec3::new(62.26, 62.26, 10.0)).unwrap());
+        let floor = (Vec3::new(50.58, 53.61, 5.08), 0.86);
+        let cases = [
+            ("under the floor", vec![floor]),
+            ("two under the floor", vec![floor, (Vec3::new(43.0, 43.0, 4.94), 1.0)]),
+            ("beside a wall", vec![(Vec3::new(36.74, 50.0, 6.5), 1.0)]),
+            ("one under another", vec![(Vec3::new(50.0, 50.0, 4.94), 1.0), (Vec3::new(50.0, 50.0, 2.94), 1.0)]),
+        ];
+        for (what, balls) in cases {
+            let input = balls.iter().fold(pocketed.clone(), |b, (c, r)| cut(&b, &crate::sphere(*c, *r).unwrap()));
+            assert_eq!(input.shell_count(), 1, "{what}: the balls hang on the pocket");
+            let within = |v: f64| v > 37.74 - 1e-6 && v < 62.26 + 1e-6;
+            let pocket = faces_where(&input, |p| within(p.x) && within(p.y) && p.z > 5.94 - 1e-6);
+            assert_eq!(pocket.len(), 5, "{what}");
+            let healed = delete_faces(&input, &pocket).unwrap();
+
+            let hollow: f64 = balls.iter().map(|(_, r)| 4.0 * PI / 3.0 * r * r * r).sum();
+            let volume = crate::measure_mass(&healed).unwrap().volume;
+            assert!((volume - (80_000.0 - hollow)).abs() < 1e-3, "{what}: {volume}");
+            let record = healed.record();
+            assert_eq!((record.faces.len(), record.shells.len()), (6 + balls.len(), 1 + balls.len()), "{what}");
+            assert_eq!(record.vertices.len(), 8 + 2 * balls.len(), "{what}: the plate's corners and each ball's poles");
+            let voids = record.regions.iter().filter(|r| r.void).count();
+            assert_eq!((voids, record.regions.len()), (balls.len(), 2 + balls.len()), "{what}");
+            assert!(healed.validity().is_empty(), "{what}: {:?}", healed.validity());
+            // every face is still known as the one it was
+            let history = healed.history().unwrap();
+            let from: std::collections::BTreeSet<usize> = history
+                .faces
+                .iter()
+                .filter_map(|f| match f.origins[..] {
+                    [crate::history::FaceOrigin::Face { operand: 0, face }] => Some(face),
+                    _ => None,
+                })
+                .collect();
+            let kept: std::collections::BTreeSet<usize> = (0..input.face_count()).filter(|f| !pocket.contains(f)).collect();
+            assert_eq!(from, kept, "{what}");
+        }
+    }
+
+    /// A ball-shaped cavity in a boss, touching the boss's top from inside, has no material round
+    /// it once the boss is gone. It was left standing in the air over the plate, its volume taken
+    /// out of the plate's. The delete is refused, naming the ball; with the ball picked too the
+    /// plain plate is left.
+    #[test]
+    fn a_boss_with_a_cavity_that_touches_its_top_needs_the_cavity_picked_too() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 8.0)).unwrap();
+        let boss = cylinder(Vec3::new(50.0, 50.0, 8.0), Vec3::Z, 16.0, 6.0).unwrap();
+        let ball = crate::sphere(Vec3::new(55.0, 50.0, 12.0), 2.0).unwrap();
+        let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        let input = boolean(&bossed, &ball, BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(input.shell_count(), 1, "the ball hangs on the boss's top");
+        let face = |x: f64, y: f64, z: f64| input.nearest_face(Vec3::new(x, y, z)).unwrap().1;
+        let (side, top, hollow) = (face(34.0, 50.0, 10.0), face(45.0, 50.0, 14.0), face(57.0, 50.0, 12.0));
+
+        let refused = delete_faces(&input, &[side, top]).unwrap_err().to_string();
+        assert!(refused.contains("the spherical face") && refused.contains("outside the part"), "{refused}");
+        let healed = delete_faces(&input, &[side, top, hollow]).unwrap();
+        assert_eq!((healed.face_count(), healed.shell_count()), (6, 1));
+        assert!((crate::measure_mass(&healed).unwrap().volume - 80_000.0).abs() < 1e-3);
     }
 }

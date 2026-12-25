@@ -545,3 +545,46 @@ fn all_rounds_of_a_sloping_block_and_one_of_an_upright_block_come_off() {
     assert!((v - want).abs() < 1e-3, "upright: {v} vs {want}");
     assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (14, 3));
 }
+
+/// #39627: a ball-shaped cavity in a plate 100 x 100 x 8 that touches a pocket's floor or a hole's
+/// wall at one point. With the pocket or hole deleted, Shell 0.4 with the plate's bottom open
+/// leaves two bodies, as in a plate drawn without it: the plate's skin,
+/// 80000 - 99.2² · 7.6 = 5211.136 mm³, and the skin round the ball,
+/// 4π/3 · ((r + 0.4)³ - r³), which was missing. An edge of the plate can be chamfered then too,
+/// which was refused.
+#[test]
+fn a_cavity_that_touched_a_deleted_pocket_keeps_its_wall_in_a_shell() {
+    use std::f64::consts::PI;
+    let cube = |r: f64| 4.0 * PI / 3.0 * r * r * r;
+    let square = json!({"corner": [37.74, 37.74, 5.94], "length": 24.52, "width": 24.52, "height": 4.06, "operation": "cut", "targets": ["P"]});
+    let square_faces = json!([[37.74, 38.966, 6.97], [62.26, 38.966, 6.97], [38.966, 37.74, 6.97], [38.966, 62.26, 6.97], [38.7208, 38.7208, 5.94]]);
+    let round = json!({"base": [50, 50, 5], "radius": 10, "height": 5, "operation": "cut", "targets": ["P"]});
+    let hole = json!({"base": [50, 50, -1], "radius": 5, "height": 10, "operation": "cut", "targets": ["P"]});
+    let cases = [
+        ("a square pocket's floor", "solid.box", square, square_faces, [50.58, 53.61, 5.08], 0.86),
+        ("a round pocket's floor", "solid.cylinder", round, json!([[40, 50, 6], [45, 50, 5]]), [52.0, 51.0, 4.0], 1.0),
+        ("a hole's wall", "solid.cylinder", hole, json!([[45, 50, 4]]), [57.0, 50.0, 4.0], 2.0),
+    ];
+    for (what, id, cut, faces, center, r) in cases {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 8, "body_name": "P"}));
+        run(&mut s, id, cut);
+        run(&mut s, "solid.sphere", json!({"center": center, "radius": r, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "face.delete", json!({ "faces": faces }));
+        let healed = 80_000.0 - cube(r);
+        let v = volume(&mut s, "P");
+        assert!((v - healed).abs() < 1e-3, "{what}: {v} vs {healed}");
+
+        run(&mut s, "solid.chamfer", json!({"edges": [[50, 0, 8]], "distance": 1}));
+        let v = volume(&mut s, "P");
+        assert!((v - (healed - 50.0)).abs() < 1e-3, "{what}, chamfered: {v}");
+        run(&mut s, "edit.undo", json!({}));
+
+        run(&mut s, "solid.shell", json!({"faces": [[4, 4, 0]], "thickness": 0.4}));
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let mut skins: Vec<f64> = measured["bodies"].as_array().into_iter().flatten().filter_map(|b| b["volume_mm3"].as_f64()).collect();
+        skins.sort_by(f64::total_cmp);
+        let want = [cube(r + 0.4) - cube(r), 80_000.0 - 99.2 * 99.2 * 7.6];
+        assert!(skins.len() == 2 && skins.iter().zip(want).all(|(v, w)| (v - w).abs() < 1e-3), "{what}: {skins:?} vs {want:?}");
+    }
+}

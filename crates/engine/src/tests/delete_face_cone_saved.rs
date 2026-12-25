@@ -93,3 +93,24 @@ fn a_round_under_a_sloping_end_0_69_0_refused_to_delete_comes_off_when_opened() 
     assert_eq!(error_of(&s, "Unround"), None);
     assert!(rel(volume(&mut s), healed) < 1e-8, "the rebuild: {} vs {healed}", volume(&mut s));
 }
+
+/// #39627: `delete-face-touching-cavity-0.72.0.sc`, saved by SolidCraft 0.72.0 (`solidcraft-cli
+/// run --save`): a 100 x 100 x 8 plate, a pocket in its top, a ball-shaped cavity of radius 0.86
+/// whose top touches the pocket's floor, a Delete Face on the pocket and a Shell of 0.4 with the
+/// bottom open. 0.72.0 left out the skin round the ball: 80000 - 99.2² · 7.6 alone. Opened, that is
+/// shown as saved; the rebuild makes the skin too, 4π/3 · (1.26³ - 0.86³), a second body, and says
+/// that it was not there when the design was saved.
+#[test]
+fn a_shell_0_72_0_left_without_the_skin_round_a_cavity_has_it_when_opened() {
+    use std::f64::consts::PI;
+    let plate = 80_000.0 - 99.2 * 99.2 * 7.6;
+    let ball = 4.0 * PI / 3.0 * (1.26 * 1.26 * 1.26 - 0.86 * 0.86 * 0.86);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-touching-cavity-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), plate) < 1e-6, "shown as 0.72.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("(5.715 mm³) was not in the design when it was saved"), "{said}");
+    assert!(rel(volume(&mut s), plate + ball) < 1e-6, "the skin round the ball is there: {} vs {}", volume(&mut s), plate + ball);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}

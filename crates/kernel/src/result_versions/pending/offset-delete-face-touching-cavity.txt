@@ -1,0 +1,1 @@
+offset: Delete Face gives a cavity that touched the deleted faces at a point a shell of its own, so Shell keeps the wall round it (#39627)
