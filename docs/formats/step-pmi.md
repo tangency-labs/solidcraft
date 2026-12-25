@@ -46,9 +46,9 @@ A design with components keeps its tree: the products, names and placements are 
 - Each part has its own datum letters, so two parts can each have a datum A.
 - A subassembly posed differently in two places is two products in the file. Its requirements are written on both and counted once in the reply.
 - A requirement that reaches another component is not written. That is one on a plane of the bracket that points at the pin, and also one on a plane of the design itself that points at a part. It is listed in `not_written` with the body and component it points at. A requirement on one placed copy of a part is listed too.
-- Each line of `not_written` starts with the component's name, or `the design` for a plane that belongs to no component: `Pin: datum A on Front: …`.
+- Each line of `not_written` about an annotation starts with the component's name, or `the design` for a plane that belongs to no component: `Pin: datum A on Front: …`. The line that counts the design's notes has no such start: `2 notes: notes are not written to STEP`.
 
-With `bodies` or `visible_only: true` the file is flat: one part with every body where it is placed. The app exports this way, with every placed body listed. A flat file holds each datum letter once, for the first datum that can be written. Any other datum with that letter is listed in `not_written`, and so is each frame that names it: a frame is only written with the datums of its own component.
+With `bodies` or `visible_only: true` the file is flat: one part with every body where it is placed. `structure: component` always keeps the tree: it refuses `bodies`, and takes `visible_only: true` only when no body is hidden. The app exports this way, with every placed body listed. A flat file holds each datum letter once, for the first datum that can be written. Any other datum with that letter is listed in `not_written`, and so is each frame that names it: a frame is only written with the datums of its own component.
 
 `stamp` and `ap242_edition` work with `pmi` in both. `face_names`, `persistent_face_names` and `named_selections` need the flat file, and `structure: products` does not take `pmi`.
 
