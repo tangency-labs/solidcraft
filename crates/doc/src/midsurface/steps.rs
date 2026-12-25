@@ -397,8 +397,7 @@ pub fn with_their_steps(body: &Body, analysis: &Analysis, chosen: Vec<Pair>, exc
 ///
 /// # Errors
 /// A level off the wall, measured from a flat side the wall does not have, or given where no wall
-/// steps; a refusal of the
-/// kernel's; work that was stopped.
+/// steps; a refusal of the kernel's; work that was stopped.
 pub(super) fn settle(body: &Body, pairs: &[Pair], how: StepMode) -> Result<Settled> {
     let matching = (body.size() * 1e-6).max(1e-6) * 100.0;
     let q = Query::of(body);
@@ -531,6 +530,7 @@ fn through(mine: &[&Pair], steps: &[Step], pairs: &[Pair], main: f64, level: [f6
     let Some(base) = base.copied() else { return Ok(None) };
     let mut one = base.clone();
     one.mid.point = level;
+    one.thickness_origin = level;
     if mine.len() == 1 {
         return Ok(Some(one));
     }

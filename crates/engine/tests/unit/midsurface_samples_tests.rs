@@ -38,7 +38,7 @@ fn reasons(a: &Analysis) -> String {
 
 /// One body at one limit: a line for the table, or the panic's message.
 fn survey(body: &solidcraft_kernel::Body, max: f64) -> Result<String, String> {
-    let opts = Options { min_thickness: 0.0, max_thickness: max, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0 };
+    let opts = Options { min_thickness: 0.0, max_thickness: max, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() };
     let run = catch_unwind(AssertUnwindSafe(|| -> String {
         let a = match analyze(body, &opts) {
             Ok(a) => a,
@@ -90,7 +90,9 @@ fn the_sheet_metal_brackets_midsurface_is_its_volume_over_its_thickness() {
     s.run_script(&(bracket.script)()).expect("the bracket builds");
     let state = s.model.state();
     let body = &state.bodies.first().expect("a body").body;
-    let a = analyze(body, &Options { min_thickness: 0.0, max_thickness: 3.0, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0 }).unwrap();
+    let a =
+        analyze(body, &Options { min_thickness: 0.0, max_thickness: 3.0, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() })
+            .unwrap();
     assert!(a.pairs.iter().all(|p| p.confidence == Confidence::High && (p.thickness - 2.0).abs() < 1e-6), "{:?}", a.pairs);
     let c = completeness(&a, &confident(&a));
     assert!(c.reported.is_empty() && c.accounts_for_every_face(), "{c:?}");

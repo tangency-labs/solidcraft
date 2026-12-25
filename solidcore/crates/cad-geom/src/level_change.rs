@@ -153,7 +153,7 @@ pub fn face_between(
 /// `tolerance` from both ends: the outline is the same, its sides cut there.
 #[must_use]
 pub fn cut_at(corners: &[[f64; 3]], at: &[[f64; 3]], tolerance: f64) -> Vec<[f64; 3]> {
-    let mut out = Vec::with_capacity(corners.len() + at.len());
+    let mut out = Vec::new();
     let next = corners.iter().skip(1).chain(corners.first());
     for (p, q) in corners.iter().zip(next) {
         out.push(*p);

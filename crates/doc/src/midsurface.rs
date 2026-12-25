@@ -5709,7 +5709,7 @@ mod tests {
     }
 
     fn opts(max: f64) -> Options {
-        Options { min_thickness: 0.0, max_thickness: max, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0 }
+        Options { min_thickness: 0.0, max_thickness: max, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() }
     }
 
     fn rims(a: &Analysis) -> usize {
@@ -5917,11 +5917,11 @@ mod tests {
         assert_eq!(open, m.edges);
         assert!(open >= 5, "{open}");
         // Holes up to 10 across filled over on request (the hole is 10 across): the full 1200.
-        let filled = sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: 10.5 }).unwrap();
+        let filled = sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: 10.5, ..Build::default() }).unwrap();
         assert!(filled[0].holes.is_empty());
         let m = solidcraft_kernel::measure(&surface_body(&filled).unwrap()).unwrap();
         assert!((m.area - 1200.0).abs() < 1e-6, "{m:?}");
-        let kept = sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: 9.5 }).unwrap();
+        let kept = sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: 9.5, ..Build::default() }).unwrap();
         assert_eq!(kept[0].holes.len(), 1);
     }
 
@@ -6840,14 +6840,14 @@ mod tests {
         let a = analyze(&part, &opts(5.0)).unwrap();
         let round: Vec<Pair> = a.pairs.iter().filter(|p| p.is_round()).cloned().collect();
         assert!(!round.is_empty() && round.iter().all(|p| p.confidence == Confidence::High), "{:?}", a.pairs);
-        assert!(sheets_with(&part, &round, &Build { carry_holes: false, suppress_holes_below: 0.0 }).is_err(), "{round:?}");
-        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 5.0 }).is_err());
+        assert!(sheets_with(&part, &round, &Build { carry_holes: false, suppress_holes_below: 0.0, ..Build::default() }).is_err(), "{round:?}");
+        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 5.0, ..Build::default() }).is_err());
         assert!(sheets_with(&part, &round, &Build::default()).is_ok());
         // Each hole is about 2 wide on the outer face (the drill's diameter, along the axis and
         // round it): a size to fill below of 0.01 fills none of them, so the wall is built as
         // with none asked for; 2.5 would fill them, and is refused.
-        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 0.01 }).is_ok());
-        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 2.5 }).is_err());
+        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 0.01, ..Build::default() }).is_ok());
+        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 2.5, ..Build::default() }).is_err());
     }
 
     #[test]
@@ -6876,7 +6876,11 @@ mod tests {
         // limit: between them is the web under one strip and air beside it. One ray down the
         // web's middle meets nothing; the inner flange faces' and the web's edges lie between.
         let beam = i_beam();
-        let a = analyze(&beam, &Options { min_thickness: 50.0, max_thickness: 65.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 }).unwrap();
+        let a = analyze(
+            &beam,
+            &Options { min_thickness: 50.0, max_thickness: 65.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() },
+        )
+        .unwrap();
         assert_eq!(a.pairs.len(), 1, "{:?}", a.pairs);
         assert_eq!(a.pairs[0].confidence, Confidence::Review, "{:?}", a.pairs[0]);
         assert!(a.pairs[0].notes.iter().any(|n| n.starts_with("blocked")), "{:?}", a.pairs[0]);
@@ -6901,9 +6905,9 @@ mod tests {
         let slot = Loop2::polygon(&[at(-3.0, -0.5), at(3.0, -0.5), at(3.0, 0.5), at(-3.0, 0.5)]);
         let plate = extrude(&Plane::XY, &[Region2 { outer: rect(40.0, 30.0).outer, holes: vec![slot] }], 0.0, 2.0).unwrap().pop().unwrap();
         let a = analyze(&plate, &opts(5.0)).unwrap();
-        let kept = sheets_with(&plate, &confident(&a), &Build { carry_holes: true, suppress_holes_below: 5.5 }).unwrap();
+        let kept = sheets_with(&plate, &confident(&a), &Build { carry_holes: true, suppress_holes_below: 5.5, ..Build::default() }).unwrap();
         assert_eq!(kept.iter().map(|s| s.holes.len()).sum::<usize>(), 1, "{kept:?}");
-        let filled = sheets_with(&plate, &confident(&a), &Build { carry_holes: true, suppress_holes_below: 6.5 }).unwrap();
+        let filled = sheets_with(&plate, &confident(&a), &Build { carry_holes: true, suppress_holes_below: 6.5, ..Build::default() }).unwrap();
         assert_eq!(filled.iter().map(|s| s.holes.len()).sum::<usize>(), 0, "{filled:?}");
     }
 
@@ -6975,7 +6979,7 @@ mod tests {
         let other = analyze(&beam, &opts(5.0)).unwrap();
         assert!(sheets(&plate, &other.pairs).is_err());
         // A bad hole size.
-        assert!(sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: f64::NAN }).is_err());
+        assert!(sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: f64::NAN, ..Build::default() }).is_err());
         // A sheet with no corners.
         let mut s = sheets(&plate, &a.pairs).unwrap();
         s[0].corners.clear();
@@ -7083,7 +7087,7 @@ mod tests {
         // ring's faces misses a band 2 tall along the axis, and round a radius of 3 or 5 leaves
         // the cylinder by far more than half of it. The ring is still one round wall 2 thick.
         let part = union(&cuboid([-10.0, -10.0, 0.0], [9990.0, 10.0, 2.0]), &tube(3.0, 5.0, 2.0, 4.0));
-        let loose = Options { min_thickness: 0.0, max_thickness: 2.5, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 };
+        let loose = Options { min_thickness: 0.0, max_thickness: 2.5, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() };
         let a = analyze(&part, &loose).unwrap();
         let round: Vec<&Pair> = a.pairs.iter().filter(|p| p.is_round()).collect();
         assert_eq!(round.len(), 1, "{:?}", a.pairs);
@@ -7104,7 +7108,7 @@ mod tests {
         // (14) face each other 6 apart over the same length, but the faces at 10 and 12 lie
         // between them over it: air between two walls, not one wall 6 thick.
         let part = union(&union(&tube(8.0, 10.0, 0.0, 50.0), &tube(12.0, 14.0, 0.0, 50.0)), &tube(8.0, 14.0, 50.0, 52.0));
-        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 };
+        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() };
         let a = analyze(&part, &loose).unwrap();
         let across: Vec<&Pair> = a.pairs.iter().filter(|p| p.is_round() && (p.thickness - 6.0).abs() < 1e-9).collect();
         assert!(!across.is_empty(), "{:?}", a.pairs);
@@ -7132,7 +7136,7 @@ mod tests {
         let round =
             extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::new(0.0, 0.0), 14.0), holes: vec![] }], 10.0, 20.0).unwrap().pop().unwrap();
         let part = union(&tube(8.0, 20.0, 0.0, 10.0), &round);
-        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 };
+        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() };
         let a = analyze(&part, &loose).unwrap();
         assert!(!a.pairs.iter().any(Pair::is_round), "{:?}", a.pairs);
         let apart = a.leftovers.iter().filter(|l| matches!(l.reason, Reason::NoOverlap { gap } if (gap - 6.0).abs() < 1e-9)).count();
