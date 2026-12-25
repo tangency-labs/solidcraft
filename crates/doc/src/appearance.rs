@@ -667,7 +667,8 @@ impl Document {
             // By name: the named face, every piece a later feature cut it into and the same-named
             // pieces joined to them (a Split Face piece by its own name, that piece alone). The cap of
             // one profile of an extrude is named by its own sides, so the other profiles' caps are
-            // not it. Else by the point.
+            // not it. A split line that lies on a seam parts pieces the names join (#39630). Else by
+            // the point.
             if let Some(n) = &f.name {
                 let lookup = lookup.get_or_insert_with(|| {
                     let names = names_cell.get_or_init(|| crate::naming::names(b));
@@ -682,6 +683,7 @@ impl Document {
                     let candidates = lookup.faces_with_stem_slice(n);
                     if isolated_named_face(b, candidates, &named) { named } else { joined(b, candidates, named) }
                 };
+                let hits = lookup.without_parted(n, hits);
                 if !hits.is_empty() {
                     let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
                     for i in hits {

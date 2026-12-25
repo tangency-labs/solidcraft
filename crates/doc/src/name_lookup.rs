@@ -3926,6 +3926,11 @@ impl<'a> FaceNameLookup<'a> {
         Vec::new()
     }
 
+    /// See [`crate::history_names::without_parted`].
+    pub(crate) fn without_parted(&self, name: &str, faces: Vec<usize>) -> Vec<usize> {
+        crate::history_names::without_parted(self.names, name, faces)
+    }
+
     pub(crate) fn is_split_piece_match(&self, name: &str, named: &[usize]) -> bool {
         is_split_piece_match_in(self.names, name, named)
     }

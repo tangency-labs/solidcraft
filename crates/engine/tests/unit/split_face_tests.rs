@@ -1155,3 +1155,82 @@ fn a_projected_circle_splits_only_the_side_of_a_cylinder_it_lies_on() {
     redefine(&mut s, Value::Null);
     assert_eq!(patches(&mut s).len(), 1, "a new split stays on its side");
 }
+
+/// A point on the side of [`split_twice`]'s cylinder, `degrees` round it, on the copy mirrored
+/// over YZ where `x` is negative.
+fn on_side(x: f64, degrees: f64) -> [f64; 3] {
+    let turn = degrees.to_radians();
+    [x, 4.0 * turn.det_cos(), 4.0 * turn.det_sin()]
+}
+
+/// A cylinder of radius 4 along X from 0 to 11.5, its seam at +Y (0 degrees). Its side is split at
+/// 45, 90, 225 and 270 degrees, then the regions from 90 to 225 and from 270 to 405 degrees, the
+/// second picked at `pick` degrees, along the line through the axis and `(y, z)`. The seam holds
+/// the second region in two faces, 270 to 360 and 0 to 45 degrees.
+fn split_twice(pick: f64, [y, z]: [f64; 2]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 11.5, "operation": "new", "body_name": "B"}));
+    let mut split = |name: &str, ends: [[f64; 2]; 2], faces: &[[f64; 3]]| {
+        let end = json!({"origin": [11.5, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+        run(&mut s, "sketch.create", json!({"plane": end, "name": name}));
+        for to in ends {
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], to]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.split_face", json!({"faces": faces, "body": "B", "sketch": name}));
+    };
+    split("First", [[6.0, 6.0], [0.0, -8.0]], &[on_side(5.75, 150.0)]);
+    split("Second", [[y, z], [-y, -z]], &[on_side(5.75, 150.0), on_side(5.75, pick)]);
+    s
+}
+
+/// A split line drawn along a cylinder's seam cuts nothing there where an earlier split already
+/// left the seam between two faces, but it is a split line all the same: a colour on one side of
+/// it stays on that side (#39630), through a later feature, on a mirrored copy and in a model
+/// saved and taken up again.
+#[test]
+fn a_colour_stays_on_its_side_of_a_split_line_on_the_seam_of_a_split_face() {
+    let red = [255_u8, 0, 0];
+    let paint = |s: &mut Session, body: &str, at: [f64; 3]| {
+        run(s, "appearance.assign", json!({"body": body, "faces": [at], "color": "#ff0000"}));
+    };
+    for degrees in [20.0, -20.0] {
+        let mut s = split_twice(-20.0, [8.0, 0.0]);
+        let at = on_side(5.75, degrees);
+        let other = on_side(5.75, -degrees);
+        assert_ne!(face_at(&s, "B", at).0, face_at(&s, "B", other).0, "the seam parts the region into two faces");
+        paint(&mut s, "B", at);
+        assert_eq!(coloured(&s, "B"), [(face_at(&s, "B", at).0, red)], "{degrees}");
+
+        run(&mut s, "solid.offset_face", json!({"faces": [[11.5, 1, 1]], "distance": 1}));
+        assert_eq!(coloured(&s, "B"), [(face_at(&s, "B", at).0, red)], "{degrees}, the end moved");
+
+        run(&mut s, "solid.mirror", json!({"bodies": ["B"], "plane": "YZ"}));
+        let copy = s.model.state().bodies.last().unwrap().name.clone();
+        assert_ne!(copy, "B");
+        let there = on_side(-5.75, degrees);
+        paint(&mut s, &copy, there);
+        assert_eq!(coloured(&s, &copy), [(face_at(&s, &copy, there).0, red)], "{degrees}, the copy");
+
+        let saved = s.model.saved(&s.doc).unwrap();
+        s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
+        assert_eq!(coloured(&s, "B"), [(face_at(&s, "B", at).0, red)], "{degrees}, saved");
+        assert_eq!(coloured(&s, &copy), [(face_at(&s, &copy, there).0, red)], "{degrees}, the copy saved");
+    }
+}
+
+/// The seam alone parts no colour: where the second split runs beside it (at 339.4 degrees), the
+/// region a colour was given to shows it on both sides of the seam, in all three of its faces.
+#[test]
+fn a_colour_still_crosses_a_seam_no_split_line_runs_along() {
+    let mut s = split_twice(-40.0, [8.0, -3.0]);
+    run(&mut s, "appearance.assign", json!({"body": "B", "faces": [on_side(5.75, 20.0)], "color": "#ff0000"}));
+    let mut want: Vec<(usize, [u8; 3])> = [20.0, -10.0, -40.0].map(|d| (face_at(&s, "B", on_side(5.75, d)).0, [255, 0, 0])).to_vec();
+    want.sort();
+    want.dedup();
+    assert_eq!(want.len(), 3, "three faces");
+    assert_eq!(coloured(&s, "B"), want);
+}

@@ -64,6 +64,11 @@ pub(crate) struct FaceInfo {
     /// faces around it, see [`split_pieces`]): a reference a design saved then holds finds this very
     /// face by it.
     pub former: Option<String>,
+    /// The roles (`F6:split:left`) of the pieces of the same face, told apart from this one by
+    /// their number alone, that a Split Face line parts from it: the line runs along the seam the
+    /// two meet at, so it cut nothing and this face, which was not picked, has no role of it. This
+    /// one's colour is not theirs ([`without_parted`]).
+    pub parted: BTreeSet<String>,
 }
 
 impl Names {
@@ -125,6 +130,8 @@ struct Named {
     ordinal: Option<usize>,
     /// See [`FaceInfo::former`].
     former: Option<String>,
+    /// See [`FaceInfo::parted`].
+    parted: BTreeSet<String>,
 }
 
 /// Names of a body (`b`, made by `o`'s feature) from its lineage; `None` when the lineage does
@@ -343,16 +350,25 @@ fn split_pieces(
     mut names: Names,
     parents: &[(String, bool)],
     legacy: Option<&[String]>,
-    pieces: &[Option<String>],
+    pieces: &crate::lineage::SplitPieces,
     fid: u64,
     centres: &dyn Fn() -> Vec<Vec3>,
 ) -> Names {
-    if pieces.len() != names.faces.len() || parents.len() != names.faces.len() {
+    let roles = &pieces.roles;
+    if roles.len() != names.faces.len() || parents.len() != names.faces.len() {
         return names;
+    }
+    for &[face, piece] in &pieces.parted {
+        let (Some((own, _)), Some((other, _)), Some(Some(role))) = (parents.get(face), parents.get(piece), roles.get(piece)) else { continue };
+        if numbered_alike(own, other)
+            && let Some(info) = names.info.get_mut(face)
+        {
+            info.parted.insert(format!("F{fid}:{SPLIT_ROLE}{role}"));
+        }
     }
     let mut faces: Vec<String> = names.faces.as_ref().clone();
     let mut renamed: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, role) in pieces.iter().enumerate() {
+    for (i, role) in roles.iter().enumerate() {
         let (Some(role), Some((parent, exact)), Some(info), Some(slot)) = (role, parents.get(i), names.info.get_mut(i), faces.get_mut(i)) else {
             continue;
         };
@@ -389,6 +405,33 @@ fn split_pieces(
     }
     names.faces = Arc::new(faces);
     names
+}
+
+/// Whether two names are of pieces of one face that only their numbers tell apart
+/// (`F2:side:c1#[F4:split:right]#1` and `#2`): the halves of one region a seam runs through.
+fn numbered_alike(a: &str, b: &str) -> bool {
+    let ((a, at), (b, bt)) = (instance_suffix(a), instance_suffix(b));
+    let ((stem, around, tie), (other_stem, other_around, other_tie)) = (split_piece(a), split_piece(b));
+    at == bt && stem == other_stem && around == other_around && tie.is_some() && other_tie.is_some() && tie != other_tie
+}
+
+/// `faces`, the ones a colour saved on the face named `name` would show on, without those a split
+/// line along a seam parts from that very face ([`FaceInfo::parted`], #39630).
+pub(crate) fn without_parted(names: &Names, name: &str, mut faces: Vec<usize>) -> Vec<usize> {
+    let parted: BTreeSet<&str> = faces
+        .iter()
+        .filter_map(|&i| names.info.get(i).filter(|info| !info.parted.is_empty()).map(|info| (i, info)))
+        .filter(|&(i, _)| matches(names, i, name) == Some(Match::Exact))
+        .flat_map(|(_, info)| info.parted.iter().map(String::as_str))
+        .collect();
+    if !parted.is_empty() {
+        faces.retain(|&i| {
+            let Some(face) = names.faces.get(i) else { return true };
+            let (core, _) = instance_suffix(face);
+            crate::piece_names::piece_parts(core).is_none_or(|(_, around)| !around.iter().any(|q| parted.contains(*q)))
+        });
+    }
+    faces
 }
 
 /// The names a build before Split Face named its pieces (#22228) gave these faces, where one of
@@ -531,6 +574,7 @@ impl<'a> OperandNames<'a> {
                 origins: None,
                 ordinal: None,
                 former: info.former.clone(),
+                parted: info.parted.clone(),
             })
         };
         match self.operand {
@@ -545,6 +589,8 @@ impl<'a> OperandNames<'a> {
                     origins: None,
                     ordinal: None,
                     former: n.former.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
+                    // Roles stand inside a copy's names as they do in the original's.
+                    parted: n.parted.clone(),
                 }
             }),
             Operand::Inner(_) => {
@@ -814,9 +860,9 @@ fn merged(names: Vec<Named>) -> Option<Named> {
     let name = common_piece(&names).or_else(|| common.map(str::to_string)).unwrap_or(first);
     let (mut aliases, mut synonyms): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     // The former name of the face whose name it takes, when only one face has it (see `FaceInfo::former`).
-    let former = match names.as_slice() {
-        [one] => one.former.clone(),
-        _ => None,
+    let (former, parted) = match names.as_slice() {
+        [one] => (one.former.clone(), one.parted.clone()),
+        _ => (None, BTreeSet::new()),
     };
     for n in names {
         let (kept, merged) = if n.name == name { (n.synonyms, n.aliases) } else { (Vec::new(), [vec![n.name], n.synonyms, n.aliases].concat()) };
@@ -831,7 +877,7 @@ fn merged(names: Vec<Named>) -> Option<Named> {
             }
         }
     }
-    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former })
+    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former, parted })
 }
 
 /// The name the faces have in common: their stem, the faces their qualifiers share and the
@@ -1029,7 +1075,7 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
         .into_iter()
         .zip(bounds)
         .zip(verified)
-        .map(|((x, bounds), verified)| FaceInfo { aliases: x.aliases, synonyms: x.synonyms, bounds, verified, former: x.former })
+        .map(|((x, bounds), verified)| FaceInfo { aliases: x.aliases, synonyms: x.synonyms, bounds, verified, former: x.former, parted: x.parted })
         .collect();
     Names::new(names, info)
 }
