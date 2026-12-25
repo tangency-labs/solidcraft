@@ -21526,10 +21526,8 @@ fn two_walls_meeting_at_a_rounded_corner() {
                             Ok(Some(got)) => {
                                 let report = got.check(CheckLevel::All).unwrap();
                                 let (n, v) = (got.solid_count().unwrap(), volume(&got));
-                                if !report.is_valid()
-                                    || n != solids
-                                    || (v - want).abs() > slack * h + 1e-9 * want
-                                {
+                                let near = (v - want).abs() <= slack * h + 1e-9 * want;
+                                if !report.is_valid() || n != solids || !near {
                                     wrong.push(format!(
                                         "{label}: {n} solids of {v}, not {solids} of {want}: {}",
                                         report.text
