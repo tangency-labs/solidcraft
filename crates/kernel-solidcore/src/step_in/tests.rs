@@ -14820,6 +14820,30 @@ fn a_seam_beside_another_starts_where_that_one_does() {
     assert_passes_the_check(&turned_without_seams(&rims, &[ring, shaft]), volume, "the ring below");
 }
 
+/// #35873: a wall whose seam the file has, beside a rounded edge without one: the circle they share stays where the file's
+/// seam ends, and the other circle goes to its angle. And walls whose circles start at one angle a hair off the quarter
+/// line are left there. The shaft and rounded edge of the tests above.
+#[test]
+fn a_seam_beside_the_files_own_ends_where_that_one_does() {
+    use std::f64::consts::PI;
+    let volume = PI * (108.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
+    let walls = ["CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)"];
+    for shifts in [[3.5e-8, 3.5e-8, 0.0], [3.5e-8, 3.5e-8, -7.0e-8], [0.7, 0.7, 0.7 + 3.5e-8]] {
+        let rims = [(-3.0, 6.0, shifts[0]), (0.0, 6.0, shifts[1]), (2.0, 4.0, shifts[2])];
+        let text = turned_without_seams(&rims, &walls);
+        // the shaft is the first face: its two bounds made one, up and down a line between their start points
+        let line = "#80=DIRECTION('',(0.,0.,1.));\n#81=VECTOR('',#80,1.);\n#82=LINE('',#102,#81);\n#83=EDGE_CURVE('',#103,#113,#82,.T.);\n\
+             #84=ORIENTED_EDGE('',*,*,#83,.T.);\n#85=ORIENTED_EDGE('',*,*,#83,.F.);\n#1001=EDGE_LOOP('',(#1004,#84,#1000,#85));\n";
+        let with_seam = text.replacen("#1001=EDGE_LOOP('',(#1000));\n", line, 1).replacen("(#1002,#1006)", "(#1002)", 1);
+        assert_ne!(with_seam, text);
+        assert_passes_the_check(&with_seam, volume, &format!("the file's seam, {shifts:?}"));
+    }
+    for together in [1.0e-8, 1.0e-7, -3.0e-7] {
+        let rims = [(-3.0, 6.0, together), (0.0, 6.0, together), (2.0, 4.0, together)];
+        assert_passes_the_check(&turned_without_seams(&rims, &walls), volume, &format!("together at {together}"));
+    }
+}
+
 /// #35873: three walls whose faces the file lists with the middle one last, so both its circles already end the seams of
 /// the walls beside it when its own is made: moved then, one of them left its neighbour's. The rounded edge of the test
 /// above, on a shaft of radius 6, 3 long, and under one of radius 4, 3 long: 108 pi and 48 pi more. In the second set no

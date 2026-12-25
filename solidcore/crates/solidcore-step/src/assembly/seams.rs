@@ -3867,13 +3867,28 @@ impl Assembly<'_> {
         Ok(true)
     }
 
+    /// The vertices at the ends of the seams the file has: edges that a face round a cylinder, cone, sphere or torus
+    /// runs along both ways.
+    fn seam_ends_as_written(&self) -> HashSet<u32> {
+        let round = self.faces.iter().filter(|f| axis(&f.surface).is_some());
+        let mut ends = HashSet::new();
+        for es in round.flat_map(|f| &f.loops).filter_map(|l| if let Bound::Edges(es) = l { Some(es) } else { None }) {
+            let ways: HashSet<(u32, bool)> = es.iter().copied().collect();
+            let seams = es.iter().filter(|(e, forward)| ways.contains(&(*e, !forward)));
+            ends.extend(seams.filter_map(|(e, _)| self.edges.get(*e as usize)).flat_map(|e| e.vertices));
+        }
+        ends
+    }
+
     /// Walls of a turned part that follow each other share the circles between them, and so those circles' start
-    /// vertices: each ends the seams of two walls. Before any seam is made, all of them are put at one angle. It is the
-    /// quarter line of a wall's surface that one of them is nearest to, where that is within the tolerance, and else
-    /// that vertex's own angle. Seated one wall at a time ([`Self::seat_on_ruling`]), a vertex between two walls would
-    /// leave the first one's seam for the second's. A run of walls with a vertex that is further than the tolerance
-    /// from there is left to that.
+    /// vertices: each ends the seams of two walls. Before any seam is made, all of them are put at one angle, unless they
+    /// are already. It is the angle of the ones a seam of the file ends at, which stay; else the quarter line of a
+    /// wall's surface that one of them is nearest to, where that is within the tolerance, and else that vertex's own
+    /// angle. Seated one wall at a time ([`Self::seat_on_ruling`]), a vertex between two walls would leave the first
+    /// one's seam for the second's. A run of walls with a vertex that is further than the tolerance from there is left
+    /// to that.
     fn align_wall_starts(&mut self) -> R<()> {
+        self.seam_ends = self.seam_ends_as_written();
         let mut walls: Vec<(usize, [u32; 2])> = Vec::new();
         for fi in 0..self.faces.len() {
             if let Some(ends) = self.wall_starts(fi)? {
@@ -3918,34 +3933,43 @@ impl Assembly<'_> {
     }
 
     /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]); `None`
-    /// when one cannot.
+    /// when they are, or one cannot.
     fn seats_at_one_angle(&self, run: &[(usize, [u32; 2])]) -> R<Option<BTreeMap<u32, Vec3>>> {
-        let surface = |fi: usize| self.faces.get(fi).map(|f| &f.surface).ok_or("face reference");
-        // the vertex nearest a quarter line, as a distance along its circle, with its wall and that line's angle
-        let mut nearest: Option<(f64, usize, u32, f64)> = None;
+        let mut seats = BTreeMap::new();
+        for v in run.iter().flat_map(|(_, ends)| ends).filter(|v| self.seam_ends.contains(v)) {
+            seats.insert(*v, self.vpoint(*v)?);
+        }
+        // the vertex nearest a quarter line, as a distance along its circle, with its wall, its angle and that line's
+        let mut nearest: Option<(f64, usize, u32, [f64; 2])> = None;
         for (fi, ends) in run {
-            let eval = SurfaceEval::new(surface(*fi)?).map_err(|e| e.to_string())?;
+            let eval = self.surface_of(*fi)?;
             for v in ends {
-                let p = self.vpoint(*v)?;
-                let Some(q) = eval.project(p, None, f64::INFINITY) else {
-                    return Ok(None);
-                };
+                let Some(q) = eval.project(self.vpoint(*v)?, None, f64::INFINITY) else { return Ok(None) };
                 let quarter = (q[0] / FRAC_PI_2).round() * FRAC_PI_2;
                 let (Some(on), Some(own)) = (eval.point([quarter, q[1]]), eval.point(q)) else { return Ok(None) };
                 let off = on.dist(own);
                 if nearest.is_none_or(|(least, ..)| off < least) {
-                    nearest = Some((off, *fi, *v, if off <= self.tol { quarter } else { q[0] }));
+                    nearest = Some((off, *fi, *v, [q[0], quarter]));
                 }
             }
         }
-        let Some((_, fi, first, u)) = nearest else {
-            return Ok(None);
-        };
-        let eval = SurfaceEval::new(surface(fi)?).map_err(|e| e.to_string())?;
-        let Some(on) = self.at_angle(first, u, 0, &eval)? else {
-            return Ok(None);
-        };
-        let mut seats = BTreeMap::from([(first, on)]);
+        let Some((off, fi, first, [own, quarter])) = nearest else { return Ok(None) };
+        if !seats.is_empty() {
+            return self.seated_along(run, seats);
+        }
+        // as they are, from that vertex's own angle: nothing to do when none moves
+        let own = self.at_angle(first, own, 0, &self.surface_of(fi)?)?.ok_or("a vertex off its own angle")?;
+        let stay = self.seated_along(run, BTreeMap::from([(first, own)]))?;
+        let moved = |seats: &BTreeMap<u32, Vec3>| seats.iter().any(|(v, on)| self.vpoint(*v).is_ok_and(|p| on.dist(p) > SEATED));
+        if off > self.tol || stay.as_ref().is_some_and(|seats| !moved(seats)) {
+            return Ok(stay);
+        }
+        let Some(on) = self.at_angle(first, quarter, 0, &self.surface_of(fi)?)? else { return Ok(stay) };
+        Ok(self.seated_along(run, BTreeMap::from([(first, on)]))?.or(stay))
+    }
+
+    /// `seats` and, from them on along the walls of `run`, every other vertex at the angle of the one before it.
+    fn seated_along(&self, run: &[(usize, [u32; 2])], mut seats: BTreeMap<u32, Vec3>) -> R<Option<BTreeMap<u32, Vec3>>> {
         let mut left: Vec<(usize, [u32; 2])> = run.to_vec();
         while let Some(k) = left.iter().position(|(_, ends)| ends.iter().any(|v| seats.contains_key(v))) {
             let (fi, [a, b]) = left.remove(k);
@@ -3953,16 +3977,16 @@ impl Assembly<'_> {
             if seats.contains_key(&to) {
                 continue;
             }
-            let eval = SurfaceEval::new(surface(fi)?).map_err(|e| e.to_string())?;
-            let Some([u, _]) = seats.get(&from).and_then(|p| eval.project(*p, None, f64::INFINITY)) else {
-                return Ok(None);
-            };
-            let Some(on) = self.at_angle(to, u, 0, &eval)? else {
-                return Ok(None);
-            };
+            let eval = self.surface_of(fi)?;
+            let Some([u, _]) = seats.get(&from).and_then(|p| eval.project(*p, None, f64::INFINITY)) else { return Ok(None) };
+            let Some(on) = self.at_angle(to, u, 0, &eval)? else { return Ok(None) };
             seats.insert(to, on);
         }
         Ok(Some(seats))
+    }
+
+    fn surface_of(&self, fi: usize) -> R<SurfaceEval> {
+        SurfaceEval::new(&self.faces.get(fi).ok_or("face reference")?.surface).map_err(|e| e.to_string())
     }
 
     /// Join loops `la` (running +u) and `lb` (running −u) of face `fi` by a seam.
