@@ -357,3 +357,119 @@ fn curves_crossing_a_closed_cylinders_seam_drop_as_two_pieces_and_cut() {
         );
     }
 }
+
+/// The point of a dropped NURBS at `t` (de Boor on its homogeneous points).
+fn at(c: &Curve, t: f64) -> [f64; 3] {
+    let Curve::Nurbs {
+        degree,
+        points,
+        knots,
+    } = c
+    else {
+        panic!("not a NURBS: {c:?}")
+    };
+    let p = *degree;
+    let span = (p..points.len())
+        .rev()
+        .find(|&i| knots[i] <= t && knots[i] < knots[i + 1])
+        .unwrap();
+    let mut d: Vec<[f64; 4]> = points[span - p..=span].to_vec();
+    for r in 1..=p {
+        for j in (r..=p).rev() {
+            let i = j + span - p;
+            let s = (t - knots[i]) / (knots[i + 1 + p - r] - knots[i]);
+            d[j] = std::array::from_fn(|x| (1.0 - s) * d[j - 1][x] + s * d[j][x]);
+        }
+    }
+    [d[p][0] / d[p][3], d[p][1] / d[p][3], d[p][2] / d[p][3]]
+}
+
+/// The length of the curves on their intervals, by chords; each point is asserted to be on the
+/// upright wall of radius `r` round the z axis, and is given to `look`.
+fn length_on_wall(made: &[(Curve, [f64; 2])], r: f64, mut look: impl FnMut([f64; 3])) -> f64 {
+    let mut sum = 0.0;
+    for (c, [a, b]) in made {
+        let mut last: Option<[f64; 3]> = None;
+        for i in 0..=2000 {
+            let q = at(c, a + (b - a) * f64::from(i) / 2000.0);
+            assert!(
+                (det::hypot(q[0], q[1]) - r).abs() < 1e-4,
+                "off the wall: {q:?}"
+            );
+            if let Some(l) = last {
+                sum += det::hypot(det::hypot(q[0] - l[0], q[1] - l[1]), q[2] - l[2]);
+            }
+            last = Some(q);
+            look(q);
+        }
+    }
+    sum
+}
+
+/// tangency-labs/solidcraft#35035: a line through a cylinder's axis has its feet on both sides of
+/// the wall, two upright lines of 15 mm together: from (10, 0, 35) down to the height it crosses
+/// the axis at, `35 - 15 * 20/35`, and from there down to (-10, 0, 20) on the other side. They were
+/// joined by a curve straight through the cylinder. The same where a place looked at along the line
+/// is on the axis itself (halfway, from x = 20 to -20), and at an angle.
+#[test]
+fn a_line_through_a_cylinders_axis_drops_onto_both_sides_of_its_wall() {
+    let can = make_cylinder([0.0; 3], 10.0, 50.0).unwrap();
+    let (_, order) = can.to_record().unwrap();
+    let wall = face(&can, &order, None);
+    let (c, s) = (det::cos(0.7), det::sin(0.7));
+    for (from, to, x) in [
+        (20.0, -15.0, [1.0, 0.0]),
+        (20.0, -20.0, [1.0, 0.0]),
+        (20.0, -15.0, [c, s]),
+        (7.0, -20.0, [c, s]),
+    ] {
+        let line = Curve::Line {
+            start: [from * x[0], from * x[1], 35.0],
+            end: [to * x[0], to * x[1], 20.0],
+        };
+        let DroppedPath::Whole(made) = drop_path(&can, &order, wall, &[line], 5e-5).unwrap() else {
+            panic!("{from} to {to} along {x:?} is refused")
+        };
+        let turn = 35.0 - 15.0 * from / (from - to);
+        let length = length_on_wall(&made, 10.0, |q| {
+            let side = q[0] * x[0] + q[1] * x[1];
+            let want = if q[2] > turn { 10.0 } else { -10.0 };
+            assert!(
+                (side - want).abs() < 1e-3 || (q[2] - turn).abs() < 1e-3,
+                "{from} to {to} along {x:?}: {q:?} is on the wrong side"
+            );
+        });
+        assert!((length - 15.0).abs() < 1e-3, "{from} to {to}: {length}");
+    }
+}
+
+/// The same line a little beside the axis: its feet run half round the wall, all but at one
+/// height. At `e` beside, a point `x` along the line has its foot at the angle `atan2(e, x)`, so
+/// between x = 20 and -15 it turns by `pi - e/20 - e/15`, and the curve is no shorter than either
+/// that arc or the 15 mm it goes down, and no longer than both.
+#[test]
+fn a_line_just_beside_a_cylinders_axis_drops_round_its_wall() {
+    let can = make_cylinder([0.0; 3], 10.0, 50.0).unwrap();
+    let (_, order) = can.to_record().unwrap();
+    let wall = face(&can, &order, None);
+    let mut built = 0;
+    for e in [0.001, 0.01, 0.1, 1.0] {
+        let line = Curve::Line {
+            start: [20.0, e, 35.0],
+            end: [-15.0, e, 20.0],
+        };
+        let DroppedPath::Whole(made) = drop_path(&can, &order, wall, &[line], 5e-5).unwrap() else {
+            continue;
+        };
+        built += 1;
+        let arc = 10.0 * (std::f64::consts::PI - e / 20.0 - e / 15.0);
+        let length = length_on_wall(&made, 10.0, |q| {
+            assert!(q[1] > -1e-3, "round the far side at {e}: {q:?}");
+        });
+        assert!(
+            length > arc - 1e-2 && length < arc + 15.0 + 1e-2,
+            "{e} beside the axis: {length} against {arc}"
+        );
+    }
+    assert!(built >= 2, "only {built} of 4 built");
+}

@@ -32,6 +32,17 @@ const HALVINGS: u32 = 12;
 /// How long, in tolerances, a stretch may be that is given as its chord: the drop makes no curve
 /// of one that hardly moves.
 const SHORT: f64 = 100.0;
+/// How many times further than the curve its feet may move between two places before the ones
+/// between are looked at too: beside a cylinder's axis they run round the wall while the curve
+/// hardly moves.
+const FAST: f64 = 4.0;
+/// How finely such a run is looked at, over the distance of its first two feet.
+const PART: f64 = 1.0 / 16.0;
+/// Where the feet are still apart when the curve has moved no more than this, in tolerances, they
+/// jump: the curve goes through a place with more than one foot (an axis, a ball's middle).
+const JUMP: f64 = 0.01;
+/// The most feet looked at in one such run.
+const MOST_IN_RUN: usize = 2048;
 
 /// What [`drop_path`] makes of a path.
 #[derive(Debug)]
@@ -116,9 +127,12 @@ impl Dropped {
     }
 }
 
-/// A foot on the face: its place on the curve, the point and the pieces it lies on.
+/// A foot on the face: its place on the curve, the curve's point there, the foot and the pieces it
+/// lies on.
+#[derive(Clone)]
 struct Foot {
     t: f64,
+    from: Point3,
     at: Point3,
     of: Vec<usize>,
 }
@@ -183,11 +197,18 @@ impl Onto {
             return Ok(out);
         }
         let middle = interval.mid();
-        let mut halves = Dropped::default();
-        for half in [
+        let mut parts = vec![
             Extent1d::from_min_max(interval.min(), middle),
             Extent1d::from_min_max(middle, interval.max()),
-        ] {
+        ];
+        // (once, over all of the curve: its halves have no jump that it has not)
+        if halved == 0 {
+            if let Some(between) = self.between_jumps(k, b, c, &interval, spans)? {
+                parts = between;
+            }
+        }
+        let mut halves = Dropped::default();
+        for half in parts {
             halves.add(self.drop(k, b, c, half, spans.div_ceil(2).max(8), halved + 1)?);
             if halves.lost {
                 break;
@@ -324,11 +345,131 @@ impl Onto {
                 of.push(i);
             }
         }
-        Ok(Some(Foot { t, at, of }))
+        Ok(Some(Foot { t, from, at, of }))
+    }
+
+    /// The parts of `interval` between the places where the feet of `c` jump, each up to where
+    /// the curve is [`JUMP`] from the place; `None` where they jump nowhere. A part no longer than
+    /// that (a foot found right at the place, which can be any of its feet) is left out.
+    fn between_jumps(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        c: &Curve,
+        interval: &Extent1d,
+        spans: u32,
+    ) -> Result<Option<Vec<Extent1d>>> {
+        let mut parts = Vec::new();
+        let (mut start, mut jumped) = (interval.min(), false);
+        let mut last: Option<Foot> = None;
+        for i in 0..=spans {
+            let t = interval.evaluate(f64::from(i) / f64::from(spans));
+            let foot = self.foot(k, b, c, t, &[])?;
+            if let (Some(before), Some(after)) = (last, &foot) {
+                if let Some((from, to)) = self.jump(k, b, c, before, after.clone())? {
+                    parts.push((start, from));
+                    (start, jumped) = (to, true);
+                }
+            }
+            last = foot;
+        }
+        if !jumped {
+            return Ok(None);
+        }
+        parts.push((start, interval.max()));
+        let mut long = Vec::new();
+        for (from, to) in parts {
+            let part = Extent1d::from_min_max(from, to);
+            let (a, m, z) = (
+                c.evaluate_point(k, from)?,
+                c.evaluate_point(k, part.mid())?,
+                c.evaluate_point(k, to)?,
+            );
+            if (m - a).length().max((z - a).length()) > 4.0 * JUMP * self.tolerance {
+                long.push(part);
+            }
+        }
+        Ok(Some(long))
+    }
+
+    /// The places beside each other between which the feet of `c` jump, between two of them; `None`
+    /// where they run on.
+    fn jump(
+        &self,
+        k: &Kernel,
+        brep: &mut Brep,
+        c: &Curve,
+        mut a: Foot,
+        mut b: Foot,
+    ) -> Result<Option<(f64, f64)>> {
+        let whole = (b.at - a.at).length();
+        while Self::fast(&a, &b) && (b.at - a.at).length() > 0.5 * whole {
+            if (b.from - a.from).length() <= JUMP * self.tolerance {
+                return Ok(Some((a.t, b.t)));
+            }
+            let t = 0.5 * (a.t + b.t);
+            if t <= a.t || t >= b.t {
+                return Ok(None);
+            }
+            let Some(middle) = self.foot(k, brep, c, t, &[])? else {
+                return Ok(None);
+            };
+            if (middle.at - a.at).length() >= (b.at - middle.at).length() {
+                b = middle;
+            } else {
+                a = middle;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the feet move much further from `a` to `b` than the curve does.
+    fn fast(a: &Foot, b: &Foot) -> bool {
+        (b.at - a.at).length() > FAST * (b.from - a.from).length()
+    }
+
+    /// Whether the feet between `a` and `b`, where they move fast, all lie on pieces. A piece
+    /// that holds both `a` and `b` can still leave the face between them.
+    fn followed(
+        &self,
+        k: &Kernel,
+        brep: &mut Brep,
+        c: &Curve,
+        a: &Foot,
+        b: &Foot,
+        pieces: &[Curve],
+    ) -> Result<Joined> {
+        let fine = (PART * (b.at - a.at).length()).max(NEAR * self.tolerance);
+        let mut runs = vec![(a.clone(), b.clone())];
+        for _ in 0..MOST_IN_RUN {
+            let Some((a, b)) = runs.pop() else {
+                return Ok(Joined::Yes);
+            };
+            if !Self::fast(&a, &b) || (b.at - a.at).length() <= fine {
+                continue;
+            }
+            // the feet jump here: a piece on both sides runs through the body between them
+            if (b.from - a.from).length() <= JUMP * self.tolerance {
+                if a.of.iter().any(|i| b.of.contains(i)) {
+                    return Ok(Joined::Lost);
+                }
+                continue;
+            }
+            let Some(middle) = self.foot(k, brep, c, 0.5 * (a.t + b.t), pieces)? else {
+                return Ok(Joined::Off);
+            };
+            if middle.of.is_empty() {
+                return Ok(Joined::Lost);
+            }
+            runs.push((a, middle.clone()));
+            runs.push((middle, b));
+        }
+        Ok(Joined::Lost)
     }
 
     /// Whether the pieces run on from `a` to `b`, feet beside each other along `c`. Two feet on
-    /// one piece are joined by it. Between two on different pieces the place where the one goes
+    /// one piece are joined by it, unless the feet between them are elsewhere
+    /// ([`Self::followed`]). Between two on different pieces the place where the one goes
     /// over into the other is searched by halving: a stretch missing there is found, and pieces
     /// that end apart where the feet themselves jump (the curve goes through a ball's middle) are
     /// all there is.
@@ -341,6 +482,10 @@ impl Onto {
         b: &Foot,
         pieces: &[Curve],
     ) -> Result<Joined> {
+        match self.followed(k, brep, c, &a, b, pieces)? {
+            Joined::Yes => {}
+            other => return Ok(other),
+        }
         let first = a.of.clone();
         let (mut to, mut over) = (b.t, b.of.clone());
         for _ in 0..40 {
