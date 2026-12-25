@@ -900,9 +900,11 @@ fn face_fold(
 /// cavity's regions, WR-667, and an unmerged offset is [`refuse_crossing_planar_insets`]'), and
 /// an interior point of one projects strictly inside the other (`face_classify_uv`), so the
 /// faces overlap across the gap, and a
-/// planar face shares an edge with each and has its interior strictly between their planes:
-/// the cap of the protrusion the two bound, both its edges with them convex (a floor between
-/// a recess and a cut below it has no such cap, and its shell builds). The
+/// planar face shares an edge with each and lies between their planes, its corners as its
+/// interior: the cap of the protrusion the two bound, both its edges with them convex (a floor
+/// between a recess and a cut below it has no such cap, and its shell builds; nor has the wall
+/// between a slot and the side of a block, whose top runs on round the slot, solidcraft#37404).
+/// The
 /// cavity is a certified witness from `wall_room`, using the body resolution for a sealed
 /// shell and the regular offset margin for Solid Offset. Without a witness for both a pair
 /// and a cavity, the offset handles the inset.
@@ -1147,6 +1149,8 @@ pub(super) struct PlanarWall {
     pub(super) extent: crate::geom::extent3d::Extent3d,
     /// The face's edges.
     pub(super) edges: Vec<EdgeId>,
+    /// The face's corners.
+    pub(super) corners: Vec<crate::math::Point3>,
     /// Whether the face is offset (not open).
     pub(super) offset: bool,
 }
@@ -1198,12 +1202,17 @@ fn planar_walls(
         }
         let extent = face_bounding_box(kernel, original, f, false)?;
         let edges = crate::topology::face::p4::edges(original, f, None, false, None)?;
+        let mut corners = Vec::new();
+        for v in crate::topology::face::p4::vertices(original, f, None, false, None)? {
+            corners.push(original.vertex(v)?.point);
+        }
         planar.push(PlanarWall {
             face: f,
             at,
             inward: n * (inward / len),
             extent,
             edges,
+            corners,
             offset: !open.contains(&f),
         });
     }

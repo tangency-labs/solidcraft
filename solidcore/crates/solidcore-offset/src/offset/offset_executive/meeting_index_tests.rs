@@ -39,7 +39,41 @@ fn plane(
         inward,
         extent,
         edges: edges.iter().map(|&e| EdgeId::from_index(e)).collect(),
+        corners: Vec::new(),
         offset,
+    }
+}
+
+/// The top of a block with a slot two walls from its side is no cap of the wall between them,
+/// though its interior point lies between their planes: it runs on past the slot
+/// (solidcraft#37404). The top of a boss two walls wide is one.
+#[test]
+fn a_face_that_runs_on_past_the_two_walls_is_no_cap() {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let (a, b) = (Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 2.0));
+    let top = Point3::new(5.0, 0.0, 1.0);
+    let at = |height: f64| Point3::new(5.0, 5.0, height);
+    for (corners, pairs) in [
+        (vec![at(0.0), at(2.0)], 1),
+        (vec![at(0.0), at(2.0), at(9.0)], 0),
+        (vec![at(-3.0), at(2.0)], 0),
+    ] {
+        let mut cap = plane(
+            2,
+            top,
+            Vec3::new(1.0, 0.0, 0.0),
+            boxed(top, 5.0),
+            &[1, 2],
+            true,
+        );
+        cap.corners = corners;
+        let walls = [
+            plane(0, a, z, boxed(a, 5.0), &[1, 3], true),
+            plane(1, b, -z, boxed(b, 5.0), &[2, 4], true),
+            cap,
+        ];
+        let index = MeetingIndex::new(&walls, 1.0e-6, 1.0);
+        assert_eq!(index.pairs_with(0).len(), pairs);
     }
 }
 

@@ -282,7 +282,10 @@ impl<'a> MeetingIndex<'a> {
     }
 
     /// A planar face sharing an edge with both `a` and `b` whose interior lies strictly between
-    /// their planes (the cap of the protrusion they bound: its edges with both are convex).
+    /// their planes (the cap of the protrusion they bound: its edges with both are convex) and
+    /// whose corners lie no further out than they. (solidcraft#37404) A face with a corner past
+    /// either plane runs on beyond the two, as the top of a block does round a slot two walls from
+    /// its side: what the two bound is no protrusion, and the interior point tells nothing.
     fn capped(&self, a: usize, b: usize, pa: Point3, ma: Vec3, gap: f64) -> bool {
         let (Some(wa), Some(wb)) = (self.walls.get(a), self.walls.get(b)) else {
             return false;
@@ -302,6 +305,10 @@ impl<'a> MeetingIndex<'a> {
                 let depth = (wc.at - pa).dot(ma);
                 if depth > tolerance
                     && depth < gap - tolerance
+                    && wc.corners.iter().all(|&corner| {
+                        let depth = (corner - pa).dot(ma);
+                        depth >= -tolerance && depth <= gap + tolerance
+                    })
                     && wc.edges.iter().any(|e| wb.edges.contains(e))
                 {
                     return true;
