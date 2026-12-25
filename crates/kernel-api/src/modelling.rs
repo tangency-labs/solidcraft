@@ -300,6 +300,34 @@ impl std::fmt::Display for ThickWall {
     }
 }
 
+/// Two faces Surface Offset moved through each other (tangency-labs/solidcraft#40106): they share no
+/// edge, so nothing trims their offsets where they cross, and the new sheet passes through itself.
+/// Said with the result, which is built as asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffsetsCross {
+    /// The two faces whose offsets cross, by index in the face order of the body they were picked
+    /// on, ascending.
+    pub faces: [usize; 2],
+    /// A point where the offsets cross.
+    pub at: Vec3,
+}
+
+impl std::fmt::Display for OffsetsCross {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // to a hundredth: a place to look at, not a number to model with
+        let place = |v: f64| crate::fit::trimmed_mm((v * 100.0).round() / 100.0 + 0.0);
+        let [a, b] = self.faces;
+        write!(
+            f,
+            "the offsets of faces {a} and {b} cross each other at ({}, {}, {}), and the new surface is not trimmed there: \
+             a shorter distance keeps them apart",
+            place(self.at.x),
+            place(self.at.y),
+            place(self.at.z)
+        )
+    }
+}
+
 /// Picked faces Surface Offset moved apart though [`OffsetCorners::Extended`] asked them
 /// joined (tangency-labs/solidcraft#32027): the joined offset could not be made of them (it
 /// could not be closed, would leave a face out, or the faces cannot be joined as they are: they
@@ -790,6 +818,18 @@ mod tests {
         for defect in [OffsetKeptApart::FACING_APART, OffsetKeptApart::EDGE_OF_THREE, OffsetKeptApart::CLOSED_BESIDE_OPEN] {
             assert!(!note(defect, None, None, None).contains("apart\""), "no option the window lacks");
         }
+    }
+
+    /// The note for two offsets that cross (#40106) names the faces and the place, to a hundredth
+    /// and with no minus sign on a zero.
+    #[test]
+    fn a_note_for_offsets_that_cross_names_the_faces_and_the_place() {
+        let note = OffsetsCross { faces: [0, 2], at: Vec3::new(-0.0001, 40.3114, 5.0) };
+        assert_eq!(
+            note.to_string(),
+            "the offsets of faces 0 and 2 cross each other at (0, 40.31, 5), and the new surface is not trimmed there: \
+             a shorter distance keeps them apart"
+        );
     }
 
     /// A kept-apart note the construction's defect is recognised for keeps the readable words
