@@ -182,6 +182,23 @@ fn a_parameter_that_doesnt_read_is_left_out_named_and_kept() {
     assert!(names.contains(&json!("future")) && names.contains(&json!("depth")), "{names:?}");
 }
 
+/// Parameters have no id here. One a newer version gave them costs none of their other fields, and
+/// a renamed parameter's, which can't be told from a deleted one's, are said.
+#[test]
+fn a_parameters_fields_beside_an_id_this_version_doesnt_know_are_kept() {
+    let mut file = saved(&design());
+    file["format"] = json!(newer());
+    file["params"][0]["id"] = json!(41);
+    file["params"][0]["tint"] = json!("red");
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert_eq!(opened.newer_file.as_ref().unwrap().not_understood, ["field `params[depth].id`", "field `params[depth].tint`"]);
+    assert!(crate::newer_file::not_kept(&opened).is_empty());
+    assert_eq!(saved(&opened)["params"], file["params"]);
+    let mut renamed = opened.clone();
+    renamed.params[0].name = "height".into();
+    assert_eq!(crate::newer_file::not_kept(&renamed), ["element depth of `params`"]);
+}
+
 #[test]
 fn what_cant_go_back_after_an_edit_is_said() {
     let mut file = saved(&design());
