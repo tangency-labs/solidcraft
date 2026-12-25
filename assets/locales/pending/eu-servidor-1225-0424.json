@@ -1,0 +1,25 @@
+{
+  "eu": {
+    "inspect.comb_curve_missing": "Ezin da {pick} bozeto-kurba aurkitu jada.",
+    "inspect.comb_edge_missing": "Ezin da {pick} ertza aurkitu jada.",
+    "inspect.comb_face_missing": "Ezin da {pick} aurpegia aurkitu jada.",
+    "inspect.comb_unavailable": "Ezin izan da {pick} elementuaren orraza kalkulatu. {reason}",
+    "prefs.wheel_focused_only": "Fokatuta soilik",
+    "prefs.wheel_focused_only_tip": "Gurpilak zenbaki bat aldatzen du soilik eremuak teklatuaren fokua duenean eta erakuslea gainean dagoenean.",
+    "prefs.wheel_on_hover": "Gainetik pasatzean",
+    "ui.draft.angle_tip": "Hormaren beraren maldari gehitzen zaio.",
+    "ui.loft_rail_tip": "Aukerakoa: gida-errail bat, bere kurbak lehen profiletik azkenera ordenan hautatuta. Profil guztiak ukitu behar ditu, eta bere kurbak bozeto askotan egon daitezke. Errail mota Erdiko lerroa denean, hau da loftak jarraitzen duen bide bakarra, eta ez du profilak ukitu beharrik.",
+    "ui.project_surface_cut_at_edge": "Kurba batzuk amaieratik lehenago gelditzen dira: aurpegiaren gainazala ezin da hainbeste jarraitu.",
+    "ui.project_surface_past_edge": "Jarraitu aurpegiaren ertzetik harago",
+    "ui.project_surface_past_edge_tip": "Aurpegiaren ertzetik harago doan kurba bat aurpegiaren gainazal jarraituan (zilindroa, konoa, esfera, planoa edo spline gainazala) aurrera doa kurba amaitu arte, ertzean gelditu beharrean.",
+    "ui.rail_fit_tip": "Formak errailak jarraitzeko tamaina nola aldatzen duen. Eskala: norabide guztietan berdin. Luzatu: errailerantz bakarrik, edo bi errailen artean. Hiru errail edo gehiagorekin ez du eraginik.",
+    "ui.save_mesh.flat_faces": "Aurpegi lauak",
+    "ui.save_mesh.flat_faces_compact": "Trinkoa",
+    "ui.save_mesh.flat_faces_shaped": "Formatua",
+    "ui.save_mesh.flat_faces_tip": "Formatuak aurpegi lau bakoitza forma berdineko triangeluetan saretzen du. Trinkoak bere ingerada soilik erabiliz saretzen du: forma bera triangelu askoz gutxiagotan, eta horrela sare batetik bihurtutako solido batek jatorrizko fitxategiaren tamaina gutxi gorabehera mantentzen du.",
+    "ui.surface_loft_continuity_tip": "Sekzio guztiak bozeto lau batetik datozenean eta bat ere ez denean lerro zuzen bakarra, G1etik G3ra amaiera bozetoaren planoarekiko zuzen uzten dute. Gorputz baten ertzetan, hango gorputzaren aurpegia jarraitzen dute. Beste edozein amaierak alboko sekziorantz irteten da. Gida-errailekin edo erdiko lerroarekin, bi amaierek Posizioan (G0) jarraitu behar dute.",
+    "ui.surface_loft_rail_tip": "Aukerakoa: gida-errail bat, bere kurbak lehen sekziotik azkenera ordenan hautatuta. Sekzio guztiak ukitu behar ditu, eta bere kurbak bozeto askotan egon daitezke. Errailekin, sekzio guztiak bozeto batetik etorri behar dute eta bi amaierek Posizioan (G0) jarraitu behar dute. Errail mota Erdiko lerroa denean, hau da gainazalak jarraitzen duen bide bakarra: ez du sekzioak ukitu beharrik, eta hauek itxiak eta bozeto lauetatik etorriak izan behar dute.",
+    "ui.surface_loft_sections_tip": "Bi sekzio edo gehiago, gainazalak zeharkatzen dituen ordenan: bozeto-profilak, bozeto-kurben kateak edo gorputz baten ertzen kateak. Guztiak irekiak edo guztiak itxiak izan behar dira.",
+    "ui.sweep_rail_tip": "Aukerakoa: bidearen ondoko gida-errail bat, bere kurbak ordenan hautatuta. Profila biratu egiten da eta tamaina aldatzen du hura jarraitzeko. Errailarekin, Bihurdura eta Amaierako eskala ez dute eraginik."
+  }
+}
