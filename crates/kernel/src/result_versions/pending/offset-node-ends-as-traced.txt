@@ -1,1 +1,0 @@
-offset: a shell refused after a curve was redrawn where two faces touch is tried again with the curve as traced, so walls of circle-to-polygon lofts build (#36869)
