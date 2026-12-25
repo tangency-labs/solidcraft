@@ -650,6 +650,11 @@ pub fn deepened_for(ink: Color32, fill: Color32) -> Option<Color32> {
     (0..=15_u8).map(|step| darkened(fill, f32::from(step) * 0.02)).find(|deeper| contrast_ratio(ink, *deeper) >= 4.5)
 }
 
+/// `surface` coloured with `hue`, as strongly (at most half) as `ink` still reads on it at 4.5:1.
+pub fn tinted(surface: Color32, hue: Color32, ink: Color32) -> Color32 {
+    (0..=9_u8).map(|step| surface.lerp_to_gamma(hue, 0.5 - f32::from(step) * 0.05)).find(|fill| contrast_ratio(ink, *fill) >= 4.5).unwrap_or(surface)
+}
+
 /// Composite a translucent foreground over an opaque background in sRGB for contrast checks.
 pub fn composite(fill: Color32, background: Color32) -> Color32 {
     let rgb = fill.to_srgba_unmultiplied();

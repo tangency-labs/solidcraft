@@ -3602,6 +3602,53 @@ fn add_note_pins_the_typed_text_where_the_face_was_clicked() {
     assert!(listed_notes(&mut h).is_empty());
 }
 
+/// #40210: a note takes the color chosen while it is added or edited; its callout is filled with
+/// it and its text stays readable, in the light and the dark theme. A note without one is
+/// filled as before.
+#[test]
+fn a_notes_callout_has_the_color_chosen_for_it() {
+    use solidcraft_engine::doc::notes::NoteColor;
+    let mut h = notes_block();
+    let choose = |h: &mut Harness, color: Option<NoteColor>| match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(crate::dialogs::Kind::Note(k)) => k.color = color,
+        other => panic!("not the note tool: {}", other.is_some()),
+    };
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [15, 10, 10]}}, {"text": "Deburr"}])).unwrap();
+    choose(&mut h, Some(NoteColor::Yellow));
+    h.run(&json!([{"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.notes[0].color, Some(NoteColor::Yellow));
+    let id = h.app.session.doc.notes[0].id;
+    let fill = |h: &Harness| {
+        let proj = display_proj(&h.app);
+        let mut out = Vec::new();
+        draw(&h.ctx, |ui| out = note_callouts(&h.app, ui.painter(), &proj));
+        out[0].fill
+    };
+    assert_ne!(fill(&h), Tokens::get().panel);
+
+    crate::model_notes::edit(&mut h.app, id);
+    h.settle();
+    choose(&mut h, None);
+    let undo = h.app.session.undo.len();
+    h.run(&json!([{"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.notes[0].color, None);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert_eq!(fill(&h), Tokens::get().panel, "without a color it looks as it always did");
+
+    for t in [Tokens::light(), Tokens::dark()] {
+        let mut fills = vec![t.panel];
+        for color in NoteColor::ALL {
+            let [r, g, b] = color.hue();
+            let fill = solidcraft_theme::tinted(t.panel, Color32::from_rgb(r, g, b), t.text);
+            assert!(solidcraft_theme::contrast_ratio(t.text, fill) >= 4.5, "{color:?}");
+            assert!(!fills.contains(&fill), "{color:?} looks like another one");
+            fills.push(fill);
+        }
+    }
+}
+
 /// Esc leaves Add Note and nothing behind, even with text typed.
 #[test]
 fn esc_cancels_add_note_and_leaves_nothing() {

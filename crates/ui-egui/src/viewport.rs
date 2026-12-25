@@ -17501,6 +17501,8 @@ pub(crate) struct DrawnNote {
     pub text_rect: Rect,
     /// The note's text.
     pub text: String,
+    /// The box's fill: the panel's, or the colour given to the note.
+    pub fill: Color32,
     /// The text as laid out for the box: wrapped at the callout's width, so the box and the
     /// text drawn in it are measured from the same layout.
     pub galley: std::sync::Arc<egui::Galley>,
@@ -17526,7 +17528,7 @@ pub(crate) fn note_callouts(app: &SolveApp, painter: &egui::Painter, proj: &Proj
             let anchor = proj.to_screen(n.anchor)?;
             let galley = painter.layout(n.text.clone(), FontId::proportional(t.font_small), t.text, NOTE_WRAP_WIDTH);
             let text_rect = Rect::from_min_size(anchor + vec2(14.0, -14.0) - vec2(0.0, galley.size().y + 8.0), galley.size() + vec2(12.0, 8.0));
-            Some(DrawnNote { id: n.id, anchor, text_rect, text: n.text.clone(), galley })
+            Some(DrawnNote { id: n.id, anchor, text_rect, text: n.text.clone(), fill: crate::model_notes::fill(n.color, t.panel), galley })
         })
         .collect()
 }
@@ -17541,7 +17543,7 @@ pub(crate) fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         // a rounded panel with the text, always parallel to the screen.
         painter.line_segment([note.anchor, note.text_rect.left_bottom() + vec2(6.0, -4.0)], Stroke::new(1.0, t.accent));
         painter.circle_filled(note.anchor, 3.0, t.accent);
-        painter.rect_filled(note.text_rect, 4.0, t.panel);
+        painter.rect_filled(note.text_rect, 4.0, note.fill);
         // A selected callout is outlined as a selected edge is; the one under the pointer, thicker.
         let outline = if app.viewport.notes.selected == Some(note.id) {
             Stroke::new(2.0, t.sel_edge)
