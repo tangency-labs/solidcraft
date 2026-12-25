@@ -1473,7 +1473,7 @@ impl Net {
                     break false;
                 };
                 let slope = (if along_u { su } else { sv }).dot(normal);
-                let way = *way.get_or_insert(slope.signum());
+                let way = *way.get_or_insert_with(|| slope.signum());
                 let runs_on = slope * way > 0.0;
                 if !runs_on {
                     break false;
