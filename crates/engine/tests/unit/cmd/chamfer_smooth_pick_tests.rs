@@ -279,3 +279,35 @@ fn a_chamfer_whose_neighbours_meet_across_a_change_of_speed_builds() {
     let (volume, _) = on_the_patched_rim(&mut s, "solid.chamfer", &middle, &json!({"distance": 3.1, "tangent_chain": false}));
     assert!((volume - 31903.05505).abs() < 1e-3, "{volume}");
 }
+
+/// #40417: the chamfer of #39433 from 2.55 to 2.69 mm and at 2.72 mm. Two faults met there. The chamfer
+/// was cut one knot past its turn, which stayed just inside the face. And where the two chamfers of
+/// #40416 are one surface, their crossing was traced back and forth, up to 676 points: the edge is the
+/// line drawn on one and proved on the other, as at 2.5 and 2.75 mm.
+///
+/// The volumes follow as in #39433's test from 2.51, 2.54, 2.71, 2.73, 2.75 and 2.9 mm, which
+/// SolidCraft 0.72.0 builds; they give 2.52 and 2.53 mm, which it builds too, to 1e-6 mm^3.
+#[test]
+fn a_chamfer_whose_neighbours_are_one_surface_at_their_edge_builds() {
+    let mut s = crate::session();
+    s.run_script(&serde_json::from_str(include_str!("../../../../../examples/regressions/chamfer_along_a_patched_rim.json")).unwrap()).unwrap();
+    let pick = [[199.64, 1.4, -19.0]];
+    for (distance, want) in [
+        (2.54, 31924.148562),
+        (2.55, 31923.087565),
+        (2.56, 31922.022515),
+        (2.57, 31920.953411),
+        (2.58, 31919.880253),
+        (2.6, 31917.721773),
+        (2.62, 31915.547073),
+        (2.64, 31913.356149),
+        (2.66, 31911.149),
+        (2.69, 31907.807849),
+        (2.71, 31905.560126),
+        (2.72, 31904.430176),
+    ] {
+        let (volume, faces) = on_the_patched_rim(&mut s, "solid.chamfer", &pick, &json!({"distance": distance}));
+        assert!((volume - want).abs() < 1e-4, "{distance} mm: {volume} for {want}");
+        assert_eq!(faces, 19, "{distance} mm");
+    }
+}

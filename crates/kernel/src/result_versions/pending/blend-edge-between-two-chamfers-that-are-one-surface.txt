@@ -1,0 +1,1 @@
+blend: two chamfers or rounds that are one surface where they meet get a line drawn on one and proved on the other for their edge, where their crossing was traced back and forth, and a chamfer is no longer cut a hair past its turn, so chamfers refused for either build (#40417)

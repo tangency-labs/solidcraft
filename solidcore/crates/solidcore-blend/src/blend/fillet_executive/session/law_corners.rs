@@ -566,7 +566,8 @@ impl FilletSession<'_> {
                     hi.y = knot;
                 }
             }
-            let mut side = Extent2d::from_bounds(lo.x, lo.y, hi.x, hi.y);
+            let asked = Extent2d::from_bounds(lo.x, lo.y, hi.x, hi.y);
+            let mut side = asked;
             if side != domain {
                 target
                     .face_mut(piece)?
@@ -574,6 +575,9 @@ impl FilletSession<'_> {
                     .as_mut()
                     .ok_or_else(|| defect(SPLIT_FACE_SURFACE, SM_ERR_NULL_POINTER))?
                     .trim_with_domain(k, &mut side)?;
+            }
+            if entry.noted_for == NotedFor::ChordCreases {
+                carry_past_cut_creases(k, target, piece, &asked, &side)?;
             }
             shrink_geometry(k, target, piece, &key_of)?;
         }
@@ -1108,10 +1112,7 @@ fn carry_past_end_creases(
 ) -> Result<[Vec<f64>; 2]> {
     let mut carried = [Vec::new(), Vec::new()];
     let (min, mid, max) = (trims.min(), trims.mid(), trims.max());
-    let mut within = f64::INFINITY;
-    for e in face_edges(b, piece)? {
-        within = within.min(edge::tolerance(b, e)?);
-    }
+    let within = smallest_edge_tolerance(b, piece)?;
     let directions = [
         (SurfParamType::U, [min.x, mid.x, max.x]),
         (SurfParamType::V, [min.y, mid.y, max.y]),
@@ -1143,6 +1144,58 @@ fn carry_past_end_creases(
         }
     }
     Ok(carried)
+}
+
+/// A chamfer's face `piece` that was to be cut at its creases, at the domain `asked`, and came out
+/// with the domain `cut`: a cut moves on to another knot of the net a hair past it, so that no span
+/// shorter than that is left, and the crease then lies just inside the surface, which the check
+/// refuses (solidcraft#40417). The net is carried straight on from the crease to the end, where that
+/// moves it by no more than the smallest tolerance of the face's edges, as in
+/// [`carry_past_end_creases`]; else it stays as it was cut.
+///
+/// # Errors
+///
+/// Those of the face's edges and of [`crate::surface::procedural_blend::ProceduralBlend::carried_past_crease`].
+fn carry_past_cut_creases(
+    k: &Kernel,
+    b: &mut Brep,
+    piece: FaceId,
+    asked: &Extent2d,
+    cut: &Extent2d,
+) -> Result<()> {
+    let (from, to) = (asked.min(), asked.max());
+    let (cut_from, cut_to) = (cut.min(), cut.max());
+    let ends = [
+        (SurfParamType::U, from.x, false, cut_from.x < from.x),
+        (SurfParamType::U, to.x, true, cut_to.x > to.x),
+        (SurfParamType::V, from.y, false, cut_from.y < from.y),
+        (SurfParamType::V, to.y, true, cut_to.y > to.y),
+    ];
+    for (along, crease, toward_end, past) in ends {
+        if !past {
+            continue;
+        }
+        let within = smallest_edge_tolerance(b, piece)?;
+        let Some(surface) = b.face_mut(piece)?.surface.as_mut() else {
+            continue;
+        };
+        let SurfaceKind::ProceduralBlend(blend) = surface.kind_mut() else {
+            continue;
+        };
+        if let Some(straight) = blend.carried_past_crease(k, along, crease, toward_end, within)? {
+            **blend = straight;
+        }
+    }
+    Ok(())
+}
+
+/// The smallest tolerance of the edges of `piece`, infinite without edges.
+fn smallest_edge_tolerance(b: &Brep, piece: FaceId) -> Result<f64> {
+    let mut within = f64::INFINITY;
+    for e in face_edges(b, piece)? {
+        within = within.min(edge::tolerance(b, e)?);
+    }
+    Ok(within)
 }
 
 /// The edges of face `f`, in the face's order (`SmFace::GetEdges`).

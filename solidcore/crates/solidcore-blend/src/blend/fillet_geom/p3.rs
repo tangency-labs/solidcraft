@@ -164,6 +164,33 @@ fn uv_line_ends(uv: &Curve) -> Option<[Point2; 2]> {
     Some([Point2::new(start.x, start.y), Point2::new(end.x, end.y)])
 }
 
+/// Whether a traced intersection doubles back on itself: a leg of its control polygon runs against
+/// the leg before it (legs no longer than [`EFF_ZERO_SQRT`] tell no direction). The trace gives each
+/// point the direction the two surfaces cross in; a curve that advances turns by a small part of a
+/// right angle from one leg to the next. Where the surfaces are one within the trace's tolerance they
+/// cross in no direction: each point keeps the direction before it, up to the one the trace was given,
+/// and is set down to the side of it (solidcraft#40417).
+fn doubles_back(curve: &Curve) -> bool {
+    let CurveKind::BSpline(traced) = curve.kind() else {
+        return false;
+    };
+    let Ok((points, _)) = traced.control_polygon() else {
+        return false;
+    };
+    let mut before: Option<Vec3> = None;
+    for (&from, &to) in points.iter().zip(points.iter().skip(1)) {
+        let leg = to - from;
+        if leg.length() <= EFF_ZERO_SQRT {
+            continue;
+        }
+        if before.is_some_and(|before| before.dot(leg) < 0.0) {
+            return true;
+        }
+        before = Some(leg);
+    }
+    false
+}
+
 /// `smos_Min(a, b)`: `a < b ? a : b`.
 fn smos_min(a: f64, b: f64) -> f64 {
     if a < b {
@@ -999,6 +1026,15 @@ impl FilletBrep {
                     let surfaces = [fillet_surface1, fillet_surface2];
                     self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
                         .ok_or(err)
+                }
+                // not upstream (solidcraft#40417): a trace that doubles back is no edge. The two
+                // fillets are one surface along it, and the line drawn on one and proved on the
+                // other is; without one the trace stays
+                Ok(traced) if traced.curve_3d.as_ref().is_some_and(doubles_back) => {
+                    let surfaces = [fillet_surface1, fillet_surface2];
+                    let ends = [start_fv, end_fv];
+                    let line = self.line_on_both_fillets(k, ends, surfaces, approx_tol)?;
+                    Ok(line.unwrap_or(traced))
                 }
                 traced => traced,
             };
@@ -2297,6 +2333,52 @@ mod tests {
 
     fn failure(e: &SolidError) -> (Option<&BlendFailure>, Option<i32>) {
         (e.blend_failure(), e.upstream_status())
+    }
+
+    /// A cubic of Hermite pieces through `points`, each point with the direction `along`.
+    fn traced(points: &[Point3], along: Vec3) -> Curve {
+        use crate::nurbs::math::{CPoint, NOW};
+        let at = |p: Point3| CPoint::new(p.x, p.y, p.z, NOW);
+        let mut net = Vec::new();
+        let mut knots = vec![0.0; 4];
+        let mut t = 0.0;
+        for (&from, &to) in points.iter().zip(points.iter().skip(1)) {
+            let third = along * (from.distance(to) / 3.0);
+            net.extend([at(from), at(from + third), at(to - third)]);
+            t += 1.0;
+            knots.extend([t; 3]);
+        }
+        net.extend(points.last().map(|&p| at(p)));
+        knots.push(t);
+        let nurb = crate::nurbs::crv_basic::Curve::new(net, 3, knots).unwrap();
+        Curve::from(crate::nurbs::b_spline_curve::BSplineCurve::from_nurb(
+            nurb, 3, false,
+        ))
+    }
+
+    /// #40417: a trace whose points move aside while each keeps the direction of the one before, as
+    /// the trace at 2.6 mm does (112 degrees between its legs), doubles back. One that turns by
+    /// less than a right angle does not, nor one with a leg too short to tell a direction.
+    #[test]
+    fn a_trace_that_steps_aside_doubles_back() {
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let steps = |aside: f64, on: f64| -> Vec<Point3> {
+            (0..5)
+                .map(|i| Point3::new(aside, 0.0, -on) * f64::from(i))
+                .collect()
+        };
+        assert!(doubles_back(&traced(&steps(1.0, 0.2), down)));
+        assert!(!doubles_back(&traced(&steps(0.0, 1.0), down)));
+        assert!(!doubles_back(&traced(&steps(0.5, 1.0), down)));
+        assert!(!doubles_back(&traced(
+            &[
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, -1.0),
+                Point3::new(1e-7, 0.0, -1.0),
+                Point3::new(0.0, 0.0, -2.0),
+            ],
+            down
+        )));
     }
 
     fn unit_of(e: &SolidError) -> Option<&'static str> {
