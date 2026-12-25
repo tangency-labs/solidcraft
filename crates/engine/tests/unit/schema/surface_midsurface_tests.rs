@@ -597,12 +597,10 @@ fn a_plates_side_extends_whole_past_the_rib_that_starts_on_it() {
 }
 
 /// A floor 100 x 100 x 4 with its four outer corners rounded (radius 5) and a rib 3 thick and 20
-/// tall from x = -20 to 20 standing on its middle. The floor's sheet has curved edges in its
-/// outline, and joint lines are read from straight outlines only: the meeting is listed `unread`,
-/// the floor's pair and the rib's, with why, never left out nor said `not_joined`. The reply fits
-/// its schema.
+/// tall from x = -20 to 20 standing on its middle: one T on the floor's halfway plane, along the
+/// rib, as on a floor with square corners. The reply fits its schema.
 #[test]
-fn a_rib_on_a_floor_with_rounded_corners_is_listed_unread() {
+fn a_rib_on_a_floor_with_rounded_corners_is_listed_a_tee() {
     let mut s = design(&[
         ("solid.box", json!({"length": 100, "width": 100, "height": 4, "center": [0, 0, 2], "body_name": "Part"})),
         ("solid.fillet", json!({"edges": [[50, 50, 2], [-50, 50, 2], [-50, -50, 2], [50, -50, 2]], "radius": 5})),
@@ -611,12 +609,50 @@ fn a_rib_on_a_floor_with_rounded_corners_is_listed_unread() {
     let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
     let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
     assert!(conforms(&schema, &schema, &analysis), "{analysis}");
-    let unread = joints_of(&analysis, "unread");
-    assert_eq!(unread.len(), 1, "{analysis}");
-    let pairs = unread[0].get("pairs").and_then(Value::as_array).map_or(0, Vec::len);
-    let why = unread[0].get("why").and_then(Value::as_str).unwrap_or_default();
-    assert!(pairs == 2 && why.contains("has curved edges in its outline"), "{analysis}");
-    assert!(joints_of(&analysis, "not_joined").is_empty() && joints_of(&analysis, "t").is_empty(), "{analysis}");
+    let tees = joints_of(&analysis, "t");
+    assert_eq!(tees.len(), 1, "{analysis}");
+    assert_eq!(tees[0].get("pairs").and_then(Value::as_array).map(Vec::len), Some(2), "{analysis}");
+    let ends = tees[0].get("ends").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut at: Vec<f64> = ends.iter().filter_map(|e| e.get(0).and_then(Value::as_f64)).collect();
+    at.sort_by(f64::total_cmp);
+    assert!(at.len() == 2 && (at[0] + 20.0).abs() < 1e-6 && (at[1] - 20.0).abs() < 1e-6, "{analysis}");
+    assert!(joints_of(&analysis, "unread").is_empty() && joints_of(&analysis, "not_joined").is_empty(), "{analysis}");
+}
+
+/// #38546: a plate 100 x 60 x 4 with a rib 3 thick and 30 tall across it, square: 6000 + 100 x 32 =
+/// 9200. Rounding two corners by r takes 2 (r^2 - pi r^2 / 4) off, and changes no joint: the rib's
+/// far corners, by 5 and by 0.5, or the plate's, by 8. Nothing is left to warn of.
+#[test]
+fn a_wall_or_plate_with_rounded_corners_is_joined_to_the_others() {
+    let rib = [[0, 30, 34], [100, 30, 34]];
+    let plate = [[0, 0, 2], [100, 0, 2]];
+    for (edges, r) in [(rib, 5.0), (rib, 0.5), (plate, 8.0)] {
+        let mut s = design(&[
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"})),
+            ("solid.box", json!({"corner": [0, 28.5, 4], "length": 100, "width": 3, "height": 30, "operation": "join", "targets": ["Part"]})),
+            ("solid.fillet", json!({"edges": edges, "radius": r, "body": "Part"})),
+        ]);
+        let want = 9200.0 - 2.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+        let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+        assert!((area - want).abs() < want * 1e-6, "{edges:?} by {r}: {area} against {want}; {warning}");
+        assert_eq!(warning, "", "{edges:?} by {r}");
+    }
+}
+
+/// #38546 with a rib that starts at the rounded plate's edge and stops short: both sides of its foot
+/// go to its halfway plane, a slit beside the rounds. The plate's sheet is whole under it, 6000 less
+/// the two rounds, and the rib's is 40 x 22.
+#[test]
+fn a_short_rib_on_a_plate_with_rounded_corners_builds() {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [48.5, 0, 4], "length": 3, "width": 40, "height": 20, "operation": "join", "targets": ["Part"]})),
+        ("solid.fillet", json!({"edges": [[0, 0, 2], [100, 0, 2]], "radius": 8, "body": "Part"})),
+    ]);
+    let want = 6000.0 - 128.0 * (1.0 - std::f64::consts::FRAC_PI_4) + 880.0;
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - want).abs() < want * 1e-6, "{area} against {want}; {warning}");
+    assert!(warning.contains("stops inside it: the two lie together there, but are not sewn"), "{warning}");
 }
 
 #[test]
@@ -1536,6 +1572,26 @@ fn a_plate_rounded_at_its_corners_and_then_along_its_top_edge_builds_by_default(
     assert!((limit - 6.0).abs() < 1e-9, "{a}");
     let built = s.execute("surface.midsurface", &json!({"body": "Plate", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
     assert!(s.model.state().body("Mid").is_some(), "{built}");
+}
+
+/// #38546: `midsurface-rounded-rib-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI from
+/// the issue's script: a plate 100 x 60 x 4 and a rib 3 thick and 30 tall across it, the rib's two
+/// far corners rounded by 5. 0.72.0 left the rib's sheet 2 mm short of the plate's: 6000 + 100 x 30
+/// less the two rounds. It opens so; the rebuild says that the midsurface came out differently and
+/// keeps it, and Undo shows the two joined, 100 x 2 more.
+#[test]
+fn a_rib_with_rounded_corners_saved_by_0_72_0_says_its_midsurface_came_out_differently() {
+    let want = 9200.0 - 50.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    let mut opened = open_saved("midsurface-rounded-rib-0.72.0.sc");
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - (want - 200.0)).abs() < 1e-6 && warning.contains("curved outlines"), "shown as saved: {area}, {warning}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - (want - 200.0)).abs() < 1e-6, "kept as saved: {area}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - want).abs() < 1e-6 && warning.is_empty(), "rebuilt: {area}, {warning}");
 }
 
 /// #38813: a 120 x 60 x 2 floor (y = -30 to 30) with a wall on it that is `t` thick in some lengths

@@ -13,20 +13,20 @@ use solidcore::surface::mid_joint::{
     along_axis_to_plane as kernel_along_axis, area_left, band_coverage as kernel_band_coverage,
     circle_joint_bands, circle_on_plane as kernel_circle_on_plane, corner_count,
     ellipse_in_frame as kernel_ellipse_in_frame, joint_lines as kernel_joint_lines,
-    joint_lines_counts, move_edge_onto_line as kernel_move_edge,
+    joint_lines_counts, move_side_onto_line as kernel_move_side,
     onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
     planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting,
     sides_along as kernel_sides_along, sides_on_line as kernel_sides_on_line,
-    without_slits as kernel_without_slits, Along as KernelAlong, Coverage,
-    EdgeMove as KernelEdgeMove, Ellipse3, JointCircle as KernelJointCircle, Line3,
-    Meeting as KernelMeeting, PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
-    MOVE, SIDES, SLITS,
+    without_slits_beside as kernel_without_slits, Along as KernelAlong, Coverage,
+    CurvedSide as KernelCurvedSide, EdgeMove as KernelEdgeMove, Ellipse3,
+    JointCircle as KernelJointCircle, Line3, Meeting as KernelMeeting,
+    PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet, MOVE, SIDES, SLITS,
 };
 use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
 use solidcore_convert as convert;
 use solidcore_record::brep::{Brep, Curve};
-use solidcore_record::{Region2, Vec2};
+use solidcore_record::{Region2, Seg2, Vec2};
 
 use crate::boolean::BooleanOp;
 use crate::error::status;
@@ -154,9 +154,53 @@ pub enum EdgeMove {
         /// The side that would be crossed.
         side: usize,
     },
+    /// Side `side`, the one moved or one beside it, is curved ([`CurvedSide`]): not moved.
+    Curved {
+        /// The curved side.
+        side: usize,
+    },
 }
 
 impl Answer for EdgeMove {}
+
+/// A side of a sheet's outline that runs along a curve to the next corner, not straight to it
+/// ([`solidcore::surface::mid_joint::CurvedSide`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurvedSide {
+    /// The side, by its first corner's index.
+    pub side: usize,
+    /// The curve from that corner to the next, in `frame`'s coordinates.
+    pub curve: Seg2,
+    /// The sheet's plane frame.
+    pub frame: Frame,
+}
+
+/// `curves` as the kernel's, for an outline of `corners` corners: refused, for `operation`, when
+/// there are more of them than sides, before any is copied.
+fn curved_sides(
+    operation: &'static str,
+    corners: usize,
+    curves: &[CurvedSide],
+) -> solidcore::Result<Vec<KernelCurvedSide>> {
+    if curves.len() > corners {
+        return Err(solidcore::SolidError::InvalidInput {
+            operation,
+            reason: "an outline has more curved sides than sides",
+        });
+    }
+    Ok(curves
+        .iter()
+        .map(|c| KernelCurvedSide {
+            side: c.side,
+            curve: convert::seg2(&c.curve),
+            frame: KernelFrame {
+                origin: vec(c.frame.origin),
+                x: vec(c.frame.x),
+                y: vec(c.frame.y),
+            },
+        })
+        .collect())
+}
 
 /// Edge `edge` of the planar polygon `polygon` (from its corner `edge` to the next) moved onto
 /// `line`, with the edges beside it met again there: the sheet grows where the line lies outside
@@ -168,6 +212,22 @@ impl Answer for EdgeMove {}
 /// corner or line that is not finite, an edge past the corners, a line's direction of zero
 /// length, or a line outside the polygon's plane.
 pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Result<EdgeMove> {
+    move_side_onto_line(polygon, &[], edge, line)
+}
+
+/// [`move_edge_onto_line`] for an outline with curved sides: `polygon` holds its corners, `curves`
+/// the sides that do not run straight between them
+/// ([`solidcore::surface::mid_joint::move_side_onto_line`]). Only a straight side between two
+/// straight ones is moved; the curves stay as they are.
+///
+/// # Errors
+/// As [`move_edge_onto_line`], and for a curved side past the corners.
+pub fn move_side_onto_line(
+    polygon: &[[f64; 3]],
+    curves: &[CurvedSide],
+    edge: usize,
+    line: &Line,
+) -> Result<EdgeMove> {
     run("mid_joint::move_edge_onto_line", |k| {
         // The count first: nothing too large is copied before the kernel would refuse it.
         corner_count(MOVE, polygon.len())?;
@@ -176,12 +236,14 @@ pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Re
             point: vec(line.point),
             direction: vec(line.direction),
         };
-        Ok(match kernel_move_edge(k, &corners, edge, &line)? {
+        let curves = curved_sides(MOVE, corners.len(), curves)?;
+        Ok(match kernel_move_side(k, &corners, &curves, edge, &line)? {
             KernelEdgeMove::Moved(moved) => EdgeMove::Moved(moved.into_iter().map(array).collect()),
             KernelEdgeMove::NotParallel => EdgeMove::NotParallel,
             KernelEdgeMove::Folds { side } => EdgeMove::Folds { side },
             KernelEdgeMove::Collapsed { side } => EdgeMove::Collapsed { side },
             KernelEdgeMove::Crosses { side } => EdgeMove::Crosses { side },
+            KernelEdgeMove::Curved { side } => EdgeMove::Curved { side },
         })
     })
 }
@@ -215,12 +277,34 @@ pub fn sides_on_line(polygon: &[[f64; 3]], line: &Line) -> Result<Vec<usize>> {
 /// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, or a
 /// corner that is not finite.
 pub fn without_slits(polygon: &[[f64; 3]]) -> Result<Option<Vec<[f64; 3]>>> {
+    let whole = without_slits_beside(polygon, &[])?;
+    Ok(whole.map(|corners| corners.into_iter().map(|(corner, _)| corner).collect()))
+}
+
+/// A corner [`without_slits_beside`] keeps, and the curved side of the outline given that runs from
+/// it to the next one, if one does.
+pub type OutlineCorner = ([f64; 3], Option<usize>);
+
+/// [`without_slits`] for an outline whose sides `curved` (each by its first corner's index) are
+/// curved ([`solidcore::surface::mid_joint::without_slits_beside`]): every curved side is kept.
+///
+/// # Errors
+/// As [`without_slits`].
+pub fn without_slits_beside(
+    polygon: &[[f64; 3]],
+    curved: &[usize],
+) -> Result<Option<Vec<OutlineCorner>>> {
     run("mid_joint::without_slits", |k| {
         // The count first: nothing too large is copied before the kernel would refuse it.
         corner_count(SLITS, polygon.len())?;
         let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
-        let whole = kernel_without_slits(k, &corners)?;
-        Ok(whole.map(|corners| corners.into_iter().map(array).collect()))
+        let whole = kernel_without_slits(k, &corners, curved)?;
+        Ok(whole.map(|corners| {
+            corners
+                .into_iter()
+                .map(|(corner, curve)| (array(corner), curve))
+                .collect()
+        }))
     })
 }
 
@@ -258,12 +342,14 @@ pub fn sides_along(polygon: &[[f64; 3]], along: &Along, slack: f64) -> Result<Ve
     })
 }
 
-/// A flat sheet as [`joint_lines`] reads it: its corners in order and the halfway plane it lies
-/// in.
+/// A flat sheet as [`joint_lines`] reads it: its corners in order, its curved sides, and the
+/// halfway plane it lies in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SheetOnPlane {
-    /// The polygon's corners, in order.
+    /// The outline's corners, in order.
     pub corners: Vec<[f64; 3]>,
+    /// The sides that are curved; the others run straight from corner to corner.
+    pub curves: Vec<CurvedSide>,
     /// The halfway plane the sheet lies in.
     pub plane: OutwardPlane,
 }
@@ -350,11 +436,16 @@ pub fn joint_lines(sheets: &[SheetOnPlane], meetings: &[Meeting]) -> Result<Vec<
             .iter()
             .map(|s| s.corners.iter().copied().map(vec).collect())
             .collect();
+        let curves = sheets
+            .iter()
+            .map(|s| curved_sides("mid_joint::joint_lines", s.corners.len(), &s.curves))
+            .collect::<solidcore::Result<Vec<_>>>()?;
         let on: Vec<KernelSheet> = sheets
             .iter()
-            .zip(&corners)
-            .map(|(s, c)| KernelSheet {
-                corners: c,
+            .zip(corners.iter().zip(&curves))
+            .map(|(s, (corners, curves))| KernelSheet {
+                corners,
+                curves,
                 plane: plane(&s.plane),
             })
             .collect();
@@ -681,6 +772,7 @@ mod tests {
                     [40.0, 40.0, 1.0],
                     [1.0, 40.0, 1.0],
                 ],
+                curves: Vec::new(),
                 plane: floor,
             },
             SheetOnPlane {
@@ -690,6 +782,7 @@ mod tests {
                     [1.0, 40.0, 30.0],
                     [1.0, 1.0, 30.0],
                 ],
+                curves: Vec::new(),
                 plane: wall,
             },
         ];
@@ -746,6 +839,7 @@ mod tests {
         // kernel's refusal, read from the counts before anything is copied.
         let big = SheetOnPlane {
             corners: vec![[1.0, 1.0, 1.0]; solidcore::surface::mid_joint::MAX_CORNERS + 1],
+            curves: Vec::new(),
             plane: floor,
         };
         assert!(joint_lines(&[big], &[]).is_err());
@@ -822,7 +916,7 @@ mod tests {
     /// A clockwise circle of `r` about `c`: a hole.
     fn hole(c: Vec2, r: f64) -> solidcore_record::Loop2 {
         solidcore_record::Loop2 {
-            segs: vec![solidcore_record::Seg2::Arc {
+            segs: vec![Seg2::Arc {
                 center: c,
                 radius: r,
                 start: 0.0,

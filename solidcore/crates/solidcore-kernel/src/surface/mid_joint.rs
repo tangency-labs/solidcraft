@@ -9,6 +9,10 @@
 //! along a wall's edge seen on the halfway plane is [`sides_along`]; which already lie on a
 //! line is [`sides_on_line`]; what a move did, or why it was not made, is [`EdgeMove`]. Two sides
 //! moved onto one line leave a slit in the outline: [`without_slits`] is the outline without it.
+//! An outline may have curved sides among its straight ones ([`CurvedSide`]: a wall's rounded
+//! corner). They stay where they are, and the straight sides are moved, checked and read beside
+//! the curves themselves, not their chords ([`move_side_onto_line`], [`without_slits_beside`],
+//! [`joint_lines`]).
 //!
 //! Where a flat wall meets a round one the joint is curved: the halfway plane meets the halfway
 //! cylinder in a circle (the plane square to the axis: a tube standing on a plate, a ring round a
@@ -36,7 +40,7 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::Point2;
 use crate::nurbs::math::gamma;
-use crate::prism::profile::{Area, Loop2, Region2, Seg2};
+use crate::prism::profile::{halves, point_of, Area, Loop2, Region2, Seg2, H2};
 use crate::surface::face_pair::OutwardPlane;
 use crate::surface::mid_sheet::{in_frame, Frame};
 use std::collections::VecDeque;
@@ -65,6 +69,154 @@ pub struct Line3 {
 
 fn finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// A side of a sheet's outline that runs along a curve to the next corner, not straight to it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurvedSide {
+    /// The side, by its first corner's index.
+    pub side: usize,
+    /// The curve from that corner to the next, in `frame`'s coordinates.
+    pub curve: Seg2,
+    /// The sheet's plane frame.
+    pub frame: Frame,
+}
+
+/// Whether side `side` is one of `curves`.
+fn is_curved(curves: &[CurvedSide], side: usize) -> bool {
+    curves.iter().any(|c| c.side == side)
+}
+
+/// Where a point lies beside a line, by its signed distance from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Band {
+    /// Further than the tolerance to the positive side.
+    Above,
+    /// Within the tolerance of the line.
+    On,
+    /// Further than the tolerance to the negative side.
+    Below,
+}
+
+/// A stretch of a curve in one [`Band`] beside a line: where along the line it starts and ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Stretch {
+    band: Band,
+    from: f64,
+    to: f64,
+}
+
+/// The most pieces [`stretches`] takes a curve apart into, and how often it halves one.
+const MAX_STRETCHES: usize = 65_536;
+const MAX_HALVINGS: u32 = 64;
+
+/// The stretches of `curved`, in the order it runs, beside the line through `origin` along the
+/// unit `along`, read by the signed distance `across` it against `zone`. A piece of the curve lies
+/// in its control points' hull, so one whose control points are all in one band is in it whole;
+/// any other is halved, until it is no longer than `zone` either way, where its two ends are read.
+/// Only the pieces at a place where the curve passes from one band to the next go on halving.
+/// `None` for a malformed curve, or one that takes more than [`MAX_STRETCHES`] pieces.
+fn stretches(
+    curved: &CurvedSide,
+    origin: Point3,
+    along: Vec3,
+    across: Vec3,
+    zone: f64,
+) -> Option<Vec<Stretch>> {
+    let frame = curved.frame;
+    let mut todo: Vec<(Vec<H2>, u32)> = Vec::new();
+    for span in curved.curve.spans()?.iter().rev() {
+        let mut seen: Vec<H2> = Vec::new();
+        for q in span {
+            let [_, _, weight] = *q;
+            if !(weight > 0.0 && weight.is_finite()) {
+                return None;
+            }
+            let p = point_of(*q);
+            let r = frame.origin + (frame.x * p.x) + (frame.y * p.y) - origin;
+            let (s, h) = (r.dot(along), r.dot(across));
+            if !(s.is_finite() && h.is_finite()) {
+                return None;
+            }
+            seen.push([s * weight, h * weight, weight]);
+        }
+        todo.push((seen, 0));
+    }
+    let band = |h: f64| {
+        if h > zone {
+            Band::Above
+        } else if h < -zone {
+            Band::Below
+        } else {
+            Band::On
+        }
+    };
+    let mut out = Vec::new();
+    let mut pieces = 0usize;
+    while let Some((span, depth)) = todo.pop() {
+        pieces += 1;
+        if pieces > MAX_STRETCHES {
+            return None;
+        }
+        let at: Vec<Point2> = span.iter().map(|q| point_of(*q)).collect();
+        let (first, last) = (*at.first()?, *at.last()?);
+        let reach = |of: fn(&Point2) -> f64| {
+            at.iter()
+                .map(of)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| {
+                    (lo.min(t), hi.max(t))
+                })
+        };
+        let ((left, right), (low, high)) = (reach(|p| p.x), reach(|p| p.y));
+        if band(low) == band(high) {
+            out.push(Stretch {
+                band: band(low),
+                from: first.x,
+                to: last.x,
+            });
+        } else if (right - left).max(high - low) > zone && depth < MAX_HALVINGS {
+            let (before, after) = halves(&span);
+            todo.push((after, depth + 1));
+            todo.push((before, depth + 1));
+        } else {
+            for end in [first, last] {
+                out.push(Stretch {
+                    band: band(end.y),
+                    from: end.x,
+                    to: end.x,
+                });
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether `curved` crosses the straight side from `a` to `b` in the plane of unit normal
+/// `normal`: it passes from more than `zone` one side of the side's line to more than `zone` the
+/// other, at a place more than `zone` inside the side's two ends. Touching it, or meeting it at an
+/// end (the side beside it), crosses nothing. A curve that cannot be followed ([`stretches`]) is
+/// taken to cross: nothing shows that it does not.
+fn curve_crosses(curved: &CurvedSide, (a, b): (Point3, Point3), normal: Vec3, zone: f64) -> bool {
+    let Some((length, along)) = (b - a).length_and_unit() else {
+        return false;
+    };
+    if length <= zone {
+        return false;
+    }
+    let Some(run) = stretches(curved, a, along, normal.cross(along), zone) else {
+        return true;
+    };
+    // The side of the line the curve was last clearly on, and where it left it.
+    let mut last: Option<(Band, f64)> = None;
+    for s in run.iter().filter(|s| s.band != Band::On) {
+        if let Some((band, left)) = last {
+            if band != s.band && left.max(s.from) > zone && left.min(s.from) < length - zone {
+                return true;
+            }
+        }
+        last = Some((s.band, s.to));
+    }
+    false
 }
 
 /// The line two planes meet in, or `None` when they are parallel within the angular tolerance
@@ -313,6 +465,12 @@ pub enum EdgeMove {
         /// The side that would be crossed.
         side: usize,
     },
+    /// Side `side`, the one moved or one beside it, is curved ([`CurvedSide`]): it is no straight
+    /// side to move, or its corner has no straight side to slide along. Not moved.
+    Curved {
+        /// The curved side.
+        side: usize,
+    },
 }
 
 /// Moves edge `edge` of `polygon` (from corner `edge` to the corner after it) onto `line`, and
@@ -334,6 +492,24 @@ pub fn move_edge_onto_line(
     edge: usize,
     line: &Line3,
 ) -> Result<EdgeMove> {
+    move_side_onto_line(kernel, polygon, &[], edge, line)
+}
+
+/// [`move_edge_onto_line`] for an outline some of whose sides are curved: `polygon` holds its
+/// corners, and each of `curves` the curve that runs from one to the next in place of a straight
+/// side. Only a straight side between two straight ones is moved ([`EdgeMove::Curved`]), so every
+/// curve stays as it is, and the moved sides are held against the curves themselves: one that
+/// passes between a curve and its chord crosses nothing.
+///
+/// # Errors
+/// As [`move_edge_onto_line`], and for a curved side past the corners.
+pub fn move_side_onto_line(
+    kernel: &Kernel,
+    polygon: &[Point3],
+    curves: &[CurvedSide],
+    edge: usize,
+    line: &Line3,
+) -> Result<EdgeMove> {
     let bad = |reason| SolidError::InvalidInput {
         operation: MOVE,
         reason,
@@ -346,6 +522,14 @@ pub fn move_edge_onto_line(
     // Before `next(edge, n)`, whose `edge + 1` would overflow at `usize::MAX`.
     if edge >= n {
         return Err(bad("an edge past the corners"));
+    }
+    if curves.iter().any(|c| c.side >= n) {
+        return Err(bad("a curved side past the corners"));
+    }
+    for side in [edge, before(edge, n), next(edge, n)] {
+        if is_curved(curves, side) {
+            return Ok(EdgeMove::Curved { side });
+        }
     }
     let corner = |i: usize| {
         polygon
@@ -427,6 +611,7 @@ pub fn move_edge_onto_line(
     let normal = unit(first.1.cross(along))?;
     if let Some(side) = crossed(
         &moved,
+        curves,
         [kp, k, k1],
         (new_a, along, normal.cross(along)),
         zone,
@@ -452,6 +637,26 @@ pub fn move_edge_onto_line(
 /// [`SolidError::InvalidInput`] for fewer than three or more than [`MAX_CORNERS`] corners, or a
 /// corner that is not finite.
 pub fn without_slits(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Vec<Point3>>> {
+    let whole = without_slits_beside(kernel, polygon, &[])?;
+    Ok(whole.map(|corners| corners.into_iter().map(|(corner, _)| corner).collect()))
+}
+
+/// A corner [`without_slits_beside`] keeps, and the curved side of the outline given that runs from
+/// it to the next one, if one does (else the side is straight).
+pub type OutlineCorner = (Point3, Option<usize>);
+
+/// [`without_slits`] for an outline some of whose sides are curved: `curved` holds each one's first
+/// corner's index. Only straight sides make a slit, and only a corner between two straight sides
+/// is left out, so every curved side is kept, from the corner it started at. An outline with a
+/// curved side may have two corners left.
+///
+/// # Errors
+/// As [`without_slits`].
+pub fn without_slits_beside(
+    kernel: &Kernel,
+    polygon: &[Point3],
+    curved: &[usize],
+) -> Result<Option<Vec<OutlineCorner>>> {
     corner_count(SLITS, polygon.len())?;
     if !polygon.iter().all(|p| finite(*p)) {
         return Err(SolidError::InvalidInput {
@@ -464,93 +669,125 @@ pub fn without_slits(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Vec<P
     let same = |a: Point3, b: Point3| (b - a).length() <= zone;
     // Whether `a`, `b` and `c` lie on one line, and there whether `a` and `c` are to the same side
     // of `b` (the outline turns straight back at it) or either side of it (it runs straight on).
-    let in_line = |a: Point3, b: Point3, c: Point3| {
-        let (Some((la, ua)), Some((lc, uc))) =
-            ((a - b).length_and_unit(), (c - b).length_and_unit())
-        else {
+    // Not asked where the side from `a` to `b`, or from `b` to `c`, is curved.
+    let in_line = |a: Slit, b: Slit, c: Point3| {
+        if a.curve.is_some() || b.curve.is_some() {
+            return None;
+        }
+        let (Some((la, ua)), Some((lc, uc))) = (
+            (a.at - b.at).length_and_unit(),
+            (c - b.at).length_and_unit(),
+        ) else {
             return None;
         };
         let across = ua.cross(uc).length();
         (across <= sine && across * la.min(lc) <= zone).then(|| ua.dot(uc) > 0.0)
     };
-    let tip = |a: Point3, b: Point3, c: Point3| in_line(a, b, c) == Some(true);
+    let tip = |a: Slit, b: Slit, c: Point3| in_line(a, b, c) == Some(true);
+    // Whether `b` and the corner `c` after it are one: the straight side between has no length.
+    let one = |b: Slit, c: Point3| b.curve.is_none() && same(b.at, c);
     let mut found = false;
-    // The corners kept, each with whether a tip beside it was left out: where a slit opened.
-    let mut kept: VecDeque<(Point3, bool)> = VecDeque::new();
+    let mut kept: VecDeque<Slit> = VecDeque::new();
     // Each corner is added once and left out at most once.
-    for corner in polygon {
+    for (i, corner) in polygon.iter().enumerate() {
+        let curve = curved.contains(&i).then_some(i);
         let mut opened = false;
-        while let Some((b, _)) = kept.back().copied() {
-            if same(b, *corner) {
+        while let Some(b) = kept.back().copied() {
+            if one(b, *corner) {
                 // The one kept is the one before it, and `corner` is dropped below.
                 break;
             }
             let before_it = kept.len().checked_sub(2).and_then(|i| kept.get(i)).copied();
-            if !before_it.is_some_and(|(a, _)| tip(a, b, *corner)) {
+            if !before_it.is_some_and(|a| tip(a, b, *corner)) {
                 break;
             }
             kept.pop_back();
             if let Some(b) = kept.back_mut() {
-                b.1 = true;
+                b.opened = true;
             }
             (found, opened) = (true, true);
         }
-        if !kept.back().is_some_and(|(b, _)| same(*b, *corner)) {
-            kept.push_back((*corner, opened));
+        if kept.back().is_some_and(|b| one(*b, *corner)) {
+            // The side that left `corner` leaves the one kept in its place.
+            if let Some(b) = kept.back_mut() {
+                b.curve = curve;
+            }
+        } else {
+            kept.push_back(Slit {
+                at: *corner,
+                opened,
+                curve,
+            });
         }
     }
     // Where the outline closes: its last corner, then its first.
-    while let (Some((first, _)), Some((last, opened))) =
-        (kept.front().copied(), kept.back().copied())
-    {
+    while let (Some(first), Some(last)) = (kept.front().copied(), kept.back().copied()) {
         if kept.len() < 3 {
             break;
         }
         let second = kept.get(1).copied();
         let before_last = kept.get(kept.len() - 2).copied();
-        if same(last, first) {
+        if one(last, first.at) {
             // One corner: a slit opened at it if one did at either.
             kept.pop_back();
             if let Some(corner) = kept.front_mut() {
-                corner.1 |= opened;
+                corner.opened |= last.opened;
             }
             continue;
         }
-        if before_last.is_some_and(|(a, _)| tip(a, last, first)) {
+        if before_last.is_some_and(|a| tip(a, last, first.at)) {
             kept.pop_back();
-        } else if second.is_some_and(|(c, _)| tip(last, first, c)) {
+        } else if second.is_some_and(|c| tip(last, first, c.at)) {
             kept.pop_front();
         } else {
             break;
         }
         found = true;
         if let Some(corner) = kept.front_mut() {
-            corner.1 = true;
+            corner.opened = true;
         }
         if let Some(corner) = kept.back_mut() {
-            corner.1 = true;
+            corner.opened = true;
         }
     }
     // A corner left out here lies between its neighbours: the ones after it are held against it as
     // well as against the one before it.
     let n = kept.len();
-    let whole: Vec<Point3> = (0..n)
+    let whole: Vec<OutlineCorner> = (0..n)
         .filter_map(|i| {
-            let (corner, opened) = *kept.get(i)?;
-            let (a, c) = (kept.get(before(i, n))?.0, kept.get(next(i, n))?.0);
-            (!opened || in_line(a, corner, c) != Some(false)).then_some(corner)
+            let corner = *kept.get(i)?;
+            let (a, c) = (*kept.get(before(i, n))?, kept.get(next(i, n))?.at);
+            (!corner.opened || in_line(a, corner, c) != Some(false))
+                .then_some((corner.at, corner.curve))
         })
         .collect();
-    Ok((found && whole.len() >= 3).then_some(whole))
+    let fewest = if whole.iter().any(|(_, curve)| curve.is_some()) {
+        2
+    } else {
+        3
+    };
+    Ok((found && whole.len() >= fewest).then_some(whole))
+}
+
+/// A corner [`without_slits_beside`] has kept so far.
+#[derive(Debug, Clone, Copy)]
+struct Slit {
+    at: Point3,
+    /// Whether a tip beside it was left out: where a slit opened.
+    opened: bool,
+    /// The curved side that leaves it, if one does.
+    curve: Option<usize>,
 }
 
 /// The first side of `polygon` (a planar outline, its plane spanned by the unit vectors `u` and
 /// `w` through `origin`) that one of the sides `changed` (each by its first corner's index)
 /// crosses, other than the sides beside it. Only a proper crossing counts: each side's ends lie
 /// more than `zone` either side of the other's line, so a side touching another, or one with no
-/// length (closed up by a move), crosses nothing.
+/// length (closed up by a move), crosses nothing. A side in `curves` is read along its curve
+/// ([`curve_crosses`]), the ones beside it too: a curve can come back to the side it starts at.
 fn crossed(
     polygon: &[Point3],
+    curves: &[CurvedSide],
     changed: [usize; 3],
     (origin, u, w): (Point3, Vec3, Vec3),
     zone: f64,
@@ -579,13 +816,22 @@ fn crossed(
     for c in changed {
         let Some(mine) = side(c) else { continue };
         for j in 0..n {
-            if j == c || j == before(c, n) || j == next(c, n) {
+            if j == c || j == before(c, n) || j == next(c, n) || is_curved(curves, j) {
                 continue;
             }
             let Some(other) = side(j) else { continue };
             if apart(mine, other) && apart(other, mine) {
                 return Some(j);
             }
+        }
+        let (Some(a), Some(b)) = (polygon.get(c), polygon.get(next(c, n))) else {
+            continue;
+        };
+        let met = curves
+            .iter()
+            .find(|curved| curve_crosses(curved, (*a, *b), u.cross(w), zone));
+        if let Some(curved) = met {
+            return Some(curved.side);
         }
     }
     None
@@ -1215,18 +1461,25 @@ pub fn area_left(regions: &[Region2], tol: f64) -> Result<f64> {
 }
 
 const LINES: &str = "surface::mid_joint::joint_lines";
+/// [`joint_lines`]'s refusal of a curved side it cannot follow.
+const UNREAD_CURVE: SolidError = SolidError::InvalidInput {
+    operation: LINES,
+    reason: "a curved side of a sheet is malformed or takes too long to follow",
+};
 const ANGLE: &str = "surface::mid_joint::planes_angle";
 
 /// The most sheets or meetings [`joint_lines`] reads (each meeting is matched against the lines
 /// found so far, so the work grows with the square of the meetings).
 pub const MAX_SHEETS: usize = 10_000;
 
-/// A flat sheet as [`joint_lines`] reads it: its corners in order (a polygon in one plane, as
-/// [`move_edge_onto_line`] leaves it) and the halfway plane it lies in.
+/// A flat sheet as [`joint_lines`] reads it: its corners in order (an outline in one plane, as
+/// [`move_side_onto_line`] leaves it), its curved sides, and the halfway plane it lies in.
 #[derive(Debug, Clone, Copy)]
 pub struct SheetOnPlane<'a> {
-    /// The polygon's corners, in order.
+    /// The outline's corners, in order.
     pub corners: &'a [Point3],
+    /// The sides that are curved; the others run straight from corner to corner.
+    pub curves: &'a [CurvedSide],
     /// The halfway plane the sheet lies in.
     pub plane: OutwardPlane,
 }
@@ -1378,7 +1631,20 @@ fn read_sheet(
     for i in 0..count {
         turn += (corner(i)? - first).cross(corner(i + 1)? - first);
     }
-    let sense = turn.dot(normal);
+    let mut sense = turn.dot(normal);
+    // A curved side sweeps more or less than its chord: twice the area between the two.
+    for c in s.curves {
+        let chord = Seg2::Line {
+            a: c.curve.start(),
+            b: c.curve.end(),
+        };
+        let (Some((curve, _)), Some((straight, _))) = (c.curve.area_term(), chord.area_term())
+        else {
+            return Err(UNREAD_CURVE);
+        };
+        let turned = c.frame.x.cross(c.frame.y).dot(normal);
+        sense += 2.0 * (curve - straight) * turned;
+    }
     if sense.abs() <= zone * zone {
         return Ok(None);
     }
@@ -1389,6 +1655,29 @@ fn read_sheet(
     let mut crossings = Vec::new();
     for i in 0..count {
         let (a, b) = (corner(i)?, corner(i + 1)?);
+        // A curved side is never an edge on the line; where it crosses the line is read along it,
+        // by the same rule as below: an end within the zone counts with the side below, and the
+        // curve crosses there. Between its ends it crosses midway from where it was last clear of
+        // the line to where it next is on the other side, the same place read from either side.
+        if let Some(curved) = s.curves.iter().find(|c| c.side == i) {
+            let run = stretches(curved, point, along, across, zone).ok_or(UNREAD_CURVE)?;
+            let above = |p: Point3| p.distance_along(point, across) > zone;
+            let mut was = above(a);
+            let start = a.distance_along(point, along);
+            let mut left = (off_line(a) > zone).then_some(start);
+            for r in run.iter().filter(|r| r.band != Band::On) {
+                let now = r.band == Band::Above;
+                if now != was {
+                    crossings.push(left.map_or(start, |l| 0.5 * (l + r.from)));
+                }
+                was = now;
+                left = Some(r.to);
+            }
+            if above(b) != was {
+                crossings.push(b.distance_along(point, along));
+            }
+            continue;
+        }
         if off_line(a) <= zone && off_line(b) <= zone {
             if (b - a).length() > zone {
                 edges.push(OnLine {
@@ -1662,7 +1951,8 @@ pub fn joint_lines_counts(
 /// # Errors
 /// [`SolidError::InvalidInput`] for more than [`MAX_SHEETS`] sheets or meetings, a meeting
 /// naming more sheets than are given or a sheet past them, a sheet with fewer than three or more
-/// than [`MAX_CORNERS`] corners, a corner, plane or line that is not finite, or a normal or
+/// than [`MAX_CORNERS`] corners, a corner, plane or line that is not finite, a curved side past
+/// a sheet's corners or that cannot be followed beside a line, or a normal or
 /// direction of zero length (every sheet's normal, whether a meeting names it or not).
 /// [`SolidError::Cancelled`] when the kernel's cancel token is set before it starts or while it
 /// checks or reads.
@@ -1689,6 +1979,9 @@ pub fn joint_lines(
             && finite(s.plane.outward))
         {
             return Err(bad("corners and planes must be finite"));
+        }
+        if s.curves.iter().any(|c| c.side >= s.corners.len()) {
+            return Err(bad("a curved side past a sheet's corners"));
         }
         direction(
             s.plane.outward,
@@ -2272,6 +2565,265 @@ mod tests {
         let k = kernel();
         let huge = segment(v(-1e308, 0.0, 0.0), v(1e308, 0.0, 0.0));
         assert!(sides_along(&k, &plate(), &huge, 1e-6).is_err());
+    }
+
+    /// The arc about `(x, y)` of `radius` from angle `start` through `sweep`, as side `side` of an
+    /// outline in z = 0.
+    fn round(side: usize, (x, y): (f64, f64), radius: f64, start: f64, sweep: f64) -> CurvedSide {
+        CurvedSide {
+            side,
+            curve: Seg2::Arc {
+                center: Point2::new(x, y),
+                radius,
+                start,
+                sweep,
+            },
+            frame: Frame {
+                origin: v(0.0, 0.0, 0.0),
+                x: v(1.0, 0.0, 0.0),
+                y: v(0.0, 1.0, 0.0),
+            },
+        }
+    }
+
+    /// A 40 x 20 sheet in z = 0 whose two top corners are rounded with radius 5: corners
+    /// anticlockwise from the origin, the rounds sides 2 and 4.
+    fn rounded_plate() -> ([Point3; 6], [CurvedSide; 2]) {
+        let quarter = TAU / 4.0;
+        (
+            [
+                v(0.0, 0.0, 0.0),
+                v(40.0, 0.0, 0.0),
+                v(40.0, 15.0, 0.0),
+                v(35.0, 20.0, 0.0),
+                v(5.0, 20.0, 0.0),
+                v(0.0, 15.0, 0.0),
+            ],
+            [
+                round(2, (35.0, 15.0), 5.0, 0.0, quarter),
+                round(4, (5.0, 15.0), 5.0, quarter, quarter),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_straight_side_between_straight_ones_moves_and_the_rounds_stay() {
+        // The bottom onto y = -2: its corners slide down x = 0 and x = 40, the others stay. The
+        // top lies between two rounds, and the left side beside one: not moved, the round named.
+        let k = kernel();
+        let (sheet, rounds) = rounded_plate();
+        let level = |y: f64| Line3 {
+            point: v(0.0, y, 0.0),
+            direction: v(1.0, 0.0, 0.0),
+        };
+        let got = moved(move_side_onto_line(&k, &sheet, &rounds, 0, &level(-2.0)).unwrap());
+        assert!((got[0] - v(0.0, -2.0, 0.0)).length() < 1e-12, "{got:?}");
+        assert!((got[1] - v(40.0, -2.0, 0.0)).length() < 1e-12, "{got:?}");
+        assert_eq!(got[2..], sheet[2..]);
+        assert_eq!(
+            move_side_onto_line(&k, &sheet, &rounds, 3, &level(25.0)).unwrap(),
+            EdgeMove::Curved { side: 2 }
+        );
+        let upright = Line3 {
+            point: v(-1.0, 0.0, 0.0),
+            direction: v(0.0, 1.0, 0.0),
+        };
+        assert_eq!(
+            move_side_onto_line(&k, &sheet, &rounds, 5, &upright).unwrap(),
+            EdgeMove::Curved { side: 4 }
+        );
+        let past = [round(6, (0.0, 0.0), 1.0, 0.0, 1.0)];
+        assert!(move_side_onto_line(&k, &sheet, &past, 0, &level(-2.0)).is_err());
+    }
+
+    #[test]
+    fn a_moved_side_is_held_against_the_curve_and_not_its_chord() {
+        // A 20 x 10 sheet whose top has a dip: the half circle of radius 4 about (10, 10), down to
+        // y = 6, from (14, 10) to (6, 10). Its chord is the straight y = 10. The bottom moved up to
+        // y = 5 clears the dip; to y = 7 it crosses it (at x = 10 +- sqrt(16 - 9)), though never
+        // the chord. y = 6 touches it only, which crosses nothing.
+        let k = kernel();
+        let half = TAU / 2.0;
+        let dipped = [
+            v(0.0, 0.0, 0.0),
+            v(20.0, 0.0, 0.0),
+            v(20.0, 10.0, 0.0),
+            v(14.0, 10.0, 0.0),
+            v(6.0, 10.0, 0.0),
+            v(0.0, 10.0, 0.0),
+        ];
+        let dip = [round(3, (10.0, 10.0), 4.0, 0.0, -half)];
+        let to = |y: f64| {
+            let line = Line3 {
+                point: v(0.0, y, 0.0),
+                direction: v(1.0, 0.0, 0.0),
+            };
+            move_side_onto_line(&k, &dipped, &dip, 0, &line).unwrap()
+        };
+        assert!(matches!(to(5.0), EdgeMove::Moved(_)));
+        assert!(matches!(to(6.0), EdgeMove::Moved(_)));
+        assert_eq!(to(7.0), EdgeMove::Crosses { side: 3 });
+        // The same half circle bulging up instead: a notch cut from the bottom up to y = 9, its end
+        // (side 2) moved on to y = 12, passes the chord y = 10 and stays below the curve's y = 14.
+        // Moved to y = 15 it passes the curve: its two sides, x = 9 and x = 11, cross it.
+        let notched = [
+            v(0.0, 0.0, 0.0),
+            v(9.0, 0.0, 0.0),
+            v(9.0, 9.0, 0.0),
+            v(11.0, 9.0, 0.0),
+            v(11.0, 0.0, 0.0),
+            v(20.0, 0.0, 0.0),
+            v(20.0, 10.0, 0.0),
+            v(14.0, 10.0, 0.0),
+            v(6.0, 10.0, 0.0),
+            v(0.0, 10.0, 0.0),
+        ];
+        let bulge = [round(7, (10.0, 10.0), 4.0, 0.0, half)];
+        let to = |y: f64| {
+            let line = Line3 {
+                point: v(0.0, y, 0.0),
+                direction: v(1.0, 0.0, 0.0),
+            };
+            move_side_onto_line(&k, &notched, &bulge, 2, &line).unwrap()
+        };
+        assert!(matches!(to(12.0), EdgeMove::Moved(_)));
+        assert_eq!(to(15.0), EdgeMove::Crosses { side: 7 });
+    }
+
+    #[test]
+    fn a_slit_beside_rounded_corners_is_left_out_and_the_rounds_kept() {
+        // The rounded plate with a slit from (20, 0) up to (20, 10): without it, its six corners,
+        // the rounds (sides 5 and 7 with the slit's three corners before them) leaving the third
+        // and the fifth. Whichever corner the outline starts at, the rounds leave theirs. With no
+        // slit there is nothing to leave out.
+        let k = kernel();
+        let (plate, _) = rounded_plate();
+        let at = |x: f64, y: f64| v(x, y, 0.0);
+        let run = [at(20.0, 0.0), at(20.0, 10.0), at(20.0, 0.0)];
+        let slit = [&plate[..1], &run[..], &plate[1..]].concat();
+        assert_eq!(without_slits_beside(&k, &plate, &[2, 4]).unwrap(), None);
+        for start in 0..slit.len() {
+            let mut turned = slit.clone();
+            turned.rotate_left(start);
+            let n = slit.len();
+            let rounds = [5, 7].map(|side: usize| (side + n - start) % n);
+            let got = without_slits_beside(&k, &turned, &rounds).unwrap().unwrap();
+            assert_eq!(got.len(), 6, "{start}: {got:?}");
+            for (corner, leaves) in [(plate[2], rounds[0]), (plate[4], rounds[1])] {
+                let kept = got.iter().find(|(c, _)| *c == corner);
+                assert_eq!(kept.map(|(_, curve)| *curve), Some(Some(leaves)), "{start}");
+            }
+            assert_eq!(got.iter().filter(|(_, curve)| curve.is_some()).count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_floor_with_a_round_end_is_read_on_a_joint_line_as_far_as_its_curve() {
+        // A floor in z = 0 from x = 0 to 10, 10 wide about y = 0, with a half round end of radius 5
+        // about (10, 0). A rib on y = 0 from x = 0 to 15 stands across it: a T all the way to the
+        // round's end at x = 15, past the chord at x = 10. On y = 3 the round ends at
+        // x = 10 + sqrt(25 - 9) = 14, and so does the T. On y = 4.99 the round meets the line at a
+        // slope of 1 in 16, at x = 10 + sqrt(25 - 24.9001) = 10.316069612585582.
+        let k = kernel();
+        let half = TAU / 2.0;
+        let floor = [
+            v(0.0, -5.0, 0.0),
+            v(10.0, -5.0, 0.0),
+            v(10.0, 5.0, 0.0),
+            v(0.0, 5.0, 0.0),
+        ];
+        let end = [round(1, (10.0, 0.0), 5.0, -half / 2.0, half)];
+        for (y, to) in [(0.0, 15.0), (3.0, 14.0), (4.99, 10.316_069_612_585_582)] {
+            let rib = quad(
+                v(0.0, y, 0.0),
+                v(15.0, y, 0.0),
+                v(15.0, y, 8.0),
+                v(0.0, y, 8.0),
+            );
+            let sheets = [
+                SheetOnPlane {
+                    corners: &floor,
+                    curves: &end,
+                    plane: plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0)),
+                },
+                SheetOnPlane {
+                    corners: &rib,
+                    curves: &[],
+                    plane: plane(v(0.0, y, 0.0), v(0.0, 1.0, 0.0)),
+                },
+            ];
+            let line = Line3 {
+                point: v(0.0, y, 0.0),
+                direction: v(1.0, 0.0, 0.0),
+            };
+            let meeting = Meeting {
+                line,
+                sheets: vec![0, 1],
+            };
+            let got = joint_lines(&k, &sheets, &[meeting]).unwrap();
+            assert_eq!(got.len(), 1, "{y}: {got:?}");
+            assert_eq!(got[0].meet, WallsMeet::Tee, "{y}");
+            assert!(
+                (got[0].ends[0] - v(0.0, y, 0.0)).length() < 1e-4
+                    && (got[0].ends[1] - v(to, y, 0.0)).length() < 1e-4,
+                "{y}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_round_that_touches_a_joint_line_leaves_it_where_it_touches() {
+        // A floor in z = 0 whose edge from (0, 0) to (10, 0) lies on the line y = 0 and runs on into
+        // a round of radius 5 about (10, -5), down to (15, -5): the two touch at x = 10, and the
+        // floor lies on both sides of the line from there to x = 20. A rib stands on that length: a
+        // T from x = 10 to 20, whichever way the floor faces.
+        let k = kernel();
+        let quarter = TAU / 4.0;
+        let floor = [
+            v(0.0, 0.0, 0.0),
+            v(10.0, 0.0, 0.0),
+            v(15.0, -5.0, 0.0),
+            v(15.0, -10.0, 0.0),
+            v(20.0, -10.0, 0.0),
+            v(20.0, 10.0, 0.0),
+            v(0.0, 10.0, 0.0),
+        ];
+        let bend = [round(1, (10.0, -5.0), 5.0, quarter, -quarter)];
+        let rib = quad(
+            v(10.0, 0.0, 0.0),
+            v(20.0, 0.0, 0.0),
+            v(20.0, 0.0, 8.0),
+            v(10.0, 0.0, 8.0),
+        );
+        for up in [1.0, -1.0] {
+            let sheets = [
+                SheetOnPlane {
+                    corners: &floor,
+                    curves: &bend,
+                    plane: plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, up)),
+                },
+                SheetOnPlane {
+                    corners: &rib,
+                    curves: &[],
+                    plane: plane(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0)),
+                },
+            ];
+            let line = Line3 {
+                point: v(0.0, 0.0, 0.0),
+                direction: v(1.0, 0.0, 0.0),
+            };
+            let meeting = Meeting {
+                line,
+                sheets: vec![0, 1],
+            };
+            let got = joint_lines(&k, &sheets, &[meeting]).unwrap();
+            assert_eq!(got.len(), 1, "{up}: {got:?}");
+            assert_eq!(got[0].meet, WallsMeet::Tee, "{up}");
+            assert!(
+                ends_are(&got[0], v(10.0, 0.0, 0.0), v(20.0, 0.0, 0.0)),
+                "{up}: {got:?}"
+            );
+        }
     }
 
     #[test]
@@ -3263,6 +3815,7 @@ mod tests {
             .iter()
             .map(|(c, p)| SheetOnPlane {
                 corners: c,
+                curves: &[],
                 plane: *p,
             })
             .collect();
@@ -3604,6 +4157,7 @@ mod tests {
         let p = plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
         let sheet = SheetOnPlane {
             corners: &corners,
+            curves: &[],
             plane: p,
         };
         let line = Line3 {
@@ -3624,6 +4178,7 @@ mod tests {
         let two = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0)];
         let thin = SheetOnPlane {
             corners: &two,
+            curves: &[],
             plane: p,
         };
         assert!(joint_lines(&k, &[thin], &[meet(vec![0])]).is_err());
@@ -3636,6 +4191,7 @@ mod tests {
         );
         let nan = SheetOnPlane {
             corners: &bad,
+            curves: &[],
             plane: p,
         };
         assert!(joint_lines(&k, &[nan], &[meet(vec![0])]).is_err());
@@ -3662,6 +4218,7 @@ mod tests {
         // it; with a good normal and no meeting, nothing is found.
         let flat = SheetOnPlane {
             corners: &corners,
+            curves: &[],
             plane: plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0)),
         };
         assert!(matches!(
@@ -3753,6 +4310,7 @@ mod tests {
             .iter()
             .map(|(c, p)| SheetOnPlane {
                 corners: c,
+                curves: &[],
                 plane: *p,
             })
             .collect();
@@ -3801,6 +4359,7 @@ mod tests {
             .iter()
             .map(|(c, p)| SheetOnPlane {
                 corners: c,
+                curves: &[],
                 plane: *p,
             })
             .collect();

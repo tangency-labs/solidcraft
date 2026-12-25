@@ -3,7 +3,8 @@
 //! [`drafted_thickness_gradient`], [`drafted_contact_offset`], [`inset`], [`facing_cylinders`],
 //! [`material_toward_axis`], [`round_directions`], [`wall_steps`], [`axial_range_in`]), the joints
 //! between the sheets made from them ([`planes_meeting`], [`planes_angle`], [`joint_lines`],
-//! [`sides_along`], [`sides_on_line`], [`move_edge_onto_line`], [`without_slits`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
+//! [`sides_along`], [`sides_on_line`], [`move_edge_onto_line`], [`move_side_onto_line`], [`without_slits`],
+//! [`without_slits_beside`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
 //! [`onto_cylinder`], [`join_on_circles`]) and the
 //! sheets' own checks and frames ([`wall_holds`], [`eroded`], [`corners_area`], [`onto_plane`],
 //! [`in_frame`], [`from_frame`]).
@@ -18,7 +19,7 @@
 use std::fmt;
 
 use solidcraft_kernel_api::OpKind;
-use solidcraft_kernel_api::record::{Region2, Vec2};
+use solidcraft_kernel_api::record::{Region2, Seg2, Vec2};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::NO_KERNEL;
@@ -236,12 +237,29 @@ pub struct Frame {
     pub y: [f64; 3],
 }
 
-/// A flat sheet as [`joint_lines`] reads it: its corners in order and the halfway plane it lies
-/// in.
+/// A side of a sheet's outline that runs along a curve to the next corner, not straight to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurvedSide {
+    /// The side, by its first corner's index.
+    pub side: usize,
+    /// The curve from that corner to the next, in `frame`'s coordinates.
+    pub curve: Seg2,
+    /// The sheet's plane frame.
+    pub frame: Frame,
+}
+
+/// A corner [`without_slits_beside`] keeps, and the curved side of the outline given that runs from
+/// it to the next one, if one does.
+pub type OutlineCorner = ([f64; 3], Option<usize>);
+
+/// A flat sheet as [`joint_lines`] reads it: its corners in order, its curved sides, and the
+/// halfway plane it lies in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SheetOnPlane {
-    /// The polygon's corners, in order.
+    /// The outline's corners, in order.
     pub corners: Vec<[f64; 3]>,
+    /// The sides that are curved; the others run straight from corner to corner.
+    pub curves: Vec<CurvedSide>,
     /// The halfway plane the sheet lies in.
     pub plane: OutwardPlane,
 }
@@ -318,6 +336,11 @@ pub enum EdgeMove {
         /// The side that would be crossed.
         side: usize,
     },
+    /// Side `side`, the one moved or one beside it, is curved ([`CurvedSide`]): not moved.
+    Curved {
+        /// The curved side.
+        side: usize,
+    },
 }
 
 /// What [`sides_along`] looks for a polygon's sides along.
@@ -360,6 +383,11 @@ fn cylinder(c: &CylinderFace) -> fp::CylinderFace {
 #[cfg(feature = "solidcore")]
 fn frame(f: &Frame) -> msh::Frame {
     msh::Frame { origin: f.origin, x: f.x, y: f.y }
+}
+
+#[cfg(feature = "solidcore")]
+fn curved(sides: &[CurvedSide]) -> Vec<mj::CurvedSide> {
+    sides.iter().map(|c| mj::CurvedSide { side: c.side, curve: c.curve, frame: frame(&c.frame) }).collect()
 }
 
 #[cfg(feature = "solidcore")]
@@ -573,7 +601,7 @@ pub fn joint_lines(sheets: &[SheetOnPlane], meetings: &[Meeting]) -> Result<Vec<
         #[cfg(feature = "solidcore")]
         Which::Solidcore => {
             let sheets: Vec<mj::SheetOnPlane> =
-                sheets.iter().map(|s| mj::SheetOnPlane { corners: s.corners.clone(), plane: plane(&s.plane) }).collect();
+                sheets.iter().map(|s| mj::SheetOnPlane { corners: s.corners.clone(), curves: curved(&s.curves), plane: plane(&s.plane) }).collect();
             let meetings: Vec<mj::Meeting> = meetings
                 .iter()
                 .map(|m| mj::Meeting { line: mj::Line { point: m.line.point, direction: m.line.direction }, sheets: m.sheets.clone() })
@@ -606,15 +634,26 @@ pub fn joint_lines(sheets: &[SheetOnPlane], meetings: &[Meeting]) -> Result<Vec<
 /// # Errors
 /// [`MidRefused`]: a polygon or line the kernel refuses; always in the stub build.
 pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Result<EdgeMove> {
+    move_side_onto_line(polygon, &[], edge, line)
+}
+
+/// [`move_edge_onto_line`] for an outline with curved sides: `polygon` holds its corners, `curves`
+/// the sides that do not run straight between them. Only a straight side between two straight ones
+/// is moved; the curves stay as they are.
+///
+/// # Errors
+/// [`MidRefused`]: an outline or line the kernel refuses; always in the stub build.
+pub fn move_side_onto_line(polygon: &[[f64; 3]], curves: &[CurvedSide], edge: usize, line: &Line) -> Result<EdgeMove> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => mj::move_edge_onto_line(polygon, edge, &mj::Line { point: line.point, direction: line.direction })
+        Which::Solidcore => mj::move_side_onto_line(polygon, &curved(curves), edge, &mj::Line { point: line.point, direction: line.direction })
             .map(|m| match m {
                 mj::EdgeMove::Moved(corners) => EdgeMove::Moved(corners),
                 mj::EdgeMove::NotParallel => EdgeMove::NotParallel,
                 mj::EdgeMove::Folds { side } => EdgeMove::Folds { side },
                 mj::EdgeMove::Collapsed { side } => EdgeMove::Collapsed { side },
                 mj::EdgeMove::Crosses { side } => EdgeMove::Crosses { side },
+                mj::EdgeMove::Curved { side } => EdgeMove::Curved { side },
             })
             .map_err(refused),
         #[cfg(not(feature = "solidcore"))]
@@ -633,6 +672,20 @@ pub fn without_slits(polygon: &[[f64; 3]]) -> Result<Option<Vec<[f64; 3]>>> {
         Which::Solidcore => mj::without_slits(polygon).map_err(refused),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => no_kernel("without_slits"),
+    }
+}
+
+/// [`without_slits`] for an outline whose sides `curves` (each by its first corner's index) are
+/// curved: every curved side is kept, from the corner it started at.
+///
+/// # Errors
+/// [`MidRefused`]: an outline the kernel refuses; always in the stub build.
+pub fn without_slits_beside(polygon: &[[f64; 3]], curves: &[usize]) -> Result<Option<Vec<OutlineCorner>>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::without_slits_beside(polygon, curves).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("without_slits_beside"),
     }
 }
 
@@ -886,8 +939,8 @@ mod tests {
         let floor = OutwardPlane { point: [0.0, 0.0, 1.0], outward: [0.0, 0.0, -1.0] };
         let side = OutwardPlane { point: [1.0, 0.0, 0.0], outward: [-1.0, 0.0, 0.0] };
         let sheets = [
-            SheetOnPlane { corners: vec![[1.0, 1.0, 1.0], [40.0, 1.0, 1.0], [40.0, 40.0, 1.0], [1.0, 40.0, 1.0]], plane: floor },
-            SheetOnPlane { corners: vec![[1.0, 1.0, 1.0], [1.0, 40.0, 1.0], [1.0, 40.0, 30.0], [1.0, 1.0, 30.0]], plane: side },
+            SheetOnPlane { corners: vec![[1.0, 1.0, 1.0], [40.0, 1.0, 1.0], [40.0, 40.0, 1.0], [1.0, 40.0, 1.0]], curves: vec![], plane: floor },
+            SheetOnPlane { corners: vec![[1.0, 1.0, 1.0], [1.0, 40.0, 1.0], [1.0, 40.0, 30.0], [1.0, 1.0, 30.0]], curves: vec![], plane: side },
         ];
         let line = planes_meeting(&floor, &side).ok().flatten();
         assert!(line.is_some(), "the planes meet");
@@ -918,6 +971,17 @@ mod tests {
         let want = [[1.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 2.0, 0.0], [1.0, 2.0, 0.0]];
         assert!(trimmed.iter().zip(want).all(|(p, w)| p.iter().zip(w).all(|(a, b)| (a - b).abs() < 1e-12)), "{trimmed:?}");
         assert!(sides_along(&sheet, &Along::Segment([X, Y]), -1.0).is_err_and(|e| !e.stopped));
+        // Its top a half circle of radius 2 about (2, 2): the bottom moves and the curve stays; the
+        // left side, beside the curve, does not. A slit up from the bottom is left out, and the
+        // curve leaves the corner it did.
+        let curve = Seg2::Arc { center: Vec2::new(2.0, 2.0), radius: 2.0, start: 0.0, sweep: std::f64::consts::PI };
+        let top = [CurvedSide { side: 2, curve, frame: Frame { origin: [0.0; 3], x: X, y: Y } }];
+        let down = Line { point: [0.0, -1.0, 0.0], direction: X };
+        assert!(matches!(move_side_onto_line(&sheet, &top, 0, &down), Ok(EdgeMove::Moved(c)) if c[2..] == sheet[2..]));
+        assert_eq!(move_side_onto_line(&sheet, &top, 3, &at(-1.0)), Ok(EdgeMove::Curved { side: 2 }));
+        let slit = [[0.0; 3], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [2.0, 0.0, 0.0], sheet[1], sheet[2], sheet[3]];
+        let whole = vec![(sheet[0], None), (sheet[1], None), (sheet[2], Some(5)), (sheet[3], None)];
+        assert_eq!(without_slits_beside(&slit, &[5]), Ok(Some(whole)));
     }
 
     /// The stub build has no kernel to ask, so every call refuses.
@@ -943,6 +1007,8 @@ mod tests {
         assert!(said(joint_lines(&[], &[]).map(drop)));
         assert!(said(planes_meeting(&p, &p).map(drop)));
         assert!(said(move_edge_onto_line(&[X, Y, Z], 0, &Line { point: X, direction: Z }).map(drop)));
+        assert!(said(move_side_onto_line(&[X, Y, Z], &[], 0, &Line { point: X, direction: Z }).map(drop)));
+        assert!(said(without_slits_beside(&[X, Y, Z], &[]).map(drop)));
         assert!(said(sides_along(&[X, Y, Z], &Along::Segment([X, Y]), 1e-6).map(drop)));
         assert!(said(sides_on_line(&[X, Y, Z], &Line { point: X, direction: Z }).map(drop)));
         assert!(said(plane_meets_cylinder(&p, X, Z, 1.0).map(drop)));

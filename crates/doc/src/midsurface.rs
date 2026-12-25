@@ -39,9 +39,9 @@ use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
 pub use solidcraft_kernel::midsurface::WallsMeet;
 use solidcraft_kernel::midsurface::{
-    self as ms, Along, CylinderFace, DraftedPlanes, EdgeMove, Frame, JointCircle, Line, Meeting, MidRefused, OutwardPlane, PlaneCylinder,
+    self as ms, Along, CurvedSide, CylinderFace, DraftedPlanes, EdgeMove, Frame, JointCircle, Line, Meeting, MidRefused, OutwardPlane, PlaneCylinder,
     SheetOnPlane, Wall, along_axis_to_plane, axial_range_in, drafted_contact_offset, drafted_planes, drafted_thickness, drafted_thickness_gradient,
-    ellipse_in_frame, facing_cylinders, facing_planes, inset, join_on_circles, joint_lines, material_toward_axis, move_edge_onto_line, onto_cylinder,
+    ellipse_in_frame, facing_cylinders, facing_planes, inset, join_on_circles, joint_lines, material_toward_axis, move_side_onto_line, onto_cylinder,
     plane_meets_cylinder, planes_angle, planes_meeting, round_directions, wall_steps,
 };
 use solidcraft_kernel::{
@@ -442,7 +442,6 @@ pub enum FlatJointKind {
     /// sheet).
     Open(String),
     /// Not known: the survey could not read how the build joins these walls, why in words (a
-    /// sheet whose outline has curved edges, which the joint lines are not read from yet, or a
     /// reading of the joint lines that was refused). The build may still join them; nothing is
     /// said either way.
     Unread(String),
@@ -3254,8 +3253,8 @@ pub struct Sheet {
     pub corners: Vec<[f64; 3]>,
     /// The outline as the shared region has it, in `frame`'s coordinates.
     pub outline: Loop2,
-    /// Whether the outline has curved edges. Such a sheet is built as it is: its joints with other
-    /// sheets are not extended or trimmed, and the sheet says so in its notes.
+    /// Whether the outline has curved edges. A joint moves such a sheet's straight edges, where the
+    /// edges either side are straight too, and leaves the curved ones as `outline` has them.
     pub curved: bool,
     /// Whether the joints left nothing of the sheet (a wall no taller than the plate it stands
     /// in): it is not built, and the walls it joins hold its material.
@@ -3269,6 +3268,124 @@ pub struct Sheet {
     pub holes: Vec<Loop2>,
     /// What the analyst should know: what was left out.
     pub notes: Vec<String>,
+}
+
+impl Sheet {
+    /// Whether it is a flat sheet the joints left standing.
+    fn stands(&self) -> bool {
+        self.body.is_none() && !self.collapsed
+    }
+
+    /// Whether side `k` of a flat sheet is straight.
+    fn straight(&self, k: usize) -> bool {
+        !self.curved || matches!(self.outline.segs.get(k), Some(Seg2::Line { .. }))
+    }
+
+    /// A flat sheet's curved sides, as the kernel reads them. No joint moves one.
+    fn curves(&self) -> Vec<CurvedSide> {
+        if !self.curved {
+            return Vec::new();
+        }
+        let frame = frame_of(&self.frame);
+        let sides = self.outline.segs.iter().enumerate();
+        sides.filter(|(_, s)| !matches!(s, Seg2::Line { .. })).map(|(side, s)| CurvedSide { side, curve: *s, frame }).collect()
+    }
+}
+
+/// A flat sheet's outline as the kernel reads it: three corners at least.
+struct Outline {
+    corners: Vec<[f64; 3]>,
+    curves: Vec<CurvedSide>,
+    /// The sheet's side each side here is, or is part of.
+    side_of: Vec<usize>,
+}
+
+/// The outline of `sheet` as it is now. One of fewer than three corners (a disc, a half disc: no
+/// joint has moved it) has its curved edges halved until there are three.
+fn outline_of(sheet: &Sheet) -> std::result::Result<Outline, MidRefused> {
+    let n = sheet.corners.len();
+    if n >= 3 || !sheet.curved {
+        return Ok(Outline { corners: sheet.corners.clone(), curves: sheet.curves(), side_of: (0..n).collect() });
+    }
+    let mut parts: Vec<(Seg2, usize)> = sheet.outline.segs.iter().copied().zip(0..).collect();
+    // One curved edge in two gives three edges of two, and four of one.
+    for _ in 0..2 {
+        if parts.len() < 3 {
+            let halved = |(s, k): (Seg2, usize)| match s {
+                Seg2::Line { .. } => vec![(s, k)],
+                _ => {
+                    let (a, b) = s.split_half();
+                    vec![(a, k), (b, k)]
+                }
+            };
+            parts = parts.into_iter().flat_map(halved).collect();
+        }
+    }
+    let frame = frame_of(&sheet.frame);
+    let mut out = Outline { corners: Vec::new(), curves: Vec::new(), side_of: Vec::new() };
+    for (side, (curve, k)) in parts.into_iter().enumerate() {
+        let a = curve.start();
+        out.corners.push(ms::from_frame(&frame, [a.x, a.y])?);
+        out.side_of.push(k);
+        if !matches!(curve, Seg2::Line { .. }) {
+            out.curves.push(CurvedSide { side, curve, frame });
+        }
+    }
+    Ok(out)
+}
+
+/// The straight sides of a flat sheet that lie on `line`, within the kernel's zone tolerance.
+fn straight_sides_on(sheet: &Sheet, line: &Line) -> std::result::Result<Vec<usize>, MidRefused> {
+    if !sheet.curved {
+        return ms::sides_on_line(&sheet.corners, line);
+    }
+    let read = outline_of(sheet)?;
+    let on = ms::sides_on_line(&read.corners, line)?;
+    Ok(on.into_iter().filter_map(|side| read.side_of.get(side).copied()).filter(|k| sheet.straight(*k)).collect())
+}
+
+/// Whether both sides of a wall's foot, or of a frame's opening, left a slit in `sheet`'s outline.
+fn has_slit(sheet: &Sheet) -> bool {
+    let curves: Vec<usize> = sheet.curves().iter().map(|c| c.side).collect();
+    matches!(ms::without_slits_beside(&sheet.corners, &curves), Ok(Some(_)))
+}
+
+/// The outline of a sheet with curved edges after its joints: its curved edges as they were, its
+/// straight ones between the corners the joints left, without slits. `None` when no joint moved it.
+fn joined_outline(sheet: &Sheet) -> Result<Option<Loop2>> {
+    let frame = frame_of(&sheet.frame);
+    let segs = &sheet.outline.segs;
+    let mut moved = segs.len() != sheet.corners.len();
+    for (s, corner) in segs.iter().zip(&sheet.corners) {
+        let a = s.start();
+        // The corners were read from the outline by this same reading: one not moved is the same.
+        moved |= ms::from_frame(&frame, [a.x, a.y]).map_err(ops_err("a sheet's corner"))? != *corner;
+    }
+    if !moved {
+        return Ok(None);
+    }
+    let curves: Vec<usize> = sheet.curves().iter().map(|c| c.side).collect();
+    let whole = ms::without_slits_beside(&sheet.corners, &curves).map_err(ops_err("a slit in a sheet's outline"))?;
+    let corners = whole.unwrap_or_else(|| sheet.corners.iter().enumerate().map(|(k, c)| (*c, curves.contains(&k).then_some(k))).collect());
+    // Each corner left, with the curved edge that leaves it.
+    let mut left: Vec<(Vec2, Option<Seg2>)> = Vec::with_capacity(corners.len());
+    for (corner, curve) in corners {
+        let curve = curve.and_then(|k| segs.get(k).copied());
+        let at = match &curve {
+            Some(c) => c.start(),
+            None => {
+                let [u, v] = ms::in_frame(&frame, corner).map_err(ops_err("a sheet's corner"))?;
+                Vec2::new(u, v)
+            }
+        };
+        left.push((at, curve));
+    }
+    // Corners the joints brought together are one corner: a straight edge of no length is none.
+    let next: Vec<Vec2> = left.iter().cycle().skip(1).take(left.len()).map(|(p, _)| *p).collect();
+    let mut keep = left.iter().zip(&next).map(|((p, curve), to)| curve.is_some() || p.dist(*to) > 1e-7).collect::<Vec<_>>().into_iter();
+    left.retain(|_| keep.next().unwrap_or(true));
+    let ends = left.iter().cycle().skip(1).map(|(p, _)| *p);
+    Ok(Some(Loop2 { segs: left.iter().zip(ends).map(|((a, curve), b)| curve.unwrap_or(Seg2::Line { a: *a, b })).collect() }))
 }
 
 /// Whether two points agree within `tol` in every coordinate (a comparison, no geometry).
@@ -3794,11 +3911,6 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                 corners.push(ms::from_frame(&sheet_frame, [a.x, a.y]).map_err(ops_err("a sheet's corner"))?);
             }
             let mut notes = Vec::new();
-            // A round outline about a joined wall (a bore's floor, a cup's bottom) is the joint.
-            let joined_outline = circles.iter().any(|(_, c)| round_about(&region.outer, c.centre, c.radius, c.radius, matching));
-            if curved && !joined_outline {
-                notes.push("its outline has curved edges: its joints with other sheets are not extended or trimmed".to_string());
-            }
             let mut holes = Vec::new();
             let mut dropped = 0;
             for h in &region.holes {
@@ -3872,7 +3984,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
         // that material. Only a sheet a joint moved: a small plate no joint touched keeps its
         // sheet, and so does one only moved onto the face closing its wall (no wall holds it).
         for (((_, sheet), before), joint) in built.iter_mut().zip(&original).zip(&by_joint) {
-            if !sheet.curved && absorbed(sheet, before, *joint, matching)? {
+            if absorbed(sheet, before, *joint, matching)? {
                 sheet.collapsed = true;
                 sheet.notes.push("its edges met on the joint lines: it lies within the walls it joins and is absorbed into them".to_string());
             }
@@ -3921,7 +4033,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
     joining.unjoined = unjoined(&joining, &built);
     for (owner, other, why) in &joining.unjoined {
         let Some(theirs) = pairs.get(*other).map(|p| p.faces) else { continue };
-        if let Some((_, sheet)) = built.iter_mut().find(|(i, s)| i == owner && !s.curved && !s.collapsed) {
+        if let Some((_, sheet)) = built.iter_mut().find(|(i, s)| i == owner && s.stands()) {
             sheet.notes.push(unjoined_note(theirs, why));
         }
     }
@@ -3929,7 +4041,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
     for (a, b, degrees) in &joining.kinks {
         for (owner, other) in [(*a, *b), (*b, *a)] {
             let Some(theirs) = pairs.get(other).map(|p| p.faces) else { continue };
-            if let Some((_, sheet)) = built.iter_mut().find(|(i, s)| *i == owner && !s.curved && !s.collapsed) {
+            if let Some((_, sheet)) = built.iter_mut().find(|(i, s)| *i == owner && s.stands()) {
                 sheet.notes.push(kink_note(theirs, *degrees));
             }
         }
@@ -3964,6 +4076,10 @@ const RIM_NOT_PARALLEL: &str = "it is not parallel to the line the halfway plane
 /// Why a side is not moved onto its line when the moved outline would cross itself
 /// ([`EdgeMove::Crosses`]: the line runs through a notch in the sheet).
 const CROSSES: &str = "moving this sheet's edge onto the line would carry it across another edge of the sheet (the line runs through a notch in it), so the sheet keeps its own edge there";
+
+/// Why a side is not moved onto its line when it or a side beside it is curved
+/// ([`EdgeMove::Curved`]: a rounded corner at the end of the edge).
+const CURVED_BESIDE: &str = "this sheet's edge there is curved, or an edge beside it is (a rounded corner), and only a straight edge between two straight ones is moved, so the sheet keeps its own edge there";
 
 /// Why a side is not moved onto the line its halfway plane meets the face closing the wall in,
 /// when the face is within the angular tolerance of the halfway plane: the kernel places no line
@@ -4058,7 +4174,7 @@ fn unlisted(tried: &[(Line, usize, usize)], listed: &[FlatJoint], stands: impl F
 
 /// The pairs whose sheets stand (a flat sheet the joints did not absorb) among `built`.
 fn standing(built: &[(usize, Sheet)], i: usize) -> bool {
-    built.iter().any(|(j, s)| *j == i && !s.curved && !s.collapsed)
+    built.iter().any(|(j, s)| *j == i && s.stands())
 }
 
 /// The flat pairs the joining's `meets` (owner, other, joined) says are not joined to another
@@ -4117,7 +4233,15 @@ enum Target {
 /// the plate, both its edges on the plate's halfway line). A sheet only moved onto the face
 /// closing its wall is never absorbed: no wall holds it.
 fn absorbed(sheet: &Sheet, before: &[[f64; 3]], by_joint: bool, matching: f64) -> Result<bool> {
-    Ok(by_joint && sheet.corners != *before && ms::corners_area(&sheet.corners).map_err(ops_err("a sheet's area"))? <= matching * matching)
+    if !by_joint || sheet.corners == *before {
+        return Ok(false);
+    }
+    let area = if sheet.curved {
+        joined_outline(sheet)?.map_or(f64::INFINITY, |outer| Region2 { outer, holes: Vec::new() }.area().abs())
+    } else {
+        ms::corners_area(&sheet.corners).map_err(ops_err("a sheet's area"))?
+    };
+    Ok(area <= matching * matching)
 }
 
 /// Side `k` of the sheet `sheet` (its corners `before` any joint moved it) moved onto `line`,
@@ -4131,10 +4255,14 @@ fn join_side(sheet: &mut Sheet, before: &[[f64; 3]], k: usize, (line, target): (
     }
     let faces = sheet.faces;
     let what = |e| ops_error(format!("moving an edge of the sheet of faces {faces:?}"), e);
-    if target == Target::Rim && ms::sides_on_line(&sheet.corners, line).map_err(what)?.contains(&k) {
+    if target == Target::Rim && straight_sides_on(sheet, line).map_err(what)?.contains(&k) {
         return Ok(Side::Joined);
     }
-    Ok(match move_edge_onto_line(&sheet.corners, k, line).map_err(what)? {
+    // Two edges, one of them curved (a half disc): each is beside the other.
+    if sheet.curved && sheet.corners.len() < 3 {
+        return Ok(Side::Kept(CURVED_BESIDE));
+    }
+    Ok(match move_side_onto_line(&sheet.corners, &sheet.curves(), k, line).map_err(what)? {
         EdgeMove::Moved(corners) => {
             sheet.corners = corners;
             Side::Moved
@@ -4143,6 +4271,7 @@ fn join_side(sheet: &mut Sheet, before: &[[f64; 3]], k: usize, (line, target): (
         EdgeMove::Folds { .. } => Side::Kept(FOLDS),
         EdgeMove::Collapsed { .. } => Side::Kept(CLOSED_UP),
         EdgeMove::Crosses { .. } => Side::Kept(CROSSES),
+        EdgeMove::Curved { .. } => Side::Kept(CURVED_BESIDE),
     })
 }
 
@@ -4635,7 +4764,7 @@ fn join_flat(
     let original: Vec<Vec<[f64; 3]>> = built.iter().map(|(_, s)| s.corners.clone()).collect();
     let mut by_joint = vec![false; built.len()];
     let mut out = FlatJoining::default();
-    // Read once: the pairs each face is in (in order), the straight flat sheets of each pair
+    // Read once: the pairs each face is in (in order), the flat sheets of each pair
     // (indices into `built`), and the faces each face borders.
     let faces = body.face_count();
     let mut pairs_of: Vec<Vec<usize>> = vec![Vec::new(); faces];
@@ -4648,7 +4777,7 @@ fn join_flat(
     }
     let mut sheets_of: Vec<Vec<usize>> = vec![Vec::new(); pairs.len()];
     for (n, (i, s)) in built.iter().enumerate() {
-        if let Some(list) = sheets_of.get_mut(*i).filter(|_| !s.curved && pairs.get(*i).is_some_and(|p| p.round.is_none())) {
+        if let Some(list) = sheets_of.get_mut(*i).filter(|_| s.body.is_none() && pairs.get(*i).is_some_and(|p| p.round.is_none())) {
             list.push(n);
         }
     }
@@ -4670,6 +4799,12 @@ fn join_flat(
     // closing the wall are square to it) lies along that edge alone, not along a longer edge it
     // is part of as well: square walls are joined on the edges they always were.
     let mut along_edges: Vec<Vec<(usize, Vec<(usize, bool)>)>> = vec![Vec::new(); body.edge_count()];
+    // A sheet with curved edges is read through its straight ones: a rounded corner's chord lies
+    // along nothing.
+    let mut with_curves: HashMap<usize, Outline> = HashMap::new();
+    for (n, (_, s)) in built.iter().enumerate().filter(|(_, (_, s))| s.curved && s.body.is_none()) {
+        with_curves.insert(n, outline_of(s).map_err(ops_err("a sheet's outline"))?);
+    }
     let mut exact: HashSet<(usize, usize)> = HashSet::new();
     for (e, slot) in along_edges.iter_mut().enumerate() {
         let on = q.edge_faces(e);
@@ -4692,9 +4827,15 @@ fn join_flat(
             };
             for n in sheets_of.get(i).map_or(none, Vec::as_slice).iter().copied() {
                 let Some(before) = original.get(n) else { continue };
+                let read = with_curves.get(&n);
+                let before = read.map_or(before, |r| &r.corners);
                 let mut sides = Vec::new();
-                for k in sides_on(before, [s0, s1], matching)? {
-                    let (Some(a), Some(b)) = (before.get(k), before.get(k + 1).or_else(|| before.first())) else { continue };
+                for side in sides_on(before, [s0, s1], matching)? {
+                    let k = read.and_then(|r| r.side_of.get(side).copied()).unwrap_or(side);
+                    if !built.get(n).is_some_and(|(_, s)| s.straight(k)) {
+                        continue;
+                    }
+                    let (Some(a), Some(b)) = (before.get(side), before.get(side + 1).or_else(|| before.first())) else { continue };
                     let whole = (near(*a, s0, matching) && near(*b, s1, matching)) || (near(*a, s1, matching) && near(*b, s0, matching));
                     if whole {
                         exact.insert((n, k));
@@ -4974,7 +5115,7 @@ fn join_flat(
         };
         for n in sheets_of.get(*owner).map_or(none, Vec::as_slice) {
             let Some((_, sheet)) = built.get(*n) else { continue };
-            match ms::sides_on_line(&sheet.corners, &line) {
+            match straight_sides_on(sheet, &line) {
                 Ok(on) => {
                     // (a side of no length leaves no gap)
                     let gap = |k: usize| !on.contains(&k) && side_length(&sheet.corners, k) > matching;
@@ -5005,9 +5146,7 @@ fn join_flat(
 /// moved onto a line but that share no stretch of it are listed not made. A build of fewer pairs makes only the
 /// joints between the pairs it builds, and their ends may then lie elsewhere.
 ///
-/// What the survey cannot read is listed unread ([`FlatJointKind::Unread`]), never not made: two
-/// walls the build tried to join where a sheet's outline has curved edges (the joint lines are
-/// read from straight outlines only), each two pairs once with the lower index first, and every
+/// What the survey cannot read is listed unread ([`FlatJointKind::Unread`]), never not made: every
 /// two flat walls meeting when the kernel refuses to read the joint lines (too many meetings).
 ///
 /// # Errors
@@ -5050,9 +5189,14 @@ pub fn flat_joints(body: &Body, analysis: &Analysis) -> Result<Vec<FlatJoint>> {
     let mut index: Vec<Option<usize>> = Vec::with_capacity(built.len());
     for (i, s) in &built {
         match pairs.get(*i) {
-            Some(p) if !s.curved && !s.collapsed && s.corners.len() >= 3 => {
+            Some(p) if s.stands() => {
+                let read = outline_of(s).map_err(ops_err("a sheet's outline"))?;
+                if read.corners.len() < 3 {
+                    index.push(None);
+                    continue;
+                }
                 index.push(Some(on.len()));
-                on.push(SheetOnPlane { corners: s.corners.clone(), plane: p.mid });
+                on.push(SheetOnPlane { corners: read.corners, curves: read.curves, plane: p.mid });
                 of_pair.push(*i);
             }
             _ => index.push(None),
@@ -5105,12 +5249,6 @@ pub fn flat_joints(body: &Body, analysis: &Analysis) -> Result<Vec<FlatJoint>> {
             out.push(open(*a, *b, kink_why(*degrees)));
         }
     }
-    // Two walls the build tried to join where a sheet has curved edges: the joint lines are not
-    // read from it, so how the walls meet there is not known.
-    for (a, b) in curved_meetings(&joining.tried, &out, |i| curved_flat(&built, i)) {
-        let faces = [a, b].into_iter().filter(|i| curved_flat(&built, *i)).filter_map(|i| pairs.get(i).map(|p| p.faces)).collect::<Vec<_>>();
-        out.push(FlatJoint { pairs: vec![a, b], kind: FlatJointKind::Unread(curved_why(&faces)) });
-    }
     Ok(out)
 }
 
@@ -5123,32 +5261,6 @@ fn lines_unread(body: &Body, pairs: &[Pair], e: MidRefused) -> Result<Vec<FlatJo
     }
     let why = format!("where the sheets meet could not be read ({e}), so whether the build joins these walls is not known");
     Ok(meeting_anywhere(body, pairs, &FlatJointKind::Unread(why)))
-}
-
-/// Why [`flat_joints`] lists two flat walls unread when a sheet of `faces` has curved edges.
-fn curved_why(faces: &[[usize; 2]]) -> String {
-    format!(
-        "the sheet of faces {faces:?} has curved edges in its outline, and joint lines are read from straight outlines only: how the build joins these walls is not known (it does not extend or trim a sheet with curved edges)"
-    )
-}
-
-/// Whether pair `i` has a flat sheet among `built` whose outline has curved edges (a survey makes
-/// no round sheet, so every curved sheet it leaves is one of these).
-fn curved_flat(built: &[(usize, Sheet)], i: usize) -> bool {
-    built.iter().any(|(j, s)| *j == i && s.curved && !s.collapsed && s.body.is_none())
-}
-
-/// The two pairs of each joint in `tried`, the lower index first, each two once, where a sheet of
-/// either has curved edges (`curved`) and no entry of `listed` holds both.
-fn curved_meetings(tried: &[(Line, usize, usize)], listed: &[FlatJoint], curved: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for (_, a, b) in tried {
-        let (lo, hi) = ((*a).min(*b), (*a).max(*b));
-        if (curved(lo) || curved(hi)) && !out.contains(&(lo, hi)) && !listed.iter().any(|j| j.pairs.contains(&lo) && j.pairs.contains(&hi)) {
-            out.push((lo, hi));
-        }
-    }
-    out
 }
 
 /// Every two flat pairs of `pairs` whose faces meet on an edge of `body` (pairs sharing a face
@@ -5497,10 +5609,6 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
     if absorbed > 0 {
         out.push(format!("{absorbed} short walls lie within the plate they join and were absorbed into it (no sheet of their own)"));
     }
-    let loose = sheets.iter().filter(|s| s.notes.iter().any(|n| n.starts_with("its outline has curved edges"))).count();
-    if loose > 0 {
-        out.push(format!("{loose} sheets have curved outlines: where they meet other sheets they are not extended or trimmed"));
-    }
     for s in sheets.iter().filter(|s| !s.collapsed) {
         for note in s.notes.iter().filter(|n| n.starts_with("filled over")) {
             out.push(format!("the sheet of faces {:?} {note}", s.faces));
@@ -5516,7 +5624,7 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
         }
         // A wall that starts at the sheet's edge and stops inside it ([`surface_bodies`]): the
         // sheet is whole under it, so the two have no edge in common to be sewn along.
-        if !s.curved && (s.notes.iter().any(|n| n == RUNS_UNDER) || matches!(ms::without_slits(&s.corners), Ok(Some(_)))) {
+        if s.body.is_none() && (s.notes.iter().any(|n| n == RUNS_UNDER) || has_slit(s)) {
             out.push(format!(
                 "the sheet of faces {:?} runs on under a wall that starts at its edge and stops inside it: the two lie together there, but are not sewn",
                 s.faces
@@ -5597,10 +5705,16 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
         if !sheet.curved && pts.len() < 3 {
             return Err(bad(format!("the sheet of faces {:?} has fewer than three distinct corners", sheet.faces)));
         }
-        let outer = if sheet.curved { sheet.outline.clone() } else { Loop2::polygon(&pts) };
+        let joined = if sheet.curved { joined_outline(sheet)? } else { None };
+        // A curved outline no joint moved: its holes are where the pair put them.
+        let as_paired = sheet.curved && joined.is_none();
+        let outer = match joined {
+            Some(outline) => outline,
+            None if sheet.curved => sheet.outline.clone(),
+            None => Loop2::polygon(&pts),
+        };
         let region = Region2 { outer, holes: sheet.holes.clone() };
-        // A curved outline is never moved by a joint: its holes stay where the pair put them.
-        let regions = if sheet.curved || sheet.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
+        let regions = if as_paired || sheet.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
         for r in &regions {
             patches.push(patch_region(&plane, r).map_err(|e| bad(format!("sheet of faces {:?}: {e}", sheet.faces)))?);
         }
@@ -7786,10 +7900,7 @@ mod tests {
                         // pairs' sheets, at a corner of a sheet (its own, or one ending on the
                         // line where the walls on it change).
                         assert!(j.pairs.iter().any(|i| standing(*i).any(|s| on_edge(&s.corners, *end))), "{end:?} of {j:?}");
-                        assert!(
-                            built.iter().any(|s| !s.curved && !s.collapsed && s.corners.iter().any(|c| near(*c, *end, 1e-9))),
-                            "{end:?} of {j:?}"
-                        );
+                        assert!(built.iter().any(|s| !s.collapsed && s.corners.iter().any(|c| near(*c, *end, 1e-9))), "{end:?} of {j:?}");
                         // On the line every wall on it meets in.
                         assert!(j.pairs.iter().all(|i| on_plane(*i, *end)), "{end:?} of {j:?}");
                     }
@@ -7820,13 +7931,8 @@ mod tests {
                     let [owner, other] = j.pairs[..] else { panic!("{j:?}") };
                     assert!(says_not_made(owner, other), "{j:?}");
                 }
-                // Not read: two pairs, the lower index first, one with a sheet of curved edges,
-                // which the build leaves as it is.
-                FlatJointKind::Unread(why) => {
-                    let [lo, hi] = j.pairs[..] else { panic!("{j:?}") };
-                    let curved = |i: usize| built.iter().any(|s| s.faces == a.pairs[i].faces && s.curved && s.body.is_none());
-                    assert!(lo < hi && (curved(lo) || curved(hi)) && why.contains("has curved edges"), "{j:?}");
-                }
+                // Only a reading the kernel refused is listed unread: none here.
+                FlatJointKind::Unread(_) => panic!("{j:?}"),
             }
         }
         for s in &built {
@@ -8032,12 +8138,10 @@ mod tests {
     }
 
     #[test]
-    fn a_rib_on_a_floor_with_rounded_corners_is_listed_unread_not_left_out() {
+    fn a_rib_on_a_floor_with_rounded_corners_is_the_tee_it_is_on_a_square_one() {
         // The rib of `a_rib_standing_inside_a_floor_is_a_tee_whose_warning_the_build_still_gives`
-        // on a floor whose four outer corners are rounded (radius 5), far from the rib. The
-        // floor's sheet has curved edges in its outline: the build leaves it as it is, and the
-        // joint lines are read from straight outlines only. The meeting is listed, the two pairs
-        // unread with why, rather than left out.
+        // on a floor whose four outer corners are rounded (radius 5), far from the rib: the same T,
+        // with the same warning on the floor's side.
         let p = |x: f64, y: f64| Vec2::new(x, y);
         let arc = |cx: f64, cy: f64, start: f64| Seg2::Arc { center: p(cx, cy), radius: 5.0, start, sweep: FRAC_PI_2 };
         let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
@@ -8060,7 +8164,9 @@ mod tests {
         let listed = flat_joints_as_built(&part, &a);
         assert_eq!(listed.len(), 1, "{listed:?}");
         let floor = pairs_where(&a, |p| (p.thickness - 4.0).abs() < 1e-9)[0];
-        assert_eq!(listed[0], FlatJoint { pairs: vec![0, 1], kind: FlatJointKind::Unread(curved_why(&[a.pairs[floor].faces])) });
+        assert_eq!(made_between(&listed, [-20.0, 0.0, 2.0], [20.0, 0.0, 2.0]), (WallsMeet::Tee, vec![0, 1]));
+        let FlatJointKind::Made { warning: Some(warning), .. } = &listed[0].kind else { panic!("{listed:?}") };
+        assert!(warning.contains(&format!("on the sheet of faces {:?}", a.pairs[floor].faces)) && warning.contains(NO_EDGE), "{warning}");
     }
 
     /// #24360: a cancel during the freeform pass is the kernel's stop, passed on as the kernel's
@@ -9788,6 +9894,55 @@ mod tests {
         let said = report_chosen(&Analysis::default(), &[], std::slice::from_ref(&sheet));
         let line = format!("the sheet of faces [0, 1]: its edge where face 7 closes the wall was not moved onto that face: {CLOSED_UP}");
         assert!(said.contains(&line), "{said:?}");
+    }
+
+    #[test]
+    fn an_edge_beside_a_rounded_corner_is_left_and_the_others_move() {
+        // A 40 x 20 sheet, its two top corners rounded with radius 5. Its bottom onto y = -2 moves,
+        // and the outline is the rounded one 22 high: 40 x 22 - 2 (25 - 25 pi / 4) = 830 + 12.5 pi.
+        // Its top, between the two rounds, stays, and the note says why.
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let arc = |x: f64, start: f64| Seg2::Arc { center: p(x, 15.0), radius: 5.0, start, sweep: FRAC_PI_2 };
+        let sheet = |segs: Vec<Seg2>| Sheet {
+            body: None,
+            faces: [0, 1],
+            thickness: 1.0,
+            corners: segs.iter().map(|s| [s.start().x, s.start().y, 0.0]).collect(),
+            outline: Loop2 { segs },
+            curved: true,
+            collapsed: false,
+            normal: [0.0, 0.0, 1.0],
+            frame: Plane::XY,
+            holes: vec![],
+            notes: vec![],
+        };
+        let mut plate = sheet(vec![
+            Seg2::Line { a: p(0.0, 0.0), b: p(40.0, 0.0) },
+            Seg2::Line { a: p(40.0, 0.0), b: p(40.0, 15.0) },
+            arc(35.0, 0.0),
+            Seg2::Line { a: p(35.0, 20.0), b: p(5.0, 20.0) },
+            arc(5.0, FRAC_PI_2),
+            Seg2::Line { a: p(0.0, 15.0), b: p(0.0, 0.0) },
+        ]);
+        let before = plate.corners.clone();
+        assert_eq!(joined_outline(&plate).unwrap(), None);
+        let level = |y: f64| Line { point: [0.0, y, 0.0], direction: [1.0, 0.0, 0.0] };
+        assert!(matches!(join_side(&mut plate, &before, 0, (&level(-2.0), Target::Joint), 1e-4, false).unwrap(), Side::Moved));
+        let top = join_side(&mut plate, &before, 3, (&level(25.0), Target::Joint), 1e-4, true).unwrap();
+        assert!(matches!(top, Side::Kept(why) if why == CURVED_BESIDE));
+        let outer = joined_outline(&plate).unwrap().unwrap();
+        assert_eq!((outer.segs[2], outer.segs[4]), (plate.outline.segs[2], plate.outline.segs[4]));
+        let area = Region2 { outer, holes: vec![] }.area();
+        assert!((area - (830.0 + 12.5 * PI)).abs() < 1e-9, "{area}");
+        // A half disc has one straight edge, and its curve is on both sides of it: left as it is.
+        // The edge is found on its own line, the curve on none.
+        let mut half =
+            sheet(vec![Seg2::Line { a: p(-5.0, 0.0), b: p(5.0, 0.0) }, Seg2::Arc { center: p(0.0, 0.0), radius: 5.0, start: 0.0, sweep: PI }]);
+        let before = half.corners.clone();
+        assert_eq!(straight_sides_on(&half, &level(0.0)).unwrap(), vec![0]);
+        assert!(straight_sides_on(&half, &level(5.0)).unwrap().is_empty());
+        let foot = join_side(&mut half, &before, 0, (&level(-2.0), Target::Joint), 1e-4, false).unwrap();
+        assert!(matches!(foot, Side::Kept(why) if why == CURVED_BESIDE));
     }
 
     #[test]
