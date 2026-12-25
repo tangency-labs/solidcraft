@@ -5586,9 +5586,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let Some(hull) = curve.piece_hull_points(&d.xsect_interval) else {
             return Ok(false);
         };
-        let reach = hull
-            .iter()
-            .fold(0.0, |far, (p, r)| max2(far, p.distance(centre) + r));
+        // (each hull point's error is per coordinate: twice it covers the distance's)
+        let reach = hull.iter().fold(0.0, |far, (p, err)| {
+            max2(far, p.distance(centre) * (1.0 + gamma(8)) + 2.0 * err)
+        });
         let mid = eval_point_or_no(k, curve_of(geometry, tgt_curve)?, tgt_domain.mid())?;
         Ok(mid.is_some_and(|m| m.distance(centre) > reach + tol))
     }
