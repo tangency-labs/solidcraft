@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/loft-round-walls-fair-0.70.0.sc | SolidCraft contributors | Original design saved with the SolidCraft 0.70.0 release: a loft between two equal circles and one between a small and a larger circle, each with a Fair on its wall; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

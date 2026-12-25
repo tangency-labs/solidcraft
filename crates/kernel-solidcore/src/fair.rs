@@ -785,11 +785,10 @@ pub fn fair_surface(surface: &NurbsSurface, opts: &FairOptions) -> Result<(Nurbs
 ///
 /// Every picked face keeps the very loops, edges and vertices it had and the way it pointed: only
 /// its surface changes in the body's record, so the body is as closed (or as open) as it was,
-/// holes and all, and SMLib builds it from that record. A face that is not a B-spline (a plane,
-/// cylinder, cone, sphere, torus or revolution) has no control points to fair and is refused by
-/// name; a mesh body has no faces to fair at all. A face whose held layers are its whole net (see
-/// [`held_face`]) has no interior control vertex to move and is left exactly as it is, its energy
-/// reported unchanged.
+/// holes and all, and SMLib builds it from that record. A plane, sphere, torus or revolution has no
+/// control points to fair and is refused by name; a mesh body has no faces to fair at all. A face
+/// with nothing to move (see [`held_face`]: a net held whole, a cylinder, a cone) is left exactly
+/// as it is, its energy reported unchanged.
 ///
 /// The report is over the picked faces together: the energies summed, the largest movement of any
 /// control point, and the energy trace as the sum at each step (a face that stops early keeps its
@@ -835,7 +834,7 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
             b::Surface::RationalSpline { .. } => fair_nurbs_surface(&face.surface, &opts)?,
             _ => {
                 return Err(KernelError::Invalid(format!(
-                    "face {i} is not a B-spline face: a plane, cylinder, cone, sphere, torus or revolution has no control points to fair"
+                    "face {i} is not a B-spline face: a plane, sphere, torus or revolution has no control points to fair"
                 )));
             }
         };
@@ -873,16 +872,26 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
     Ok((result.with_history(history, &[body])?, report))
 }
 
-/// The report for a B-spline face whose every control point `opts` holds, which the run leaves
-/// exactly as it is: a direction of no more control points than the held layers (a single-span
-/// cubic with its edges kept, an extruded curve's two rows) holds the whole net, since every row
-/// is a boundary row or one next to it. `None` when some control point is free to move, and for a
-/// face that is not a B-spline.
+/// The report for a face the run leaves exactly as it is, having nothing to move.
+///
+/// A B-spline face is one when `opts` holds its every control point: a direction of no more control
+/// points than the held layers (a single-span cubic with its edges kept, an extruded curve's two
+/// rows) holds the whole net, since every row is a boundary row or one next to it.
+///
+/// A cylinder or cone always is: it is straight between its two end curves, so as a net it has two
+/// rows, both on the boundary. A loft's round wall was recorded as that net before it was
+/// recorded as the cylinder or cone it is, and a design may hold a Fair on it. It has no net to take
+/// an energy from: the report says zero before and after.
+///
+/// `None` when some control point is free to move, and for any other face.
 fn held_face(surface: &b::Surface, opts: &FairOptions) -> Result<Option<FairReport>> {
     let (u_knots, v_knots, ctrl) = match surface {
         b::Surface::Spline { u_knots, v_knots, points } => (u_knots, v_knots, record_net(points)?),
         b::Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
             (u_knots, v_knots, positions(&record_net(homogeneous)?.map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }))?)
+        }
+        b::Surface::Cylinder { .. } | b::Surface::Cone { .. } => {
+            return Ok(Some(FairReport { energy_before: 0.0, energy_after: 0.0, steps: 0, movement: 0.0, energy_trace: Vec::new() }));
         }
         _ => return Ok(None),
     };
@@ -1518,6 +1527,15 @@ mod tests {
         let refused = fair_faces(&cube, &[0], &FairOptions::new(1.0, 1, false, 1.0).unwrap()).unwrap_err();
         eprintln!("cube face: {refused}");
         assert!(refused.to_string().contains("not a B-spline face"), "{refused}");
+        // A cylinder is straight between its end circles: nothing moves, and the body is the same.
+        let rod = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+        let wall = (0..rod.face_count()).find(|&i| matches!(face_surface(&rod, i), b::Surface::Cylinder { .. })).unwrap();
+        for keep_edges in [false, true] {
+            let (same, report) = fair_faces(&rod, &[wall], &FairOptions::new(1.0, 3, keep_edges, 1.0).unwrap()).unwrap();
+            assert_eq!((report.steps, report.movement), (0, 0.0));
+            assert_eq!(edge_records(&same), edge_records(&rod));
+            assert!(matches!(face_surface(&same, wall), b::Surface::Cylinder { .. }));
+        }
         assert!(fair_faces(&body, &[7], &FairOptions::new(1.0, 1, false, 1.0).unwrap()).is_err(), "no such face");
         assert!(fair_faces(&body, &[], &FairOptions::new(1.0, 1, false, 1.0).unwrap()).is_err(), "no face picked");
     }

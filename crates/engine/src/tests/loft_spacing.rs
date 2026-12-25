@@ -489,3 +489,24 @@ fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
 }
+
+/// #38008: `loft-round-walls-fair-0.70.0.sc`, saved by the 0.70.0 release, holds two lofts between
+/// circles about their own axis, `H` = 30 mm up: `Tube` of radius 20 and 20, and `Cone` of 17 and
+/// 26. Each has a Fair on its wall, the tube's with the edges not kept. The walls were splines of
+/// two rows then, which Fair left as they were, and are a cylinder and a cone now: Fair still
+/// leaves them, at `H` as saved and 5 more. The volume is `pi H (400 + (17² + 17·26 + 26²) / 3)`.
+#[test]
+fn a_fair_on_a_lofted_round_wall_saved_by_0_70_0_still_leaves_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-round-walls-fair-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let want = |h: f64| PI * h * (400.0 + 1407.0 / 3.0);
+    assert!(rel(volume(&mut s), want(30.0)) < 1e-9, "as saved: {}", volume(&mut s));
+    s.settle_recheck(true);
+    for h in [35.0, 30.0] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+        let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(refused.is_empty(), "H {h}: {refused:?}");
+        assert!(rel(volume(&mut s), want(h)) < 1e-9, "H {h}: {}", volume(&mut s));
+    }
+}
