@@ -9862,9 +9862,6 @@ mod tests {
         assert_eq!(app.preferences.ui_font, "");
     }
 
-    /// The web app's open tabs share their settings (#8644): a running tab loads what another
-    /// tab wrote over settings of its own. Everything it had changed is replaced, a pin or a
-    /// shortcut the other tab doesn't have included, so both tabs then save the same settings.
     /// Unknown keys from a newer version survive `SolveApp::load_prefs` and save, and concurrent
     /// web saves merge personal libraries entry-by-entry (#33554).
     #[test]
@@ -9920,6 +9917,9 @@ mod tests {
         assert_eq!(dropped, 3);
     }
 
+    /// The web app's open tabs share their settings (#8644): a running tab loads what another
+    /// tab wrote over settings of its own. Everything it had changed is replaced, a pin or a
+    /// shortcut the other tab doesn't have included, so both tabs then save the same settings.
     #[test]
     fn settings_loaded_over_changed_ones_replace_them_all() {
         let new_app = || crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());

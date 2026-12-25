@@ -363,6 +363,15 @@ impl PrefsWriter {
         self.trailing = true;
         self.force_retry = false;
     }
+
+    /// Update the baseline after a merge save. When the merged settings were not reloaded (for
+    /// example because Preferences is open), keep `ours` as the baseline so the next frame does
+    /// not treat entries from another tab as deleted here (#33554).
+    fn record_after_merge(&mut self, ours: String, merged: String, wrote: bool, reloaded: bool) {
+        self.written = Some(if reloaded { merged } else { ours });
+        self.trailing = wrote;
+        self.force_retry = false;
+    }
 }
 
 /// The settings another tab wrote, from a `storage` event (the browser sends one to every other
@@ -722,16 +731,18 @@ mod web {
         }
 
         /// Load `prefs` into `self.app`, preserving an active session-only language fallback and
-        /// leaving an open Preferences dialog's unapplied draft untouched (#33554).
-        fn reload_merged_prefs(&mut self, prefs: &str) {
+        /// leaving an open Preferences dialog's unapplied draft untouched (#33554). Returns
+        /// `false` when the reload was skipped because Preferences is open.
+        fn reload_merged_prefs(&mut self, prefs: &str) -> bool {
             if solidcraft_ui_egui::prefs::dialog_open(&self.app) {
-                return;
+                return false;
             }
             let live = self.font.has_language_fallback().then(|| self.app.preferences.language.clone());
             self.app.load_prefs(prefs);
             if let Some(live) = live {
                 self.app.preferences.language = live;
             }
+            true
         }
 
         fn warn_dropped_libraries(&mut self, dropped: usize) {
@@ -771,12 +782,10 @@ mod web {
                     self.prefs_writer.refused();
                     return;
                 }
+                self.warn_dropped_libraries(dropped);
             }
-            self.prefs_writer.loaded(merged.clone());
-            self.warn_dropped_libraries(dropped);
-            if changed_by_other {
-                self.reload_merged_prefs(&merged);
-            }
+            let reloaded = !changed_by_other || self.reload_merged_prefs(&merged);
+            self.prefs_writer.record_after_merge(prefs, merged, need_write, reloaded);
         }
 
         /// Settings another tab wrote replace this tab's, so this tab's own saves keep them
@@ -1810,17 +1819,18 @@ mod web {
             let Some(prefs) = self.persisted_prefs(|| Ok(stored_now.clone())) else { return };
             let (merged, dropped) =
                 solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
-            let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &merged));
-            if !matches!(stored, Some(Ok(()))) {
-                log::warn!("settings: the browser's storage did not take them; they are saved again later");
-                self.prefs_writer.refused();
-                return;
+            let need_write = stored_now.as_deref() != Some(merged.as_str());
+            if need_write {
+                let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &merged));
+                if !matches!(stored, Some(Ok(()))) {
+                    log::warn!("settings: the browser's storage did not take them; they are saved again later");
+                    self.prefs_writer.refused();
+                    return;
+                }
+                self.warn_dropped_libraries(dropped);
             }
-            self.prefs_writer.loaded(merged.clone());
-            self.warn_dropped_libraries(dropped);
-            if merged != prefs {
-                self.reload_merged_prefs(&merged);
-            }
+            let reloaded = merged == prefs || self.reload_merged_prefs(&merged);
+            self.prefs_writer.record_after_merge(prefs, merged, need_write, reloaded);
             #[cfg(feature = "usage-stats")]
             storage.set_string(&crate::channel::key(solidcraft_ui_egui::usage_stats::STORAGE_KEY), self.app.usage_stats_for_storage());
         }
@@ -2550,6 +2560,35 @@ mod tests {
         assert_eq!(settings_written(key, Some(key), None), None, "removed settings leave this tab's");
         assert_eq!(settings_written(key, None, None), None, "clearing all storage leaves this tab's settings");
         assert_eq!(settings_written(key, Some("rc:solidcraft.prefs"), Some("{}".into())), None, "another channel's settings are not loaded");
+    }
+
+    /// With Preferences open in tab B, another tab's new preset `A` must stay in storage on
+    /// subsequent frames instead of looking like a deletion from tab B (#33554).
+    #[test]
+    fn open_preferences_does_not_delete_another_tabs_preset_across_frames() {
+        let without_a = serde_json::json!({"preferences": {"hole_presets": []}}).to_string();
+        let with_a = serde_json::json!({"preferences": {"hole_presets": [{"name": "A"}]}}).to_string();
+        let mut writer = PrefsWriter::default();
+        writer.loaded(without_a.clone());
+        let mut stored = with_a.clone();
+        // Two frames while Preferences is open (`reloaded = false`).
+        for _ in 0..2 {
+            let (merged, dropped) = solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(writer.written.as_deref(), &without_a, Some(&stored));
+            assert_eq!(dropped, 0);
+            let need_write = stored != merged;
+            if need_write {
+                stored = merged.clone();
+            }
+            let reloaded = merged == without_a;
+            writer.record_after_merge(without_a.clone(), merged, need_write, reloaded);
+            assert_eq!(stored, with_a, "preset A stays in storage while Preferences is open");
+            assert_eq!(writer.written.as_deref(), Some(without_a.as_str()));
+        }
+        // Once Preferences closes, the merge reloads `A` and advances the baseline to match.
+        let (merged, _) = solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(writer.written.as_deref(), &without_a, Some(&stored));
+        assert_eq!(merged, with_a);
+        writer.record_after_merge(without_a, merged.clone(), stored != merged, true);
+        assert_eq!(writer.written.as_deref(), Some(with_a.as_str()));
     }
 
     /// Each font a drawing's text can ask for on the web is one index.html copies, from an asset

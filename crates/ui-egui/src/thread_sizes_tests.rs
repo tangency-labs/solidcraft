@@ -58,9 +58,6 @@ fn saving_renaming_and_overwriting_keep_the_library_readable() {
     assert_eq!(back.recall("Printed 90"), Ok("Custom 8x1.5x90"));
 }
 
-/// The rows of a parametric custom thread are saved as the numbers they come to now, so the size
-/// is the same thread in a design without that parameter; a row that is no length (a parameter
-/// the design lacks) gives nothing to save.
 #[test]
 fn pending_rename_refuses_a_size_replaced_under_the_same_name() {
     let mut library = Library::default();
@@ -73,6 +70,9 @@ fn pending_rename_refuses_a_size_replaced_under_the_same_name() {
     assert_eq!(library.recall("Renamed"), Err(MISSING));
 }
 
+/// The rows of a parametric custom thread are saved as the numbers they come to now, so the size
+/// is the same thread in a design without that parameter; a row that is no length (a parameter
+/// the design lacks) gives nothing to save.
 #[test]
 fn rows_with_a_parameter_are_saved_as_their_numbers() {
     let mut doc = Document::default();
