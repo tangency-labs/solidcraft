@@ -2482,3 +2482,37 @@ fn a_g2_round_wider_than_the_chamfers_of_two_notches_builds() {
         assert!((chain - picks).abs() < 3e-3, "{radius}: {chain}, without the chain {picks}");
     }
 }
+
+/// #38216: a round wider than the chamfer of a notch, on a spline side. Released versions build it,
+/// and the first fix for the two notches above refused it, as it read the angle between round and
+/// side on the whole spline surface. The volume is the one the 0.71.0 release builds.
+#[test]
+fn a_round_wider_than_a_notchs_chamfer_on_a_spline_side_builds() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let points = [
+            [12.6259, 6.9078],
+            [3.6906, 14.6041],
+            [-7.258, 12.4832],
+            [-12.0064, 4.1692],
+            [-10.6503, -7.2201],
+            [-4.1401, -14.3346],
+            [6.2512, -12.0032],
+            [11.8559, -3.4105],
+        ];
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 23.676, "operation": "new", "body_name": "Block"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [11.8559, -3.4105, -1], "axis": [0, 0, 1], "radius": 1.746, "height": 25.676, "operation": "cut", "targets": ["Block"]}),
+        );
+        run(&mut s, "solid.chamfer", json!({"edges": [[10.177945502737284, -2.9278151078438164, 23.676]], "distance": 0.433}));
+        run(&mut s, "solid.fillet", json!({"radius": 0.6216, "edges": [[12.6259, 6.9078, 23.676]], "tangent_chain": false}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let v = volume(&mut s);
+        assert!((v - 13_968.616_885).abs() < 1e-4, "{v}");
+    });
+}
