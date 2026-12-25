@@ -43,10 +43,11 @@ pub struct Draft {
     pub color_before: Option<NoteColor>,
 }
 
-/// A callout's fill: `surface`, coloured when the note has a colour, with the text still readable.
-pub(crate) fn fill(color: Option<NoteColor>, surface: egui::Color32) -> egui::Color32 {
-    let Some([r, g, b]) = color.map(NoteColor::hue) else { return surface };
-    solidcraft_theme::tinted(surface, egui::Color32::from_rgb(r, g, b), Tokens::get().text)
+/// The fill and the text colour of a note with a colour, in its callout and in the box its text is
+/// typed in; `None` for a note without one, which keeps the theme's own.
+pub(crate) fn look(color: Option<NoteColor>, t: &Tokens) -> Option<(egui::Color32, egui::Color32)> {
+    let [r, g, b] = color?.hue();
+    Some(solidcraft_theme::tinted(t.panel, egui::Color32::from_rgb(r, g, b)))
 }
 
 /// The notes in the view between frames: the callout selected (in the design open when it was
@@ -329,8 +330,8 @@ fn editor(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: 
     let Kind::Note(k) = &d.kind else { return };
     let Some(at) = anchor(app, k, &d.inputs).and_then(|at| proj.on_screen_at(at)) else { return };
     let mut text = k.text.clone();
-    let color = k.color;
     let t = Tokens::get();
+    let look = look(k.color, &t);
     let ctx = ui.ctx().clone();
     let area = egui::Id::unique("sc_note_editor");
     let field = egui::Id::unique("sc_note_text");
@@ -345,10 +346,10 @@ fn editor(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: 
     // A long note scrolls inside the box rather than running off the view.
     let max_height = app.viewport.rect.map_or(240.0, |r| r.height() * 0.4);
     Container::new(&ctx, Surface::Canvas).area(area).fixed_pos(pos).order(egui::Order::Background).show(&ctx, |ui| {
-        let frame = Container::popup_frame(ui.style()).fill(fill(color, t.dialog_body)).inner_margin(t.space_4);
+        let frame = Container::popup_frame(ui.style()).fill(look.map_or(t.dialog_body, |(fill, _)| fill)).inner_margin(t.space_4);
         Container::show_backing(ui, frame, |ui| {
             let (response, pressed) =
-                crate::ui_kit::note_field(ui, field, &mut text, "ui.note_text_hint", crate::viewport::NOTE_WRAP_WIDTH, max_height);
+                crate::ui_kit::note_field(ui, field, &mut text, "ui.note_text_hint", look, crate::viewport::NOTE_WRAP_WIDTH, max_height);
             if !response.has_focus() && ui.memory(|m| m.focused().is_none()) {
                 response.request_focus();
             }

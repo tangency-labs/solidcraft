@@ -3603,8 +3603,7 @@ fn add_note_pins_the_typed_text_where_the_face_was_clicked() {
 }
 
 /// #40210: a note takes the color chosen while it is added or edited; its callout is filled with
-/// it and its text stays readable, in the light and the dark theme. A note without one is
-/// filled as before.
+/// it and its text stays readable, in every built-in theme. A note without one looks as before.
 #[test]
 fn a_notes_callout_has_the_color_chosen_for_it() {
     use solidcraft_engine::doc::notes::NoteColor;
@@ -3619,13 +3618,13 @@ fn a_notes_callout_has_the_color_chosen_for_it() {
     h.settle();
     assert_eq!(h.app.session.doc.notes[0].color, Some(NoteColor::Yellow));
     let id = h.app.session.doc.notes[0].id;
-    let fill = |h: &Harness| {
+    let look = |h: &Harness| {
         let proj = display_proj(&h.app);
         let mut out = Vec::new();
         draw(&h.ctx, |ui| out = note_callouts(&h.app, ui.painter(), &proj));
-        out[0].fill
+        (out[0].fill, out[0].ink)
     };
-    assert_ne!(fill(&h), Tokens::get().panel);
+    assert_eq!(Some(look(&h)), crate::model_notes::look(Some(NoteColor::Yellow), &Tokens::get()));
 
     crate::model_notes::edit(&mut h.app, id);
     h.settle();
@@ -3635,21 +3634,28 @@ fn a_notes_callout_has_the_color_chosen_for_it() {
     h.settle();
     assert_eq!(h.app.session.doc.notes[0].color, None);
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
-    assert_eq!(fill(&h), Tokens::get().panel, "without a color it looks as it always did");
+    assert_eq!(look(&h), (Tokens::get().panel, Tokens::get().text), "without a color it looks as it always did");
 
-    // A translucent panel, as Onyx has, lets the view through: the text reads over black and white.
-    let clear = |t: Tokens| Tokens { panel: Color32::from_rgba_unmultiplied(t.panel.r(), t.panel.g(), t.panel.b(), 204), ..t };
-    for t in [Tokens::light(), Tokens::dark(), clear(Tokens::light()), clear(Tokens::dark())] {
-        let mut fills = vec![t.panel];
+    let mut themes = vec![("light", Tokens::light()), ("dark", Tokens::dark())];
+    themes.extend(crate::theme_files::builtin().iter().map(|theme| (theme.id.as_str(), crate::theme_files::resolve(theme))));
+    assert!(themes.len() > 4, "the built-in themes are installed");
+    // The largest difference of any channel, the panel seen without what shows through it.
+    let apart = |a: Color32, b: Color32| {
+        let (a, b) = (a.to_srgba_unmultiplied(), b.to_srgba_unmultiplied());
+        (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+    };
+    for (name, t) in themes {
+        let mut fills = Vec::new();
         for color in NoteColor::ALL {
-            let [r, g, b] = color.hue();
-            let fill = solidcraft_theme::tinted(t.panel, Color32::from_rgb(r, g, b), t.text);
-            for behind in [Color32::BLACK, Color32::WHITE] {
-                let seen = solidcraft_theme::composite(fill, behind);
-                assert!(solidcraft_theme::contrast_ratio(t.text, seen) >= 4.5, "{color:?} over {behind:?}");
+            let (fill, ink) = crate::model_notes::look(Some(color), &t).unwrap();
+            assert_eq!(fill.a(), 255, "{name}, {color:?}: what lies behind doesn't show through");
+            let contrast = solidcraft_theme::contrast_ratio(ink, fill);
+            assert!(contrast >= 4.5, "{name}, {color:?}: {contrast}");
+            assert!(apart(fill, t.panel) >= 30, "{name}, {color:?}: {fill:?} on the panel {:?}", t.panel);
+            for (other, seen) in &fills {
+                assert!(apart(fill, *seen) >= 15, "{name}: {color:?} looks like {other:?}");
             }
-            assert!(!fills.contains(&fill), "{color:?} looks like another one");
-            fills.push(fill);
+            fills.push((color, fill));
         }
     }
 }
