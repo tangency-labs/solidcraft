@@ -2514,4 +2514,134 @@ mod tests {
             gap(next)
         );
     }
+
+    /// The faces of a box, a cylinder and cones that widen and narrow leave every edge the way
+    /// the full reading finds, with the faces' own sides.
+    #[test]
+    fn faces_leave_an_edge_by_formula_as_they_are_read() {
+        use crate::primitive::api_primitives::{create_box, create_cone, create_cylinder};
+        use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+        let mut k = Kernel::default();
+        let at = Point3::new(3.0, -2.0, 7.0);
+        let bodies = [
+            create_box(&mut k, at, 3.0, 4.0, 10.0).unwrap(),
+            create_cylinder(&mut k, at, 5.0, 10.0).unwrap(),
+            create_cone(&mut k, at, 5.0, 2.0, 4.0).unwrap(),
+            create_cone(&mut k, at, 2.0, 5.0, 4.0).unwrap(),
+        ];
+        for (n, mut b) in bodies.into_iter().enumerate() {
+            for e in b.edge_list().to_vec() {
+                let (point, leaving) = faces_leaving_by_formula(&k, &b, e).unwrap().unwrap();
+                let middle = b.edge(e).unwrap().interval.evaluate(0.5);
+                assert_eq!(leaving.len(), b.edge(e).unwrap().edgeuses.len());
+                for l in leaving {
+                    let read = evaluate_binormal(
+                        &k,
+                        &mut b,
+                        l.edgeuse,
+                        middle,
+                        true,
+                        &BinormalOptions::default(),
+                    )
+                    .unwrap();
+                    assert!(read.point.distance(point) < 1e-9, "body {n}: {read:?}");
+                    assert!(
+                        read.binormal.distance(l.binormal) < 1e-6,
+                        "body {n}: {:?} read, {:?} by formula",
+                        read.binormal,
+                        l.binormal
+                    );
+                }
+            }
+        }
+    }
+
+    /// A box turned about one of its edges, which lies on a box's edge or on a cylinder's seam:
+    /// the sector each of its faces lies in, and those of the other body's faces in it, are the
+    /// ones [`crate::topology::edge::find_radial_sector_at_edge`] reads, and undecided where
+    /// it leaves them so.
+    #[test]
+    fn a_sector_by_formula_is_the_one_read_at_the_edge() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::topology::edge::find_radial_sector_at_edge;
+        let on_line = |k: &Kernel, b: &Brep, p: Point3| {
+            b.edge_list()
+                .iter()
+                .copied()
+                .find(|&e| {
+                    let edge = b.edge(e).unwrap();
+                    let curve = edge.curve.as_ref().unwrap();
+                    let middle = curve
+                        .evaluate_point(k, edge.interval.evaluate(0.5))
+                        .unwrap();
+                    middle.distance(p) < 1e-9
+                })
+                .expect("an edge with its middle there")
+        };
+        let mut k = Kernel::default();
+        let (mut decided, mut open) = (0, 0);
+        for (x, round) in [(0.0, false), (5.0, true)] {
+            for step in 0..72 {
+                let angle = (5.0 * f64::from(step) + 1.0).to_radians();
+                let mut a = if round {
+                    create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap()
+                } else {
+                    create_box(&mut k, Point3::ZERO, 3.0, 4.0, 10.0).unwrap()
+                };
+                let mut b = create_box(&mut k, Point3::ZERO, 3.0, 4.0, 10.0).unwrap();
+                let (sin, cos) = (det::sin(angle), det::cos(angle));
+                let place = Axis2Placement::new(
+                    Point3::new(x, 0.0, 0.0),
+                    Vec3::new(cos, sin, 0.0),
+                    Vec3::new(-sin, cos, 0.0),
+                );
+                crate::topology::brep::p5::transform(&mut k, &mut b, &place, None, false).unwrap();
+                let middle = Point3::new(x, 0.0, 5.0);
+                let (ea, eb) = (on_line(&k, &a, middle), on_line(&k, &b, middle));
+                let (_, la) = faces_leaving_by_formula(&k, &a, ea).unwrap().unwrap();
+                let (_, lb) = faces_leaving_by_formula(&k, &b, eb).unwrap().unwrap();
+                for l in &lb {
+                    let read = find_radial_sector_at_edge(
+                        &k,
+                        &mut a,
+                        ea,
+                        Some(&mut b),
+                        l.edgeuse,
+                        OrientType::Same,
+                    )
+                    .unwrap();
+                    let formula = radial_sector_by_formula(&a, ea, &la, l).unwrap();
+                    assert_eq!(formula, read, "x {x}, step {step}, box in the body");
+                    if read.is_some() {
+                        decided += 1
+                    } else {
+                        open += 1
+                    }
+                }
+                for l in &la {
+                    let read = find_radial_sector_at_edge(
+                        &k,
+                        &mut b,
+                        eb,
+                        Some(&mut a),
+                        l.edgeuse,
+                        OrientType::Same,
+                    )
+                    .unwrap();
+                    let formula = radial_sector_by_formula(&b, eb, &lb, l).unwrap();
+                    assert_eq!(formula, read, "x {x}, step {step}, body in the box");
+                    if read.is_some() {
+                        decided += 1
+                    } else {
+                        open += 1
+                    }
+                }
+            }
+        }
+        assert!(
+            decided > 300 && open > 50,
+            "{decided} decided, {open} left open"
+        );
+    }
 }
