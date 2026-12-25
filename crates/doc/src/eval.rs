@@ -18557,13 +18557,12 @@ fn both_shell_refusal(b: &ModelBody, open: &[Vec3], walls: &[Vec3], half: f64, e
             if kernel::offset_faces(&b.body, walls, -less).is_err() {
                 return kernel::failure::with_code(error, code);
             }
-            let mm = |v: f64| (v * 1e4).round() / 1e4;
             let said = format!(
                 "direction Both puts half the thickness inside the body: its faces do not move in by {} mm there, but they do by {} mm; \
                  enter less than {} mm",
-                mm(half),
-                mm(less),
-                mm(2.0 * half)
+                show_mm(half),
+                show_mm(less),
+                show_mm(2.0 * half)
             );
             return kernel::failure::with_code(kernel::KernelError::Invalid(said), code);
         }
