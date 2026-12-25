@@ -631,6 +631,12 @@ impl Chain {
             }
             gradient = step.gradient(gradient);
         }
+        // Past the largest number the outward rounding has no number for the near end.
+        let value = if value.lo.is_nan() || value.hi.is_nan() {
+            Ivl::whole()
+        } else {
+            value
+        };
         Reading { value, by_input }
     }
 
@@ -897,6 +903,26 @@ mod tests {
         let far = [Ivl::from(1e300), Ivl::from(100.0)];
         let verdict = arm.verdict(along, &far, Ivl::new(-50.0, 50.0), Search::default());
         assert!(matches!(verdict, Ok(Verdict::Undecided(_))), "{verdict:?}");
+    }
+
+    /// The point (1.1, 1.1, 1.1) 1e308 lies 1.1 sqrt 3 = 1.9 times 1e308 along the diagonal, past the
+    /// largest number, 1.8e308: no bound is proved, and none is NaN.
+    #[test]
+    fn a_result_past_the_largest_number_has_no_bounds() {
+        let far = Rigid3 {
+            shift: Vec3::new(1.1e308, 1.1e308, 1.1e308),
+            ..Rigid3::IDENTITY
+        };
+        let chain = chain(&[Link::Fixed(far)], 0);
+        for way in [1.0, -1.0] {
+            let diagonal = UnitVec3::new(Vec3::new(way, way, way)).expect("unit");
+            let along = Measure::Along(diagonal);
+            let range = chain.range(along, &[], Search::default()).expect("range");
+            assert_eq!(range.proved(), Ivl::whole());
+            assert_eq!(chain.effects(along, &[]), Err(ChainError::NotFinite));
+            let verdict = chain.verdict(along, &[], Ivl::new(-1.0, 1.0), Search::default());
+            assert!(matches!(verdict, Ok(Verdict::Undecided(_))), "{verdict:?}");
+        }
     }
 
     /// A straight stack: 10 ± 0.1 and 20 ± 0.2 less 5 ± 0.05 is 25 ± 0.35.
