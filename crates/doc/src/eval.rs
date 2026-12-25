@@ -6718,6 +6718,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         split_names,
         profile_frame,
         plate_face_history,
+        sheet_walls,
         closed_surface_models,
         kind,
     } = a;
@@ -6759,6 +6760,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
+        && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
         && file == file_b
         && components == components_b
@@ -31210,6 +31212,33 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             }
             (hit, ..) => hit,
         };
+        // A Midsurface's sheets are numbered, and an edit can change their order: the walls a sheet
+        // is halfway between still tell which was picked (#39192).
+        let walls = crate::name_lookup::numbered_face_feature(n).and_then(|id| {
+            let maker = doc.feature(id).filter(|m| matches!(m.kind, FeatureKind::SurfaceMidsurface { .. }))?;
+            let now = state.named_faces.get(&id)?;
+            let made_with = maker.kind.face_points();
+            if let Some(kept) = f.sheet_walls.iter().find(|w| w.face == *n && w.at == *p)
+                && let Some((hit, doubtful)) =
+                    crate::name_lookup::midsurface_sheet_between(input, body, n, from, &kept.walls, (&made_with, &maker.face_names), now)
+            {
+                return Some(((hit, doubtful || kept.unsure), maker));
+            }
+            let found = crate::name_lookup::midsurface_sheet_by_walls(input, body, n, from, (&made_with, &maker.face_names), now)?;
+            Some((found, maker))
+        });
+        let hit = match walls {
+            Some(((found, doubtful), maker)) => {
+                if doubtful {
+                    notes.push(crate::name_lookup::doubtful_sheet(&maker.name, n));
+                }
+                Some(found)
+            }
+            None => {
+                notes.extend(hit.as_ref().and_then(|hit| crate::name_lookup::moved_sheet_note(input, n, from, hit)));
+                hit
+            }
+        };
         match hit {
             // A vertex or an edge point saved with the name of a wall along the extrusion, before
             // such points named none (#12968), stays where it is: the name would move it into the
@@ -37765,7 +37794,12 @@ fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>
 /// A build without `mesh-convert` (the kernel stub build) has no Standard method; Reconstruct
 /// stays.
 #[cfg(not(feature = "mesh-convert"))]
-fn reconstruct_mesh(_: &[Vec3], _: &[[u32; 3]], _: f64) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, bool)> {
+fn reconstruct_mesh(
+    _: &[Vec3],
+    _: &[[u32; 3]],
+    _: f64,
+    _: solidcraft_feature_mesh_fit::ops::mesh::Overlaps,
+) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, bool)> {
     Err(DocError::Invalid("Convert Mesh's Standard method is not available in this build; the Reconstruct method is".into()))
 }
 
@@ -37774,8 +37808,9 @@ fn reconstruct_mesh(
     positions: &[Vec3],
     triangles: &[[u32; 3]],
     tolerance: f64,
+    overlaps: solidcraft_feature_mesh_fit::ops::mesh::Overlaps,
 ) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, bool)> {
-    let result = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_mesh(positions, triangles, tolerance)
+    let result = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_mesh(positions, triangles, tolerance, overlaps)
         .map_err(|error| DocError::Invalid(error.to_string()))?;
     Ok((converted_body(result.body)?, result.kind, result.overlapping))
 }
@@ -37791,9 +37826,11 @@ fn reconstruct_repaired_mesh<'a>(
     repaired: MeshRef<'a>,
     given: MeshRef<'a>,
     tolerance: f64,
+    overlaps: solidcraft_feature_mesh_fit::ops::mesh::Overlaps,
 ) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, MeshRef<'a>, bool)> {
     use solidcraft_feature_mesh_fit::ops::mesh::{ConvertedMesh, reconstruct_repaired_mesh};
-    let (result, converted) = reconstruct_repaired_mesh(repaired, given, tolerance).map_err(|error| DocError::Invalid(error.to_string()))?;
+    let (result, converted) =
+        reconstruct_repaired_mesh(repaired, given, tolerance, overlaps).map_err(|error| DocError::Invalid(error.to_string()))?;
     let source = match converted {
         ConvertedMesh::Repaired => repaired,
         ConvertedMesh::Given => given,
@@ -37807,8 +37844,9 @@ fn reconstruct_repaired_mesh<'a>(
     repaired: MeshRef<'a>,
     _: MeshRef<'a>,
     tolerance: f64,
+    overlaps: solidcraft_feature_mesh_fit::ops::mesh::Overlaps,
 ) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, MeshRef<'a>, bool)> {
-    reconstruct_mesh(repaired.0, repaired.1, tolerance).map(|(body, kind, overlapping)| (body, kind, repaired, overlapping))
+    reconstruct_mesh(repaired.0, repaired.1, tolerance, overlaps).map(|(body, kind, overlapping)| (body, kind, repaired, overlapping))
 }
 
 /// The body of the record Convert Mesh built: checked as the kernel checks a record it built,
@@ -37846,6 +37884,9 @@ pub fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&
 
 /// What Convert Mesh says when parts of its mesh may still run through each other in the body.
 pub const PARTS_MAY_OVERLAP: &str = "Parts of the mesh may still overlap and couldn't be united, so the body's volume may be too high.";
+
+/// What Convert Mesh says of a design from before it united such parts, which keeps its body.
+pub const PARTS_KEPT_APART: &str = "Parts of the mesh may overlap, so the body's volume may be too high. The body is kept as an older version made it; a new Convert Mesh tries to unite the parts.";
 
 /// The warning of a fillet that could not keep the edges past its faces and rolled past them
 /// instead (#30466).
@@ -40812,7 +40853,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance, method, repair } => {
+        FeatureKind::MeshConvert { body, tolerance, method, repair, parts_apart } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -40854,14 +40895,16 @@ fn eval_feature_kind(
             };
             let converted = match method {
                 crate::MeshConvertMethod::Standard => {
+                    use solidcraft_feature_mesh_fit::ops::mesh::Overlaps;
+                    let overlaps = if *parts_apart { Overlaps::Keep } else { Overlaps::Unite };
                     let (converted, kind, (positions, triangles), overlapping) = if *repair {
-                        reconstruct_repaired_mesh((positions, triangles), given, tolerance)?
+                        reconstruct_repaired_mesh((positions, triangles), given, tolerance, overlaps)?
                     } else {
-                        let (converted, kind, overlapping) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
+                        let (converted, kind, overlapping) = reconstruct_mesh(positions, triangles, tolerance, overlaps).map_err(open_hint)?;
                         (converted, kind, given, overlapping)
                     };
                     if overlapping {
-                        *warning = Some(PARTS_MAY_OVERLAP.into());
+                        *warning = Some(if *parts_apart { PARTS_KEPT_APART } else { PARTS_MAY_OVERLAP }.into());
                     }
                     let converted = converted.with_color(source.body.color());
                     crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
@@ -42090,6 +42133,53 @@ fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> 
         crate::naming::face_names_at(st, std::slice::from_ref(&p))
     };
     names.into_iter().next().unwrap_or_default()
+}
+
+/// The walls of each sheet of a Midsurface that `kind`'s face points pick ([`Feature::sheet_walls`]),
+/// by the faces' `names` ([`face_point_names`]), as the model `st` before the feature has them. The
+/// feature is of component `comp`.
+pub fn sheet_walls(doc: &Document, st: &ModelState, kind: &FeatureKind, names: &[String], comp: u64) -> Vec<crate::SheetWalls> {
+    each_sheet_pick(doc, st, kind, names, comp, |input, body, name, _, maker, now| {
+        crate::name_lookup::midsurface_walls_of(input, body, name, (&maker.face_names, now)).map(|walls| (walls, false))
+    })
+}
+
+/// The walls of the sheets that `f` picks without saying their walls ([`Feature::sheet_walls`]): a
+/// design saved before that. They are those of the sheets in use, in the model `st` before `f`.
+pub fn sheet_walls_in_use(doc: &Document, st: &ModelState, f: &Feature) -> Vec<crate::SheetWalls> {
+    each_sheet_pick(doc, st, &f.kind, &f.face_names, f.component, |input, body, name, at, maker, now| {
+        if f.sheet_walls.iter().any(|w| w.face == name && w.at == at) {
+            return None;
+        }
+        crate::name_lookup::midsurface_walls_in_use(input, body, name, at, (&maker.kind.face_points(), &maker.face_names), now)
+    })
+}
+
+/// `walls` of each of `kind`'s face points that picks a sheet of a Midsurface, given the state it is
+/// looked up in, its body and name, the point, the Midsurface and where that has its walls.
+fn each_sheet_pick(
+    doc: &Document,
+    st: &ModelState,
+    kind: &FeatureKind,
+    names: &[String],
+    comp: u64,
+    walls: impl Fn(&ModelState, Option<&str>, &str, Vec3, &Feature, &[Vec3]) -> Option<([String; 2], bool)>,
+) -> Vec<crate::SheetWalls> {
+    let maker = |name: &str| {
+        let id = crate::name_lookup::numbered_face_feature(name)?;
+        doc.feature(id).filter(|m| matches!(m.kind, FeatureKind::SurfaceMidsurface { .. }))
+    };
+    if !names.iter().any(|name| maker(name).is_some()) {
+        return Vec::new();
+    }
+    let Ok(input) = face_point_state(doc, st, kind, comp) else { return Vec::new() };
+    let pick = |(slot, (at, name)): (usize, (&Vec3, &String))| {
+        let maker = maker(name)?;
+        let body = kind.face_slot_body(slot).or_else(|| kind.face_body());
+        let (walls, unsure) = walls(&input, body, name, *at, maker, st.named_faces.get(&maker.id)?)?;
+        Some(crate::SheetWalls { face: name.clone(), at: *at, walls, unsure })
+    };
+    kind.face_points().iter().zip(names).enumerate().filter_map(pick).collect()
 }
 
 /// The names of the faces a feature's face points lie on (empty where none), found in
