@@ -144,6 +144,13 @@ impl ChatJobs {
             || self.held.iter().any(|r| r.chat_turn.is_some())
     }
 
+    /// Whether this tab has any queued or in-flight request belonging to `turn`.
+    pub(crate) fn has_turn_work(&self, turn: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+        self.job.as_ref().is_some_and(|job| job.belongs_to_turn(turn))
+            || self.answering.iter().any(|job| job.belongs_to_turn(turn))
+            || self.held.iter().any(|r| r.chat_turn.as_ref().is_some_and(|t| std::sync::Arc::ptr_eq(t, turn)))
+    }
+
     /// The agent chat call still on this tab, as a refusal names it: the running one's label, else
     /// the command (or method) of the first one waiting. `None` exactly when [`Self::has_chat_work`] is false.
     pub(crate) fn chat_work_label(&self) -> Option<String> {
@@ -201,6 +208,35 @@ impl ChatJobs {
         for job in self.answering.drain(..) {
             job.cancel_for_close();
         }
+    }
+
+    /// Cancel and refuse only requests/jobs belonging to `turn` (when closing a dedicated
+    /// assistant without disturbing other assistants).
+    pub(crate) fn cancel_turn(&mut self, turn: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let mut kept = std::collections::VecDeque::with_capacity(self.held.len());
+        while let Some(req) = self.held.pop_front() {
+            if req.chat_turn.as_ref().is_some_and(|t| std::sync::Arc::ptr_eq(t, turn)) {
+                req.ticket.cancel();
+                let _ = req.reply.send(crate::control::cancelled_chat_response());
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.held = kept;
+        if self.job.as_ref().is_some_and(|job| job.belongs_to_turn(turn))
+            && let Some(job) = self.job.take()
+        {
+            job.cancel_for_close();
+        }
+        let mut kept_answering = Vec::with_capacity(self.answering.len());
+        for job in self.answering.drain(..) {
+            if job.belongs_to_turn(turn) {
+                job.cancel_for_close();
+            } else {
+                kept_answering.push(job);
+            }
+        }
+        self.answering = kept_answering;
     }
 }
 

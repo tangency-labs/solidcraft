@@ -90,6 +90,57 @@ fn folder_for(s: &Session, cmd: &str, folder: Option<&str>) -> Result<PathBuf> {
     Ok(absolute(Path::new(own)).parent().map(Path::to_path_buf).unwrap_or_default())
 }
 
+/// The file `component.save_part` writes a component named `name` to when the call names none.
+fn default_part_file(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{}.{}", file_stem(name), solidcraft_io::PART_EXT))
+}
+
+/// The file `component.split_all` writes the next component, named `name`, to: two components of
+/// one name get files of their own, `Plate.scprt`, `Plate (2).scprt`. One name is what a disk that
+/// ignores case and Unicode form takes it for. Never a file `in_use` (the design's own, or one it
+/// links): those get another name.
+fn next_part_file(folder: &Path, name: &str, taken: &mut BTreeSet<String>, in_use: impl Fn(&Path) -> bool) -> PathBuf {
+    let stem = file_stem(name);
+    let mut n = 1;
+    loop {
+        let file =
+            folder.join(if n == 1 { format!("{stem}.{}", solidcraft_io::PART_EXT) } else { format!("{stem} ({n}).{}", solidcraft_io::PART_EXT) });
+        if taken.insert(solidcraft_io::vfs::name_key(&file.to_string_lossy())) && !in_use(&file) {
+            return file;
+        }
+        n += 1;
+    }
+}
+
+/// The components `component.split_all` takes, but for those that can't go: at the top, not linked.
+fn splittable(s: &Session) -> impl Iterator<Item = &solidcraft_doc::Component> {
+    s.doc.components.iter().filter(move |c| c.id != 0 && c.parent == 0 && !s.doc.links.contains_key(&c.id))
+}
+
+/// Every part file `component.save_part` or `component.split_all` (`id`) may write in `s` under a
+/// name the call `p` does not give, so a caller can tell beforehand what would be written over. It
+/// asks nothing of the disk; a component that turns out not to go only makes the files fewer.
+pub fn unnamed_part_files(s: &Session, id: &str, p: &Value) -> Vec<PathBuf> {
+    match id {
+        "component.save_part" if str_(p, "path").is_none_or(|x| x.trim().is_empty()) => {
+            let (Ok(folder), Ok(comp)) = (folder_for(s, id, None), super::component_link::component_key(s, p, "component", id)) else {
+                return Vec::new();
+            };
+            s.doc.components.iter().filter(|c| c.id == comp).map(|c| default_part_file(&folder, &c.name)).collect()
+        }
+        "component.split_all" => {
+            let Ok(folder) = folder_for(s, id, str_(p, "folder")) else { return Vec::new() };
+            let own = s.path.as_deref();
+            let key = |file: &Path| solidcraft_io::vfs::name_key(&absolute(file).to_string_lossy());
+            let links = s.doc.links.values().map(|link| key(&super::design_link::resolve(own, &link.path)));
+            let in_use: BTreeSet<String> = own.map(|own| key(Path::new(own))).into_iter().chain(links).collect();
+            let mut taken = BTreeSet::new();
+            splittable(s).map(|c| next_part_file(&folder, &c.name, &mut taken, |file| in_use.contains(&key(file)))).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// `component.save_part`: `component.extract` to a part file.
 fn save_part(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.save_part";
@@ -98,7 +149,7 @@ fn save_part(s: &mut Session, p: &Value) -> Result<Value> {
         Some(given) => given.to_string(),
         None => {
             let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
-            let file = folder_for(s, cmd, None)?.join(format!("{}.{}", file_stem(&name), solidcraft_io::PART_EXT));
+            let file = default_part_file(&folder_for(s, cmd, None)?, &name);
             // The caller never saw this name: whatever is there is not theirs to have replaced.
             if already_there(&file) {
                 return Err(bad(cmd, format!("{} is already there (nothing was written; give `path` to write it, or another name)", file.display())));
@@ -135,27 +186,12 @@ fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
     let mut kept = Vec::new();
     let mut taken = BTreeSet::new();
     let own = s.path.as_deref().map(|own| absolute(Path::new(own)));
-    for c in s.doc.components.iter().filter(|c| c.id != 0 && c.parent == 0) {
-        if s.doc.links.contains_key(&c.id) {
-            continue;
-        }
+    for c in splittable(s) {
         if let Some(why) = s.extract_refusal(c.id) {
             kept.push(KeptComponent { component: c.id, name: c.name.clone(), why });
             continue;
         }
-        // Two components of one name get files of their own: `Plate.scprt`, `Plate (2).scprt`. One
-        // name is what a disk that ignores case and Unicode form takes it for.
-        let stem = file_stem(&c.name);
-        let mut n = 1;
-        let file = loop {
-            let name = if n == 1 { format!("{stem}.{}", solidcraft_io::PART_EXT) } else { format!("{stem} ({n}).{}", solidcraft_io::PART_EXT) };
-            let file = folder.join(name);
-            // Never the design's own file, nor one it links: those get another name.
-            if taken.insert(solidcraft_io::vfs::name_key(&file.to_string_lossy())) && super::component_link::file_in_use(s, &file).is_none() {
-                break file;
-            }
-            n += 1;
-        };
+        let file = next_part_file(&folder, &c.name, &mut taken, |file| super::component_link::file_in_use(s, file).is_some());
         chosen.push((c.id, c.name.clone(), file));
     }
     if chosen.is_empty() {
