@@ -32,8 +32,10 @@ mod tests {
 
     #[test]
     fn older_sketches_keep_the_guessed_names_of_their_sides() {
-        let others = [json!({"type": "sketch", "sketch": {"curves": []}}), json!({"type": "extrude", "sketch": 1}), json!({"type": "box"})];
-        let design = |sketch: serde_json::Value| json!({"features": [&[sketch], &others[..]].concat()});
+        let design = |sketch: serde_json::Value| {
+            let empty = json!({"type": "sketch", "sketch": {"curves": []}});
+            json!({"features": [sketch, empty, {"type": "extrude", "sketch": 1}, {"type": "box"}]})
+        };
         let mut v = design(json!({"type": "sketch", "sketch": {"curves": [{}]}}));
         super::step(&mut v).unwrap();
         assert_eq!(v, design(json!({"type": "sketch", "sketch": {"curves": [{}]}, "guessed_side_names": true})));
