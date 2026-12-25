@@ -1943,6 +1943,44 @@ mod tests {
         assert!((v - 153.0).abs() <= 153e-9, "{v}");
     }
 
+    /// Six plates close a hollow 4 wide round a unit cube whose box meets none of theirs, all united in
+    /// one call, the cube first or last: a peg from the cube through the wall over it then joins the
+    /// two. Put beside the plates, the cube's shell lay in the outer region, not in the hollow's, and
+    /// the join of the peg failed ("the start vertex given has no shell in the region given").
+    /// 6^3 - 4^3 + 1, and the peg's 0.6^2 over the 1.5 between them.
+    #[test]
+    fn a_solid_in_a_hollow_of_six_plates_can_be_joined_to_its_walls() {
+        all_fixes();
+        let plates = || {
+            [
+                ([0.0, 0.0, 0.0], [6.0, 6.0, 1.0]),
+                ([0.0, 0.0, 5.0], [6.0, 6.0, 1.0]),
+                ([0.0, 0.0, 0.0], [1.0, 6.0, 6.0]),
+                ([5.0, 0.0, 0.0], [1.0, 6.0, 6.0]),
+                ([0.0, 0.0, 0.0], [6.0, 1.0, 6.0]),
+                ([0.0, 5.0, 0.0], [6.0, 1.0, 6.0]),
+            ]
+            .map(|(at, size)| make_box(at, size).unwrap())
+            .into_iter()
+        };
+        let free = || std::iter::once(cube([2.5; 3]));
+        let orders: [Vec<Body>; 2] = [
+            plates().chain(free()).collect(),
+            free().chain(plates()).collect(),
+        ];
+        for bodies in orders {
+            let u = union_all(bodies).unwrap();
+            let v = u.volume(1e-10).unwrap();
+            assert!((v - 153.0).abs() <= 153e-9, "{v}");
+            let peg = make_box([2.7, 2.7, 3.0], [0.6, 0.6, 2.5]).unwrap();
+            let one = boolean(u, peg, BooleanOp::Union).unwrap().unwrap();
+            let v = one.volume(1e-10).unwrap();
+            assert!((v - 153.54).abs() <= 153e-9, "{v}");
+            assert_eq!(one.solid_count().unwrap(), 1);
+            assert_eq!(one.check(CheckLevel::All).unwrap().failures, 0);
+        }
+    }
+
     /// solidcraft#39018: a torus wholly inside a ball, 4 from its surface, and a cube far from both: the
     /// boundaries are apart, the solids are not, so a boolean unites them and leaves the ball alone.
     #[test]
