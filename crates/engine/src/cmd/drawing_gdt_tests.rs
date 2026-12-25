@@ -1502,11 +1502,13 @@ fn a_rebind_refuses_a_plane_for_a_bore_another_direction_a_boss_and_a_stale_refe
         let no = refused(&mut s, "annotation.rebind", params.clone());
         assert!(no.contains(why), "{params}: {no}");
     }
+    // Looked up by, this name would be read 20,000 times over.
     let long = "F1:side|".repeat(20_000);
+    let no = refused(&mut s, "annotation.rebind", json!({"id": size, "was": was, "to": {"name": long}, "dry_run": true}));
+    assert!(no.contains("too long to be looked up"), "{no}");
     for params in [
         json!({"id": format!("dimension/{}/k1", "9".repeat(40)), "was": was, "dry_run": true}),
         json!({"id": size, "was": long, "dry_run": true}),
-        json!({"id": size, "was": was, "to": {"name": long}, "dry_run": true}),
         json!({"id": size, "was": was, "to": {"face": [1e308, -1e308, 1e308]}, "dry_run": true}),
         json!({"id": size, "was": was, "to": {"name": was, "path": vec![u64::MAX; 1000]}, "dry_run": true}),
     ] {

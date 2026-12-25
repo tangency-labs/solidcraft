@@ -51,6 +51,9 @@ const CONTRACT: TypedContract<RebindParams> = TypedContract::new();
 const MAX_TRIED: usize = 64;
 /// The most edges of one face that are tried as the one the end is measured to.
 const MAX_EDGES_TRIED: usize = 32;
+/// How long a given name may be, times the `|` in it: looking an edge up by name reads the name once
+/// for each of them on every body, and an edge between two faces has only a few.
+const MAX_NAME_READ: usize = 1 << 20;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(REBIND, "Repair Annotation Reference", crate::checked!("annotation.rebind", rebind))
     .icon("inspect")
@@ -359,6 +362,9 @@ impl Target {
 /// The one face or edge called `name`, on `body` where that is given. A name whose face or edge was cut in
 /// pieces finds them all, and none is chosen.
 fn named(s: &Session, name: &str, body: Option<&str>, path: &[u64]) -> Result<Found> {
+    if name.matches('|').count().saturating_mul(name.len()) > MAX_NAME_READ {
+        return Err(bad(REBIND, "the name is too long to be looked up: give a point on the face or the edge"));
+    }
     let state = s.model.state();
     let mut found: Vec<Found> = Vec::new();
     for b in state.bodies.iter().filter(|b| body.is_none_or(|wanted| wanted == b.name)) {
