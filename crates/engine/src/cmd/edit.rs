@@ -3206,9 +3206,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(picks_past_marker(cmd, &f.name, "picked faces"));
         } else {
             s.flush_deferred_edits();
-            nf.face_names = solidcraft_doc::face_point_names(&s.doc, &s.model.state_before(id), &nf.kind, nf.component)?;
+            let before = s.model.state_before(id);
+            nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &nf.kind, nf.component)?;
             nf.plain_face_names = false;
-            nf.piece_face_names = false;
+            nf.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&before, &nf.kind, &nf.face_names);
         }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving

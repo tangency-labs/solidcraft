@@ -901,6 +901,42 @@ fn transform_face_requires_an_unambiguous_owner() {
     assert!((body_volume(&mut s, "Big") - 24000.).abs() < 1e-6);
 }
 
+/// A cap r 30, 20 high, with a round groove (torus 15 / 2) in its top. The face inside the groove
+/// keeps the top's own name, as the groove is all it has beside it. Offset Face moves the faces
+/// picked and no other, when it is made, edited, picked again and opened again.
+#[test]
+fn offset_face_inside_a_round_groove_moves_only_the_faces_picked() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 20, "operation": "new", "body_name": "Cap"}));
+    run(&mut s, "solid.torus", json!({"center": [0, 0, 20], "major": 15, "minor": 2, "operation": "cut"}));
+    let whole = body_volume(&mut s, "Cap");
+    // A layer z = 0 to d under the top, inside or outside the groove r = 15 -+ sqrt(4 - z^2).
+    let pi = std::f64::consts::PI;
+    let layer = |d: f64, side: f64| {
+        let root = (d * (4.0 - d * d).sqrt() + 4.0 * (d / 2.0).asin()) / 2.0;
+        pi * (229.0 * d - d * d * d / 3.0 + side * 30.0 * root)
+    };
+    let inside = |d: f64| layer(d, -1.0);
+    let outside = |d: f64| pi * 900.0 * d - layer(d, 1.0);
+    let check = |s: &mut Session, taken: f64, what: &str| {
+        let got = whole - body_volume(s, "Cap");
+        assert_eq!(failures(s), Vec::<String>::new(), "{what}");
+        assert!((got - taken).abs() < 1e-3, "{what}: {got} mm³ taken, by hand {taken}");
+    };
+    run(&mut s, "solid.offset_face", json!({"body": "Cap", "faces": [[1, 1, 20]], "distance": -1, "name": "Lower"}));
+    check(&mut s, inside(1.0), "the face inside");
+    run(&mut s, "timeline.edit", json!({"feature": "Lower", "set": {"distance": "-0.5"}}));
+    check(&mut s, inside(0.5), "another distance");
+    let mut opened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&mut opened, inside(0.5), "opened again");
+    run(&mut s, "timeline.edit", json!({"feature": "Lower", "set": {"faces": [[25, 0, 20]]}}));
+    check(&mut s, outside(0.5), "the face outside");
+    run(&mut s, "timeline.edit", json!({"feature": "Lower", "set": {"faces": [[1, 1, 20], [25, 0, 20]]}}));
+    check(&mut s, inside(0.5) + outside(0.5), "both faces");
+    run(&mut s, "timeline.edit", json!({"feature": "Lower", "set": {"faces": [[1, 1, 20]]}}));
+    check(&mut s, inside(0.5), "the face inside, picked again");
+}
+
 /// A 3.5 mm boss on a plate with a coaxial 1.75 mm through bore. The plate makes the display
 /// chord tolerance large compared with a pick 0.05 mm from either circular rim of its end.
 fn annular_boss(s: &mut Session) {
