@@ -1,6 +1,7 @@
 //! The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 //! from it.
 
+use cad_values::curve_query::PlaneSection;
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use crate::aabb2::Aabb2;
@@ -425,6 +426,126 @@ pub fn farthest_from_plane_in_box(
     let toward = if far < 0.0 { normal } else { -normal };
     let x = lowest_point_in_box(point + normal * far, toward, bounds, 0.0, closest)?;
     farthest_from_plane(point, normal, [x])
+}
+
+/// Whether the entire straight segment lies in the plane within `tol`.
+#[must_use]
+pub fn segment_on_plane(plane: &Plane, segment: [Vec3; 2], tol: f64) -> bool {
+    segment.into_iter().all(|p| plane.height(p).abs() <= tol)
+}
+
+/// Where a planar rim meets the x axis of a section normal to the sheet.
+/// Include *both* ends of a coincident edge. Duplicate hits at vertices are
+/// harmless since we classify open intervals, never count crossings.
+fn rim_hits(
+    section: &Plane,
+    lines: &[[Vec3; 2]],
+    curves: &impl Fn(&Plane) -> Option<Vec<PlaneSection>>,
+    tol: f64,
+) -> Option<Vec<f64>> {
+    let mut hits = Vec::new();
+    for &[a, b] in lines {
+        let (p, q) = (section.height(a), section.height(b));
+        if !(p.is_finite() && q.is_finite()) {
+            return None;
+        }
+        if p.abs() <= tol {
+            hits.push(section.to_local(a).x);
+        }
+        if q.abs() <= tol {
+            hits.push(section.to_local(b).x);
+        }
+        if (p < -tol && q > tol) || (q < -tol && p > tol) {
+            hits.push(section.to_local(a.lerp(b, p / (p - q))).x);
+        }
+    }
+    for cut in curves(section)? {
+        // A rim edge wholly on the section line is straight, covered above.
+        if let PlaneSection::Meets { points, in_plane } = cut {
+            hits.extend(points.into_iter().map(|p| p.x));
+            hits.extend(
+                in_plane
+                    .into_iter()
+                    .flat_map(|part| part.ends)
+                    .map(|p| section.to_local(p).x),
+            );
+        }
+    }
+    hits.iter().all(|x| x.is_finite()).then_some(hits)
+}
+
+/// Gaps on either side of a segment in a planar region. Supply its straight
+/// rim edges, its curved edges' plane sections, its extent along the segment
+/// from the start, and a trimmed-region test for the interval interiors.
+/// `None` means positive-length contact or invalid input. An empty list means
+/// an open gap with no lateral measurement (including an isolated touch).
+#[must_use]
+pub fn gaps_beside_segment(
+    plane: &Plane,
+    [start, end]: [Vec3; 2],
+    lines: &[[Vec3; 2]],
+    tol: f64,
+    extent: impl FnOnce(Vec3, Vec3) -> Option<[f64; 2]>,
+    curves: impl Fn(&Plane) -> Option<Vec<PlaneSection>>,
+    covered: impl FnOnce(&[Vec3]) -> Option<bool>,
+) -> Option<Vec<(Vec3, f64)>> {
+    let length = start.dist(end);
+    if !(length.is_finite()
+        && length > tol
+        && tol >= 0.0
+        && segment_on_plane(plane, [start, end], tol))
+    {
+        return None;
+    }
+    // Give both the section and the order of the reported sides a stable
+    // sense when the same edge is stored with its vertices reversed.
+    let delta = end - start;
+    let along = Vec3::from(crate::affine::unit_axis_direction(delta.into(), tol)?);
+    let start = if delta.dot(along) > 0.0 { start } else { end };
+    let normal = plane.normal();
+    let [low, high] = extent(start, along)?;
+    if !(low.is_finite() && high.is_finite() && low <= high) {
+        return None;
+    }
+    let (lo, hi) = (low.max(0.0), high.min(length));
+    if hi - lo <= tol {
+        return Some(Vec::new());
+    }
+
+    // Between successive rim hits the segment stays inside, outside, or on
+    // the boundary. This also handles holes, tangencies and coincident edges.
+    let longitudinal = Plane::new(start, along, normal)?;
+    let mut cuts = rim_hits(&longitudinal, lines, &curves, tol)?;
+    cuts.retain(|&x| lo < x && x < hi);
+    cuts.extend([lo, hi]);
+    cuts.sort_by(f64::total_cmp);
+    let probes: Vec<_> = cuts
+        .windows(2)
+        .filter_map(|pair| {
+            let &[a, b] = pair else { return None };
+            (b - a > tol).then(|| start + along * a.midpoint(b))
+        })
+        .collect();
+    if covered(&probes)? {
+        return None;
+    }
+
+    // Measure square across the shared span. A hit at the origin blocks
+    // the section: neither ray may travel through material to a farther rim.
+    let centre = start + along * lo.midpoint(hi);
+    let transverse = Plane::new(centre, normal.cross(along), normal)?;
+    let (mut left, mut right) = (None, None);
+    for y in rim_hits(&transverse, lines, &curves, tol)? {
+        let gap = y.abs();
+        if gap <= tol {
+            return Some(Vec::new());
+        }
+        let side = if y < 0.0 { &mut left } else { &mut right };
+        if side.is_none_or(|(_, best)| gap < best) {
+            *side = Some((centre + transverse.x * y, gap));
+        }
+    }
+    Some(left.into_iter().chain(right).collect())
 }
 
 /// The gap to a plane of a connected shape that reaches from level `low` to level `high` along
@@ -1270,6 +1391,115 @@ mod normal_alignment_tests {
         assert!(normals_aligned(Vec3::Z, Vec3::Z, 1e-6));
         assert!(!normals_aligned(Vec3::Z, -Vec3::Z, 1e-6));
         assert!(!normals_aligned(Vec3::Z, Vec3::X, 1e-6));
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+    use crate::ring::Ring;
+    use crate::stepped_lines::span_on_line;
+
+    const TOL: f64 = 1e-7;
+
+    fn gaps(segment: [[f64; 2]; 2], loops: &[Ring<[f64; 2]>]) -> Option<Vec<(Vec3, f64)>> {
+        let world = |[x, y]: [f64; 2]| Vec3::new(x, y, 0.0);
+        let lines: Vec<_> = loops
+            .iter()
+            .flat_map(Ring::edges)
+            .map(|(&a, &b)| [world(a), world(b)])
+            .collect();
+        let vertices: Vec<_> = lines.iter().map(|[a, _]| (*a).into()).collect();
+        gaps_beside_segment(
+            &Plane::XY,
+            segment.map(world),
+            &lines,
+            TOL,
+            |at, along| span_on_line(&vertices, at.into(), along.into()),
+            |_| Some(Vec::new()),
+            |points| {
+                Some(points.iter().any(|&p| {
+                    lines.iter().any(|&[a, b]| p.dist_to_segment(a, b) <= TOL)
+                        || loops
+                            .iter()
+                            .filter(|ring| ring.contains([p.x, p.y]))
+                            .count()
+                            % 2
+                            == 1
+                }))
+            },
+        )
+    }
+
+    #[test]
+    fn a_tip_at_the_middle_blocks_the_back_edge() {
+        let triangle = Ring::from([[0., 7.], [30., 12.5], [0., 18.]]);
+        for segment in [[[30., 7.], [30., 18.]], [[30., 18.], [30., 7.]]] {
+            assert_eq!(gaps(segment, std::slice::from_ref(&triangle)), Some(vec![]));
+        }
+    }
+
+    #[test]
+    fn both_ends_of_a_step_count_in_either_direction() {
+        let plate = Ring::from([
+            [0., 7.],
+            [25., 7.],
+            [25., 12.5],
+            [20., 12.5],
+            [20., 18.],
+            [35., 18.],
+            [35., 7.],
+            [60., 7.],
+            [60., 24.],
+            [0., 24.],
+        ]);
+        for bottom in [7., -10.] {
+            for segment in [[[30., bottom], [30., 18.]], [[30., 18.], [30., bottom]]] {
+                let sides = gaps(segment, std::slice::from_ref(&plate)).unwrap();
+                assert_eq!(
+                    sides,
+                    [
+                        (Vec3::new(35., 12.5, 0.), 5.),
+                        (Vec3::new(25., 12.5, 0.), 5.)
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_diagonal_inside_a_hole_sees_only_the_hole_walls() {
+        let rings = [
+            Ring::from([[-8., -8.], [8., -8.], [8., 8.], [-8., 8.]]),
+            Ring::from([[0., -4.], [4., 0.], [0., 4.], [-4., 0.]]),
+        ];
+        let sides = gaps([[-1., -1.], [1., 1.]], &rings).unwrap();
+        assert_eq!(sides.len(), 2);
+        for (point, gap) in sides {
+            assert!((gap - 8.0_f64.sqrt()).abs() < TOL);
+            assert!((point.x + point.y).abs() < TOL && (point.x.abs() - 2.).abs() < TOL);
+        }
+        // Even a short stretch of material beyond the hole supports the end.
+        assert_eq!(gaps([[-1., -1.], [2.1, 2.1]], &rings), None);
+    }
+
+    #[test]
+    fn a_collinear_overlap_supports_the_segment_but_a_shared_end_does_not() {
+        let square = [Ring::from([[0., 0.], [4., 0.], [4., 4.], [0., 4.]])];
+        assert_eq!(gaps([[4., -8.], [4., 1.]], &square), None);
+        assert_eq!(gaps([[4., -8.], [4., 0.]], &square), Some(vec![]));
+        assert_eq!(gaps([[2., -8.], [2., 0.]], &square), Some(vec![]));
+    }
+
+    #[test]
+    fn nonfinite_or_degenerate_sections_are_not_gaps() {
+        let square = [Ring::from([[0., 0.], [4., 0.], [4., 4.], [0., 4.]])];
+        for x in [1., f64::NAN, f64::INFINITY] {
+            assert_eq!(gaps([[1., 5.], [x, 5.]], &square), None);
+        }
+        let bad = Ring::from([[0., 0.], [f64::NAN, 1.], [2., 0.]]);
+        assert_eq!(gaps([[0., 2.], [2., 2.]], &[bad]), None);
+        assert_eq!(gaps([[0., 2.], [2., 2.]], &[]), None);
     }
 }
 
