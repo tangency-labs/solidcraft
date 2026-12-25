@@ -714,6 +714,55 @@ fn new_fillet_opens_at_the_last_applied_radius_without_remember_dialog_values() 
     assert_ne!(shipped, "5 mm");
 }
 
+/// Allow acceptance of failed features (#34504): with it on, OK in a fillet's Edit Feature window
+/// stays enabled while the preview fails, and keeps the edit with the fillet in its failed state,
+/// saying so; off, OK is refused and the design stays as it was.
+#[test]
+fn ok_keeps_a_failing_fillet_only_with_allow_acceptance_of_failed_features() {
+    for keep in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let id = h.app.run("solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2})).unwrap()["feature"].as_u64().unwrap();
+        h.app.preferences.accept_failed_features = keep;
+        h.app.edit_feature(id);
+        h.frames(2);
+        let Some(Kind::Fillet { radius, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a fillet window") };
+        *radius = "100 mm".into();
+        for _ in 0..500 {
+            if h.app.preview.error.is_some() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(h.app.preview.error.is_some(), "the preview fails");
+        let before = h.app.session.doc.clone();
+        // Off, OK is disabled: the click does nothing.
+        let _ = h.step(&json!({"widget": "OK"}));
+        for _ in 0..500 {
+            if h.app.dialog.is_none() && h.app.applying.is_none() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if keep {
+            assert!(h.app.dialog.is_none(), "OK applies: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            assert_ne!(h.app.session.doc, before, "the edit is kept");
+            assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_some()), "the fillet is kept failing");
+            assert!(
+                h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("Feature kept, though it fails: ")),
+                "{:?}",
+                h.app.status
+            );
+        } else {
+            assert!(h.app.dialog.is_some(), "off, OK applies nothing");
+            assert_eq!(h.app.session.doc, before, "off, the design stays as it was");
+        }
+    }
+}
+
 fn fixture() -> Harness {
     let mut h = Harness::new();
     for (name, x) in [("A", 0), ("B", 30), ("C", 60), ("D", 90)] {
@@ -3682,6 +3731,25 @@ fn offset_face_dialog_moves_the_body_clicked_where_two_bodies_touch_flush() {
     // Small grows to 10 × 12 × 5; Big keeps 40 × 30 × 20.
     assert!((volume("Small") - 600.0).abs() < 1e-6, "{}", volume("Small"));
     assert!((volume("Big") - 24000.0).abs() < 1e-6, "{}", volume("Big"));
+}
+
+/// #38788: a face picked before its body was hidden is not taken, and faces of two bodies are
+/// refused by naming the bodies.
+#[test]
+fn offset_face_dialog_leaves_hidden_picks_and_names_several_bodies() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "A"})).unwrap();
+    h.app
+        .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body", "body_name": "B"}))
+        .unwrap();
+    let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: Vec3::ZERO };
+    h.app.session.selection = vec![face("A"), face("B")];
+    let d = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), "The faces are on A, B. Pick faces of one body.");
+    h.app.run("browser.visibility", json!({"items": ["B"], "visible": false})).unwrap();
+    h.app.session.selection = vec![face("A"), face("B")];
+    let d = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["body"], "A");
 }
 
 /// Mouse hits on curved faces are triangle points. The dialog keeps their face identity so

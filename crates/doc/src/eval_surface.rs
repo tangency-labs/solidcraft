@@ -509,9 +509,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     if c.face_normal {
                         kernel::trim_dropped_keep(sheet, &ss.plane, &chains, keeps)?
                     } else {
+                        let one_curve =
+                            if c.whole_curves { crate::config::ExactSketchCurves::new(&ss).one_curve(&ss.sketch, &chains) } else { Vec::new() };
                         kernel::trim_keep(
                             sheet,
-                            &kernel::SplitTool::Curves { plane: ss.plane, curves: chains, along: c.direction.map(|d| d.0) },
+                            &kernel::SplitTool::Curves { plane: ss.plane, curves: chains, along: c.direction.map(|d| d.0), one_curve },
                             keeps,
                         )?
                     }
@@ -1263,6 +1265,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             sampled_sections,
             rails_leaning,
             measured_spacing,
+            measured_ends,
         } => {
             // How its sections are spaced (#33625): a loft saved before keeps the spacing it had.
             let homogeneous_spacing = !*measured_spacing;
@@ -1336,7 +1339,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     sketches.push(ss);
                 }
                 if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
-                    let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown, homogeneous_spacing)?;
+                    let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown, homogeneous_spacing, !*measured_ends)?;
                     let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
                     let traced = crate::lineage::SectionRoles {
                         sections: sketches.iter().zip(&loops).map(|(s, lp)| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
