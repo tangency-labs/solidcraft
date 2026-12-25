@@ -289,6 +289,50 @@ fn files_named_as_documents() {
     assert_eq!(skipped, [("DigitalFile of type drawing", 1), ("DocumentAssignment", 1)]);
 }
 
+/// The assignment of the document `d` to a view.
+fn conforms(d: &str) -> String {
+    format!(r#"<DocumentAssignment uid="da-{d}"><AssignedDocument uidRef="{d}"/></DocumentAssignment>"#)
+}
+
+/// A document: for each of its versions, oldest first, the files of each definition ([`stored`]).
+fn document(uid: &str, versions: &[&[&[&str]]]) -> String {
+    let mut out = String::new();
+    for (v, definitions) in versions.iter().enumerate() {
+        out += &format!(r#"<DocumentVersion uid="{uid}-{v}"><Views>"#);
+        for (i, files) in definitions.iter().enumerate() {
+            let files: String = files.iter().map(|f| format!(r#"<DigitalFile uidRef="f-{f}"/>"#)).collect();
+            out += &format!(
+                r#"<DocumentDefinition uid="{uid}-{v}-{i}" xsi:type="n0:DigitalDocumentDefinition"><Files>{files}</Files></DocumentDefinition>"#
+            );
+        }
+        out += "</Views></DocumentVersion>";
+    }
+    format!(r#"<Document uid="{uid}"><Versions>{out}</Versions></Document>"#)
+}
+
+/// Without a model, the definitions of one document are one shape (11.2), the first the part's own;
+/// files of several documents are all its own. Of a document given as a whole, the newest version
+/// with files is read, as of a part, and the older one is counted.
+#[test]
+fn one_document_is_one_shape_in_its_newest_version() {
+    let files = ["old.stp", "new.jt", "new.stp", "more.stp"];
+    let objects =
+        [document("d", &[&[&["old.stp"]], &[&["new.jt"], &["new.stp"]], &[]]), document("e", &[&[&["more.stp"]]]), files.map(stored).concat()]
+            .concat();
+    let of = |documents: &[&str]| {
+        let view: String = documents.iter().map(|d| conforms(d)).collect();
+        let read = read_ok(&file(&[part("a", &view), objects.clone()].concat()));
+        let names = |files: &[usize]| files.iter().map(|i| read.structure.files[*i].path.clone()).collect::<Vec<_>>();
+        let part = &read.structure.parts[0];
+        (names(&part.geometry), part.alternatives.iter().map(|files| names(files)).collect::<Vec<_>>(), read.skipped.get("DocumentVersion").copied())
+    };
+    let list = |files: &[&str]| files.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    assert_eq!(of(&["d"]), (list(&["new.jt"]), vec![list(&["new.stp"])], Some(1)));
+    assert_eq!(of(&["d-1"]), (list(&["new.jt"]), vec![list(&["new.stp"])], None), "given by its version");
+    assert_eq!(of(&["d-0"]), (list(&["old.stp"]), vec![], None), "an older one that is asked for");
+    assert_eq!(of(&["d", "e"]), (list(&["new.jt", "new.stp", "more.stp"]), vec![], Some(1)));
+}
+
 /// Another shape of a part keeps its files together: those of a model split into two, those of one
 /// definition of a document. A file of the part's own stays in it, a shape of nothing else is none, and
 /// neither is the document of one half of a split model (11.2).
@@ -303,23 +347,10 @@ fn another_shape_keeps_its_files_together() {
             r#"<RepresentationContext uid="c-{uid}"><Representations><Representation uid="{uid}" xsi:type="n0:ComposedGeometricModel">{related}</Representation></Representations></RepresentationContext>"#
         )
     };
-    let document = |uid: &str, definitions: &[&[&str]]| {
-        let definitions: String = definitions
-            .iter()
-            .enumerate()
-            .map(|(i, files)| {
-                let files: String = files.iter().map(|f| format!(r#"<DigitalFile uidRef="f-{f}"/>"#)).collect();
-                format!(r#"<DocumentDefinition uid="{uid}-{i}" xsi:type="n0:DigitalDocumentDefinition"><Files>{files}</Files></DocumentDefinition>"#)
-            })
-            .collect();
-        format!(
-            r#"<Document uid="{uid}"><Versions><DocumentVersion uid="{uid}-v"><Views>{definitions}</Views></DocumentVersion></Versions></Document>"#
-        )
-    };
     let view = [
         shape("own.jt"),
         r#"<AuxiliaryGeometry><GeometricModel uidRef="halves"/><GeometricModel uidRef="m-own.jt"/><GeometricModel uidRef="with-own"/></AuxiliaryGeometry>"#.into(),
-        ["d1", "d2"].map(|d| format!(r#"<DocumentAssignment uid="da-{d}"><AssignedDocument uidRef="{d}"/></DocumentAssignment>"#)).concat(),
+        ["d1", "d2"].map(conforms).concat(),
     ]
     .concat();
     let files = ["own.jt", "a.stp", "b.stp", "c.stp", "d.stp", "e.stp", "f.stp"];
@@ -327,8 +358,8 @@ fn another_shape_keeps_its_files_together() {
         part("a", &view),
         model("halves", &["a.stp", "b.stp"]),
         model("with-own", &["own.jt", "c.stp"]),
-        document("d1", &[&["b.stp"]]),
-        document("d2", &[&["d.stp", "e.stp"], &["f.stp"]]),
+        document("d1", &[&[&["b.stp"]]]),
+        document("d2", &[&[&["d.stp", "e.stp"], &["f.stp"]]]),
         files.map(stored).concat(),
     ];
     let s = read_ok(&file(&objects.concat())).structure;

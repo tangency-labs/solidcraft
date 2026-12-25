@@ -777,18 +777,24 @@ impl<'a> Reading<'a> {
                 alternatives.push(files);
             }
             let of_models: HashSet<usize> = geometry.iter().chain(alternatives.iter().flatten()).copied().collect();
-            let documents = self.documents(view);
+            // A document with nothing but files of the models is no other shape: it can be the document
+            // of one half of a split model (11.2).
+            let mut documents = self.documents(view);
+            documents.iter_mut().for_each(|definitions| definitions.retain(|files| files.iter().any(|f| !of_models.contains(f))));
+            documents.retain(|definitions| !definitions.is_empty());
+            let one = documents.len() == 1;
+            let mut definitions = documents.into_iter().flatten();
             if geometry.is_empty() {
                 // Without a geometric model, the documents a part must conform to hold its shape (11.1).
-                geometry = distinct(documents.into_iter().flatten().filter(|f| !of_models.contains(f)).collect());
-            } else {
-                // A document with nothing but files of the models is no other shape: it can be the
-                // document of one half of a split model (11.2).
-                for files in documents.into_iter().filter(|files| files.iter().any(|f| !of_models.contains(f))) {
-                    let files = distinct(files);
-                    count(&files)?;
-                    alternatives.push(files);
-                }
+                // The definitions of one document are the same shape each; of several documents the file
+                // does not say whether they hold a piece of the shape or all of it.
+                let own: Vec<usize> = if one { definitions.next().unwrap_or_default() } else { definitions.by_ref().flatten().collect() };
+                geometry = distinct(own.into_iter().filter(|f| !of_models.contains(f)).collect());
+            }
+            for files in definitions {
+                let files = distinct(files);
+                count(&files)?;
+                alternatives.push(files);
             }
             count(&geometry)?;
             let own: HashSet<usize> = geometry.iter().copied().collect();
@@ -820,14 +826,12 @@ impl<'a> Reading<'a> {
         files
     }
 
-    /// The files of the documents a view must conform to (11.1, 11.2), without those that are no
-    /// model of it (a drawing, a manual). Together those of one `DocumentDefinition`: a model split
-    /// into files has them in one, and alternatives in one document have one each.
-    fn documents(&mut self, view: &View) -> Vec<Vec<usize>> {
-        const NO_MODEL: &[&str] =
-            &["catalogue", "manual", "specification", "NC data", "FE data", "sample data", "process plan", "check plan", "drawing"];
+    /// The files of each document a view must conform to (11.1, 11.2), together those of one
+    /// `DocumentDefinition`: a model split into files has them in one, and alternatives in one document
+    /// have one each. Of a document given as a whole, those of the newest version with any.
+    fn documents(&mut self, view: &View) -> Vec<Vec<Vec<usize>>> {
         let tree = self.tree;
-        let mut out: Vec<Vec<usize>> = Vec::new();
+        let mut out = Vec::new();
         for assignment in tree.each(view.node, "DocumentAssignment") {
             let mandatory = tree.child(assignment, "Role").and_then(|r| self.class(r)).is_none_or(|r| r.eq_ignore_ascii_case("mandatory"));
             let document = tree.child(assignment, "AssignedDocument").and_then(|d| self.referred(d));
@@ -835,24 +839,38 @@ impl<'a> Reading<'a> {
                 self.skip(self.kind(assignment));
                 continue;
             };
-            let versions = |d: usize| tree.each(d, "Versions").flat_map(|v| tree.each(v, "DocumentVersion")).collect::<Vec<_>>();
             let definitions = |v: usize| tree.each(v, "Views").flat_map(|w| tree.each(w, "DocumentDefinition")).collect::<Vec<_>>();
-            let definitions = match tree.name(document) {
-                "File" => {
-                    out.push(vec![document]);
-                    Vec::new()
+            out.push(match tree.name(document) {
+                "File" | "DocumentDefinition" => self.models(vec![document]),
+                "DocumentVersion" => self.models(definitions(document)),
+                "Document" => {
+                    let versions: Vec<usize> = tree.each(document, "Versions").flat_map(|v| tree.each(v, "DocumentVersion")).collect();
+                    let mut newest = Vec::new();
+                    for given in versions.into_iter().rev().map(definitions).filter(|d| !d.is_empty()) {
+                        if newest.is_empty() {
+                            newest = self.models(given);
+                        } else {
+                            self.skip("DocumentVersion");
+                        }
+                    }
+                    newest
                 }
-                "Document" => versions(document).into_iter().flat_map(definitions).collect(),
-                "DocumentVersion" => definitions(document),
-                "DocumentDefinition" => vec![document],
                 _ => Vec::new(),
-            };
-            out.extend(definitions.into_iter().map(|d| {
-                let listed = tree.each(d, "Files").flat_map(|f| tree.each(f, "DigitalFile"));
-                listed.filter_map(|f| self.object(f)).filter(|f| tree.name(*f) == "File").collect::<Vec<_>>()
-            }));
+            });
         }
-        for files in &mut out {
+        out
+    }
+
+    /// The files of each of `definitions` (one can be a file itself), without those that are no model
+    /// (a drawing, a manual) and the definitions that have no other.
+    fn models(&mut self, definitions: Vec<usize>) -> Vec<Vec<usize>> {
+        const NO_MODEL: &[&str] =
+            &["catalogue", "manual", "specification", "NC data", "FE data", "sample data", "process plan", "check plan", "drawing"];
+        let tree = self.tree;
+        let mut out = Vec::new();
+        for definition in definitions {
+            let listed = tree.each(definition, "Files").flat_map(|f| tree.each(f, "DigitalFile")).filter_map(|f| self.object(f));
+            let mut files: Vec<usize> = [definition].into_iter().chain(listed).filter(|f| tree.name(*f) == "File").collect();
             files.retain(|file| {
                 let kind = tree.child(*file, "FileType").and_then(|t| self.class(t)).unwrap_or_default();
                 let model = !NO_MODEL.iter().any(|n| n.eq_ignore_ascii_case(&kind));
@@ -861,6 +879,9 @@ impl<'a> Reading<'a> {
                 }
                 model
             });
+            if !files.is_empty() {
+                out.push(files);
+            }
         }
         out
     }
