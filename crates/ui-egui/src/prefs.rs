@@ -15635,7 +15635,7 @@ mod tests {
         assert_eq!(show_mm_bare(&app, -60.0), "−60.00");
         assert_eq!(show_mm_bare(&app, -0.001), "0.00");
         assert_eq!(show_measure(&app, -25.4, 1, true), "−25.40 mm [−1.000 in]");
-        assert_eq!(show_measure(&app, -0.001, 1, true), "0.00 mm [0.0000 in]");
+        assert_eq!(show_measure(&app, -0.001, 1, true), "0.00 mm [0.000 in]");
         assert_eq!((shown_length(-5.0, "mm", 2), format_length(-5.0, "mm", 2)), ("−5.00 mm".into(), "-5.00 mm".into()));
         assert_eq!((shown_length_number(-5.0, "mm", 2), length_number(-5.0, "mm", 2)), ("−5.00".into(), "-5.00".into()));
     }

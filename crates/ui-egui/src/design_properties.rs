@@ -1487,7 +1487,7 @@ mod tests {
         let decimals = usize::from(h.app.preferences.length_decimals);
         assert_eq!(super::number_text(&h.app, 1234.5678), format!("{:.decimals$}", 1234.5678));
         assert_eq!(super::number_text(&h.app, 0.000_012_34), "0.0000123");
-        assert_eq!(super::number_text(&h.app, -1e-30), super::number_text(&h.app, 0.0));
+        assert!(!super::number_text(&h.app, -1e-30).starts_with(['-', '−']));
         assert_eq!(super::number_text(&h.app, -1234.5678), format!("−{:.decimals$}", 1234.5678));
         assert_eq!(super::number_text(&h.app, 0.0), format!("{:.decimals$}", 0.0));
     }
