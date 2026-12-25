@@ -320,3 +320,18 @@ fn the_window_device_request_fits_the_adapter_and_opens() {
         assert!(view::reversed_depth(Some(depth)));
     }
 }
+
+/// Metal's slope-scaled depth bias is weaker than the other backends' (an edge on a face turned
+/// 60° lost half its width on an Apple GPU), so a Metal pipeline takes twice the slope; the
+/// others, and the bias's constant steps and clamp, stay as written.
+#[test]
+fn a_metal_pipeline_takes_twice_the_slope_scale_and_no_other_backend_does() {
+    let bias = view::FACE_BIAS;
+    for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Dx12, wgpu::Backend::Gl, wgpu::Backend::BrowserWebGpu, wgpu::Backend::Noop] {
+        let same = view::with_slope_gain(bias, view::slope_gain(backend));
+        assert_eq!((same.constant, same.slope_scale, same.clamp), (bias.constant, bias.slope_scale, bias.clamp), "{backend:?}");
+    }
+    let metal = view::with_slope_gain(bias, view::slope_gain(wgpu::Backend::Metal));
+    assert_eq!(metal.slope_scale, 2.0 * bias.slope_scale);
+    assert_eq!((metal.constant, metal.clamp), (bias.constant, bias.clamp));
+}

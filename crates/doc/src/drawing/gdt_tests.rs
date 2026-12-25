@@ -117,6 +117,106 @@ fn frames_and_datums_save_and_read_back_and_an_old_drawing_saves_none() {
     assert!(read.gdt_findings().is_empty());
 }
 
+/// #35507: a frame on a hole's axis, picked by its rim or its wall, saves `{"axis": …}` with the
+/// pick inside and reads back the same; its grammar is a feature of size's, for position and
+/// concentricity only. An edge or a face's outline saved before reads as it always did.
+#[test]
+fn a_frame_on_a_holes_axis_saves_its_pick_and_takes_position_or_concentricity_only() {
+    let (mut d, view, mut ids) = drawing(PaperSize::A3);
+    datum(&mut d, &mut ids, view, "A");
+    let rim = ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: vec![7] };
+    let wall = ModelFace { body: "Part".into(), origin_feature: 1, name: "wall".into(), path: Vec::new() };
+    let diameter = Zone { value_mm: 0.1, shape: ZoneShape::Diameter, material: Some(MaterialModifier::Maximum), projected_height_mm: None };
+    let mut add = |d: &mut Drawing, controls: Controls, characteristic: Characteristic, zone: Zone| {
+        let id = d.allocate_id(&mut ids).unwrap();
+        let datums = vec![DatumReference { identifier: "A".into(), material: None }];
+        d.feature_frames.add([Arc::new(FeatureFrame { id, view, controls, at: [10.0, 30.0], characteristic, zone, datums })]);
+        id
+    };
+    let on_rim = add(&mut d, Controls::Axis(AxisPick::Edge { edge: rim.clone(), along: Some(0.25) }), Characteristic::Position, diameter.clone());
+    let coaxial = Zone { material: None, ..diameter.clone() };
+    let on_wall = add(&mut d, Controls::Axis(AxisPick::Face { face: wall.clone(), end: [6.0, 0.0] }), Characteristic::Concentricity, coaxial);
+    d.gdt_standard = Some(Standard::Iso1101_2017Iso5459_2024);
+    d.validate().unwrap();
+    let json = d.to_json().unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let saved_controls = |id: u64| {
+        let frames = saved["feature_frames"].as_array().unwrap();
+        frames.iter().find(|f| f["id"] == serde_json::json!(crate::ids::encode(id))).unwrap()["controls"].clone()
+    };
+    assert_eq!(saved_controls(on_rim)["axis"]["edge"]["edge"]["name"], "rim", "{json}");
+    assert_eq!(saved_controls(on_rim)["axis"]["edge"]["along"], 0.25, "{json}");
+    assert_eq!(saved_controls(on_wall)["axis"]["face"]["face"]["name"], "wall", "{json}");
+    assert_eq!(saved_controls(on_wall)["axis"]["face"]["end"], serde_json::json!([6.0, 0.0]), "{json}");
+    let read = Drawing::from_json(&json).unwrap();
+    assert_eq!(read.feature_frames, d.feature_frames);
+    assert!(read.gdt_findings().is_empty(), "{:?}", read.gdt_findings());
+    for id in [on_rim, on_wall] {
+        let f = read.feature_frame(id).unwrap();
+        assert_eq!(f.controls.feature(), Feature::DerivedFeatureOfSize);
+        assert_eq!(f.controls.surface().feature(), Feature::Surface, "its pick is the surface it shows");
+        assert_eq!(f.controls.surface().axis(), f.controls, "and that pick's axis is the frame's");
+    }
+    assert_eq!(read.feature_frame(on_rim).unwrap().controls.reference(), Some(Reference::Edge(&rim)));
+    assert_eq!(read.feature_frame(on_wall).unwrap().controls.reference(), Some(Reference::Face(&wall)));
+    // An axis for any other characteristic needs attention, with the reason; it is kept.
+    let flat = add(&mut d, Controls::Axis(AxisPick::Edge { edge: rim.clone(), along: None }), Characteristic::Flatness, zone(0.05));
+    let symmetry = add(&mut d, Controls::Axis(AxisPick::Face { face: wall, end: [0.0, 0.0] }), Characteristic::Symmetry, zone(0.05));
+    d.validate().unwrap();
+    for id in [flat, symmetry] {
+        assert!(d.gdt_findings().contains(&Attention::InvalidFrame { frame: id, why: AXIS_TAKES_ONLY.into() }), "{:?}", d.gdt_findings());
+    }
+    assert_eq!(d.feature_frame(flat).unwrap().check(Standard::Iso1101_2017Iso5459_2024), Err(AXIS_TAKES_ONLY.into()));
+    // A position frame on an edge saved before stays a surface, needing attention as it did.
+    let old = add(&mut d, edge(), Characteristic::Position, diameter);
+    assert!(
+        d.gdt_findings()
+            .iter()
+            .any(|f| matches!(f, Attention::InvalidFrame { frame, why } if *frame == old && why.contains("derived feature of size")))
+    );
+}
+
+/// A datum feature takes no axis, and an axis keeps its pick's own rules: both are refused when
+/// a drawing is read.
+#[test]
+fn an_axis_on_a_datum_or_with_a_bad_pick_is_refused_when_read() {
+    let (mut d, view, mut ids) = drawing(PaperSize::A3);
+    let rim = ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: Vec::new() };
+    let id = d.allocate_id(&mut ids).unwrap();
+    d.datum_features.add([Arc::new(DatumFeature {
+        id,
+        view,
+        controls: Controls::Axis(AxisPick::Edge { edge: rim.clone(), along: None }),
+        at: [0.0, -20.0],
+        letters: "A".into(),
+    })]);
+    assert!(d.validate().unwrap_err().to_string().contains("not an axis"));
+    d.datum_features.clear();
+    let id = d.allocate_id(&mut ids).unwrap();
+    let mut bad = FeatureFrame {
+        id,
+        view,
+        controls: Controls::Axis(AxisPick::Edge { edge: rim, along: Some(2.0) }),
+        at: [0.0, 0.0],
+        characteristic: Characteristic::Position,
+        zone: zone(0.1),
+        datums: Vec::new(),
+    };
+    d.feature_frames.add([Arc::new(bad.clone())]);
+    assert!(d.validate().is_err(), "a leader end past the edge's end");
+    bad.controls = Controls::Axis(AxisPick::Face {
+        face: ModelFace { body: "Part".into(), origin_feature: 1, name: "wall".into(), path: Vec::new() },
+        end: [1e9, 0.0],
+    });
+    d.feature_frames.clear();
+    d.feature_frames.add([Arc::new(bad)]);
+    assert!(d.validate().is_err(), "a leader end off the paper");
+    // An axis inside an axis, or a dimension's, is no record.
+    for nested in [r#"{"axis":{"axis":{"edge":{}}}}"#, r#"{"axis":{"dimension":"0000000000001"}}"#] {
+        assert!(serde_json::from_str::<Controls>(nested).is_err(), "{nested}");
+    }
+}
+
 #[test]
 fn a_missing_letter_a_refused_grammar_and_a_repeated_letter_need_attention_and_are_kept() {
     let (mut d, view, mut ids) = drawing(PaperSize::AnsiB);

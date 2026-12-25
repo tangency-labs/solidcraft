@@ -1,1 +1,0 @@
-offset: a face moved in on the inside of a bend is no longer refused where the inside corner without its round reaches past the round on the outside of the bend

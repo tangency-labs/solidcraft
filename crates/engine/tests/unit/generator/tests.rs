@@ -282,6 +282,39 @@ fn a_manifest_link_outside_the_package_is_refused() {
 }
 
 #[test]
+fn a_table_saved_by_a_spreadsheet_on_a_mac_reads_like_a_plain_one() {
+    let dir = nut_package(Some(MANIFEST.replace("row_from = [\"size\"]\n", "").as_str()));
+    std::fs::create_dir(dir.path().join("tables")).unwrap();
+    std::fs::write(
+        dir.path().join("generator.rhai"),
+        r#"
+        fn resolve(f) {
+            let t = table("sizes", f.size);
+            #{ configuration: t.row, parameters: #{ length: f.length.to_string() + " mm" } }
+        }
+        "#,
+    )
+    .unwrap();
+    // A byte-order mark before the header, and lines that end in a carriage return alone.
+    for text in ["\u{feff}key,row\r\nM6,M6\r\n", "key,row\rM4,M4\rM6,M6\r", "\u{feff}key,row\rM6,M6"] {
+        std::fs::write(dir.path().join("tables/sizes.csv"), text).unwrap();
+        let r = load(&dir).parse("TN-M6-60").unwrap_or_else(|e| panic!("{text:?}: {e:?}"));
+        assert_eq!(r.configuration.as_deref(), Some("M6"), "{text:?}");
+    }
+}
+
+#[test]
+fn hidden_files_beside_the_tables_are_not_read_as_tables() {
+    let dir = nut_package(None);
+    std::fs::create_dir(dir.path().join("tables")).unwrap();
+    std::fs::write(dir.path().join("tables/sizes.csv"), "key,row\nM6,M6\n").unwrap();
+    // The companion file macOS writes on a USB stick or network share, and an editor's lock file.
+    std::fs::write(dir.path().join("tables/._sizes.csv"), [0, 5, 0x16, 7, 0, 2, 0, 0, 0xff]).unwrap();
+    std::fs::write(dir.path().join("tables/.#sizes.csv"), "someone@host.1234").unwrap();
+    assert!(Package::load(dir.path()).is_ok(), "{:?}", Package::load(dir.path()).err());
+}
+
+#[test]
 fn table_directory_read_errors_are_not_treated_as_absent_tables() {
     let dir = nut_package(None);
     assert!(Package::load(dir.path()).is_ok());

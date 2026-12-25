@@ -628,6 +628,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("sketch_palette_alpha", "neutral panel opacity"),
     ("sketch_mode_tint", "selected background tint of the measured sketch accent"),
     ("sketch_footer_icon_size", "layout dimension"),
+    ("weight_ring_radius", "layout dimension"),
     ("font_section_tracking", "layout dimension"),
     ("on_accent", "ink on an accent fill"),
     ("app_bar_hover_subtle", "translucent hover chrome"),
