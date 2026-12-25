@@ -12147,6 +12147,20 @@ fn a_part_that_measures_other_than_its_file_says_is_named() {
         centre.len() == 1 && centre[0].contains("part 'washer'") && centre[0].contains("centre") && centre[0].contains("5.0000 mm away"),
         "{centre:?}"
     );
+    // The words, with the figures of the report's rows; a figure of 0 is no percentage off, and a
+    // part without a name is "a part".
+    let none = volume_and_centre(13, 0.0, [5.0, 0.0, 1.5]);
+    let (rows, _) = stated_rows(&stating(WASHER, &none));
+    let [Some(StatedValue::Number(m)), Some(StatedValue::Point([x, y, z]))] = [rows[0].measured, rows[1].measured] else { panic!("{rows:?}") };
+    let (stated, off) = (1.1 * v, "9.091% off");
+    assert_eq!(volume, [format!("part 'washer': the file states its volume as {stated:.6} mm³; it imported as {m:.6} mm³ ({off})")]);
+    assert_eq!(
+        stated_issues(&stating(&WASHER.replace("PRODUCT('washer','washer'", "PRODUCT('',''"), &none)),
+        [
+            format!("a part: the file states its centre at (5.0000, 0.0000, 1.5000) mm; it imported at ({x:.4}, {y:.4}, {z:.4}) mm, 5.0000 mm away"),
+            format!("a part: the file states its volume as 0.000000 mm³; it imported as {m:.6} mm³")
+        ]
+    );
     // The surface area, stated in square centimetres: 900π mm² is 9π cm².
     let area = |cm2: f64| {
         format!(

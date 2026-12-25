@@ -2598,7 +2598,7 @@ mod tests {
         named.issues = ["a.prt", "b.prt", "c.prt", "d.prt"].map(|f| about(IssueKind::UnitAssumed, f)).to_vec();
         assert!(super::import_summary(&named).contains("in a.prt, b.prt, c.prt, …: "), "{}", super::import_summary(&named));
         // The values the file states are counted themselves, not the warnings about them.
-        use solidcraft_engine::doc::kernel::{StatedCheck, StatedChecks, StatedQuantity, StatedScope};
+        use solidcraft_engine::doc::kernel::{StatedCheck, StatedChecks, StatedQuantity, StatedScope, StatedStatus};
         let row = |status, count| StatedCheck {
             scope: StatedScope::Part,
             path: Vec::new(),
