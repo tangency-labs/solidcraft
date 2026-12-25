@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.sketch.from_section": "Create Sketch from Section",
+    "section.sketch_made": "{sketch} holds the cut of {count} bodies.",
+    "section.sketch_made_one": "{sketch} holds the cut of one body.",
+    "section.sketch_skipped": "Left out: {bodies}."
+  },
+  "ar": {
+    "cmd.sketch.from_section": "إنشاء رسم من المقطع",
+    "section.sketch_made": "يحتوي {sketch} على مقطع {count} من الأجسام.",
+    "section.sketch_made_one": "يحتوي {sketch} على مقطع جسم واحد.",
+    "section.sketch_skipped": "لم يُضمَّن: {bodies}."
+  },
+  "de": {
+    "cmd.sketch.from_section": "Skizze aus Schnitt erstellen",
+    "section.sketch_made": "{sketch} enthält den Schnitt von {count} Körpern.",
+    "section.sketch_made_one": "{sketch} enthält den Schnitt eines Körpers.",
+    "section.sketch_skipped": "Ausgelassen: {bodies}."
+  },
+  "he": {
+    "cmd.sketch.from_section": "יצירת סקיצה מחתך",
+    "section.sketch_made": "{sketch} מכיל את החתך של {count} גופים.",
+    "section.sketch_made_one": "{sketch} מכיל את החתך של גוף אחד.",
+    "section.sketch_skipped": "לא נכללו: {bodies}."
+  },
+  "ja": {
+    "cmd.sketch.from_section": "断面からスケッチを作成",
+    "section.sketch_made": "{sketch} に {count} 個のボディの断面が入りました。",
+    "section.sketch_made_one": "{sketch} に 1 個のボディの断面が入りました。",
+    "section.sketch_skipped": "除外: {bodies}。"
+  },
+  "ko": {
+    "cmd.sketch.from_section": "단면에서 스케치 만들기",
+    "section.sketch_made": "{sketch}에 본체 {count}개의 단면이 있습니다.",
+    "section.sketch_made_one": "{sketch}에 본체 1개의 단면이 있습니다.",
+    "section.sketch_skipped": "제외됨: {bodies}."
+  },
+  "vi": {
+    "cmd.sketch.from_section": "Tạo phác thảo từ mặt cắt",
+    "section.sketch_made": "{sketch} chứa mặt cắt của {count} khối.",
+    "section.sketch_made_one": "{sketch} chứa mặt cắt của một khối.",
+    "section.sketch_skipped": "Bỏ qua: {bodies}."
+  },
+  "zh": {
+    "cmd.sketch.from_section": "从截面创建草图",
+    "section.sketch_made": "{sketch} 包含 {count} 个实体的截面。",
+    "section.sketch_made_one": "{sketch} 包含一个实体的截面。",
+    "section.sketch_skipped": "未包含：{bodies}。"
+  }
+}

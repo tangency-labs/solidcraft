@@ -379,7 +379,7 @@ const PLANE_NORMAL: &str = "the plane's `normal` must be a direction [x, y, z] o
 
 /// The `plane` parameter: a point on it, its unit normal and, for a named plane, the world axis
 /// along its normal.
-fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
+pub(super) fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
     Ok(match p.get("plane") {
         Some(Value::String(n)) if Plane::named(n.trim()).is_some() => {
             // Apply the same ambiguity check as modelling commands before treating a name as an origin alias.
@@ -443,7 +443,7 @@ fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<
 }
 
 /// How closely a section's curves must meet to close a loop (mm).
-const SECTION_JOIN: f64 = 1e-6;
+pub(super) const SECTION_JOIN: f64 = 1e-6;
 
 /// `inspect.section.measure`: the area, perimeter and centroid of each region where a plane cuts
 /// each body, on the exact faces. Reads only: the section on show stays as it is.

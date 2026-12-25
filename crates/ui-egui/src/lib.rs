@@ -445,6 +445,7 @@ pub mod save_job;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
+pub(crate) mod section_sketch;
 pub mod select_other;
 pub mod selection;
 pub(crate) mod selection_mode;

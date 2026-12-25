@@ -395,6 +395,7 @@ mod pulleys_tests;
 pub(crate) mod scan_align;
 mod script;
 mod section;
+mod section_sketch;
 mod selection;
 pub mod settings;
 mod shaft_spline;
@@ -1108,6 +1109,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(material_properties::COMMANDS.iter());
     v.extend(libraries::COMMANDS.iter());
     v.extend(section::COMMANDS.iter());
+    v.extend(section_sketch::COMMANDS.iter());
     v.extend(view_navigation::COMMANDS.iter());
     v.extend(tab_layouts::COMMANDS.iter());
     v.extend(tab_views::COMMANDS.iter());

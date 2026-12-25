@@ -1,0 +1,61 @@
+//! Create Sketch from Section (#17996) in the window: a button in the Section Analysis dialog and
+//! an entry in the menu of a cut face. Both run `sketch.from_section`, on the plane on show there
+//! and with the selected bodies, or every visible one when none is selected.
+
+use serde_json::{Value, json};
+use solidcraft_engine::SectionPlane;
+
+use crate::SolveApp;
+use crate::dialogs::Dialog;
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::Field;
+use crate::ui_kit::Item;
+
+const CMD: &str = "sketch.from_section";
+const LABEL: &str = "Create Sketch from Section";
+
+/// The entry of a cut face's menu: a sketch on the cut `on`, the one under the pointer (of a
+/// slice, the wall that was clicked). None while a sketch is edited.
+pub(crate) fn menu_item(app: &SolveApp, on: SectionPlane) -> Option<Item> {
+    app.session.active_sketch.is_none().then(|| crate::context_menu::cmd(app, CMD, LABEL).with(params(on, crate::context_menu::sel_bodies(app))))
+}
+
+/// The button of the Section Analysis dialog `d`, on the plane it shows; off until it has one.
+pub(crate) fn dialog_row(app: &mut SolveApp, d: &Dialog, host: &mut impl ToolBody) {
+    let plane = crate::dialogs::section_plane_of(app, d);
+    let mut clicked = false;
+    render(host, [Field::action("sketch_from_section", solidcraft_ui_text::tr_command(CMD, LABEL), plane.is_some(), &mut clicked)]);
+    if let Some(plane) = plane.filter(|_| clicked) {
+        let bodies = d.selected_bodies(&app.session);
+        run(app, params(plane, bodies));
+    }
+}
+
+fn params(on: SectionPlane, bodies: Vec<String>) -> Value {
+    let arr = |v: cad_values::Vec3| [v.x, v.y, v.z];
+    let mut p = json!({"plane": {"origin": arr(on.origin), "normal": arr(on.normal)}});
+    if !bodies.is_empty() {
+        p["bodies"] = json!(bodies);
+    }
+    p
+}
+
+/// Makes the sketch and says what it holds, and which bodies were left out.
+pub(crate) fn run(app: &mut SolveApp, params: Value) {
+    let reply = match app.run(CMD, params) {
+        Ok(reply) => reply,
+        Err(why) => return app.set_status(why, true),
+    };
+    let name = reply["name"].as_str().unwrap_or_default();
+    let mut text = match reply["bodies"].as_array().map_or(0, Vec::len) {
+        1 => tr!("section.sketch_made_one", sketch = name),
+        n => tr!("section.sketch_made", sketch = name, count = &n.to_string()),
+    }
+    .to_string();
+    let skipped: Vec<&str> = reply["skipped"].as_array().into_iter().flatten().filter_map(|b| b["body"].as_str()).collect();
+    if !skipped.is_empty() {
+        text.push(' ');
+        text.push_str(&tr!("section.sketch_skipped", bodies = &skipped.join(", ")));
+    }
+    app.set_localized_status(text, false);
+}

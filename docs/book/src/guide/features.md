@@ -750,6 +750,12 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
 - Right-click a cut face and choose **Edit Section View** to move or flip its plane (the others
   stay as they are), or **Turn Off Section View** to take that plane out; the last one turns the
   section off.
+- **Create Sketch from Section** makes one sketch with the cut of the selected bodies, or of every
+  visible solid body when none is selected: in the menu of a cut face, or in the Section Analysis
+  dialog on the plane it shows. The curves are Intersect's, so they are exact and follow the
+  bodies, and the material is closed profiles ready for Extrude. A sketch always has the whole cut
+  of one plane, whatever the section's other planes hide, and moving or deleting the section
+  leaves it alone. Mesh bodies are left out: use **Fit Curves to Mesh Section** for them.
 - The browser's **Analysis** folder lists each plane as **Section 1**, **Section 2** and so on,
   by the plane's number. Its eye hides and shows that plane, a double-click edits it, and Delete
   in its menu removes it. The folder's own eye hides the planes on show and brings them back;
@@ -769,6 +775,10 @@ lists the area, the perimeter and the number of separate regions, and each regio
 perimeter, centroid and holes. `bodies` names the bodies to measure; without it, every visible
 body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
 are listed in `unmeasured` with the reason, and are not part of the total.
+
+`sketch.from_section` makes the sketch: `section` is the id of a plane of the section (without it,
+the only plane on show), or `plane` gives a plane with no section needed. `bodies` names the bodies
+to cut and `name` the sketch. `skipped` lists the bodies left out, with the reason.
 
 A design can keep several named sections and switch between them. In the Section Analysis
 dialog, **Saved sections** lists them: click one to show it in place of the section on show,
