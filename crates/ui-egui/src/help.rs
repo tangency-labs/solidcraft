@@ -1,6 +1,6 @@
 //! The Help menu (the ? button on the application bar): Documentation (the online book), About
 //! SolidCraft (version, commit, build date, licences, attributions, fonts), the keyboard shortcuts
-//! (read only), Messages (every status message of the run, #2763), and Report an Issue, which
+//! (read only), Messages (every status message of the run, #2763), and Report a problem, which
 //! opens a local editable report draft.
 
 use crate::SolveApp;
@@ -95,7 +95,7 @@ pub fn listed(item: &str) -> bool {
 }
 
 /// Whether a Help menu item can run now: behind an open bug report, the items that open a
-/// window would cover it (#7188). Report an Issue… shows the report.
+/// window would cover it (#7188). Report a Problem… shows the report.
 pub fn available(app: &SolveApp, item: &str) -> bool {
     if item == "updates" && crate::update::STORE_BUILD {
         return false;
@@ -289,7 +289,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
             ("updates", tr!("update.check_for_updates"), "update"),
             ("shortcuts", "Keyboard Shortcuts", "list"),
             ("messages", "Messages…", "list"),
-            ("report", "Report an Issue…", "bug_report"),
+            ("report", "Report a Problem…", "bug_report"),
             ("crashes", "Crash Reports…", "status_error"),
             ("connect", "Connect AI assistants…", "settings"),
             ("install_cli", "Install solidcraft-cli command", "settings"),

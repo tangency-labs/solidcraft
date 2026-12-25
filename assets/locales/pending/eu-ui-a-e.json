@@ -220,7 +220,7 @@
     "ui.crash_card.copy_details": "Kopiatu xehetasunak",
     "ui.crash_card.nothing_lost": "ez da ezer galdu",
     "ui.crash_card.panic": "{command} ustekabean gelditu da",
-    "ui.crash_card.report": "Eman berri",
+    "ui.crash_card.report": "Eman arazo baten berri",
     "ui.crash_card.restored": "{command} komandoak huts egin du, zure diseinua leheneratu da",
     "ui.crash_card.running": "{command} exekutatzen ari zela",
     "ui.crash_card.times": "{count} aldiz gertatu da",

@@ -8,7 +8,7 @@
 macro_rules! security_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
-            /// Report a bug (the title bar's button, Help › Report an Issue, Create Issue) opens the
+            /// Report a problem (the title bar's button, Help, a dialog that failed) opens the
             /// public GitHub draft it opened before tickets, instead of the report that files a ticket.
             report_on_github: bool = false, PAGE_SECURITY => check_id_help("prefs.reports.github", "prefs.reports.github_help");
             /// Sign every saved design with a GnuPG key. The key may be on a smartcard, where it stays.

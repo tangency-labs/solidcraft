@@ -243,7 +243,7 @@ fn home_page_renders_in_the_active_language() {
         let (missing, opened) = missing_recent.split_once('\n').unwrap();
         assert!(texts.iter().any(|text| text.starts_with(&format!("{missing} · "))), "{lang}: missing-file status must remain visible");
         assert!(texts.iter().any(|text| text == opened), "{lang}: the recent timestamp must remain visible");
-        for english in ["New Design", "Open…", "Documentation", "Report an Issue", "What's new", "Recent", "Samples", "Sample Plate"] {
+        for english in ["New Design", "Open…", "Documentation", "Report a problem", "What's new", "Recent", "Samples", "Sample Plate"] {
             assert!(!texts.iter().any(|t| t == english), "{lang}: {english:?} is still painted in English");
         }
     }

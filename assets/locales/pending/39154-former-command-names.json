@@ -1,0 +1,253 @@
+{
+  "en": {
+    "command.former.construction_line": "X-Lines",
+    "command.former.create_issue": "Create Issue",
+    "command.former.pointcloud_insert": "Insert Point Cloud",
+    "command.former.report_bug": "Report a bug",
+    "command.former.sketch_inspect": "Inspect Sketch",
+    "command.former.view_save": "New Named View"
+  },
+  "ar": {
+    "command.former.construction_line": "خطوط مساعدة",
+    "command.former.create_issue": "إنشاء بلاغ",
+    "command.former.pointcloud_insert": "إدراج سحابة نقاط",
+    "command.former.report_bug": "الإبلاغ عن خطأ",
+    "command.former.sketch_inspect": "فحص الرسم",
+    "command.former.view_save": "عرض مسمّى جديد"
+  },
+  "bg": {
+    "command.former.construction_line": "Помощни прави",
+    "command.former.create_issue": "Създаване на проблем",
+    "command.former.report_bug": "Докладване на грешка",
+    "command.former.sketch_inspect": "Инспектиране на скица"
+  },
+  "bs": {
+    "command.former.construction_line": "Pomoćne",
+    "command.former.create_issue": "Prijavi problem",
+    "command.former.report_bug": "Prijavi grešku",
+    "command.former.sketch_inspect": "Pregledaj skicu"
+  },
+  "ca": {
+    "command.former.construction_line": "Línies X",
+    "command.former.create_issue": "Crear una incidència",
+    "command.former.pointcloud_insert": "Inserir un núvol de punts",
+    "command.former.report_bug": "Notificar un error",
+    "command.former.sketch_inspect": "Inspeccionar l'esbós"
+  },
+  "cs": {
+    "command.former.construction_line": "Pom. přímky",
+    "command.former.create_issue": "Vytvořit hlášení",
+    "command.former.pointcloud_insert": "Vložit mračno bodů",
+    "command.former.report_bug": "Nahlásit chybu",
+    "command.former.sketch_inspect": "Prozkoumat náčrt"
+  },
+  "da": {
+    "command.former.construction_line": "Hjælpelinjer",
+    "command.former.create_issue": "Opret fejlrapport",
+    "command.former.pointcloud_insert": "Indsæt punktsky",
+    "command.former.report_bug": "Rapportér en fejl",
+    "command.former.sketch_inspect": "Undersøg skitse"
+  },
+  "de": {
+    "command.former.construction_line": "Hilfslinien",
+    "command.former.create_issue": "Problem melden",
+    "command.former.pointcloud_insert": "Punktwolke einfügen",
+    "command.former.report_bug": "Fehler melden",
+    "command.former.sketch_inspect": "Skizze prüfen",
+    "command.former.view_save": "Neue benannte Ansicht"
+  },
+  "es": {
+    "command.former.create_issue": "Crear incidencia",
+    "command.former.pointcloud_insert": "Insertar nube de puntos",
+    "command.former.report_bug": "Notificar un error",
+    "command.former.sketch_inspect": "Inspeccionar boceto"
+  },
+  "eu": {
+    "command.former.create_issue": "Sortu arazoa",
+    "command.former.pointcloud_insert": "Txertatu puntu-hodeia",
+    "command.former.report_bug": "Eman errore baten berri",
+    "command.former.sketch_inspect": "Aztertu bozetoa"
+  },
+  "fi": {
+    "command.former.construction_line": "Apuviivat",
+    "command.former.create_issue": "Luo ilmoitus",
+    "command.former.pointcloud_insert": "Lisää pistepilvi",
+    "command.former.report_bug": "Ilmoita virheestä",
+    "command.former.sketch_inspect": "Tarkastele luonnosta"
+  },
+  "fr": {
+    "command.former.create_issue": "Créer un ticket",
+    "command.former.pointcloud_insert": "Insérer un nuage de points",
+    "command.former.report_bug": "Signaler un bug",
+    "command.former.sketch_inspect": "Inspecter l’esquisse"
+  },
+  "gl": {
+    "command.former.construction_line": "Liñas aux.",
+    "command.former.create_issue": "Crear incidencia",
+    "command.former.report_bug": "Informar dun erro",
+    "command.former.sketch_inspect": "Inspeccionar o bosquexo"
+  },
+  "he": {
+    "command.former.construction_line": "קווי עזר",
+    "command.former.create_issue": "יצירת דיווח",
+    "command.former.pointcloud_insert": "הוספת ענן נקודות",
+    "command.former.report_bug": "דיווח על באג",
+    "command.former.sketch_inspect": "בדיקת סקיצה",
+    "command.former.view_save": "תצוגה שמורה חדשה"
+  },
+  "hi": {
+    "command.former.construction_line": "X-रेखाएँ"
+  },
+  "hr": {
+    "command.former.construction_line": "Pomoćne",
+    "command.former.create_issue": "Prijavi problem",
+    "command.former.report_bug": "Prijavi pogrešku",
+    "command.former.sketch_inspect": "Pregledaj skicu"
+  },
+  "hu": {
+    "command.former.create_issue": "Hibajegy létrehozása",
+    "command.former.sketch_inspect": "Vázlat vizsgálata"
+  },
+  "id": {
+    "command.former.create_issue": "Buat Issue",
+    "command.former.report_bug": "Laporkan bug",
+    "command.former.sketch_inspect": "Inspeksi Sketsa"
+  },
+  "it": {
+    "command.former.construction_line": "Linee aus.",
+    "command.former.create_issue": "Crea segnalazione",
+    "command.former.pointcloud_insert": "Inserisci nuvola di punti",
+    "command.former.report_bug": "Segnala un errore",
+    "command.former.sketch_inspect": "Esamina schizzo"
+  },
+  "ja": {
+    "command.former.construction_line": "補助線",
+    "command.former.create_issue": "Issueを作成",
+    "command.former.pointcloud_insert": "点群を挿入",
+    "command.former.report_bug": "不具合を報告",
+    "command.former.sketch_inspect": "スケッチを検査",
+    "command.former.view_save": "新規名前付きビュー"
+  },
+  "ka": {
+    "command.former.create_issue": "შეტყობინების შექმნა",
+    "command.former.pointcloud_insert": "წერტილების ღრუბლის ჩასმა",
+    "command.former.report_bug": "შეცდომის შეტყობინება",
+    "command.former.sketch_inspect": "ესკიზის შემოწმება"
+  },
+  "ko": {
+    "command.former.construction_line": "보조선",
+    "command.former.create_issue": "이슈 만들기",
+    "command.former.pointcloud_insert": "포인트 클라우드 삽입",
+    "command.former.report_bug": "버그 신고",
+    "command.former.sketch_inspect": "스케치 검사",
+    "command.former.view_save": "새 이름 있는 보기"
+  },
+  "lo": {
+    "command.former.create_issue": "ສ້າງລາຍການແຈ້ງບັນຫາ",
+    "command.former.report_bug": "ລາຍງານຂໍ້ຜິດພາດ",
+    "command.former.sketch_inspect": "ກວດເບິ່ງເສັ້ນຮ່າງ"
+  },
+  "lv": {
+    "command.former.construction_line": "Palīglīnijas",
+    "command.former.create_issue": "Izveidot ziņojumu",
+    "command.former.pointcloud_insert": "Ievietot punktu mākoni",
+    "command.former.report_bug": "Ziņot par kļūdu",
+    "command.former.sketch_inspect": "Pārbaudīt skici"
+  },
+  "ms": {
+    "command.former.construction_line": "Garis bantu",
+    "command.former.create_issue": "Cipta Isu",
+    "command.former.report_bug": "Laporkan pepijat",
+    "command.former.sketch_inspect": "Periksa Lakaran"
+  },
+  "nb": {
+    "command.former.construction_line": "Hjelpelinjer",
+    "command.former.create_issue": "Opprett sak",
+    "command.former.report_bug": "Rapporter en feil",
+    "command.former.sketch_inspect": "Inspiser skisse"
+  },
+  "nl": {
+    "command.former.construction_line": "Hulplijnen",
+    "command.former.create_issue": "Issue aanmaken",
+    "command.former.report_bug": "Bug melden",
+    "command.former.sketch_inspect": "Schets inspecteren"
+  },
+  "pl": {
+    "command.former.create_issue": "Utwórz zgłoszenie",
+    "command.former.pointcloud_insert": "Wstaw chmurę punktów",
+    "command.former.report_bug": "Zgłoś błąd",
+    "command.former.sketch_inspect": "Sprawdź szkic"
+  },
+  "pt-BR": {
+    "command.former.construction_line": "Linhas aux.",
+    "command.former.create_issue": "Criar issue",
+    "command.former.pointcloud_insert": "Inserir nuvem de pontos",
+    "command.former.report_bug": "Relatar um bug",
+    "command.former.sketch_inspect": "Inspecionar esboço"
+  },
+  "pt-PT": {
+    "command.former.construction_line": "Linhas aux.",
+    "command.former.create_issue": "Criar issue",
+    "command.former.report_bug": "Comunicar um erro",
+    "command.former.sketch_inspect": "Inspecionar esboço"
+  },
+  "ro": {
+    "command.former.construction_line": "Linii aux.",
+    "command.former.create_issue": "Creează raport",
+    "command.former.report_bug": "Raportează o eroare",
+    "command.former.sketch_inspect": "Inspectează schița"
+  },
+  "ru": {
+    "command.former.create_issue": "Создать Issue",
+    "command.former.report_bug": "Сообщить об ошибке",
+    "command.former.sketch_inspect": "Инспекция эскиза"
+  },
+  "sr": {
+    "command.former.construction_line": "Пом. праве",
+    "command.former.create_issue": "Пријави проблем",
+    "command.former.report_bug": "Пријави грешку",
+    "command.former.sketch_inspect": "Прегледај скицу"
+  },
+  "sv": {
+    "command.former.create_issue": "Skapa ärende",
+    "command.former.pointcloud_insert": "Infoga punktmoln",
+    "command.former.report_bug": "Rapportera ett fel",
+    "command.former.sketch_inspect": "Granska skiss"
+  },
+  "tr": {
+    "command.former.construction_line": "Yardımcılar",
+    "command.former.create_issue": "Sorun Oluştur",
+    "command.former.pointcloud_insert": "Nokta Bulutu Ekle",
+    "command.former.report_bug": "Hata bildir",
+    "command.former.sketch_inspect": "Eskizi incele"
+  },
+  "uk": {
+    "command.former.construction_line": "Доп. лінії",
+    "command.former.create_issue": "Створити повідомлення про проблему",
+    "command.former.pointcloud_insert": "Вставити хмару точок",
+    "command.former.report_bug": "Повідомити про помилку",
+    "command.former.sketch_inspect": "Перевірити ескіз"
+  },
+  "vi": {
+    "command.former.construction_line": "Đường phụ",
+    "command.former.create_issue": "Tạo Issue",
+    "command.former.pointcloud_insert": "Chèn đám mây điểm",
+    "command.former.report_bug": "Báo cáo lỗi",
+    "command.former.sketch_inspect": "Kiểm tra Phác thảo",
+    "command.former.view_save": "Tạo góc nhìn đã lưu mới"
+  },
+  "zh": {
+    "command.former.construction_line": "辅助线",
+    "command.former.create_issue": "创建 Issue",
+    "command.former.pointcloud_insert": "插入点云",
+    "command.former.report_bug": "报告缺陷",
+    "command.former.sketch_inspect": "检查草图",
+    "command.former.view_save": "新建命名视图"
+  },
+  "zh-TW": {
+    "command.former.construction_line": "輔助線",
+    "command.former.create_issue": "創建 Issue",
+    "command.former.report_bug": "報告缺陷",
+    "command.former.sketch_inspect": "檢查草圖"
+  }
+}

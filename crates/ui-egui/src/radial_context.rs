@@ -61,7 +61,7 @@ pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
     let caption = match id {
         "solid.press_pull" => Some("Press Pull"),
         "solid.hole" => Some("Hole"),
-        "sketch.create" => Some("Create Sketch"),
+        "sketch.create" => Some("New Sketch"),
         "solid.extrude" => Some("Extrude"),
         "solid.move" => Some("Move/Copy"),
         "sketch.line" => Some("Line"),

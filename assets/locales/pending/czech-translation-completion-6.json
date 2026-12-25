@@ -672,7 +672,7 @@
     "ui.crash_card.copy_details": "Kopírovat podrobnosti",
     "ui.crash_card.nothing_lost": "nic se neztratilo",
     "ui.crash_card.panic": "{command} se neočekávaně zastavil",
-    "ui.crash_card.report": "Nahlásit",
+    "ui.crash_card.report": "Nahlásit problém",
     "ui.crash_card.restored": "{command} selhal, návrh byl obnoven",
     "ui.crash_card.running": "při běhu {command}",
     "ui.crash_card.times": "stalo se {count}×",

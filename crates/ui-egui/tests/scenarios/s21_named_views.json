@@ -60,7 +60,7 @@
  {
   "call": "ui.menuPick",
   "params": {
-   "item": "New Named View"
+   "item": "Save Named View"
   }
  },
  {

@@ -50,7 +50,7 @@ Shrink while the same failure, with the same message, still happens. Re-run afte
 - Write the report with `reference/report-template.md`. Title `<Area>: <what fails>`, such as `Fillet: a radius above half the edge's face fails with "…"`.
 - Show the user the finished report. File it only after they approve, in one of these ways:
   - **From the app**, when you drive it (the control channel, or MCP through `solidcraft-cli mcp --connect`): `diagnostics.report_issue`, below.
-  - **By the user**, with **Report a bug** in the app's title bar: a form for a ticket on tickets.solidcraft.io, where they paste your report and choose the attachments. If they turned on **Report a bug opens a public GitHub draft instead** in Preferences, it opens a public GitHub issue draft, not the form.
+  - **By the user**, with **Report a problem** in the app's title bar: a form for a ticket on tickets.solidcraft.io, where they paste your report and choose the attachments. If they turned on **Report a problem opens a public GitHub draft instead** in Preferences, it opens a public GitHub issue draft, not the form.
   - **As a GitHub issue**, headless or when the user prefers it: `gh issue create -R tangency-labs/solidcraft --label bug --title "…" --body-file report.md`.
 
 ## 7. Filing from the app

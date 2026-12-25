@@ -163,7 +163,7 @@
   "cmd.sketch_insert_airfoil": "Txertatu hegal-profila",
   "cmd.sketch_insert_dxf": "Txertatu DXF",
   "cmd.sketch_insert_svg": "Txertatu SVG",
-  "cmd.sketch_inspect": "Aztertu bozetoa",
+  "cmd.sketch_inspect": "Bozetoaren txostena",
   "cmd.sketch_intersection_curve": "Ebakidura-kurba",
   "cmd.sketch_isoparametric_curve": "Kurba isoparametrikoa",
   "cmd.sketch_line3d": "3D lerroa",

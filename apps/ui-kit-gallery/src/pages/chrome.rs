@@ -21,7 +21,7 @@ pub const APP_BAR: Page = Page {
         "app_bar::Handles",
         "app_bar::HEIGHT",
     ],
-    what: "The bar across the top of the window: the mark and name, Home, File, the file actions, search, help, settings and Report a bug. The app describes it each frame and runs the actions it returns.",
+    what: "The bar across the top of the window: the mark and name, Home, File, the file actions, search, help, settings and Report a problem. The app describes it each frame and runs the actions it returns.",
     usage: r#"
 let out = ui_kit::app_bar::show(ui, &ui_kit::app_bar::AppBar {
     name: "SolidCraft", file: "File", home, actions: vec![save, undo], help, settings, report, /* â€¦ */
@@ -52,7 +52,7 @@ for action in out.actions { /* BarAction::Home, File { rect }, Button { id }, â€
             help: app_bar::BarButton { narrow: false, ..button("help", "help", "Help") },
             settings: app_bar::BarButton { narrow: false, ..button("settings", "settings", "Settings") },
             pills: Vec::new(),
-            report: app_bar::Report { label: "Report a bug", tip: "Report a problem", icon_only: false },
+            report: app_bar::Report { label: "Report a problem", tip: "Report a problem", icon_only: false },
             search: false,
             search_shortcut: None,
             assistant: false,

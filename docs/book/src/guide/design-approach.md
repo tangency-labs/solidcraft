@@ -84,7 +84,7 @@ design quick and makes the assembly when its structure is clear.
 
 | You want to | Start with | Read |
 |---|---|---|
-| Model a part from scratch | **New Sketch** (Create Sketch) on an origin plane, constrain and dimension it, Extrude or Revolve | [Sketching](sketching.md), [Solid features](features.md) |
+| Model a part from scratch | **New Sketch** on an origin plane, constrain and dimension it, Extrude or Revolve | [Sketching](sketching.md), [Solid features](features.md) |
 | Make a design you can resize | User parameters, added with **Parameters** (Change Parameters), used in sketch dimensions and feature inputs | [Parameters and expressions](parameters.md) |
 | Build an assembly | Bodies turned into components, or New Component, then joints | [Components and joints](assemblies.md) |
 | Design a bent sheet part | A base flange from a sketch, then flanges, hems and folds under a sheet metal rule | [Sheet metal](sheet-metal.md) |
@@ -120,7 +120,7 @@ The full list, with what each term must not be confused with, is in the
 - **Help (?) › Keyboard Shortcuts** lists the shortcuts; see also
   [Keyboard shortcuts](shortcuts.md).
 - The [command reference](../reference/commands.md) describes every command and its parameters.
-- **Report a bug**, in the title bar, drafts an issue report with the details the maintainers
+- **Report a problem**, in the title bar, drafts an issue report with the details the maintainers
   need, for you to review and file on GitHub; the app doesn't send anything itself.
 - Questions and ideas: the [Discord](https://discord.gg/FtU4NQNVDH) and the
   [issue tracker](https://github.com/tangency-labs/solidcraft/issues).

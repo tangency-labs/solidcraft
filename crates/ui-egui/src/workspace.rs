@@ -1964,9 +1964,9 @@ mod tests {
             assert!(english.values().any(|value| value == label), "untranslated ribbon label {label}");
         }
         assert_eq!(ribbon_button_label(solidcraft_engine_app::find_command("sketch.create").unwrap()), "New Sketch");
-        assert_eq!(solidcraft_engine_app::find_command("sketch.create").unwrap().label, "Create Sketch");
+        assert_eq!(solidcraft_engine_app::find_command("sketch.create").unwrap().label, "New Sketch");
         let construction = crate::sketch_families::family("sketch.construction_line").unwrap();
-        assert_eq!(ribbon_family_label(construction), "X-Lines");
+        assert_eq!(ribbon_family_label(construction), "Constr. Line");
         assert_eq!(construction.label, "Construction Line");
     }
 
@@ -1991,16 +1991,7 @@ mod tests {
         assert!(!shortens("Mass Center", "Center of Mass") && !shortens("Resize Part", "Change Part Size"));
         // Buttons with words of their own. Give a new button its command's words instead of adding
         // it here; one that is put right leaves the list.
-        let own_words = [
-            "annotation.frame.add",
-            "assemble.begin",
-            "drawing.gdt",
-            "pointcloud.insert",
-            "sketch.construction_line",
-            "sketch.create",
-            "sketch.inspect",
-            "view.save",
-        ];
+        let own_words = ["annotation.frame.add", "assemble.begin", "drawing.gdt"];
         // The Render workspace names its controls by what they set; they are on no ribbon tab.
         let found: Vec<&str> = RIBBON_LABELS
             .iter()

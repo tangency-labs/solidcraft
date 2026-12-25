@@ -2061,7 +2061,7 @@ mod tests {
         h.app.dialog.as_mut().unwrap().error = Some(error.clone());
         h.frames(3);
         let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len());
-        h.step(&json!({"widget":"Create Issue…"})).unwrap();
+        h.step(&json!({"widget":"Report a problem…"})).unwrap();
         let draft = h.app.issue_report.draft.as_ref().unwrap();
         assert!(draft.body.contains("solid.combine") && draft.body.contains("Cutter") && draft.body.contains(&format!("{error:?}")));
         assert!(h.app.dialog.is_some(), "reporting must not cancel the live feature dialog");

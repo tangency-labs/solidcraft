@@ -1144,7 +1144,7 @@ fn command_list_reports_default_ribbon_placements() {
     assert!(entry("sketch.create")["ribbon"].as_array().unwrap().contains(&json!({
         "tab": "Model", "group": "Sketch", "label": "New Sketch", "in_menu": false
     })));
-    assert_eq!(entry("sketch.create")["label"], "Create Sketch");
+    assert_eq!(entry("sketch.create")["label"], "New Sketch");
     assert!(entry("parameters.change")["ribbon"].as_array().unwrap().iter().any(|p| p["group"] == "Configure"));
     assert_eq!(entry("sketch.solve")["ribbon"], json!([]));
 }

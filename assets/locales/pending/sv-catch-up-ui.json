@@ -876,7 +876,7 @@
     "ui.crash_card.copy_details": "Kopiera detaljer",
     "ui.crash_card.nothing_lost": "inget gick förlorat",
     "ui.crash_card.panic": "{command} avbröts oväntat",
-    "ui.crash_card.report": "Rapportera",
+    "ui.crash_card.report": "Rapportera ett problem",
     "ui.crash_card.restored": "{command} misslyckades, din konstruktion återställdes",
     "ui.crash_card.running": "under körning av {command}",
     "ui.crash_card.times": "inträffade {count} gånger",

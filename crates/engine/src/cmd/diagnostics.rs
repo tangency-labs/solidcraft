@@ -21,7 +21,7 @@ const REPORT_CONTRACT: TypedContract<ReportIssueParams> = TypedContract::new();
 const REPORT_STATUS_CONTRACT: TypedContract<ReportIssueStatusParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("diagnostics.report_issue", "Report an Issue", crate::checked!("diagnostics.report_issue", report_issue))
+    CommandSpec::new("diagnostics.report_issue", "Report a Problem", crate::checked!("diagnostics.report_issue", report_issue))
         .icon("bug_report")
         .noundo()
         .contract(&REPORT_CONTRACT)

@@ -2382,7 +2382,7 @@
     "ui.crash_card.copy_details": "Kopioi tiedot",
     "ui.crash_card.nothing_lost": "mitään ei menetetty",
     "ui.crash_card.panic": "{command} pysähtyi odottamatta",
-    "ui.crash_card.report": "Ilmoita",
+    "ui.crash_card.report": "Ilmoita ongelmasta",
     "ui.crash_card.restored": "{command} epäonnistui, mallisi palautettiin",
     "ui.crash_card.running": "suoritettaessa komentoa {command}",
     "ui.crash_card.times": "tapahtui {count} kertaa",

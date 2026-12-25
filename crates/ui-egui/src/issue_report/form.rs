@@ -260,7 +260,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     let compact = cards * t.form_card_width < actions_width + 2.0 * t.space_12 + 2.0 * t.space_6 + t.space_8;
     let open_label = if compact { "Open GitHub" } else { "Open GitHub issue form" };
     let close_label = if compact { "" } else { "Close draft" };
-    let (closed, mut action) = ui_kit::Window::new(Id::unique("sc_issue_report"), "bug_report", tr_label("Report a bug"))
+    let (closed, mut action) = ui_kit::Window::new(Id::unique("sc_issue_report"), "bug_report", tr!("report.title"))
         .cards(cards)
         // Opens at the top middle, and its title band drags it off what the report is about
         // (#9916).

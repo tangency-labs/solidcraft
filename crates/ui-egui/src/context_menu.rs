@@ -883,7 +883,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::SketchLink { sketch, link } => sketch_link_items(app, *sketch, link),
         Target::SketchGroup { sketch, group } => sketch_group_row_items(app, *sketch, group),
         Target::Origin => crate::browser::origin_items(app),
-        Target::NamedViews => vec![act("ui.newView", "New Named View", "perspective")],
+        Target::NamedViews => vec![act("ui.newView", "Save Named View", "perspective")],
         Target::ViewGizmo => view_gizmo_items(app),
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
@@ -1577,7 +1577,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // A curved face, or several faces, have no one plane to sketch on, offset or extrude from;
         // Press Pull offsets them.
         if one_flat {
-            v.push(cmd(app, "sketch.create", "Create Sketch"));
+            v.push(cmd(app, "sketch.create", "New Sketch"));
             v.push(cmd(app, "solid.extrude", "Extrude"));
             v.push(cmd(app, "construct.plane.offset", "Offset Plane"));
         } else {
@@ -1728,7 +1728,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // there, with Look At and Section View (as on a face, #28448) beside it; on empty space
         // it is the toolbar's, which asks for the plane or face. A plane resized by hand offers
         // its size back.
-        let sketch = cmd(app, "sketch.create", "Create Sketch");
+        let sketch = cmd(app, "sketch.create", "New Sketch");
         match &app.menu.plane {
             Some(plane) => {
                 v.push(sketch.with(json!({ "plane": plane })));
@@ -2094,7 +2094,7 @@ fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let targets = crate::timeline::menu_targets(app, id);
     let mut items = Vec::new();
     if matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { .. }) {
-        items.push(cmd(app, "sketch.create", "Create Sketch").with(json!({ "plane": f.name })));
+        items.push(cmd(app, "sketch.create", "New Sketch").with(json!({ "plane": f.name })));
         items.push(section_view_item(&f.name));
         items.push(Item::sep());
     }
@@ -2130,7 +2130,7 @@ fn section_view_item(plane: &str) -> Item {
 fn origin_plane_items(app: &SolveApp, name: &str) -> Vec<Item> {
     let visible = !app.session.visibility.hidden_origin.iter().any(|h| h == name);
     vec![
-        cmd(app, "sketch.create", "Create Sketch").with(json!({ "plane": name })),
+        cmd(app, "sketch.create", "New Sketch").with(json!({ "plane": name })),
         section_view_item(name),
         Item::sep(),
         act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [name], "show": !visible })),

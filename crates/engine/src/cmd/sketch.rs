@@ -124,7 +124,7 @@ const POLYGON_CIRCUMSCRIBED_CONTRACT: TypedContract<PolygonCircumscribedParams> 
 const POLYGON_EDGE_CONTRACT: TypedContract<PolygonEdgeParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("sketch.create", "Create Sketch", crate::checked!("sketch.create", create_sketch)).begins_edit()
+    CommandSpec::new("sketch.create", "New Sketch", crate::checked!("sketch.create", create_sketch)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("sketch")
         .from_selection(super::model_selection::sketch_plane)

@@ -43,7 +43,7 @@ fn fixture() -> Harness {
 
 /// #10181: the Project panel left open by a sketch that ends offers its context error
 /// ("`sketch.project` is not available right now: no sketch is being edited") as something to
-/// report: the dialog draws a "Create Issue…" button for a refusal that only says the sketch
+/// report: the dialog draws a "Report a problem…" button for a refusal that only says the sketch
 /// is gone, which is guidance, not a failure.
 #[test]
 fn a_context_error_offers_no_create_issue_button_10181() {
