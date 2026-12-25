@@ -68,11 +68,11 @@ pub struct ZebraLightParams {
     /// Light line only: a point the light runs through. Default: as far from the middle of the
     /// visible bodies as their box is across, above them, or in front of them (−Y) for a light
     /// that runs closer to Z than 45°.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "light_at")]
     pub at: Option<Point3>,
     /// Light line only: how wide the band is on a flat face, more than 0 and less than 1e6 mm; on
     /// a round it is narrower. Default: a twentieth of the visible bodies' box across.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "light_width")]
     pub width: Option<LengthExpr>,
 }
 
@@ -115,6 +115,23 @@ impl ShownZebra {
 fn light_direction<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f64; 3], D::Error> {
     let direction = crate::cmd::axis_dir_form(&Value::deserialize(d)?);
     direction.map(Into::into).map_err(|_| serde::de::Error::custom(whole("`light.direction` must be X, Y, Z or a non-zero [x, y, z]")))
+}
+
+/// A light line's point.
+fn light_at<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Point3>, D::Error> {
+    light_field(d, "at")
+}
+
+/// A light line's width.
+fn light_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>, D::Error> {
+    light_field(d, "width")
+}
+
+/// The light's optional field `key`, whose refusal names the field and not the light.
+fn light_field<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D, key: &str) -> Result<Option<T>, D::Error> {
+    let field = Option::<Value>::deserialize(d)?;
+    let read = field.map(serde_json::from_value).transpose();
+    read.map_err(|problem| serde::de::Error::custom(whole(format!("`light.{key}` {problem}"))))
 }
 
 /// The light, given as an object: a bare direction is refused by name, not read as the fields of

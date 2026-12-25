@@ -955,22 +955,28 @@ fn a_light_line_stands_where_a_cylinder_faces_the_light() {
     let mut s =
         session(&[("solid.box", json!({"length": 60, "width": 40, "height": 20})), ("solid.fillet", json!({"edges": [[30, 0, 20]], "radius": 10}))]);
     s.execute("inspect.zebra", &json!({"pattern": "light_line"})).unwrap();
-    let cam = view::home_camera(&s).unwrap();
+    let home = view::home_camera(&s).unwrap();
     let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
-    let scene = view::scene_with_guides(&s, &cam, &[], guides).unwrap();
-    let img = c.rgba(&scene, &cam, SIZE.0, SIZE.1).unwrap();
-    let white = |p: Vec3| {
-        let (x, y, _) = cam.to_screen(p, f64::from(SIZE.0), f64::from(SIZE.1), scene.radius).unwrap();
-        pixels(&img).nth((y as u32 * SIZE.0 + x as u32) as usize).unwrap()[..3].iter().all(|&v| v > 225)
-    };
-    for x in (8..=228).map(|k| f64::from(k) * 0.25).filter(|x| ((x - 30.0).abs() - 1.87).abs() > 0.6) {
-        for up in [10.0_f64, 30.0, 50.0, 70.0] {
-            let (sin, cos) = up.to_radians().sin_cos();
-            let on_round = Vec3::new(x, 10.0 - 10.0 * cos, 10.0 + 10.0 * sin);
-            assert_eq!(white(on_round), (x - 30.0).abs() < 1.87, "on the round at x {x}, {up} degrees up");
-        }
-        for y in (0..=8).map(|k| 10.0 + 0.25 * f64::from(k)) {
-            assert!(!white(Vec3::new(x, y, 20.0)), "a stray line beside the round at x {x}, y {y}");
+    for turn in 0..6 {
+        let cam = Camera { yaw: home.yaw + 0.06 * f64::from(turn), ..home };
+        let scene = view::scene_with_guides(&s, &cam, &[], guides).unwrap();
+        let img = c.rgba(&scene, &cam, SIZE.0, SIZE.1).unwrap();
+        let drawn: Vec<[u8; 4]> = pixels(&img).collect();
+        let white = |x: f64, up: f64| {
+            // On the round `up` degrees from its foot, and past 90 on along the top.
+            let (sin, cos) = up.min(90.0).to_radians().sin_cos();
+            let p = Vec3::new(x, 10.0 - 10.0 * cos + (up - 90.0).max(0.0) / 10.0, 10.0 + 10.0 * sin);
+            let (x, y, _) = cam.to_screen(p, f64::from(SIZE.0), f64::from(SIZE.1), scene.radius).unwrap();
+            drawn[(y as u32 * SIZE.0 + x as u32) as usize][..3].iter().all(|&v| v > 225)
+        };
+        for x in (8..=228).map(|k| f64::from(k) * 0.25).filter(|x| ((x - 30.0).abs() - 1.87).abs() > 0.6) {
+            for up in [10.0, 30.0, 50.0, 70.0] {
+                assert_eq!(white(x, up), (x - 30.0).abs() < 1.87, "on the round at x {x}, {up} degrees up, view {turn}");
+            }
+            // The band ends with the round, where the edge is drawn over it.
+            for up in (0..=30).map(|k| 86.0 + f64::from(k)).filter(|_| (x - 30.0).abs() > 1.87) {
+                assert!(!white(x, up), "a stray line where the round meets the top at x {x}, {up}, view {turn}");
+            }
         }
     }
 }

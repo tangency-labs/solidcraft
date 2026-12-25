@@ -466,12 +466,17 @@ fn a_light_line_across_a_cylinder_is_an_arc_on_the_side_of_the_light() {
         }
         assert!(!bright(top(Vec3::new(9.0 * turn.sin(), 0.0, 15.0))), "the flat end is plain");
     }
-    // In the middle of this view the normal comes along the light and goes on past it. The way to
-    // the light changes sides there, which is no line: not at any height off the arc.
-    for step in -20..=20 {
-        let y = f64::from(step) * 0.1;
-        for z in [-14.0, -9.0, -3.0, 2.0, 12.0, 14.0] {
-            assert!(!bright(left(Vec3::new(-10.0, y, z))), "a stray line at y {y}, z {z}");
+    // At the cylinder's left the normal comes along the light and goes on past it. The way to the
+    // light changes sides there, which is no line: not at any height off the arc. Several views,
+    // as only some pixels straddle the place.
+    for turned in 0..8 {
+        let side = from(StandardView::Left);
+        let at = pixels_of(c, solid(cylinder()), Vec::new(), light, Camera { yaw: side.yaw + 0.05 + 0.07 * f64::from(turned), ..side });
+        for step in -30..=30 {
+            let y = f64::from(step) * 0.05;
+            for z in [-14.0, -9.0, -3.0, 2.0, 12.0, 14.0] {
+                assert!(!bright(at(Vec3::new(-(100.0 - y * y).sqrt(), y, z))), "a stray line at y {y}, z {z} in view {turned}");
+            }
         }
     }
 }
