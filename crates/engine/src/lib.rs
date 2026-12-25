@@ -2303,7 +2303,7 @@ pub(crate) struct Checkpoint {
     redo_watch: Option<RedoWatch>,
     pub section: SectionState,
     pub internal: bool,
-    /// What a batch or a tool goes back to while it runs ([`Session::hold_checkpoint`]).
+    /// What a batch or a tool goes back to while it runs ([`Session::held_checkpoint`]).
     held: bool,
 }
 
@@ -7142,16 +7142,24 @@ impl Session {
     /// Remember the design, editing sessions, open drawing, pending positions, undo history and
     /// section; returns the checkpoint's id.
     pub fn checkpoint(&mut self) -> u64 {
-        self.push_checkpoint(false)
+        self.push_checkpoint(false, false)
     }
 
     /// Take an internal temporary checkpoint that does not count toward or evict the user's
     /// [`MAX_CHECKPOINTS`] milestone slots.
     pub fn internal_checkpoint(&mut self) -> u64 {
-        self.push_checkpoint(true)
+        self.push_checkpoint(true, false)
     }
 
-    fn push_checkpoint(&mut self, internal: bool) -> u64 {
+    /// Take the checkpoint a batch or a tool itself goes back to (#40374). It is held from the start:
+    /// it pushes out no other, ordinary or internal, and none of those taken while it runs pushes it
+    /// out. It is dropped when the batch or tool ends. One left behind goes once
+    /// [`MAX_CHECKPOINTS`] later ones were held; a batch within a tool holds one each.
+    pub fn held_checkpoint(&mut self) -> u64 {
+        self.push_checkpoint(true, true)
+    }
+
+    fn push_checkpoint(&mut self, internal: bool, held: bool) -> u64 {
         let id = self.next_checkpoint;
         self.next_checkpoint += 1;
         self.checkpoints.push(Checkpoint {
@@ -7176,9 +7184,9 @@ impl Session {
             redo_watch: self.redo_watch.clone(),
             section: self.section_state(),
             internal,
-            held: false,
+            held,
         });
-        self.keep_last_checkpoints(|c| !c.held && c.internal == internal);
+        self.keep_last_checkpoints(|c| c.held == held && c.internal == internal);
         id
     }
 
@@ -7188,16 +7196,6 @@ impl Session {
             && let Some(pos) = self.checkpoints.iter().position(kind)
         {
             self.checkpoints.remove(pos);
-        }
-    }
-
-    /// Checkpoint `id` is what a batch or a tool goes back to: none taken while it runs, internal
-    /// ones included, pushes it out (#40374). It drops it when it ends. One left behind goes once
-    /// [`MAX_CHECKPOINTS`] later ones were held.
-    pub fn hold_checkpoint(&mut self, id: u64) {
-        if let Some(c) = self.checkpoints.iter_mut().find(|c| c.id == id) {
-            c.held = true;
-            self.keep_last_checkpoints(|c| c.held);
         }
     }
 
@@ -8919,10 +8917,8 @@ impl Session {
         let mut ahead = self.ahead_for(commands);
         ahead.0.next_checkpoint = self.next_checkpoint;
         if rollback {
-            // An internal one, as the batch's own: it pushes out none of those `commands` go back to.
-            let own = ahead.0.internal_checkpoint();
-            ahead.0.hold_checkpoint(own);
-            ahead.1 = Some(own);
+            // A held one, as the batch's own: it pushes out none of those `commands` go back to.
+            ahead.1 = Some(ahead.0.held_checkpoint());
         }
         for _ in 0..taken {
             ahead.0.checkpoint();
