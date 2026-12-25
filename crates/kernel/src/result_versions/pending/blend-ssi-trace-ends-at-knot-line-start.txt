@@ -1,1 +1,0 @@
-blend: a trace that comes to a start point put on a C0 knot line ends there, not just past it (#38881)

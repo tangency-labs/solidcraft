@@ -494,6 +494,13 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
             set(&[".edges[*].curve.end[*]"]),
             &["assemblies/cov-contact-check-touching-faces-do-not-overlap.json:b725"],
         ),
+        // a line from -217.7 to -6.9 along z, whose end comes back 2.8e-14 mm off: one rounding
+        // step of a number the size of its start, which the kernel's line, point plus its vector,
+        // is worked out from. The edge's tolerance is 2e-5
+        (
+            set(&[".edges[*].curve.end[*]"]),
+            &["fillets/38397-floor-round-a-hair-under-the-upright-ones.json:b8"],
+        ),
         // six blend faces of a cut wall, each on a part of its net (face 10 on u 629.5 to 764.0 of
         // 299.2 to 767.6; the other corpus blends span their nets whole). Adopting the
         // definition (`procedural_blend::convert::adopt_definitions`) sets the face's surface
