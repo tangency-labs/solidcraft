@@ -908,6 +908,50 @@ fn two_chamfers_made_after_a_round_at_their_corner_mitre_on_it() {
     assert_eq!(b.counts().unwrap()[0], 9);
 }
 
+/// The 40 x 30 x 10 plate with its top edge over x = 0 and its bottom edge at y = 30 rounded at
+/// `r`, and the upright edge (0, 30) between them, which runs on smoothly into both rounds,
+/// chamfered `d`, at least `r`. The chamfer's face runs past the plate at both ends, so both its
+/// rails are cut twice, and each rail was then followed on one piece only: on this plate that was
+/// a piece past its end for both, and the chamfer took nothing off and was reported as made; on
+/// its mirror image it was cut. Both now take off the corner's prism, `10 d^2 / 2`, less what
+/// the two rounds had already taken from it. Each is `g(x) = r - sqrt(2 r x - x^2)` deep at `x`
+/// from its wall, so it took the integral of `(d - x) g(x)` from 0 to `r`,
+/// `d r^2 (1 - pi / 4) - r^3 (5 / 6 - pi / 4)`.
+#[test]
+fn an_upright_edge_between_two_smaller_rounds_is_chamfered() {
+    all_fixes();
+    let r = 1.25;
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let mirror = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    for mirrored in [false, true] {
+        for d in [1.26, 1.5, 1.75, 3.0, 5.0] {
+            let b = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+            let rounded = [[0.0, 15.0, 10.0], [20.0, 30.0, 0.0]].map(|p| edge_at(&b, p));
+            blend(&b, Blend::Round, &rounded, &[r; 2], &[], Corners::Filled).unwrap();
+            if mirrored {
+                b.transform(&mirror).unwrap();
+            }
+            let before = b.volume(1e-12).unwrap();
+            let upright = edge_at(&b, [0.0, 30.0, 5.0]);
+            blend(&b, Blend::Chamfer, &[upright], &[d], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let taken = d * r * r * (1.0 - quarter) - r * r * r * (5.0 / 6.0 - quarter);
+            let want = 5.0 * d * d - 2.0 * taken;
+            let got = before - b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() <= 1e-8 * want,
+                "{d}, mirrored {mirrored}: {got} vs {want}"
+            );
+            assert_eq!(b.counts().unwrap()[0], 9, "{d}, mirrored {mirrored}");
+        }
+    }
+}
+
 /// The chamfer of distance 2 on the box's edge along x, then the chamfers of distance 2 on the
 /// edges along y and z together. Expected: the mitre of three equal chamfers, `174`, nine faces.
 #[test]
