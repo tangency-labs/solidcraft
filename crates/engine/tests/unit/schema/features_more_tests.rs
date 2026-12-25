@@ -546,6 +546,7 @@ fn the_features_reply_with_their_schemas() {
         json!({"diameter": "40 mm", "height": 16, "pitch": "8 mm", "section_size": 4, "section": "Square", "section_position": "outside"}),
         json!({"diameter": 40, "revolutions": 2, "pitch": 8, "section_size": 4, "section": "circle", "section_position": "on_center", "base": [50, "2 mm", 0], "axis": "Y", "start_angle": "30 deg", "clockwise": true}),
         json!({"diameter": 40, "revolutions": 2, "pitch": 8, "section_size": 4, "axis": [0, 0, 1], "section_position": "inside", "operation": "new", "name": "Helix"}),
+        json!({"diameter": 40, "revolutions": 2, "pitch": 8, "section_size": 4, "section": "Triangle_Outward"}),
     ] {
         check(&mut crate::schema::tests::session_at(ParamCheck::Warn), "solid.coil", p);
     }

@@ -87,3 +87,22 @@ fn a_triangle_coil_from_an_end_face_saves_without_a_diameter() {
     });
     assert_eq!(serde_json::to_value(kind(v.clone())).unwrap(), v);
 }
+
+/// #38634: a triangle pointing outward is its own section value; one pointing at the axis is saved
+/// as it always was (`a_triangle_coil_from_an_end_face_saves_without_a_diameter`).
+#[test]
+fn a_triangle_coil_pointing_outward_saves_its_section() {
+    let v = json!({
+        "type": "coil",
+        "base": [0.0, 0.0, 0.0],
+        "axis": [0.0, 0.0, 1.0],
+        "diameter": "8",
+        "pitch": "3",
+        "turns": "10",
+        "section_size": "2",
+        "section": "triangle_outward",
+        "position": 1,
+        "operation": "join"
+    });
+    assert_eq!(serde_json::to_value(kind(v.clone())).unwrap(), v);
+}
