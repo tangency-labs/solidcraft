@@ -190,9 +190,12 @@ use crate::topology::edgeuse::p1::primary_edgeuse;
 use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
+use self::sheet_shape::SheetShape;
+
 mod holes;
 pub mod lumps;
 mod pockets;
+pub mod sheet_shape;
 mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
@@ -846,6 +849,9 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#37278) What becomes of the rounds only the trim
     /// tells of.
     trimmed: TrimmedRounds,
+    /// (not in the fork, tangency-labs/solidcraft#38616) Whether [`Self::offset_faces`] was given
+    /// a surface body: taking a blend off leaves no solid because there was none.
+    sheet: bool,
 }
 
 /// Not in the fork (tangency-labs/solidcraft#37278): what a move does with the rounds only the trim
@@ -5585,7 +5591,7 @@ impl OffsetFacesExecutive {
                 };
                 assert_valid(k, b, None, 2, true, &keys)?
             };
-            if !valid || !crate::topology::brep::p2::is_manifold_solid(b)? {
+            if !valid || self.solid_lost(b)? {
                 return Err(self.refuse(
                     OffsetFacesRefusal::Unsupported,
                     &format!("{what} came off leaving no valid solid"),
@@ -5668,7 +5674,7 @@ impl OffsetFacesExecutive {
                 )
             });
         }
-        if !blends.is_empty() && !crate::topology::brep::p2::is_manifold_solid(b)? {
+        if !blends.is_empty() && self.solid_lost(b)? {
             return Err(self.refuse(
                 OffsetFacesRefusal::Unsupported,
                 "taking the blends off the moved faces left no closed solid",
@@ -5676,6 +5682,17 @@ impl OffsetFacesExecutive {
             ));
         }
         Ok(())
+    }
+
+    /// Not in the fork (solidcraft#38616): whether `b`, its blends taken off, is no solid though the
+    /// body given was one. A surface body is never one, and its caller holds what the move made to
+    /// the shape it had ([`SheetShape::kept_by`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn solid_lost(&self, b: &Brep) -> Result<bool> {
+        Ok(!self.sheet && !crate::topology::brep::p2::is_manifold_solid(b)?)
     }
 
     /// `OffsetFaces(crFaces, dDistance)`: moves `faces` of `b` `distance` along their
@@ -5706,6 +5723,8 @@ impl OffsetFacesExecutive {
                 distance,
             }));
         }
+        self.sheet =
+            !crate::topology::brep::p2::is_manifold_solid(b)? && SheetShape::of(b)?.is_open();
         // (SmTemporaryChangeValue on m_bEditingEnabled)
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
@@ -5762,6 +5781,7 @@ impl OffsetFacesExecutive {
         self.reason.clear();
         self.followed = 0;
         self.inward = false;
+        self.sheet = false;
         self.trimmed = TrimmedRounds::Follow;
         if faces.is_empty() || faces.len() != surfaces.len() {
             return Err(Failure::new(

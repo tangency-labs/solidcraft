@@ -1917,15 +1917,12 @@ fn append_warning(warning: &mut Option<String>, note: String) {
 /// sweeps: `warning` then says so, once.
 ///
 /// # Errors
-/// A surface body, named (#38616): the move extends the faces around the moved ones until a solid
-/// closes again. Those of the move.
+/// A surface body that closes on itself but is no solid yet, named (#38616): it has no free edge
+/// for its faces to move against and no inside to move them into. Those of the move.
 fn offset_faces_noting(mb: &ModelBody, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
     let body = &mb.body;
-    if body.is_surface() {
-        return Err(DocError::Invalid(format!(
-            "{} is a surface body, and Offset Face needs a solid: Thicken it, or Stitch it into a solid, first",
-            mb.name
-        )));
+    if body.is_surface() && body.open_edge_count()? == 0 {
+        return Err(closed_sheet_refusal(&mb.name));
     }
     let moved = kernel::offset_faces(body, faces, d)?;
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {

@@ -688,22 +688,47 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     const NAME: &str = "offset faces";
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
+    let sheet = b.is_surface();
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let (r, extended) = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        // (a surface body sweeps no space to take from it or add to it)
+        Err(e) if sheet => return Err(e),
         // (no round is told of here: the kernel extended none)
         Err(e) => return crate::swept_face::instead(NAME, b, &picked.input, distance)?.map(|moved| (moved, picked.input)).ok_or(e),
     };
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
-    if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
+    if sheet {
+        sheet_crosses_nothing(b, &picked.input, &moved)?;
+    } else if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         moved = settled;
     }
     // (on the settled body too: the same faces moved, beside the same rounds)
     moved.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
     Ok((moved, picked.input))
+}
+
+/// Refuses `moved`, the surface body `b` with its faces `faces` moved, where one of them, or a face
+/// up to two away from one (a round beside it, and the face the round runs into, extended or
+/// trimmed to meet it), now crosses another face or ends on it. A solid's moved faces are read
+/// against the space they swept ([`crate::swept_face::settled`]); a surface body encloses none.
+///
+/// # Errors
+/// The crossing; a face that could not be read against another.
+fn sheet_crosses_nothing(b: &Body, faces: &[usize], moved: &Body) -> Result<()> {
+    let mut changed: std::collections::BTreeSet<usize> = faces.iter().copied().collect();
+    for _ in 0..2 {
+        let beside = b.record().edges.iter().map(crate::history::faces_of).filter(|on| on.iter().any(|f| changed.contains(f)));
+        let beside: Vec<usize> = beside.flatten().collect();
+        changed.extend(beside);
+    }
+    match crate::surface_extend::face_crossed(moved, &changed)? {
+        Some(_) => Err(KernelError::Invalid("offset faces: the surface would pass through itself; try a smaller distance".into())),
+        None => Ok(()),
+    }
 }
 
 /// `r` with `history`, the picked faces recorded as moved (Modified).

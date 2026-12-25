@@ -43,7 +43,9 @@ pub struct DeleteFaceParams {
     pub common: FeatureCommon,
 }
 
-/// Move faces of a body along their normals, the faces around them following. One undo step.
+/// Move faces of a solid or a surface body along their normals, the faces around them following and
+/// rounds beside them keeping their radius. On a surface body a face's free edges go with it, and
+/// the free edges of the faces around it run on to meet it. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetFaceParams {
@@ -52,6 +54,7 @@ pub struct OffsetFaceParams {
     #[schemars(with = "FaceRefs")]
     pub faces: Option<FaceRefs>,
     /// How far, along each face's outward normal; negative: inwards; 0 leaves the faces where they are.
+    /// A surface body has no inside: a positive distance goes the way the face's normal points.
     pub distance: LengthExpr,
     /// The body the faces are on, by name. Default: the body at each point.
     #[serde(default)]

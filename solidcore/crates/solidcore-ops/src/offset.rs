@@ -47,6 +47,7 @@ use solidcore::offset::offset_executive::p2::{
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
+use solidcore::offset::offset_faces::sheet_shape::SheetShape;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
@@ -851,17 +852,19 @@ pub fn shell_with_walls(
     Ok(thick)
 }
 
-/// The faces of the solid `body` with record indices `faces` (through `order`, its record's
-/// [`Order`]) moved `distance` along their outward normals (negative: inward): each gets its
+/// The faces of the solid or surface body `body` with record indices `faces` (through `order`, its
+/// record's [`Order`]) moved `distance` along their outward normals (negative: inward; a surface
+/// body's along their own normals): each gets its
 /// surface's offset and the faces around it are extended or trimmed to meet it; the tangent
 /// blends on them follow.
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, no faces, an index past the
 /// faces, repeated or naming a face the body does not have, or a body that is not a valid solid
-/// facing out; [`Error::NoRoom`] for faces moved in so far that the kernel's room test shows
-/// no material behind them, or a blend that no longer fits; [`Error::Unsupported`] for a blend that cannot be put back as it was;
-/// [`Error::NotExact`] for one that needs a continuation that cannot be made exactly;
+/// facing out, nor a surface body with a free edge; [`Error::NoRoom`] for faces moved in so far that
+/// the kernel's room test shows no material behind them, or a blend that no longer fits;
+/// [`Error::Unsupported`] for a blend that cannot be put back as it was, or a surface body whose
+/// faces would not stay joined as they were; [`Error::NotExact`] for one that needs a continuation that cannot be made exactly;
 /// [`Error::BlendsNotFollowed`] for either of the last two where the kernel says why;
 /// [`Error::NoEffect`] for a move that moved nothing; the kernel's other refusals.
 pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) -> Result<()> {
@@ -877,6 +880,9 @@ pub type RoundAxis = ([f64; 3], [f64; 3]);
 /// given (as [`shell_with`] and a boolean under Closed take theirs), and the result is given by
 /// the topology test alone ([`finish_closed`]), for a caller that checks the result itself
 /// (SolidCraft checks every feature's body once): no proof is made of either.
+///
+/// Under either, a surface body (a body with free edges) moves its faces along their own normals
+/// and stays the same faces joined in the same pieces round the same rims (`move_sheet_faces`).
 ///
 /// Returns the axes, each a point on it and its direction, of the cylinders, cones, spheres and
 /// tori beside the faces that the move extended and that are on their own surface again in the
@@ -903,9 +909,24 @@ pub fn offset_faces_with(
         };
         // (the input's proof taken where the body holds one that stands; Closed: the topology)
         let expect = Expect::under(k, b, proof, contract)?;
-        // a solid facing out: a manifold body facing in has no inside to move faces into
+        // a solid facing out: a manifold body facing in has no inside to move faces into. A surface
+        // body has none either, and its faces move by the general move alone (#38616): the room
+        // test, the rings and the retries below all read or build a solid.
         if !expect.solid() {
-            return Ok(Err(Error::Argument));
+            let sheet = SheetShape::of(b)?;
+            if !sheet.is_open() {
+                return Ok(Err(Error::Argument));
+            }
+            let moved = match move_sheet_faces(k, b, order, &picked, distance, sheet)? {
+                Ok(rounds) => rounds,
+                Err(e) => return Ok(Err(e)),
+            };
+            rounds_kept.extend(moved);
+            let moved = std::mem::take(b);
+            return match contract {
+                Contract::Proved => replace_keeping(k, b, moved, expect, kept),
+                Contract::Closed => replace_closed(k, b, moved, expect),
+            };
         }
         // faces moved in: the body must reach deeper than the move behind them
         if distance < 0.0 {
@@ -1019,11 +1040,7 @@ pub fn offset_faces_with(
                     };
                 }
             }
-            rounds_kept.extend(
-                exec.rounds_kept()
-                    .iter()
-                    .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
-            );
+            rounds_kept.extend(round_axes(&exec));
         }
         let moved = std::mem::take(b);
         match contract {
@@ -1032,6 +1049,60 @@ pub fn offset_faces_with(
         }
     })??;
     Ok(rounds_kept)
+}
+
+/// The faces `picked` of the surface body `b`, whose shape is `sheet`, moved `distance` along their
+/// own normals (#38616) by the general move ([`OffsetFacesExecutive`]) a solid's faces take: a face
+/// beside a moved one is extended or trimmed on its own surface to meet it, and a round between the
+/// two follows at its radius. Where a moved face has a free edge, the edge goes with the face; the
+/// free edges of the faces beside it run on along themselves to the moved face.
+///
+/// What it made is held to the shape the body had ([`SheetShape::kept_by`]), which stands in for
+/// the test a solid's result gets. Returns the axes of the rounds the move extended, as
+/// [`offset_faces_with`].
+///
+/// # Errors
+/// [`Error::Unsupported`] for a body with three faces at an edge, or some faces of which close round
+/// a region, and for a result of another shape; the move's own refusals. The caller puts the
+/// body back.
+fn move_sheet_faces(
+    k: &mut Kernel,
+    b: &mut Brep,
+    order: &Order,
+    picked: &[FaceId],
+    distance: f64,
+    sheet: SheetShape,
+) -> solidcore::Result<Result<Vec<RoundAxis>>> {
+    if !sheet.is_plain() {
+        return Ok(Err(Error::Unsupported(SHEET_BRANCHES)));
+    }
+    let mut exec = OffsetFacesExecutive::new();
+    if let Err(e) = exec.offset_faces(k, b, picked, distance) {
+        return Ok(Err(
+            faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))
+        ));
+    }
+    if !sheet.kept_by(&SheetShape::of(b)?) {
+        return Ok(Err(Error::Unsupported(SHEET_COMES_APART)));
+    }
+    Ok(Ok(round_axes(&exec)))
+}
+
+/// Why [`move_sheet_faces`] refuses a surface body before the move.
+const SHEET_BRANCHES: &str = "a surface body where three or more faces meet at an edge, or some \
+                              of whose faces close round a space";
+
+/// Why [`move_sheet_faces`] refuses what the move made.
+const SHEET_COMES_APART: &str = "the faces beside the moved one no longer meet it all along the \
+                                 edges they share, up to the surface body's free edges, or one \
+                                 of them closes; try another distance";
+
+/// The axes of the rounds `exec`'s move extended ([`OffsetFacesExecutive::rounds_kept`]).
+fn round_axes(exec: &OffsetFacesExecutive) -> Vec<RoundAxis> {
+    exec.rounds_kept()
+        .iter()
+        .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z]))
+        .collect()
 }
 
 /// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s

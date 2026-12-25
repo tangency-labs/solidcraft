@@ -1185,17 +1185,26 @@ fn meet(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>) 
 
 /// Refuses `out` (a body extended, its history over the body it was) where a face made from one
 /// of the faces in `free` (those with a side run on free past a corner, [`grown`]) crosses another
-/// face of `out`, or ends on one: read on the result as kept (each face at its final size, those
-/// grown with it included, after any trim back to a target), SMLib's imprint of each face by the
-/// other ([`meet`]); a face it shares edges with, off those edges ([`meets_off_shared`]).
+/// face of `out`, or ends on it ([`face_crossed`]): read on the result as kept, each face at its
+/// final size, those grown with it included, after any trim back to a target.
 fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
-    if free.is_empty() {
-        return Ok(());
+    match face_crossed(out, free)? {
+        Some(g) => Err(KernelError::Invalid(format!("the extended face would cross face {g} of the surface"))),
+        None => Ok(()),
+    }
+}
+
+/// The first face of `out` that a face of it made from one of the faces `from` (faces of the one
+/// body its history is over) crosses or ends on: SMLib's imprint of each face by the other
+/// ([`meet`]); for a face it shares edges with, off those edges ([`meets_off_shared`]).
+pub(crate) fn face_crossed(out: &Body, from: &BTreeSet<usize>) -> Result<Option<usize>> {
+    if from.is_empty() {
+        return Ok(None);
     }
     let h = out.history().ok_or_else(|| failed("crossing", "the result has no history"))?;
     let o = out.record();
     for (i, fp) in h.faces.iter().enumerate() {
-        if !matches!(fp.origins.as_slice(), [FaceOrigin::Face { operand: 0, face }] if free.contains(face)) {
+        if !matches!(fp.origins.as_slice(), [FaceOrigin::Face { operand: 0, face }] if from.contains(face)) {
             continue;
         }
         let piece = crate::surfaces::taken(out, o, &[(i, false)])?;
@@ -1204,11 +1213,11 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
             let crosses =
                 if near.contains(&g) { meets_off_shared(&piece, out, g, &shared_edges(o, i, g))? } else { meet(&piece, None, out, Some(&[g]))? };
             if crosses {
-                return Err(KernelError::Invalid(format!("the extended face would cross face {g} of the surface")));
+                return Ok(Some(g));
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Refuses `out` (`body`, one face, continued past its edges `picked` as `mode` says) where the
