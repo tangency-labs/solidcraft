@@ -37138,6 +37138,7 @@ fn eval_finger_joint(
     let feature_world = doc.component_transform(f.component);
     let inverse = crate::mat_inverse(&feature_world).ok_or_else(|| DocError::Invalid("the active component has an invalid placement".into()))?;
     let mut applied = 0usize;
+    let mut pair_error = false;
     let anchor = bodies.first().ok_or_else(|| DocError::Invalid("a finger joint needs at least two bodies".into()))?;
     for second in bodies.iter().skip(1) {
         let pair = [anchor.clone(), second.clone()];
@@ -37163,10 +37164,13 @@ fn eval_finger_joint(
                 applied += 1;
             }
             Ok(None) => {}
-            Err(error) => append_warning(warning, format!("finger joint `{anchor}` / `{second}` was not applied: {error}")),
+            Err(error) => {
+                pair_error = true;
+                append_warning(warning, format!("finger joint `{anchor}` / `{second}` was not applied: {error}"));
+            }
         }
     }
-    if applied == 0 && warning.is_none() {
+    if applied == 0 && !pair_error {
         append_warning(warning, "finger joint found no intersecting body pairs".into());
     }
     Ok(())

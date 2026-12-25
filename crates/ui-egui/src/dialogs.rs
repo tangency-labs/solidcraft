@@ -13540,7 +13540,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 let st = app.session.model.state();
                 resolve_sel_body_names(&app.session.doc, &st, items).len()
             };
-            if total < 2 || total > solidcraft_engine::doc::MAX_FINGER_JOINT_BODIES {
+            if !(2..=solidcraft_engine::doc::MAX_FINGER_JOINT_BODIES).contains(&total) {
                 return Err(tr!("ui.finger_joint_select_bodies").into());
             }
             let count = count

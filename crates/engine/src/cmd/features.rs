@@ -4723,7 +4723,13 @@ pub(crate) fn feature_body_refs(s: &Session, p: &Value, key: &str, cmd: &str) ->
                 solidcraft_doc::FeatureId(id)
             }
             Value::String(name) => {
-                let f = s.doc.find_feature(name).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?;
+                let f = s
+                    .doc
+                    .features
+                    .iter()
+                    .find(|f| f.component == s.active_component && f.name == *name)
+                    .or_else(|| s.doc.find_feature(name))
+                    .ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?;
                 solidcraft_doc::FeatureId(f.id)
             }
             _ => return Err(bad(cmd, format!("`{key}` entries must be feature ids or names"))),
@@ -5098,8 +5104,32 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`bodies` must not repeat a body"));
     }
     let resolved = if body_features.is_empty() { bodies.clone() } else { resolved_body_names(s, &bodies, &body_features) };
-    if resolved.len() < 2 || resolved.len() > solidcraft_doc::MAX_FINGER_JOINT_BODIES {
-        return Err(bad(cmd, format!("`bodies` must name 2 to {} different bodies", solidcraft_doc::MAX_FINGER_JOINT_BODIES)));
+    if !(2..=solidcraft_doc::MAX_FINGER_JOINT_BODIES).contains(&resolved.len()) {
+        let base = format!("`bodies` must name 2 to {} different bodies", solidcraft_doc::MAX_FINGER_JOINT_BODIES);
+        let detail = if !body_features.is_empty() && resolved.len() < 2 {
+            let st = s.model.state();
+            let reasons: Vec<String> = body_features
+                .iter()
+                .filter_map(|id| {
+                    let f = s.doc.feature(id.0)?;
+                    if f.suppressed {
+                        Some(format!("`{}` is suppressed", f.name))
+                    } else if st.feature_body_names(id.0).is_empty() {
+                        Some(format!("`{}` currently has no bodies", f.name))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if reasons.is_empty() { None } else { Some(reasons.join("; ")) }
+        } else {
+            None
+        };
+        let msg = match detail {
+            Some(why) => format!("{base}: {why}"),
+            None => base,
+        };
+        return Err(bad(cmd, msg));
     }
     let count = match p.get("count") {
         None | Some(Value::Null) => 3,
