@@ -790,7 +790,43 @@ fn hole_way(
     let Some(origin) = origin else {
         return Ok(Some((d, None)));
     };
+    if let Some(whole) = one_circle(&segs, tol) {
+        segs = vec![whole];
+    }
     Ok(Some((d, bore_along([origin, d, x, y], up, segs, width)?)))
+}
+
+/// The whole circle that the arcs `segs` go round once between them, each on it within `tol`: the
+/// outline of a hole with one round wall, however its rim is split. Their own ends meet only as
+/// closely as the rim's edges were made.
+fn one_circle(segs: &[Seg2], tol: f64) -> Option<Seg2> {
+    let mut whole: Option<(Point2, f64, f64)> = None;
+    let mut turned = 0.0;
+    for seg in segs {
+        let Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } = *seg
+        else {
+            return None;
+        };
+        let (at, size, _) = *whole.get_or_insert((center, radius, start));
+        if at.distance(center) > tol || (size - radius).abs() > tol {
+            return None;
+        }
+        turned += sweep;
+    }
+    let (center, radius, start) = whole?;
+    let turn = std::f64::consts::TAU;
+    // (a share of a turn: rounding, and the rim's own gaps, are far below it)
+    ((turned.abs() - turn).abs() < 1e-3 * turn).then_some(Seg2::Arc {
+        center,
+        radius,
+        start,
+        sweep: turn,
+    })
 }
 
 /// How far `points` turn about `center`, one after another.
