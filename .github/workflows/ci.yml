@@ -23,7 +23,7 @@
 # the merge queue for a group that touches app dependencies, the web app, assets or the browser
 # tests, not on pull requests, so pull request CI stays fast. Dependency checks (advisories, bans, sources) run nightly
 # and on any pull request or merge group that changes Cargo.lock, a Cargo.toml or deny.toml. Only main saves the build caches; pull requests restore them.
-# sccache is on a Blacksmith sticky disk that only main commits. So is each build job's target/
+# sccache, in the jobs that use it, is on a Blacksmith sticky disk that only main commits. So is each build job's target/
 # (WARM_TARGET below): every push to main builds them, a push the queue already tested without
 # running the tests (`warm`), and every other run starts from main's latest build and recompiles
 # only the crates whose files differ from it (scripts/ci/warm_target.py), and their dependents.
@@ -1270,9 +1270,6 @@ jobs:
       RUST_MIN_STACK: "8388608"
       ACTION_MATRIX_JOBS: "12"
       CARGO_INCREMENTAL: "0"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_DIR: /home/runner/.cache/sccache
-      SCCACHE_CACHE_SIZE: 20G
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # Two commits: `cargo xtask app-geometry` (and its workspace test) judges what HEAD adds to
@@ -1297,17 +1294,6 @@ jobs:
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
       - uses: dtolnay/rust-toolchain@1.99.1
-      # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
-      # no 10 GB limit and no download). Only main commits it; pull requests, the merge queue and
-      # forks mount a clone and never write back, so nothing they build can reach main's cache.
-      - name: Mount the compiler cache
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        if: vars.CI_RUNNER == ''
-        continue-on-error: true
-        with:
-          key: ${{ github.repository }}-sccache-tests
-          path: /home/runner/.cache/sccache
-          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -1327,16 +1313,6 @@ jobs:
           key: native-tests
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
-      - name: Set up compiler cache
-        id: sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.16.0
-        # A failed download of sccache (GitHub release outages answer 504) must not fail the build.
-        continue-on-error: true
-      - name: Build without the compiler cache if it could not be set up
-        if: steps.sccache.outcome == 'failure'
-        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
       - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-nextest
@@ -1474,9 +1450,6 @@ jobs:
           cli="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
           [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
           scripts/ci/typescript-client.sh "$cli"
-      - name: Compiler cache statistics
-        if: always()
-        run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "sccache was not set up; built without it"; fi
       # What early_tests.py starts from in the next runs. Without it they only start later.
       - name: Save the list of test binaries
         if: success() && github.ref == 'refs/heads/main'
