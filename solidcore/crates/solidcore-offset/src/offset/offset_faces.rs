@@ -82,7 +82,8 @@
 //! - **Rounds split at a holed seam** (not in the fork, #38221): a round whose cylinder's seam
 //!   runs along it is two faces, neither a blend, and stayed behind. Where a hole cuts that seam
 //!   into pieces the halves are joined into one round first (`joined_rounds`), which then
-//!   follows; the move refusing, the hole is filled for it and drilled again after.
+//!   follows; the move refusing, the hole is filled for it and drilled again after. That failing
+//!   too, or taking a hole off the part, an inward move is made with the halves as they are.
 //! - **Cached topology.** After each removal and before [`OffsetFacesExecutive::offset_faces`]
 //!   returns, the port's cached topology fields are refreshed (upstream has none).
 //! - **"Moved no face".** The fork marks the new surfaces and, after the local operation,
@@ -846,6 +847,8 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, #38221) Whether this try joined a round's halves
     /// ([`Self::move_joined_rounds`]).
     halves: RoundHalves,
+    /// (not in the fork, #38221) What the move does with such halves.
+    joining: Joining,
 }
 
 /// Not in the fork (#38221): whether a try of the move joined the halves a cylinder's seam splits a
@@ -855,6 +858,15 @@ enum RoundHalves {
     #[default]
     AsTheyAre,
     Joined,
+}
+
+/// Not in the fork (#38221): whether a move joins the halves a cylinder's seam splits a round into,
+/// or leaves them for the moved side to cut.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Joining {
+    #[default]
+    Join,
+    Leave,
 }
 
 /// Not in the fork (tangency-labs/solidcraft#37278): what a move does with the rounds only the trim
@@ -5361,7 +5373,7 @@ impl OffsetFacesExecutive {
         // (SmTemporaryChangeValue on m_bEditingEnabled)
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
-        let r = self.offset_faces_or_leave_rounds(k, b, faces, distance);
+        let r = self.offset_faces_or_leave_halves(k, b, faces, distance);
         b.set_editing_enabled(editing);
         // (not upstream: the port's cached topology fields, true for the caller)
         b.refresh_cached_topology();
@@ -5779,6 +5791,46 @@ impl OffsetFacesExecutive {
         local_operation_simple(k, b, &faces, onto)
     }
 
+    /// Not in the fork (#38221): [`Self::offset_faces_or_leave_rounds`], an inward move that joined a
+    /// round's halves and is refused made again from the body as it was with no halves joined. The
+    /// moved side then cuts the round where it stands, as it cuts a tip that cannot follow. That
+    /// failing too, the first refusal stands. An outward move is not made again: the round left
+    /// behind would stand as a step beside the side, with nothing to cut it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::offset_faces_editing`].
+    fn offset_faces_or_leave_halves(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        distance: f64,
+    ) -> Result<()> {
+        self.joining = Joining::Join;
+        let joined = match b.with_rollback(
+            |b| self.offset_faces_or_leave_rounds(k, b, faces, distance),
+            Result::is_ok,
+        ) {
+            Err(e) if self.halves == RoundHalves::Joined && self.inward && !e.is_cancelled() => e,
+            r => return r,
+        };
+        let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        self.joining = Joining::Leave;
+        let left = b.with_rollback(
+            |b| self.offset_faces_or_leave_rounds(k, b, faces, distance),
+            Result::is_ok,
+        );
+        self.joining = Joining::Join;
+        match left {
+            Err(e) if !e.is_cancelled() => self.stand_by(joined, refusal, reason, followed),
+            r => r,
+        }
+    }
+
     /// Not in the fork (tangency-labs/solidcraft#37278): [`Self::offset_faces_editing`], a move that
     /// is refused with rounds only the trim tells of made again from the body as it was with those
     /// rounds left where they are ([`TrimmedRounds::Stay`]). A lug's round tip made by joining a
@@ -5876,7 +5928,7 @@ impl OffsetFacesExecutive {
         let tol = b.tolerance();
         // (not in the fork, #38221) a round that its cylinder's holed seam splits into two halves
         // is one round, and follows (`joined_rounds`)
-        if Self::join_split_rounds(k, b, faces, tol)? {
+        if self.joining == Joining::Join && Self::join_split_rounds(k, b, faces, tol)? {
             self.halves = RoundHalves::Joined;
             return self.move_joined_rounds(k, b, faces, distance, tol);
         }
