@@ -589,11 +589,12 @@ mod tests {
             &[mm(3.0, 0.1), degrees(90.0, 1.0), mm(4.0, 0.1)],
         );
         assert_closed(&e);
-        let apart =
-            |a: f64, b: f64, w: f64| (a * a + b * b + 2.0 * a * b * w.to_radians().cos()).sqrt();
+        // cos 89°, and cos 91° with the other sign.
+        let cos = 0.017_452_406_437_283_512;
+        let apart = |a: f64, b: f64, cos: f64| (a * a + b * b + 2.0 * a * b * cos).sqrt();
         assert_near(e.nominal, 5.0);
-        assert_near(e.lowest.proved, apart(2.9, 3.9, 91.0));
-        assert_near(e.highest.proved, apart(3.1, 4.1, 89.0));
+        assert_near(e.lowest.proved, apart(2.9, 3.9, -cos));
+        assert_near(e.highest.proved, apart(3.1, 4.1, cos));
         assert!((e.lowest.proved - 4.819_256).abs() < 1e-6);
         assert!((e.highest.proved - 5.183_015).abs() < 1e-6);
         assert_eq!(e.lowest.at, [Place::Lower, Place::Upper, Place::Lower]);
