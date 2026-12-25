@@ -184,3 +184,25 @@ fn a_flat_freeform_face_0_69_0_refused_to_offset_moves_when_opened() {
     assert!((volume(&mut s) - 2000.0).abs() <= 2.1e-5, "the rebuild: {}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// The top of a wall 16 wide and 10 thick, a fitted spline that leaves both sides at 5 degrees to
+/// them, moved along the sides by a little (#40439): every move from -0.6 to 0.9 was refused. Each
+/// adds 160 mm³ a millimetre, for a groove and for the same spline as a crown.
+#[test]
+fn a_spline_top_that_leaves_steep_sides_moves_by_a_little() {
+    for up in [-1.0, 1.0] {
+        for by in [-0.5, -0.2, -0.05, 0.05, 0.2, 0.5] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Q"}));
+            run(&mut s, "sketch.line", json!({"points": [[-8, 60], [-8, 0], [8, 0], [8, 60]]}));
+            let (shoulder, middle) = (60.0 + 3.85 * up, 60.0 + 7.0 * up);
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[8, 60], [7.16, shoulder], [0, middle], [-7.16, shoulder], [-8, 60]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 10, "body_name": "Wall"}));
+            let before = volume(&mut s);
+            run(&mut s, "solid.transform_face", json!({"body": "Wall", "face": [0, middle, 5], "translate": [0, by, 0]}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{up}, {by}: {:?}", s.model.results);
+            assert!(rel(volume(&mut s), before + 160.0 * by) < 1e-9, "{up}, {by}: {} not {}", volume(&mut s), before + 160.0 * by);
+        }
+    }
+}
