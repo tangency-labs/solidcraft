@@ -17,7 +17,7 @@ fn a_variable_round_along_a_whole_cylinder_rim_builds() {
             &mut s,
             "solid.fillet",
             json!({
-                "edges": [[radius * 1.1_f64.cos(), radius * 1.1_f64.sin(), height]], "body": "B", "type": "variable",
+                "edges": [[radius * cad_geom::det::cos(1.1), radius * cad_geom::det::sin(1.1), height]], "body": "B", "type": "variable",
                 "radius": r, "radius2": r, "start": [radius, 0, height], "mid": [[0.5, mid]],
             }),
         );
