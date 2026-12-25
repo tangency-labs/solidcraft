@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/fillet-ledge-beside-boss-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated stepped block with a flush round boss and two rounds, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

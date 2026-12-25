@@ -273,6 +273,17 @@ fn zone_tolerance(owner: PlaneOwner) -> Result<f64> {
     }
 }
 
+/// Not upstream (#33610): whether a graze `point` of a clipped curve already lies on the
+/// clip's output, within `tol`: on a touch made before, or on an end of a kept stretch (a
+/// side tangent where the curve crosses into the domain). A point curve must not lie on
+/// another curve, so no touch is made there.
+fn graze_lies_on_output(point: Point3, touches: &[Point3], kept_ends: &[Point3], tol: f64) -> bool {
+    touches
+        .iter()
+        .chain(kept_ends)
+        .any(|q| q.distance(point) <= tol)
+}
+
 impl Plane {
     // ---- new surfaces -----------------------------------------------------------------
 
@@ -1126,6 +1137,8 @@ impl Plane {
         let mut proper_crossings = true;
         // init output
         let mut curves_3d = Vec::new();
+        // Not upstream (#33610): the curve parameters of the skipped grazing solutions
+        let mut grazes: Vec<f64> = Vec::new();
 
         // locals
         let ivl = curve.natural_interval();
@@ -1241,6 +1254,7 @@ impl Plane {
                     )?
                 {
                     proper_crossings = false;
+                    grazes.push(solution.start.param(0)?);
                     continue;
                 }
 
@@ -1391,18 +1405,56 @@ impl Plane {
 
         // build an output curve for every keeper interval
         let mut prev_keep: Option<u8> = None;
+        let mut touches: Vec<Point3> = Vec::new();
+        // Not upstream (#33610): the ends of the kept stretches. A graze there (a side
+        // tangent at the point where the curve crosses into the domain) is on a kept
+        // curve already, and a point curve must not lie on another curve.
+        let mut kept_ends: Vec<Point3> = Vec::new();
+        if purpose != ClipPurpose::Section && !grazes.is_empty() {
+            for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
+                if keep == 1 {
+                    kept_ends.push(curve.evaluate_point(k, s_param)?);
+                    kept_ends.push(curve.evaluate_point(k, e_param)?);
+                }
+            }
+        }
         for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
             // degenerate curves for tangency intersections
             if keep == 0 && prev_keep == Some(0) {
                 // Create a degenerate curve - at the curve point (statuses ignored)
                 let point = curve.evaluate_point(k, s_param)?;
-                let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
-                curves_3d.push(Curve::from(bsp));
+                // Not upstream (#33610): a graze kept from the stretch before may be this
+                // same point; one touch is made of it.
+                if !touches.iter().any(|q| q.distance(point) <= tol_3d) {
+                    let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
+                    curves_3d.push(Curve::from(bsp));
+                    touches.push(point);
+                }
             }
             prev_keep = Some(keep);
 
             // skip intervals outside the square
             if keep == 0 {
+                // Not upstream (#33610): a grazing solution skipped above, in a stretch
+                // outside the domain, is where the curve touches a side from outside: the
+                // stretch's only point in the domain, a touch. Upstream drops it, so a
+                // circle tangent to a side of a bounded plane from outside (a sphere's section
+                // through the plane, grazing the face's side) left no intersection at all.
+                // A section leaves such a pair to the surface intersector (`proper_crossings`).
+                if purpose != ClipPurpose::Section {
+                    for &t in &grazes {
+                        if t < s_param || t > e_param {
+                            continue;
+                        }
+                        let point = curve.evaluate_point(k, t)?;
+                        if graze_lies_on_output(point, &touches, &kept_ends, tol_3d) {
+                            continue;
+                        }
+                        let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
+                        curves_3d.push(Curve::from(bsp));
+                        touches.push(point);
+                    }
+                }
                 continue;
             }
 
@@ -2858,6 +2910,159 @@ mod tests {
                 assert!(p.y.abs() <= 3.0 + 1e-9, "piece leaves the domain at {p:?}");
             }
         }
+    }
+
+    /// #33610: a circle tangent to a side of the domain from outside meets the domain in its
+    /// tangent point only, a touch; one tangent from inside stays whole, and one clear of the
+    /// domain gives nothing.
+    #[test]
+    fn a_circle_grazing_a_side_from_outside_is_a_touch() {
+        let k = Kernel::default();
+        let circle = |centre: Vec3, radius: f64| {
+            Curve::from(
+                Ellipse::new_circle(
+                    &k,
+                    centre,
+                    Vec3::X,
+                    Vec3::Y,
+                    Extent1d::from_min_max(0.0, 360.0),
+                    radius,
+                    &EllipseOptions::default(),
+                )
+                .unwrap(),
+            )
+        };
+        let tolerance = 1e-6;
+        for (centre, touch) in [
+            (Vec3::new(6.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)),
+            (Vec3::new(-6.0, 1.0, 0.0), Vec3::new(-5.0, 1.0, 0.0)),
+            (Vec3::new(2.0, 4.0, 0.0), Vec3::new(2.0, 3.0, 0.0)),
+            (Vec3::new(-1.0, -4.0, 0.0), Vec3::new(-1.0, -3.0, 0.0)),
+        ] {
+            let pieces = rect()
+                .trim_curve_to_plane_domain(&k, &dom(), &circle(centre, 1.0), tolerance)
+                .unwrap();
+            assert_eq!(pieces.len(), 1, "{centre:?}");
+            let ivl = pieces[0].natural_interval();
+            for t in [ivl.min(), ivl.mid(), ivl.max()] {
+                let p = pieces[0].evaluate_point(&k, t).unwrap();
+                assert!(p.distance(touch) < tolerance, "{centre:?}: {p:?}");
+            }
+        }
+        // tangent to a side at the domain's corner, crossing the other side there: one touch
+        let corner = rect()
+            .trim_curve_to_plane_domain(
+                &k,
+                &dom(),
+                &circle(Vec3::new(-5.0, 4.0, 0.0), 1.0),
+                tolerance,
+            )
+            .unwrap();
+        assert_eq!(corner.len(), 1, "a touch at the corner, once");
+        let ivl = corner[0].natural_interval();
+        assert!(
+            corner[0]
+                .evaluate_point(&k, ivl.mid())
+                .unwrap()
+                .distance(Vec3::new(-5.0, 3.0, 0.0))
+                < tolerance
+        );
+        // tangent to both long sides from inside: the whole circle
+        let inside = rect()
+            .trim_curve_to_plane_domain(&k, &dom(), &circle(Vec3::ZERO, 3.0), tolerance)
+            .unwrap();
+        assert_eq!(inside.len(), 1);
+        assert!(!inside[0].is_degenerate(&k, tolerance, None).unwrap());
+        // clear of the domain: nothing
+        let clear = rect()
+            .trim_curve_to_plane_domain(
+                &k,
+                &dom(),
+                &circle(Vec3::new(7.0, 0.0, 0.0), 1.0),
+                tolerance,
+            )
+            .unwrap();
+        assert!(clear.is_empty());
+    }
+
+    /// #33610: a unit circle clipped to x = [0, 2], y = [-1, 1] is tangent to the top and
+    /// bottom sides at (0, ±1), where it crosses the left side. Those grazes are the ends
+    /// of the two kept arcs, so no point curve is made there: two arcs and nothing else.
+    #[test]
+    fn a_graze_at_a_kept_arc_end_is_no_touch() {
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                1.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let tolerance = 1e-6;
+        let domain = Extent2d::from_bounds(0.0, -1.0, 2.0, 1.0);
+        let plane = rect();
+        for (name, pieces) in [
+            (
+                "trim",
+                plane
+                    .trim_curve_to_plane_domain(&k, &domain, &circle, tolerance)
+                    .unwrap(),
+            ),
+            (
+                "joined",
+                plane
+                    .trim_curve_to_plane_domain_joined(&k, &domain, &circle, tolerance)
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(pieces.len(), 2, "{name}: the two arcs only");
+            for piece in &pieces {
+                assert!(
+                    !piece.is_degenerate(&k, tolerance, None).unwrap(),
+                    "{name}: a point curve on a kept arc's end"
+                );
+                let ivl = piece.natural_interval();
+                let mid = piece.evaluate_point(&k, ivl.mid()).unwrap();
+                assert!(mid.x > 0.5, "{name}: {mid:?} is on the kept side");
+            }
+        }
+    }
+
+    /// #33610: the decision behind `a_graze_at_a_kept_arc_end_is_no_touch`, which depends
+    /// there on where the solver's graze root rounds: a graze on a kept stretch's end, or
+    /// within the tolerance of it, is on the output already; one on an earlier touch too;
+    /// one clear of both is a new touch.
+    #[test]
+    fn a_graze_on_a_kept_end_or_a_touch_lies_on_the_output() {
+        let tol = 1e-6;
+        let top = Vec3::new(0.0, 1.0, 0.0);
+        let bottom = Vec3::new(0.0, -1.0, 0.0);
+        let kept_ends = [
+            Vec3::new(1.0, 0.0, 0.0),
+            top,
+            bottom,
+            Vec3::new(1.0, 0.0, 0.0),
+        ];
+        assert!(graze_lies_on_output(top, &[], &kept_ends, tol));
+        assert!(graze_lies_on_output(
+            Vec3::new(0.5e-6, -1.0, 0.0),
+            &[],
+            &kept_ends,
+            tol
+        ));
+        assert!(graze_lies_on_output(bottom, &[bottom], &[], tol));
+        assert!(!graze_lies_on_output(
+            Vec3::new(5.0, 0.0, 0.0),
+            &[top],
+            &kept_ends,
+            tol
+        ));
+        assert!(!graze_lies_on_output(top, &[], &[], tol));
     }
 
     #[test]

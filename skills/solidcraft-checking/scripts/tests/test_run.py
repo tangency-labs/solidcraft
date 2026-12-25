@@ -44,10 +44,10 @@ def test_reports_step_warnings(tmp_path):
         {"command": "solid.shell", "params": {"faces": [[0, 0, 30]], "thickness": 2}},
         {"command": "solid.fillet", "params": {"edges": [[0, -31, 30]], "radius": 1}},
         {"command": "solid.cylinder", "params": {"diameter": "6 mm", "height": "h", "base": [-39, -24.5, 2], "operation": "join", "targets": ["Case"], "name": "Standoff"}},
-        {"command": "solid.cylinder", "params": {"diameter": "2.5 mm", "height": "h", "base": [-39, -24.5, 2], "operation": "cut", "targets": ["Case"], "name": "Pilot"}},
+        {"command": "solid.cylinder", "params": {"diameter": "2.5 mm", "height": "h", "base": [-39, -24.5, 12], "operation": "cut", "targets": ["Case"], "name": "Pilot"}},
     ])
     assert result.returncode == 0, result.stderr
-    assert 'WARN "Pilot": Boolean retry' in result.stdout
+    assert 'WARN "Pilot": the cut removes no material' in result.stdout
 
 
 def test_fails_on_a_bad_step(tmp_path):
@@ -83,7 +83,7 @@ def test_execute_raises_on_failure():
 
 @pytest.fixture
 def flush_design(tmp_path):
-    """A shelled case with a joined standoff and a cut pilot hole; Pilot warns tool displacement."""
+    """A shelled case with a joined standoff and a pilot cut that starts in the empty air above it; Pilot warns that it removes no material."""
     design = tmp_path / "standoff.json"
     built = report(tmp_path, [
         {"command": "parameters.add", "params": {"name": "h", "expression": "5 mm"}},
@@ -92,7 +92,7 @@ def flush_design(tmp_path):
         {"command": "solid.shell", "params": {"faces": [[0, 0, 30]], "thickness": 2}},
         {"command": "solid.fillet", "params": {"edges": [[0, -31, 30]], "radius": 1}},
         {"command": "solid.cylinder", "params": {"diameter": "6 mm", "height": "h", "base": [-39, -24.5, 2], "operation": "join", "targets": ["Case"], "name": "Standoff"}},
-        {"command": "solid.cylinder", "params": {"diameter": "2.5 mm", "height": "h", "base": [-39, -24.5, 2], "operation": "cut", "targets": ["Case"], "name": "Pilot"}},
+        {"command": "solid.cylinder", "params": {"diameter": "2.5 mm", "height": "h", "base": [-39, -24.5, 12], "operation": "cut", "targets": ["Case"], "name": "Pilot"}},
     ], "--save", design)
     assert built.returncode == 0, built.stdout + built.stderr
     return design
@@ -105,16 +105,16 @@ def depth(value: str) -> dict:
 def test_reports_warnings_after_a_parameter_change(tmp_path, flush_design):
     flush = report(tmp_path, [depth("7 mm")], "--in", flush_design)
     assert flush.returncode == 0, flush.stderr
-    assert 'WARN "Pilot": Boolean retry' in flush.stdout
+    assert 'WARN "Pilot": the cut removes no material' in flush.stdout
 
 
 def test_reports_every_inspection_in_the_script(tmp_path, flush_design):
     walk = report(tmp_path, [depth("7 mm"), {"command": "document.inspect", "params": {"measure": True}},
                              depth("5 mm")], "--in", flush_design)
     lines = walk.stdout.splitlines()
-    assert any(line.startswith('step 2 WARN "Pilot": Boolean retry') for line in lines)
+    assert any(line.startswith('step 2 WARN "Pilot": the cut removes no material') for line in lines)
     assert any(line.startswith("step 2 BODY Case: volume") for line in lines)
-    assert any(line.startswith('WARN "Pilot": Boolean retry') for line in lines)
+    assert any(line.startswith('WARN "Pilot": the cut removes no material') for line in lines)
 
 
 def test_reports_bodies_inspected_without_measurements(tmp_path):
