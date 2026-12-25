@@ -87,6 +87,9 @@
 //!   feature is then judged against the concave rounds in those roles (`Feature::fills`) and
 //!   against the others as before. A boss that ends within the round is cut by its top too, so
 //!   every face of it is a wall.
+//! - **A boss on a curved face in a concave round.** It is kept whether the caller asks or not
+//!   (tangency-labs/solidcraft#40605): its own walls rise through the round and cut it, so no
+//!   wall is continued down a curved face. It was refused there, as under a convex round.
 //! - **A tube in a concave round.** A boss whose bore goes on through the floor is kept whether
 //!   the caller asks or not, for it is no island a caller can watch (`unwatched`). Its outside
 //!   cuts the round; where the round stands over its top, its bore goes on up from its mouth
@@ -965,6 +968,13 @@ fn faces_across(b: &Brep, support: FaceId, rim: &[EdgeId]) -> Result<Vec<FaceId>
     Ok(across)
 }
 
+/// Whether `support`'s surface is a plane, as the walls of a boss on it are continued along one.
+fn flat_support(k: &Kernel, b: &Brep, support: FaceId) -> Result<bool> {
+    let surface =
+        face::p2::surface(b, support)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+    Ok(plane_of(k, surface)?.is_some())
+}
+
 /// Not the fork's: whether the feature on `support` with the footprint `rim` is no island
 /// ([`crate::blend::band_islands::island`]) that a round's caller watches, so that only this
 /// step can keep it. That says nothing of how the feature is joined to the body, for it is so in
@@ -1465,6 +1475,9 @@ impl FilletSession<'_> {
             let in_fill = sheet_faces
                 .iter()
                 .any(|f| filling.contains(f) && reaches(reach, *f, support));
+            // a boss on a curved face in a concave round is kept whether asked for or not: it
+            // rises through the round, which its own walls cut, and nothing is continued down
+            let curved = in_fill && !flat_support(k, self.objects.target, support)?;
             for l in face::p2::loops(self.objects.target, support, false, None)? {
                 if loopuse::is_outer_loop(self.objects.target, l)? {
                     continue;
@@ -1492,8 +1505,9 @@ impl FilletSession<'_> {
                         for &e in &site.rim {
                             boss = boss && is_concave_edge(k, self.objects.target, e)?;
                         }
-                        any_tube =
-                            boss && unwatched(self.objects.target, support, &site.rim, &rolled_on)?;
+                        any_tube = boss
+                            && (curved
+                                || unwatched(self.objects.target, support, &site.rim, &rolled_on)?);
                     }
                     filled.push(Site {
                         fills: true,
@@ -1505,7 +1519,12 @@ impl FilletSession<'_> {
         }
         let mut standing: Vec<Standing> = Vec::new();
         for site in filled {
+            let mut on_curved = any_tube && !flat_support(k, self.objects.target, site.support)?;
+            for &e in &site.rim {
+                on_curved = on_curved && is_concave_edge(k, self.objects.target, e)?;
+            }
             if keep_all
+                || on_curved
                 || (any_tube
                     && unwatched(self.objects.target, site.support, &site.rim, &rolled_on)?)
             {
@@ -1632,6 +1651,15 @@ impl FilletSession<'_> {
                         }
                     }
                     walls = feature_faces(self.objects.target, support, &walls)?;
+                    if !keep_all {
+                        // a boss on a curved face: what the round takes of it must end up inside
+                        // the round, and no hole in it may go
+                        standing.push(Standing {
+                            boss,
+                            faces: walls.iter().copied().collect(),
+                            holed: holed(k, self.objects.target, &walls)?,
+                        });
+                    }
                 }
             }
             let mut rim_curves = Vec::new();
@@ -1769,9 +1797,9 @@ impl FilletSession<'_> {
         );
         let none = BTreeSet::new();
         for feature in &mut features {
-            // (with only tubes kept in the concave rounds, the others are judged against every
-            // round, as the fork does)
-            let filling = if keep_all || feature.fills {
+            // (with only tubes and bosses on curved faces kept in the concave rounds, the others
+            // are judged against every round, as the fork does)
+            let filling = if keep_all || feature.fills || feature.on_curved_face {
                 filling
             } else {
                 &none
