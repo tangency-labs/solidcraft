@@ -442,6 +442,9 @@ struct Trial {
     same_place: bool,
 }
 
+/// Which point, or curve, of the new sketch each old one goes to: the old one and the new one.
+type Pairs = Vec<(usize, usize)>;
+
 impl<'a> End<'a> {
     fn new(s: &'a Session, host: &'a Host<'a>, saved: &'a Sketch, c: &'a Constraint, was: &'a ReferenceResult, found: bool) -> Result<End<'a>> {
         let later = |what: &str| bad(REBIND, format!("not supported yet: {what}"));
@@ -651,11 +654,9 @@ impl<'a> End<'a> {
         Ok(Trial { sketch, edge: edge.clone(), value, same_place })
     }
 
-    /// Which point and which curve of `sketch` each of the end's goes to when it is on what is `seen`
-    /// there, as pairs of the old one and the new one.
-    #[allow(clippy::type_complexity)]
-    fn moved(&self, sketch: &Sketch, seen: Seen) -> std::result::Result<(Vec<(usize, usize)>, Vec<(usize, usize)>), String> {
-        let (mut points, mut curves) = (Vec::new(), Vec::new());
+    /// Which points and which curves of `sketch` the end's go to when it is on what is `seen` there.
+    fn moved(&self, sketch: &Sketch, seen: Seen) -> std::result::Result<(Pairs, Pairs), String> {
+        let (mut points, mut curves) = (Pairs::new(), Pairs::new());
         // Both ends of a dimension along one edge go to both ends of the other.
         let along = self.parts.iter().filter(|part| matches!(part, Part::LineEnd(..))).count() > 1;
         let line = |sketch: &Sketch, curve: usize| line_pts(sketch, curve).map(|(a, b)| [a, b]);
