@@ -795,6 +795,7 @@ surface.chamfer                   tested in the engine: crates/engine/src/cmd/su
 surface.edit_face                 tested in the engine: crates/engine/src/cmd/edit_face_tests.rs and in solidcore: solidcore/crates/solidcore-ops/tests/face_cvs.rs; the offset field over the face's own net is kernel::nets::field_face
 surface.fillet                    tested in the engine: crates/engine/src/cmd/surface.rs (surface_fillet_* tests); the trim, sewing and fillet are existing kernel operations with their own cases
 surface.from_net                  crates/engine/src/cmd/net_edits_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/surfaces/32924-from-net-*.json (rational quarter cylinder 100π, sphere octant with a pole 50π, a 64 × 64 bicubic, a net of no area refused)
+surface.inset                     tested in the engine: crates/engine/src/cmd/surface.rs (inset_* tests, closed-form areas) and the kernel's crates/kernel-solidcore/src/inset_tests.rs
 surface.loft.handles              read-only query of what the app draws to edit a surface loft's shape (crates/ui-egui/tests/scenarios/surface_loft_outline_click_unpicks.json); builds no body
 surface.midsurface                tested in the engine: crates/engine/tests/unit/schema/surface_midsurface_tests.rs and crates/engine/tests/unit/midsurface_samples_tests.rs (the pairing and sheets in crates/doc/src/midsurface.rs tests)
 surface.midsurface_analyze        read-only analysis, no geometry made: crates/engine/tests/unit/schema/surface_midsurface_tests.rs (the analysis in crates/doc/src/midsurface.rs tests)

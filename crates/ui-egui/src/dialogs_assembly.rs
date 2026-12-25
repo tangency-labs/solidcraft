@@ -3640,7 +3640,7 @@ fn alignment_projection_valid(s: &Session, d: &Dialog, sel: &Sel, side: usize) -
 }
 
 /// Persist exact topology or feature identity, never a direction fitted from a display mesh.
-fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String> {
+pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String> {
     let model = s.model.state();
     let feature_ref = |feature: u64, reference: Value| -> Result<Value, String> {
         Ok(json!({"reference":reference,"occurrence":feature_occurrence(s, feature).ok_or("alignment feature occurrence is ambiguous or nested")?}))
@@ -3842,7 +3842,7 @@ fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput], offset_draft: boo
     commands(app, k, inputs).err().map(|e| (e, Vec::new()))
 }
 
-/// Both of a new joint's picked parts are grounded: what the dialog says, and the part its
+/// Both picked parts of a new joint or constraint are grounded: what the dialog says, and the part its
 /// Unground button frees (the second pick).
 #[derive(Debug, PartialEq)]
 pub(crate) struct GroundedSides {
@@ -3872,17 +3872,24 @@ pub(crate) fn grounded_sides(app: &SolveApp, f: &JointForm, inputs: &[SelInput])
         }
     }
     let [a, b] = occs.as_slice() else { return None };
-    let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded);
     let joint = if f.name.trim().is_empty() { f.unnamed(doc) } else { f.name.trim().to_string() };
-    // The Unground button frees the second part, or the one that isn't the root.
-    let (why, free) = match (*a, *b) {
+    neither_moves(doc, &joint, (*a, *b))
+}
+
+/// What a dialog says when `joint`, between two parts that can't move (grounded, or 0, the root),
+/// would move neither, and the part its Unground button frees: the second, or the one that isn't
+/// the root. `None` when one of them can move, or both are the same part.
+pub(crate) fn neither_moves(doc: &solidcraft_engine::doc::Document, joint: &str, parts: (u64, u64)) -> Option<GroundedSides> {
+    let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded);
+    let (why, free) = match parts {
+        (a, b) if a == b => return None,
         (0, o) | (o, 0) => {
             let free = grounded(o)?;
-            (tr!("joint.moves_neither_root", joint = &joint, occurrence = &free.name), free)
+            (tr!("joint.moves_neither_root", joint = joint, occurrence = &free.name), free)
         }
         (a, b) => {
             let (oa, ob) = (grounded(a)?, grounded(b)?);
-            (tr!("joint.moves_neither", joint = &joint, a = &oa.name, b = &ob.name), ob)
+            (tr!("joint.moves_neither", joint = joint, a = &oa.name, b = &ob.name), ob)
         }
     };
     Some(GroundedSides { why, occurrence: free.id, name: free.name.clone() })
