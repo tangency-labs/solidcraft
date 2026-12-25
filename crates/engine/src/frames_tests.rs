@@ -3941,8 +3941,8 @@ fn an_unchanged_edit_in_a_moved_or_turned_part_changes_nothing() {
     let v = Vec3::new;
     let cases: Vec<Case> = vec![
         ("surface.extrude", &profile, json!({"sketch": "S", "profiles": "all"}), vec![("/to", true, v(20.0, 15.0, 30.0))]),
-        ("solid.rib", &rib, rib_params.clone(), vec![("/pull", false, v(0.0, -1.0, 0.0))]),
-        ("solid.web", &rib, rib_params, vec![("/pull", false, v(0.0, -1.0, 0.0))]),
+        ("solid.rib", &rib, rib_params.clone(), vec![("/pull", false, v(0.0, 0.0, 1.0))]),
+        ("solid.web", &rib, rib_params, vec![("/pull", false, v(0.0, 0.0, 1.0))]),
         (
             "construct.plane.tangent",
             &cylinder,
@@ -4024,7 +4024,7 @@ fn a_ribs_saved_pull_sent_back_stays_as_saved() {
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 15, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 30], [40, 30]], "ids": ["a"]}));
     run(&mut s, "sketch.finish", json!({}));
-    let params = json!({"sketch": "S", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, -1, 0]});
+    let params = json!({"sketch": "S", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, 0, 1]});
     let id = run(&mut s, "solid.rib", params.clone())["feature"].as_u64().unwrap();
     run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "matrix": [[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0]]}));
     let before = s.doc.feature(id).unwrap().kind.clone();
@@ -4032,7 +4032,7 @@ fn a_ribs_saved_pull_sent_back_stays_as_saved() {
     assert_eq!(s.doc.feature(id).unwrap().kind, before, "{reply}");
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("`pull`")), "{reply}");
     let turned = json!({"feature": id, "command": "solid.rib", "world": true,
-        "params": {"sketch": "S", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, 0, -1]}});
+        "params": {"sketch": "S", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, -1, 0]}});
     run(&mut s, "timeline.redefine", turned);
     assert!(alike(&serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap(), &serde_json::to_value(&before).unwrap()));
 }

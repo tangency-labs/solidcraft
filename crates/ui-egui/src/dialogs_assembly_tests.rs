@@ -6737,7 +6737,7 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
         h.app.run("sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"})).unwrap();
         h.app.run("sketch.line", json!({"points": [[0, 30], [60, 30]], "ids": ["a"]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
-        h.app.run(command, json!({"sketch": "R", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, -1, 0]})).unwrap()["feature"]
+        h.app.run(command, json!({"sketch": "R", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, 0, 1]})).unwrap()["feature"]
             .as_u64()
             .unwrap()
     }
