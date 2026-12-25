@@ -123,7 +123,8 @@ pub(super) struct MarkCircle {
 }
 
 /// Current model geometry, not saved in the drawing. The centre is in the design frame (on a flat
-/// pattern view, at z 0 in the flat's own coordinates) and the radius is in model millimetres. A missing or ambiguous edge keeps its status and no geometry.
+/// pattern view, at z 0 in the flat's own coordinates) and the radius is in model millimetres. A
+/// missing or ambiguous edge keeps its status and no geometry.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
     pub status: Status,

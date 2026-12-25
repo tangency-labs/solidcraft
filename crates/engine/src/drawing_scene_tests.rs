@@ -9803,6 +9803,15 @@ fn marks_on_a_flat_pattern_view_follow_its_flat() {
     for object in [first, second, line] {
         assert!(back.scene.groups.iter().any(|group| group.object == object));
     }
+
+    // A block joined on is not in the flat: the marks have nothing to be read from, and inspect says why.
+    let on = run(&mut s, "drawing.auto_center_mark.set", json!({"view": id, "enabled": true}));
+    assert!(on["reason"].is_null(), "{on}");
+    let block = json!({"length": 10, "width": 10, "height": 10, "corner": [80, 45, 1], "operation": "join", "targets": ["Plate"], "name": "Lug"});
+    in_the_model(&mut s, "solid.box", block);
+    let rule = run(&mut s, "drawing.auto_center_mark.inspect", json!({"view": id}));
+    assert!(rule["reason"].as_str().is_some_and(|why| why.contains("can't include Lug")), "{rule}");
+    assert_eq!(run(&mut s, "drawing.center_mark.inspect", json!({"mark": ids::encode(first)}))["status"], "unmeasurable");
 }
 
 /// What a centre annotation on a flat pattern view can't name is refused in words, and nothing is

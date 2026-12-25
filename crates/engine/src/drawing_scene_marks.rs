@@ -429,15 +429,16 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
 }
 
 /// Eligible marks and lines for a saved view, independent of exclusions: those named by a rim of the
-/// model, so none on a flat pattern view.
+/// model, so none on a flat pattern view, or why its flat can't be read.
 pub(super) fn candidates(s: &Session, id: u64) -> Result<(Vec<MarkCandidate>, Vec<LineCandidate>)> {
     let drawing = s.drawing(CMD)?;
-    if drawing.view(id).and_then(crate::drawing_view::no_model_edges).is_some() {
-        return Ok((Vec::new(), Vec::new()));
-    }
     let view = drawing.resolve_view(id).map_err(|e| bad(CMD, e.to_string()))?;
     if let Some(apart) = crate::drawing_view::unsupported_centre_view(drawing, id) {
         return Err(bad(CMD, apart_why(apart)));
+    }
+    if view.flat.is_some() {
+        s.doc.flat_round_holes(&s.model, &view).map_err(|status| bad(CMD, missing(status)))?;
+        return Ok((Vec::new(), Vec::new()));
     }
     let copy = (!s.pending_moves.is_empty()).then(|| super::designed(s));
     let shown = match drawing_view::shown(copy.as_ref().unwrap_or(s)) {
