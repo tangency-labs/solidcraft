@@ -2536,6 +2536,7 @@ mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_reduce_failed;
 mod fillet_thin_round_end_saved;
+mod fillet_variable_notched_rim;
 mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
@@ -16227,7 +16228,8 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
 
     // When both edges of the tangent chain are explicitly picked and the varying chain cannot be
     // built (and the continuation edge also fails on its own), return the chain's own refusal
-    // rather than a misleading single-edge "not blended with it" error.
+    // rather than a misleading single-edge "not blended with it" error. The refusal names no size:
+    // 0.2 mm is not too large there, an even fillet of 0.3 mm has been built on the same edges.
     {
         let mut s = make_wedge();
         run(&mut s, "solid.fillet", json!({"edges": [[6.0, 14.9666, 10.0]], "radius": 0.5}));
@@ -16235,14 +16237,12 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
             "solid.fillet",
             &json!({"edges": [[5.6911, 17.0766, 5.6911], [9.1290, 15.5132, 9.8457]], "type": "variable", "radius": 0.2, "radius2": 0.05, "start": [10, 15, 10]}),
         );
-        let Err(crate::EngineError::Other(msg)) = res else {
+        let Err(e) = res else {
             panic!("expected chain refusal for 0.2 -> 0.05 chain into earlier 0.5 mm round, got: {res:?}");
         };
-        assert!(
-            msg.contains("the variable fillet is larger than the faces beside its edges allow"),
-            "expected chain size refusal rather than fallback error, got: {msg}"
-        );
+        let msg = e.to_string();
         assert!(!msg.contains("not blended with it"), "picked chain must not report single-edge 'not blended' error: {msg}");
+        assert!(!msg.contains("larger than the faces"), "no size is to blame: {msg}");
     }
 }
 

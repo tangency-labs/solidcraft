@@ -1,0 +1,1 @@
+blend: a fillet whose radius changes along a notched bore's rim is made where it was refused (#38863)

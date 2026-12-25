@@ -466,8 +466,7 @@ impl FilletLaw {
     /// with the law's value and slope, so this law has no corners. Its edge
     /// map is `[0, 1]`, and its curve runs on past the edge's ends, `run_on` of the interval
     /// at each, as the law continued along the curve's own continuation (the trace's run-on
-    /// reads it there); further out it continues as its end pieces' polynomials, as any
-    /// B-spline law does.
+    /// reads it there); further out it goes on straight, with its value and slope there.
     ///
     /// # Errors
     ///
@@ -556,9 +555,20 @@ impl FilletLaw {
                 return Ok(None);
             }
         }
-        let (Some(&first), Some(last)) = (cuts.first(), pieces.last()) else {
+        let (Some(&first), Some(&last)) = (cuts.first(), cuts.last()) else {
             return Ok(None);
         };
+        // Not further out as the end pieces' polynomials: such a piece can be a few millionths of
+        // the edge long, and continued by a share of the edge its quintic is only its own rounding,
+        // enlarged: one from 0.473 to 0.245 came to -5e13 (solidcraft#38863). A straight piece one
+        // edge long at each end goes on with the law's value and slope there instead.
+        let (start, end) = (at(first, false)?, at(last, true)?);
+        let straight =
+            |from: f64, slope: f64| [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].map(|x| from + slope * x);
+        pieces.insert(0, straight(start.s - start.right.ds, start.right.ds));
+        pieces.push(straight(end.s, end.left.ds));
+        knots.push(last + 1.0);
+        let last_value = end.s + end.left.ds;
         // one B-spline of degree 5: each piece's Bezier points, the joints shared
         let mut cps = Vec::new();
         for piece in &pieces {
@@ -566,8 +576,8 @@ impl FilletLaw {
                 cps.push(Point3::new(x, 0.0, 0.0));
             }
         }
-        cps.push(Point3::new(last[5], 0.0, 0.0));
-        let mut unique = vec![first];
+        cps.push(Point3::new(last_value, 0.0, 0.0));
+        let mut unique = vec![first - 1.0, first];
         unique.extend(knots.iter().copied());
         let mut mults = vec![5; unique.len()];
         if let Some(m) = mults.first_mut() {
@@ -895,9 +905,10 @@ mod tests {
             let FilletLawKind::BSpline { law_curve, .. } = &along.kind else {
                 panic!("a B-spline law")
             };
-            // no piece halved: each of the map's pieces is one quintic of the law
+            // no piece halved: each of the map's pieces is one quintic of the law, and one
+            // straight piece goes on past each end
             let (knots, _) = law_curve.knots(None).unwrap();
-            assert!(knots.len() <= 4 * 32 + 1, "{}", knots.len());
+            assert!(knots.len() <= 4 * 32 + 1 + 2, "{}", knots.len());
             for i in -10..=50 {
                 let t = t0 + (t1 - t0) * f64::from(i) / 40.0;
                 let share = (angle(t) + PI / 2.0) / PI;
@@ -928,6 +939,53 @@ mod tests {
                     (dr - fd).abs() < 1e-6 * (1.0 + fd.abs()),
                     "{reverse} {t}: {dr} {fd}"
                 );
+            }
+        }
+    }
+
+    /// Past the curve's continuation the law of the same half circle goes on straight, however
+    /// short the last piece of the fit is (solidcraft#38863): an even radius stays what it is up to
+    /// three edge lengths past both ends, and one rising from 1 to 2 rises at the rate it has there.
+    #[test]
+    fn a_law_goes_on_straight_past_its_run_on() {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::ellipse::Ellipse;
+        use std::f64::consts::PI;
+        let k = Kernel::default();
+        let arc = ArcDefinition {
+            centre: Point3::new(0.0, 0.0, 6.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            reference: Vec3::new(1.0, 0.0, 0.0),
+            radius: 5.0,
+            start: -PI / 2.0,
+            end: PI / 2.0,
+        };
+        let curve = Curve::from(Ellipse::arc(&k, &arc).unwrap());
+        let ivl = curve.natural_interval();
+        let (t0, length) = (ivl.min(), ivl.length());
+        for run_on in [0.5, 0.500_003, 0.1] {
+            for reverse in [false, true] {
+                let mut law = |r0: f64, r1: f64| {
+                    let law = FilletLaw::linear(r0, r1, None);
+                    law.along_arc_length(&k, &curve, &ivl, reverse, run_on)
+                        .unwrap()
+                        .unwrap()
+                };
+                let (mut even, mut rising) = (law(0.3, 0.3), law(1.0, 2.0));
+                for (end, way) in [(0.0, -1.0), (1.0, 1.0)] {
+                    let at = |out: f64| t0 + length * (end + way * (run_on + out));
+                    let [r0, dr, _] = rising.evaluate(at(1e-3), &ivl, reverse).unwrap();
+                    for out in [0.01, 0.1, 0.7, 1.5, 3.0] {
+                        let [r, _, _] = even.evaluate(at(out), &ivl, reverse).unwrap();
+                        assert!((r - 0.3).abs() < 1e-9, "{run_on} {reverse} {out}: {r}");
+                        let [r, _, _] = rising.evaluate(at(out), &ivl, reverse).unwrap();
+                        let want = r0 + dr * (at(out) - at(1e-3));
+                        assert!(
+                            (r - want).abs() < 1e-7,
+                            "{run_on} {reverse} {out}: {r} {want}"
+                        );
+                    }
+                }
             }
         }
     }
