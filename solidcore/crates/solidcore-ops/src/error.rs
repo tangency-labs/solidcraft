@@ -149,7 +149,8 @@ pub enum Error {
         why: Option<RoomReason>,
         /// Whether the blend was built at `size`: a round without losing a hole or a boss in its
         /// band ([`Error::BandFeatureLost`]), but for a hole a caller keeps by carrying the face
-        /// on ([`crate::carried_faces`]), and under [`crate::with_searched_sizes`].
+        /// on ([`crate::carried_faces`]: of one edge, or of rounds that do not meet), and under
+        /// [`crate::with_searched_sizes`].
         builds: bool,
         /// The kernel's open bound the size was taken under, where its refusal has one (the
         /// size at which a rail of the blend first reaches a boundary of its face, say): no

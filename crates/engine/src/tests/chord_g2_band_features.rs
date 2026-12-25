@@ -403,17 +403,33 @@ fn a_round_refused_for_its_size_names_none_at_which_it_loses_a_pin_or_a_hole() {
 /// round then keeps, so the radius is named as before and builds. The part is the block and wall,
 /// 20000, the rib, 3 x 3.223 x 14, and the round up to the rib, `(1 - pi/4) r^2 30`, less the hole
 /// below the floor and through the round: the round's height `r - sqrt(r^2 - (r - t)^2)` at `t`
-/// from the wall, over the hole's circle, summed over its half angle.
+/// from the wall, over the hole's circle, summed over its half angle. So it is with the foot of a
+/// second wall, 40 x 4 x 14 at the front, rounded with it: the two rounds do not meet.
 #[test]
 fn a_round_refused_for_its_size_still_names_one_that_keeps_a_hole() {
     let [_, rib] = column_and_rib();
-    let mut s = foot_with(&rib, Some(&hole_for_pin()));
-    let refused = s.execute("solid.fillet", &foot_round("constant", 4.0)).unwrap_err();
-    let Some(solidcraft_kernel::BlendFit::Radius(r)) = refused.largest_fit() else {
-        panic!("a radius is named: {refused}");
-    };
-    assert!(r > 3.2 && r <= 3.223, "{refused}");
-    run(&mut s, "solid.fillet", foot_round("constant", r));
+    for facing in [false, true] {
+        let mut s = foot_with(&rib, Some(&hole_for_pin()));
+        let mut edges = vec![json!([20, -10, 12])];
+        if facing {
+            run(&mut s, "solid.box", json!({"corner": [0, -30, 12], "length": 40, "width": 4, "height": 14, "operation": "join", "targets": ["P"]}));
+            edges.push(json!([20, -26, 12]));
+        }
+        let round = |radius: f64| json!({"edges": edges, "radius": radius});
+        let refused = s.execute("solid.fillet", &round(4.0)).unwrap_err();
+        let Some(solidcraft_kernel::BlendFit::Radius(r)) = refused.largest_fit() else {
+            panic!("a radius is named: {refused}");
+        };
+        assert!(r > 3.2 && r <= 3.223, "{refused}");
+        run(&mut s, "solid.fillet", round(r));
+        let (second_wall, length) = if facing { (40.0 * 4.0 * 14.0, 70.0) } else { (0.0, 30.0) };
+        let want = 20_000.0 + 3.0 * 3.223 * 14.0 + second_wall + (1.0 - PI / 4.0) * r * r * length - hole_and_through(r);
+        assert!((volume(&mut s) - want).abs() < 1e-5, "{facing}: {} against {want}", volume(&mut s));
+    }
+}
+
+/// What the hole of [`hole_for_pin`] takes from the foot and a round of radius `r` there.
+fn hole_and_through(r: f64) -> f64 {
     let (off, a) = (0.854, 0.677);
     let n = 20_000;
     let step = PI / f64::from(n);
@@ -424,8 +440,36 @@ fn a_round_refused_for_its_size_still_names_one_that_keeps_a_hole() {
             2.0 * a * a * angle.det_sin() * angle.det_sin() * (r - (r * r - (r - t) * (r - t)).sqrt()) * step
         })
         .sum();
-    let want = 20_000.0 + 3.0 * 3.223 * 14.0 + (1.0 - PI / 4.0) * r * r * 30.0 - PI * a * a * 3.0 - through;
-    assert!((volume(&mut s) - want).abs() < 1e-5, "{} against {want}", volume(&mut s));
+    PI * a * a * 3.0 + through
+}
+
+/// #39519: two rounds that meet at an inner corner are made together, and lose a hole in the band
+/// of one, so no radius is named there, though each foot alone could be rounded with its hole kept.
+/// Without the hole one is named, and it builds.
+#[test]
+fn rounds_that_meet_name_no_radius_at_which_they_lose_a_hole() {
+    let [_, rib] = column_and_rib();
+    let hole = hole_for_pin();
+    for kind in ["constant", "curvature"] {
+        let part = |beside: Option<&serde_json::Value>| {
+            let mut s = foot_with(&rib, beside);
+            run(&mut s, "solid.box", json!({"corner": [0, -30, 12], "length": 6, "width": 21, "height": 14, "operation": "join", "targets": ["P"]}));
+            s
+        };
+        let round = |radius: f64| json!({"edges": [[20, -10, 12], [6, -20, 12]], "radius": radius, "type": kind});
+        let mut bare = part(None);
+        let refused = bare.execute("solid.fillet", &round(4.0)).unwrap_err();
+        let Some(solidcraft_kernel::BlendFit::Radius(named)) = refused.largest_fit() else {
+            panic!("{kind}: without the hole a radius is named: {refused}");
+        };
+        run(&mut bare, "solid.fillet", round(named));
+
+        let mut s = part(Some(&hole));
+        let refused = s.execute("solid.fillet", &round(4.0)).unwrap_err();
+        assert_eq!(refused.largest_fit(), None, "{kind}: {refused}");
+        let lost = s.execute("solid.fillet", &round(named)).unwrap_err().to_string();
+        assert!(lost.contains("hole inside its band"), "{kind}: {lost}");
+    }
 }
 
 /// #39519: a fillet that is reduced or tapered to fit is made as before beside a pin, though the

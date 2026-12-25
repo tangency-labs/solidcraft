@@ -4167,23 +4167,25 @@ fn blend_impl_tried(
         // at that size, so the size is not named. But for two callers, which get the size the
         // round alone builds at: one that searches on from the size named
         // ([`with_searched_sizes`]), and, where a hole would be lost, one that can carry the face
-        // the round rolls on past the hole ([`carried_faces`]), which keeps it
+        // the round rolls on past the hole ([`carried_past_holes`]), which keeps it
         let verified = with_estimated_sizes(|| {
             not_noting_narrow_rims(|| {
                 let alone = || held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each));
                 if SEARCHED_SIZES.with(std::cell::Cell::get) {
                     return alone();
                 }
+                let failed = crate::session::failed_so_far();
                 match as_asked(&copy, mapped.as_ref(), &each) {
-                    Err(Error::BandFeatureLost {
-                        kind: BandFeatureKind::Hole,
-                        ..
-                    }) if edges.iter().any(|&e| {
-                        carried_faces_impl(body, order, e, size)
-                            .is_ok_and(|faces| !faces.is_empty())
-                    }) =>
-                    {
-                        alone()
+                    Err(Error::BandFeatureLost { kind: lost, at }) => {
+                        let kept = lost == BandFeatureKind::Hole
+                            && carried_past_holes(body, order, kind, edges, size)?;
+                        // the blend is refused for its size, not for the hole or boss lost here
+                        crate::session::failure_back(failed);
+                        if kept {
+                            alone()
+                        } else {
+                            Err(Error::BandFeatureLost { kind: lost, at })
+                        }
                     }
                     made => made,
                 }
@@ -4222,6 +4224,65 @@ fn blend_impl_tried(
     // the estimate does not build: the refusal keeps where and why, and names no size (0)
     // rather than one not shown to build
     Err(too_large(0.0, false))
+}
+
+/// Whether a caller can keep the holes in the bands of a blend of `edges` at `size` by carrying
+/// the faces it rolls on past them ([`carry_on`], #39519): every edge has such a face
+/// ([`carried_faces`]) and can be blended by itself, being the only one, or one of several rounds
+/// of constant radius that do not meet, which a caller can make in turn. Rounds that meet at a
+/// vertex are made together, and a hole in their bands is lost.
+///
+/// # Errors
+/// A cancellation, or the fuel run out; any other failure of a question is `false`.
+fn carried_past_holes(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    size: f64,
+) -> Result<bool> {
+    if edges.is_empty()
+        || edges.len() > 1 && (kind != Blend::Round || edges_meet(body, order, edges)?)
+    {
+        return Ok(false);
+    }
+    for &edge in edges {
+        match carried_faces_impl(body, order, edge, size) {
+            Ok(faces) if !faces.is_empty() => {}
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(_) | Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Whether two of `edges` end at one vertex; `true` too where that cannot be read.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn edges_meet(body: &Body, order: Option<&crate::Order>, edges: &[usize]) -> Result<bool> {
+    let run = |b: &Brep, list: &[EdgeId]| {
+        let mut seen = Vec::new();
+        for &e in edges.iter().filter_map(|&i| list.get(i)) {
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            let ends: Vec<_> = [start, end].into_iter().flatten().collect();
+            if ends.iter().any(|v| seen.contains(v)) {
+                return Ok(true);
+            }
+            seen.extend(ends);
+        }
+        Ok(false)
+    };
+    let asked = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("edges_meet", &copy, |_, b| run(b, &mapped.edges))
+        }),
+        None => measure_body("edges_meet", body, |_, b| run(b, b.edge_list())),
+    };
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        asked => Ok(asked.unwrap_or(true)),
+    }
 }
 
 /// Not the kernel's: where one of the edges of `body` at record indices `edges` (through

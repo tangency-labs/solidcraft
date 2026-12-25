@@ -36620,6 +36620,7 @@ fn chord_and_curvature_rounds_that_would_lose_a_boss_or_a_hole_are_refused() {
 #[test]
 fn a_refused_round_names_no_size_at_which_it_loses_a_boss_or_a_hole() {
     use solidcore_ops::boolean::boolean;
+    use solidcore_ops::session::take_failure_code;
     use solidcore_ops::BooleanOp;
     all_fixes();
     let column = || {
@@ -36662,7 +36663,13 @@ fn a_refused_round_names_no_size_at_which_it_loses_a_boss_or_a_hole() {
                     .is_empty(),
                 "{kind:?}, {what:?}"
             );
+            // the refusal keeps its own failure code, not one of the size tried
+            let _ = take_failure_code();
+            let _ = solidcore_ops::with_estimated_sizes(|| named(&b, kind));
+            let own = take_failure_code();
             assert_eq!(named(&b, kind), (0.0, false), "{kind:?}, {what:?}");
+            assert!(own.is_some(), "{kind:?}, {what:?}");
+            assert_eq!(take_failure_code(), own, "{kind:?}, {what:?}");
             match blend(&b, kind, &[foot], &[size], &[], Corners::Filled) {
                 Err(Error::BandFeatureLost { kind: lost, .. }) => assert_eq!(lost, what),
                 other => panic!("{kind:?}, {what:?}: {other:?}"),
