@@ -197,9 +197,9 @@ const STEM_PLAIN: f64 = 16435.38506;
 const STEM_FILLS: [(f64, f64); 3] = [(0.45, 6.254314), (0.505, 7.725164), (1.0, 25.905577)];
 
 /// A round of one of those edges runs out below on the loft's side face. To close its end the
-/// kernel continued that face by 7.5 times the radius, which from 0.505 on left the result open,
-/// and the round was refused. It is then built with the face continued only as far as needed.
-/// 0.45 built before and builds the same.
+/// kernel continued that face by 7.5 times the radius, which from 0.505 on put a crease
+/// into it that the validity check does not pass, and the round was refused. It is then built with
+/// the face continued only as far as needed. 0.45 built before and builds the same.
 #[test]
 fn an_upright_round_runs_out_onto_a_lofts_side_face() {
     let (x, y) = STEM_EDGE;

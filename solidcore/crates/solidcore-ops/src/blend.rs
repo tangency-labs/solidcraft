@@ -2107,14 +2107,16 @@ fn volume_and_side(
         return Ok(None);
     }
     // on a copy: the measures build trims the pass would otherwise not find
-    let mut copy = brep_copy(k, b)?;
-    let copied = copy.edge_list().to_vec();
+    // (a copy's ids are its own: the edges are mapped through the copy)
+    let (mut copy, map) = brep_copy_mapped(k, b)?;
+    let Some(copied) = crate::split::copies_of(&map, edges, EntityRef::Edge, |e| match e {
+        EntityRef::Edge(x) => Some(x),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
     let mut adds: Option<bool> = None;
-    for e in edges {
-        let place = b.edge_list().iter().position(|x| x == e);
-        let Some(&e) = place.and_then(|i| copied.get(i)) else {
-            return Ok(None);
-        };
+    for e in copied {
         let concave = is_concave_edge(k, &mut copy, e)?;
         if adds.is_some_and(|a| a != concave) {
             return Ok(None);
@@ -5064,10 +5066,11 @@ fn with_end_faces<T>(state: EndFaces, run: impl FnOnce() -> T) -> (T, EndFaces) 
 }
 
 /// (not upstream, tangency-labs/solidcraft#40184) `run`, a whole blend of `body` with every way
-/// it has to build it; where all of that is refused as not closed after a session continued a
-/// free-form end face (a round running out onto a loft's side), `run` a last time with such faces
-/// continued no further than the blends need. Continued by the fixed multiple of the size, a
-/// loft's side face 3.8 mm past its sides left a round of 0.505 mm open that needed 1.
+/// it has to build it; where all of that is refused as not a valid closed solid after a session
+/// continued a free-form end face (a round running out onto a loft's side), `run` a last time with
+/// such faces continued no further than the blends need. Continued by the fixed multiple of the
+/// size, a loft's side face 3.8 mm past its sides got a crease where the continuation starts, and
+/// the validity check refused the closed result of a round of 0.505 mm that needed 1.
 ///
 /// It goes round the whole blend, after the routes that build what an earlier one leaves open
 /// (one offset for a chamfer, a seam taken off the chain, no roll past a wall), so whatever one
@@ -5083,7 +5086,12 @@ fn or_with_short_end_faces<T>(body: &Body, run: impl Fn() -> Result<T>) -> Resul
     let edits = body.edits_now();
     let refused = match with_end_faces(EndFaces::Watching(false), &run) {
         (
-            Err(e @ (Error::NotSolid | Error::NotSolidBecause(crate::SolidTest::NotManifold))),
+            Err(
+                e @ (Error::NotSolid
+                | Error::NotSolidBecause(
+                    crate::SolidTest::NotManifold | crate::SolidTest::Invalid,
+                )),
+            ),
             EndFaces::Watching(true),
         ) => e,
         (made, _) => return made,

@@ -4431,8 +4431,8 @@ impl<'target> FilletSession<'target> {
     /// Not upstream (tangency-labs/solidcraft#40184): whether an Nx1 End's end face that is a
     /// free-form surface (a loft's side) is continued only as far as the blend needs. Off (the
     /// default), it is continued by a fixed multiple of the blend's size, as every blend that
-    /// builds so is built; that far, it can bend into the way of the end's edges, and the
-    /// result is left open. A caller turns it on to build such a blend again
+    /// builds so is built; that far, it can get a crease that the result's validity check
+    /// refuses. A caller turns it on to build such a blend again
     /// ([`Self::continued_a_free_form_end`]). Set it before [`Self::create_corners`], which
     /// reads it.
     pub fn set_short_end_faces(&mut self, short: bool) {

@@ -3,7 +3,8 @@
 //! The end rib and the cap lie on the end face's surface continued ([`super`]) by a multiple of
 //! the blend's size past every side ([`super::EXTENSION_FACTOR`]), a distance taken without
 //! looking at the face. A free-form face (a loft's side) continued far past what the blend
-//! reaches can bend into the way of the cap's edges, and the result is left open. This gives the
+//! reaches can get a crease where the continuation starts, and the closed result does not pass
+//! the validity check (a surface with a G1 discontinuity across a knot). This gives the
 //! distance the blend does need, for a caller that builds such a blend again
 //! (`FilletSession::set_short_end_faces`).
 //!
