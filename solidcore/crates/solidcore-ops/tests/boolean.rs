@@ -21361,7 +21361,7 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
 }
 
 /// The prism over the corners `points` from z = 0 up to `height`.
-fn upright_prism(points: &[[f64; 2]], height: f64) -> Body {
+fn prism_from_the_ground(points: &[[f64; 2]], height: f64) -> Body {
     let profile: Vec<Curve> = (0..points.len())
         .map(|i| {
             let (a, b) = (points[i], points[(i + 1) % points.len()]);
@@ -21407,10 +21407,11 @@ fn a_slab_that_crosses_a_blocks_side_within_the_tolerance_joins() {
         (10.0, 0.3, 1.0, 9e-6, 1.1e-5),
         (0.4, 0.1, 0.2, 3e-6, 1.2e-5),
     ] {
-        let block = || upright_prism(&[[0.0, 0.0], [length, 0.0], [length, 6.0], [0.0, 6.0]], 2.0);
+        let block =
+            || prism_from_the_ground(&[[0.0, 0.0], [length, 0.0], [length, 6.0], [0.0, 6.0]], 2.0);
         let slab = || {
             let front = [[x, 6.0 - d], [x + w, 6.0 + g]];
-            upright_prism(&[front[0], front[1], [x + w, 8.0], [x, 8.0]], 2.0)
+            prism_from_the_ground(&[front[0], front[1], [x + w, 8.0], [x, 8.0]], 2.0)
         };
         let want = 12.0 * length + 2.0 * (w * (2.0 + (d - g) / 2.0) - w * d * d / (2.0 * (d + g)));
         for (order, a, b) in [
