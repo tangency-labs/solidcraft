@@ -179,6 +179,11 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// Where a blend's stations take a spline face's derivatives from the differences of its
+    /// control points ([`DifferencedSpans`]); `None` where no blend has said so.
+    differenced: Option<DifferencedSpans>,
+    /// Whether one of them was on a sliver span.
+    on_sliver: Arc<AtomicBool>,
     crossings: AddedCrossings,
 }
 
@@ -397,6 +402,58 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
+    }
+}
+
+/// On which knot spans a blend's stations take a spline face's derivatives from the differences
+/// of its control points, and not from the basis functions' derivatives (not upstream,
+/// tangency-labs/solidcraft#40024). The two differ in their last digits, and some blends build
+/// only with the one or the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DifferencedSpans {
+    /// On a sliver span alone, where the basis functions' derivatives lose the difference of
+    /// nearly equal control points.
+    #[default]
+    Slivers,
+    /// On every span.
+    Every,
+    /// On none.
+    None,
+}
+
+impl ContactReadings {
+    /// These readings with those derivatives from differences on the spans `spans`, noting into a
+    /// record of their own whether a station was on a sliver span ([`Self::met_sliver`]).
+    #[must_use]
+    pub fn differencing(&self, spans: DifferencedSpans) -> Self {
+        Self {
+            differenced: Some(spans),
+            on_sliver: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// The spans those derivatives are from differences on.
+    #[must_use]
+    pub fn differenced(&self) -> DifferencedSpans {
+        self.differenced.unwrap_or_default()
+    }
+
+    /// Whether these are from [`Self::differencing`]: a blend tried so, or one it is made of.
+    #[must_use]
+    pub const fn says_differenced(&self) -> bool {
+        self.differenced.is_some()
+    }
+
+    /// Notes that a station was on a sliver span.
+    pub fn note_sliver(&self) {
+        self.on_sliver.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a station was on a sliver span.
+    #[must_use]
+    pub fn met_sliver(&self) -> bool {
+        self.on_sliver.load(Ordering::Relaxed)
     }
 }
 

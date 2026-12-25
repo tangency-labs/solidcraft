@@ -98,6 +98,7 @@ use solidcore::blend::touching_faces::{plan as touching_plan, round_face, Touchi
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::intersect::surface_intersector::p3::{noting_knot_stops, without_knot_stops};
+use solidcore::kernel::DifferencedSpans;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::point_distance;
 use solidcore::query::edge::edge_faces;
@@ -3891,9 +3892,18 @@ fn blend_impl(
             &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
         );
     }
-    let made = blend_impl_tried(
-        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-    );
+    let tried = || {
+        blend_impl_tried(
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+        )
+    };
+    // a chamfer beside a sliver of a spline face's knots, refused: some build only with that
+    // face's derivatives from the basis functions there too (tangency-labs/solidcraft#40024)
+    let made = if kind == Blend::Chamfer {
+        or_differenced_otherwise(body, DifferencedSpans::None, |_, sliver| sliver, tried)
+    } else {
+        tried()
+    };
     op.end(&made);
     made
 }
@@ -12908,7 +12918,7 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
+    or_with_differences(body, || {
         fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
     })
 }
@@ -13088,11 +13098,75 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    law_corners_or_as_before(body, || {
+    or_with_differences(body, || {
         fillet_variable_once(
             body, order, edge, start, degree, knots, radii, contract, section,
         )
     })
+}
+
+/// A variable round by `attempt` ([`law_corners_or_as_before`]), and where one of a whole closed
+/// edge is refused ([`Error::LawCornerWhereItCloses`]) once more with the derivatives of the spline
+/// faces beside it from the differences of their control points on every span
+/// ([`DifferencedSpans::Every`], tangency-labs/solidcraft#40024): some build only so. A round that
+/// builds the first way is not touched. Another refusal is not tried again: of 210 rounds of an
+/// open edge none built so, and those refusals are to come early (#26784, #32976).
+///
+/// # Errors
+/// Those of `attempt`, and of the first try where both are refused.
+fn or_with_differences<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
+    let closes = |e: &Error, _: bool| matches!(e, Error::LawCornerWhereItCloses { .. });
+    or_differenced_otherwise(body, DifferencedSpans::Every, closes, || {
+        law_corners_or_as_before(body, &attempt)
+    })
+}
+
+/// `attempt`, a blend of `body`, and where it is refused and `again` says so, given the refusal and
+/// whether a station of it was on a sliver of a spline face's knots, once more with the derivatives
+/// of those faces from the differences of their control points on the spans `spans`
+/// ([`crate::session::differencing`]). Where that is refused too, the first refusal is the answer.
+/// A size only tried to see what fits is tried once, and so is a blend that is part of one tried
+/// this way: the whole is tried again, not each part of it.
+///
+/// # Errors
+/// Those of `attempt`; a cancellation, a stop for fuel or a body changed meanwhile at once.
+fn or_differenced_otherwise<T>(
+    body: &Body,
+    spans: DifferencedSpans,
+    again: impl FnOnce(&Error, bool) -> bool,
+    attempt: impl Fn() -> Result<T>,
+) -> Result<T> {
+    if estimated_sizes() || crate::session::is_differencing() {
+        return attempt();
+    }
+    let edits = body.edits_now();
+    let (made, sliver) = crate::session::differencing(DifferencedSpans::Slivers, &attempt);
+    let refused = match made {
+        Err(
+            e @ (Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::Argument
+            | Error::Unsupported(_)),
+        ) => return Err(e),
+        Err(e) if again(&e, sliver) => e,
+        other => return other,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let otherwise = || {
+        crate::body::expecting_unchanged(body, edits, || {
+            crate::session::differencing(spans, &attempt).0
+        })
+    };
+    match crate::attempts::run("ops.blend.differenced_otherwise", otherwise) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
 }
 
 /// COMPROMISE: `attempt`, and where it failed after a round was split at a corner of its
