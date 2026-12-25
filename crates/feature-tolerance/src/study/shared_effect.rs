@@ -14,7 +14,6 @@ use cad_geom::shared_spread::{own_spread, shared_part};
 use thiserror::Error;
 
 use super::refusal::name_refusal;
-use super::variable::name_column;
 use super::{Influence, MAX_VARIABLES, NameRefusal, Study, StudyRefusal, Variable};
 
 /// One cause that moves several variables at once. It has no process of its own: it is normal, about
@@ -41,8 +40,8 @@ impl SharedEffect {
     /// Which column of random values a simulation draws for it: one made from its name, which a
     /// variable of the same name does not share.
     #[must_use]
-    pub fn draw_column(&self) -> u32 {
-        name_column(&format!("shared effect\n{}", self.name))
+    pub fn draw_number(&self) -> u32 {
+        super::simulation::draw_number(&format!("shared effect\n{}", self.name))
     }
 }
 
@@ -51,22 +50,22 @@ impl SharedEffect {
 pub enum SharedEffectRefusal {
     #[error(transparent)]
     Name(NameRefusal),
-    #[error("shared_effects[{first}] has the same name")]
+    #[error("shared effect {} has the same name", .first + 1)]
     NameTaken { first: usize },
     #[error("`std_dev` must be finite and >= 0")]
     StdDev,
     #[error("`acts_on` must name at least 1 variable")]
     NoVariables,
-    #[error("acts_on[{item}]: the study has no such variable")]
+    #[error("row {}: the variable is not defined in this study", .item + 1)]
     NoSuchVariable { item: usize },
-    #[error("acts_on[{item}]: `{variable}` is named twice")]
+    #[error("row {}: `{variable}` is named twice", .item + 1)]
     NamedTwice { item: usize, variable: String },
-    #[error("acts_on[{item}]: `factor` must be finite and non-zero")]
+    #[error("row {}: `factor` must be finite and non-zero", .item + 1)]
     Factor { item: usize },
-    #[error("acts_on[{item}]: `{variable}` needs a normal `process`")]
+    #[error("row {}: `{variable}` needs a normal `process`", .item + 1)]
     NotNormal { item: usize, variable: String },
     #[error(
-        "acts_on[{item}]: the shared part of `{variable}` is larger than its whole spread, which includes it: give the effect a smaller `std_dev` or `factor`"
+        "row {}: the shared part of `{variable}` is larger than its whole spread, which includes it: give the effect a smaller `std_dev` or `factor`", .item + 1
     )]
     TooLarge { item: usize, variable: String },
 }

@@ -16,27 +16,28 @@ fn run(p: &Value) -> Value {
 
 /// 30 ±0.3 less 29.6 ±0.4, both normal by default: 0.4 with a sigma of 0.166667.
 fn gap(requirement: Value) -> Value {
-    json!({
+    json!({"definition": {
+        "name": "Insert in housing",
         "variables": [
-            {"name": "Housing", "nominal": 30, "tolerance": 0.3},
-            {"name": "Insert", "nominal": 29.6, "tolerance": 0.4}
+            {"id": "housing", "nominal": {"expression": "30 mm"}, "limits": {"deviations": {"lower": "-0.3 mm", "upper": "0.3 mm"}}},
+            {"id": "insert", "name": "Insert", "nominal": {"expression": "29.6 mm"}, "limits": {"deviations": {"lower": "-0.4 mm", "upper": "0.4 mm"}}}
         ],
-        "closing_dimensions": [{
-            "name": "Gap",
-            "equation": {"kind": "linear", "terms": [{"variable": "Housing"}, {"variable": "Insert", "coefficient": -1}]},
+        "measures": [{
+            "id": "gap",
+            "equation": {"linear": [{"variable": "housing", "factor": 1}, {"variable": "insert", "factor": -1}]},
             "requirement": requirement
         }]
-    })
+    }})
 }
 
 /// 8,198 ppm below 0 and 159 above 1: 82 ±9 and 1.6 ±1.3 of 10,000, each within five standard
 /// errors. The same request gives the same reply, another seed another.
 #[test]
 fn a_run_counts_failures_and_repeats() {
-    let mut p = gap(json!({"min": 0, "max": 1}));
+    let mut p = gap(json!({"lower": "0 mm", "upper": "1 mm"}));
     let r = run(&p);
     assert_eq!((&r["trials"], &r["completed"], &r["seed"], &r["confidence"]), (&json!(10_000), &json!(10_000), &json!(42), &json!(0.95)));
-    let d = &r["closing_dimensions"][0];
+    let d = &r["measures"][0];
     let (below, above) = (d["below"].as_u64().unwrap(), d["above"].as_u64().unwrap());
     assert!(below.abs_diff(82) < 45 && above < 9, "{below} and {above}");
     let counts = &r["assembly"];
@@ -53,16 +54,16 @@ fn a_run_counts_failures_and_repeats() {
 
     assert_eq!(run(&p), r);
     // The other order of the variables draws the same parts.
-    p["variables"].as_array_mut().unwrap().reverse();
-    assert_eq!(run(&p)["closing_dimensions"], r["closing_dimensions"]);
+    p["definition"]["variables"].as_array_mut().unwrap().reverse();
+    assert_eq!(run(&p)["measures"], r["measures"]);
     p["seed"] = json!(43);
-    assert_ne!(run(&p)["closing_dimensions"], r["closing_dimensions"]);
+    assert_ne!(run(&p)["measures"], r["measures"]);
 }
 
 /// No failure in 10,000: `1 - 0.05^(1/10000)` = 299.53 ppm stand beside the zero.
 #[test]
 fn no_failure_shows_what_it_does_not_prove() {
-    let r = run(&gap(json!({"min": -10})));
+    let r = run(&gap(json!({"lower": "-10 mm"})));
     let counts = &r["assembly"];
     assert_eq!((&counts["outside"], &counts["failed_ppm_max"], &counts["one_sided"]), (&json!(0), &json!(0.0), &json!(true)));
     assert!((counts["failed_ppm_at_most"].as_f64().unwrap() - 299.53).abs() < 0.01, "{r}");
@@ -72,7 +73,7 @@ fn no_failure_shows_what_it_does_not_prove() {
 /// for a pass.
 #[test]
 fn a_cancelled_run_has_no_reply() {
-    let mut p = gap(json!({"min": -10}));
+    let mut p = gap(json!({"lower": "-10 mm"}));
     p["trials"] = json!(500_000);
     let progress = Arc::new(Progress::default());
     progress.cancel();
@@ -87,7 +88,7 @@ fn a_refused_run_names_the_command_and_the_row() {
         e.strip_prefix("invalid parameters for `tolerance.study.simulate`: ").unwrap_or_else(|| panic!("{e}")).to_string()
     };
     let with = |key: &str, value: Value| {
-        let mut p = gap(json!({"min": 0}));
+        let mut p = gap(json!({"lower": "0 mm"}));
         p[key] = value;
         p
     };
@@ -95,27 +96,29 @@ fn a_refused_run_names_the_command_and_the_row() {
     assert_eq!(refusal(&with("trials", json!(500_001))), "`trials` must be 1 to 500000");
     assert_eq!(refusal(&with("confidence", json!(1))), "`confidence` must be at least 0.5 and at most 0.999999");
 
-    let mut p = gap(json!({"min": 0}));
-    p["variables"][1]["process"] = json!({"kind": "limits_only"});
-    assert_eq!(refusal(&p), "variables[1] (`Insert`): only its limits are known, so no parts can be drawn: give it another `process`");
-    p["variables"][1] = json!({"name": "Insert", "nominal": 1, "draw_number": 5});
-    p["variables"][0]["draw_number"] = json!(5);
-    assert!(refusal(&p).starts_with("variables[1] (`Insert`): draws the same random values as variables[0]"));
-    p["variables"][1]["tolerance"] = json!(-1);
-    assert_eq!(refusal(&p), "variables[1] (`Insert`): `tolerance` must be finite and >= 0");
-    p = gap(json!({"min": 2, "max": 1}));
-    assert_eq!(refusal(&p), "closing_dimensions[0] (`Gap`): `requirement`: `min` (2) must be <= `max` (1)");
+    let mut p = gap(json!({"lower": "0 mm"}));
+    p["definition"]["variables"][1]["process"] = json!("limits_only");
+    assert_eq!(refusal(&p), "row 2 `Insert`: only its limits are known, so no parts can be drawn: give it another `process`");
+    p["definition"]["variables"][1]["process"] = json!({"from_limits": {}});
+    p["definition"]["variables"][1]["draw_number"] = json!(5);
+    p["definition"]["variables"][0]["draw_number"] = json!(5);
+    assert!(refusal(&p).starts_with("row 2 `Insert`: draws the same random values as row 1"));
+    p["definition"]["variables"][1]["nominal"] = json!({"expression": "1 deg"});
+    assert!(refusal(&p).starts_with("row 2 `Insert`: `nominal`: "));
+    p = gap(json!({"lower": "2 mm", "upper": "1 mm"}));
+    assert_eq!(refusal(&p), "measure `gap`: `requirement`: the lower limit (2) must be <= the upper limit (1)");
 }
 
 /// Two spreads of 0.1 that share all of it leave a gap of 0.4 every time.
 #[test]
 fn shared_effects_are_drawn_once_an_attempt() {
-    let mut p = gap(json!({"min": 0.399, "max": 0.401}));
-    p["variables"][1]["tolerance"] = json!(0.3);
+    let mut p = gap(json!({"lower": "0.399 mm", "upper": "0.401 mm"}));
+    p["definition"]["variables"][1]["limits"] = p["definition"]["variables"][0]["limits"].clone();
     assert!(run(&p)["assembly"]["outside"].as_u64().unwrap() > 9_000);
-    p["shared_effects"] = json!([{"name": "Setup", "std_dev": 0.1, "acts_on": [{"variable": "Housing"}, {"variable": "Insert"}]}]);
+    let acts_on = ["housing", "insert"].map(|id| json!({"variable": id, "factor": 1}));
+    p["definition"]["shared_effects"] = json!([{"name": "Setup", "std_dev": "0.1 mm", "acts_on": acts_on}]);
     assert_eq!(run(&p)["assembly"]["good"], 10_000);
-    p["shared_effects"][0]["std_dev"] = json!(-1);
+    p["definition"]["shared_effects"][0]["std_dev"] = json!("-1 mm");
     let e = crate::session().execute(CMD, &p).unwrap_err().to_string();
-    assert!(e.ends_with("`tolerance.study.simulate`: shared_effects[0] (`Setup`): `std_dev` must be finite and >= 0"), "{e}");
+    assert!(e.ends_with("`tolerance.study.simulate`: shared effect `Setup`: `std_dev` must be finite and >= 0"), "{e}");
 }

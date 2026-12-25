@@ -7,6 +7,16 @@ pub enum Limit {
     Upper,
 }
 
+impl Limit {
+    #[must_use]
+    pub fn other(self) -> Self {
+        match self {
+            Self::Lower => Self::Upper,
+            Self::Upper => Self::Lower,
+        }
+    }
+}
+
 /// The allowed deviations from a nominal value, each with its sign: a shaft of 20 mm, -0.02/-0.05
 /// has `lower` -0.05 and `upper` -0.02.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

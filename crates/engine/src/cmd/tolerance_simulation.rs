@@ -1,5 +1,5 @@
-//! `tolerance.study.simulate` (#36593): draws parts from their processes, builds the study's closing
-//! dimensions from them and counts how the attempts end.
+//! `tolerance.study.simulate` (#36593): draws parts from their processes, builds the study's
+//! measures from them and counts how the attempts end.
 //!
 //! Reads the request and writes the reply. The study is read as `tolerance.study.evaluate` reads
 //! it; the run is [`solidcraft_feature_tolerance::study::simulation`]'s.
@@ -9,12 +9,12 @@ use solidcraft_feature_tolerance::study::Study;
 use solidcraft_feature_tolerance::study::simulation::{GENERATOR, Plan, Simulation, SimulationRefusal, TrialCounts, Values, simulate};
 
 use super::CommandSpec;
-use super::tolerance_study::{PPM, process_reports, read_shared_effects, read_study, refused};
+use super::tolerance_study::{Lengths, PPM, Variables, read, refused};
 use crate::params::bad;
 use crate::schema::tolerance_simulation::{
-    SimulationClosingReport, SimulationCounts, SimulationValues, ToleranceSimulationParams, ToleranceSimulationReply,
+    SimulationCounts, SimulationMeasureReport, SimulationValues, ToleranceSimulationParams, ToleranceSimulationReply,
 };
-use crate::schema::tolerance_study::StudyRequirement;
+use crate::schema::tolerance_study::{StudyDefinition, StudySides};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -36,8 +36,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceSimulationReply>)
 .params(
-    "variables, closing_dimensions, default_process?, shared_effects?: as tolerance.study.evaluate takes them; a variable the dimensions use cannot be limits_only. trials?: 1..=500000 (default 10000), seed?: integer (default 42), confidence?: 0.5..=0.999999 (default 0.95). The same seed gives the same counts, in any order of the variables. Cancelled: no result. \
-     → trials, completed, seed, generator, confidence, assembly: counts, closing_dimensions: [{name, requirement?, counts, below, above, values?: {mean, std_dev, min, max, p01, p05, p50, p95, p99}}], processes; counts: {good, outside, not_assembled, unsolved, good_percent_min, good_percent_max, good_percent_of_solved?, failed_ppm_min, failed_ppm_max, failed_ppm_at_least, failed_ppm_at_most, one_sided}",
+    "definition: as tolerance.study.evaluate takes it; a variable the measures use cannot be limits_only. trials?: 1..=500000 (default 10000), seed?: integer (default 42), confidence?: 0.5..=0.999999 (default 0.95). The same seed gives the same counts, in any order of the variables. Cancelled: no result. \
+     → name?, trials, completed, seed, generator, confidence, assembly: counts, measures: [{id, name, required: {lower?, upper?}, counts, below, above, values?: {mean, std_dev, min, max, p01, p05, p50, p95, p99}}], processes, in mm; counts: {good, outside, not_assembled, unsolved, good_percent_min, good_percent_max, good_percent_of_solved?, failed_ppm_min, failed_ppm_max, failed_ppm_at_least, failed_ppm_at_most, one_sided}",
 )];
 
 /// `None` only without a single attempt or for a confidence without limits, which are both refused
@@ -66,39 +66,43 @@ fn values(values: &Values) -> SimulationValues {
     SimulationValues { mean, std_dev: sigma, min: seen.min, max: seen.max, p01, p05, p50, p95, p99 }
 }
 
-fn run(_: &mut Session, p: &Value) -> Result<Value> {
-    let params: ToleranceSimulationParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    let mut study = read_study(&params.variables, &params.closing_dimensions, params.default_process.as_ref())?;
-    study.shared_effects = read_shared_effects(&params.shared_effects, &study.variables)?;
-    let mut plan = Plan::new(params.seed.unwrap_or(DEFAULT_SEED));
-    plan.trials = params.trials.unwrap_or(plan.trials);
-    plan.confidence = params.confidence.unwrap_or(plan.confidence);
+fn run(s: &mut Session, p: &Value) -> Result<Value> {
+    let ToleranceSimulationParams { definition, trials, seed, confidence } =
+        serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
+    let (study, _) = read(&definition, &mut Lengths::of(s))?;
+    let mut plan = Plan::new(seed.unwrap_or(DEFAULT_SEED));
+    plan.trials = trials.unwrap_or(plan.trials);
+    plan.confidence = confidence.unwrap_or(plan.confidence);
 
     let result = simulate(&study, &plan, &solidcraft_doc::progress::cancelled).map_err(|why| match why {
         SimulationRefusal::Study(why) => refused(why),
         SimulationRefusal::Cancelled => EngineError::Cancelled(CMD.to_string()),
         why => bad(CMD, why.to_string()),
     })?;
-    let reply = reply(&study, &plan, &params, &result).ok_or_else(|| EngineError::Internal(CMD.to_string(), "a run without counts".to_string()))?;
+    let reply =
+        reply(&definition, &study, &plan, &result).ok_or_else(|| EngineError::Internal(CMD.to_string(), "a run without counts".to_string()))?;
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
 }
 
-fn reply(study: &Study, plan: &Plan, params: &ToleranceSimulationParams, result: &Simulation) -> Option<ToleranceSimulationReply> {
+fn reply(definition: &StudyDefinition, study: &Study, plan: &Plan, result: &Simulation) -> Option<ToleranceSimulationReply> {
     Some(ToleranceSimulationReply {
+        name: definition.name.clone(),
         trials: plan.trials,
         completed: result.assembly.trials(),
         seed: plan.seed,
         generator: GENERATOR.to_string(),
         confidence: plan.confidence,
         assembly: counts(&result.assembly, plan.confidence)?,
-        closing_dimensions: study
-            .closing_dimensions
+        measures: definition
+            .measures
             .iter()
+            .zip(&study.closing_dimensions)
             .zip(&result.closing_dimensions)
-            .map(|(dimension, trials)| {
-                Some(SimulationClosingReport {
+            .map(|((input, dimension), trials)| {
+                Some(SimulationMeasureReport {
+                    id: input.id.clone(),
                     name: dimension.name.clone(),
-                    requirement: dimension.requirement.map(|r| StudyRequirement { min: r.min, max: r.max }),
+                    required: dimension.requirement.map(|r| StudySides { lower: r.min, upper: r.max }).unwrap_or_default(),
                     counts: counts(&trials.counts, plan.confidence)?,
                     below: trials.below,
                     above: trials.above,
@@ -106,7 +110,6 @@ fn reply(study: &Study, plan: &Plan, params: &ToleranceSimulationParams, result:
                 })
             })
             .collect::<Option<Vec<_>>>()?,
-        processes: process_reports(&study.variables, &params.variables, params.default_process.as_ref()),
-        param_warnings: Vec::new(),
+        processes: Variables::of(definition, study).processes(),
     })
 }

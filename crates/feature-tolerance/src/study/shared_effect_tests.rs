@@ -20,7 +20,7 @@ fn seats(b: f64, sign: f64, shared_effects: Vec<SharedEffect>) -> Study {
         variables: vec![seat("A", 0.02), seat("B", b), seat("C", 0.01)],
         closing_dimensions: vec![ClosingDimension {
             name: "Offset".into(),
-            equation: Equation::Linear(Linear { terms }),
+            equation: Equation::Linear(Linear { terms, constant: 0.0 }),
             requirement: Some(Requirement { min: Some(-0.05), max: None }),
         }],
         shared_effects,
@@ -102,20 +102,17 @@ fn a_refused_effect_names_its_row() {
     let said = |study: &Study| evaluate(study).unwrap_err().to_string();
     let large = "is larger than its whole spread, which includes it: give the effect a smaller `std_dev` or `factor`";
     for (effects, why) in [
-        (vec![clamping(0.011)], format!("shared_effects[0] (`Same clamping`): acts_on[1]: the shared part of `B` {large}")),
+        (vec![clamping(0.011)], format!("shared effect `Same clamping`: row 2: the shared part of `B` {large}")),
         // 0.008 and 0.007 make 0.01063 of B's 0.01, though each alone fits.
-        (
-            vec![clamping(0.008), effect("Heat", 0.007, &[(1, 1.0)])],
-            format!("shared_effects[1] (`Heat`): acts_on[0]: the shared part of `B` {large}"),
-        ),
-        (vec![clamping(0.01), clamping(0.0)], "shared_effects[1] (`Same clamping`): shared_effects[0] has the same name".into()),
-        (vec![effect(" ", 0.01, &[(0, 1.0)])], "shared_effects[0]: `name` must not be empty".into()),
-        (vec![clamping(-0.01)], "shared_effects[0] (`Same clamping`): `std_dev` must be finite and >= 0".into()),
-        (vec![clamping(f64::NAN)], "shared_effects[0] (`Same clamping`): `std_dev` must be finite and >= 0".into()),
-        (vec![effect("E", 0.01, &[])], "shared_effects[0] (`E`): `acts_on` must name at least 1 variable".into()),
-        (vec![effect("E", 0.01, &[(9, 1.0)])], "shared_effects[0] (`E`): acts_on[0]: the study has no such variable".into()),
-        (vec![effect("E", 0.01, &[(0, 1.0), (0, 1.0)])], "shared_effects[0] (`E`): acts_on[1]: `A` is named twice".into()),
-        (vec![effect("E", 0.01, &[(0, 0.0)])], "shared_effects[0] (`E`): acts_on[0]: `factor` must be finite and non-zero".into()),
+        (vec![clamping(0.008), effect("Heat", 0.007, &[(1, 1.0)])], format!("shared effect `Heat`: row 1: the shared part of `B` {large}")),
+        (vec![clamping(0.01), clamping(0.0)], "shared effect `Same clamping`: shared effect 1 has the same name".into()),
+        (vec![effect(" ", 0.01, &[(0, 1.0)])], "shared effect 1: `name` must not be empty".into()),
+        (vec![clamping(-0.01)], "shared effect `Same clamping`: `std_dev` must be finite and >= 0".into()),
+        (vec![clamping(f64::NAN)], "shared effect `Same clamping`: `std_dev` must be finite and >= 0".into()),
+        (vec![effect("E", 0.01, &[])], "shared effect `E`: `acts_on` must name at least 1 variable".into()),
+        (vec![effect("E", 0.01, &[(9, 1.0)])], "shared effect `E`: row 1: the variable is not defined in this study".into()),
+        (vec![effect("E", 0.01, &[(0, 1.0), (0, 1.0)])], "shared effect `E`: row 2: `A` is named twice".into()),
+        (vec![effect("E", 0.01, &[(0, 0.0)])], "shared effect `E`: row 1: `factor` must be finite and non-zero".into()),
         (vec![clamping(0.0); 254], "`variables` and `shared_effects` accept at most 256 items together".into()),
     ] {
         assert_eq!(said(&seats(0.01, -1.0, effects)), why);
@@ -123,6 +120,6 @@ fn a_refused_effect_names_its_row() {
     let mut study = seats(0.01, -1.0, vec![clamping(0.005)]);
     for process in [Process::LimitsOnly, Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 }] {
         study.variables[1].process = process;
-        assert_eq!(said(&study), "shared_effects[0] (`Same clamping`): acts_on[1]: `B` needs a normal `process`");
+        assert_eq!(said(&study), "shared effect `Same clamping`: row 2: `B` needs a normal `process`");
     }
 }

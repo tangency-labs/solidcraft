@@ -113,20 +113,42 @@ fn rate_between(mut low: f64, mut high: f64, short: impl Fn(f64) -> bool) -> f64
     low + 0.5 * (high - low)
 }
 
+/// What Stirling's formula `(n + 1/2) ln n - n + ln(2 pi) / 2` leaves of `ln (n!)`, for `n` of at
+/// least 1.
+fn beyond_stirling(n: f64) -> f64 {
+    // The next term of the series, 1 / (1188 n^9), is 1e-14 at 16.
+    if n >= 16.0 {
+        let v = 1.0 / (n * n);
+        return (1.0 / 12.0 - (1.0 / 360.0 - (1.0 / 1260.0 - v / 1680.0) * v) * v) / n;
+    }
+    let half_ln_two_pi = 0.918_938_533_204_672_7;
+    det::ln_gamma(n + 1.0) - ((n + 0.5) * det::ln(n) - n + half_ln_two_pi)
+}
+
+/// `x ln(x / mean) - (x - mean)`, given `above = x - mean`: what being off its mean costs a count.
+fn deviance(x: f64, mean: f64, above: f64) -> f64 {
+    x * det::ln_1p(above / mean) - above
+}
+
 /// The probability of at most `count` events in `trials`, each of probability `p` (`q` is
 /// `1 - p`), for `0 < count < trials` and `p` no lower than `count / trials`. There each term of
 /// the sum is smaller than the one above it, so the sum runs down from `count` and stops when the
 /// terms no longer count, after some multiple of `sqrt(trials)` of them.
+///
+/// The first term is taken apart so that no large logarithms cancel (C. Loader, "Fast and accurate
+/// computation of binomial probabilities", 2000): those of the factorials' Stirling formulas go into
+/// the deviances of the two counts, which are small wherever the term is not.
 fn at_most(count: u64, trials: u64, p: f64, q: f64) -> f64 {
     let (k, n) = (count as f64, trials as f64);
-    let ways = det::ln_gamma(n + 1.0) - det::ln_gamma(k + 1.0) - det::ln_gamma(n - k + 1.0);
+    let others = n - k;
     // The smaller of the two probabilities has the digits.
-    let (ln_p, ln_q) = if p < q {
-        (det::ln(p), det::ln_1p(-p))
-    } else {
-        (det::ln_1p(-q), det::ln(q))
-    };
-    let mut term = det::exp(ways + k * ln_p + (n - k) * ln_q);
+    let above = if p < q { k - n * p } else { n * q - others };
+    let ln_scaled = beyond_stirling(n)
+        - beyond_stirling(k)
+        - beyond_stirling(others)
+        - deviance(k, n * p, above)
+        - deviance(others, n * q, -above);
+    let mut term = det::exp(ln_scaled) * (n / (std::f64::consts::TAU * k * others)).sqrt();
     let mut sum = term;
     let odds = q / p;
     let mut i = k;
@@ -187,6 +209,21 @@ mod tests {
                 0.95,
                 4.638053461282456775e-4,
                 5.383661633179478256e-4,
+            ),
+            // Few failures in the most trials: `ln (n!)` is 1.7e9 there, and its digits run out.
+            (
+                1,
+                MAX_LIMIT_TRIALS,
+                0.95,
+                5.129329437439552318e-10,
+                4.743864429588649049e-8,
+            ),
+            (
+                20,
+                MAX_LIMIT_TRIALS,
+                0.975,
+                1.221651999975658180e-7,
+                3.088837622105292393e-7,
             ),
         ] {
             close(
