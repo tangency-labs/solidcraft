@@ -342,8 +342,11 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    to `grazing_box_process`: a corner pair of the two domains closer than the tolerance, with
    tangents that do not point into each other, is a touching point and ends the search.
 3. **Boundary planes.** `do_boundary_plane_test` (`p2.rs`) compares the planar boundaries of the two
-   control nets: every sample of each boundary beyond the other's plane proves the surfaces apart;
-   a pair just touching is a graze, answered by intersecting the two boundary curves. A stretch
+   control nets: every sample of each boundary beyond the other's plane, and no point of the box the
+   surfaces can meet in behind both planes, proves the surfaces apart;
+   a pair just touching is a graze, answered by intersecting the two boundary curves. The box counts
+   because planes that pass for parallel can lean by 0.81°: two halves of a round wall, one turned a
+   hair, are apart at one seam and overlap at the other. A stretch
    the two boundaries share is returned as a curve, typed (coincident, tangent or crossing) from
    its two end points; an end where the normals are parallel and no direction can be read from
    the curvatures counts as a point of a tangent curve, because the curve through it is already

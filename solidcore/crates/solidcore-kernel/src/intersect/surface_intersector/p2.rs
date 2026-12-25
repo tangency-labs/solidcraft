@@ -100,6 +100,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p2::{drop_vectors, TsectCurveType, B_SPLINE_SURFACE_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::surface_cache::p2::BoundingPlane;
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 
 use super::folded_corner::{folded_corner, FoldedCorner};
@@ -249,6 +250,18 @@ const fn other(s: SrfIndex) -> SrfIndex {
     }
 }
 
+/// The least of `d1 + d2` over `bbox`, `d1` and `d2` the signed distances in front of the two
+/// bounding planes: where it is positive no point is behind both, so surfaces that lie behind
+/// them do not meet in `bbox`. For opposite normals it is the planes' distance.
+fn clearance_between(p1: &BoundingPlane, p2: &BoundingPlane, bbox: &Extent3d) -> f64 {
+    let (center, half) = (0.5 * (bbox.min() + bbox.max()), 0.5 * bbox.size());
+    let lean = p1.normal + p2.normal;
+    p1.normal.dot(center - p1.base_point) + p2.normal.dot(center - p2.base_point)
+        - (lean.x * half.x).abs()
+        - (lean.y * half.y).abs()
+        - (lean.z * half.z).abs()
+}
+
 impl SurfaceIntersector<'_> {
     /// Disjointness and grazing test from the boundary bounding planes of both
     /// surfaces (`DoBoundaryPlaneTest`). Only B-spline surfaces (and planes, a
@@ -258,9 +271,12 @@ impl SurfaceIntersector<'_> {
     /// For every pair of planar boundaries whose plane normals are opposite within
     /// `1e-4` (as a dot product): when every sample point of each boundary is beyond
     /// the other boundary's plane (by the planes' tolerances, at least
-    /// `min(1e-2, tol_3d / |bbox|) / 1e5`, scaled by the base points' size) the
-    /// surfaces are [`BoundaryPlaneTestResult::Disjoint`]; a pair that overlaps by more
-    /// than `min(1e-2, tol_3d / |bbox|) / 100` is skipped; otherwise the surfaces
+    /// `min(1e-2, tol_3d / |bbox|) / 1e5`, scaled by the base points' size) and no
+    /// point of `bbox` is behind both planes, the surfaces are
+    /// [`BoundaryPlaneTestResult::Disjoint`]; a pair that overlaps by more than
+    /// `min(1e-2, tol_3d / |bbox|) / 100` at a sample point is skipped, and so is one whose
+    /// boundary curves do not meet though points of `bbox` are that far behind both planes;
+    /// otherwise the surfaces
     /// [`BoundaryPlaneTestResult::Graze`]: the two boundary curves are intersected and
     /// each point solution becomes a degenerate curve (type touching), each range a
     /// copy of the first boundary curve trimmed to it (type coincident, tangent or
@@ -348,13 +364,23 @@ impl SurfaceIntersector<'_> {
                     }
                 }
 
-                // disjoint Surface Bounding planes - no intersection possible
-                if disjoint {
-                    return Ok(BoundaryPlaneTestResult::Disjoint);
-                }
-
                 // overlapping Surface Bounding planes - go onto next boundary plane pair
                 if overlap {
+                    continue;
+                }
+
+                // Not upstream: planes `angle_tol` lets pass can lean by 0.81 degrees, and the
+                // samples lie on one boundary each: apart there, the surfaces can still reach
+                // into each other elsewhere (two halves of one round wall, one turned a hair,
+                // are apart at one seam and overlap at the other). Only the clearance over the
+                // whole of `bbox` says something of the surfaces.
+                let clearance = clearance_between(p1, p2, bbox);
+
+                // disjoint Surface Bounding planes - no intersection possible
+                if disjoint {
+                    if clearance > tol_sum {
+                        return Ok(BoundaryPlaneTestResult::Disjoint);
+                    }
                     continue;
                 }
 
@@ -381,8 +407,11 @@ impl SurfaceIntersector<'_> {
                 let solutions =
                     crv1.global_curve_intersect(k, &ivl1, &crv2, &ivl2, distance_tol, &opts)?;
 
-                // all done for no intersections
+                // all done for no intersections, unless the surfaces can meet off the boundaries
                 if solutions.as_slice().is_empty() {
+                    if clearance < -(distance_tol + tol_sum) {
+                        continue;
+                    }
                     return Ok(BoundaryPlaneTestResult::Graze);
                 }
 
