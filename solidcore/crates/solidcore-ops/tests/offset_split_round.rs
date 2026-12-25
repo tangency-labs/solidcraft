@@ -140,7 +140,7 @@ fn corner_arcs(
 }
 
 /// A constant round at the rear translates with the wall. Its axis is parallel to
-/// x and one radius in from both the new wall and the top.
+/// x and one radius in from both the wall and the top.
 fn check_rear_round(body: &Body, width: f64, height: f64, radius: f64) {
     use solidcore::surface::surface::SurfaceKind;
 
@@ -211,13 +211,16 @@ fn move_rear(case: RearMove, distance: f64, front_counts: [usize; 3]) {
     } else {
         front_counts
     };
-    let check = || {
+    let check = |rear_y: f64| {
         let report = b.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{}", report.text);
         assert!(b.is_manifold_solid().unwrap());
         assert_eq!(b.counts().unwrap(), expected);
+        if let Some(r) = case.rear {
+            check_rear_round(&b, rear_y, height, r);
+        }
     };
-    check();
+    check(width);
     let arcs = || (faces == 9).then(|| corner_arcs(&b, length * case.at, height, case.radii[1]));
     let before = arcs();
     // The front cut stays put and the back cut translates intact. Only the box
@@ -226,7 +229,7 @@ fn move_rear(case: RearMove, distance: f64, front_counts: [usize; 3]) {
     let rear = pick::faces(&b, &[case.pick], 1e-3).unwrap().unwrap()[0];
     offset_faces(&b, &b.own_order(), &[rear], distance).unwrap();
 
-    check();
+    check(width + distance);
     assert_eq!(arcs(), before);
     let got = common::volume(&b);
     assert!(common::rel(got, want) <= 1e-8, "volume {got}, want {want}");
@@ -236,9 +239,6 @@ fn move_rear(case: RearMove, distance: f64, front_counts: [usize; 3]) {
     let moved = b.face_at(&order, at, 1e-8).unwrap().unwrap();
     let normal = b.face_plane_normal(&order, moved).unwrap().unwrap();
     assert!((normal.value[1] - 1.0).abs() < 1e-9);
-    if let Some(r) = case.rear {
-        check_rear_round(&b, width + distance, height, r);
-    }
 }
 
 #[test]
