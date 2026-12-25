@@ -128,6 +128,8 @@
 //!   mapped members in order (upstream links them through the copied `m_pNext` /
 //!   `m_pLast`), so every member must be mapped (`NER` otherwise). Every face use of
 //!   the source is copied, so both agree on every reachable path.
+//! - On an open sheet with multiple seams between the same vertices, a tied
+//!   orientation vote keeps the side chosen by geometry (see `keep_reverse_side`).
 //! - **No recursion.** Every loop is bounded by its input lists; `DeleteFace`'s shell
 //!   split loop removes at least one vertex per pass.
 
@@ -6773,6 +6775,62 @@ fn orient_trimmed_surfaces_in(
     res
 }
 
+/// Do separate face pairs share the ends of a seam in this component?
+fn has_parallel_seams(b: &Brep, faces: &[FaceId]) -> Result<bool> {
+    for &face in faces {
+        for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            if !edge::is_manifold(b, e)? {
+                continue;
+            }
+            let (Some(a), Some(z)) = edge::start_end_vertices(b, e)? else {
+                continue;
+            };
+            for other in vertex::common_edges(b, a, Some(z), None)? {
+                if other != e && edge::is_manifold(b, other)? {
+                    let pair = edge::faces(b, e, None)?;
+                    if edge::faces(b, other, None)?
+                        .iter()
+                        .all(|f| !pair.contains(f))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A manifold stitch of several sheets on one stretch leaves distinct pairs
+/// of faces on edges with the same ends. In a tied vote the first face would
+/// decide the sense of the entire sheet. Keep the input sense at the first
+/// vertex (in XYZ order) belonging to only one of the two sets of faces.
+/// Ordinary open sheets keep their first face as before.
+fn keep_reverse_side(b: &Brep, same: &[FaceId], reverse: &[FaceId]) -> Result<bool> {
+    use std::collections::BTreeSet;
+
+    if !has_parallel_seams(b, same)? && !has_parallel_seams(b, reverse)? {
+        return Ok(false);
+    }
+    let vertices = |faces: &[FaceId]| -> Result<BTreeSet<VertexId>> {
+        let mut set = BTreeSet::new();
+        for &f in faces {
+            set.extend(face_vertices(b, f)?);
+        }
+        Ok(set)
+    };
+    let (kept, flipped) = (vertices(same)?, vertices(reverse)?);
+    let mut first = None;
+    for &v in kept.symmetric_difference(&flipped) {
+        let p = vertex::point(b, v)?;
+        let xyz = [p.x, p.y, p.z];
+        if first.is_none_or(|(q, _)| xyz < q) {
+            first = Some((xyz, flipped.contains(&v)));
+        }
+    }
+    Ok(first.is_some_and(|(_, reverse)| reverse))
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn orient_body(
     k: &Kernel,
@@ -6921,7 +6979,12 @@ fn orient_body(
         }
 
         // If more sReverse votes than sSame votes, we flip the sSameFaces
-        if n_reverse > n_same {
+        if n_reverse > n_same
+            || (just_unify_normals
+                && n_reverse == n_same
+                && faces_to_swap_uv.is_none()
+                && keep_reverse_side(b, &same_faces, &reverse_faces)?)
+        {
             swap_faces.extend(same_faces);
         } else {
             swap_faces.extend(reverse_faces);

@@ -33,7 +33,9 @@
 //!   Past a bound the port returns [`SolidError::InvalidInput`].
 //! - `DoStitching`'s edge gluing skips a lamina pair that crosses another lamina edge on
 //!   the same curve round it, where each face there meets that curve once (`RadialGlue`;
-//!   #2506, not upstream).
+//!   #2506, not upstream). At a split shared by several sheets the manifold stitch
+//!   takes the unambiguous joins first, then pairs the remaining edges consistently
+//!   with the sides already connected (`Fan`).
 //! - `DoStitching`'s region nesting sets the void flags by nesting
 //!   (`SM_VS_NESTEDSOLID`) where the faces came in loose (no region but the infinite
 //!   one), no lamina edge is left, every shell is closed and there are more than two
@@ -51,6 +53,8 @@
 //!   kernel context's callbacks; `GlueVertices`, `GlueEdgesGeneral` and
 //!   `MakeVertexSplitEdge` (through [`super::p1::test_and_split_edge`]) defer only where their own
 //!   units still do.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::p1::{
     sort_by_param, AdvancedStitch, DefaultStitchCallback, EdgeGlues, SplitReason, Stitch,
@@ -71,8 +75,9 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::topology::brep::p1::{self as bp1, SetRegionVoidType};
 use crate::topology::brep::p6::{every_shell_closed, InfiniteHalf};
+use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, RegionId, ShellId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, ShellId, VertexId};
 use crate::{Result, SolidError};
 
 const OP: &str = "heal::stitch::p2";
@@ -167,6 +172,70 @@ struct RadialGlue {
 }
 
 impl RadialGlue {
+    /// A choice can conflict across a split only where at least two of the
+    /// incident faces continue to another common vertex. A closed edge, or
+    /// one isolated junction, has no such stretch. In particular, edges whose
+    /// ends the vertex pass collapsed do not define a split line.
+    fn continues(b: &Brep, edge: EdgeId, faces: &[FaceId]) -> Result<bool> {
+        let (Some(a), Some(z)) = edge::start_end_vertices(b, edge)? else {
+            return Ok(false);
+        };
+        if a == z {
+            return Ok(false);
+        }
+        for v in [a, z] {
+            let mut seen = BTreeMap::new();
+            for &face in faces {
+                for e in vertex::edges(b, v, Some(face))? {
+                    if let Some(next) = edge::other_vertex(b, e, Some(v))? {
+                        if next != a && next != z && *seen.entry(next).or_insert(face) != face {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The other coincident lamina edges, excluding seams and slivers where
+    /// a face occurs twice and there is no radial order.
+    fn neighbors(
+        &self,
+        k: &mut Kernel,
+        b: &Brep,
+        first: (EdgeId, f64),
+        second: EdgeId,
+        others: &[EdgeId],
+        require_continuation: bool,
+    ) -> Result<Vec<(EdgeId, f64)>> {
+        let mut on_curve = Vec::new();
+        for &o in others {
+            if let Some(t) = self.coincident(k, b, first, o)? {
+                on_curve.push((o, t));
+            }
+        }
+        if on_curve.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut faces = Vec::new();
+        for e in [first.0, second]
+            .into_iter()
+            .chain(on_curve.iter().map(|&(o, _)| o))
+        {
+            for f in edge::faces(b, e, None)? {
+                if faces.contains(&f) {
+                    return Ok(Vec::new());
+                }
+                faces.push(f);
+            }
+        }
+        if require_continuation && !Self::continues(b, first.0, &faces)? {
+            return Ok(Vec::new());
+        }
+        Ok(on_curve)
+    }
+
     /// Whether gluing `first` to `second` (each with its curve parameter at
     /// [`Self::point`]) leaves one of the `others` lamina edges on the same curve
     /// between their faces on each side round the curve. Edges in `others` that are not
@@ -181,26 +250,9 @@ impl RadialGlue {
         second: (EdgeId, f64),
         others: &[EdgeId],
     ) -> Result<bool> {
-        let mut on_curve = Vec::new();
-        for &o in others {
-            if let Some(t) = self.coincident(k, b, first, o)? {
-                on_curve.push((o, t));
-            }
-        }
+        let on_curve = self.neighbors(k, b, first, second.0, others, false)?;
         if on_curve.is_empty() {
             return Ok(false);
-        }
-        let mut faces = Vec::new();
-        for e in [first.0, second.0]
-            .into_iter()
-            .chain(on_curve.iter().map(|&(o, _)| o))
-        {
-            for f in edge::faces(b, e, None)? {
-                if faces.contains(&f) {
-                    return Ok(false);
-                }
-                faces.push(f);
-            }
         }
         let axis = self.axis.unitize()?;
         let start = Self::into_face(k, b, first)?.project_to_plane(axis);
@@ -293,6 +345,105 @@ impl RadialGlue {
             .ok_or_else(|| deref("lamina edge without edge use"))?;
         Ok(evaluate_binormal(k, b, eu, t, true, &BinormalOptions::default())?.binormal)
     }
+}
+
+/// Lamina edges meeting one curve, each from a different face. Store the face use
+/// traversing the curve in a common direction. Two such uses on the same connected
+/// side cannot be sewn together: a seam must be traversed in opposite directions.
+struct Fan {
+    vertex: VertexId,
+    point: Vec3,
+    members: Vec<(EdgeId, FaceuseId)>,
+}
+
+fn compare_xyz(a: Vec3, b: Vec3) -> core::cmp::Ordering {
+    a.x.total_cmp(&b.x)
+        .then(a.y.total_cmp(&b.y))
+        .then(a.z.total_cmp(&b.z))
+}
+
+impl Fan {
+    fn new(
+        k: &Kernel,
+        b: &mut Brep,
+        vertex: VertexId,
+        glue: &RadialGlue,
+        edges: &[(EdgeId, f64)],
+    ) -> Result<Self> {
+        let mut members = Vec::new();
+        for &(e, t) in edges {
+            let pv = curve_of(b, e)?.evaluate(k, t, 1, true, true)?;
+            let forward = tangent(&pv)?.dot(glue.axis) >= 0.;
+            let mut eu =
+                edge::same_oriented_edgeuse(b, e)?.ok_or_else(|| deref("missing edge use"))?;
+            if !forward {
+                eu = eu1::mate(b, eu)?.ok_or_else(|| deref("missing mate"))?;
+            }
+            let side = eu1::faceuse(b, eu)?.ok_or_else(|| deref("missing face use"))?;
+            members.push((RadialGlue::into_face(k, b, (e, t))?, (e, side)));
+        }
+        // Break ties between admissible joins by the direction into each sheet.
+        members.sort_by(|a, b| compare_xyz(a.0, b.0));
+        Ok(Self {
+            vertex,
+            point: glue.point,
+            members: members.into_iter().map(|(_, member)| member).collect(),
+        })
+    }
+
+    /// Use the same radial walk as `OrientTrimmedSurfaces`. Recompute after each
+    /// glue: a join can connect two previously independent sheets. Take the most
+    /// constrained sheets first, leaving independent ones free to face either way.
+    fn order(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        edges: &mut Vec<EdgeId>,
+    ) -> Result<BTreeMap<EdgeId, FaceuseId>> {
+        let mut sides = BTreeMap::new();
+        let mut active = Vec::new();
+        for &(e, side) in &self.members {
+            if edges.contains(&e) && edge::is_lamina(b, e)? {
+                let mate = eu1::faceuse_mate(b, side)?.ok_or_else(|| deref("missing face mate"))?;
+                active.push((e, side, mate));
+            }
+        }
+        let mut groups = Vec::new();
+        for &(e, side, mate) in &active {
+            if sides.contains_key(&e) {
+                continue;
+            }
+            let mut adjacent = vec![side];
+            eu1::faceuse_collect_adjacent(k, b, side, &mut adjacent, None)?;
+            let mut group = Vec::new();
+            for &(other, fu, opposite) in &active {
+                if adjacent.contains(&fu) {
+                    sides.insert(other, side);
+                } else if adjacent.contains(&opposite) {
+                    sides.insert(other, mate);
+                } else {
+                    continue;
+                }
+                group.push(other);
+            }
+            groups.push(group);
+        }
+        groups.sort_by_key(|group| core::cmp::Reverse(group.len()));
+        edges.clear();
+        edges.extend(groups.into_iter().flatten());
+        Ok(sides)
+    }
+}
+
+#[derive(Default)]
+struct PendingFans {
+    edges: BTreeSet<EdgeId>,
+    fans: Vec<Fan>,
+}
+
+enum Pairing<'a> {
+    Collect(&'a mut PendingFans),
+    Fan(&'a Fan),
 }
 
 /// `SmCurve::CalculateBoundingBox(ivl, &box)` of the edge's curve over its interval.
@@ -1143,22 +1294,36 @@ impl Stitch<'_> {
             // (not upstream) in one run, as the vertices' (`EdgeGlues`)
             let vertices = bp1::vertices(b, None)?;
             let mut run = self.edits.is_none().then(|| EdgeGlues::begin(k, b));
-            let mut glued = Ok(());
-            for v in vertices {
-                glued = self.glue_edges_at_vertex(
+            let mut glue = |v, pairing: Pairing<'_>| {
+                self.glue_edges_at_vertex(
                     k,
                     b,
                     v,
+                    pairing,
                     candidate_edges.is_some(),
                     &mut cand_edges,
                     &mut modified_faces,
                     out,
                     run.as_mut(),
-                );
-                if glued.is_err() {
-                    break;
+                )
+            };
+            let glued = (|| {
+                let mut pending = PendingFans::default();
+                for v in vertices {
+                    glue(v, Pairing::Collect(&mut pending))?;
                 }
-            }
+                // A stretch with an even number of sheets must pair every one.
+                // An odd stretch can leave one free, so decide it last.
+                pending.fans.sort_by(|a, b| {
+                    (a.members.len() % 2)
+                        .cmp(&(b.members.len() % 2))
+                        .then_with(|| compare_xyz(a.point, b.point))
+                });
+                for fan in &pending.fans {
+                    glue(fan.vertex, Pairing::Fan(fan))?;
+                }
+                Ok::<_, SolidError>(())
+            })();
             let restored = run.map_or(Ok(()), |run| run.end(k, b));
             glued?;
             restored?;
@@ -1248,6 +1413,7 @@ impl Stitch<'_> {
         k: &mut Kernel,
         b: &mut Brep,
         v: VertexId,
+        mut pairing: Pairing<'_>,
         restricted: bool,
         cand_edges: &mut Vec<EdgeId>,
         modified_faces: &mut Vec<FaceId>,
@@ -1270,9 +1436,15 @@ impl Stitch<'_> {
             }
             done_with_vertex = true;
 
-            // get all edges connected to this vertex
-            let mut v_edges: Vec<Option<EdgeId>> =
-                vertex::edges(b, v, None)?.into_iter().map(Some).collect();
+            let mut edges = vertex::edges(b, v, None)?;
+            let sides = match &pairing {
+                Pairing::Collect(pending) => {
+                    edges.retain(|e| !pending.edges.contains(e));
+                    BTreeMap::new()
+                }
+                Pairing::Fan(fan) => fan.order(k, b, &mut edges)?,
+            };
+            let mut v_edges: Vec<Option<EdgeId>> = edges.into_iter().map(Some).collect();
 
             // for every vertex->edge[jj]
             for jj in 0..v_edges.len() {
@@ -1296,6 +1468,10 @@ impl Stitch<'_> {
                     if self.making_manifold_solid
                         && !(edge::is_lamina(b, test_e)? || edge::is_wire(b, test_e)?)
                     {
+                        continue;
+                    }
+
+                    if sides.contains_key(&e) && sides.get(&e) == sides.get(&test_e) {
                         continue;
                     }
 
@@ -1442,6 +1618,25 @@ impl Stitch<'_> {
                             tolerance: tol_3d,
                             fast: self.fast_edge_compare,
                         };
+                        if self.making_manifold_solid && !others.is_empty() {
+                            if let Pairing::Collect(pending) = &mut pairing {
+                                let first = (e, e_ivl.evaluate(0.5));
+                                let mut group =
+                                    glue.neighbors(k, b, first, test_e, &others, true)?;
+                                if !group.is_empty() {
+                                    group.extend([first, (test_e, dropped.parameter)]);
+                                    let fan = Fan::new(k, b, v, &glue, &group)?;
+                                    pending.edges.extend(group.iter().map(|m| m.0));
+                                    pending.fans.push(fan);
+                                    for slot in &mut v_edges {
+                                        if slot.is_some_and(|id| pending.edges.contains(&id)) {
+                                            *slot = None;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                         if glue.crosses(
                             k,
                             b,
