@@ -710,6 +710,78 @@ fn a_step_xml_part_file_that_is_missing_or_elsewhere_is_told_and_the_rest_opens(
     let _ = std::fs::remove_dir_all(&outer);
 }
 
+/// Each shape of a part has a position of its own, so another file of the part stands in for its
+/// own only where both are in the same place. By hand, with the part's own box of 1 × 2 × 3 moved by
+/// 100 and the other of 4 × 5 × 6 by 200: the other is never at 100, unless it is said to be there.
+#[test]
+fn a_step_xml_part_file_in_another_place_does_not_stand_in_for_a_missing_one() {
+    let dir = temp_dir("stpx-apart");
+    box_file(&dir, "block.stp", [10.0, 20.0, 30.0]);
+    box_file(&dir, "own.stp", [1.0, 2.0, 3.0]);
+    box_file(&dir, "other.stp", [4.0, 5.0, 6.0]);
+    let relation = |uid: &str, kind: &str, shape: &str, place: &str| {
+        format!(
+            "<RepresentationRelationship uid=\"{uid}\" xsi:type=\"n0:GeometricRepresentationRelationshipWith{kind}\"><Related uidRef=\"{shape}\"/>{place}</RepresentationRelationship>"
+        )
+    };
+    let moved = |uid: &str, shape: &str, x: f64| {
+        let place =
+            format!("<Transformation><RotationMatrix>{NO_TURN}</RotationMatrix><TranslationVector>{x} 0 0</TranslationVector></Transformation>");
+        relation(uid, "CartesianTransformation", shape, &place)
+    };
+    let relations = [
+        moved("own-100", "m2", 100.0),
+        moved("own-300", "m2", 300.0),
+        moved("other-200", "mx", 200.0),
+        // From x 5 to x 105: 100 in other numbers.
+        relation("other-100", "PlacementTransformation", "mx", "<Origin uidRef=\"from\"/><Target uidRef=\"to\"/>"),
+    ];
+    let more = format!(
+        "<RepresentationContext uid=\"space\"><Representations><Representation uid=\"m\" xsi:type=\"n0:ComposedGeometricModel\">{}</Representation></Representations><Items>\
+         <RepresentationItem uid=\"from\" xsi:type=\"n0:AxisPlacement\"><Position>5 0 0</Position></RepresentationItem>\
+         <RepresentationItem uid=\"to\" xsi:type=\"n0:AxisPlacement\"><Position>105 0 0</Position></RepresentationItem></Items></RepresentationContext>\
+         <RepresentationContext uid=\"cx\"><Representations><Representation uid=\"mx\" xsi:type=\"n0:ExternalGeometricModel\"><ExternalFile uidRef=\"fx\"/></Representation></Representations></RepresentationContext>\
+         <File uid=\"fx\" xsi:type=\"n0:DigitalFile\"><Locations><ExternalItem uid=\"ex\"><Id id=\"other.stp\"/></ExternalItem></Locations></File>",
+        relations.concat()
+    );
+    // The boxes shown and the warnings, with the block at the origin and the part used once for each
+    // of `uses`.
+    let import = |uses: &[&[&str]]| {
+        let names: Vec<String> = (1..=uses.len()).map(|i| format!("part.{i}")).collect();
+        let mut placed = vec![("Block", "block.1", cartesian(NO_TURN, "0 0 0"))];
+        for (name, given) in names.iter().zip(uses) {
+            let refs: String = given.iter().map(|uid| format!("<RepresentationRelationship uidRef=\"{uid}\"/>")).collect();
+            placed.push(("Part", name.as_str(), refs));
+        }
+        let own = "<DefiningGeometry uidRef=\"m2\"/>";
+        let both = format!("{own}<AuxiliaryGeometry><GeometricModel uidRef=\"mx\"/></AuxiliaryGeometry>");
+        let xml = step_xml("milli metre", &[("Top", "", &placed), ("Block", "block.stp", &[]), ("Part", "own.stp", &[])], &more);
+        let path = written(&dir, "top.stpx", &xml.replace(own, &both));
+        let mut s = Session::default();
+        let r = run(&mut s, "file.insert_step", json!({"path": path}));
+        (shown_boxes(&s), warnings(&r))
+    };
+    let shown = |parts: &[[f64; 6]]| boxes(&[&[[0.0, 0.0, 0.0, 10.0, 20.0, 30.0]][..], parts].concat());
+    assert_eq!(import(&[&["own-100", "other-200"]]), (shown(&[[100.0, 0.0, 0.0, 101.0, 2.0, 3.0]]), vec![]));
+
+    std::fs::remove_file(dir.join("own.stp")).unwrap();
+    let left_out = vec![
+        "1 part file was not found: `own.stp` (part `Part`)".to_string(),
+        "1 part file was not opened because the STEP XML file puts it in another place than its part: `other.stp` (part `Part`)".to_string(),
+    ];
+    assert_eq!(import(&[&["own-100", "other-200"]]), (shown(&[]), left_out.clone()));
+    // One component shows in every use, so one use with another place is enough.
+    assert_eq!(import(&[&["own-100", "other-100"], &["own-300", "other-200"]]), (shown(&[]), left_out));
+
+    let replaced = "1 part was read from another file: `other.stp` in place of `own.stp` (part `Part`)".to_string();
+    let at_100 = shown(&[[100.0, 0.0, 0.0, 104.0, 5.0, 6.0]]);
+    assert_eq!(import(&[&["own-100", "other-100"]]), (at_100.clone(), vec![replaced.clone()]));
+    assert_eq!(import(&[&["own-100"]]), (at_100, vec![replaced.clone()]), "no position of its own");
+    let borrowed = "1 part was placed by the position given for another shape, because its own shape has none: `part.1` of `Top`".to_string();
+    assert_eq!(import(&[&["other-200"]]), (shown(&[[200.0, 0.0, 0.0, 204.0, 5.0, 6.0]]), vec![borrowed, replaced]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A link in the folder that leads out of it is as good as `..`.
 #[cfg(unix)]
 #[test]

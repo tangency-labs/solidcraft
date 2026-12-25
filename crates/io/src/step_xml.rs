@@ -132,6 +132,9 @@ pub struct Usage {
     /// The occurrence's own name (`bolt.1`).
     pub name: Option<String>,
     pub placement: Placement,
+    /// Files of the part, by index, that this use puts by other numbers than `placement`: each shape
+    /// of a part can have a position of its own (7.1). `None` when that one can't be read.
+    pub elsewhere: Vec<(usize, Option<Placement>)>,
 }
 
 /// Where a part sits in its assembly, as the file writes it.
@@ -309,6 +312,21 @@ fn numbers<const N: usize>(text: &str) -> Option<[f64; N]> {
     given.next().is_none().then_some(out)
 }
 
+/// Where a use puts a part, its files still by element.
+struct Position {
+    placement: Placement,
+    elsewhere: Vec<(usize, Option<Placement>)>,
+    /// The file gives it for another shape than the part's own.
+    borrowed: bool,
+}
+
+impl From<Placement> for Position {
+    /// One position for every shape of the part.
+    fn from(placement: Placement) -> Self {
+        Self { placement, elsewhere: Vec::new(), borrowed: false }
+    }
+}
+
 /// A view of a part, found in the first pass.
 struct View {
     node: usize,
@@ -329,6 +347,8 @@ struct Reading<'a> {
     unitless: usize,
     /// Axis placements whose reference direction has no length.
     no_direction: usize,
+    /// Files put elsewhere than their part, counted for every use.
+    elsewhere: usize,
     skipped: BTreeMap<String, usize>,
     warnings: Vec<String>,
 }
@@ -348,6 +368,7 @@ impl<'a> Reading<'a> {
             units: HashMap::new(),
             unitless: 0,
             no_direction: 0,
+            elsewhere: 0,
             skipped: tree.passed.clone(),
             warnings: Vec::new(),
         }
@@ -374,9 +395,12 @@ impl<'a> Reading<'a> {
             }
         }
         let views = self.views(&objects);
-        let (usages, used) = self.usages(&views)?;
+        // A relationship that places a part in an assembly is no part of the assembly's own shape.
+        let placing: HashSet<usize> =
+            tree.all().filter(|n| tree.name(*n) == "Placement").flat_map(|p| tree.children(p)).filter_map(|r| self.referred(r)).collect();
+        let (usages, used) = self.usages(&views, &placing)?;
         let placed = nesting(&usages, |view| self.label(views.get(view)))?;
-        let shapes = self.shapes(&views)?;
+        let shapes = self.shapes(&views, &placing)?;
         let tops = self.tops(&views, &usages, &used, &shapes);
         if tops.iter().filter_map(|t| placed.get(*t)).fold(0usize, |sum, n| sum.saturating_add(*n)) > MAX_PLACEMENTS {
             return Err(Error::TooManyPlacements);
@@ -534,10 +558,11 @@ impl<'a> Reading<'a> {
 
     /// The parts placed in each view, by the index of their view; and every view that is used in
     /// an assembly, also where that use is left out.
-    fn usages(&mut self, views: &[View]) -> Result<(Vec<Vec<Usage>>, HashSet<usize>)> {
+    fn usages(&mut self, views: &[View], placing: &HashSet<usize>) -> Result<(Vec<Vec<Usage>>, HashSet<usize>)> {
         let tree = self.tree;
         let view_of: HashMap<usize, usize> = views.iter().enumerate().map(|(i, v)| (v.node, i)).collect();
-        let (mut lost, mut special, mut unplaced, mut refused) = (0, 0, 0, Named::default());
+        let (mut lost, mut special, mut unplaced) = (0, 0, 0);
+        let (mut refused, mut borrowed) = (Named::default(), Named::default());
         let mut out = Vec::with_capacity(views.len());
         let (mut placed, mut used) = (HashSet::new(), HashSet::new());
         for view in views {
@@ -578,19 +603,22 @@ impl<'a> Reading<'a> {
                     continue;
                 };
                 let name = self.id(occurrence);
-                let placement = match tree.child(usage, "Placement") {
-                    Some(given) => self.placement(given, view, views.get(child))?,
+                let position = match tree.child(usage, "Placement") {
+                    Some(given) => self.position(given, view, views.get(child), placing)?,
                     None => {
                         unplaced += 1;
-                        Some(Placement::Same)
+                        Some(Placement::Same.into())
                     }
                 };
-                match placement {
-                    Some(placement) => children.push(Usage { part: child, name, placement }),
-                    None => {
-                        refused.add(|| format!("`{}` of `{}`", name.unwrap_or_else(|| self.label(views.get(child))), self.label(Some(view))));
-                    }
+                let called = || format!("`{}` of `{}`", name.clone().unwrap_or_else(|| self.label(views.get(child))), self.label(Some(view)));
+                let Some(Position { placement, elsewhere, borrowed: of_another }) = position else {
+                    refused.add(called);
+                    continue;
+                };
+                if of_another {
+                    borrowed.add(called);
                 }
+                children.push(Usage { part: child, name, placement, elsewhere });
             }
             out.push(children);
         }
@@ -598,6 +626,10 @@ impl<'a> Reading<'a> {
         if refused.count > 0 {
             let parts = counted(refused.count, "part was", "parts were");
             self.warnings.push(format!("{parts} left out because the position can't be read or is not a rigid one: {refused}"));
+        }
+        if borrowed.count > 0 {
+            let parts = counted(borrowed.count, "part was", "parts were");
+            self.warnings.push(format!("{parts} placed by the position given for another shape, because its own shape has none: {borrowed}"));
         }
         if lost > 0 {
             let placements = counted(lost, "placement names a part", "placements name parts");
@@ -620,21 +652,50 @@ impl<'a> Reading<'a> {
 
     /// Where a `Placement` puts `child` in the assembly `view`; `None` when it can't be read, or is
     /// scaled or mirrored, which a placement must not be (7.3, 7.7).
-    fn placement(&mut self, given: usize, view: &View, child: Option<&View>) -> Result<Option<Placement>> {
+    fn position(&mut self, given: usize, view: &View, child: Option<&View>, placing: &HashSet<usize>) -> Result<Option<Position>> {
         let tree = self.tree;
         if let Some(matrix) = tree.child(given, "CartesianTransformation").and_then(|t| self.object(t)) {
+            // It holds for every shape of the part (7.1).
             let unit = self.unit_around(view.model)?;
-            return Ok(self.axes(matrix, unit));
+            return Ok(self.axes(matrix, unit).map(Position::from));
         }
-        // One for each shape of the part: that of its own shape, else the first.
+        // One for each shape of the part, with the shape it is for: that of its own shape, else the
+        // first.
         let own = child.and_then(|c| c.model);
-        let relations: Vec<usize> = ["RepresentationRelationship", "GeometricRepresentationRelationship"]
+        let relations: Vec<(usize, Option<usize>)> = ["RepresentationRelationship", "GeometricRepresentationRelationship"]
             .iter()
             .flat_map(|name| tree.each(given, name))
             .filter_map(|r| self.object(r))
+            .map(|r| (r, tree.child(r, "Related")))
             .collect();
-        let of_own = relations.iter().find(|r| own.is_some() && tree.child(**r, "Related").and_then(|s| self.referred(s)) == own);
-        let Some(relation) = of_own.or(relations.first()).copied() else { return Ok(None) };
+        let of_own = relations.iter().position(|(_, shape)| own.is_some() && shape.and_then(|s| self.referred(s)) == own);
+        let chosen = of_own.unwrap_or(0);
+        let Some((relation, shape)) = relations.get(chosen).copied() else { return Ok(None) };
+        let Some(placement) = self.relation(relation)? else { return Ok(None) };
+        let mut elsewhere = Vec::new();
+        if relations.len() > 1 {
+            let here: HashSet<usize> = self.files_of(shape.as_slice(), placing).into_iter().collect();
+            for (_, (relation, shape)) in relations.iter().enumerate().filter(|(at, _)| *at != chosen) {
+                // An unknown unit does not refuse the file here: this shape may not be needed.
+                let other = self.relation(*relation).unwrap_or_default();
+                if other == Some(placement) {
+                    continue;
+                }
+                let files = self.files_of(shape.as_slice(), placing);
+                elsewhere.extend(files.into_iter().filter(|f| !here.contains(f)).map(|f| (f, other)));
+                if self.elsewhere.saturating_add(elsewhere.len()) > MAX_FILES_NAMED {
+                    return Err(Error::TooManyElements);
+                }
+            }
+            self.elsewhere += elsewhere.len();
+        }
+        let borrowed = of_own.is_none() && (own.is_some() || !elsewhere.is_empty());
+        Ok(Some(Position { placement, elsewhere, borrowed }))
+    }
+
+    /// Where the relationship `relation` of two geometric models puts the one it relates (7.3.2).
+    fn relation(&mut self, relation: usize) -> Result<Option<Placement>> {
+        let tree = self.tree;
         if self.classified(relation, "mirroring") {
             return Ok(None);
         }
@@ -696,18 +757,15 @@ impl<'a> Reading<'a> {
     }
 
     /// The files of each view's shape.
-    fn shapes(&mut self, views: &[View]) -> Result<Vec<Shape>> {
+    fn shapes(&mut self, views: &[View], placing: &HashSet<usize>) -> Result<Vec<Shape>> {
         let tree = self.tree;
-        // A relationship that places a part in an assembly is no part of the assembly's own shape.
-        let placing: HashSet<usize> =
-            tree.all().filter(|n| tree.name(*n) == "Placement").flat_map(|p| tree.children(p)).filter_map(|r| self.referred(r)).collect();
         let mut out = Vec::with_capacity(views.len());
         let mut named = 0usize;
         for view in views {
             let defining: Vec<usize> = tree.each(view.node, "DefiningGeometry").collect();
             let auxiliary: Vec<usize> = tree.each(view.node, "AuxiliaryGeometry").flat_map(|a| tree.each(a, "GeometricModel")).collect();
-            let defining = self.files_of(&defining, &placing);
-            let auxiliary = self.files_of(&auxiliary, &placing);
+            let defining = self.files_of(&defining, placing);
+            let auxiliary = self.files_of(&auxiliary, placing);
             let documents = self.documents(view);
             // Without a geometric model, the documents a part must conform to hold its shape (11.1).
             let shape = if defining.is_empty() {
@@ -853,6 +911,12 @@ impl<'a> Reading<'a> {
         };
         out.tops = tops.iter().map(|t| reach(*t, &mut order)).collect();
         let mut file_of: HashMap<usize, usize> = HashMap::new();
+        let mut listed = |node: usize, files: &mut Vec<File>| {
+            *file_of.entry(node).or_insert_with(|| {
+                files.push(self.file(node));
+                files.len() - 1
+            })
+        };
         let mut next = 0;
         while let Some(at) = order.get(next).copied() {
             next += 1;
@@ -863,20 +927,12 @@ impl<'a> Reading<'a> {
                 part.version = self.id(view.version);
             }
             for usage in usages.get(at).into_iter().flatten() {
-                part.children.push(Usage { part: reach(usage.part, &mut order), ..usage.clone() });
+                let elsewhere = usage.elsewhere.iter().map(|(file, at)| (listed(*file, &mut out.files), *at)).collect();
+                part.children.push(Usage { part: reach(usage.part, &mut order), name: usage.name.clone(), placement: usage.placement, elsewhere });
             }
             if let Some(shape) = shapes.get(at) {
-                let mut listed = |nodes: &[usize]| -> Vec<usize> {
-                    let place = |node: &usize| {
-                        *file_of.entry(*node).or_insert_with(|| {
-                            out.files.push(self.file(*node));
-                            out.files.len() - 1
-                        })
-                    };
-                    nodes.iter().map(place).collect()
-                };
-                part.geometry = listed(&shape.geometry);
-                part.alternatives = listed(&shape.alternatives);
+                part.geometry = shape.geometry.iter().map(|file| listed(*file, &mut out.files)).collect();
+                part.alternatives = shape.alternatives.iter().map(|file| listed(*file, &mut out.files)).collect();
             }
             out.parts.push(part);
         }

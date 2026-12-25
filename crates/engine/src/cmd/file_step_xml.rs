@@ -6,13 +6,14 @@
 //! The file is untrusted, and so are the names in it: only files in its own folder or below it are
 //! opened, and every file is read before the design is changed.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use cad_geom::affine::from_axes;
 use cad_geom::rigid::Rigid3;
 use cad_geom::vector::scaled;
 use serde_json::Value;
+use solidcraft_doc::joints::placement_moved;
 use solidcraft_doc::{IDENTITY, Mat};
 use solidcraft_io::step_xml::{self, File, Frame, Named, Placement, Structure};
 use solidcraft_io::{StepFeature, vfs};
@@ -34,6 +35,7 @@ enum Why {
     Format,
     Nested,
     Broken,
+    Elsewhere,
 }
 
 impl Why {
@@ -45,6 +47,7 @@ impl Why {
             Self::Format => "part file is in a format that is not read from a STEP XML file yet",
             Self::Nested => "part is described in a STEP XML file of its own, which is not followed yet",
             Self::Broken => "part file could not be read",
+            Self::Elsewhere => "part file was not opened because the STEP XML file puts it in another place than its part",
         }
     }
 
@@ -56,6 +59,7 @@ impl Why {
             Self::Format => "part files are in formats that are not read from a STEP XML file yet",
             Self::Nested => "parts are described in STEP XML files of their own, which are not followed yet",
             Self::Broken => "part files could not be read",
+            Self::Elsewhere => "part files were not opened because the STEP XML file puts them in other places than their parts",
         }
     }
 }
@@ -69,6 +73,8 @@ struct PartFiles<'a> {
     xml: &'a str,
     folder: &'a Path,
     options: &'a StepOptions,
+    /// [`Layout::apart`].
+    apart: &'a HashSet<(usize, usize)>,
     /// Each file by its path below the folder, read once however many parts name it.
     read: HashMap<String, std::result::Result<StepFeature, (Why, Option<String>)>>,
     /// The files not read, with the parts that name them.
@@ -78,8 +84,9 @@ struct PartFiles<'a> {
 }
 
 impl PartFiles<'_> {
-    /// Read `file`, once. Its key in [`Self::read`] when it could be read.
-    fn open(&mut self, file: &File) -> std::result::Result<String, Unread> {
+    /// Read `file`, once. Its key in [`Self::read`] when it could be read. One that stands `apart`
+    /// from its part is not.
+    fn open(&mut self, file: &File, apart: bool) -> std::result::Result<String, Unread> {
         let unread = |(why, detail): (Why, Option<String>)| (why, file.path.clone(), detail);
         let below = below_folder(&file.path).map_err(|why| unread((Why::Outside, Some(why.into()))))?;
         let extension = Path::new(&below).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -87,6 +94,9 @@ impl PartFiles<'_> {
             "stp" | "step" => {}
             "stpx" => return Err(unread((Why::Nested, None))),
             _ => return Err(unread((Why::Format, file.format.clone()))),
+        }
+        if apart {
+            return Err(unread((Why::Elsewhere, None)));
         }
         if !self.read.contains_key(&below) {
             let read = self.read_file(&below);
@@ -131,20 +141,22 @@ impl PartFiles<'_> {
             .map_err(|e| (Why::Broken, Some(e.to_string())))
     }
 
-    /// The files that hold the shape of `part`, read. Where none of its own can be, one that holds
-    /// the same shape another way.
-    fn of_part(&mut self, structure: &Structure, part: &step_xml::Part) -> Vec<String> {
-        let file = |i: &usize| structure.files.get(*i);
+    /// The files that hold the shape of the part `index`, read. Where none of its own can be, one
+    /// that holds the same shape another way, in the same place.
+    fn of_part(&mut self, structure: &Structure, index: usize) -> Vec<String> {
+        let Some(part) = structure.parts.get(index) else { return Vec::new() };
+        let apart = self.apart;
+        let file = |i: &usize| structure.files.get(*i).map(|file| (file, apart.contains(&(index, *i))));
         let (mut keys, mut unread) = (Vec::new(), Vec::new());
-        for file in part.geometry.iter().filter_map(file) {
-            match self.open(file) {
+        for (file, apart) in part.geometry.iter().filter_map(file) {
+            match self.open(file, apart) {
                 Ok(key) => keys.push(key),
                 Err(why) => unread.push(why),
             }
         }
         if keys.is_empty() {
-            for file in part.alternatives.iter().filter_map(file) {
-                match self.open(file) {
+            for (file, apart) in part.alternatives.iter().filter_map(file) {
+                match self.open(file, apart) {
                     Ok(key) => {
                         if let Some((_, named, _)) = unread.first() {
                             self.replaced.add(|| format!("`{}` in place of `{named}` (part `{}`)", file.path, part.label()));
@@ -154,7 +166,7 @@ impl PartFiles<'_> {
                         break;
                     }
                     // What the part's own file is has been said.
-                    Err(why) if unread.is_empty() => unread.push(why),
+                    Err(why) if unread.is_empty() || why.0 == Why::Elsewhere => unread.push(why),
                     Err(_) => {}
                 }
             }
@@ -163,7 +175,7 @@ impl PartFiles<'_> {
             self.unread.entry(why).or_default().add(|| format!("`{}`", part.label()));
         }
         // One part can name a file twice.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         keys.retain(|key| seen.insert(key.clone()));
         keys
     }
@@ -225,11 +237,14 @@ struct Layout {
     parts: Vec<(usize, Option<usize>)>,
     /// The placements that are no rigid ones.
     refused: Named,
+    /// Files, each with its part before it, that a use of the part puts elsewhere than the part. A
+    /// component has one place in each use, so such a file can't be read into it.
+    apart: HashSet<(usize, usize)>,
 }
 
 fn layout(structure: &Structure) -> Layout {
     let label = |i: usize| structure.parts.get(i).map_or("", |p| p.label());
-    let mut out = Layout { plan: Plan::default(), parts: Vec::new(), refused: Named::default() };
+    let mut out = Layout { plan: Plan::default(), parts: Vec::new(), refused: Named::default(), apart: HashSet::new() };
     let mut slot_of: HashMap<usize, usize> = HashMap::new();
     let mut open: VecDeque<(usize, Option<usize>)> = VecDeque::new();
     let slot = |part: usize, plan: &mut Plan| {
@@ -249,16 +264,23 @@ fn layout(structure: &Structure) -> Layout {
     while let Some((part, parent)) = open.pop_front() {
         out.parts.push((part, parent));
         for usage in structure.parts.get(part).into_iter().flat_map(|p| &p.children) {
-            let Some(transform) = transform(&usage.placement) else {
+            let Some(here) = transform(&usage.placement) else {
                 out.refused.add(|| format!("`{}` of `{}`", usage.name.as_deref().unwrap_or(label(usage.part)), label(part)));
                 continue;
             };
+            for (file, at) in &usage.elsewhere {
+                // The same place can be written another way: by other frames, or in another unit.
+                let there = at.as_ref().and_then(transform);
+                if there.is_none_or(|there| placement_moved(&here, &there)) {
+                    out.apart.insert((usage.part, *file));
+                }
+            }
             let slot = *slot_of.entry(usage.part).or_insert_with(|| {
                 let slot = slot(usage.part, &mut out.plan);
                 open.push_back((usage.part, Some(slot)));
                 slot
             });
-            out.plan.places.push(Place { slot, parent, transform, name: usage.name.clone() });
+            out.plan.places.push(Place { slot, parent, transform: here, name: usage.name.clone() });
         }
     }
     out
@@ -287,16 +309,15 @@ pub(super) fn add(
         return Err(failed(format!("the assembly has more than {} different parts", import::MAX_COMPONENTS)));
     }
     let folder = Path::new(path).parent().filter(|f| !f.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut files = PartFiles { xml: path, folder, options, read: HashMap::new(), unread: BTreeMap::new(), replaced: Named::default() };
+    let mut files =
+        PartFiles { xml: path, folder, options, apart: &layout.apart, read: HashMap::new(), unread: BTreeMap::new(), replaced: Named::default() };
     let stop = s.stop_token();
     let mut contents: Vec<(Option<usize>, Vec<String>)> = Vec::new();
     for (part, slot) in &layout.parts {
         if stop.is_stopped() || solidcraft_doc::progress::cancelled() {
             return Err(failed("the import was cancelled".into()));
         }
-        if let Some(part) = structure.parts.get(*part) {
-            contents.push((*slot, files.of_part(&structure, part)));
-        }
+        contents.push((*slot, files.of_part(&structure, *part)));
     }
     let unread = files.unread();
     if contents.iter().all(|(_, keys)| keys.is_empty()) {

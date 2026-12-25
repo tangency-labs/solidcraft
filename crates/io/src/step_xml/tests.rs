@@ -140,6 +140,53 @@ fn a_placement_by_two_frames_keeps_each_ones_unit() {
     assert_eq!(read.warnings, ["1 axis placement gives a reference direction of no length: read as if none was given"]);
 }
 
+/// 7.1: each shape of a part has a relationship of its own. The part goes where its own shape is,
+/// and a file that is put anywhere else is kept with where that is.
+#[test]
+fn each_shape_of_a_part_has_its_own_position() {
+    fn shift(placement: Placement) -> f64 {
+        let Placement::Axes { origin, .. } = placement else { panic!("not a matrix") };
+        origin[0]
+    }
+    let relation = |uid: &str, shape: &str, shift: &str| {
+        format!(
+            r#"<RepresentationRelationship uid="{uid}" xsi:type="n0:GeometricRepresentationRelationshipWithCartesianTransformation"><Related uidRef="m-{shape}"/><Transformation><RotationMatrix>{NO_TURN}</RotationMatrix><TranslationVector>{shift}</TranslationVector></Transformation></RepresentationRelationship>"#
+        )
+    };
+    let relations = [
+        relation("own", "a.jt", "100 0 0"),
+        relation("other", "a.stp", "200 0 0"),
+        relation("same", "a.stp", "100 0 0"),
+        relation("unread", "a.stp", "200 0"),
+        relation("mine", "a.jt", "300 0 0"),
+    ];
+    let space = format!(
+        r#"<RepresentationContext uid="c-top" xsi:type="n0:GeometricCoordinateSpace"><Representations><Representation uid="m-top" xsi:type="n0:ComposedGeometricModel">{}</Representation></Representations></RepresentationContext>"#,
+        relations.concat()
+    );
+    let of = |given: &[&str]| {
+        let refs: String = given.iter().map(|uid| format!(r#"<RepresentationRelationship uidRef="{uid}"/>"#)).collect();
+        let view = shape("a.jt") + r#"<AuxiliaryGeometry><GeometricModel uidRef="m-a.stp"/></AuxiliaryGeometry>"# + &occurrence("a.1");
+        let xml = file(&[MM, &part("top", &usage("a.1", &refs)), &part("a", &view), &space, &stored("a.jt"), &stored("a.stp")].concat());
+        let read = read_ok(&xml);
+        let s = &read.structure;
+        let used = &s.parts[0].children[0];
+        let elsewhere: Vec<_> = used.elsewhere.iter().map(|(file, at)| (s.files[*file].path.clone(), at.map(shift))).collect();
+        (shift(used.placement), elsewhere, read.warnings.clone())
+    };
+    let stp = |at: Option<f64>| vec![("a.stp".to_string(), at)];
+    // Whichever comes first.
+    assert_eq!(of(&["own", "other"]), (100.0, stp(Some(200.0)), vec![]));
+    assert_eq!(of(&["other", "own"]), (100.0, stp(Some(200.0)), vec![]));
+    assert_eq!(of(&["own", "unread"]), (100.0, stp(None), vec![]));
+    assert_eq!(of(&["own", "same"]), (100.0, vec![], vec![]));
+    assert_eq!(of(&["own"]), (100.0, vec![], vec![]));
+    // The file of the part's own shape is where the part is, whatever else is said of it.
+    assert_eq!(of(&["own", "mine"]), (100.0, vec![], vec![]));
+    let borrowed = "1 part was placed by the position given for another shape, because its own shape has none: `a.1` of `top`";
+    assert_eq!(of(&["other"]), (200.0, vec![], vec![borrowed.to_string()]));
+}
+
 /// 7.3.1: the unit of the assembly's own coordinate space goes before the file's default.
 #[test]
 fn a_position_is_in_the_unit_of_its_assembly() {
