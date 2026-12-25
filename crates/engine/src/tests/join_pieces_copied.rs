@@ -163,3 +163,128 @@ fn a_component_saved_by_0_72_0_is_copied_with_a_piece_its_join_left_apart() {
     paste_new(&mut s, part, 90.0);
     check(&s, &PIECES, &[[0.0, 90.0, 0.0]], "saved by 0.72.0");
 }
+
+/// Bars `A` at y = 0 and `B` at y = 100, and one join of a block to each, 800 and 1200 mm³, that
+/// touches its bar along one edge. `Lift` moves the block of `A` up by 50.
+fn two_bars_joined_at_once(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for (p0, p1) in [([20, 10], [28, 20]), ([20, 110], [28, 125])] {
+        run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "join", "targets": ["A", "B"], "name": "Blocks"}));
+    run(s, "solid.move", json!({"bodies": ["A (1)"], "translate": [0, 0, 50], "name": "Lift"}));
+}
+
+fn bar_at(s: &mut Session, name: &str, y: i32) {
+    run(s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, y, 0], "operation": "new", "body_name": name, "name": name}));
+}
+
+/// The bodies of volume `volume`, each with its centroid.
+fn of_volume(s: &Session, volume: f64) -> Vec<[f64; 3]> {
+    shown(s).into_iter().filter(|(_, v, _)| (v - volume).abs() < 1e-5).map(|(_, _, p)| p.map(|x| (x * 1e6).round() / 1e6)).collect()
+}
+
+/// A join with two targets, one of them copied with it: each name goes to the piece of the same target,
+/// whichever bar was made first.
+#[test]
+fn a_pasted_joins_pieces_are_named_after_their_own_targets() {
+    for order in [["A", "B"], ["B", "A"]] {
+        let mut s = Session::default();
+        for name in order {
+            bar_at(&mut s, name, if name == "A" { 0 } else { 100 });
+        }
+        two_bars_joined_at_once(&mut s);
+        let before = shown(&s);
+        assert_eq!((of_volume(&s, 800.0), of_volume(&s, 1200.0)), (vec![[24.0, 15.0, 55.0]], vec![[24.0, 117.5, 5.0]]), "{order:?}");
+        run(&mut s, "timeline.copy", json!({"features": ["A", "S", "Blocks", "Lift"]}));
+        run(&mut s, "timeline.paste", json!({}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{order:?}: {errors:?}");
+        let bodies = shown(&s);
+        assert_eq!(
+            (of_volume(&s, 800.0), of_volume(&s, 1200.0)),
+            (vec![[24.0, 15.0, 55.0]; 2], vec![[24.0, 117.5, 5.0]; 2]),
+            "{order:?}: {bodies:?}"
+        );
+        assert!(before.iter().all(|body| bodies.contains(body)), "{order:?}: {bodies:?} without {before:?}");
+    }
+}
+
+/// The same for a component that made one bar and was given the other: the bar from outside is an
+/// import in the copy, made before the other. Into another design too.
+#[test]
+fn a_component_is_copied_with_a_join_of_two_bodies_made_in_another_order() {
+    for outside in ["A", "B"] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+        let inside = if outside == "A" { "B" } else { "A" };
+        bar_at(&mut s, inside, if inside == "A" { 0 } else { 100 });
+        run(&mut s, "component.activate", json!({"component": 0}));
+        bar_at(&mut s, outside, if outside == "A" { 0 } else { 100 });
+        run(&mut s, "component.move_bodies", json!({"bodies": [outside], "component": "Part"}));
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        two_bars_joined_at_once(&mut s);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let occurrence = s.doc.occurrence_of(part).unwrap().id;
+        let copy = crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap();
+        let mut target = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Session::default() };
+        run(&mut target, "component.paste_from_design", json!({}));
+        assert_eq!((of_volume(&target, 800.0), of_volume(&target, 1200.0)), (vec![[24.0, 15.0, 55.0]], vec![[24.0, 117.5, 5.0]]), "{outside}");
+        paste_new(&mut s, part, 200.0);
+        let (small, large) = (vec![[24.0, 15.0, 55.0], [24.0, 215.0, 55.0]], vec![[24.0, 117.5, 5.0], [24.0, 317.5, 5.0]]);
+        assert_eq!((of_volume(&s, 800.0), of_volume(&s, 1200.0)), (small, large), "{outside}");
+    }
+}
+
+/// Pasted with the history rolled back to before an earlier copy, or before a join whose piece was
+/// renamed: the new piece takes none of their names, and each keeps its own features.
+#[test]
+fn a_piece_pasted_before_a_later_join_leaves_that_joins_piece_its_name() {
+    for renamed in [false, true] {
+        let mut s = Session::default();
+        bar_and_block(&mut s, false);
+        bar_and_block(&mut s, true);
+        run(&mut s, "solid.move", json!({"bodies": ["Body1 (1)"], "translate": [0, 0, 50], "name": "Lift"}));
+        run(&mut s, "timeline.copy", json!({"features": ["Bar", "Block", "Lift"]}));
+        if renamed {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 20, "width": 10, "height": 10, "corner": [0, 90, 0], "operation": "new", "body_name": "Other"}),
+            );
+            let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 100, 0], "operation": "join", "targets": ["Other"]});
+            run(&mut s, "solid.box", block);
+            run(&mut s, "body.rename", json!({"body": "Other (1)", "name": "Body1 (1)(2)"}));
+            run(&mut s, "solid.move", json!({"bodies": ["Body1 (1)(2)"], "translate": [0, 0, 50]}));
+        } else {
+            run(&mut s, "timeline.paste", json!({"translate": [0, 90, 0]}));
+        }
+        run(&mut s, "timeline.rollback", json!({"position": 3}));
+        assert_eq!(run(&mut s, "component.copy_bodies", json!({"bodies": ["Body1 (1)"]}))["bodies"], json!(["Body1 (1)(3)"]));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "timeline.paste", json!({"translate": [0, 180, 0]}));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "renamed {renamed}: {errors:?}");
+        let mut blocks = of_volume(&s, 800.0);
+        blocks.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        assert_eq!(blocks, [[24.0, 15.0, 55.0], [24.0, 105.0, 55.0], [24.0, 195.0, 55.0]], "renamed {renamed}: {:?}", shown(&s));
+    }
+}
+
+/// Copied, then deleted, then pasted: the piece is found by the name it was copied with.
+#[test]
+fn a_join_is_pasted_with_its_piece_once_the_original_is_deleted() {
+    let mut s = Session::default();
+    bar_and_block(&mut s, false);
+    bar_and_block(&mut s, true);
+    run(&mut s, "solid.move", json!({"bodies": ["Body1 (1)"], "translate": [0, 0, 50], "name": "Lift"}));
+    run(&mut s, "timeline.copy", json!({"features": ["Bar", "Block", "Lift"]}));
+    for feature in ["Lift", "Block", "Bar"] {
+        run(&mut s, "timeline.delete", json!({"feature": feature}));
+    }
+    run(&mut s, "timeline.paste", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().find_map(|r| r.error.clone()));
+    assert_eq!((of_volume(&s, 2000.0), of_volume(&s, 800.0)), (vec![[10.0, 5.0, 5.0]], vec![[24.0, 15.0, 55.0]]));
+}
