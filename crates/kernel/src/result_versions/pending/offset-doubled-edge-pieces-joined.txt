@@ -1,0 +1,1 @@
+offset: a shell refused at first joins the pieces of an edge that were found more than once, and a few that built with the pieces apart move by less than 1e-6 of their volume (#38839)

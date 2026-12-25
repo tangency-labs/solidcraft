@@ -148,6 +148,31 @@ fn a_wall_refused_by_0_70_0_builds_when_its_design_is_opened() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// #38839: 0.69.0 builds this wall, with this volume. The insides of two neighbouring sides touch
+/// 0.024 mm below the open top, and the edge along which they meet was found three times below that
+/// point, so none of the three was joined to the piece above it.
+#[test]
+fn a_loft_whose_walls_touch_just_below_the_open_top_shells() {
+    shells_to(&[(Polygon(8, 10.0), Circle(8.6), 23.0, 0.4, false, 619.9712)]);
+}
+
+/// #39327: lofts like the one above that built before its pieces were joined, with these volumes
+/// (0.71.0's, with Certify Geometry on and off).
+/// Joined, their edges are refused by the body check for a small kink, so the pieces are joined
+/// only when the shell is refused without it.
+#[test]
+fn lofts_whose_edges_are_found_twice_keep_their_shells() {
+    let shell = |square: f64| {
+        shells_to(&[
+            (Polygon(4, 6.262), Circle(5.511), 23.0, 0.4, false, square),
+            (Polygon(6, 10.0), Circle(10.0), 23.0, 1.5, false, 2206.4170),
+            (Polygon(8, 10.0), Circle(9.48), 20.0, 0.8, true, 921.4697),
+        ]);
+    };
+    shell(330.4729);
+    solidcraft_kernel::rigor::following_designs(|| shell(330.4732));
+}
+
 /// #38173: a 31.016 x 47.809 block, 10 long, lofted over 46.051 to a circle as wide as the block's
 /// short side (radius 15.508), with a cylinder of that radius, 10 long, on its end, shelled 0.125
 /// with no opening. The cylinder's seam ends 1.6e-14 mm beside the loft's end arc, and moving the
