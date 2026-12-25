@@ -831,7 +831,7 @@ pub(crate) fn inset_face_folds(
     wall: f64,
 ) -> Result<bool> {
     use crate::offset::construction::sheets::{certify_regular_in_full, Regularity};
-    let Some(surface) = inset_surface(kernel, original, face, wall)? else {
+    let Some(surface) = inset_surface(kernel, original, face, wall, original.tolerance())? else {
         return Ok(false);
     };
     let crate::surface::surface::SurfaceKind::OffsetSurface(offset) = surface.kind() else {
@@ -2637,6 +2637,7 @@ impl OffsetExecutive {
             && self.operation() != OffsetOperation::LocalOperation
         {
             self.eliminate_closed_bands(kernel, original, notifications)?;
+            self.pair_ring_rounds(kernel, original, notifications)?;
             // (not upstream, solidcraft#38694) the last piece of a round, within the end's wall
             let open = self.shell_faces().to_vec();
             self.round_ends = super::round_end::RoundEnds::find(
@@ -4303,6 +4304,58 @@ impl OffsetExecutive {
             }
         }
         self.set_eliminated_bands(&bands);
+        Ok(())
+    }
+
+    /// Not upstream (solidcraft#38034): records the opposite rails ([`Self::band_opposites`]) of
+    /// each round of `original` that runs whole round an axis (`eliminated_strip::ring_round`: a
+    /// cup's bottom edge) and that the inset by the offset distance collapses. Its neighbours'
+    /// offsets are mated across it, arc by arc, and each neighbour's seam cuts its own rail: the
+    /// rails are cut at the same angles first (`band_pairs`). With the seam of one neighbour
+    /// turned (`shell_seams`), that rail has two arcs and the other one, and no arc has a single
+    /// opposite: such a round was refused as one that cannot be bridged. One with a single arc
+    /// on each rail needs no record and gets none.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the surface evaluations, the round's inset and the edge
+    /// splits, and a cancelled kernel's.
+    fn pair_ring_rounds(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let unmoved = self.shell_faces().to_vec();
+        let (wall, tangency) = (self.offset_distance(), self.tangency_tol_degrees());
+        for face in bp1::faces(original, None)? {
+            kernel.check_cancelled(OP_EXTENDED)?;
+            if unmoved.contains(&face) || self.is_collapsed_face(face) {
+                continue;
+            }
+            let Some(beside) =
+                super::eliminated_strip::ring_round(kernel, original, face, tangency, &unmoved)?
+            else {
+                continue;
+            };
+            if beside.iter().any(|&f| self.is_collapsed_face(f))
+                || inset_surface(kernel, original, face, wall, self.approximation_tol_3d())?
+                    .is_some()
+            {
+                continue;
+            }
+            let pairs = crate::topology::brep::local_operation::band_pairs(
+                kernel,
+                original,
+                face,
+                beside,
+                notifications,
+            )?;
+            for (a, b) in pairs.into_iter().flatten() {
+                self.band_opposites.insert(a, b);
+                self.band_opposites.insert(b, a);
+            }
+        }
         Ok(())
     }
 
@@ -6041,6 +6094,14 @@ fn shell_trying_clearances(
     let refused = {
         let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
         match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
+            // (#24729) An offset face whose trims cannot be implanted refuses the shape this
+            // shell made, not the source: the retries make theirs from the source again.
+            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                Failure::new(OP_SHELL, OffsetFailure::Unsound { what })
+                    .caused_by(e)
+                    .into_error()
+            }
             Err(e) if !e.is_unported_or_cancelled() => e,
             r => return r,
         }
@@ -6124,6 +6185,7 @@ fn shell_with_rim_clearance(
             }
             Ok(made) => return Ok(Ok(made)),
             Err(e) if e.is_cancelled() => return Err(e),
+            Err(e @ SolidError::FaceTrimsUnavailable { .. }) => refusal = Some(e),
             Err(e) if e.is_unported_or_cancelled() => break,
             Err(e) => refusal = Some(e),
         }
@@ -6286,12 +6348,12 @@ pub(crate) fn inset_face_collapses(
     face: FaceId,
     wall: f64,
 ) -> Result<bool> {
-    Ok(inset_surface(kernel, original, face, wall)?.is_none())
+    Ok(inset_surface(kernel, original, face, wall, original.tolerance())?.is_none())
 }
 
 /// (not upstream, solidcore#3454) The surface of the inset by `wall` (> 0) of face `face`
-/// of the solid `original`, as the extended inset's executive makes it
-/// ([`inset_face_collapses`]); `None` where the inset leaves no surface.
+/// of the solid `original`, as the extended inset's executive makes it at its approximation
+/// tolerance `tolerance` ([`inset_face_collapses`]); `None` where the inset leaves no surface.
 ///
 /// # Errors
 ///
@@ -6301,12 +6363,11 @@ pub(super) fn inset_surface(
     original: &Brep,
     face: FaceId,
     wall: f64,
+    tolerance: f64,
 ) -> Result<Option<crate::surface::surface::Surface>> {
     let faceuse = select_offset_faceuse(original, face, true, true, OP_EXTENDED)?;
-    let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
-        wall,
-        original.tolerance(),
-    );
+    let creator =
+        crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(wall, tolerance);
     Ok(super::face::build(kernel, &creator, original, faceuse, true)?.0)
 }
 
