@@ -4816,9 +4816,10 @@ mod tests {
 
     /// Up to a whole body: a square sheet extended in x under a stair of two risers, x = 15 for
     /// y < 5 and x = 18 for y > 5, stops on each: 5 * 15 + 5 * 18 = 165. Up to a wall over half of
-    /// the edge, the wall's plane x = 15, extended, stops the other half too (#31077): 10 * 15. A
-    /// wall beside the extension is met nowhere, and refused; so are a tangent extension and a
-    /// body through the sheet.
+    /// the edge, the wall's plane x = 15, extended, stops the other half too (#31077): 10 * 15. So
+    /// does the plane of a wall wholly beside the extension, whose border the extension passes. A
+    /// solid there has no border, is met nowhere, and refused; so are a tangent extension and a body
+    /// through the sheet.
     #[test]
     fn extends_up_to_every_face_of_a_whole_body() {
         let s = square();
@@ -4843,7 +4844,11 @@ mod tests {
         assert!(rel(area(&out), 150.0) < 1e-9, "{}", area(&out));
         assert!((measure(&out).unwrap().bbox.max.x - 15.0).abs() < 1e-9);
         let aside = wall(&[[15.0, 20.0], [15.0, 30.0]]);
-        let e = to(&aside, ExtendMode::Natural).unwrap_err();
+        let out = to(&aside, ExtendMode::Natural).unwrap();
+        assert!(rel(area(&out), 150.0) < 1e-9, "{}", area(&out));
+        assert!((measure(&out).unwrap().bbox.max.x - 15.0).abs() < 1e-9);
+        let solid_aside = crate::box_solid(Vec3::new(15.0, 20.0, -5.0), Vec3::new(18.0, 30.0, 5.0)).unwrap();
+        let e = to(&solid_aside, ExtendMode::Natural).unwrap_err();
         assert!(e.to_string().contains("never meets"), "{e}");
         let through = wall(&[[5.0, -1.0], [5.0, 11.0]]);
         assert!(to(&through, ExtendMode::Natural).is_err());
