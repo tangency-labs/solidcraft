@@ -107,7 +107,7 @@ impl WebWheelGestures {
                     let point = *unit == MouseWheelUnit::Point;
                     let valid_delta = delta.is_finite() && *delta != Vec2::ZERO;
                     let always_zoom = mode == crate::prefs::BrowserScrollWheel::AlwaysZoom && *modifiers == Modifiers::NONE;
-                    let step = self.wheel_steps && delta.x == 0.0 && (delta.y.abs() >= WHEEL_STEP_MIN || always_zoom);
+                    let step = delta.x == 0.0 && (always_zoom || (self.wheel_steps && delta.y.abs() >= WHEEL_STEP_MIN));
                     let swipe = valid_time && point && valid_delta && !modifiers.ctrl && (self.last_scroll.is_some() || !step);
                     if swipe {
                         if self.last_scroll.is_none() {
@@ -228,6 +228,7 @@ pub(crate) fn immediate_wheel(
     scroll: crate::prefs::TrackpadScroll,
     zoom_modifier: Option<egui::Modifiers>,
     level_key: crate::prefs::FreeOrbitKey,
+    always_zoom: bool,
 ) -> RawWheel {
     let mut out = RawWheel {
         zoom: 0.0,
@@ -297,6 +298,12 @@ pub(crate) fn immediate_wheel(
         }
         if modifier_zoom {
             out.modifier_zoom += points.y;
+            continue;
+        }
+        // `Always zoom` routes bare vertical point moves to zoom even when the platform brackets
+        // them like a trackpad swipe, e.g. macOS smooth-scrolling wheels (#20825).
+        if always_zoom && point && *gesture && *modifiers == egui::Modifiers::NONE && points.x == 0.0 {
+            out.zoom += route_wheel_vertical(points, *modifiers, options);
             continue;
         }
         let own = level_key.released(*modifiers);
@@ -1215,6 +1222,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     let trackpad_orbit = scroll_mode.modes_differ();
     let zoom_modifier = app.preferences.trackpad_zoom_modifier.modifiers();
     let level_key = crate::prefs::level_key::active(app);
+    let always_zoom = app.preferences.browser_wheel_always_zooms();
     let viewport = &mut app.viewport;
     let raw = ui.input(|i| {
         immediate_wheel(
@@ -1227,6 +1235,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             scroll_mode,
             zoom_modifier,
             level_key.modifier(),
+            always_zoom,
         )
     });
     if raw.modifier_scroll {
@@ -3366,6 +3375,7 @@ mod tests {
                 crate::prefs::TrackpadScroll::Pans,
                 Some(egui::Modifiers::COMMAND),
                 crate::prefs::FreeOrbitKey::Off,
+                false,
             ),
             events,
         )
@@ -3398,6 +3408,7 @@ mod tests {
             crate::prefs::TrackpadScroll::ShiftOrbits,
             None,
             crate::prefs::FreeOrbitKey::Off,
+            false,
         );
         assert!(gesture && bracketed, "the pixel scroll opened a bracket");
         let mut input = egui::InputState::default();
@@ -3412,6 +3423,7 @@ mod tests {
             crate::prefs::TrackpadScroll::ShiftOrbits,
             None,
             crate::prefs::FreeOrbitKey::Off,
+            false,
         );
         assert!(!gesture && !bracketed, "the wheel's notch closes it");
         assert_ne!(raw.zoom, 0.0, "and still zooms");
@@ -3445,6 +3457,7 @@ mod tests {
             crate::prefs::TrackpadScroll::ShiftOrbits,
             None,
             crate::prefs::FreeOrbitKey::Off,
+            false,
         );
         assert!(gesture && bracketed, "the gesture starts inside its bracket");
 
@@ -3461,6 +3474,7 @@ mod tests {
             crate::prefs::TrackpadScroll::ShiftOrbits,
             None,
             crate::prefs::FreeOrbitKey::Off,
+            false,
         );
         assert!(bracketed, "the bracket stays open between the moves");
 
@@ -3477,6 +3491,7 @@ mod tests {
             crate::prefs::TrackpadScroll::ShiftOrbits,
             None,
             crate::prefs::FreeOrbitKey::Off,
+            false,
         );
         assert!(!gesture && !bracketed, "the End closes the gesture and its bracket");
     }
@@ -3510,6 +3525,7 @@ mod tests {
                 crate::prefs::TrackpadScroll::ShiftOrbits,
                 None,
                 crate::prefs::FreeOrbitKey::Off,
+                false,
             );
             assert!(gesture && bracketed);
             let raw = egui::RawInput {
@@ -3545,6 +3561,7 @@ mod tests {
                 crate::prefs::TrackpadScroll::ShiftOrbits,
                 None,
                 crate::prefs::FreeOrbitKey::Off,
+                false,
             );
             assert!(!gesture && !bracketed, "the End closes the gesture (claimed: {claimed})");
             assert_eq!(raw.pan, egui::Vec2::ZERO, "a claimed wheel moves nothing");
@@ -3589,6 +3606,7 @@ mod tests {
                             crate::prefs::TrackpadScroll::ShiftOrbits,
                             chosen,
                             crate::prefs::FreeOrbitKey::Off,
+                            false,
                         );
                         let expected = match chosen {
                             Some(m) if m == M::COMMAND => [M::COMMAND, M::CTRL | M::COMMAND, M::MAC_CMD | M::COMMAND].contains(&held),
@@ -3642,10 +3660,70 @@ mod tests {
                     crate::prefs::TrackpadScroll::Pans,
                     Some(Modifiers::COMMAND),
                     crate::prefs::FreeOrbitKey::Off,
+                    mode == crate::prefs::BrowserScrollWheel::AlwaysZoom,
                 );
                 assert_eq!(wheel.zoom != 0.0, zooms, "{mode:?} {modifiers:?}");
                 assert_eq!(gesture, !zooms, "{mode:?} {modifiers:?}");
             }
+        }
+    }
+
+    #[test]
+    fn windows_and_bracketed_always_zoom_route_bare_vertical_steps_to_zoom() {
+        use egui::{Modifiers, MouseWheelUnit::Point, TouchPhase, vec2};
+        // Windows (`every_point_swipes`) honours AlwaysZoom for bare vertical steps (#20825).
+        for (mode, delta, modifiers, zooms) in [
+            (crate::prefs::BrowserScrollWheel::AlwaysZoom, vec2(0.0, 3.0), Modifiers::NONE, true),
+            (crate::prefs::BrowserScrollWheel::AlwaysZoom, vec2(3.0, 3.0), Modifiers::NONE, false),
+            (crate::prefs::BrowserScrollWheel::AlwaysZoom, vec2(0.0, 3.0), Modifiers::SHIFT, false),
+            (crate::prefs::BrowserScrollWheel::Automatic, vec2(0.0, 3.0), Modifiers::NONE, false),
+            (crate::prefs::BrowserScrollWheel::AlwaysPan, vec2(0.0, 3.0), Modifiers::NONE, false),
+        ] {
+            let mut state = super::WebWheelGestures::every_point_swipes();
+            let mut gesture = false;
+            let mut raw = egui::RawInput { time: Some(0.0), events: vec![web_wheel(Point, delta, modifiers)], ..Default::default() };
+            state.update(&mut raw, 0.0, mode);
+            let mut input = egui::InputState::default();
+            input.events = raw.events;
+            let wheel = super::immediate_wheel(
+                &input,
+                egui::InputOptions::default(),
+                600.0,
+                &mut gesture,
+                &mut false,
+                &mut Default::default(),
+                crate::prefs::TrackpadScroll::Pans,
+                Some(Modifiers::COMMAND),
+                crate::prefs::FreeOrbitKey::Off,
+                mode == crate::prefs::BrowserScrollWheel::AlwaysZoom,
+            );
+            assert_eq!(wheel.zoom != 0.0, zooms, "windows {mode:?} {delta:?} {modifiers:?}");
+            assert_eq!(gesture, !zooms, "windows {mode:?} {delta:?} {modifiers:?}");
+        }
+        // macOS bracketed point events honour AlwaysZoom for bare vertical steps (#20825).
+        for (always_zoom, delta, modifiers, zooms) in [
+            (true, vec2(0.0, 6.0), Modifiers::NONE, true),
+            (true, vec2(4.0, 6.0), Modifiers::NONE, false),
+            (true, vec2(0.0, 6.0), Modifiers::SHIFT, false),
+            (false, vec2(0.0, 6.0), Modifiers::NONE, false),
+        ] {
+            let event = |phase| egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: Point, delta, modifiers, phase };
+            let mut input = egui::InputState::default();
+            input.events = vec![event(TouchPhase::Start), event(TouchPhase::Move), event(TouchPhase::End)];
+            let wheel = super::immediate_wheel(
+                &input,
+                egui::InputOptions::default(),
+                600.0,
+                &mut false,
+                &mut false,
+                &mut Default::default(),
+                crate::prefs::TrackpadScroll::Pans,
+                Some(Modifiers::COMMAND),
+                crate::prefs::FreeOrbitKey::Off,
+                always_zoom,
+            );
+            assert_eq!(wheel.zoom != 0.0, zooms, "bracketed {always_zoom} {delta:?} {modifiers:?}");
+            assert_eq!(wheel.pan == egui::Vec2::ZERO && wheel.shift_pan == egui::Vec2::ZERO, zooms, "bracketed pan");
         }
     }
 
