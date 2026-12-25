@@ -1079,7 +1079,12 @@ fn only_finished() -> bool {
 /// Whether every opaque face is lit by the studio (the modeling viewport): shading tells the faces
 /// apart, so the lines round them are drawn lighter than on plain shading.
 fn in_studio() -> bool {
-    return finishes() && !only_finished();
+    return finishes() && !only_finished() && !classic();
+}
+/// The view is drawn in its classic look (bit 3 of `sky.w`): the classic studio is in the maps
+/// (`Light::Classic` in environment.rs), a face without a material is satin plastic and edges are full.
+fn classic() -> bool {
+    return (u32(u.sky.w) & 8u) != 0u;
 }
 /// The model's own edges in the studio: this share of their width (under a pixel a line is drawn a
 /// pixel wide and fainter, see `line_vertex`), and the silhouettes' strength.
@@ -1299,8 +1304,9 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     // it has: the darker the colour, the more it is paint.
     let own = srgb_decode(base.rgb);
     let light = smoothstep(0.02, 0.25, max(own.r, max(own.g, own.b)));
-    let metallic = select(SATIN_METALLIC * light, f32((i.h >> 8u) & 255u) / 255.0, pbr);
-    let satin = select(SATIN_ROUGHNESS, f32((i.h >> 16u) & 255u) / 255.0, pbr);
+    let old = classic();
+    let metallic = select(select(SATIN_METALLIC * light, 0.0, old), f32((i.h >> 8u) & 255u) / 255.0, pbr);
+    let satin = select(select(SATIN_ROUGHNESS, 0.5, old), f32((i.h >> 16u) & 255u) / 255.0, pbr);
     let brush = brushing(i.wp, n, metallic, satin, i.turn_at, i.turn_along);
     let roughness = clamp(satin + BRUSH_ROUGHNESS * brush.grain, 0.045, 1.0);
     let a = roughness * roughness;
@@ -1317,7 +1323,7 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
         let at = u.vp * vec4<f32>(i.wp, 1.0);
         let right = normalize(vec3<f32>(u.vp[0].x, u.vp[1].x, u.vp[2].x));
         let above = normalize(vec3<f32>(u.vp[0].y, u.vp[1].y, u.vp[2].y));
-        seen = normalize(back - STUDIO_SPREAD * (right * (at.x / at.w) + above * (at.y / at.w)));
+        seen = normalize(back - select(STUDIO_SPREAD, 0.0, old) * (right * (at.x / at.w) + above * (at.y / at.w)));
     }
     let nv = clamp(dot(n, v), 0.0, 1.0);
     let up = normalize(u.sky.xyz);
@@ -1343,9 +1349,9 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let albedo = own * (1.0 + BRUSH_SHADE * brush.grain);
     let diffuse = textureSampleLevel(studio_diffuse, studio_s, studio_uv(nl), 0.0).rgb * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
-    let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr))));
+    let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr || old))));
     let metal = specular * ibl_ggx_fresnel(nv, roughness, albedo);
-    let mapped = pbr_neutral(STUDIO_EXPOSURE * mix(dielectric, metal, metallic));
+    let mapped = pbr_neutral(select(STUDIO_EXPOSURE, 1.0, old) * mix(dielectric, metal, metallic));
     if (u.back.w > 0.5) { return vec4<f32>(mapped, base.a); }
     return vec4<f32>(srgb_encode(mapped), base.a);
 }

@@ -137,6 +137,20 @@ pub fn intersections_within(x: &Shape, y: &Shape, tol: f64) -> Vec<Vec2> {
     }
 }
 
+/// Where the copies of two curves that run almost smoothly into each other touch, missing by no
+/// more than `tol` ([`intersections_within`]): only within half the way from their corner to the
+/// far end of either. `first` starts at `starts` and ends at the corner, `second` starts there and
+/// ends at `ends`, and their ends beside the corner are `beside`. Copies whose sources turn back on
+/// themselves there are a gap apart, and can touch by chance far past the ends of short arcs, which
+/// then went almost all the way round.
+pub fn touches_by_corner(first: &Shape, starts: Vec2, beside: (Vec2, Vec2), second: &Shape, ends: Vec2, tol: f64) -> Vec<Vec2> {
+    let corner = (beside.0 + beside.1) * 0.5;
+    let reach = starts.dist(beside.0).min(beside.1.dist(ends)) * 0.5;
+    let mut found = intersections_within(first, second, tol);
+    found.retain(|p| p.dist(corner) < reach);
+    found
+}
+
 /// How close a computed crossing must lie to both bounded curves to count as on them.
 const ON_CURVE: f64 = 1e-4;
 /// Curves considered for a snap, so a hostile sketch cannot stall the pointer.

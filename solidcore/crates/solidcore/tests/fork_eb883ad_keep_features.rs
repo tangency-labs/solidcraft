@@ -1052,3 +1052,69 @@ fn a_groove_floor_loop_on_a_cylinder_chamfers_clear_of_its_island() {
         "the ends add {ends}, not in [{lo}, {hi}]"
     );
 }
+
+// ---- A boss on a curved face that the band only touches ----
+
+/// A tube of bore 35, outer radius 45, 40 tall about z, with a lug in its bore from z 30 to
+/// `top`, its inner face on radius 32 and its sides at x = +-6: about +y, clear of the seams, so
+/// its footprint is an inner loop of the bore. Its bore's top rim blended by 2.5 (a chamfer, or a
+/// round), whose foot is the bore's circle at z = 37.5; the volume, checked valid.
+fn mouth_over_a_lug(top: f64, round: bool) -> Result<f64> {
+    use solidcore::boolean::api_brep::boolean_intersection;
+    let mut k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let k = &mut k;
+    let outer = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 45.0, 40.0)?;
+    let bore = create_cylinder(k, Point3::new(0.0, 0.0, -1.0), 35.0, 42.0)?;
+    let tube = boolean_difference(k, outer, bore)?;
+    let within = create_cylinder(k, Point3::new(0.0, 0.0, 30.0), 40.0, top - 30.0)?;
+    let inner = create_cylinder(k, Point3::new(0.0, 0.0, 29.0), 32.0, 12.0)?;
+    let ring = boolean_difference(k, within, inner)?;
+    let sector = create_box(k, Point3::new(-6.0, 20.0, 25.0), 12.0, 25.0, 20.0)?;
+    let lug = boolean_intersection(k, ring, sector)?;
+    let mut b = boolean_union(k, tube, lug)?;
+    let c = 35.0 * 0.5f64.sqrt();
+    let rim = pick(k, &b, Point3::new(-c, -c, 40.0));
+    fillet_edges(k, &mut b, &[rim], 2.5, u32::from(round), 1, 1.0)?;
+    assert!(solidcore::topology::brep::p2::is_manifold_solid(&b)?);
+    let lines = check_brep(k, &mut b, CheckLevel::Level2)?.lines();
+    assert!(lines.is_empty(), "{lines:?}");
+    Ok(volume_of(k, &mut b))
+}
+
+/// The lug's top at z = 37.5 meets the bore on the blend's foot along its whole width: the band
+/// ends there and takes nothing under the lug. It was refused as a kept boss on a curved face, though
+/// the same lug across the bore's seam, its footprint then in the bore's outer loop, built.
+///
+/// The tube is 40 pi (45^2 - 35^2). The chamfer takes a triangle of area 2.5^2 / 2 whose centroid is
+/// 2.5 / 3 outside the bore, once round (Pappus). The round takes the 2.5 square, centroid 1.25
+/// outside, less the quarter disc about (37.5, 37.5), centroid 4 (2.5) / (3 pi) inside that. The lug adds
+/// 7.5 times the area between the circles of radius 35 and 32 for |x| < 6, where the area under a
+/// circle of radius R is 6 sqrt(R^2 - 36) + R^2 asin(6 / R).
+#[test]
+fn a_lug_on_the_foot_of_its_bores_blend_is_no_boss_in_the_band() {
+    let under = |r: f64| 6.0 * (r * r - 36.0).sqrt() + r * r * det::asin(6.0 / r);
+    let plain = 40.0 * PI * (45.0 * 45.0 - 35.0 * 35.0);
+    let chamfer = 2.0 * PI * (35.0 + 2.5 / 3.0) * 3.125;
+    let disc = PI * 6.25 / 4.0;
+    let round = 2.0 * PI * (6.25 * 36.25 - disc * (37.5 - 10.0 / (3.0 * PI)));
+    // 37.4 stands clear of the band, 37.5 touches its foot
+    for top in [37.4, 37.5] {
+        let lug = (top - 30.0) * (under(35.0) - under(32.0));
+        for (is_round, takes) in [(false, chamfer), (true, round)] {
+            let v = mouth_over_a_lug(top, is_round).unwrap();
+            let want = plain + lug - takes;
+            assert!(
+                (v - want).abs() <= 1e-6 * want,
+                "top {top}, round {is_round}: {v}, want {want}"
+            );
+        }
+    }
+    // a lug that rises 0.1 into the band is still refused
+    for is_round in [false, true] {
+        let e = mouth_over_a_lug(37.6, is_round);
+        assert!(e.is_err(), "round {is_round}: {e:?}");
+    }
+}
