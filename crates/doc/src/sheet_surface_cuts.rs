@@ -3227,6 +3227,45 @@ fn spans_joint(pieces: &[(Piece, Region2)], g: &Region2, tol: f64) -> std::resul
     Ok(panels.len() > 1)
 }
 
+/// Unfolded, what went through the sheet, read over the whole flat at once in its chart (see
+/// [`SurfaceSheet::flat`]): the flat material that no face of `now` sees any
+/// longer, as a panel's is read (see [`onto_panels`]), through bends and up to the sheet's outline.
+/// None where its two faces don't see material alike, or where one of the cut's `walls` leans or
+/// bores along the flat, whatever the faces show of it (walls not square to the flat, see
+/// [`lean`]): there their shadow is read instead.
+fn flat_gone(
+    sk: &SurfaceSheet,
+    (was, qa): (&Body, &Query),
+    (now, qb): (&Body, &Query),
+    walls: &[usize],
+    tol: f64,
+) -> std::result::Result<Option<Vec<Region2>>, String> {
+    if walls.iter().any(|f| !matches!(lean(now, *f, &sk.flat, sk.sheet.thickness, tol), Lean::Square | Lean::Parallel(_) | Lean::Unclassified)) {
+        return Ok(None);
+    }
+    let t = sk.sheet.thickness;
+    let read = |b: &Body, q: &Query| on_panel(b, q, &sk.flat, t, &sk.regions, tol, tol, None).map_err(|e| e.to_string());
+    let (before, after) = (read(was, qa)?, read(now, qb)?);
+    let seen = |own: &[Region2], floors: &[(f64, Region2)]| {
+        union(own.iter().cloned().chain(floors.iter().map(|x| x.1.clone())).collect(), tol).map_err(|e| e.to_string())
+    };
+    let mut before_parts = [before.near, before.far].concat();
+    before_parts.extend(double_countersink_footprint(&before.countersinks, &sk.regions, t, tol)?);
+    let footprint = seen(&before_parts, &[before.near_floors, before.far_floors].concat())?;
+    let (near_raw, far_raw) = (seen(&after.near, &after.near_floors)?, seen(&after.far, &after.far_floors)?);
+    let (near, far) = fill_countersinks(near_raw, far_raw, &after.countersinks, &footprint, t, tol)?;
+    // Square walls: each face sees material wherever the other does.
+    let apart = |a: &[Region2], b: &[Region2]| planar_regions_boolean(a, b, BoolOp::Cut, tol).map(|r| area(&r)).map_err(|e| e.to_string());
+    let slack = tol * 10.0 * perimeter(&footprint).max(1.0);
+    if !(same_regions(&near, &far, tol) || (apart(&near, &far)? <= slack && apart(&far, &near)? <= slack)) {
+        return Ok(None);
+    }
+    Ok(Some(match gone_by_loops(&footprint, &near, tol) {
+        Some(gone) => gone,
+        None => planar_regions_boolean(&footprint, &near, BoolOp::Cut, tol).map_err(|e| e.to_string())?,
+    }))
+}
+
 /// The share of a recess that folding the sheet may lose before the recess is refused. A recess
 /// that just reaches past a bend's edge loses next to nothing there, the bend having hardly turned.
 const LOST_IN_BENDS: f64 = 0.05;
@@ -3280,45 +3319,6 @@ fn lost_in_bends(sk: &SurfaceSheet, dev: &Development, pieces: &[(Piece, Region2
         }
     }
     Ok(lost / whole)
-}
-
-/// Unfolded, what went through the sheet, read over the whole flat at once in its chart (see
-/// [`SurfaceSheet::flat`]): the flat material that no face of `now` sees any
-/// longer, as a panel's is read (see [`onto_panels`]), through bends and up to the sheet's outline.
-/// None where its two faces don't see material alike, or where one of the cut's `walls` leans or
-/// bores along the flat, whatever the faces show of it (walls not square to the flat, see
-/// [`lean`]): there their shadow is read instead.
-fn flat_gone(
-    sk: &SurfaceSheet,
-    (was, qa): (&Body, &Query),
-    (now, qb): (&Body, &Query),
-    walls: &[usize],
-    tol: f64,
-) -> std::result::Result<Option<Vec<Region2>>, String> {
-    if walls.iter().any(|f| !matches!(lean(now, *f, &sk.flat, sk.sheet.thickness, tol), Lean::Square | Lean::Parallel(_) | Lean::Unclassified)) {
-        return Ok(None);
-    }
-    let t = sk.sheet.thickness;
-    let read = |b: &Body, q: &Query| on_panel(b, q, &sk.flat, t, &sk.regions, tol, tol, None).map_err(|e| e.to_string());
-    let (before, after) = (read(was, qa)?, read(now, qb)?);
-    let seen = |own: &[Region2], floors: &[(f64, Region2)]| {
-        union(own.iter().cloned().chain(floors.iter().map(|x| x.1.clone())).collect(), tol).map_err(|e| e.to_string())
-    };
-    let mut before_parts = [before.near, before.far].concat();
-    before_parts.extend(double_countersink_footprint(&before.countersinks, &sk.regions, t, tol)?);
-    let footprint = seen(&before_parts, &[before.near_floors, before.far_floors].concat())?;
-    let (near_raw, far_raw) = (seen(&after.near, &after.near_floors)?, seen(&after.far, &after.far_floors)?);
-    let (near, far) = fill_countersinks(near_raw, far_raw, &after.countersinks, &footprint, t, tol)?;
-    // Square walls: each face sees material wherever the other does.
-    let apart = |a: &[Region2], b: &[Region2]| planar_regions_boolean(a, b, BoolOp::Cut, tol).map(|r| area(&r)).map_err(|e| e.to_string());
-    let slack = tol * 10.0 * perimeter(&footprint).max(1.0);
-    if !(same_regions(&near, &far, tol) || (apart(&near, &far)? <= slack && apart(&far, &near)? <= slack)) {
-        return Ok(None);
-    }
-    Ok(Some(match gone_by_loops(&footprint, &near, tol) {
-        Some(gone) => gone,
-        None => planar_regions_boolean(&footprint, &near, BoolOp::Cut, tol).map_err(|e| e.to_string())?,
-    }))
 }
 
 /// The panel a region `r` of the flat a cut took (the development's `pieces` lying as the flat has
