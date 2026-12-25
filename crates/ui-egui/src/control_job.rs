@@ -671,8 +671,8 @@ enum Work {
         tries: u8,
         progress: Arc<Progress>,
     },
-    /// A background-tab `engine.batch` containing a reopened sketch (`sketch.edit ... sketch.finish`)
-    /// evaluated whole on a worker and adopted on the window thread via `accept_commands`.
+    /// A background-tab `engine.batch` that draws or edits a sketch and finishes it
+    /// (`sketch.create` or `sketch.edit ... sketch.finish`), evaluated whole on a worker and adopted on the window thread via `accept_commands`.
     BackgroundSketchBatch {
         prepared: Receiver<solidcraft_engine::ComputedBatch>,
         batch: crate::control_params::Batch,
@@ -3834,8 +3834,8 @@ fn finish_background_break_link_job(
     false
 }
 
-/// Whether `req` is a background-tab `engine.batch` that reopens and finishes a sketch
-/// (`sketch.edit ... sketch.finish`) with no interactive/file/plugin steps, eligible to compute
+/// Whether `req` is a background-tab `engine.batch` that opens a sketch, new or not, and finishes
+/// it (`sketch.create` or `sketch.edit ... sketch.finish`) with no interactive/file/plugin steps, eligible to compute
 /// whole off the window thread and adopt on completion.
 fn background_sketch_batch_request(
     session: &solidcraft_engine::Session,
@@ -3869,13 +3869,13 @@ fn background_sketch_batch_request(
     if solidcraft_engine::batch_preflight::check(&batch.commands, effective_level, &["view.pick"]).is_some() {
         return None;
     }
-    batch_has_reopened_sketch_for_worker(session, &batch.commands).then_some((batch, level))
+    batch_finishes_a_sketch_for_worker(session, &batch.commands).then_some((batch, level))
 }
 
-fn batch_has_reopened_sketch_for_worker(session: &solidcraft_engine::Session, steps: &[Value]) -> bool {
+fn batch_finishes_a_sketch_for_worker(session: &solidcraft_engine::Session, steps: &[Value]) -> bool {
     let given = |params: &Value, keys: &[&str]| keys.iter().any(|k| params.get(k).is_some_and(|v| !v.is_null()));
-    let mut open_sketch: Option<bool> = None;
-    let mut saw_reopened_finish = false;
+    let mut sketch_open = false;
+    let mut finished = false;
     for step in steps {
         let Some(raw) = crate::control::command(step) else { return false };
         let id = solidcraft_engine::find_command(raw).map_or(raw, |spec| spec.id);
@@ -3905,15 +3905,13 @@ fn batch_has_reopened_sketch_for_worker(session: &solidcraft_engine::Session, st
         {
             return false;
         }
-        if let Some(reopened) = open_sketch {
+        if sketch_open {
             if id == "sketch.finish" {
                 if given(&params, &["live", "restore_marker"]) {
                     return false;
                 }
-                if reopened {
-                    saw_reopened_finish = true;
-                }
-                open_sketch = None;
+                finished = true;
+                sketch_open = false;
             } else if id.starts_with("sketch.") && !matches!(id, "sketch.edit" | "sketch.create") && !given(&params, &["view", "live"]) {
                 // Keep drawing, constraint, fillet, delete and solve inside the open sketch.
             } else {
@@ -3923,15 +3921,15 @@ fn batch_has_reopened_sketch_for_worker(session: &solidcraft_engine::Session, st
             if given(&params, &["view", "live", "restore_marker"]) {
                 return false;
             }
-            open_sketch = Some(true);
+            sketch_open = true;
         } else if id == "sketch.create" {
             if given(&params, &["view", "live", "activate_part"]) {
                 return false;
             }
-            open_sketch = Some(false);
+            sketch_open = true;
         }
     }
-    saw_reopened_finish && open_sketch.is_none()
+    finished && !sketch_open
 }
 
 fn sync_background_batch_session(session: &mut solidcraft_engine::Session, preferences: &crate::prefs::Prefs, cam_up: solidcraft_viewport::UpAxis) {
@@ -6090,6 +6088,44 @@ mod tests {
         let twin_slot = twin.app.docs.slot_for_tab(twin_tab).unwrap();
         assert!(*off_doc == *twin_slot.session.doc, "off-window doc matches synchronous");
         assert_eq!(off_undo_len, twin_slot.session.undo.len(), "off-window undo matches synchronous");
+    }
+
+    /// A batch that draws a new sketch and extrudes it is computed off the window thread too, with
+    /// the reply, the design and the undo steps it has when run there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_sketch_create_batch_matches_the_window_thread() {
+        let request = json!({
+            "commands": [
+                {"command": "sketch.create", "params": {"plane": "XY", "name": "Rib"}},
+                {"command": "sketch.line", "params": {"points": [[50, 5], [60, 5], [60, 20], [50, 20]], "closed": true, "ids": ["r1", "r2", "r3", "r4"], "infer": false}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "solid.extrude", "params": {"sketch": "Rib", "distance": 8, "operation": "new_body", "body_name": "RibBody"}}
+            ]
+        });
+        let (mut h, bg_tab) = sketch_edit_design_on_background_tab(true);
+        let evals_before = h.app.docs.slot_for_tab(bg_tab).unwrap().session.evaluation_count();
+        let (req, reply) = ControlRequest::new("engine.batch", request.clone());
+        h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+        h.app.drain_background_chat_jobs(&h.ctx);
+        let job = h.app.docs.slot_for_tab(bg_tab).and_then(|s| s.jobs.chat_jobs.job.as_ref());
+        assert!(job.is_some_and(|j| matches!(j.work, Work::BackgroundSketchBatch { .. })), "a new sketch's batch is computed beside");
+        finish_slot_worker_for_test(&mut h.app, bg_tab);
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered after adoption");
+        assert_eq!(beside["ok"], true, "{beside}");
+
+        let (mut twin, twin_tab) = sketch_edit_design_on_background_tab(false);
+        let (req, sync_reply) = ControlRequest::new("engine.batch", request);
+        twin.app.docs.slot_for_tab_mut(twin_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+        twin.app.drain_background_chat_jobs(&twin.ctx);
+        let here = sync_reply.try_recv().expect("synchronous reply");
+        assert_eq!(untimed(&beside), untimed(&here));
+        let labels = |s: &solidcraft_engine::Session| s.undo.iter().map(|u| u.label.clone()).collect::<Vec<_>>();
+        let (off, on) = (&h.app.docs.slot_for_tab(bg_tab).unwrap().session, &twin.app.docs.slot_for_tab(twin_tab).unwrap().session);
+        assert_eq!(off.evaluation_count(), evals_before, "nothing is evaluated on the window thread");
+        assert!(*off.doc == *on.doc, "same design as on the window thread");
+        assert_eq!(labels(off), labels(on), "same undo steps as on the window thread");
     }
 
     /// The user's open sketch is never lost or clobbered:
