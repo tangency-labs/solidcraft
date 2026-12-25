@@ -9,7 +9,7 @@ use cad_geom::trial_counts::RunningSpread;
 pub use cad_geom::trial_counts::{RateRange, TrialCounts};
 use thiserror::Error;
 
-use super::{Closing, ClosingRefusal, EquationKind, Limit, Requirement, Spread, Study, StudyRefusal, Unbuilt, row};
+use super::{Closing, EquationKind, Limit, Requirement, Spread, Study, StudyRefusal, Unbuilt, row};
 
 /// Attempts of a run that does not say.
 pub const DEFAULT_TRIALS: u64 = 10_000;

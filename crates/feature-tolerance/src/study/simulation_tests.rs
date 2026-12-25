@@ -155,7 +155,7 @@ fn reaching_a_limit_is_good() {
     assert_eq!(simulate(&study, &Plan::new(1), NEVER).unwrap().assembly.good, 10_000);
 }
 
-/// A gap of 0 to 0.8 of two bounded parts reaches its limits at worst and never passes them.
+/// Two bounded parts whose gap is -0.3 to 1.1 at worst never pass it, and come out over most of it.
 #[test]
 fn bounded_parts_never_pass_their_worst_case() {
     let mut study = gap(Requirement { min: Some(-0.3), max: Some(1.1) });
